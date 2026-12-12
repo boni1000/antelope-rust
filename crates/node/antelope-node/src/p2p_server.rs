@@ -6731,13 +6731,29 @@ mod tests {
         let (handle, mut events) = P2pServer::bind(cfg, provider).await.expect("bind");
         let addr = handle.local_addr();
 
+        // A frame of exactly the ceiling is read whole and judged by what it is: a block
+        // before the handshake gets `go_away(authentication)`, which only a frame that was
+        // read can get.
+        let mut at_ceiling = vec![0u8; PRE_HANDSHAKE_MAX_FRAME_BYTES];
+        at_ceiling[0] = 7;
+        let reply = unauthenticated_frame_reply(addr, &at_ceiling).await;
+        assert!(matches!(
+            reply,
+            NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
+        ));
+        let read_whole = wait_for_stats(&handle, "the frame at the ceiling", |s| {
+            s.unauthenticated_frames_rejected == 1
+        })
+        .await;
+        assert_eq!(read_whole.inbound_block_decodes, 0, "{read_whole:?}");
+
         // One byte over the ceiling, and the largest frame the wire allows; tag 0 is a
         // `handshake_message`, the one message a new connection is expected to send.
         for len in [PRE_HANDSHAKE_MAX_FRAME_BYTES + 1, DEFAULT_MAX_FRAME_BYTES] {
             unauthenticated_frame_is_closed_on_its_header(addr, len, &[0, 0, 0]).await;
         }
-        let stats = wait_for_stats(&handle, "two rejected frames", |s| {
-            s.unauthenticated_frames_rejected == 2
+        let stats = wait_for_stats(&handle, "two frames closed on their header", |s| {
+            s.unauthenticated_frames_rejected == 3
         })
         .await;
         assert_eq!(stats.inbound_block_decodes, 0, "{stats:?}");
