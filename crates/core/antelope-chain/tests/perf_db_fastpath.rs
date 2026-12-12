@@ -1168,6 +1168,11 @@ fn iterator_parity_same_key_recreation_never_revives_retired_handles() {
         assert!(host.db_next_i64(first).is_err());
         let replacement = host.db_store_i64(alice, table, alice, 7, b"new").unwrap();
         assert_ne!(replacement, first);
+        assert_eq!(
+            host.db_find_i64(alice, alice, table, 7).unwrap(),
+            replacement
+        );
+        assert_eq!(host.db_find_i64(alice, alice, table, 9).unwrap(), survivor);
         assert!(host.db_get_i64(first).is_err());
         assert_eq!(host.db_get_i64(replacement).unwrap(), b"new");
         assert_eq!(host.db_get_i64(survivor).unwrap(), b"keep");
@@ -1222,8 +1227,8 @@ fn iterator_parity_secondary_end_handles_retire_with_the_last_row() {
         );
         (key, row, end)
     });
-    // All six families share the table's lifetime. An empty index still
-    // has a valid end until the last row of the entire table disappears.
+    // The primary and five secondary indexes share the table's lifetime.
+    // An empty secondary index keeps its end until the last table row is gone.
     for (key, row, end) in original {
         let kind = key.kind();
         host.db_sec_remove(kind, row).unwrap();
@@ -1243,9 +1248,67 @@ fn iterator_parity_secondary_end_handles_retire_with_the_last_row() {
         let row = host.db_sec_store(alice, table, alice, 7, key).unwrap();
         let end = host.db_sec_end(kind, alice, alice, table).unwrap();
         assert_ne!(row, old_row);
+        assert_eq!(
+            host.db_sec_find_primary(kind, alice, alice, table, 7)
+                .unwrap(),
+            (row, Some(key)),
+        );
         assert_ne!(end, old_end);
         assert!(host.db_sec_next(kind, old_row).is_err());
         assert_eq!(host.db_sec_previous(kind, old_end).unwrap(), (-1, None));
         assert_eq!(host.db_sec_previous(kind, end).unwrap(), (row, Some(7)));
+    }
+}
+
+#[test]
+fn iterator_parity_table_recreation_bills_the_new_payer_even_after_cache_eviction() {
+    let alice = well_known_name("alice");
+    let bob = well_known_name("bob");
+    let table = well_known_name("records");
+    let features = FeatureSet::all_savanna_active(1);
+    let trx = dummy_trx();
+    let act = Action {
+        account: alice,
+        name: well_known_name("run"),
+        authorization: vec![],
+        data: vec![],
+    };
+
+    // Exercise both a warm entry and eviction from the eight-slot payer/count cache.
+    for pressure in [0u64, 16] {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_account_ram(&mut state, alice);
+        seed_account_ram(&mut state, bob);
+        let mut host =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice));
+        let first = host.db_store_i64(alice, table, alice, 1, b"a").unwrap();
+        let last = host.db_store_i64(alice, table, alice, 2, b"b").unwrap();
+        let end = host.db_end_i64(alice, alice, table).unwrap();
+        host.db_remove_i64(first).unwrap();
+        for i in 1..=pressure {
+            host.db_store_i64(alice, Name::from_raw(i), alice, 1, b"x")
+                .unwrap();
+        }
+        host.db_remove_i64(last).unwrap();
+        assert_eq!(host.db_end_i64(alice, alice, table).unwrap(), -1);
+        assert_eq!(host.db_previous_i64(end).unwrap(), (-1, None));
+
+        let reborn = host.db_store_i64(alice, table, bob, 2, b"new").unwrap();
+        assert_eq!(host.db_find_i64(alice, alice, table, 2).unwrap(), reborn);
+        assert!(host.db_get_i64(last).is_err());
+        let deltas = host.into_outputs().ram_deltas;
+        let stored = state
+            .get_table_id(alice.as_u64(), alice.as_u64(), table.as_u64())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.payer, stored.count), (bob.as_u64(), 1));
+
+        let per_table = BILLABLE_SIZE_TABLE_ID + BILLABLE_SIZE_KEY_VALUE;
+        let alice_bytes = pressure * (per_table + 1);
+        let bob_bytes = per_table + 3;
+        assert_eq!(deltas.net_for(alice.as_u64()), alice_bytes as i64);
+        assert_eq!(deltas.net_for(bob.as_u64()), bob_bytes as i64);
+        assert_eq!(account_ram_usage(&state, alice), alice_bytes);
+        assert_eq!(account_ram_usage(&state, bob), bob_bytes);
     }
 }
