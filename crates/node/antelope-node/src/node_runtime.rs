@@ -12626,8 +12626,9 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
     }
 
     let ctrl_ref = &ctx.ctrl;
-    let insert_result = ctx.fork_tree.insert_fork_candidate_checked(
+    let insert_result = ctx.fork_tree.insert_parsed_fork_candidate(
         raw_signed_block,
+        &parsed,
         &ctx.timing,
         |parent_slot, cur_activated, new_features| {
             ctrl_ref.validate_header_activations_at(parent_slot, cur_activated, new_features)
