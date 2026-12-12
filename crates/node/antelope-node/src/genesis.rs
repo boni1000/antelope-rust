@@ -681,13 +681,14 @@ pub fn resolve_legacy_spring_genesis(
         .timing
         .timestamp_ms_to_slot(initial_timestamp_us.div_euclid(1_000))
         .context("initial_timestamp is outside the chain spec's block-slot range")?;
-    build_legacy_spring_genesis_state(spring_genesis, chain_id, timestamp)
+    build_legacy_spring_genesis_state(spring_genesis, chain_id, timestamp, &spec.identity)
 }
 
 fn build_legacy_spring_genesis_state(
     spring_genesis: SpringGenesisState,
     chain_id: Checksum256,
     timestamp: BlockSlot,
+    identity: &antelope_primitives::IdentitySpec,
 ) -> Result<LegacySpringGenesisState> {
     // Spring's synthetic block #1 overrides only the timestamp and action root.
     let header = BlockHeader {
@@ -697,7 +698,9 @@ fn build_legacy_spring_genesis_state(
     };
     let genesis_block_id = header.block_id()?;
 
-    let system = well_known_name("eosio");
+    let system = identity.system_account;
+    let null_account = identity.null_account()?;
+    let prods_account = identity.prods_account()?;
     let key = &spring_genesis.initial_key;
     let initial_schedule = ProducerAuthoritySchedule {
         version: 0,
@@ -761,7 +764,7 @@ fn build_legacy_spring_genesis_state(
                 ],
             },
             LegacySpringGenesisAccount {
-                name: well_known_name("eosio.null"),
+                name: null_account,
                 privileged: false,
                 permissions: vec![
                     permission(owner, None, unsatisfiable_authority()),
@@ -769,7 +772,7 @@ fn build_legacy_spring_genesis_state(
                 ],
             },
             LegacySpringGenesisAccount {
-                name: well_known_name("eosio.prods"),
+                name: prods_account,
                 privileged: false,
                 permissions: vec![
                     permission(owner, None, unsatisfiable_authority()),

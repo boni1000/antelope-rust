@@ -801,8 +801,18 @@ pub fn get_account_eosio_any_linked_actions<B: FinalizedBackend>(
     state: &ChainState<B>,
     account: Name,
 ) -> Result<Vec<(Name, Name)>, ChainError> {
+    get_account_any_linked_actions(state, account, well_known_name("eosio.any"))
+}
+
+/// Runtime-configurable variant of [`get_account_eosio_any_linked_actions`] for chains whose
+/// wildcard permission is derived from `ChainSpec::identity` (e.g. `sysio.any` vs `eosio.any`).
+pub fn get_account_any_linked_actions<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    any_permission: Name,
+) -> Result<Vec<(Name, Name)>, ChainError> {
     let raw_acct = account.as_u64();
-    let eosio_any = well_known_name("eosio.any").as_u64();
+    let eosio_any = any_permission.as_u64();
     let owner_be = raw_acct.to_be_bytes();
     let mut link_cursor = encode_permission_link_key(raw_acct, 0, 0).to_vec();
     let mut first_link = true;

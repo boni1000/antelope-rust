@@ -24,7 +24,9 @@ use antelope_state::types::{
     ResourceUsageRow, UsageAccumulator,
 };
 
-use crate::authority::{Authority, validate_authority_key_types_for_spec, well_known_name};
+use crate::authority::{
+    Authority, SystemAccounts, validate_authority_key_types_for_spec, well_known_name,
+};
 use crate::controller::ChainError;
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::state_adapter::{
@@ -155,11 +157,11 @@ pub fn validate_authority(auth: &Authority, block_num: u32) -> Result<(), ChainE
 fn validate_authority_precondition<B: FinalizedBackend>(
     state: &ChainState<B>,
     auth: &Authority,
+    code_permission: Name,
     block_num: u32,
 ) -> Result<(), ChainError> {
     let owner = well_known_name("owner");
     let active = well_known_name("active");
-    let eosio_code = well_known_name("eosio.code");
     for a in &auth.accounts {
         if state.get_account(a.permission.actor.as_u64())?.is_none() {
             return Err(ChainError::ValidationFailed {
@@ -172,7 +174,7 @@ fn validate_authority_precondition<B: FinalizedBackend>(
         }
         if a.permission.permission == owner
             || a.permission.permission == active
-            || a.permission.permission == eosio_code
+            || a.permission.permission == code_permission
         {
             continue;
         }
@@ -322,8 +324,16 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    let eosio = well_known_name("eosio");
-    if receiver != eosio || act.account != eosio {
+    let sys = match spec {
+        Some(s) => SystemAccounts::from_identity(&s.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: ctx.block_num,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?,
+        None => SystemAccounts::eosio_default(),
+    };
+    if receiver != sys.system_account || act.account != sys.system_account {
         return Ok(NativeDispatchOutcome::default());
     }
 
@@ -365,7 +375,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
             ram_deltas: deltas,
         })
     } else if action_name == well_known_name("linkauth") {
-        let deltas = apply_linkauth(ctx, act)?;
+        let deltas = apply_linkauth(ctx, sys.any_permission, act)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -449,8 +459,19 @@ fn apply_newaccount<B: FinalizedBackend>(
         vm_version: 0,
     })?;
 
-    validate_authority_precondition(ctx.state, &owner, ctx.block_num)?;
-    validate_authority_precondition(ctx.state, &active, ctx.block_num)?;
+    let code_perm = match spec {
+        Some(s) => {
+            SystemAccounts::from_identity(&s.identity)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num: ctx.block_num,
+                    reason: format!("invalid chain spec identity: {e}"),
+                })?
+                .code_permission
+        }
+        None => well_known_name("eosio.code"),
+    };
+    validate_authority_precondition(ctx.state, &owner, code_perm, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &active, code_perm, ctx.block_num)?;
 
     let owner_perm = well_known_name("owner").as_u64();
     let active_perm = well_known_name("active").as_u64();
@@ -706,7 +727,18 @@ fn apply_updateauth<B: FinalizedBackend>(
         });
     }
 
-    validate_authority_precondition(ctx.state, &auth, ctx.block_num)?;
+    let code_perm = match spec {
+        Some(s) => {
+            SystemAccounts::from_identity(&s.identity)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num: ctx.block_num,
+                    reason: format!("invalid chain spec identity: {e}"),
+                })?
+                .code_permission
+        }
+        None => well_known_name("eosio.code"),
+    };
+    validate_authority_precondition(ctx.state, &auth, code_perm, ctx.block_num)?;
 
     let parent_raw = if permission == owner {
         0u64
@@ -840,6 +872,7 @@ fn apply_deleteauth<B: FinalizedBackend>(
 
 fn apply_linkauth<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
+    any_permission: Name,
     act: &Action,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -864,7 +897,7 @@ fn apply_linkauth<B: FinalizedBackend>(
             reason: format!("linkauth references non-existent account ({account} or {code})"),
         });
     }
-    if requirement != well_known_name("eosio.any")
+    if requirement != any_permission
         && get_chain_permission(ctx.state, account.as_u64(), requirement.as_u64())?.is_none()
     {
         return Err(ChainError::ValidationFailed {

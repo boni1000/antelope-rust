@@ -157,6 +157,76 @@ pub trait PermissionLookup {
 /// Well-known `eosio` system account name (`0x5530_EA00_0000_0000`).
 pub const EOSIO_ACCOUNT: Name = Name::from_raw(0x5530_EA00_0000_0000);
 
+/// Runtime-resolved system account and derived virtual permission names for a chain.
+///
+/// Built from [`antelope_primitives::IdentitySpec`] (`eosio` / `eosio.*` or `sysio` / `sysio.*`),
+/// never from network-name branches or compile-time feature flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemAccounts {
+    /// Privileged system account (`eosio` / `sysio`).
+    pub system_account: Name,
+    /// Active-producers virtual account (`eosio.prods` / `sysio.prods`).
+    pub prods_account: Name,
+    /// Null system account (`eosio.null` / `sysio.null`).
+    pub null_account: Name,
+    /// Wildcard permission name (`eosio.any` / `sysio.any`).
+    pub any_permission: Name,
+    /// Inline-code virtual permission name (`eosio.code` / `sysio.code`).
+    pub code_permission: Name,
+    /// Read-only-actions system account (`eosio.roa` / `sysio.roa`).
+    pub roa_account: Name,
+}
+
+impl SystemAccounts {
+    /// Default Spring `eosio` / `eosio.*` system account set.
+    #[must_use]
+    pub fn eosio_default() -> Self {
+        Self {
+            system_account: EOSIO_ACCOUNT,
+            prods_account: well_known_name("eosio.prods"),
+            null_account: well_known_name("eosio.null"),
+            any_permission: well_known_name("eosio.any"),
+            code_permission: well_known_name("eosio.code"),
+            roa_account: well_known_name("eosio.roa"),
+        }
+    }
+
+    /// Resolves all system accounts from a validated [`antelope_primitives::IdentitySpec`].
+    ///
+    /// Fails cleanly if `system_account` is empty, `system_account_prefix` does not match
+    /// `<system_account>.`, or any derived system name is invalid (never falls back silently).
+    pub fn from_identity(
+        identity: &antelope_primitives::IdentitySpec,
+    ) -> Result<Self, antelope_primitives::SpecError> {
+        if identity.system_account.is_empty() {
+            return Err(antelope_primitives::SpecError::EmptySystemAccount);
+        }
+        let expected_prefix = format!("{}.", identity.system_account);
+        if identity.system_account_prefix != expected_prefix {
+            return Err(antelope_primitives::SpecError::ConflictingIdentity {
+                reason: format!(
+                    "system_account_prefix '{}' must equal '{expected_prefix}'",
+                    identity.system_account_prefix
+                ),
+            });
+        }
+        Ok(Self {
+            system_account: identity.system_account,
+            prods_account: identity.prods_account()?,
+            null_account: identity.null_account()?,
+            any_permission: identity.any_permission()?,
+            code_permission: identity.code_permission()?,
+            roa_account: identity.roa_account()?,
+        })
+    }
+}
+
+impl Default for SystemAccounts {
+    fn default() -> Self {
+        Self::eosio_default()
+    }
+}
+
 /// Resolves a well-known ASCII Antelope name at runtime.
 #[must_use]
 pub fn well_known_name(s: &str) -> Name {
@@ -189,8 +259,24 @@ pub fn lookup_minimum_permission(
     code: Name,
     action: Name,
 ) -> Result<Option<Name>, ChainError> {
-    let eosio = well_known_name("eosio");
-    if code == eosio
+    lookup_minimum_permission_for_system(
+        lookup,
+        authorizer,
+        code,
+        action,
+        SystemAccounts::eosio_default(),
+    )
+}
+
+/// Runtime-configurable variant of [`lookup_minimum_permission`] using `sys` (`sysio` vs `eosio`).
+pub fn lookup_minimum_permission_for_system(
+    lookup: &dyn PermissionLookup,
+    authorizer: Name,
+    code: Name,
+    action: Name,
+    sys: SystemAccounts,
+) -> Result<Option<Name>, ChainError> {
+    if code == sys.system_account
         && (action == well_known_name("updateauth")
             || action == well_known_name("deleteauth")
             || action == well_known_name("linkauth")
@@ -207,7 +293,7 @@ pub fn lookup_minimum_permission(
 
     match lookup_linked_permission(lookup, authorizer, code, action) {
         None => Ok(Some(well_known_name("active"))),
-        Some(perm) if perm == well_known_name("eosio.any") => Ok(None),
+        Some(perm) if perm == sys.any_permission => Ok(None),
         Some(perm) => Ok(Some(perm)),
     }
 }
@@ -727,6 +813,7 @@ fn check_linkauth_authorization(
     act: &Action,
     fix_linkauth_restriction_activated: bool,
     block_num: u32,
+    sys: SystemAccounts,
 ) -> Result<(), AuthCheckError> {
     let mut r = FcReader::new(&act.data);
     let err = |e: CodecError| {
@@ -755,8 +842,7 @@ fn check_linkauth_authorization(
             reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
         }));
     }
-    let eosio = well_known_name("eosio");
-    if (code == eosio || !fix_linkauth_restriction_activated)
+    if (code == sys.system_account || !fix_linkauth_restriction_activated)
         && (msg_type == well_known_name("updateauth")
             || msg_type == well_known_name("deleteauth")
             || msg_type == well_known_name("linkauth")
@@ -765,12 +851,15 @@ fn check_linkauth_authorization(
     {
         return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
-            reason: format!("cannot link eosio::{msg_type} to a minimum permission"),
+            reason: format!(
+                "cannot link {}::{msg_type} to a minimum permission",
+                sys.system_account
+            ),
         }));
     }
 
-    let linked_perm =
-        lookup_minimum_permission(lookup, account, code, msg_type).map_err(|e| match e {
+    let linked_perm = lookup_minimum_permission_for_system(lookup, account, code, msg_type, sys)
+        .map_err(|e| match e {
             ChainError::ValidationFailed { reason, .. } => {
                 AuthCheckError::Trap(ChainError::ValidationFailed { block_num, reason })
             }
@@ -786,11 +875,12 @@ fn check_linkauth_authorization(
     assert_permission_satisfies(lookup, declared, min_level, block_num, "linkauth action")
 }
 
-/// Checks `eosio::unlinkauth` authorization (`authorization_manager.cpp:407-430`).
+/// Checks `eosio::unlinkauth` / `sysio::unlinkauth` authorization (`authorization_manager.cpp:407-430`).
 fn check_unlinkauth_authorization(
     lookup: &dyn PermissionLookup,
     act: &Action,
     block_num: u32,
+    sys: SystemAccounts,
 ) -> Result<(), AuthCheckError> {
     let mut r = FcReader::new(&act.data);
     let err = |e: CodecError| {
@@ -826,7 +916,7 @@ fn check_unlinkauth_authorization(
             ),
         }));
     };
-    if unlinked_perm_name == well_known_name("eosio.any") {
+    if unlinked_perm_name == sys.any_permission {
         return Ok(());
     }
     let min_level = PermissionLevel {
@@ -922,6 +1012,27 @@ pub fn check_actions_authorization(
     satisfied_authorizations: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
 ) -> Result<(), ChainError> {
+    check_actions_authorization_for_system(
+        lookup,
+        actions,
+        provided_keys,
+        provided_permissions,
+        satisfied_authorizations,
+        cfg,
+        SystemAccounts::eosio_default(),
+    )
+}
+
+/// Runtime-configurable variant of [`check_actions_authorization`] using `sys` (`sysio` vs `eosio`).
+pub fn check_actions_authorization_for_system(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+    sys: SystemAccounts,
+) -> Result<(), ChainError> {
     check_actions_authorization_classified(
         lookup,
         actions,
@@ -929,6 +1040,7 @@ pub fn check_actions_authorization(
         provided_permissions,
         satisfied_authorizations,
         cfg,
+        sys,
         false,
     )
     .map_err(AuthCheckError::into_chain_error)
@@ -947,6 +1059,27 @@ pub fn check_actions_authorization_dry_run(
     satisfied_authorizations: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
 ) -> Result<(), ChainError> {
+    check_actions_authorization_dry_run_for_system(
+        lookup,
+        actions,
+        provided_keys,
+        provided_permissions,
+        satisfied_authorizations,
+        cfg,
+        SystemAccounts::eosio_default(),
+    )
+}
+
+/// Runtime-configurable variant of [`check_actions_authorization_dry_run`] using `sys`.
+pub fn check_actions_authorization_dry_run_for_system(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+    sys: SystemAccounts,
+) -> Result<(), ChainError> {
     check_actions_authorization_classified(
         lookup,
         actions,
@@ -954,6 +1087,7 @@ pub fn check_actions_authorization_dry_run(
         provided_permissions,
         satisfied_authorizations,
         cfg,
+        sys,
         true,
     )
     .map_err(AuthCheckError::into_chain_error)
@@ -982,6 +1116,7 @@ pub fn check_actions_authorization_for_host(
         provided_permissions,
         satisfied_authorizations,
         cfg,
+        SystemAccounts::eosio_default(),
         false,
     ) {
         Ok(()) => Ok(true),
@@ -990,6 +1125,7 @@ pub fn check_actions_authorization_for_host(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_actions_authorization_classified(
     lookup: &dyn PermissionLookup,
     actions: &[Action],
@@ -997,6 +1133,7 @@ fn check_actions_authorization_classified(
     provided_permissions: &BTreeSet<PermissionLevel>,
     satisfied_authorizations: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
+    sys: SystemAccounts,
     check_but_dont_fail: bool,
 ) -> Result<(), AuthCheckError> {
     let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
@@ -1006,20 +1143,18 @@ fn check_actions_authorization_classified(
         cfg.provided_delay_us
     };
 
-    let eosio = well_known_name("eosio");
-
     // Fast path for the 99% common case: single non-special action with single authorization
     // and empty `satisfied_authorizations` (skips `AuthorityChecker`, `Vec`, and `BTreeMap` allocs!).
     if actions.len() == 1
         && actions[0].authorization.len() == 1
         && satisfied_authorizations.is_empty()
-        && actions[0].account != eosio
+        && actions[0].account != sys.system_account
     {
         let act = &actions[0];
         let declared = act.authorization[0];
         if let Some(min_perm_name) =
-            lookup_minimum_permission(lookup, declared.actor, act.account, act.name).map_err(
-                |e| match e {
+            lookup_minimum_permission_for_system(lookup, declared.actor, act.account, act.name, sys)
+                .map_err(|e| match e {
                     ChainError::ValidationFailed { reason, .. } => {
                         AuthCheckError::Trap(ChainError::ValidationFailed {
                             block_num: cfg.block_num,
@@ -1027,8 +1162,7 @@ fn check_actions_authorization_classified(
                         })
                     }
                     other => AuthCheckError::Trap(other),
-                },
-            )?
+                })?
         {
             let min_level = PermissionLevel {
                 actor: declared.actor,
@@ -1164,7 +1298,7 @@ fn check_actions_authorization_classified(
     for act in actions {
         let mut special_case = false;
         let mut action_delay_us = effective_delay_us;
-        if act.account == eosio {
+        if act.account == sys.system_account {
             special_case = true;
             if act.name == well_known_name("updateauth") {
                 check_updateauth_authorization(lookup, act, cfg.block_num)?;
@@ -1176,9 +1310,10 @@ fn check_actions_authorization_classified(
                     act,
                     cfg.fix_linkauth_restriction_activated,
                     cfg.block_num,
+                    sys,
                 )?;
             } else if act.name == well_known_name("unlinkauth") {
-                check_unlinkauth_authorization(lookup, act, cfg.block_num)?;
+                check_unlinkauth_authorization(lookup, act, cfg.block_num, sys)?;
             } else if act.name == well_known_name("canceldelay") {
                 let cancel_delay = check_canceldelay_authorization(lookup, act, cfg.block_num)?;
                 action_delay_us = action_delay_us.max(cancel_delay);
@@ -1189,18 +1324,22 @@ fn check_actions_authorization_classified(
 
         for &declared in &act.authorization {
             if !special_case {
-                if let Some(min_perm_name) =
-                    lookup_minimum_permission(lookup, declared.actor, act.account, act.name)
-                        .map_err(|e| match e {
-                            ChainError::ValidationFailed { reason, .. } => {
-                                AuthCheckError::Trap(ChainError::ValidationFailed {
-                                    block_num: cfg.block_num,
-                                    reason,
-                                })
-                            }
-                            other => AuthCheckError::Trap(other),
-                        })?
-                {
+                if let Some(min_perm_name) = lookup_minimum_permission_for_system(
+                    lookup,
+                    declared.actor,
+                    act.account,
+                    act.name,
+                    sys,
+                )
+                .map_err(|e| match e {
+                    ChainError::ValidationFailed { reason, .. } => {
+                        AuthCheckError::Trap(ChainError::ValidationFailed {
+                            block_num: cfg.block_num,
+                            reason,
+                        })
+                    }
+                    other => AuthCheckError::Trap(other),
+                })? {
                     let min_level = PermissionLevel {
                         actor: declared.actor,
                         permission: min_perm_name,

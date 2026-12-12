@@ -50,8 +50,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority::{
     AuthCheckConfig, DeferredTxLookupRecord, EOSIO_ACCOUNT, PermissionLookup, PermissionRecord,
-    check_actions_authorization, check_actions_authorization_dry_run,
-    resolve_transaction_keys_for_spec, well_known_name,
+    SystemAccounts, check_actions_authorization_dry_run_for_system,
+    check_actions_authorization_for_system, resolve_transaction_keys_for_spec, well_known_name,
 };
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 use crate::deep_hooks::{DeepBlockEvent, DeepEventSink, extract_block_deep_actions};
@@ -68,7 +68,7 @@ use crate::query::{
     ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
     ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi, TableRowsRawResult,
     TableRowsRequest, get_abi_bytes as query_abi_bytes,
-    get_account_eosio_any_linked_actions as query_account_eosio_any_linked_actions,
+    get_account_any_linked_actions as query_account_any_linked_actions,
     get_account_info as query_account_info,
     get_accounts_by_authorizers as query_accounts_by_authorizers,
     get_accounts_by_authorizers_budgeted as query_accounts_by_authorizers_budgeted,
@@ -90,13 +90,13 @@ use crate::state_adapter::{
     add_transaction_resource_usage_with_limits, apply_protocol_feature_activations_checked,
     compute_account_cpu_limit_with_row, compute_account_net_limit_with_row,
     process_account_limit_updates, process_block_resource_usage, record_input_transaction,
-    sync_resource_limits_block_parameters, update_account_usage, update_producers_authority,
+    sync_resource_limits_block_parameters, update_account_usage, update_producers_authority_for,
     validate_and_bill_transaction_resources_cached, validate_referenced_accounts,
     validate_transaction_expiration, validate_transaction_tapos,
     verify_account_ram_usage_with_pending,
 };
 use crate::trx::{
-    ActionTrace, NetBillingConfig, TransactionTrace, build_onblock_transaction,
+    ActionTrace, NetBillingConfig, TransactionTrace, build_onblock_transaction_for,
     bytes_to_net_usage_words, calculate_initial_net_usage, compute_block_action_mroot,
     decode_snapshot_v8_valid_state, verify_block_transaction_mroot,
     verify_savanna_finality_mroot_claim,
@@ -1356,7 +1356,14 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     let mut block_proposals = TxPolicyProposals::default();
 
     // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`, PRR-003, PRR-087).
-    let onblock_trx = build_onblock_transaction(
+    let sys_accounts = SystemAccounts::from_identity(&exec_env.spec.identity).map_err(|e| {
+        ChainError::ValidationFailed {
+            block_num,
+            reason: format!("invalid chain spec identity: {e}"),
+        }
+    })?;
+    let onblock_trx = build_onblock_transaction_for(
+        sys_accounts.system_account,
         prev_header,
         next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
         pending_block_time_us,
@@ -1406,9 +1413,9 @@ fn execute_validated_block_body<B: FinalizedBackend>(
         }
     };
 
-    // 6. Prune expired dedup entries & sync `eosio.prods` authority (`controller.cpp:3404-3405`).
+    // 6. Prune expired dedup entries & sync `<prefix>prods` authority (`controller.cpp:3404-3405`).
     blk.clear_expired_transactions(pending_block_time_us)?;
-    update_producers_authority(blk, active_producers)?;
+    update_producers_authority_for(blk, sys_accounts.prods_account, active_producers)?;
     exec_env.invalidate_permission_caches();
 
     // 7. Execute every transaction in `block.transactions` inside nested Level 2/3 undo sessions.
@@ -1643,7 +1650,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
 
                         if gto.sender != 0 {
                             let sender_name = Name::from_raw(gto.sender);
-                            let etrx = build_onerror_transaction(
+                            let etrx = build_onerror_transaction_for(
+                                sys_accounts.system_account,
                                 sender_name,
                                 gto.sender_id,
                                 &gto.packed_trx,
@@ -2576,7 +2584,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &self,
         account: Name,
     ) -> Result<Vec<(Name, Name)>, ChainError> {
-        query_account_eosio_any_linked_actions(&self.state, account)
+        let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: 0,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?;
+        query_account_any_linked_actions(&self.state, account, sys.any_permission)
     }
 
     /// Reads raw ABI bytes for `account`.
@@ -2915,23 +2929,31 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     .is_activated(ProtocolFeature::FixLinkauthRestriction),
                 block_num,
             };
+            let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
+                ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid chain spec identity: {e}"),
+                }
+            })?;
             if dry_run {
-                check_actions_authorization_dry_run(
+                check_actions_authorization_dry_run_for_system(
                     &lookup,
                     &trx.actions,
                     recovered_keys,
                     &BTreeSet::new(),
                     &BTreeSet::new(),
                     &auth_cfg,
+                    sys,
                 )?;
             } else {
-                check_actions_authorization(
+                check_actions_authorization_for_system(
                     &lookup,
                     &trx.actions,
                     recovered_keys,
                     &BTreeSet::new(),
                     &BTreeSet::new(),
                     &auth_cfg,
+                    sys,
                 )?;
             }
 
@@ -4061,7 +4083,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         //    so a slow cold compile or tight `req.production_deadline` can NEVER produce a signed
         //    block missing `onblock` state transitions. Only deterministic contract rejections undo
         //    and continue; non-deterministic/runtime/state errors abort block production cleanly.
-        let onblock_trx = build_onblock_transaction(
+        let sys_accounts = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?;
+        let onblock_trx = build_onblock_transaction_for(
+            sys_accounts.system_account,
             prev_header,
             next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
             pending_block_time_us,
@@ -4108,9 +4137,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
         };
 
-        // 6. Prune expired dedup entries & sync `eosio.prods` authority (`controller.cpp:3404-3405`).
+        // 6. Prune expired dedup entries & sync `<prefix>prods` authority (`controller.cpp:3404-3405`).
         blk.clear_expired_transactions(pending_block_time_us)?;
-        update_producers_authority(&mut blk, active_producers)?;
+        update_producers_authority_for(&mut blk, sys_accounts.prods_account, active_producers)?;
         exec_env.invalidate_permission_caches();
 
         // 7. Execute candidate mempool transactions inside Level-2 RAII undo sessions.
@@ -5400,8 +5429,8 @@ fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
     Ok(wl)
 }
 
-fn peek_setcode_profile(act: &Action) -> ProfileId {
-    if act.account == EOSIO_ACCOUNT && act.name == well_known_name("setcode") {
+fn peek_setcode_profile(act: &Action, system_account: Name) -> ProfileId {
+    if act.account == system_account && act.name == well_known_name("setcode") {
         let mut r = FcReader::new(&act.data);
         if Name::fc_decode(&mut r).is_ok()
             && let (Ok(vm_type), Ok(vm_version)) = (u8::fc_decode(&mut r), u8::fc_decode(&mut r))
@@ -5918,13 +5947,20 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
             .is_activated(ProtocolFeature::FixLinkauthRestriction),
         block_num: env.block_num,
     };
-    check_actions_authorization(
+    let sys = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
+        ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("invalid chain spec identity: {e}"),
+        }
+    })?;
+    check_actions_authorization_for_system(
         &lookup,
         &trx.actions,
         recovered_keys,
         &BTreeSet::new(),
         &BTreeSet::new(),
         &auth_cfg,
+        sys,
     )?;
     let authorization_verified = true;
     debug_assert!(authorization_verified);
@@ -6055,13 +6091,20 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             .is_activated(ProtocolFeature::FixLinkauthRestriction),
         block_num: env.block_num,
     };
-    check_actions_authorization(
+    let sys = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
+        ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("invalid chain spec identity: {e}"),
+        }
+    })?;
+    check_actions_authorization_for_system(
         &lookup,
         &trx.actions,
         recovered_keys,
         &BTreeSet::new(),
         &BTreeSet::new(),
         &auth_cfg,
+        sys,
     )?;
 
     // Compute per-transaction self cap (`min(max_transaction_time, max_transaction_cpu_usage,
@@ -6282,6 +6325,29 @@ pub fn build_onerror_transaction(
     prev_block_id: &Checksum256,
     block_num: u32,
 ) -> Result<Transaction, ChainError> {
+    build_onerror_transaction_for(
+        EOSIO_ACCOUNT,
+        sender,
+        sender_id,
+        packed_trx,
+        no_duplicate_deferred_id,
+        pending_block_time_us,
+        prev_block_id,
+        block_num,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_onerror_transaction_for(
+    system_account: Name,
+    sender: Name,
+    sender_id: u128,
+    packed_trx: &[u8],
+    no_duplicate_deferred_id: bool,
+    pending_block_time_us: i64,
+    prev_block_id: &Checksum256,
+    block_num: u32,
+) -> Result<Transaction, ChainError> {
     let mut data_w = FcWriter::new();
     sender_id
         .fc_encode(&mut data_w)
@@ -6307,7 +6373,7 @@ pub fn build_onerror_transaction(
         header,
         context_free_actions: Vec::new(),
         actions: vec![Action {
-            account: EOSIO_ACCOUNT,
+            account: system_account,
             name: well_known_name("onerror"),
             authorization: vec![PermissionLevel {
                 actor: sender,
@@ -7069,10 +7135,11 @@ fn execute_action_tree<B: FinalizedBackend>(
         let mut return_value: Vec<u8> = Vec::new();
         let mut console = String::new();
 
-        // 1. Native `eosio` handler runs BEFORE WASM ONLY when `cur_receiver == eosio &&
-        //    act.account == eosio` (`apply_context.cpp:84-93`). Lazily load `setcode` validation
-        //    metadata ONLY for `eosio::setcode` (never on regular token/AMM/orderbook actions!).
-        let is_native_eosio = cur_receiver == EOSIO_ACCOUNT && act.account == EOSIO_ACCOUNT;
+        // 1. Native system handler runs BEFORE WASM ONLY when `cur_receiver == system_account &&
+        //    act.account == system_account` (`apply_context.cpp:84-93`). Lazily load `setcode`
+        //    validation metadata ONLY for `<system>::setcode` (never on regular token/AMM actions!).
+        let system_account = env.spec.identity.system_account;
+        let is_native_eosio = cur_receiver == system_account && act.account == system_account;
         let mut skip_wasm = false;
         let receiver_meta_post_native = if is_native_eosio {
             if read_only && is_read_only_disallowed_native_action(act.name) {
@@ -7085,7 +7152,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             let native_out = if is_setcode {
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
                 let custom_intrinsics_refs = env.effective_custom_intrinsics();
-                let setcode_profile = peek_setcode_profile(act);
+                let setcode_profile = peek_setcode_profile(act, system_account);
                 env.ensure_whitelisted_intrinsics(state)?;
                 env.with_cached_whitelisted_intrinsics(|wl_refs| {
                     let validator = |code: &[u8]| -> Result<(), ChainError> {

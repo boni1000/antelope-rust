@@ -212,7 +212,24 @@ pub fn build_onblock_transaction(
     pending_block_time_us: i64,
     prev_block_id: &Checksum256,
 ) -> Result<Transaction, ChainError> {
-    let eosio = well_known_name("eosio");
+    build_onblock_transaction_for(
+        well_known_name("eosio"),
+        prev_header,
+        no_duplicate_deferred_id_active,
+        pending_block_time_us,
+        prev_block_id,
+    )
+}
+
+/// Runtime-configurable variant of [`build_onblock_transaction`] using `system_account`
+/// (`sysio::onblock` vs `eosio::onblock`, derived from `ChainSpec::identity.system_account`).
+pub fn build_onblock_transaction_for(
+    system_account: Name,
+    prev_header: &BlockHeader,
+    no_duplicate_deferred_id_active: bool,
+    pending_block_time_us: i64,
+    prev_block_id: &Checksum256,
+) -> Result<Transaction, ChainError> {
     let onblock = well_known_name("onblock");
     let active = well_known_name("active");
 
@@ -220,7 +237,7 @@ pub fn build_onblock_transaction(
         .to_fc_bytes()
         .map_err(|e| ChainError::ValidationFailed {
             block_num: prev_header.block_num().saturating_add(1),
-            reason: format!("failed encoding previous header for eosio::onblock: {e}"),
+            reason: format!("failed encoding previous header for {system_account}::onblock: {e}"),
         })?;
 
     let mut header = TransactionHeader::default();
@@ -234,10 +251,10 @@ pub fn build_onblock_transaction(
         header,
         context_free_actions: Vec::new(),
         actions: vec![Action {
-            account: eosio,
+            account: system_account,
             name: onblock,
             authorization: vec![PermissionLevel {
-                actor: eosio,
+                actor: system_account,
                 permission: active,
             }],
             data: packed_header,
