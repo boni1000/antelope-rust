@@ -5,7 +5,7 @@
 //! 1. Empty table creation/deletion inline cache invalidation (primary, secondary, mixed
 //!    `table_id_object.count`, and >8 table eviction).
 //! 2. 3-level nested RAII `UndoSession` drop / explicit rollback cache consistency.
-//! 3. Shared `ActionIteratorCaches` across primary, notified, and inline actions with
+//! 3. Shared `ActionIteratorCaches` for primary and notified receivers, fresh for inline actions, with
 //!    strict mutation visibility and `last_kv_raw` / `sec_key_cache` invalidation.
 //! 4. Consensus secondary-index tie-breaking (`-0.0 == +0.0` for `Float64Key` & `Float128Key`,
 //!    exact raw IEEE-754 sign-bit preservation, NaN precondition order, and `Key256` order).
@@ -1138,4 +1138,177 @@ fn timing_db_fastpath_find_get_store_and_idx64_throughput() {
     eprintln!(
         "[perf_db_fastpath] db-get (50 find+get): {get_us:.2} us/act | db-ins (20 stores): {ins_us:.2} us/act | db-iget (80 idx64 ops): {iget_us:.2} us/act"
     );
+}
+
+#[test]
+fn iterator_parity_same_key_recreation_never_revives_retired_handles() {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let alice = well_known_name("alice");
+    seed_account_ram(&mut state, alice);
+    let features = FeatureSet::all_savanna_active(1);
+    let trx = dummy_trx();
+    let act = Action {
+        account: alice,
+        name: well_known_name("run"),
+        authorization: vec![],
+        data: vec![],
+    };
+    let mut host = ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice));
+
+    // Exercise the small linear caches and then the hash-map path.
+    for table_id in 1..=16 {
+        let table = Name::from_raw(table_id);
+        let first = host.db_store_i64(alice, table, alice, 7, b"old").unwrap();
+        let survivor = host.db_store_i64(alice, table, alice, 9, b"keep").unwrap();
+        let end = host.db_end_i64(alice, alice, table).unwrap();
+        assert_eq!(host.db_next_i64(first).unwrap(), (survivor, Some(9)));
+        assert_eq!(host.db_next_i64(survivor).unwrap(), (end, None));
+        host.db_remove_i64(first).unwrap();
+        assert!(host.db_get_i64(first).is_err());
+        assert!(host.db_next_i64(first).is_err());
+        let replacement = host.db_store_i64(alice, table, alice, 7, b"new").unwrap();
+        assert_ne!(replacement, first);
+        assert_eq!(
+            host.db_find_i64(alice, alice, table, 7).unwrap(),
+            replacement
+        );
+        assert_eq!(host.db_find_i64(alice, alice, table, 9).unwrap(), survivor);
+        assert!(host.db_get_i64(first).is_err());
+        assert_eq!(host.db_get_i64(replacement).unwrap(), b"new");
+        assert_eq!(host.db_get_i64(survivor).unwrap(), b"keep");
+        assert_eq!(host.db_previous_i64(end).unwrap(), (survivor, Some(9)));
+        assert_eq!(host.db_end_i64(alice, alice, table).unwrap(), end);
+
+        host.db_remove_i64(survivor).unwrap();
+        host.db_remove_i64(replacement).unwrap();
+        assert_eq!(host.db_end_i64(alice, alice, table).unwrap(), -1);
+        assert_eq!(host.db_previous_i64(end).unwrap(), (-1, None));
+        assert!(host.db_previous_i64(-999).is_err());
+
+        let reborn = host.db_store_i64(alice, table, alice, 7, b"again").unwrap();
+        let new_end = host.db_end_i64(alice, alice, table).unwrap();
+        assert_ne!(new_end, end);
+        assert_ne!(reborn, replacement);
+        assert!(host.db_get_i64(replacement).is_err());
+        assert_eq!(host.db_previous_i64(end).unwrap(), (-1, None));
+        assert_eq!(host.db_previous_i64(new_end).unwrap(), (reborn, Some(7)));
+    }
+}
+
+#[test]
+fn iterator_parity_secondary_end_handles_retire_with_the_last_row() {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let alice = well_known_name("alice");
+    let table = well_known_name("records");
+    seed_account_ram(&mut state, alice);
+    let features = FeatureSet::all_savanna_active(1);
+    let trx = dummy_trx();
+    let act = Action {
+        account: alice,
+        name: well_known_name("run"),
+        authorization: vec![],
+        data: vec![],
+    };
+    let mut host = ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice));
+    let keys = [
+        DbSecondaryKey::Idx64(1),
+        DbSecondaryKey::Idx128(2),
+        DbSecondaryKey::Idx256([3, 4]),
+        DbSecondaryKey::IdxDouble(1.5_f64.to_bits()),
+        DbSecondaryKey::IdxLongDouble([0, 0]),
+    ];
+    let primary = host.db_store_i64(alice, table, alice, 7, b"value").unwrap();
+    let original = keys.map(|key| {
+        let row = host.db_sec_store(alice, table, alice, 7, key).unwrap();
+        let end = host.db_sec_end(key.kind(), alice, alice, table).unwrap();
+        assert_eq!(
+            host.db_sec_previous(key.kind(), end).unwrap(),
+            (row, Some(7))
+        );
+        (key, row, end)
+    });
+    // The primary and five secondary indexes share the table's lifetime.
+    // An empty secondary index keeps its end until the last table row is gone.
+    for (key, row, end) in original {
+        let kind = key.kind();
+        host.db_sec_remove(kind, row).unwrap();
+        assert!(host.db_sec_next(kind, row).is_err());
+        assert_eq!(host.db_sec_end(kind, alice, alice, table).unwrap(), end);
+        assert_eq!(host.db_sec_previous(kind, end).unwrap(), (-1, None));
+    }
+    host.db_remove_i64(primary).unwrap();
+    for (key, _, end) in original {
+        let kind = key.kind();
+        assert_eq!(host.db_sec_end(kind, alice, alice, table).unwrap(), -1);
+        assert_eq!(host.db_sec_previous(kind, end).unwrap(), (-1, None));
+        assert!(host.db_sec_previous(kind, -999).is_err());
+    }
+    for (key, old_row, old_end) in original {
+        let kind = key.kind();
+        let row = host.db_sec_store(alice, table, alice, 7, key).unwrap();
+        let end = host.db_sec_end(kind, alice, alice, table).unwrap();
+        assert_ne!(row, old_row);
+        assert_eq!(
+            host.db_sec_find_primary(kind, alice, alice, table, 7)
+                .unwrap(),
+            (row, Some(key)),
+        );
+        assert_ne!(end, old_end);
+        assert!(host.db_sec_next(kind, old_row).is_err());
+        assert_eq!(host.db_sec_previous(kind, old_end).unwrap(), (-1, None));
+        assert_eq!(host.db_sec_previous(kind, end).unwrap(), (row, Some(7)));
+    }
+}
+
+#[test]
+fn iterator_parity_table_recreation_bills_the_new_payer_even_after_cache_eviction() {
+    let alice = well_known_name("alice");
+    let bob = well_known_name("bob");
+    let table = well_known_name("records");
+    let features = FeatureSet::all_savanna_active(1);
+    let trx = dummy_trx();
+    let act = Action {
+        account: alice,
+        name: well_known_name("run"),
+        authorization: vec![],
+        data: vec![],
+    };
+
+    // Exercise both a warm entry and eviction from the eight-slot payer/count cache.
+    for pressure in [0u64, 16] {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_account_ram(&mut state, alice);
+        seed_account_ram(&mut state, bob);
+        let mut host =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice));
+        let first = host.db_store_i64(alice, table, alice, 1, b"a").unwrap();
+        let last = host.db_store_i64(alice, table, alice, 2, b"b").unwrap();
+        let end = host.db_end_i64(alice, alice, table).unwrap();
+        host.db_remove_i64(first).unwrap();
+        for i in 1..=pressure {
+            host.db_store_i64(alice, Name::from_raw(i), alice, 1, b"x")
+                .unwrap();
+        }
+        host.db_remove_i64(last).unwrap();
+        assert_eq!(host.db_end_i64(alice, alice, table).unwrap(), -1);
+        assert_eq!(host.db_previous_i64(end).unwrap(), (-1, None));
+
+        let reborn = host.db_store_i64(alice, table, bob, 2, b"new").unwrap();
+        assert_eq!(host.db_find_i64(alice, alice, table, 2).unwrap(), reborn);
+        assert!(host.db_get_i64(last).is_err());
+        let deltas = host.into_outputs().ram_deltas;
+        let stored = state
+            .get_table_id(alice.as_u64(), alice.as_u64(), table.as_u64())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.payer, stored.count), (bob.as_u64(), 1));
+
+        let per_table = BILLABLE_SIZE_TABLE_ID + BILLABLE_SIZE_KEY_VALUE;
+        let alice_bytes = pressure * (per_table + 1);
+        let bob_bytes = per_table + 3;
+        assert_eq!(deltas.net_for(alice.as_u64()), alice_bytes as i64);
+        assert_eq!(deltas.net_for(bob.as_u64()), bob_bytes as i64);
+        assert_eq!(account_ram_usage(&state, alice), alice_bytes);
+        assert_eq!(account_ram_usage(&state, bob), bob_bytes);
+    }
 }

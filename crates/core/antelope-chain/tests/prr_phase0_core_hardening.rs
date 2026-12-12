@@ -4165,3 +4165,106 @@ fn prr045_and_prr064_budgeted_queries_paginate_cleanly_and_eosio_any_links() {
     let links = get_account_eosio_any_linked_actions(&state, alice).unwrap();
     assert_eq!(links, vec![(bob, Name::EMPTY), (token, n("transfer"))]);
 }
+
+/// Notifications share the parent's handles. A queued inline action has a fresh
+/// namespace even when the receiver, code, table and transaction are identical.
+#[test]
+fn iterator_parity_inline_action_reopens_parent_rows_with_fresh_handles() {
+    let alice = n("alice");
+    let action = |name| Action {
+        account: alice,
+        name: n(name),
+        authorization: vec![PermissionLevel {
+            actor: alice,
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let child = action("child").to_fc_bytes().unwrap();
+    let mut packed = String::new();
+    for byte in &child {
+        use std::fmt::Write;
+        write!(packed, "\\{byte:02x}").unwrap();
+    }
+    let wasm = wat::parse_str(format!(
+        r#"
+        (module
+          (import "env" "db_store_i64" (func $store (param i64 i64 i64 i64 i32 i32) (result i32)))
+          (import "env" "db_find_i64" (func $find (param i64 i64 i64 i64) (result i32)))
+          (import "env" "db_get_i64" (func $get (param i32 i32 i32) (result i32)))
+          (import "env" "db_end_i64" (func $end (param i64 i64 i64) (result i32)))
+          (import "env" "send_inline" (func $send (param i32 i32)))
+          (import "env" "set_action_return_value" (func $ret (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 32) "AB")
+          (data (i32.const 64) "{packed}")
+          (func (export "apply") (param $self i64) (param i64) (param $name i64)
+            (if (i64.eq (local.get $name) (i64.const {parent}))
+              (then
+                ;; Allocate row 0 and end -2 in another table first.
+                (drop (call $store (local.get $self) (i64.const 1) (local.get $self)
+                                   (i64.const 7) (i32.const 32) (i32.const 1)))
+                (drop (call $store (local.get $self) (i64.const 2) (local.get $self)
+                                   (i64.const 7) (i32.const 33) (i32.const 1)))
+                (call $send (i32.const 64) (i32.const {size}))))
+            (i32.store (i32.const 0) (call $find (local.get $self) (local.get $self)
+                                             (i64.const 2) (i64.const 7)))
+            (i32.store (i32.const 4) (call $end (local.get $self) (local.get $self) (i64.const 2)))
+            (drop (call $get (i32.load (i32.const 0)) (i32.const 8) (i32.const 1)))
+            (call $ret (i32.const 0) (i32.const 9))))
+        "#,
+        size = child.len(),
+        parent = n("parent").as_u64() as i64,
+    ))
+    .unwrap();
+    // Produce once on the interpreter. Replaying this exact block tests
+    // consensus behavior without charging cold JIT compilation against a
+    // speculative transaction's local wall-clock deadline.
+    let mut producer = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut producer.ctrl, alice, &wasm);
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(producer.eosio_sk));
+    let packed = sign_pack_trx(&producer, vec![action("parent")], &[producer.alice_sk]);
+    let block = producer
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(producer.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![packed],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: Some(150_000),
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert_eq!(block.signed_block.transactions.len(), 1);
+    for tier in [
+        ExecutionTier::Wasmi,
+        ExecutionTier::Winch,
+        ExecutionTier::Cranelift,
+        ExecutionTier::Tiered,
+        ExecutionTier::Lockstep,
+    ] {
+        let mut env = build_e2e_env(tier);
+        deploy_direct(&mut env.ctrl, alice, &wasm);
+        let applied = env
+            .ctrl
+            .apply_block_detailed(&block.raw_signed_block)
+            .unwrap_or_else(|err| panic!("replay failed on {tier:?}: {err}"));
+        assert_eq!(applied.transaction_traces.len(), 1);
+        let trace = &applied.transaction_traces[0];
+        assert_eq!(trace.action_traces.len(), 2);
+        for (entry, (row, end)) in trace.action_traces.iter().zip([(1i32, -3i32), (0, -2)]) {
+            let result = &entry.return_value;
+            assert_eq!(&result[..4], row.to_le_bytes(), "{tier:?}");
+            assert_eq!(&result[4..8], end.to_le_bytes(), "{tier:?}");
+            assert_eq!(&result[8..], b"B", "{tier:?}");
+        }
+    }
+}
