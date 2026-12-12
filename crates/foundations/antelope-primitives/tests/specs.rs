@@ -55,6 +55,11 @@ fn parses_all_public_chain_specs() {
             .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
         assert_eq!(spec.network.chain_id.to_string(), chain_id, "{filename}");
         assert_eq!(spec.timing.block_interval_ms, interval_ms, "{filename}");
+        assert_eq!(
+            spec.extensions.profile.is_spring(),
+            filename != "wire-testnet.toml",
+            "{filename}"
+        );
         assert_eq!(spec.timing.blocks_per_round, blocks_per_round, "{filename}");
 
         // Sanity-check slot round-trip under each chain's timing spec.
@@ -71,4 +76,21 @@ fn parses_all_public_chain_specs() {
         !alcor.extensions.custom_features.is_empty(),
         "alcor-testnet should declare fork extensions"
     );
+}
+
+#[test]
+fn rejects_misspelled_or_misplaced_profile_instead_of_defaulting_to_spring() {
+    let wire = include_str!("../../../../specs/wire-testnet.toml");
+    let profile = r#"profile = "wire_sysio_v1""#;
+    let without_profile = wire.replace(profile, "");
+    for invalid in [
+        wire.replace("profile =", "profiel ="),
+        wire.replace("[extensions]", "[extension]"),
+        format!("{profile}\n{without_profile}"),
+        without_profile.replace("[network]", &format!("[network]\n{profile}")),
+        without_profile.replace("[timing]", &format!("[timing]\n{profile}")),
+        without_profile.replace("[identity]", &format!("[identity]\n{profile}")),
+    ] {
+        assert!(ChainSpec::from_toml_str(&invalid).is_err(), "{invalid}");
+    }
 }

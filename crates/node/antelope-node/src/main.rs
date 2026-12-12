@@ -104,7 +104,7 @@ pub enum Commands {
     Witness(WitnessArgs),
     /// Manage `[ha_mesh]` identities, cluster quorum status, and zero-missed-blocks leadership handoff.
     Ha(HaArgs),
-    /// Offline block-log maintenance commands (streaming format conversion and verification).
+    /// Inspect or sync signed blocks, or maintain an offline block log.
     Blocks(BlocksArgs),
     /// State History (SHiP) archive maintenance and live dual-client diff commands.
     Ship(ShipArgs),
@@ -197,7 +197,7 @@ impl From<RepackTargetFormatArg> for RepackFormat {
 /// CLI arguments for `antelope-node blocks`.
 #[derive(Debug, Args)]
 pub struct BlocksArgs {
-    /// Offline block-log maintenance subcommand.
+    /// Block synchronization, inspection, or maintenance command.
     #[command(subcommand)]
     pub command: BlocksCommands,
 }
@@ -205,7 +205,9 @@ pub struct BlocksArgs {
 /// Subcommands under `antelope-node blocks`.
 #[derive(Debug, Subcommand)]
 pub enum BlocksCommands {
-    /// Decode one unframed FC signed block and check the transaction root (not signatures).
+    /// Sync signed blocks using the protocol selected by the chain spec.
+    Sync(antelope_node::nodeop::SyncArgs),
+    /// Decode one unframed FC signed block and check the transaction root (not producer signatures or QCs).
     Inspect {
         /// Select the codec before reading the block.
         #[arg(long, alias = "spec")]
@@ -1955,10 +1957,7 @@ async fn run_light_client(args: LightClientArgs) -> Result<()> {
 fn load_spring_spec(path: &std::path::Path) -> Result<ChainSpec> {
     let spec = ChainSpec::from_toml_file(path)
         .with_context(|| format!("failed to load chain spec from {}", path.display()))?;
-    anyhow::ensure!(
-        spec.extensions.profile.is_spring(),
-        "this operation requires the Spring profile; use blocks inspect for offline Wire decoding"
-    );
+    spec.require_spring_profile()?;
     Ok(spec)
 }
 
@@ -1972,8 +1971,12 @@ fn run_scaffold(cli: Cli) -> Result<()> {
         .with_context(|| format!("failed to load chain spec from {}", chain_spec.display()))?;
 
     if !spec.extensions.profile.is_spring() {
+        anyhow::ensure!(
+            cli.validate_only && cli.snapshot.is_none() && cli.mode == NodeMode::Validate,
+            "Wire supports only --validate-only here; use blocks inspect or blocks sync"
+        );
         println!(
-            "antelope-node: network={} chain_id={} profile={:?} system_account={} (offline block codec)",
+            "antelope-node: network={} chain_id={} profile={:?} system_account={} (spec only)",
             spec.network.name,
             spec.network.chain_id,
             spec.extensions.profile,
@@ -2940,7 +2943,7 @@ async fn run_cli() -> Result<()> {
         }
         Some(Commands::Blocks(args)) => {
             init_logging();
-            run_blocks_cmd(args)
+            run_blocks_cmd(args).await
         }
         Some(Commands::Ship(args)) => {
             init_logging();
@@ -2977,8 +2980,9 @@ fn format_repack_summary(
     )
 }
 
-fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
+async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
     match args.command {
+        BlocksCommands::Sync(args) => antelope_node::nodeop::sync(args).await,
         BlocksCommands::Inspect { chain_spec, input } => {
             use std::io::Read as _;
             let spec = ChainSpec::from_toml_file(&chain_spec).with_context(|| {
@@ -2997,6 +3001,9 @@ fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
                 "{}",
                 serde_json::json!({
                     "profile": spec.extensions.profile,
+                    "validation_scope": "decode_and_transaction_mroot_only",
+                    "producer_signature_verified": false,
+                    "qc_verified": false,
                     "system_account": spec.identity.system_account.to_string(),
                     "block_num": block.block_num(),
                     "id": block.block_id()?.to_string(),
@@ -3611,8 +3618,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prr057_blocks_repair_cli_backs_up_then_repairs() {
+    #[tokio::test]
+    async fn prr057_blocks_repair_cli_backs_up_then_repairs() {
         use antelope_node::block_log::BlockLog;
 
         // Both or neither directory flag is rejected.
@@ -3676,7 +3683,7 @@ mod tests {
                 } else {
                     panic!("expected blocks repair");
                 }
-                run_blocks_cmd(args).expect("blocks repair");
+                run_blocks_cmd(args).await.expect("blocks repair");
             }
             _ => panic!("expected Blocks subcommand"),
         }
@@ -4748,7 +4755,9 @@ finality_data_history = false
         ])
         .expect("blocks repack v1->v2 CLI must parse");
         match blk_cli_v2.command {
-            Some(Commands::Blocks(args)) => run_blocks_cmd(args).expect("blocks repack v1->v2"),
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args).await.expect("blocks repack v1->v2")
+            }
             _ => panic!("expected Blocks subcommand"),
         }
         assert_eq!(
@@ -4776,7 +4785,9 @@ finality_data_history = false
         ])
         .expect("blocks repack v2->spring CLI must parse");
         match blk_cli_spring.command {
-            Some(Commands::Blocks(args)) => run_blocks_cmd(args).expect("blocks repack v2->spring"),
+            Some(Commands::Blocks(args)) => run_blocks_cmd(args)
+                .await
+                .expect("blocks repack v2->spring"),
             _ => panic!("expected Blocks subcommand"),
         }
         assert_eq!(

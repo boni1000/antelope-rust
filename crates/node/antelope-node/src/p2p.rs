@@ -1596,6 +1596,11 @@ impl P2pClient {
 /// the bytes already received, whichever is greater (and never larger than the frame).
 pub(crate) const FRAME_BODY_MIN_WINDOW: usize = 64 * 1024;
 
+/// Process-wide in-flight reads, before the separate decoded-event queue.
+/// Shared by both dialects and directions, including unauthenticated peers.
+static FRAME_BYTES: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(crate::p2p_server::DEFAULT_INBOUND_QUEUE_BYTES);
+
 /// Payload reader shared by inbound, outbound and pre-handshake connections.
 /// The caller already checked the global frame ceiling. Larger frames must also pass
 /// the variant-specific ceiling before we allocate space for their payload.
@@ -1607,6 +1612,8 @@ pub(crate) const FRAME_BODY_MIN_WINDOW: usize = 64 * 1024;
 /// makes the reader hold, beyond the first [`FRAME_BODY_MIN_WINDOW`].
 #[derive(Default)]
 pub(crate) struct FrameBody {
+    // A cancelled partial read still owns its buffer and its reservation.
+    reservation: Option<tokio::sync::SemaphorePermit<'static>>,
     tag_prefix: [u8; 5], // maximum FC varuint32 tag length
     payload: Vec<u8>,
     /// Bytes of the frame received so far. `payload` may be longer: its tail is the zeroed
@@ -1617,8 +1624,44 @@ pub(crate) struct FrameBody {
 }
 
 impl FrameBody {
+    pub(crate) async fn reserve(&mut self, len: usize) -> Result<(), P2pError> {
+        self.reserve_from(&FRAME_BYTES, len).await
+    }
+
+    async fn reserve_from(
+        &mut self,
+        budget: &'static tokio::sync::Semaphore,
+        len: usize,
+    ) -> Result<(), P2pError> {
+        if self.reservation.is_none() {
+            let max = crate::p2p_server::DEFAULT_INBOUND_QUEUE_BYTES;
+            if len > max {
+                return Err(P2pError::FrameTooLarge { len, max });
+            }
+            self.reservation = Some(
+                budget
+                    .acquire_many(len as u32)
+                    .await
+                    .map_err(|_| P2pError::Closed)?,
+            );
+        }
+        Ok(())
+    }
+
     /// Retains progress across cancellation, including partial tag prefixes.
     pub(crate) async fn read(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        len: usize,
+    ) -> Result<Vec<u8>, P2pError> {
+        self.reserve(len).await?;
+        let result = self.read_reserved(reader, len).await;
+        // A protocol or IO failure is terminal; release any partial buffer too.
+        *self = Self::default();
+        result
+    }
+
+    async fn read_reserved(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
         len: usize,
@@ -1915,6 +1958,33 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn frame_body_charges_survive_cancellation_but_not_failure_or_drop() {
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+        let mut first = FrameBody::default();
+        first.reserve_from(&POOL, 48).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::duplex(8);
+        writer.write_all(&[6]).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = first.read(&mut reader, 48) => panic!("completed a partial frame"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(POOL.available_permits(), 16);
+        let mut second = FrameBody::default();
+        tokio::select! {
+            biased;
+            _ = second.reserve_from(&POOL, 17) => panic!("exceeded shared frame budget"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(writer);
+        assert!(first.read(&mut reader, 48).await.is_err());
+        second.reserve_from(&POOL, 64).await.unwrap();
+        assert_eq!(POOL.available_permits(), 0);
+        drop(second);
+        assert_eq!(POOL.available_permits(), 64);
+    }
 
     #[test]
     fn handshake_message_fc_roundtrip() {

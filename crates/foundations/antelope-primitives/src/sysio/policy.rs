@@ -2,14 +2,61 @@
 
 use std::collections::BTreeSet;
 
-use super::{MAX_POLICY_SIZE, invalid};
+use super::invalid;
 use crate::{
-    BlockSlot, CodecError, FcDecode, FcEncode, FcReader, FcWriter, Name, OrderedDiff,
+    BlockSlot, CodecError, FcDecode, FcEncode, FcRawString, FcReader, FcWriter, Name, OrderedDiff,
     WireBlsPublicKey, WirePublicKey,
 };
 
 /// Protocol limit on the keys of one producer, not a local resource setting.
 pub const MAX_AUTHORITY_KEYS: usize = 5;
+/// Native proposer schedules and finalizer policies have different bounds.
+pub const MAX_PRODUCERS: usize = 125;
+
+/// FC strings commit to bytes, not Unicode. Do not normalize or repair them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysioFinalizerAuthority {
+    pub description: FcRawString,
+    pub weight: u64,
+    pub public_key: WireBlsPublicKey,
+}
+
+impl FcDecode for SysioFinalizerAuthority {
+    fn fc_decode(r: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let bytes = r.read_bytes()?;
+        if bytes.len() > 256 {
+            return Err(invalid("sysio finalizer description too long"));
+        }
+        Ok(Self {
+            description: FcRawString(bytes.to_vec()),
+            weight: u64::fc_decode(r)?,
+            public_key: WireBlsPublicKey::fc_decode(r)?,
+        })
+    }
+}
+
+impl FcEncode for SysioFinalizerAuthority {
+    fn fc_encode(&self, w: &mut FcWriter) -> Result<(), CodecError> {
+        self.description.fc_encode(w)?;
+        w.write_u64(self.weight);
+        self.public_key.fc_encode(w)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SysioFinalizerPolicyDiff {
+    pub generation: u32,
+    pub threshold: u64,
+    pub finalizers_diff: OrderedDiff<SysioFinalizerAuthority>,
+}
+
+impl FcEncode for SysioFinalizerPolicyDiff {
+    fn fc_encode(&self, w: &mut FcWriter) -> Result<(), CodecError> {
+        w.write_u32(self.generation);
+        w.write_u64(self.threshold);
+        self.finalizers_diff.fc_encode(w)
+    }
+}
 
 /// Direct finalizer keys, unlike Spring's raw FC curve decoder, must be in G1's
 /// prime-order subgroup and must not represent the identity.
@@ -143,7 +190,7 @@ impl SysioProposerPolicy {
     }
 
     pub fn validate(&self) -> Result<(), CodecError> {
-        if self.producers.is_empty() || self.producers.len() > MAX_POLICY_SIZE {
+        if self.producers.is_empty() || self.producers.len() > MAX_PRODUCERS {
             return Err(invalid("invalid sysio schedule size"));
         }
         let mut names = BTreeSet::new();
@@ -169,7 +216,7 @@ impl FcDecode for SysioProposerPolicy {
         let policy = Self {
             proposal_time: BlockSlot::fc_decode(r)?,
             version: u32::fc_decode(r)?,
-            producers: r.read_vec_bounded(MAX_POLICY_SIZE)?,
+            producers: r.read_vec_bounded(MAX_PRODUCERS)?,
         };
         policy.validate()?;
         Ok(policy)
@@ -184,16 +231,32 @@ pub struct SysioProposerPolicyDiff {
     pub producer_auth_diff: OrderedDiff<SysioProducerAuthority>,
 }
 
-pub(super) fn decode_diff<T: FcDecode>(r: &mut FcReader<'_>) -> Result<OrderedDiff<T>, CodecError> {
+pub(super) fn decode_diff<T: FcDecode>(
+    r: &mut FcReader<'_>,
+    limit: usize,
+) -> Result<OrderedDiff<T>, CodecError> {
     let diff = OrderedDiff {
-        remove_indexes: r.read_vec_bounded(MAX_POLICY_SIZE)?,
-        insert_indexes: r.read_vec_bounded(MAX_POLICY_SIZE)?,
+        remove_indexes: r.read_vec_bounded(limit)?,
+        insert_indexes: r.read_vec_bounded(limit)?,
     };
-    validate_diff(&diff)?;
+    validate_diff(&diff, limit)?;
     Ok(diff)
 }
 
-pub(super) fn validate_diff<T>(diff: &OrderedDiff<T>) -> Result<(), CodecError> {
+pub(super) fn validate_diff<T>(diff: &OrderedDiff<T>, limit: usize) -> Result<(), CodecError> {
+    if diff
+        .remove_indexes
+        .last()
+        .is_some_and(|&i| usize::from(i) >= limit)
+        || diff
+            .insert_indexes
+            .last()
+            .is_some_and(|(i, _)| usize::from(*i) >= limit)
+    {
+        return Err(CodecError::InvalidDiff {
+            reason: "sysio policy diff index outside schedule",
+        });
+    }
     if diff.remove_indexes.windows(2).any(|x| x[0] >= x[1])
         || diff.insert_indexes.windows(2).any(|x| x[0].0 >= x[1].0)
     {
@@ -206,7 +269,7 @@ pub(super) fn validate_diff<T>(diff: &OrderedDiff<T>) -> Result<(), CodecError> 
 
 impl FcEncode for SysioProposerPolicyDiff {
     fn fc_encode(&self, w: &mut FcWriter) -> Result<(), CodecError> {
-        validate_diff(&self.producer_auth_diff)?;
+        validate_diff(&self.producer_auth_diff, MAX_PRODUCERS)?;
         w.write_u32(self.version);
         self.proposal_time.fc_encode(w)?;
         self.producer_auth_diff.fc_encode(w)
@@ -217,7 +280,7 @@ impl FcDecode for SysioProposerPolicyDiff {
         Ok(Self {
             version: u32::fc_decode(r)?,
             proposal_time: BlockSlot::fc_decode(r)?,
-            producer_auth_diff: decode_diff(r)?,
+            producer_auth_diff: decode_diff(r, MAX_PRODUCERS)?,
         })
     }
 }

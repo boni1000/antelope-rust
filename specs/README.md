@@ -42,10 +42,24 @@ custom_features = []
 | `alcor-testnet.toml` | Alcor Testnet | 200 ms | 30 | `2025-01-01` | Non-500 ms fork: `EM`/`ED` keys, priority actions |
 | `wax.toml` | WAX Mainnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
 | `wax-testnet.toml` | WAX Testnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
-| `wire-testnet.toml` | Wire Testnet | 500 ms | 12 | `2025-01-01` | [Native sysio v1 codec](wire-sysio-parity.md), offline only |
+| `wire-testnet.toml` | Wire Testnet | 500 ms | 12 | `2025-01-01` | [Native sysio v1](wire-sysio-parity.md) inspection and P2P capture, not execution |
 
 ## Inspecting signed blocks
 
 `antelope-node blocks inspect --chain-spec specs/wire-testnet.toml block.bin` reads one binary FC signed block, without log or network framing. It reports the block ID and checks the transaction root, not the producer signatures or QC against a trusted schedule. An individual block does not authenticate the chain ID.
 
 `extensions.profile = "wire_sysio_v1"` selects the native layout, with key tags `K1, R1, WA, EM, ED, BLS` in that order. Do not mix Spring feature or intrinsic lists into this profile. `run`, replay, genesis import and light-client operations reject it rather than opening Spring state. The [public network directory](https://docs.wire.network/docs/introduction/network-information) lists RPC services, not P2P seeds. Keep operational peer settings outside consensus specs.
+
+## Collecting Wire blocks
+
+```sh
+antelope-node blocks sync --chain-spec specs/wire-testnet.toml \
+  --peer "$NODEOP_PEER" --from-id "$TRUSTED_IRREVERSIBLE_ID" \
+  --to "$END_HEIGHT" --output-dir ./wire-capture
+```
+
+Supply a trusted **parent** block ID, or 64 zeros to request genesis. `--to` is inclusive; omit it to follow live blocks. Use `--listen IP:PORT` instead of `--peer` to accept one connection. A peer must have history back to the requested start. Pin its K1/R1 identity with `--peer-key`; for mutual authentication supply a dedicated `--auth-key-file`. Authentication is not encryption or proof of chain validity.
+
+Each `0000000001.bin`-style file contains one unframed signed block. The command checks linkage, transaction roots, recoverable signatures and QC structure, **not** schedule authorization, QC votes, execution or finality. It never overwrites existing files or imports them into node state. A fork, gap, stalled request or disconnect ends the session. Restart from an independently trusted anchor, not an unverified download.
+
+By default no history is served. Only point `--serve-dir` at a separate trusted sequence from `--serve-from` through the anchor, inclusive. The command checks that sequence before connecting and refuses changes while serving it. Never use the capture directory as trusted history.

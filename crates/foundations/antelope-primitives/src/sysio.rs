@@ -2,13 +2,14 @@
 //! layout. No Spring header is synthesized on the way to an ID or digest.
 
 mod policy;
+mod receipt;
 pub use policy::*;
+pub use receipt::{SysioReceipt, decode_packed_transaction, transaction_id};
 
 use crate::{
-    BlockHeader, BlockSlot, Checksum256, CodecError, CompressionType, Extension, FcDecode,
-    FcEncode, FcReader, FcSha256Writer, FcWriter, FinalizerPolicyDiff, MAX_NUM_ARRAY_ELEMENTS,
-    Name, PackedTransaction, ProtocolFeatureActivation, Qc, QcClaim, Transaction, VarUint32,
-    WireSignature, savanna_merkle_root,
+    BlockHeader, BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader,
+    FcWriter, MAX_NUM_ARRAY_ELEMENTS, Name, ProtocolFeatureActivation, Qc, QcClaim, WireSignature,
+    savanna_merkle_root,
 };
 use sha2::{Digest, Sha256};
 
@@ -64,8 +65,8 @@ fn check_extension(index: usize, ext: &Extension) -> Result<(), CodecError> {
     Ok(())
 }
 
-fn check_finalizers(diff: &FinalizerPolicyDiff) -> Result<(), CodecError> {
-    policy::validate_diff(&diff.finalizers_diff)?;
+fn check_finalizers(diff: &SysioFinalizerPolicyDiff) -> Result<(), CodecError> {
+    policy::validate_diff(&diff.finalizers_diff, MAX_POLICY_SIZE)?;
     for (_, entry) in &diff.finalizers_diff.insert_indexes {
         if entry.description.len() > 256 || entry.weight == 0 {
             return Err(invalid("invalid sysio finalizer description or weight"));
@@ -83,7 +84,7 @@ pub struct SysioHeader {
     pub transaction_mroot: Checksum256,
     pub finality_mroot: Checksum256,
     pub qc_claim: QcClaim,
-    pub new_finalizer_policy_diff: Option<FinalizerPolicyDiff>,
+    pub new_finalizer_policy_diff: Option<SysioFinalizerPolicyDiff>,
     pub new_proposer_policy_diff: Option<SysioProposerPolicyDiff>,
     pub header_extensions: Vec<Extension>,
 }
@@ -134,10 +135,10 @@ impl FcDecode for SysioHeader {
         let finality_mroot = Checksum256::fc_decode(r)?;
         let qc_claim = QcClaim::fc_decode(r)?;
         let new_finalizer_policy_diff = if r.read_bool()? {
-            let diff = FinalizerPolicyDiff {
+            let diff = SysioFinalizerPolicyDiff {
                 generation: u32::fc_decode(r)?,
                 threshold: u64::fc_decode(r)?,
-                finalizers_diff: policy::decode_diff(r)?,
+                finalizers_diff: policy::decode_diff(r, MAX_POLICY_SIZE)?,
             };
             check_finalizers(&diff)?;
             Some(diff)
@@ -204,91 +205,6 @@ fn decode_signatures(
     Ok(signatures)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SysioReceipt {
-    pub cpu_usage_us: Vec<VarUint32>,
-    pub trx: PackedTransaction,
-}
-impl SysioReceipt {
-    fn check_envelope(&self) -> Result<(), CodecError> {
-        if self.trx.compression != CompressionType::None
-            || self.trx.signatures.iter().any(|s| s.key_type_tag() > 4)
-        {
-            return Err(invalid("compressed or non-recoverable sysio transaction"));
-        }
-        Ok(())
-    }
-
-    /// Unlike Spring, this digest commits to the canonical transaction ID,
-    /// not the compressed envelope or a hash of prunable bytes.
-    pub fn packed_digest(&self) -> Result<Checksum256, CodecError> {
-        self.check_envelope()?;
-        let trx = Transaction::from_fc_bytes_exact(&self.trx.packed_trx, "sysio transaction")?;
-        if trx.header.delay_sec.0 != 0 || !trx.transaction_extensions.is_empty() {
-            return Err(invalid("delayed or extended sysio transaction"));
-        }
-        let mut w = FcSha256Writer::new();
-        let n = self.trx.signatures.len();
-        w.write_varuint32(
-            n.try_into()
-                .map_err(|_| CodecError::ArrayTooLarge { len: n })?,
-        );
-        for sig in &self.trx.signatures {
-            sig.write_to_sha256(&mut w)?;
-        }
-        w.write_bytes(&self.trx.packed_context_free_data)?;
-        w.write_checksum(&trx.id()?);
-        Ok(w.finalize())
-    }
-
-    pub fn digest(&self) -> Result<Checksum256, CodecError> {
-        let mut w = FcSha256Writer::new();
-        let n = self.cpu_usage_us.len();
-        w.write_varuint32(
-            n.try_into()
-                .map_err(|_| CodecError::ArrayTooLarge { len: n })?,
-        );
-        for usage in &self.cpu_usage_us {
-            w.write_varuint32(usage.0);
-        }
-        w.write_checksum(&self.packed_digest()?);
-        Ok(w.finalize())
-    }
-}
-impl FcEncode for SysioReceipt {
-    fn fc_encode(&self, w: &mut FcWriter) -> Result<(), CodecError> {
-        self.check_envelope()?;
-        self.cpu_usage_us.fc_encode(w)?;
-        self.trx.fc_encode(w)
-    }
-}
-impl FcDecode for SysioReceipt {
-    fn fc_decode(r: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        let cpu_usage_us = r.read_vec_bounded(r.remaining())?;
-        let signatures = decode_signatures(r, false)?;
-        let compression = CompressionType::fc_decode(r)?;
-        if compression != CompressionType::None {
-            return Err(invalid("compressed sysio transaction"));
-        }
-        let packed_context_free_data = r.read_bytes()?.to_vec();
-        let raw = r.read_bytes()?;
-        // Smallest possible unsigned transaction: fixed header, three
-        // variable integers, three empty vectors. Don't inflate empty records.
-        if raw.len() < 16 {
-            return Err(invalid("truncated sysio transaction"));
-        }
-        Ok(Self {
-            cpu_usage_us,
-            trx: PackedTransaction {
-                signatures,
-                compression,
-                packed_context_free_data,
-                packed_trx: raw.to_vec(),
-            },
-        })
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SysioSignedBlock {
     pub header: SysioHeader,
@@ -305,6 +221,7 @@ impl SysioSignedBlock {
     }
 
     pub fn compute_transaction_mroot(&self) -> Result<Checksum256, CodecError> {
+        receipt::check_block_budget(&self.transactions)?;
         match self.transactions.as_slice() {
             [] => Ok(Checksum256::ZERO),
             [only] => only.digest(),
@@ -327,6 +244,21 @@ impl SysioSignedBlock {
         self.check_qc()
     }
 
+    /// FC decoding only establishes a canonical curve point. Check each
+    /// aggregate before admission, even when the parent policy isn't known
+    /// yet. This does not authenticate the signers or their voting weights.
+    pub fn check_qc_points(&self) -> Result<(), CodecError> {
+        if let Some(qc) = &self.qc {
+            for sig in std::iter::once(&qc.active_policy_sig).chain(qc.pending_policy_sig.iter()) {
+                let point = crate::bls_wire::decode_g2_le(&sig.sig.0).map_err(invalid)?;
+                if bool::from(point.is_identity()) || !bool::from(point.is_torsion_free()) {
+                    return Err(invalid("invalid sysio QC aggregate subgroup or identity"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_qc(&self) -> Result<(), CodecError> {
         if self.header.qc_claim.block_num > BlockHeader::num_from_id(&self.header.previous) {
             return Err(invalid("sysio QC claim above parent"));
@@ -336,10 +268,7 @@ impl SysioSignedBlock {
                 return Err(invalid("sysio QC proof does not match claim"));
             }
             for sig in std::iter::once(&qc.active_policy_sig).chain(qc.pending_policy_sig.iter()) {
-                let point = crate::bls_wire::decode_g2_le(&sig.sig.0).map_err(invalid)?;
-                if bool::from(point.is_identity()) || !bool::from(point.is_torsion_free()) {
-                    return Err(invalid("invalid sysio QC aggregate subgroup or identity"));
-                }
+                sig.sig.validate_wire_encoding()?;
             }
         }
         Ok(())
@@ -357,6 +286,7 @@ impl FcEncode for SysioSignedBlock {
             return Err(invalid("invalid sysio producer signatures"));
         }
         self.check_qc()?;
+        receipt::check_block_budget(&self.transactions)?;
         self.header.fc_encode(w)?;
         self.producer_signatures.fc_encode(w)?;
         self.transactions.fc_encode(w)?;
@@ -372,7 +302,7 @@ impl FcDecode for SysioSignedBlock {
     fn fc_decode(r: &mut FcReader<'_>) -> Result<Self, CodecError> {
         let header = SysioHeader::fc_decode(r)?;
         let producer_signatures = decode_signatures(r, true)?;
-        let transactions = r.read_vec_bounded(r.remaining() / 21)?;
+        let transactions = receipt::decode_receipts(r)?;
         let qc = Option::<Qc>::fc_decode(r)?.map(Box::new);
         if r.read_varuint32()? != 0 {
             return Err(CodecError::InvalidExtension {
