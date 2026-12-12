@@ -277,6 +277,14 @@ pub const DEFAULT_INBOUND_PEER_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// a block: their non-control frames are rejected before decoding.
 const MAX_CONCURRENT_BLOCK_DECODES: usize = 4;
 
+/// Largest frame accepted on a connection that has not completed a handshake (PRR-050). Only
+/// `handshake_message`, `go_away_message`, `time_message` and the BP peering prelude are valid
+/// there. A handshake is well under 2 KiB (Spring rejects one whose `p2p_address`, `os` or
+/// `agent` is longer than 384 bytes) and a prelude frame is at most
+/// [`bp::MAX_BP_FRAME_BYTES`], so a larger frame is closed on its 4-byte header, before any of
+/// its body is buffered.
+const PRE_HANDSHAKE_MAX_FRAME_BYTES: usize = bp::MAX_BP_FRAME_BYTES;
+
 /// Fixed per-event bookkeeping overhead charged against the inbound byte budget.
 const INBOUND_EVENT_OVERHEAD_BYTES: usize = 256;
 
@@ -4637,11 +4645,8 @@ async fn handle_peer_connection(
     let tx_share = budget.new_tx_share();
     let (reader, mut writer) = stream.into_split();
     // Cancel-safe: the read loop below races frame reads against other events.
-    let initial_ceiling = if config.bp_auth_mode == BpMode::Required {
-        config.max_frame_bytes.min(bp::MAX_BP_FRAME_BYTES)
-    } else {
-        config.max_frame_bytes
-    };
+    // Raised to `max_frame_bytes` once the handshake is accepted.
+    let initial_ceiling = config.max_frame_bytes.min(PRE_HANDSHAKE_MAX_FRAME_BYTES);
     let mut reader = FrameReader::new(reader, initial_ceiling);
     // PRR-049: byte-weighted priority queues.
     let (consensus_tx, mut consensus_rx) = PeerQueue::channel(
@@ -4896,6 +4901,9 @@ async fn handle_peer_connection(
                             // `go_away_message`; `go_away(fatal_other)` would stop a Spring peer
                             // from ever redialing us.
                             host_slot.penalize();
+                            if peer_id.is_none() {
+                                registry.record_unauthenticated_frame_rejected();
+                            }
                             break;
                         }
                         Err(P2pError::Timeout(_)) if peer_id.is_some() => {
@@ -5262,6 +5270,14 @@ async fn handle_peer_connection(
                     ) && consensus_tx.send(frame).await.is_err()
                     {
                         break;
+                    }
+
+                    // The handshake is accepted, so the ordinary frame limit applies from
+                    // here. `required` mode keeps the prelude ceiling until the peer has
+                    // authenticated; in `prefer` mode a peer may answer the prelude with an
+                    // ordinary frame of any size, which is handed back to the session.
+                    if config.bp_auth_mode != BpMode::Required {
+                        reader.max_frame_bytes = config.max_frame_bytes;
                     }
 
                     if config.bp_auth_mode != BpMode::Off {
@@ -6680,9 +6696,94 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Sends the header of a `len`-byte frame and the start of its body on a connection that
+    /// never handshakes, and asserts the server closes the connection without a reply and
+    /// without waiting for the rest of the body (the body timeout is 30 s).
+    async fn unauthenticated_frame_is_closed_on_its_header(
+        addr: SocketAddr,
+        len: usize,
+        body_start: &[u8],
+    ) {
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(&u32::try_from(len).unwrap().to_le_bytes())
+            .await
+            .unwrap();
+        // The server may already have closed on the header.
+        let _ = raw.write_all(body_start).await;
+        let _ = raw.flush().await;
+        let mut rest = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut rest))
+            .await
+            .expect("closed on the header, not after the body timeout")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "no reply to an oversized pre-handshake frame");
+    }
+
+    /// PRR-050: before its handshake a connection may only send frames that fit a handshake
+    /// or a BP peering prelude frame. A larger one is closed on its 4-byte header, whatever
+    /// tag it carries, so nothing of its body is buffered; a handshaked connection keeps the
+    /// full frame limit.
+    #[tokio::test]
+    async fn prr050_pre_handshake_frames_above_the_handshake_ceiling_close_on_the_header() {
+        let chain_id = Checksum256::from_bytes([0x53; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        let (handle, mut events) = P2pServer::bind(cfg, provider).await.expect("bind");
+        let addr = handle.local_addr();
+
+        // A frame of exactly the ceiling is read whole and judged by what it is: a block
+        // before the handshake gets `go_away(authentication)`, which only a frame that was
+        // read can get.
+        let mut at_ceiling = vec![0u8; PRE_HANDSHAKE_MAX_FRAME_BYTES];
+        at_ceiling[0] = 7;
+        let reply = unauthenticated_frame_reply(addr, &at_ceiling).await;
+        assert!(matches!(
+            reply,
+            NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
+        ));
+        let read_whole = wait_for_stats(&handle, "the frame at the ceiling", |s| {
+            s.unauthenticated_frames_rejected == 1
+        })
+        .await;
+        assert_eq!(read_whole.inbound_block_decodes, 0, "{read_whole:?}");
+
+        // One byte over the ceiling, and the largest frame the wire allows; tag 0 is a
+        // `handshake_message`, the one message a new connection is expected to send.
+        for len in [PRE_HANDSHAKE_MAX_FRAME_BYTES + 1, DEFAULT_MAX_FRAME_BYTES] {
+            unauthenticated_frame_is_closed_on_its_header(addr, len, &[0, 0, 0]).await;
+        }
+        let stats = wait_for_stats(&handle, "two frames closed on their header", |s| {
+            s.unauthenticated_frames_rejected == 3
+        })
+        .await;
+        assert_eq!(stats.inbound_block_decodes, 0, "{stats:?}");
+
+        // After the handshake a block frame far above the pre-handshake ceiling is read.
+        let mut prev = [0u8; 32];
+        prev[0..4].copy_from_slice(&299u32.to_be_bytes());
+        let block = block_with_receipts(Checksum256::from_bytes(prev), 3_000, 4_000);
+        let raw = block.to_fc_bytes().unwrap();
+        assert!(raw.len() > 4 * PRE_HANDSHAKE_MAX_FRAME_BYTES);
+        let frame = encode_raw_variant_frame(7, &raw, DEFAULT_MAX_FRAME_BYTES).unwrap();
+        let (_rx, mut tx) = handshaked_writer(addr, chain_id).await;
+        tx.send_raw_frame(&frame, Duration::from_secs(5))
+            .await
+            .expect("send block");
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("block event in time")
+            .expect("event channel open");
+        assert!(
+            matches!(&ev, InboundP2pEvent::SignedBlock { block: b, .. } if b.block_num() == block.block_num()),
+            "expected the block, got {ev:?}"
+        );
+        handle.wait_stopped().await;
+    }
+
     /// PRR-050: a connection that has not handshaked cannot make the listener decode a block.
-    /// A maximum-size dense `signed_block` frame (and one hiding its tag behind a non-canonical
-    /// `varuint32`) is rejected with `go_away(authentication)` before any decode, so it never
+    /// A maximum-size dense `signed_block` frame is closed on its header, and a small one
+    /// hiding its tag behind a non-canonical `varuint32` is rejected with
+    /// `go_away(authentication)` before any decode, so neither
     /// bypasses the byte budget and the decode-slot limit. After the handshake the same
     /// non-canonical tag is still recognised as a block and decoded under the budget, and the
     /// raw block handed to the runtime (stored and relayed) is the canonical block body, sliced
@@ -6727,7 +6828,7 @@ mod tests {
                 "expected go_away(authentication), got {msg:?}"
             );
         };
-        expect_auth(unauthenticated_frame_reply(addr, &dense).await);
+        unauthenticated_frame_is_closed_on_its_header(addr, dense.len(), &dense[..1024]).await;
 
         // The same tag 7 written as a non-canonical `varuint32` (0x87 0x00).
         let mut padded_tag = vec![0x87, 0x00];
