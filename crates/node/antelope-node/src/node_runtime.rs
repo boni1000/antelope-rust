@@ -12500,7 +12500,6 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
         .block_id()
         .map_err(|e| anyhow!("failed computing block_id: {e}"))?;
     let prev_id = parsed.signed_header.header.previous;
-    let received_qc = extract_qc_from_signed_block(&parsed);
     reject_block_from_the_future(ctx, &parsed, block_id)?;
 
     if ctx.fork_tree.contains(&block_id) {
@@ -12525,6 +12524,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
 
     // Fast path: direct linear extension of current canonical head.
     if prev_id == ctx.ctrl.head().block_id {
+        let received_qc = extract_qc_from_signed_block(&parsed);
         let qc_proof_match = received_qc.as_ref().and_then(|qc| {
             ctx.fork_tree
                 .matching_verified_qc_proof_with_kind(&prev_id, qc)
@@ -12636,6 +12636,9 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
     );
     publish_fork_tree_telemetry(ctx);
     let (branch_outcome, drained) = insert_result?;
+    // Only now, for a block whose producer signature and header were checked by the insert
+    // above: a side-branch block that fails them has none of its extensions decoded here.
+    let received_qc = extract_qc_from_signed_block(&parsed);
     // The candidate passed header, producer signature and QC validation: a block signed with a
     // local producer's key counts toward its watermark even if it never becomes head (PRR-041).
     let candidate_qc_claim_slot = ctx
