@@ -205,6 +205,14 @@ pub struct BlocksArgs {
 /// Subcommands under `antelope-node blocks`.
 #[derive(Debug, Subcommand)]
 pub enum BlocksCommands {
+    /// Decode one unframed FC signed block and check the transaction root (not signatures).
+    Inspect {
+        /// Select the codec before reading the block.
+        #[arg(long, alias = "spec")]
+        chain_spec: PathBuf,
+        /// Binary FC signed block without P2P or block-log framing.
+        input: PathBuf,
+    },
     /// Streamingly convert and optionally verify a block-log directory across storage formats.
     Repack(BlocksRepackArgs),
     /// Back up, then repair a block log that fails to open because of corruption deeper than a
@@ -1904,12 +1912,7 @@ pub struct Cli {
 }
 
 async fn run_light_client(args: LightClientArgs) -> Result<()> {
-    let spec = ChainSpec::from_toml_file(&args.chain_spec).with_context(|| {
-        format!(
-            "failed to load chain spec from {}",
-            args.chain_spec.display()
-        )
-    })?;
+    let spec = load_spring_spec(&args.chain_spec)?;
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -1949,6 +1952,16 @@ async fn run_light_client(args: LightClientArgs) -> Result<()> {
     Ok(())
 }
 
+fn load_spring_spec(path: &std::path::Path) -> Result<ChainSpec> {
+    let spec = ChainSpec::from_toml_file(path)
+        .with_context(|| format!("failed to load chain spec from {}", path.display()))?;
+    anyhow::ensure!(
+        spec.extensions.profile.is_spring(),
+        "this operation requires the Spring profile; use blocks inspect for offline Wire decoding"
+    );
+    Ok(spec)
+}
+
 fn run_scaffold(cli: Cli) -> Result<()> {
     let chain_spec = cli
         .chain_spec
@@ -1958,6 +1971,16 @@ fn run_scaffold(cli: Cli) -> Result<()> {
     let spec = ChainSpec::from_toml_file(&chain_spec)
         .with_context(|| format!("failed to load chain spec from {}", chain_spec.display()))?;
 
+    if !spec.extensions.profile.is_spring() {
+        println!(
+            "antelope-node: network={} chain_id={} profile={:?} system_account={} (offline block codec)",
+            spec.network.name,
+            spec.network.chain_id,
+            spec.extensions.profile,
+            spec.identity.system_account
+        );
+        return Ok(());
+    }
     let bft_reference = QuorumThresholds::standard_bft(21)
         .context("failed to compute reference 21-finalizer BFT quorum thresholds")?;
 
@@ -2006,8 +2029,7 @@ fn run_scaffold(cli: Cli) -> Result<()> {
 }
 
 async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
-    let spec = ChainSpec::from_toml_file(&args.spec)
-        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let spec = load_spring_spec(&args.spec)?;
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2088,8 +2110,7 @@ fn parse_shadow_table_spec(raw: &str) -> Result<ShadowTableCheck> {
 }
 
 async fn run_shadow_cmd(args: ShadowArgs) -> Result<()> {
-    let spec = ChainSpec::from_toml_file(&args.spec)
-        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let spec = load_spring_spec(&args.spec)?;
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2184,8 +2205,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         );
     }
 
-    let spec = ChainSpec::from_toml_file(&opts.spec)
-        .with_context(|| format!("failed to load chain spec from {}", opts.spec.display()))?;
+    let spec = load_spring_spec(&opts.spec)?;
     let timing = spec.timing;
     let allow_chain_id_override = opts.chain_id.is_some();
     let chain_id = match &opts.chain_id {
@@ -2727,8 +2747,7 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
 }
 
 fn execute_init_genesis(args: InitGenesisArgs) -> Result<InitGenesisReport> {
-    let spec = ChainSpec::from_toml_file(&args.spec)
-        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let spec = load_spring_spec(&args.spec)?;
     let resolved = load_and_resolve_genesis(&args.genesis_json, &spec, &args.finalizer_keys)?;
     if let Some(hex_id) = &args.chain_id {
         let expected = Checksum256::from_str(hex_id)
@@ -2959,6 +2978,33 @@ fn format_repack_summary(
 
 fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
     match args.command {
+        BlocksCommands::Inspect { chain_spec, input } => {
+            use std::io::Read as _;
+            let spec = ChainSpec::from_toml_file(&chain_spec).with_context(|| {
+                format!("failed to load chain spec from {}", chain_spec.display())
+            })?;
+            let mut bytes = Vec::new();
+            let limit = antelope_primitives::MAX_SIZE_OF_BYTE_ARRAYS;
+            std::fs::File::open(&input)
+                .with_context(|| format!("opening block {}", input.display()))?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= limit, "block exceeds {limit} bytes");
+            let block = spec.decode_signed_block(&bytes)?;
+            block.verify_transaction_mroot()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "profile": spec.extensions.profile,
+                    "system_account": spec.identity.system_account.to_string(),
+                    "block_num": block.block_num(),
+                    "id": block.block_id()?.to_string(),
+                    "transactions": block.transaction_count(),
+                    "transaction_mroot": block.transaction_mroot().to_string(),
+                })
+            );
+            Ok(())
+        }
         BlocksCommands::Repack(repack_args) => {
             let chain_id = match &repack_args.chain_id {
                 Some(hex_id) => Some(
@@ -3055,7 +3101,7 @@ async fn run_ship_diff_cmd(args: ShipDiffArgs) -> Result<()> {
 async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
     match args.command {
         ShipCommands::Backfill(args) => {
-            let spec = ChainSpec::from_toml_file(&args.chain_spec)?;
+            let spec = load_spring_spec(&args.chain_spec)?;
             let json = std::fs::read_to_string(&args.genesis_json)
                 .with_context(|| format!("reading {}", args.genesis_json.display()))?;
             let genesis =

@@ -189,8 +189,7 @@ fn make_spec(chain_id: Checksum256, key_types: Vec<String>) -> ChainSpec {
         },
         extensions: ForkExtensions {
             key_types,
-            custom_intrinsics: Vec::new(),
-            custom_features: Vec::new(),
+            ..ForkExtensions::default()
         },
     }
 }

@@ -32,6 +32,20 @@ pub enum SpecError {
     /// System account was empty.
     #[error("chain spec identity.system_account must not be empty")]
     EmptySystemAccount,
+    /// The profile fixes the FC variant order and protocol registry.
+    #[error("wire_sysio_v1 requires K1,R1,WA,EM,ED,BLS in order and cannot mix Spring extensions")]
+    ConflictingProfile,
+}
+
+/// Selects a coherent wire protocol. Never infer it from a network name or a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolProfile {
+    /// Existing Spring and compatible fork codecs.
+    #[default]
+    Spring,
+    /// Native Savanna headers, per-action receipts and inline QCs.
+    WireSysioV1,
 }
 
 /// Public network identity metadata (`[network]`).
@@ -57,6 +71,9 @@ pub struct IdentitySpec {
 /// Fork-specific protocol extensions (`[extensions]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ForkExtensions {
+    /// Block, transport and execution dialect selected before parsing input.
+    #[serde(default, skip_serializing_if = "ProtocolProfile::is_spring")]
+    pub profile: ProtocolProfile,
     /// Supported key types in variant order (e.g. `["K1", "R1", "WA", "BLS"]` or with `"EM"`, `"ED"`).
     #[serde(default)]
     pub key_types: Vec<String>,
@@ -66,6 +83,13 @@ pub struct ForkExtensions {
     /// Optional non-standard protocol features (e.g. `priority_actions`, `em_ed_keys`).
     #[serde(default)]
     pub custom_features: Vec<String>,
+}
+
+impl ProtocolProfile {
+    #[must_use]
+    pub const fn is_spring(&self) -> bool {
+        matches!(self, Self::Spring)
+    }
 }
 
 fn canonical_key_type_alias(key_type: &str) -> Option<&'static str> {
@@ -166,6 +190,13 @@ impl ChainSpec {
             return Err(SpecError::EmptyField {
                 field: "identity.default_key_prefix",
             });
+        }
+        if self.extensions.profile == ProtocolProfile::WireSysioV1
+            && (self.extensions.key_types != ["K1", "R1", "WA", "EM", "ED", "BLS"]
+                || !self.extensions.custom_features.is_empty()
+                || !self.extensions.custom_intrinsics.is_empty())
+        {
+            return Err(SpecError::ConflictingProfile);
         }
         Ok(())
     }

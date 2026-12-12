@@ -26,6 +26,7 @@ system_account_prefix = "eosio."
 default_key_prefix = "EOS"
 
 [extensions]
+profile = "spring" # default when omitted
 key_types = ["K1", "R1", "WA", "BLS"]
 custom_intrinsics = []
 custom_features = []
@@ -41,3 +42,10 @@ custom_features = []
 | `alcor-testnet.toml` | Alcor Testnet | 200 ms | 30 | `2025-01-01` | Non-500 ms fork: `EM`/`ED` keys, priority actions |
 | `wax.toml` | WAX Mainnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
 | `wax-testnet.toml` | WAX Testnet | 500 ms | 12 | `2000-01-01` | [RSA compatibility testing](../docs/wax-rsa.md) |
+| `wire-testnet.toml` | Wire Testnet | 500 ms | 12 | `2025-01-01` | [Native sysio v1 codec](wire-sysio-parity.md), offline only |
+
+## Inspecting signed blocks
+
+`antelope-node blocks inspect --chain-spec specs/wire-testnet.toml block.bin` reads one binary FC signed block, without log or network framing. It reports the block ID and checks the transaction root, not the producer signatures or QC against a trusted schedule. An individual block does not authenticate the chain ID.
+
+`extensions.profile = "wire_sysio_v1"` selects the native layout, with key tags `K1, R1, WA, EM, ED, BLS` in that order. Do not mix Spring feature or intrinsic lists into this profile. `run`, replay, genesis import and light-client operations reject it rather than opening Spring state. The [public network directory](https://docs.wire.network/docs/introduction/network-information) lists RPC services, not P2P seeds. Keep operational peer settings outside consensus specs.

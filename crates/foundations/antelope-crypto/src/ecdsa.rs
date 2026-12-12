@@ -8,7 +8,7 @@
 //! - RFC 8032 strict Ed25519 verification (`ed25519-dalek` v3, fork extension `KeyType::Ed`)
 
 use antelope_primitives::{
-    Checksum256, FcDecode, FcWriter, WireWebAuthnPublicKey, WireWebAuthnSignature,
+    Checksum256, FcDecode, FcEncode, WireWebAuthnPublicKey, WireWebAuthnSignature,
 };
 use ed25519_dalek::{
     Signature as EdSignature, Signer as EdSigner, SigningKey as EdSigningKey,
@@ -29,7 +29,8 @@ use p256::{AffinePoint, ProjectivePoint, Scalar, Sec1Point};
 use secp256k1::ecdsa::{RecoverableSignature as LibSecpRecSig, RecoveryId as LibSecpRecId};
 #[cfg(not(target_arch = "wasm32"))]
 use secp256k1::{Message as LibSecpMessage, PublicKey as LibSecpPubKey, SECP256K1};
-use sha3::{Digest as Sha3Digest, Keccak256};
+use sha2::{Digest, Sha256};
+use sha3::Keccak256;
 
 use crate::base64url;
 use crate::keys::{CanonicalCheckMode, CryptoError, sha256};
@@ -1187,7 +1188,17 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
         .map_err(|_| CryptoError::InvalidSignature {
             reason: "failed to unpack WebAuthn signature payload",
         })?;
+    recover_webauthn_key(digest, &wa_sig)?
+        .to_fc_bytes()
+        .map_err(|_| CryptoError::InvalidPublicKey {
+            reason: "failed to pack recovered WebAuthn public key",
+        })
+}
 
+pub(crate) fn recover_webauthn_key(
+    digest: &Checksum256,
+    wa_sig: &WireWebAuthnSignature,
+) -> Result<WireWebAuthnPublicKey, CryptoError> {
     let parsed =
         webauthn_json::parse(&wa_sig.client_json).ok_or(CryptoError::InvalidSignature {
             reason: "Failed to parse client data JSON",
@@ -1214,16 +1225,17 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
         });
     }
 
-    let Some(origin_rest) = parsed.found_origin.strip_prefix(b"https://") else {
+    let mut rpid = parsed.found_origin;
+    if !rpid.starts_with(b"https://") {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn origin must begin with https://",
         });
-    };
+    }
+    rpid.drain(..b"https://".len());
     // Mirrors `origin.substr(8, origin.rfind(':') - 8)` in `elliptic_webauthn.cpp:233`.
-    let rpid_bytes = match origin_rest.iter().rposition(|&b| b == b':') {
-        Some(port_sep) => &origin_rest[..port_sep],
-        None => origin_rest,
-    };
+    if let Some(port_sep) = rpid.iter().rposition(|&b| b == b':') {
+        rpid.truncate(port_sep);
+    }
 
     const MIN_AUTH_DATA_SIZE: usize = 37;
     if wa_sig.auth_data.len() < MIN_AUTH_DATA_SIZE {
@@ -1240,7 +1252,7 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
         user_verification_type = 2; // USER_PRESENCE_VERIFIED
     }
 
-    let rpid_hash = sha256(rpid_bytes);
+    let rpid_hash = sha256(&rpid);
     if &wa_sig.auth_data[0..32] != rpid_hash.as_bytes() {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn rpid hash doesn't match origin",
@@ -1249,26 +1261,23 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
 
     // Signed digest = SHA-256(auth_data || SHA-256(FULL client_json bytes including NUL/trailing)).
     let client_data_hash = sha256(&wa_sig.client_json);
-    let mut preimage = Vec::with_capacity(wa_sig.auth_data.len() + 32);
-    preimage.extend_from_slice(&wa_sig.auth_data);
-    preimage.extend_from_slice(client_data_hash.as_bytes());
-    let signed_digest = sha256(&preimage);
+    let signed_digest = Checksum256(
+        Sha256::new()
+            .chain_update(&wa_sig.auth_data)
+            .chain_update(client_data_hash.as_bytes())
+            .finalize()
+            .into(),
+    );
 
     // WebAuthn requires 31 <= nV < 35, does NOT enforce low-S, and REJECTS point at infinity
     // (`elliptic_webauthn.cpp:269-273` checks `EC_POINT_point2oct(...) == 33`).
     let key_data = recover_r1_inner(&signed_digest, &wa_sig.compact_signature, false, 31, false)?;
 
-    // Pack WireWebAuthnPublicKey (`key_data || user_verification_type || rpid_bytes`) using raw string
-    // encoding so even non-UTF-8 rpid bytes pack identically to Spring `fc::raw::pack(public_key)`.
-    let mut writer = FcWriter::new();
-    writer.write_raw(&key_data);
-    writer.write_u8(user_verification_type);
-    writer
-        .write_raw_string(rpid_bytes)
-        .map_err(|_| CryptoError::InvalidPublicKey {
-            reason: "failed to pack recovered WebAuthn public key",
-        })?;
-    Ok(writer.into_bytes())
+    Ok(WireWebAuthnPublicKey {
+        key_data,
+        user_verification_type,
+        rpid,
+    })
 }
 
 /// Verifies a WebAuthn signature against a packed WebAuthn public key.
@@ -1668,6 +1677,7 @@ mod wasm_parity_tests {
 mod prr_regression_tests {
     use super::*;
     use crate::keys::{CryptoBackend, DefaultCryptoBackend, PublicKey, Signature};
+    use antelope_primitives::FcWriter;
 
     /// Crafts a valid low-S R1 compact signature `(nV, r, s)` for `digest` whose recovered
     /// public key `Q = (-e * r^-1) * G + (s * r^-1) * R` is strictly the point at infinity `O`
