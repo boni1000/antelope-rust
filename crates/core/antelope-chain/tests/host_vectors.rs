@@ -1627,7 +1627,11 @@ fn classify_failure(message: &str) -> Result<Outcome, String> {
 }
 
 /// Runs `cases` on one tier and returns one line per case whose outcome differs.
-fn mismatches_on_tier(tier: ExecutionTier, file: &VectorFile, cases: &[Case]) -> Vec<String> {
+fn mismatches_on_this_thread(
+    tier: ExecutionTier,
+    file: &VectorFile,
+    cases: &[Case],
+) -> Vec<String> {
     // A genesis function is run with no protocol feature activated, so that a pass cannot
     // depend on one.
     let feature_active = matches!(file.activation, Activation::ProtocolFeature { .. });
@@ -1653,7 +1657,34 @@ fn mismatches_on_tier(tier: ExecutionTier, file: &VectorFile, cases: &[Case]) ->
             reason.unwrap_or("no reason recorded")
         ));
     }
+    // Same for the stack check: on a thread with too little stack the compiled tiers hand
+    // every execution to the interpreter, again without an error.
+    let on_interpreter = chain.ctrl.wasm_cache_stats().stack_fallbacks;
+    if on_interpreter > 0 {
+        wrong.push(format!(
+            "{:?}: {on_interpreter} executions ran on the interpreter because the thread's \
+             stack was too small for a compiled tier",
+            chain.tier
+        ));
+    }
     wrong
+}
+
+/// Stack for the thread a tier runs on. The compiled tiers refuse to execute natively unless
+/// the thread has the configured WebAssembly stack plus headroom left, and a test thread's
+/// default stack is smaller than that.
+const TIER_THREAD_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Runs `cases` on one tier, on a thread with enough stack for it to execute natively.
+fn mismatches_on_tier(tier: ExecutionTier, file: &VectorFile, cases: &[Case]) -> Vec<String> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(TIER_THREAD_STACK_BYTES)
+            .spawn_scoped(scope, || mismatches_on_this_thread(tier, file, cases))
+            .expect("spawn the tier thread")
+            .join()
+            .expect("the tier thread panicked")
+    })
 }
 
 /// Loads a vendored file and checks it against what this node knows about the function.
