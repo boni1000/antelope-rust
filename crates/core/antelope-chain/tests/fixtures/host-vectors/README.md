@@ -1,0 +1,101 @@
+# Host function test vectors (draft 1)
+
+One JSON file per host function, checked against `host-vectors.schema.json`. Each
+implementation reads the same files in its own unit test. A case describes one call
+(arguments and linear memory) and the single outcome every implementation must produce.
+
+`mldsa_verify.json` is a worked example: the 60 existing oracle vectors plus the
+memory and size edge cases, converted to this format.
+
+## Scope
+
+In scope: functions whose result depends only on their arguments and linear memory
+(signature verification, hashing, curve arithmetic).
+
+Out of scope for draft 1: functions that read chain state, CPU billing, deadlines,
+and the bytes left in memory after a trap.
+
+## File layout
+
+| Field | Meaning |
+|---|---|
+| `function`, `module`, `signature` | The import and its WebAssembly type. A runner asserts these against its own table. |
+| `activation` | `protocol_feature` with the feature digest, or `genesis`. A runner asserts the digest equals the one in its chain configuration. `before` states what happens to a contract importing the function before activation. |
+| `args` | Logical arguments in call order. A `span` or `out_span` takes two wasm params (pointer, length); a scalar takes one. |
+| `memory` | Default linear memory: `{ "pages": n }`, or `"none"` for a module without memory. A case may override it. |
+| `blobs` | Named byte strings reused by cases (keys, long signatures). |
+| `sources` | Where expected results come from. Every case names one. |
+| `cases` | The calls. `id` is unique in the file and never reused for a different case. |
+
+## Giving bytes
+
+A byte string is exactly one of:
+
+- `{ "hex": "..." }`: lowercase hex, even length; `""` is empty.
+- `{ "blob": "name" }`: an entry of `blobs`.
+- `{ "repeat": { "byte": "61", "count": 65536 } }`
+- `{ "concat": [ ... ] }`: other byte strings joined in order.
+
+## Placing arguments in memory
+
+A span input has two forms.
+
+- **Placed**: `{ "data": ... }`. The runner chooses the address. It must be inside
+  memory and must not overlap any other span of the call. The outcome must not depend
+  on the choice, so a runner may vary it.
+- **Explicit**: `{ "ptr": p, "len": n }`, optionally with `data`. The runner passes
+  exactly `p` and `n`. This is how boundary and overlap cases are written.
+  - With `data` and no `len`, the length is the data's length.
+  - With both, `len` is passed as given, even if it differs from the data's length.
+  - `data` is written at `ptr` only if it fits inside memory. Explicit spans are
+    written in argument order, so where two overlap the later one's bytes win.
+
+Memory not written by the case is zero. Every argument in `args` must appear in
+`inputs`; a case may not name an argument the file does not declare.
+
+## Outcomes
+
+A case expects exactly one of:
+
+- `{ "return": n }`: the call returns `n` and the transaction continues. For an
+  `out_span`, `outputs` gives the bytes it must hold afterwards.
+- `{ "trap": kind }`: the call aborts the transaction.
+  - `access_violation`: a span reaches outside linear memory, or the module has no memory.
+  - `aliasing`: two non-empty spans that the function forbids to overlap do overlap.
+  - `other`: any other abort. `note` is required and says which.
+
+A runner maps its own error types onto these kinds. A runner that cannot tell two
+kinds apart must say so in its test, not treat them as equal silently.
+
+## Sources
+
+| Kind | Meaning |
+|---|---|
+| `standard` | Taken from a published vector set (NIST ACVP, an RFC, Wycheproof). `ref` names the set, its version and the test id. |
+| `oracle` | Computed by an independent implementation that is not a node. `ref` names the library and version. |
+| `rule` | Follows from the function's written contract (for example a length limit). `ref` points at the rule. |
+| `observed` | Recorded from a node implementation and not confirmed independently. `ref` names the implementation and commit. |
+
+Both implementations passing a file shows they agree with the file. It does not show
+they agree on inputs the file lacks, and an `observed` case only pins what one of them
+does today. Prefer `standard` and `oracle`; move `observed` cases to another kind when
+someone confirms them.
+
+## Rules for runners
+
+1. Reject a file whose `schema_version` the runner does not know.
+2. Run every case on every execution engine the node ships.
+   Check that the engine named is the engine that ran: where an optimizing engine
+   falls back to another one without an error, a run that fell back counts as a failure.
+3. Run each case as a real contract call, not a direct call into the crypto library.
+   The memory and trap cases test the host boundary.
+4. Fail on an unknown field or an unresolved `blob` or `source` name.
+5. Vendor the files at a pinned commit and record their hash. Do not download them
+   during the test.
+
+## Changing the files
+
+- Adding a case: allowed at any time.
+- Changing a case's expected outcome: a consensus change. It needs both
+  implementations' maintainers to agree, and the case keeps its `id`.
+- Removing a case: only with a reason recorded in the commit.

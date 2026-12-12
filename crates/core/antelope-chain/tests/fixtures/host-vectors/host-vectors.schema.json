@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "host-vectors.schema.json",
+  "title": "Host function test vectors",
+  "description": "One file per WebAssembly host function. Each case gives the arguments and linear memory of one call and the single outcome every implementation must produce. Draft 1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "function", "signature", "activation", "args", "memory", "sources", "cases"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "const": 1 },
+    "function": {
+      "description": "Import name of the host function.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "module": {
+      "description": "Import module.",
+      "type": "string",
+      "default": "env"
+    },
+    "signature": {
+      "description": "WebAssembly type of the import, for a consumer to assert against its own table.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["params", "result"],
+      "properties": {
+        "params": { "type": "array", "items": { "$ref": "#/$defs/valtype" } },
+        "result": { "oneOf": [{ "$ref": "#/$defs/valtype" }, { "type": "null" }] }
+      }
+    },
+    "activation": { "$ref": "#/$defs/activation" },
+    "args": {
+      "description": "Logical arguments in call order. A span uses two wasm params (pointer, length); a scalar uses one.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/arg" }
+    },
+    "memory": {
+      "description": "Linear memory for cases that do not set their own.",
+      "$ref": "#/$defs/memory"
+    },
+    "limits": {
+      "description": "Informative constants the cases exercise, such as a maximum message size. Not read by runners.",
+      "type": "object",
+      "additionalProperties": { "type": ["integer", "string"] }
+    },
+    "blobs": {
+      "description": "Named byte strings shared by several cases, such as public keys.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z0-9_.-]+$" },
+      "additionalProperties": { "$ref": "#/$defs/hex" }
+    },
+    "sources": {
+      "description": "Where expected results come from. Cases refer to an entry by its key.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[A-Za-z0-9_.-]+$" },
+      "additionalProperties": { "$ref": "#/$defs/source" }
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "$defs": {
+    "valtype": { "enum": ["i32", "i64"] },
+    "hex": {
+      "description": "Lowercase hex, even length, no prefix. The empty string is the empty byte string.",
+      "type": "string",
+      "pattern": "^([0-9a-f]{2})*$"
+    },
+    "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "activation": {
+      "description": "When the function exists on a chain. Cases describe behaviour after it is available.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "feature_digest", "before"],
+          "properties": {
+            "kind": { "const": "protocol_feature" },
+            "feature_name": { "type": "string" },
+            "feature_digest": { "$ref": "#/$defs/digest" },
+            "before": {
+              "description": "What a chain must do with a contract importing the function before activation.",
+              "enum": ["setcode_rejected"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "genesis" },
+            "note": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "arg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "kind": {
+          "description": "span: bytes the function reads. out_span: bytes the function writes. i32, i64: a scalar.",
+          "enum": ["span", "out_span", "i32", "i64"]
+        },
+        "note": { "type": "string" }
+      }
+    },
+    "memory": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pages"],
+          "properties": {
+            "pages": {
+              "description": "Size in 64 KiB pages, fixed for the call.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 528
+            }
+          }
+        },
+        {
+          "description": "The module declares no memory.",
+          "const": "none"
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": {
+          "description": "standard: a published vector set. oracle: computed by an independent implementation that is not a node. rule: follows from the function's written contract. observed: recorded from a node implementation and not yet confirmed independently.",
+          "enum": ["standard", "oracle", "rule", "observed"]
+        },
+        "ref": {
+          "description": "Enough to reproduce it: the vector set and version, the library and version, the rule's location, or the implementation and commit.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "bytes": {
+      "description": "Exactly one way to give a byte string.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["hex"], "properties": { "hex": { "$ref": "#/$defs/hex" } } },
+        { "type": "object", "additionalProperties": false, "required": ["blob"], "properties": { "blob": { "type": "string" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repeat"],
+          "properties": {
+            "repeat": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["byte", "count"],
+              "properties": {
+                "byte": { "type": "string", "pattern": "^[0-9a-f]{2}$" },
+                "count": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        {
+          "description": "Concatenation, for example a prefix added to a signature.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["concat"],
+          "properties": { "concat": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/bytes" } } }
+        }
+      ]
+    },
+    "span_input": {
+      "description": "A span argument. Placed form: only `data`; the runner chooses the address. Explicit form: `ptr`, with `len` or `data`; the runner must pass exactly these values.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "data": { "$ref": "#/$defs/bytes" },
+        "ptr": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "len": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      },
+      "anyOf": [
+        { "required": ["data"] },
+        { "required": ["ptr", "len"] }
+      ],
+      "dependentRequired": { "len": ["ptr"] }
+    },
+    "scalar_input": {
+      "description": "A scalar argument. i64 values outside the JSON-safe range are decimal strings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "oneOf": [{ "type": "integer" }, { "type": "string", "pattern": "^-?[0-9]+$" }] }
+      }
+    },
+    "expect": {
+      "description": "Exactly one outcome.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["return"],
+          "properties": {
+            "return": { "oneOf": [{ "type": "integer" }, { "type": "string", "pattern": "^-?[0-9]+$" }] },
+            "outputs": {
+              "description": "Bytes each out_span must hold after the call, by argument name.",
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/hex" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trap"],
+          "properties": {
+            "trap": {
+              "description": "access_violation: a span reaches outside linear memory, or there is no memory. aliasing: two non-empty spans the function forbids to overlap do overlap. other: any other failure that aborts the transaction; `note` is required.",
+              "enum": ["access_violation", "aliasing", "other"]
+            },
+            "note": { "type": "string" }
+          },
+          "if": { "properties": { "trap": { "const": "other" } } },
+          "then": { "required": ["note"] }
+        }
+      ]
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "inputs", "expect", "source"],
+      "properties": {
+        "id": {
+          "description": "Unique in the file and stable across revisions.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_./-]*$"
+        },
+        "description": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "memory": { "$ref": "#/$defs/memory" },
+        "inputs": {
+          "description": "One entry per argument, keyed by argument name.",
+          "type": "object",
+          "additionalProperties": { "oneOf": [{ "$ref": "#/$defs/span_input" }, { "$ref": "#/$defs/scalar_input" }] }
+        },
+        "expect": { "$ref": "#/$defs/expect" },
+        "source": {
+          "description": "Key of an entry in `sources`.",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

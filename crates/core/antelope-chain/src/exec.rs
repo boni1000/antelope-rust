@@ -601,6 +601,11 @@ struct PreparedCache {
     compile_us_total: u64,
     exec_calls: u64,
     exec_us_total: u64,
+    /// Modules prepared on the Winch baseline because the optimizing compiler was
+    /// unavailable or failed.
+    winch_fallbacks: u64,
+    /// Why the most recent such module fell back.
+    last_winch_fallback: Option<String>,
 }
 
 impl PreparedCache {
@@ -637,6 +642,8 @@ impl PreparedCache {
             compile_us_total: 0,
             exec_calls: 0,
             exec_us_total: 0,
+            winch_fallbacks: 0,
+            last_winch_fallback: None,
         })
     }
 
@@ -839,6 +846,10 @@ impl PreparedCache {
                                 self.tier.as_str()
                             ),
                         })?;
+                if prepared.fell_back_to_winch() {
+                    self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
+                    self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
+                }
                 self.misses = self.misses.saturating_add(1);
                 self.compile_us_total = self
                     .compile_us_total
@@ -3016,6 +3027,21 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub fn wasm_cache_stats(&self) -> WasmCacheStats {
         self.wasm_cache.stats()
+    }
+
+    /// Returns how many contract modules were prepared on the Winch baseline because the
+    /// out-of-process Cranelift compiler was unavailable or failed, and the latest reason.
+    ///
+    /// The fallback is silent by design: both engines produce the same results. A caller
+    /// that must know the optimizing tier really ran (a test comparing tiers, an operator
+    /// checking a deployment) reads this instead of the configured [`ExecutionTier`].
+    /// Always `(0, None)` on tiers that never use Cranelift.
+    #[must_use]
+    pub fn winch_fallbacks(&self) -> (u64, Option<&str>) {
+        (
+            self.wasm_cache.winch_fallbacks,
+            self.wasm_cache.last_winch_fallback.as_deref(),
+        )
     }
 
     /// Configures the maximum number of prepared WASM contract modules retained in the bounded
