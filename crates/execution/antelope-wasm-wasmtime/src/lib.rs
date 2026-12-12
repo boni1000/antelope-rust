@@ -29,6 +29,7 @@ mod softfloat_host;
 mod stack_probe;
 mod tiered;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
@@ -99,6 +100,35 @@ pub const CRANELIFT_ENGINE_ID: &str = "wasmtime-cranelift-oop-51+";
 pub const TIERED_ENGINE_ID: &str = "wasmtime-tiered-51+";
 
 const MAX_CACHED_INSTANCES_PER_MODULE: usize = 4;
+
+thread_local! {
+    /// Active nesting depth of `WasmtimeEngine::execute` on the current thread (`0` = top-level
+    /// action frame, `> 0` = nested frame invoked from inside a host call).
+    static WASMTIME_EXEC_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct ExecDepthGuard {
+    depth: u32,
+}
+
+impl ExecDepthGuard {
+    #[inline]
+    fn enter() -> Self {
+        let depth = WASMTIME_EXEC_DEPTH.with(|d| {
+            let cur = d.get();
+            d.set(cur.saturating_add(1));
+            cur
+        });
+        Self { depth }
+    }
+}
+
+impl Drop for ExecDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        WASMTIME_EXEC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 /// Configuration errors raised when a [`WasmtimeEngineConfig`] violates a required
 /// Wasmtime/Winch safety or determinism invariant.
@@ -1115,6 +1145,7 @@ pub struct WasmtimeEngine {
     strict_thread_stack_check: bool,
     stack_fallback_count: Arc<AtomicU64>,
     pool_fallback_count: Arc<AtomicU64>,
+    last_pool_fallback_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for WasmtimeEngine {
@@ -1229,6 +1260,7 @@ impl WasmtimeEngine {
             strict_thread_stack_check: false,
             stack_fallback_count: Arc::new(AtomicU64::new(0)),
             pool_fallback_count: Arc::new(AtomicU64::new(0)),
+            last_pool_fallback_reason: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1300,12 +1332,22 @@ impl WasmtimeEngine {
         self.stack_fallback_count.load(Ordering::Acquire)
     }
 
-    /// Returns the cumulative number of `execute()` invocations routed to a fresh heap-backed
-    /// `wasmi` fallback instance because all Wasmtime pooling allocator slots were actively held
-    /// by outer execution frames (sync_call invariant B6).
+    /// Returns the cumulative number of nested `execute()` invocations (`depth > 0`) routed to
+    /// a fresh heap-backed `wasmi` fallback instance because all Wasmtime pooling allocator slots
+    /// were actively held by outer execution frames (sync_call invariant B6).
     #[must_use]
     pub fn pool_fallback_count(&self) -> u64 {
         self.pool_fallback_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the diagnostic reason recorded for the most recent nested pool-exhaustion
+    /// fallback, if any.
+    #[must_use]
+    pub fn last_pool_fallback_reason(&self) -> Option<String> {
+        self.last_pool_fallback_reason
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// Verifies that the calling OS thread currently has enough remaining stack space for
@@ -1811,6 +1853,7 @@ impl WasmEngine for WasmtimeEngine {
         invocation: &ApplyInvocation,
         host: &mut dyn HostContext,
     ) -> Result<ExecutionOutcome, EngineError> {
+        let exec_depth = ExecDepthGuard::enter();
         if let Err(trap) = host.check_deadline() {
             return Ok(ExecutionOutcome::Trapped(trap));
         }
@@ -1909,7 +1952,7 @@ impl WasmEngine for WasmtimeEngine {
                     )? {
                         InstantiateOutcome::Ready(fresh) => break fresh,
                         InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
-                        InstantiateOutcome::PoolExhausted(_reason) => {
+                        InstantiateOutcome::PoolExhausted(reason) => {
                             // Evict idle cached instances from other modules sharing this
                             // engine's pooling allocator and retry first.
                             if attempt < max_evict_attempts
@@ -1918,10 +1961,31 @@ impl WasmEngine for WasmtimeEngine {
                                 attempt += 1;
                                 continue;
                             }
-                            // All pool slots are actively held (e.g. deep nested frames on a lean
-                            // Winch pool). Fall back deterministically to a fresh heap-backed
-                            // `wasmi` instance rather than failing the transaction (B6).
+                            // Preserve exact `main` behavior on top-level (`depth == 0`) execution:
+                            // pool exhaustion at frame 0 remains an `InstantiationFailed` error.
+                            if exec_depth.depth == 0 {
+                                return Err(EngineError::InstantiationFailed { reason });
+                            }
+                            // In Lockstep mode, never silently fall back to `wasmi` and count it
+                            // as a verified compiled-vs-interpreter match.
+                            if crate::lockstep::in_lockstep() {
+                                return Err(EngineError::LockstepDivergence {
+                                    primary: "wasmi".to_owned(),
+                                    secondary: self.engine_id().to_owned(),
+                                    detail: format!(
+                                        "nested lockstep frame (depth={}) hit pooling allocator exhaustion ({reason}); refusing to count wasmi fallback as compiled verification",
+                                        exec_depth.depth
+                                    ),
+                                });
+                            }
+                            // All pool slots are actively held by outer frames (e.g. deep nested
+                            // frames on a lean Winch pool). Fall back deterministically to a fresh
+                            // heap-backed `wasmi` instance rather than failing the transaction (B6).
                             self.pool_fallback_count.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut slot) = self.last_pool_fallback_reason.lock() {
+                                *slot =
+                                    Some(format!("nested depth {}: {reason}", exec_depth.depth));
+                            }
                             let wasmi_mod =
                                 module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
                             return self.wasmi_fallback.execute(wasmi_mod, invocation, host);
@@ -4381,10 +4445,21 @@ mod tests {
                     .expect("root execute");
                 assert_eq!(outcome, ExecutionOutcome::Completed);
                 assert_eq!(host.visited, (0..=16).collect::<Vec<u64>>());
-                assert!(
-                    engine.pool_fallback_count() > 0,
-                    "nesting 17 frames on a 4-slot lean Winch pool must exercise pool_fallback_count (stack_fallback_count={})",
+                assert_eq!(
                     engine.stack_fallback_count(),
+                    0,
+                    "32 MiB/16 MiB execution thread must not trigger stack fallback"
+                );
+                assert_eq!(
+                    engine.pool_fallback_count(),
+                    (17 - LEAN_WINCH_POOL_SLOTS) as u64,
+                    "frames 0..4 occupy the 4 lean Winch pool slots; frames 4..=16 (13 frames) must hit nested pool fallback"
+                );
+                assert!(
+                    engine
+                        .last_pool_fallback_reason()
+                        .is_some_and(|r| r.contains("nested depth")),
+                    "pool fallback reason must be recorded"
                 );
             })
             .expect("spawn test thread");

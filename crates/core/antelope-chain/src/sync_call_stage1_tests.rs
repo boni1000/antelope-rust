@@ -567,8 +567,27 @@ fn run_root_with_nested_host(
     (outcome, outputs, nested_calls)
 }
 
+fn run_on_exec_thread<F: FnOnce() + Send + 'static>(name: &str, f: F) {
+    let stack_bytes = DEFAULT_EXECUTION_THREAD_STACK_BYTES.max(
+        required_execution_thread_stack_bytes(&WasmConfig::SPRING_DEFAULT),
+    );
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(stack_bytes)
+        .spawn(f)
+        .expect("spawn 32 MiB execution test thread")
+        .join()
+        .expect("execution test thread panicked");
+}
+
 #[test]
 fn stage1_nested_run_reads_and_writes_state_and_no_pending_limits_borrow_hazard() {
+    run_on_exec_thread("stage1-nested-rw", || {
+        stage1_nested_run_reads_and_writes_state_inner();
+    });
+}
+
+fn stage1_nested_run_reads_and_writes_state_inner() {
     let (mut state, wasm_cfg) = setup_test_state();
     let alice = well_known_name("alice");
     let bob = well_known_name("bob");
@@ -659,6 +678,12 @@ fn stage1_nested_run_reads_and_writes_state_and_no_pending_limits_borrow_hazard(
     );
 
     assert_eq!(outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        wasm_cache.stats().stack_fallbacks,
+        0,
+        "Winch nested R/W must execute natively without stack fallback"
+    );
+    assert_eq!(wasm_cache.stats().pool_fallbacks, 0);
     assert_eq!(nested_calls, vec![(1, alice, bob, false)]);
     // Both alice and bob rows are committed in state and both RAM deltas merged.
     assert!(
@@ -677,6 +702,12 @@ fn stage1_nested_run_reads_and_writes_state_and_no_pending_limits_borrow_hazard(
 
 #[test]
 fn stage1_rolled_back_nested_run_restores_state_pending_limits_and_preserves_console() {
+    run_on_exec_thread("stage1-nested-rollback", || {
+        stage1_rolled_back_nested_run_inner();
+    });
+}
+
+fn stage1_rolled_back_nested_run_inner() {
     let (mut state, wasm_cfg) = setup_test_state();
     let alice = well_known_name("alice");
     let bob = well_known_name("bob");
@@ -746,7 +777,12 @@ fn stage1_rolled_back_nested_run_restores_state_pending_limits_and_preserves_con
     );
 
     assert_eq!(outcome, ExecutionOutcome::Completed);
-    // Alice's row and pending limits survived; Bob's were rolled back completely.
+    assert_eq!(
+        wasm_cache.stats().stack_fallbacks,
+        0,
+        "Winch nested rollback must execute natively without stack fallback"
+    );
+    assert_eq!(wasm_cache.stats().pool_fallbacks, 0);
     assert!(
         state
             .kv_exists(alice.as_u64(), alice.as_u64(), table, 1)
@@ -824,17 +860,25 @@ fn stage1_nested_frame_enforces_action_scope_isolation_by_construction() {
         &mut tx_pending,
         false,
     );
-    assert!(
-        matches!(
-            outcome,
-            ExecutionOutcome::Trapped(TrapKind::HostAbort { .. })
-        ),
-        "require_auth inside nested frame must trap (A1), got {outcome:?}"
-    );
+    match outcome {
+        ExecutionOutcome::Trapped(TrapKind::HostAbort { message }) => {
+            assert!(
+                message.contains("require_auth is not allowed inside a sync call frame"),
+                "expected specific action-scope isolation error, got: {message}"
+            );
+        }
+        other => panic!("require_auth inside nested frame must trap (A1), got {other:?}"),
+    }
 }
 
 #[test]
 fn stage1_two_frames_of_same_contract_run_at_once_and_pinned_module_survives_eviction() {
+    run_on_exec_thread("stage1-reentry-eviction", || {
+        stage1_two_frames_and_eviction_inner();
+    });
+}
+
+fn stage1_two_frames_and_eviction_inner() {
     let (mut state, wasm_cfg) = setup_test_state();
     let alice = well_known_name("alice");
     let bob = well_known_name("bob");
@@ -909,6 +953,12 @@ fn stage1_two_frames_of_same_contract_run_at_once_and_pinned_module_survives_evi
 
     assert_eq!(outcome, ExecutionOutcome::Completed);
     assert_eq!(
+        wasm_cache.stats().stack_fallbacks,
+        0,
+        "Winch re-entry + eviction must execute natively without stack fallback"
+    );
+    assert_eq!(wasm_cache.stats().pool_fallbacks, 0);
+    assert_eq!(
         nested_calls,
         vec![(1, alice, alice, true), (1, alice, bob, true)]
     );
@@ -926,67 +976,97 @@ fn stage1_two_frames_of_same_contract_run_at_once_and_pinned_module_survives_evi
 
 #[test]
 fn stage1_hard_max_depth_16_runs_on_every_execution_tier() {
-    let alice = well_known_name("alice");
+    run_on_exec_thread("stage1-depth16-all-tiers", || {
+        let alice = well_known_name("alice");
 
-    // Recursively nests `alice -> alice -> ...` up to depth 16 (17 simultaneous frames),
-    // verifying linear-memory isolation at every depth (B2).
-    let wat = format!(
-        r#"
-        (module
-          (import "env" "get_code_hash" (func $nested_call (param i64 i32 i32 i32) (result i32)))
-          (memory (export "memory") 1)
-          (func (export "apply") (param $r i64) (param $c i64) (param $depth i64)
-            (i64.store (i32.const 0) (i64.add (local.get $depth) (i64.const 1000)))
-            (if (i64.lt_u (local.get $depth) (i64.const {max_depth}))
-              (then
-                (if (i32.ne (call $nested_call (i64.const {alice_raw}) (i32.const {magic_ro}) (i32.const 0) (i32.const 0)) (i32.const 0))
+        // Recursively nests `alice -> alice -> ...` up to depth 16 (17 simultaneous frames),
+        // verifying linear-memory isolation at every depth (B2).
+        let wat = format!(
+            r#"
+            (module
+              (import "env" "get_code_hash" (func $nested_call (param i64 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "apply") (param $r i64) (param $c i64) (param $depth i64)
+                (i64.store (i32.const 0) (i64.add (local.get $depth) (i64.const 1000)))
+                (if (i64.lt_u (local.get $depth) (i64.const {max_depth}))
+                  (then
+                    (if (i32.ne (call $nested_call (i64.const {alice_raw}) (i32.const {magic_ro}) (i32.const 0) (i32.const 0)) (i32.const 0))
+                      (then (unreachable))
+                    )
+                  )
+                )
+                (if (i64.ne (i64.load (i32.const 0)) (i64.add (local.get $depth) (i64.const 1000)))
                   (then (unreachable))
                 )
               )
             )
-            (if (i64.ne (i64.load (i32.const 0)) (i64.add (local.get $depth) (i64.const 1000)))
-              (then (unreachable))
-            )
-          )
-        )
-        "#,
-        max_depth = TEST_MAX_DEPTH,
-        alice_raw = alice.as_u64() as i64,
-        magic_ro = (TEST_NESTED_CALL_MAGIC | TEST_FLAG_READ_ONLY) as i32,
-    );
+            "#,
+            max_depth = TEST_MAX_DEPTH,
+            alice_raw = alice.as_u64() as i64,
+            magic_ro = (TEST_NESTED_CALL_MAGIC | TEST_FLAG_READ_ONLY) as i32,
+        );
 
-    let expected_calls: Vec<NestedCallRecord> = (1..=TEST_MAX_DEPTH)
-        .map(|d| (d, alice, alice, true))
-        .collect();
+        let expected_calls: Vec<NestedCallRecord> = (1..=TEST_MAX_DEPTH)
+            .map(|d| (d, alice, alice, true))
+            .collect();
 
-    for tier in [
-        ExecutionTier::Wasmi,
-        ExecutionTier::Winch,
-        ExecutionTier::Cranelift,
-        ExecutionTier::Tiered,
-        ExecutionTier::Lockstep,
-    ] {
-        let (mut state, wasm_cfg) = setup_test_state();
-        deploy_contract(&mut state, alice, false, &wat);
-        let mut wasm_cache = PreparedCache::new(tier, &wasm_cfg, None).expect("cache");
-        let mut tx_pending = BTreeMap::new();
-        let (outcome, _, nested_calls) = run_root_with_nested_host(
-            &mut state,
-            &mut wasm_cache,
-            &wasm_cfg,
-            alice,
-            false,
-            &mut tx_pending,
-            false,
-        );
-        assert_eq!(
-            outcome,
-            ExecutionOutcome::Completed,
-            "hard max depth {TEST_MAX_DEPTH} must complete cleanly on tier {tier}"
-        );
-        assert_eq!(
-            nested_calls, expected_calls,
-            "depth sequence mismatch on tier {tier}"
-        );
-    }
+        for tier in [
+            ExecutionTier::Wasmi,
+            ExecutionTier::Winch,
+            ExecutionTier::Cranelift,
+            ExecutionTier::Tiered,
+            ExecutionTier::Lockstep,
+        ] {
+            let (mut state, wasm_cfg) = setup_test_state();
+            deploy_contract(&mut state, alice, false, &wat);
+            let mut wasm_cache = PreparedCache::new(tier, &wasm_cfg, None).expect("cache");
+            let mut tx_pending = BTreeMap::new();
+            let (outcome, _, nested_calls) = run_root_with_nested_host(
+                &mut state,
+                &mut wasm_cache,
+                &wasm_cfg,
+                alice,
+                false,
+                &mut tx_pending,
+                false,
+            );
+            let stats = wasm_cache.stats();
+            eprintln!(
+                "[stage1_depth16] tier={tier} stack_fallbacks={} pool_fallbacks={}",
+                stats.stack_fallbacks, stats.pool_fallbacks
+            );
+            assert_eq!(
+                outcome,
+                ExecutionOutcome::Completed,
+                "hard max depth {TEST_MAX_DEPTH} must complete cleanly on tier {tier}"
+            );
+            assert_eq!(
+                nested_calls, expected_calls,
+                "depth sequence mismatch on tier {tier}"
+            );
+            assert_eq!(
+                stats.stack_fallbacks, 0,
+                "32 MiB execution thread must run all frames natively without stack fallback on tier {tier}"
+            );
+            match tier {
+                ExecutionTier::Wasmi | ExecutionTier::Winch | ExecutionTier::Lockstep => {
+                    // Winch and Lockstep use the 32-slot primary pool, fitting all 17 frames
+                    // (depth 0..=16) natively with zero pool fallbacks.
+                    assert_eq!(
+                        stats.pool_fallbacks, 0,
+                        "tier {tier} must fit all 17 frames in its 32-slot pool with 0 pool fallbacks"
+                    );
+                }
+                ExecutionTier::Cranelift | ExecutionTier::Tiered => {
+                    // On Cranelift's 32-slot pool -> 0 pool fallbacks; on cold lean 4-slot
+                    // Winch pool -> frames 4..=16 (13 frames) cleanly take nested pool fallback.
+                    assert!(
+                        stats.pool_fallbacks == 0 || stats.pool_fallbacks == 13,
+                        "tier {tier} expected 0 (Cranelift 32-slot pool) or 13 (lean 4-slot Winch pool) pool fallbacks, got {}",
+                        stats.pool_fallbacks
+                    );
+                }
+            }
+        }
+    });
 }

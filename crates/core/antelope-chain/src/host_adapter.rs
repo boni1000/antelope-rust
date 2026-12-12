@@ -686,10 +686,22 @@ pub enum FrameOutcome {
 ///
 /// For read-only frames and frame 0 without negative-grow risk, [`Self::none`] is a zero-cost
 /// no-op (zero undo sessions, zero clones, zero heap allocations).
+#[must_use = "FrameSavepoint must be explicitly committed or rolled back"]
 pub(crate) struct FrameSavepoint {
     active: bool,
     saved_tx_pending: Option<BTreeMap<u64, ResourceLimitsRow>>,
     saved_iter_caches: Option<Box<ActionIteratorCaches>>,
+}
+
+impl Drop for FrameSavepoint {
+    fn drop(&mut self) {
+        if self.active && !std::thread::panicking() {
+            debug_assert!(
+                !self.active,
+                "FrameSavepoint dropped while still armed; must call commit() or rollback()"
+            );
+        }
+    }
 }
 
 impl FrameSavepoint {
@@ -720,7 +732,6 @@ impl FrameSavepoint {
 
     /// Returns `true` iff this savepoint opened an undo session.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) const fn is_active(&self) -> bool {
         self.active
     }
@@ -737,8 +748,8 @@ impl FrameSavepoint {
         Ok(())
     }
 
-    /// Rolls back the frame's undo session and restores snapshotted pending resource limits
-    /// and (if snapshotted) iterator caches.
+    /// Rolls back the frame's undo session and always restores snapshotted pending resource
+    /// limits and (if snapshotted) iterator caches even if `undo_session` returns an error.
     ///
     /// Callers with a block-level cache (`BlockExecEnv`) must also invalidate block-level
     /// derived caches on rollback (Appendix A.6 item 3).
@@ -750,13 +761,14 @@ impl FrameSavepoint {
     ) -> Result<(), StateError> {
         if self.active {
             self.active = false;
-            state.undo_session()?;
+            let undo_res = state.undo_session();
             if let (Some(dst), Some(prev)) = (tx_pending_limits, self.saved_tx_pending.take()) {
                 *dst = prev;
             }
             if let (Some(dst), Some(prev)) = (iter_caches, self.saved_iter_caches.take()) {
                 *dst = *prev;
             }
+            undo_res?;
         }
         Ok(())
     }

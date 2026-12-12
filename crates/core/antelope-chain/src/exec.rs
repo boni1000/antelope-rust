@@ -379,6 +379,12 @@ pub struct WasmCacheStats {
     pub exec_calls: u64,
     /// Cumulative microseconds spent inside WASM `execute`.
     pub exec_us_total: u64,
+    /// Cumulative executions routed to `wasmi` fallback due to insufficient OS thread stack.
+    #[serde(default)]
+    pub stack_fallbacks: u64,
+    /// Cumulative nested executions routed to `wasmi` fallback due to pooling allocator exhaustion.
+    #[serde(default)]
+    pub pool_fallbacks: u64,
 }
 
 /// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`]
@@ -746,10 +752,22 @@ impl PreparedCache {
     }
 
     fn stats(&self) -> WasmCacheStats {
-        let cached_modules = match &self.backend {
-            EngineBackend::Wasmi { modules, .. } => modules.len(),
-            EngineBackend::Wasmtime { modules, .. } => modules.len(),
-            EngineBackend::Lockstep { modules, .. } => modules.len(),
+        let (cached_modules, stack_fallbacks, pool_fallbacks) = match &self.backend {
+            EngineBackend::Wasmi { modules, .. } => (modules.len(), 0, 0),
+            EngineBackend::Wasmtime {
+                engine, modules, ..
+            } => (
+                modules.len(),
+                engine.stack_fallback_count(),
+                engine.pool_fallback_count(),
+            ),
+            EngineBackend::Lockstep {
+                engine, modules, ..
+            } => (
+                modules.len(),
+                engine.winch().stack_fallback_count(),
+                engine.winch().pool_fallback_count(),
+            ),
         };
         WasmCacheStats {
             cached_modules,
@@ -758,6 +776,8 @@ impl PreparedCache {
             compile_us_total: self.compile_us_total,
             exec_calls: self.exec_calls,
             exec_us_total: self.exec_us_total,
+            stack_fallbacks,
+            pool_fallbacks,
         }
     }
 
@@ -6910,8 +6930,9 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         cur_receiver,
         act.account,
         act.name,
-    )?;
+    );
     wasm_cache.record_exec_stats(e_t0.elapsed().as_micros() as u64);
+    let res = res?;
     let out = runtime.into_backend().into_outputs();
     Ok((res, out))
 }
