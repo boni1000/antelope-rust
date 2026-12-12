@@ -47,8 +47,9 @@ pub use features::{
     alcor_mldsa_verify_feature_digest,
 };
 pub use host_adapter::{
-    ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, MAX_FINALIZER_DESCRIPTION_SIZE,
-    MAX_FINALIZERS, ScheduledHostEvent, state_wasm_config_to_frontend,
+    ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, FrameOutcome, FrameOutputs,
+    MAX_FINALIZER_DESCRIPTION_SIZE, MAX_FINALIZERS, ScheduledHostEvent,
+    state_wasm_config_to_frontend,
 };
 pub use native::{
     NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,

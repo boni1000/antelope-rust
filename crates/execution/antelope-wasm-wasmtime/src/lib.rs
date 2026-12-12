@@ -1114,6 +1114,7 @@ pub struct WasmtimeEngine {
     cache_dir: Option<PathBuf>,
     strict_thread_stack_check: bool,
     stack_fallback_count: Arc<AtomicU64>,
+    pool_fallback_count: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for WasmtimeEngine {
@@ -1227,6 +1228,7 @@ impl WasmtimeEngine {
             cache_dir: None,
             strict_thread_stack_check: false,
             stack_fallback_count: Arc::new(AtomicU64::new(0)),
+            pool_fallback_count: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1296,6 +1298,14 @@ impl WasmtimeEngine {
     #[must_use]
     pub fn stack_fallback_count(&self) -> u64 {
         self.stack_fallback_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of `execute()` invocations routed to a fresh heap-backed
+    /// `wasmi` fallback instance because all Wasmtime pooling allocator slots were actively held
+    /// by outer execution frames (sync_call invariant B6).
+    #[must_use]
+    pub fn pool_fallback_count(&self) -> u64 {
+        self.pool_fallback_count.load(Ordering::Acquire)
     }
 
     /// Verifies that the calling OS thread currently has enough remaining stack space for
@@ -1899,16 +1909,22 @@ impl WasmEngine for WasmtimeEngine {
                     )? {
                         InstantiateOutcome::Ready(fresh) => break fresh,
                         InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
-                        InstantiateOutcome::PoolExhausted(reason) => {
+                        InstantiateOutcome::PoolExhausted(_reason) => {
                             // Evict idle cached instances from other modules sharing this
-                            // engine's pooling allocator and retry before reporting error.
+                            // engine's pooling allocator and retry first.
                             if attempt < max_evict_attempts
                                 && active.pool_registry.evict_up_to(4) > 0
                             {
                                 attempt += 1;
                                 continue;
                             }
-                            return Err(EngineError::InstantiationFailed { reason });
+                            // All pool slots are actively held (e.g. deep nested frames on a lean
+                            // Winch pool). Fall back deterministically to a fresh heap-backed
+                            // `wasmi` instance rather than failing the transaction (B6).
+                            self.pool_fallback_count.fetch_add(1, Ordering::Relaxed);
+                            let wasmi_mod =
+                                module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
+                            return self.wasmi_fallback.execute(wasmi_mod, invocation, host);
                         }
                     }
                 }
@@ -4219,5 +4235,159 @@ mod tests {
             0,
             "failed promotion must not be orphaned in pending_winch_promotions"
         );
+    }
+
+    #[test]
+    fn nested_execution_pool_exhaustion_falls_back_cleanly_to_depth_16() {
+        // Run on an adequately sized execution thread so frames 0..4 enter Winch natively
+        // (occupying all 4 `LEAN_WINCH_POOL_SLOTS`) and frame 5+ hits `PoolExhausted`,
+        // verifying deterministic fallback to `wasmi_fallback` (B6) + isolated memory (B2).
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let stack_bytes = WinchConfig::required_os_thread_stack_bytes(&cfg).max(16 * 1024 * 1024);
+        let handle = std::thread::Builder::new()
+            .name("nested-pool-exhaustion-test".to_owned())
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let engine = WasmtimeEngine::tiered(&cfg)
+                    .expect("tiered engine")
+                    .with_compiler_bin(PathBuf::from("nonexistent-cranelift-compiler-bin-for-test"));
+                assert_eq!(engine.winch_pooling.total_slots, LEAN_WINCH_POOL_SLOTS);
+
+                let mut module = EncModule::new();
+                let mut types = TypeSection::new();
+                types.ty().function([EncValType::I64], []); // 0: env.printi
+                types
+                    .ty()
+                    .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+                module.section(&types);
+
+                let mut imports = ImportSection::new();
+                imports.import("env", "printi", EntityType::Function(0));
+                module.section(&imports);
+
+                let mut funcs = FunctionSection::new();
+                funcs.function(1);
+                module.section(&funcs);
+
+                let mut mems = MemorySection::new();
+                mems.memory(MemoryType {
+                    minimum: 1,
+                    maximum: Some(4),
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                });
+                module.section(&mems);
+
+                let mut exports = ExportSection::new();
+                exports.export("memory", ExportKind::Memory, 0);
+                exports.export("apply", ExportKind::Func, 1);
+                module.section(&exports);
+
+                let mut code = CodeSection::new();
+                let mut func = Function::new([]);
+                // mem[0] = $a (depth)
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+                // env.printi($a) -> host nests to depth 16
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::Call(0));
+                // if mem[0] != $a { unreachable }
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::I64Load(mem_arg(0, 3)));
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::I64Ne);
+                func.instruction(&Instruction::If(BlockType::Empty));
+                func.instruction(&Instruction::Unreachable);
+                func.instruction(&Instruction::End);
+                func.instruction(&Instruction::End);
+                code.function(&func);
+                module.section(&code);
+                let wasm = module.finish();
+                let rewritten = antelope_wasm_frontend::WasmFrontend::for_in_module_softfloat()
+                    .validate_and_rewrite(
+                        antelope_crypto::sha256(&wasm),
+                        &wasm,
+                        antelope_wasm_frontend::ValidationMode::Apply,
+                        &cfg,
+                        &["printi"],
+                    )
+                    .expect("rewrite");
+                let prepared = engine.prepare(&rewritten).expect("prepare");
+
+                struct NestedDepthHost<'a> {
+                    engine: &'a WasmtimeEngine,
+                    module: &'a WasmtimePreparedModule,
+                    max_depth: u64,
+                    visited: Vec<u64>,
+                    cfg: WasmConfig,
+                }
+
+                impl HostContext for NestedDepthHost<'_> {
+                    fn receiver(&self) -> Name {
+                        Name::EMPTY
+                    }
+
+                    fn check_deadline(&self) -> Result<(), TrapKind> {
+                        Ok(())
+                    }
+
+                    fn call_host(
+                        &mut self,
+                        symbol: &str,
+                        args: &[u64],
+                        _linear_memory: &mut [u8],
+                    ) -> Result<Option<u64>, TrapKind> {
+                        assert_eq!(symbol, "printi");
+                        let depth = args[0];
+                        self.visited.push(depth);
+                        if depth < self.max_depth {
+                            let next_inv = ApplyInvocation {
+                                receiver: Name::EMPTY,
+                                code: Name::EMPTY,
+                                action: Name::from_raw(depth + 1),
+                                max_pages: self.cfg.max_pages,
+                                max_call_depth: self.cfg.max_call_depth,
+                                deadline_us: 5_000_000,
+                            };
+                            let outcome = self
+                                .engine
+                                .execute(self.module, &next_inv, self)
+                                .expect("nested execute must not fail on pool exhaustion");
+                            assert_eq!(outcome, ExecutionOutcome::Completed);
+                        }
+                        Ok(None)
+                    }
+                }
+
+                let mut host = NestedDepthHost {
+                    engine: &engine,
+                    module: &prepared,
+                    max_depth: 16,
+                    visited: Vec::new(),
+                    cfg,
+                };
+                let inv = ApplyInvocation {
+                    receiver: Name::EMPTY,
+                    code: Name::EMPTY,
+                    action: Name::from_raw(0),
+                    max_pages: cfg.max_pages,
+                    max_call_depth: cfg.max_call_depth,
+                    deadline_us: 5_000_000,
+                };
+                let outcome = engine
+                    .execute(&prepared, &inv, &mut host)
+                    .expect("root execute");
+                assert_eq!(outcome, ExecutionOutcome::Completed);
+                assert_eq!(host.visited, (0..=16).collect::<Vec<u64>>());
+                assert!(
+                    engine.pool_fallback_count() > 0,
+                    "nesting 17 frames on a 4-slot lean Winch pool must exercise pool_fallback_count (stack_fallback_count={})",
+                    engine.stack_fallback_count(),
+                );
+            })
+            .expect("spawn test thread");
+        handle.join().expect("nested pool exhaustion test thread");
     }
 }

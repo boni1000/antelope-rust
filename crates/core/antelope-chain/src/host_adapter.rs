@@ -359,6 +359,12 @@ impl InlineTableCache {
             self.len -= 1;
         }
     }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next_evict = 0;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -443,6 +449,12 @@ impl InlineSecKeyCache {
             }
         }
     }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next_evict = 0;
+    }
 }
 
 #[inline]
@@ -508,65 +520,256 @@ pub enum ScheduledHostEvent {
     Inline(Action),
 }
 
-/// Per-action execution context implementing [`HostBackend`] over live [`ChainState`].
-pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
-    state: &'a mut ChainState<B>,
-    caches: CacheBacking<'a>,
-    features: &'a FeatureSet,
-    timing: TimingSpec,
-    active_producers: &'a [ProducerAuthority],
-    last_proposed_producers: &'a [ProducerAuthority],
-    next_proposer_version: u32,
+/// Short-lived reader for block-scoped pending `set_resource_limits` overrides.
+///
+/// Using [`Self::Cell`] avoids holding a `RefCell::borrow()` guard across WASM execution
+/// (sync_call section 7, item 2).
+#[derive(Clone, Copy)]
+pub(crate) enum BlockPendingLimits<'a> {
+    None,
+    Map(&'a BTreeMap<u64, ResourceLimitsRow>),
+    Cell(&'a RefCell<BTreeMap<u64, ResourceLimitsRow>>),
+}
+
+impl BlockPendingLimits<'_> {
+    #[inline]
+    fn get(&self, owner: u64) -> Option<ResourceLimitsRow> {
+        match self {
+            Self::None => None,
+            Self::Map(m) => m.get(&owner).copied(),
+            Self::Cell(c) => c.borrow().get(&owner).copied(),
+        }
+    }
+}
+
+/// Transaction-scoped immutable/shared execution context shared by frame 0 and every nested
+/// execution frame (sync_call Appendix A.3).
+#[derive(Clone, Copy)]
+pub(crate) struct TransactionHostContext<'a> {
+    pub(crate) features: &'a FeatureSet,
+    pub(crate) timing: TimingSpec,
+    pub(crate) active_producers: &'a [ProducerAuthority],
+    pub(crate) last_proposed_producers: &'a [ProducerAuthority],
+    pub(crate) next_proposer_version: u32,
     // Some(true) for legacy transition blocks in which proposals are ignored.
-    legacy_producer_proposals: Option<bool>,
-    receiver: Name,
-    act: &'a Action,
-    sender: Name,
-    context_free: bool,
-    privileged: bool,
-    read_only: bool,
-    block_num: u32,
-    pending_block_time_us: i64,
-    publication_time_us: i64,
-    trx: &'a Transaction,
-    enclosing_transaction_id: Option<Checksum256>,
-    context_free_data: &'a [Vec<u8>],
-    max_action_return_value_size: u32,
-    max_inline_action_size: u32,
-    max_authority_depth: u16,
-    max_transaction_delay_sec: u32,
-    contracts_console: bool,
-    is_speculative_block: bool,
-    execution_deadline: Option<std::time::Instant>,
-    cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
-    cached_num_supported_key_types: Option<u32>,
-    ed25519_verify_enabled: bool,
-    custom_intrinsics: &'a [String],
-    // Pending `set_resource_limits` overrides (deferred to `finish_block` totals, PRR-002):
-    tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
-    block_pending_limits: Option<&'a BTreeMap<u64, ResourceLimitsRow>>,
-    local_pending_limits: BTreeMap<u64, ResourceLimitsRow>,
-    // Mutable execution outputs drained after `apply()` completes:
-    return_value: Vec<u8>,
-    console: String,
-    already_notified: BTreeSet<Name>,
-    already_notified_slice: &'a [Name],
-    new_notified: Vec<Name>,
-    inline_actions: Vec<Action>,
-    cfa_inline_actions: Vec<Action>,
-    scheduled_events: Vec<ScheduledHostEvent>,
-    remaining_net: u64,
-    deferred_net_usage: u64,
-    rejected_deferred_net_usage: Option<u64>,
-    ram_deltas: RamDeltaList,
-    validate_ram_usage: BTreeSet<Name>,
-    proposed_schedule: Option<Vec<ProducerAuthority>>,
-    proposed_finalizers: Option<FinalizerPolicy>,
-    // Per-action zero-allocation DB hot-path caches (dropped before undo/notify/inline):
+    pub(crate) legacy_producer_proposals: Option<bool>,
+    pub(crate) block_num: u32,
+    pub(crate) pending_block_time_us: i64,
+    pub(crate) publication_time_us: i64,
+    pub(crate) trx: &'a Transaction,
+    pub(crate) enclosing_transaction_id: Option<Checksum256>,
+    pub(crate) context_free_data: &'a [Vec<u8>],
+    pub(crate) max_action_return_value_size: u32,
+    pub(crate) max_inline_action_size: u32,
+    pub(crate) max_authority_depth: u16,
+    pub(crate) max_transaction_delay_sec: u32,
+    pub(crate) contracts_console: bool,
+    pub(crate) is_speculative_block: bool,
+    pub(crate) execution_deadline: Option<std::time::Instant>,
+    pub(crate) cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(crate) cached_num_supported_key_types: Option<u32>,
+    pub(crate) ed25519_verify_enabled: bool,
+    pub(crate) custom_intrinsics: &'a [String],
+    pub(crate) remaining_net: u64,
+    pub(crate) auth_cache: Option<&'a BlockAuthCache>,
+    pub(crate) block_pending_limits: BlockPendingLimits<'a>,
+}
+
+/// Action-scoped execution state present ONLY on frame 0 (sync_call Appendix A.3).
+///
+/// Nested frames (`depth > 0`) hold `action: None`, enforcing invariants A1 and A5 by
+/// construction: a callee has no path to the enclosing action's authorizations, notification
+/// queues, context-free inline queue, deferred transaction NET, or action return value.
+pub(crate) struct ActionHostContext<'a> {
+    pub(crate) act: &'a Action,
+    pub(crate) context_free: bool,
+    pub(crate) already_notified: BTreeSet<Name>,
+    pub(crate) already_notified_slice: &'a [Name],
+    pub(crate) new_notified: Vec<Name>,
+    pub(crate) cfa_inline_actions: Vec<Action>,
+    pub(crate) scheduled_events: Vec<ScheduledHostEvent>,
+    pub(crate) deferred_net_usage: u64,
+    pub(crate) rejected_deferred_net_usage: Option<u64>,
+    pub(crate) return_value: Vec<u8>,
+}
+
+/// Per-WASM-instance execution frame state (sync_call Appendix A.3 & A.4).
+///
+/// Frame 0 represents the action receiver's run; each synchronous call pushes one nested frame
+/// (`depth > 0`) with its own identity, rights, owned call I/O buffers, local buffered effects,
+/// and per-run caches.
+pub(crate) struct ExecutionFrame<'a> {
+    // Identity:
+    pub(crate) receiver: Name,
+    pub(crate) sender: Name,
+    pub(crate) depth: u16,
+    // Rights:
+    pub(crate) read_only: bool,
+    pub(crate) privileged: bool,
+    #[allow(dead_code)] // Populated in Stage 4 (R2).
+    pub(crate) allow_reentry: bool,
+    #[allow(dead_code)] // Populated in Stage 3 (A8).
+    pub(crate) ram_allowance: u64,
+    // Owned call I/O buffers (never views into another frame's linear memory, section 7 item 8):
+    #[allow(dead_code)] // Exposed to host calls in Stage 2.
+    pub(crate) call_data: Vec<u8>,
+    pub(crate) call_return_value: Vec<u8>,
+    // Buffered effects local to this frame (merged into parent on commit, dropped on rollback):
+    pub(crate) console: String,
+    pub(crate) inline_actions: Vec<Action>,
+    pub(crate) ram_deltas: RamDeltaList,
+    pub(crate) validate_ram_usage: BTreeSet<Name>,
+    pub(crate) local_pending_limits: BTreeMap<u64, ResourceLimitsRow>,
+    pub(crate) proposed_schedule: Option<Vec<ProducerAuthority>>,
+    pub(crate) proposed_finalizers: Option<FinalizerPolicy>,
+    // Per-frame caches:
+    caches: CacheBacking<'a>,
     table_cache: InlineTableCache,
     last_kv_key: Option<KvRowKey>,
     sec_key_cache: InlineSecKeyCache,
-    auth_cache: Option<&'a BlockAuthCache>,
+}
+
+impl ExecutionFrame<'_> {
+    /// Clears the three small per-run inline caches after a read-write child frame commits (R6).
+    #[inline]
+    pub(crate) fn clear_small_caches(&mut self) {
+        self.table_cache.clear();
+        self.sec_key_cache.clear();
+        self.last_kv_key = None;
+    }
+}
+
+/// Buffered outputs drained from a single [`ExecutionFrame`] when it finishes.
+#[derive(Debug, Default)]
+pub struct FrameOutputs {
+    /// Owned return value buffer produced by a callee frame.
+    pub call_return_value: Vec<u8>,
+    /// Captured contract console output.
+    pub console: String,
+    /// Queued inline actions in exact call order (A9).
+    pub inline_actions: Vec<Action>,
+    /// Signed RAM deltas emitted by DB mutations in this frame.
+    pub ram_deltas: RamDeltaList,
+    /// Accounts whose RAM quota must be verified at transaction finalize.
+    pub validate_ram_usage: BTreeSet<Name>,
+    /// Local pending `set_resource_limits` updates (when not writing directly to `tx_pending_limits`).
+    pub local_pending_limits: BTreeMap<u64, ResourceLimitsRow>,
+    /// Proposed producer schedule set via `set_proposed_producers*`, if any.
+    pub proposed_schedule: Option<Vec<ProducerAuthority>>,
+    /// Proposed Savanna finalizer policy set via `set_finalizers`, if any.
+    pub proposed_finalizers: Option<FinalizerPolicy>,
+}
+
+/// Terminal outcome of a single execution frame (sync_call Appendix A.9).
+///
+/// Separates structured return statuses (where the caller continues) from fatal traps
+/// that unwind every frame and fail the transaction (invariant F1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// Normal return (or `eosio_exit`) carrying a structured status and owned return value.
+    Returned {
+        /// Structured status (`>= 0` commits the frame; `< 0` rolls it back).
+        status: i64,
+        /// Owned return value bytes (empty on negative status, F2).
+        return_value: Vec<u8>,
+    },
+    /// Fatal trap that unwinds all frames and fails the transaction (F1).
+    Trapped(antelope_wasm_engine::TrapKind),
+}
+
+/// Per-frame savepoint covering everything a frame mutates outside its own local buffers
+/// (sync_call Appendix A.6):
+/// 1. `ChainState` undo session (`UndoLevel::Transaction`),
+/// 2. Transaction-scoped pending `set_resource_limits` overrides,
+/// 3. Optional `ActionIteratorCaches` snapshot (used by frame 0's negative-memory-grow retry;
+///    frames above 0 own fresh iterator caches and drop them on rollback).
+///
+/// For read-only frames and frame 0 without negative-grow risk, [`Self::none`] is a zero-cost
+/// no-op (zero undo sessions, zero clones, zero heap allocations).
+pub(crate) struct FrameSavepoint {
+    active: bool,
+    saved_tx_pending: Option<BTreeMap<u64, ResourceLimitsRow>>,
+    saved_iter_caches: Option<Box<ActionIteratorCaches>>,
+}
+
+impl FrameSavepoint {
+    /// Zero-cost inactive savepoint (no undo session opened).
+    #[inline]
+    pub(crate) const fn none() -> Self {
+        Self {
+            active: false,
+            saved_tx_pending: None,
+            saved_iter_caches: None,
+        }
+    }
+
+    /// Opens a `ChainState` transaction-level undo session and snapshots non-state side maps
+    /// that can be mutated by the frame.
+    pub(crate) fn open<B: FinalizedBackend>(
+        state: &mut ChainState<B>,
+        tx_pending_limits: Option<&BTreeMap<u64, ResourceLimitsRow>>,
+        iter_caches: Option<&ActionIteratorCaches>,
+    ) -> Self {
+        state.start_session(antelope_state::UndoLevel::Transaction);
+        Self {
+            active: true,
+            saved_tx_pending: tx_pending_limits.cloned(),
+            saved_iter_caches: iter_caches.map(|c| Box::new(c.clone())),
+        }
+    }
+
+    /// Returns `true` iff this savepoint opened an undo session.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Commits (squashes) the frame's undo session into the parent session.
+    pub(crate) fn commit<B: FinalizedBackend>(
+        mut self,
+        state: &mut ChainState<B>,
+    ) -> Result<(), StateError> {
+        if self.active {
+            self.active = false;
+            state.squash_session()?;
+        }
+        Ok(())
+    }
+
+    /// Rolls back the frame's undo session and restores snapshotted pending resource limits
+    /// and (if snapshotted) iterator caches.
+    ///
+    /// Callers with a block-level cache (`BlockExecEnv`) must also invalidate block-level
+    /// derived caches on rollback (Appendix A.6 item 3).
+    pub(crate) fn rollback<B: FinalizedBackend>(
+        mut self,
+        state: &mut ChainState<B>,
+        tx_pending_limits: Option<&mut BTreeMap<u64, ResourceLimitsRow>>,
+        iter_caches: Option<&mut ActionIteratorCaches>,
+    ) -> Result<(), StateError> {
+        if self.active {
+            self.active = false;
+            state.undo_session()?;
+            if let (Some(dst), Some(prev)) = (tx_pending_limits, self.saved_tx_pending.take()) {
+                *dst = prev;
+            }
+            if let (Some(dst), Some(prev)) = (iter_caches, self.saved_iter_caches.take()) {
+                *dst = *prev;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-frame execution context implementing [`HostBackend`] over live [`ChainState`],
+/// cleanly separating Transaction, Action (frame 0 only), and Frame scopes (Appendix A.3).
+pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
+    state: &'a mut ChainState<B>,
+    tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
+    tx: TransactionHostContext<'a>,
+    action: Option<ActionHostContext<'a>>,
+    frame: ExecutionFrame<'a>,
 }
 
 /// Immutable per-action parameters for [`ApplyHostBackend::new`].
@@ -675,26 +878,26 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// (`controller::is_speculative_block`).
     #[must_use]
     pub const fn with_speculative_block(mut self, speculative: bool) -> Self {
-        self.is_speculative_block = speculative;
+        self.tx.is_speculative_block = speculative;
         self
     }
 
     /// Supplies the enclosing packed transaction ID for deferred generation contexts.
     #[must_use]
     pub const fn with_enclosing_transaction_id(mut self, id: Checksum256) -> Self {
-        self.enclosing_transaction_id = Some(id);
+        self.tx.enclosing_transaction_id = Some(id);
         self
     }
 
     /// Eager NET allowance remaining at entry to this receiver, in unrounded bytes.
     #[must_use]
     pub const fn with_remaining_net(mut self, bytes: u64) -> Self {
-        self.remaining_net = bytes;
+        self.tx.remaining_net = bytes;
         self
     }
 
     pub(crate) const fn with_legacy_producer_proposals(mut self, transition: Option<bool>) -> Self {
-        self.legacy_producer_proposals = transition;
+        self.tx.legacy_producer_proposals = transition;
         self
     }
 
@@ -702,15 +905,17 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// `assert_recover_key` never re-decode `ProtocolStateRow` on every call.
     #[must_use]
     pub const fn with_num_supported_key_types(mut self, count: u32) -> Self {
-        self.cached_num_supported_key_types = Some(count);
+        self.tx.cached_num_supported_key_types = Some(count);
         self
     }
 
     /// Borrows an already-notified account slice instead of cloning a `BTreeSet<Name>` on every
     /// action invocation (zero heap allocation, 100% rollback-safe).
     #[must_use]
-    pub const fn with_already_notified_slice(mut self, notified: &'a [Name]) -> Self {
-        self.already_notified_slice = notified;
+    pub fn with_already_notified_slice(mut self, notified: &'a [Name]) -> Self {
+        if let Some(action) = self.action.as_mut() {
+            action.already_notified_slice = notified;
+        }
         self
     }
 
@@ -719,7 +924,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// redundant MDBX reads.
     #[must_use]
     pub(crate) const fn with_auth_cache(mut self, cache: &'a BlockAuthCache) -> Self {
-        self.auth_cache = Some(cache);
+        self.tx.auth_cache = Some(cache);
         self
     }
 
@@ -727,7 +932,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// long-running host intrinsics like interruptible `mod_exp` (`PRR-012` / `PRR-039` / `PRR-040`).
     #[must_use]
     pub const fn with_execution_deadline(mut self, deadline: std::time::Instant) -> Self {
-        self.execution_deadline = Some(deadline);
+        self.tx.execution_deadline = Some(deadline);
         self
     }
 
@@ -735,7 +940,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// in [`HostBackend::check_deadline`] (`PRR-012`).
     #[must_use]
     pub const fn with_cancel_flag(mut self, cancel: &'a std::sync::atomic::AtomicBool) -> Self {
-        self.cancel_flag = Some(cancel);
+        self.tx.cancel_flag = Some(cancel);
         self
     }
 
@@ -748,7 +953,20 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         block_pending_limits: &'a BTreeMap<u64, ResourceLimitsRow>,
     ) -> Self {
         self.tx_pending_limits = Some(tx_pending_limits);
-        self.block_pending_limits = Some(block_pending_limits);
+        self.tx.block_pending_limits = BlockPendingLimits::Map(block_pending_limits);
+        self
+    }
+
+    /// Attaches transaction-scoped pending limits and a `RefCell`-backed block pending-limits
+    /// map so no `RefCell::borrow()` guard is ever held across WASM execution (section 7, item 2).
+    #[must_use]
+    pub(crate) fn with_pending_limits_cell(
+        mut self,
+        tx_pending_limits: &'a mut BTreeMap<u64, ResourceLimitsRow>,
+        block_pending_limits: &'a RefCell<BTreeMap<u64, ResourceLimitsRow>>,
+    ) -> Self {
+        self.tx_pending_limits = Some(tx_pending_limits);
+        self.tx.block_pending_limits = BlockPendingLimits::Cell(block_pending_limits);
         self
     }
 
@@ -756,21 +974,173 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// intrinsic) without activating the full Modern Crypto V1 suite.
     #[must_use]
     pub const fn with_ed25519_verify_enabled(mut self, enabled: bool) -> Self {
-        self.ed25519_verify_enabled = enabled;
+        self.tx.ed25519_verify_enabled = enabled;
         self
     }
 
     /// Borrow the chain's explicit per-symbol allowlist for runtime dispatch, including
     /// previously cached modules. No V2 symbol is enabled by the VM version alone.
     pub(crate) const fn with_custom_intrinsics(mut self, names: &'a [String]) -> Self {
-        self.custom_intrinsics = names;
+        self.tx.custom_intrinsics = names;
         self
     }
 
     /// Returns `true` iff executing inside a speculative block.
     #[must_use]
     pub const fn is_speculative_block(&self) -> bool {
-        self.is_speculative_block
+        self.tx.is_speculative_block
+    }
+
+    /// Constructs a nested execution frame (`depth > 0`, `action: None`) with its own fresh
+    /// [`ActionIteratorCaches`], owned `call_data`, and exclusive reborrows of `state` and
+    /// `tx_pending_limits` (sync_call Appendix A.3Ã¢â‚¬â€œA.5).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn for_nested_frame(
+        state: &'a mut ChainState<B>,
+        tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
+        tx: TransactionHostContext<'a>,
+        receiver: Name,
+        sender: Name,
+        depth: u16,
+        read_only: bool,
+        privileged: bool,
+        call_data: Vec<u8>,
+    ) -> Self {
+        Self {
+            state,
+            tx_pending_limits,
+            tx,
+            action: None,
+            frame: ExecutionFrame {
+                receiver,
+                sender,
+                depth,
+                read_only,
+                privileged,
+                allow_reentry: false,
+                ram_allowance: 0,
+                call_data,
+                call_return_value: Vec::new(),
+                console: String::new(),
+                inline_actions: Vec::new(),
+                ram_deltas: RamDeltaList::new(),
+                validate_ram_usage: BTreeSet::new(),
+                local_pending_limits: BTreeMap::new(),
+                proposed_schedule: None,
+                proposed_finalizers: None,
+                caches: CacheBacking::Owned(Box::new(ActionIteratorCaches::new())),
+                table_cache: InlineTableCache::new(),
+                last_kv_key: None,
+                sec_key_cache: InlineSecKeyCache::new(),
+            },
+        }
+    }
+
+    /// Returns the current frame depth (`0` for the enclosing action, `> 0` for nested calls).
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn frame_depth(&self) -> u16 {
+        self.frame.depth
+    }
+
+    /// Reborrows the exclusive mutable state and pending-limits references needed to execute a
+    /// nested child frame while preventing any access to the caller's backend until the child
+    /// finishes (Appendix A.5).
+    #[allow(clippy::type_complexity, dead_code)]
+    pub(crate) fn reborrow_for_nested_frame(
+        &mut self,
+    ) -> (
+        &mut ChainState<B>,
+        &mut BTreeMap<u64, ResourceLimitsRow>,
+        TransactionHostContext<'a>,
+        Name,
+        u16,
+        bool,
+    ) {
+        let pending = match self.tx_pending_limits.as_deref_mut() {
+            Some(tx_map) => tx_map,
+            None => &mut self.frame.local_pending_limits,
+        };
+        (
+            self.state,
+            pending,
+            self.tx,
+            self.frame.receiver,
+            self.frame.depth,
+            self.frame.read_only,
+        )
+    }
+
+    /// Merges a committed child frame's buffered effects into this frame in call order and
+    /// invalidates this frame's small inline DB caches if the child was read-write (A.6, R6).
+    #[allow(dead_code)]
+    pub(crate) fn merge_child_frame_outputs(&mut self, child: FrameOutputs, child_read_only: bool) {
+        self.frame.console.push_str(&child.console);
+        for inl in child.inline_actions {
+            if let Some(action) = self.action.as_mut() {
+                action
+                    .scheduled_events
+                    .push(ScheduledHostEvent::Inline(inl.clone()));
+            }
+            self.frame.inline_actions.push(inl);
+        }
+        for entry in child.ram_deltas.as_slice() {
+            self.frame.ram_deltas.push(entry.account, entry.delta);
+        }
+        self.frame
+            .validate_ram_usage
+            .extend(child.validate_ram_usage);
+        self.frame
+            .local_pending_limits
+            .extend(child.local_pending_limits);
+        if let Some(sched) = child.proposed_schedule {
+            self.frame.proposed_schedule = Some(sched);
+        }
+        if let Some(fin) = child.proposed_finalizers {
+            self.frame.proposed_finalizers = Some(fin);
+        }
+        if !child_read_only {
+            self.frame.clear_small_caches();
+        }
+    }
+
+    /// Preserves console output emitted by a rolled-back child frame (Appendix A.11).
+    #[allow(dead_code)]
+    pub(crate) fn record_rolled_back_child_console(&mut self, console: &str) {
+        self.frame.console.push_str(console);
+    }
+
+    /// Consumes a nested frame backend and extracts its frame-local buffered outputs.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn into_frame_outputs(self) -> FrameOutputs {
+        FrameOutputs {
+            call_return_value: self.frame.call_return_value,
+            console: self.frame.console,
+            inline_actions: self.frame.inline_actions,
+            ram_deltas: self.frame.ram_deltas,
+            validate_ram_usage: self.frame.validate_ram_usage,
+            local_pending_limits: self.frame.local_pending_limits,
+            proposed_schedule: self.frame.proposed_schedule,
+            proposed_finalizers: self.frame.proposed_finalizers,
+        }
+    }
+
+    #[inline]
+    fn action_ctx(&self, op: &'static str) -> Result<&ActionHostContext<'a>, HostError> {
+        self.action.as_ref().ok_or_else(|| HostError::Execution {
+            reason: format!("{op} is not allowed inside a sync call frame"),
+        })
+    }
+
+    #[inline]
+    fn action_ctx_mut(
+        &mut self,
+        op: &'static str,
+    ) -> Result<&mut ActionHostContext<'a>, HostError> {
+        self.action.as_mut().ok_or_else(|| HostError::Execution {
+            reason: format!("{op} is not allowed inside a sync call frame"),
+        })
     }
 
     fn from_backing(
@@ -780,77 +1150,106 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     ) -> Self {
         Self {
             state,
-            caches,
-            features: params.features,
-            timing: params.timing,
-            active_producers: params.active_producers,
-            last_proposed_producers: params.last_proposed_producers,
-            next_proposer_version: params.next_proposer_version,
-            legacy_producer_proposals: None,
-            receiver: params.receiver,
-            act: params.act,
-            sender: params.sender,
-            context_free: params.context_free,
-            privileged: params.privileged,
-            read_only: params.read_only,
-            block_num: params.block_num,
-            pending_block_time_us: params.pending_block_time_us,
-            publication_time_us: params.publication_time_us,
-            trx: params.trx,
-            enclosing_transaction_id: None,
-            context_free_data: params.context_free_data,
-            max_action_return_value_size: params.max_action_return_value_size,
-            max_inline_action_size: params.max_inline_action_size,
-            max_authority_depth: params.max_authority_depth,
-            max_transaction_delay_sec: params.max_transaction_delay_sec,
-            contracts_console: params.contracts_console,
-            is_speculative_block: params.is_speculative_block,
-            execution_deadline: None,
-            cancel_flag: None,
-            cached_num_supported_key_types: None,
-            ed25519_verify_enabled: false,
-            custom_intrinsics: &[],
             tx_pending_limits: None,
-            block_pending_limits: None,
-            local_pending_limits: BTreeMap::new(),
-            return_value: Vec::new(),
-            console: String::new(),
-            already_notified: params.already_notified,
-            already_notified_slice: &[],
-            new_notified: Vec::new(),
-            inline_actions: Vec::new(),
-            cfa_inline_actions: Vec::new(),
-            scheduled_events: Vec::new(),
-            remaining_net: u64::MAX,
-            deferred_net_usage: 0,
-            rejected_deferred_net_usage: None,
-            ram_deltas: RamDeltaList::new(),
-            validate_ram_usage: BTreeSet::new(),
-            proposed_schedule: None,
-            proposed_finalizers: None,
-            table_cache: InlineTableCache::new(),
-            last_kv_key: None,
-            sec_key_cache: InlineSecKeyCache::new(),
-            auth_cache: None,
+            tx: TransactionHostContext {
+                features: params.features,
+                timing: params.timing,
+                active_producers: params.active_producers,
+                last_proposed_producers: params.last_proposed_producers,
+                next_proposer_version: params.next_proposer_version,
+                legacy_producer_proposals: None,
+                block_num: params.block_num,
+                pending_block_time_us: params.pending_block_time_us,
+                publication_time_us: params.publication_time_us,
+                trx: params.trx,
+                enclosing_transaction_id: None,
+                context_free_data: params.context_free_data,
+                max_action_return_value_size: params.max_action_return_value_size,
+                max_inline_action_size: params.max_inline_action_size,
+                max_authority_depth: params.max_authority_depth,
+                max_transaction_delay_sec: params.max_transaction_delay_sec,
+                contracts_console: params.contracts_console,
+                is_speculative_block: params.is_speculative_block,
+                execution_deadline: None,
+                cancel_flag: None,
+                cached_num_supported_key_types: None,
+                ed25519_verify_enabled: false,
+                custom_intrinsics: &[],
+                remaining_net: u64::MAX,
+                auth_cache: None,
+                block_pending_limits: BlockPendingLimits::None,
+            },
+            action: Some(ActionHostContext {
+                act: params.act,
+                context_free: params.context_free,
+                already_notified: params.already_notified,
+                already_notified_slice: &[],
+                new_notified: Vec::new(),
+                cfa_inline_actions: Vec::new(),
+                scheduled_events: Vec::new(),
+                deferred_net_usage: 0,
+                rejected_deferred_net_usage: None,
+                return_value: Vec::new(),
+            }),
+            frame: ExecutionFrame {
+                receiver: params.receiver,
+                sender: params.sender,
+                depth: 0,
+                read_only: params.read_only,
+                privileged: params.privileged,
+                allow_reentry: false,
+                ram_allowance: 0,
+                call_data: Vec::new(),
+                call_return_value: Vec::new(),
+                console: String::new(),
+                inline_actions: Vec::new(),
+                ram_deltas: RamDeltaList::new(),
+                validate_ram_usage: BTreeSet::new(),
+                local_pending_limits: BTreeMap::new(),
+                proposed_schedule: None,
+                proposed_finalizers: None,
+                caches,
+                table_cache: InlineTableCache::new(),
+                last_kv_key: None,
+                sec_key_cache: InlineSecKeyCache::new(),
+            },
         }
     }
 
     /// Consumes the backend and extracts all outputs accumulated during `apply()`.
     #[must_use]
     pub fn into_outputs(self) -> ApplyHostOutputs {
+        let (
+            return_value,
+            new_notified,
+            cfa_inline_actions,
+            scheduled_events,
+            deferred_net_usage,
+            rejected_deferred_net_usage,
+        ) = match self.action {
+            Some(act) => (
+                act.return_value,
+                act.new_notified,
+                act.cfa_inline_actions,
+                act.scheduled_events,
+                act.deferred_net_usage,
+                act.rejected_deferred_net_usage,
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, None),
+        };
         ApplyHostOutputs {
-            return_value: self.return_value,
-            console: self.console,
-            new_notified: self.new_notified,
-            inline_actions: self.inline_actions,
-            cfa_inline_actions: self.cfa_inline_actions,
-            scheduled_events: self.scheduled_events,
-            deferred_net_usage: self.deferred_net_usage,
-            rejected_deferred_net_usage: self.rejected_deferred_net_usage,
-            ram_deltas: self.ram_deltas,
-            validate_ram_usage: self.validate_ram_usage,
-            proposed_schedule: self.proposed_schedule,
-            proposed_finalizers: self.proposed_finalizers,
+            return_value,
+            console: self.frame.console,
+            new_notified,
+            inline_actions: self.frame.inline_actions,
+            cfa_inline_actions,
+            scheduled_events,
+            deferred_net_usage,
+            rejected_deferred_net_usage,
+            ram_deltas: self.frame.ram_deltas,
+            validate_ram_usage: self.frame.validate_ram_usage,
+            proposed_schedule: self.frame.proposed_schedule,
+            proposed_finalizers: self.frame.proposed_finalizers,
         }
     }
 
@@ -859,53 +1258,56 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         if slice.is_empty() {
             return Ok(());
         }
-        let enforce_pre_ram_restrictions =
-            !self.privileged && !self.features.is_activated(ProtocolFeature::RamRestrictions);
+        let enforce_pre_ram_restrictions = !self.frame.privileged
+            && !self
+                .tx
+                .features
+                .is_activated(ProtocolFeature::RamRestrictions);
         // Coalesce `add_pending_ram_usage` when both deltas apply to the exact same account
         // (same-sign table create or table erase), while preserving both individual events in
-        // `self.ram_deltas`.
+        // `self.frame.ram_deltas`.
         if slice.len() == 2
             && slice[0].account == slice[1].account
             && (slice[0].delta > 0) == (slice[1].delta > 0)
             && let Some(combined) = slice[0].delta.checked_add(slice[1].delta)
         {
             let acct = Name::from_raw(slice[0].account);
-            if enforce_pre_ram_restrictions && slice[0].delta > 0 && acct != self.receiver {
+            if enforce_pre_ram_restrictions && slice[0].delta > 0 && acct != self.frame.receiver {
                 self.require_auth(acct)?;
             }
-            add_pending_ram_usage(self.state, acct, combined, self.block_num).map_err(|e| {
+            add_pending_ram_usage(self.state, acct, combined, self.tx.block_num).map_err(|e| {
                 HostError::Execution {
                     reason: e.to_string(),
                 }
             })?;
             if slice[0].delta > 0 || slice[1].delta > 0 {
-                self.validate_ram_usage.insert(acct);
+                self.frame.validate_ram_usage.insert(acct);
             }
             for entry in slice {
-                self.ram_deltas.push(entry.account, entry.delta);
+                self.frame.ram_deltas.push(entry.account, entry.delta);
             }
             return Ok(());
         }
         for entry in slice {
             let acct = Name::from_raw(entry.account);
-            if enforce_pre_ram_restrictions && entry.delta > 0 && acct != self.receiver {
+            if enforce_pre_ram_restrictions && entry.delta > 0 && acct != self.frame.receiver {
                 self.require_auth(acct)?;
             }
-            add_pending_ram_usage(self.state, acct, entry.delta, self.block_num).map_err(|e| {
-                HostError::Execution {
+            add_pending_ram_usage(self.state, acct, entry.delta, self.tx.block_num).map_err(
+                |e| HostError::Execution {
                     reason: e.to_string(),
-                }
-            })?;
+                },
+            )?;
             if entry.delta > 0 {
-                self.validate_ram_usage.insert(acct);
+                self.frame.validate_ram_usage.insert(acct);
             }
-            self.ram_deltas.push(entry.account, entry.delta);
+            self.frame.ram_deltas.push(entry.account, entry.delta);
         }
         Ok(())
     }
 
     fn require_writable(&self, op: &'static str) -> Result<(), HostError> {
-        if self.read_only {
+        if self.frame.read_only {
             return Err(HostError::ReadOnlyViolation { op });
         }
         Ok(())
@@ -913,7 +1315,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
 
     #[inline]
     fn check_table_owner(&self, table_code: u64) -> Result<(), HostError> {
-        let receiver = self.receiver.as_u64();
+        let receiver = self.frame.receiver.as_u64();
         if table_code != receiver {
             return Err(state_err(StateError::TableAccessViolation {
                 table_code,
@@ -931,7 +1333,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         tab: (u64, u64, u64),
         family: usize,
     ) -> Result<Option<i32>, HostError> {
-        if let Some(slot) = self.table_cache.get_mut(tab) {
+        if let Some(slot) = self.frame.table_cache.get_mut(tab) {
             if slot.info.is_none() {
                 return Ok(None);
             }
@@ -939,7 +1341,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             if cached_ei < -1 {
                 return Ok(Some(cached_ei));
             }
-            let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+            let ei = family_cache_mut(self.frame.caches.as_mut(), family).cache_table(tab);
             slot.end_itrs[family] = ei;
             return Ok(Some(ei));
         }
@@ -952,11 +1354,11 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             )
             .map_err(state_err)?;
         if !exists {
-            self.table_cache.put(tab, None);
+            self.frame.table_cache.put(tab, None);
             return Ok(None);
         }
-        let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
-        let slot = self.table_cache.put_and_get_mut(tab, Some((0, 1)));
+        let ei = family_cache_mut(self.frame.caches.as_mut(), family).cache_table(tab);
+        let slot = self.frame.table_cache.put_and_get_mut(tab, Some((0, 1)));
         slot.end_itrs[family] = ei;
         Ok(Some(ei))
     }
@@ -966,69 +1368,75 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// end-iterator assignment order).
     #[inline]
     fn on_table_known_present(&mut self, tab: (u64, u64, u64), family: usize) {
-        if let Some(slot) = self.table_cache.get_mut(tab) {
+        if let Some(slot) = self.frame.table_cache.get_mut(tab) {
             slot.info = Some((0, 1));
             if slot.end_itrs[family] == 0 {
                 slot.end_itrs[family] =
-                    family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+                    family_cache_mut(self.frame.caches.as_mut(), family).cache_table(tab);
             }
             return;
         }
-        let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
-        let slot = self.table_cache.put_and_get_mut(tab, Some((0, 1)));
+        let ei = family_cache_mut(self.frame.caches.as_mut(), family).cache_table(tab);
+        let slot = self.frame.table_cache.put_and_get_mut(tab, Some((0, 1)));
         slot.end_itrs[family] = ei;
     }
 
     #[inline]
     fn on_table_store(&mut self, tab: (u64, u64, u64), family: usize, payer: u64, count: u32) {
-        let slot = self.table_cache.put_and_get_mut(tab, Some((payer, count)));
+        let slot = self
+            .frame
+            .table_cache
+            .put_and_get_mut(tab, Some((payer, count)));
         if slot.end_itrs[family] == 0 {
-            slot.end_itrs[family] = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+            slot.end_itrs[family] =
+                family_cache_mut(self.frame.caches.as_mut(), family).cache_table(tab);
         }
     }
 }
 
 impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     fn receiver(&self) -> Name {
-        self.receiver
+        self.frame.receiver
     }
 
     fn action_data(&self) -> &[u8] {
-        &self.act.data
+        self.action.as_ref().map_or(&[], |a| &a.act.data)
     }
 
     fn set_action_return_value(&mut self, data: &[u8]) -> Result<(), HostError> {
-        if !self.read_only && data.len() > self.max_action_return_value_size as usize {
+        let read_only = self.frame.read_only;
+        let max_len = self.tx.max_action_return_value_size as usize;
+        let action = self.action_ctx_mut("set_action_return_value")?;
+        if !read_only && data.len() > max_len {
             return Err(HostError::Execution {
                 reason: format!(
-                    "action return value size {} exceeds max {}",
+                    "action return value size {} exceeds max {max_len}",
                     data.len(),
-                    self.max_action_return_value_size
                 ),
             });
         }
-        self.return_value = data.to_vec();
+        action.return_value = data.to_vec();
         Ok(())
     }
 
     fn current_time_us(&self) -> u64 {
-        self.pending_block_time_us.max(0) as u64
+        self.tx.pending_block_time_us.max(0) as u64
     }
 
     fn publication_time_us(&self) -> u64 {
-        self.publication_time_us.max(0) as u64
+        self.tx.publication_time_us.max(0) as u64
     }
 
     fn block_num(&self) -> u32 {
-        self.block_num
+        self.tx.block_num
     }
 
     fn sender(&self) -> Name {
-        self.sender
+        self.frame.sender
     }
 
     fn is_feature_activated(&self, feature_digest: &Checksum256) -> bool {
-        if self.features.is_digest_activated(feature_digest) {
+        if self.tx.features.is_digest_activated(feature_digest) {
             return true;
         }
         self.state
@@ -1062,23 +1470,23 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn is_read_only(&self) -> bool {
-        self.read_only
+        self.frame.read_only
     }
 
     fn is_context_free(&self) -> bool {
-        self.context_free
+        self.action.as_ref().is_some_and(|a| a.context_free)
     }
 
     fn is_speculative_block(&self) -> bool {
-        self.is_speculative_block
+        self.tx.is_speculative_block
     }
 
     fn is_privileged_receiver(&self) -> bool {
-        self.privileged
+        self.frame.privileged
     }
 
     fn num_supported_key_types(&self) -> u32 {
-        if let Some(cached) = self.cached_num_supported_key_types {
+        if let Some(cached) = self.tx.cached_num_supported_key_types {
             return cached;
         }
         self.state
@@ -1089,32 +1497,38 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn is_ed25519_verify_active(&self) -> bool {
-        self.ed25519_verify_enabled
+        self.tx.ed25519_verify_enabled
             || self.is_modern_crypto_v1_active()
             || self
+                .tx
                 .custom_intrinsics
                 .iter()
                 .any(|name| name == "ed25519_verify")
     }
 
     fn is_rsa_sha256_verify_active(&self) -> bool {
-        self.custom_intrinsics
+        self.tx
+            .custom_intrinsics
             .iter()
             .any(|allowed| allowed == antelope_wasm_frontend::RSA_SHA256_VERIFY_HOST_SIGNATURE.name)
     }
 
     fn is_modern_crypto_v2_active(&self, name: &str) -> bool {
-        self.features.is_modern_crypto_v2_activated()
-            || self.custom_intrinsics.iter().any(|allowed| allowed == name)
+        self.tx.features.is_modern_crypto_v2_activated()
+            || self
+                .tx
+                .custom_intrinsics
+                .iter()
+                .any(|allowed| allowed == name)
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {
-        if let Some(cancel) = self.cancel_flag
+        if let Some(cancel) = self.tx.cancel_flag
             && cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
             return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
         }
-        if let Some(deadline) = self.execution_deadline
+        if let Some(deadline) = self.tx.execution_deadline
             && std::time::Instant::now() >= deadline
         {
             return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
@@ -1123,17 +1537,18 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn contracts_console(&self) -> bool {
-        self.contracts_console
+        self.tx.contracts_console
     }
 
     fn console_append(&mut self, text: &str) {
-        if self.contracts_console {
-            self.console.push_str(text);
+        if self.tx.contracts_console {
+            self.frame.console.push_str(text);
         }
     }
 
     fn require_auth(&mut self, account: Name) -> Result<(), HostError> {
-        if self.has_auth(account) {
+        let action = self.action_ctx("require_auth")?;
+        if action.act.authorization.iter().any(|a| a.actor == account) {
             Ok(())
         } else {
             Err(HostError::MissingAuthority { account })
@@ -1141,7 +1556,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn require_auth2(&mut self, account: Name, permission: Name) -> Result<(), HostError> {
-        if self
+        let action = self.action_ctx("require_auth2")?;
+        if action
             .act
             .authorization
             .iter()
@@ -1154,30 +1570,35 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn has_auth(&self, account: Name) -> bool {
-        self.act.authorization.iter().any(|a| a.actor == account)
+        self.action
+            .as_ref()
+            .is_some_and(|a| a.act.authorization.iter().any(|p| p.actor == account))
     }
 
     fn require_recipient(&mut self, recipient: Name) -> Result<(), HostError> {
-        if !self.already_notified_slice.is_empty() {
-            if !self.already_notified_slice.contains(&recipient)
-                && !self.new_notified.contains(&recipient)
+        let action = self.action_ctx_mut("require_recipient")?;
+        if !action.already_notified_slice.is_empty() {
+            if !action.already_notified_slice.contains(&recipient)
+                && !action.new_notified.contains(&recipient)
             {
-                self.new_notified.push(recipient);
-                self.scheduled_events
+                action.new_notified.push(recipient);
+                action
+                    .scheduled_events
                     .push(ScheduledHostEvent::Notify(recipient));
             }
             return Ok(());
         }
-        if self.already_notified.insert(recipient) {
-            self.new_notified.push(recipient);
-            self.scheduled_events
+        if action.already_notified.insert(recipient) {
+            action.new_notified.push(recipient);
+            action
+                .scheduled_events
                 .push(ScheduledHostEvent::Notify(recipient));
         }
         Ok(())
     }
 
     fn is_account(&self, account: Name) -> bool {
-        if let Some(cache) = self.auth_cache {
+        if let Some(cache) = self.tx.auth_cache {
             return cache
                 .account_row_exists(self.state, account)
                 .unwrap_or(false);
@@ -1232,14 +1653,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         };
         let lookup = StatePermissionLookup(self.state);
         let cfg = AuthCheckConfig {
-            max_authority_depth: self.max_authority_depth,
-            max_transaction_delay_sec: self.max_transaction_delay_sec,
+            max_authority_depth: self.tx.max_authority_depth,
+            max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
             allow_unused_keys: false,
             fix_linkauth_restriction_activated: self
+                .tx
                 .features
                 .is_activated(ProtocolFeature::FixLinkauthRestriction),
-            block_num: self.block_num,
+            block_num: self.tx.block_num,
         };
         check_actions_authorization_for_host(
             &lookup,
@@ -1299,14 +1721,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         };
         let lookup = StatePermissionLookup(self.state);
         let cfg = AuthCheckConfig {
-            max_authority_depth: self.max_authority_depth,
-            max_transaction_delay_sec: self.max_transaction_delay_sec,
+            max_authority_depth: self.tx.max_authority_depth,
+            max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: delay_i64,
             allow_unused_keys: false,
             fix_linkauth_restriction_activated: self
+                .tx
                 .features
                 .is_activated(ProtocolFeature::FixLinkauthRestriction),
-            block_num: self.block_num,
+            block_num: self.tx.block_num,
         };
         check_permission_authorization(
             &lookup,
@@ -1344,7 +1767,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: format!("account {account} does not exist"),
             })?;
-        self.timing
+        self.tx
+            .timing
             .slot_to_timestamp_us(BlockSlot(acct.creation_date))
             .map_err(|e| HostError::Execution {
                 reason: format!("creation_date slot conversion failed: {e}"),
@@ -1353,12 +1777,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn send_inline(&mut self, serialized_action: &[u8]) -> Result<(), HostError> {
         // Spring `webassembly/transaction.cpp:send_inline`: strictly `< max_inline_action_size` (PRR-023).
-        if serialized_action.len() >= self.max_inline_action_size as usize {
+        if serialized_action.len() >= self.tx.max_inline_action_size as usize {
             return Err(HostError::Execution {
                 reason: format!(
                     "inline action size {} exceeds max {}",
                     serialized_action.len(),
-                    self.max_inline_action_size
+                    self.tx.max_inline_action_size
                 ),
             });
         }
@@ -1373,7 +1797,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         }
         let cached_lookup;
         let uncached_lookup;
-        let lookup: &dyn PermissionLookup = if let Some(cache) = self.auth_cache {
+        let lookup: &dyn PermissionLookup = if let Some(cache) = self.tx.auth_cache {
             cached_lookup = CachedStatePermissionLookup {
                 state: self.state,
                 cache,
@@ -1401,16 +1825,16 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 });
             }
         }
-        if !self.privileged && !self.read_only {
+        if !self.frame.privileged && !self.frame.read_only {
             let prov = PermissionLevel {
-                actor: self.receiver,
+                actor: self.frame.receiver,
                 permission: well_known_name("eosio.code"),
             };
             // Ultra-fast zero-allocation path for 99%+ of inline actions: single auth,
             // non-`eosio` target action, directly satisfied by `receiver@eosio.code`!
             let fast_ok = if a.authorization.len() == 1
                 && a.account != well_known_name("eosio")
-                && self.max_authority_depth > 0
+                && self.tx.max_authority_depth > 0
             {
                 let declared = a.authorization[0];
                 let min_ok =
@@ -1450,16 +1874,18 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 let mut provided_perms = BTreeSet::new();
                 provided_perms.insert(prov);
                 let cfg = AuthCheckConfig {
-                    max_authority_depth: self.max_authority_depth,
-                    max_transaction_delay_sec: self.max_transaction_delay_sec,
+                    max_authority_depth: self.tx.max_authority_depth,
+                    max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
                     provided_delay_us: self
+                        .tx
                         .pending_block_time_us
-                        .saturating_sub(self.publication_time_us),
+                        .saturating_sub(self.tx.publication_time_us),
                     allow_unused_keys: false,
                     fix_linkauth_restriction_activated: self
+                        .tx
                         .features
                         .is_activated(ProtocolFeature::FixLinkauthRestriction),
-                    block_num: self.block_num,
+                    block_num: self.tx.block_num,
                 };
                 check_actions_authorization(
                     lookup,
@@ -1474,15 +1900,19 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 })?;
             }
         }
-        self.scheduled_events
-            .push(ScheduledHostEvent::Inline(a.clone()));
-        self.inline_actions.push(a);
+        if let Some(action) = self.action.as_mut() {
+            action
+                .scheduled_events
+                .push(ScheduledHostEvent::Inline(a.clone()));
+        }
+        self.frame.inline_actions.push(a);
         Ok(())
     }
 
     fn send_context_free_inline(&mut self, serialized_action: &[u8]) -> Result<(), HostError> {
+        let _ = self.action_ctx("send_context_free_inline")?;
         // Spring `webassembly/transaction.cpp:send_context_free_inline`: strictly `< max_inline_action_size` (PRR-023).
-        if serialized_action.len() >= self.max_inline_action_size as usize {
+        if serialized_action.len() >= self.tx.max_inline_action_size as usize {
             return Err(HostError::Execution {
                 reason: "context-free inline action exceeds max_inline_action_size".into(),
             });
@@ -1504,9 +1934,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "context-free actions cannot have authorizations".into(),
             });
         }
-        self.scheduled_events
+        let action = self.action_ctx_mut("send_context_free_inline")?;
+        action
+            .scheduled_events
             .push(ScheduledHostEvent::CfaInline(a.clone()));
-        self.cfa_inline_actions.push(a);
+        action.cfa_inline_actions.push(a);
         Ok(())
     }
 
@@ -1517,12 +1949,14 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         serialized_trx: &[u8],
         replace_existing: bool,
     ) -> Result<(), HostError> {
+        let _ = self.action_ctx("send_deferred")?;
         let trx = Transaction::fc_decode(&mut FcReader::new(serialized_trx)).map_err(|e| {
             HostError::Execution {
                 reason: format!("send_deferred failed to unpack transaction: {e}"),
             }
         })?;
         if self
+            .tx
             .features
             .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
         {
@@ -1533,7 +1967,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn cancel_deferred(&mut self, sender_id: u128) -> Result<bool, HostError> {
+        let _ = self.action_ctx("cancel_deferred")?;
         if self
+            .tx
             .features
             .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
         {
@@ -1542,7 +1978,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         self.require_writable("cancel_deferred")?;
         let Some(gto) = self
             .state
-            .get_generated_transaction_by_sender_id(self.receiver.as_u64(), sender_id)
+            .get_generated_transaction_by_sender_id(self.frame.receiver.as_u64(), sender_id)
             .map_err(state_err)?
         else {
             return Ok(false);
@@ -1559,27 +1995,27 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn packed_transaction_bytes(&self) -> Result<Vec<u8>, HostError> {
-        self.trx.to_fc_bytes().map_err(|e| HostError::Execution {
+        self.tx.trx.to_fc_bytes().map_err(|e| HostError::Execution {
             reason: format!("pack transaction: {e}"),
         })
     }
 
     fn transaction_expiration_sec(&self) -> Result<u32, HostError> {
-        Ok(self.trx.header.expiration)
+        Ok(self.tx.trx.header.expiration)
     }
 
     fn tapos_block_num(&self) -> Result<u32, HostError> {
-        Ok(u32::from(self.trx.header.ref_block_num))
+        Ok(u32::from(self.tx.trx.header.ref_block_num))
     }
 
     fn tapos_block_prefix(&self) -> Result<u32, HostError> {
-        Ok(self.trx.header.ref_block_prefix)
+        Ok(self.tx.trx.header.ref_block_prefix)
     }
 
     fn get_action_bytes(&self, action_type: u32, index: u32) -> Result<Option<Vec<u8>>, HostError> {
         let slice = match action_type {
-            0 => &self.trx.context_free_actions,
-            1 => &self.trx.actions,
+            0 => &self.tx.trx.context_free_actions,
+            1 => &self.tx.trx.actions,
             _ => return Ok(None),
         };
         let Some(act) = slice.get(index as usize) else {
@@ -1593,7 +2029,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn get_context_free_data(&self, index: u32) -> Result<Option<Vec<u8>>, HostError> {
-        Ok(self.context_free_data.get(index as usize).cloned())
+        Ok(self.tx.context_free_data.get(index as usize).cloned())
     }
 
     fn is_privileged(&self, account: Name) -> Result<bool, HostError> {
@@ -1637,11 +2073,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .tx_pending_limits
             .as_deref()
             .and_then(|m| m.get(&owner).copied())
-            .or_else(|| self.local_pending_limits.get(&owner).copied())
-            .or_else(|| {
-                self.block_pending_limits
-                    .and_then(|m| m.get(&owner).copied())
-            })
+            .or_else(|| self.frame.local_pending_limits.get(&owner).copied())
+            .or_else(|| self.tx.block_pending_limits.get(owner))
             .or(self.state.get_resource_limits(owner).map_err(state_err)?)
             .unwrap_or(ResourceLimitsRow {
                 owner,
@@ -1663,10 +2096,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         if let Some(tx_map) = self.tx_pending_limits.as_deref_mut() {
             tx_map.insert(owner, updated);
         } else {
-            self.local_pending_limits.insert(owner, updated);
+            self.frame.local_pending_limits.insert(owner, updated);
         }
         if decreased_ram {
-            self.validate_ram_usage.insert(account);
+            self.frame.validate_ram_usage.insert(account);
         }
         Ok(())
     }
@@ -1677,11 +2110,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .tx_pending_limits
             .as_deref()
             .and_then(|m| m.get(&owner).copied())
-            .or_else(|| self.local_pending_limits.get(&owner).copied())
-            .or_else(|| {
-                self.block_pending_limits
-                    .and_then(|m| m.get(&owner).copied())
-            })
+            .or_else(|| self.frame.local_pending_limits.get(&owner).copied())
+            .or_else(|| self.tx.block_pending_limits.get(owner))
             .or(self.state.get_resource_limits(owner).map_err(state_err)?)
             .ok_or_else(|| HostError::Execution {
                 reason: format!("resource limits not found for {account}"),
@@ -1691,6 +2121,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn get_active_producers(&self) -> Result<Vec<Name>, HostError> {
         Ok(self
+            .tx
             .active_producers
             .iter()
             .map(|p| p.producer_name)
@@ -1759,14 +2190,16 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "global_property_object missing".into(),
             })?;
         let mut next_cfg = gp.configuration;
-        apply_blockchain_parameters_v0(&mut next_cfg, packed, self.block_num).map_err(|e| {
+        apply_blockchain_parameters_v0(&mut next_cfg, packed, self.tx.block_num).map_err(|e| {
             HostError::Execution {
                 reason: e.to_string(),
             }
         })?;
         // Exact Spring `chain_config_v0::validate()` (`privileged.cpp:230`, `chain_config.cpp:7-40`).
-        validate_chain_config_v0(&next_cfg, self.block_num).map_err(|e| HostError::Execution {
-            reason: e.to_string(),
+        validate_chain_config_v0(&next_cfg, self.tx.block_num).map_err(|e| {
+            HostError::Execution {
+                reason: e.to_string(),
+            }
         })?;
         gp.configuration = next_cfg;
         self.state.put_global_property(&gp).map_err(state_err)
@@ -1809,6 +2242,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             visited[id] = true;
             if id == 17
                 && !self
+                    .tx
                     .features
                     .is_activated(ProtocolFeature::ActionReturnValue)
             {
@@ -1914,6 +2348,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             visited[id] = true;
             if id == 17
                 && !self
+                    .tx
                     .features
                     .is_activated(ProtocolFeature::ActionReturnValue)
             {
@@ -1955,7 +2390,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             }
         }
         // Exact Spring `chain_config_v1::validate()` (`privileged.cpp:266`, `chain_config.cpp:42-46`).
-        validate_chain_config_v1(&gp.configuration, self.block_num).map_err(|e| {
+        validate_chain_config_v1(&gp.configuration, self.tx.block_num).map_err(|e| {
             HostError::Execution {
                 reason: e.to_string(),
             }
@@ -2054,10 +2489,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         // Full Spring `controller::preactivate_feature` validation (`controller.cpp:5260-5355`):
         // rejects unrecognized, disabled, too-early, already-activated, already-preactivated,
         // and unsatisfied-dependency digests.
-        self.features
+        self.tx
+            .features
             .validate_preactivate(
                 digest,
-                self.pending_block_time_us,
+                self.tx.pending_block_time_us,
                 &activated_in_state,
                 &ps.preactivated_protocol_features,
             )
@@ -2131,12 +2567,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         policy.validate().map_err(|e| HostError::Execution {
             reason: e.to_string(),
         })?;
-        self.proposed_finalizers = Some(policy);
+        self.frame.proposed_finalizers = Some(policy);
         Ok(())
     }
 
     // =========================================================================
-    // Database Primary Index API (10 ops — zero-alloc stack-key fast path)
+    // Database Primary Index API (10 ops Ã¢â‚¬â€ zero-alloc stack-key fast path)
     // =========================================================================
 
     fn db_store_i64(
@@ -2148,8 +2584,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         data: &[u8],
     ) -> Result<i32, HostError> {
         self.require_writable("db_store_i64")?;
-        self.last_kv_key = None;
-        let code = self.receiver.as_u64();
+        self.frame.last_kv_key = None;
+        let code = self.frame.receiver.as_u64();
         let s = scope.as_u64();
         let t = table.as_u64();
         let (deltas, tab) = self
@@ -2157,15 +2593,21 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .kv_store_fast(code, s, t, payer.as_u64(), id, data)
             .map_err(state_err)?;
         self.on_table_store((code, s, t), FAMILY_KV, tab.payer, tab.count);
-        let itr = self.caches.as_mut().kv.add((code, s, t, id));
+        let itr = self.frame.caches.as_mut().kv.add((code, s, t, id));
         self.record_stack_ram_deltas(deltas)?;
         Ok(itr)
     }
 
     fn db_update_i64(&mut self, iterator: i32, payer: Name, data: &[u8]) -> Result<(), HostError> {
         self.require_writable("db_update_i64")?;
-        self.last_kv_key = None;
-        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        self.frame.last_kv_key = None;
+        let (code, scope, table, pk) = self
+            .frame
+            .caches
+            .as_ref()
+            .kv
+            .get(iterator)
+            .map_err(state_err)?;
         self.check_table_owner(code)?;
         let deltas = self
             .state
@@ -2176,26 +2618,36 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
         self.require_writable("db_remove_i64")?;
-        self.last_kv_key = None;
-        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        self.frame.last_kv_key = None;
+        let (code, scope, table, pk) = self
+            .frame
+            .caches
+            .as_ref()
+            .kv
+            .get(iterator)
+            .map_err(state_err)?;
         self.check_table_owner(code)?;
         let (deltas, remaining_tab) = match self.state.kv_remove_fast(code, scope, table, pk) {
             Ok(out) => out,
             Err(err) => {
-                self.table_cache.invalidate((code, scope, table));
+                self.frame.table_cache.invalidate((code, scope, table));
                 return Err(state_err(err));
             }
         };
-        self.table_cache.put(
+        self.frame.table_cache.put(
             (code, scope, table),
             remaining_tab.map(|t| (t.payer, t.count)),
         );
         if remaining_tab.is_none() {
             // Table incarnation removed (`count == 0`): retire end iterators across all 6 caches
             // so a re-created table gets a new end iterator (Spring `apply_context.cpp:886-921`, PRR-004).
-            self.caches.as_mut().retire_table((code, scope, table));
+            self.frame
+                .caches
+                .as_mut()
+                .retire_table((code, scope, table));
         }
-        self.caches
+        self.frame
+            .caches
             .as_mut()
             .kv
             .remove(iterator)
@@ -2204,9 +2656,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
-        let row_key = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
-        if self.last_kv_key == Some(row_key) {
-            return Ok(self.caches.as_ref().kv_scratch_buf[8..].to_vec());
+        let row_key = self
+            .frame
+            .caches
+            .as_ref()
+            .kv
+            .get(iterator)
+            .map_err(state_err)?;
+        if self.frame.last_kv_key == Some(row_key) {
+            return Ok(self.frame.caches.as_ref().kv_scratch_buf[8..].to_vec());
         }
         self.state
             .kv_get_value(row_key.0, row_key.1, row_key.2, row_key.3)
@@ -2217,9 +2675,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn db_get_i64_into(&self, iterator: i32, dst: &mut [u8]) -> Result<usize, HostError> {
-        let row_key = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
-        if self.last_kv_key == Some(row_key) {
-            let payload = &self.caches.as_ref().kv_scratch_buf[8..];
+        let row_key = self
+            .frame
+            .caches
+            .as_ref()
+            .kv
+            .get(iterator)
+            .map_err(state_err)?;
+        if self.frame.last_kv_key == Some(row_key) {
+            let payload = &self.frame.caches.as_ref().kv_scratch_buf[8..];
             if dst.is_empty() {
                 return Ok(payload.len());
             }
@@ -2247,7 +2711,13 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         if iterator < -1 {
             return Ok((-1, None));
         }
-        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        let (code, scope, table, pk) = self
+            .frame
+            .caches
+            .as_ref()
+            .kv
+            .get(iterator)
+            .map_err(state_err)?;
         let Some(next_pk) = self
             .state
             .kv_upperbound_pk_into_buf(
@@ -2255,12 +2725,13 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 scope,
                 table,
                 pk,
-                &mut self.caches.as_mut().kv_scratch_buf,
+                &mut self.frame.caches.as_mut().kv_scratch_buf,
             )
             .map_err(state_err)?
         else {
-            self.last_kv_key = None;
+            self.frame.last_kv_key = None;
             let ei = self
+                .frame
                 .caches
                 .as_ref()
                 .kv
@@ -2268,14 +2739,20 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .map_err(state_err)?;
             return Ok((ei, None));
         };
-        self.last_kv_key = Some((code, scope, table, next_pk));
-        let itr = self.caches.as_mut().kv.add((code, scope, table, next_pk));
+        self.frame.last_kv_key = Some((code, scope, table, next_pk));
+        let itr = self
+            .frame
+            .caches
+            .as_mut()
+            .kv
+            .add((code, scope, table, next_pk));
         Ok((itr, Some(next_pk)))
     }
 
     fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
         if iterator < -1 {
             let tab = match self
+                .frame
                 .caches
                 .as_ref()
                 .kv
@@ -2284,7 +2761,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             {
                 Some(EndIteratorTarget::Active(tab)) => tab,
                 Some(EndIteratorTarget::Retired) => {
-                    self.last_kv_key = None;
+                    self.frame.last_kv_key = None;
                     return Ok((-1, None));
                 }
                 None => {
@@ -2299,18 +2776,29 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     tab.0,
                     tab.1,
                     tab.2,
-                    &mut self.caches.as_mut().kv_scratch_buf,
+                    &mut self.frame.caches.as_mut().kv_scratch_buf,
                 )
                 .map_err(state_err)?
             else {
-                self.last_kv_key = None;
+                self.frame.last_kv_key = None;
                 return Ok((-1, None));
             };
-            self.last_kv_key = Some((tab.0, tab.1, tab.2, last_pk));
-            let itr = self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, last_pk));
+            self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, last_pk));
+            let itr = self
+                .frame
+                .caches
+                .as_mut()
+                .kv
+                .add((tab.0, tab.1, tab.2, last_pk));
             return Ok((itr, Some(last_pk)));
         }
-        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        let (code, scope, table, pk) = self
+            .frame
+            .caches
+            .as_ref()
+            .kv
+            .get(iterator)
+            .map_err(state_err)?;
         let Some(prev_pk) = self
             .state
             .kv_previous_pk_into_buf(
@@ -2318,15 +2806,20 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 scope,
                 table,
                 pk,
-                &mut self.caches.as_mut().kv_scratch_buf,
+                &mut self.frame.caches.as_mut().kv_scratch_buf,
             )
             .map_err(state_err)?
         else {
-            self.last_kv_key = None;
+            self.frame.last_kv_key = None;
             return Ok((-1, None));
         };
-        self.last_kv_key = Some((code, scope, table, prev_pk));
-        let itr = self.caches.as_mut().kv.add((code, scope, table, prev_pk));
+        self.frame.last_kv_key = Some((code, scope, table, prev_pk));
+        let itr = self
+            .frame
+            .caches
+            .as_mut()
+            .kv
+            .add((code, scope, table, prev_pk));
         Ok((itr, Some(prev_pk)))
     }
 
@@ -2338,7 +2831,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok(-1);
         }
         if self
@@ -2348,15 +2841,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 tab.1,
                 tab.2,
                 id,
-                &mut self.caches.as_mut().kv_scratch_buf,
+                &mut self.frame.caches.as_mut().kv_scratch_buf,
             )
             .map_err(state_err)?
         {
             self.on_table_known_present(tab, FAMILY_KV);
-            self.last_kv_key = Some((tab.0, tab.1, tab.2, id));
-            return Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)));
+            self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, id));
+            return Ok(self.frame.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)));
         }
-        self.last_kv_key = None;
+        self.frame.last_kv_key = None;
         let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
             return Ok(-1);
         };
@@ -2371,7 +2864,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok(-1);
         }
         if let Some(pk) = self
@@ -2381,15 +2874,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 tab.1,
                 tab.2,
                 id,
-                &mut self.caches.as_mut().kv_scratch_buf,
+                &mut self.frame.caches.as_mut().kv_scratch_buf,
             )
             .map_err(state_err)?
         {
             self.on_table_known_present(tab, FAMILY_KV);
-            self.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
-            return Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
+            self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
+            return Ok(self.frame.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
         }
-        self.last_kv_key = None;
+        self.frame.last_kv_key = None;
         let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
             return Ok(-1);
         };
@@ -2404,7 +2897,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok(-1);
         }
         if let Some(pk) = self
@@ -2414,15 +2907,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 tab.1,
                 tab.2,
                 id,
-                &mut self.caches.as_mut().kv_scratch_buf,
+                &mut self.frame.caches.as_mut().kv_scratch_buf,
             )
             .map_err(state_err)?
         {
             self.on_table_known_present(tab, FAMILY_KV);
-            self.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
-            return Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
+            self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
+            return Ok(self.frame.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
         }
-        self.last_kv_key = None;
+        self.frame.last_kv_key = None;
         let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
             return Ok(-1);
         };
@@ -2447,7 +2940,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         secondary: DbSecondaryKey,
     ) -> Result<i32, HostError> {
         self.require_writable("db_sec_store")?;
-        let code = self.receiver.as_u64();
+        let code = self.frame.receiver.as_u64();
         let s = scope.as_u64();
         let t = table.as_u64();
         let p = payer.as_u64();
@@ -2484,8 +2977,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             }
         };
         self.on_table_store((code, s, t), family, tab.payer, tab.count);
-        self.sec_key_cache.put(kind, (code, s, t, id), secondary);
-        let itr = family_cache_mut(self.caches.as_mut(), family).add((code, s, t, id));
+        self.frame
+            .sec_key_cache
+            .put(kind, (code, s, t, id), secondary);
+        let itr = family_cache_mut(self.frame.caches.as_mut(), family).add((code, s, t, id));
         self.record_stack_ram_deltas(deltas)?;
         Ok(itr)
     }
@@ -2522,11 +3017,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         };
 
         let family = sec_kind_family(kind);
-        let row = family_cache_ref(self.caches.as_ref(), family)
+        let row = family_cache_ref(self.frame.caches.as_ref(), family)
             .get(iterator)
             .map_err(state_err)?;
         self.check_table_owner(row.0)?;
-        self.sec_key_cache.invalidate(kind, row);
+        self.frame.sec_key_cache.invalidate(kind, row);
         let p = payer.as_u64();
         let deltas = match secondary {
             DbSecondaryKey::Idx64(v) => self
@@ -2564,18 +3059,18 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 )
                 .map_err(state_err)?,
         };
-        self.sec_key_cache.put(kind, row, secondary);
+        self.frame.sec_key_cache.put(kind, row, secondary);
         self.record_stack_ram_deltas(deltas)
     }
 
     fn db_sec_remove(&mut self, kind: DbSecondaryKind, iterator: i32) -> Result<(), HostError> {
         self.require_writable("db_sec_remove")?;
         let family = sec_kind_family(kind);
-        let row = family_cache_ref(self.caches.as_ref(), family)
+        let row = family_cache_ref(self.frame.caches.as_ref(), family)
             .get(iterator)
             .map_err(state_err)?;
         self.check_table_owner(row.0)?;
-        self.sec_key_cache.invalidate(kind, row);
+        self.frame.sec_key_cache.invalidate(kind, row);
         let res = match kind {
             DbSecondaryKind::Idx64 => self.state.idx64_remove_fast(row.0, row.1, row.2, row.3),
             DbSecondaryKind::Idx128 => self.state.idx128_remove_fast(row.0, row.1, row.2, row.3),
@@ -2590,20 +3085,23 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let (deltas, remaining_tab) = match res {
             Ok(out) => out,
             Err(err) => {
-                self.table_cache.invalidate((row.0, row.1, row.2));
+                self.frame.table_cache.invalidate((row.0, row.1, row.2));
                 return Err(state_err(err));
             }
         };
-        self.table_cache.put(
+        self.frame.table_cache.put(
             (row.0, row.1, row.2),
             remaining_tab.map(|t| (t.payer, t.count)),
         );
         if remaining_tab.is_none() {
             // Table incarnation removed (`count == 0`): retire end iterators across all 6 caches
             // so a re-created table gets a new end iterator (Spring `apply_context.cpp:886-921`, PRR-004).
-            self.caches.as_mut().retire_table((row.0, row.1, row.2));
+            self.frame
+                .caches
+                .as_mut()
+                .retire_table((row.0, row.1, row.2));
         }
-        family_cache_mut(self.caches.as_mut(), family)
+        family_cache_mut(self.frame.caches.as_mut(), family)
             .remove(iterator)
             .map_err(state_err)?;
         self.record_stack_ram_deltas(deltas)
@@ -2619,7 +3117,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     ) -> Result<(i32, Option<DbSecondaryKey>), HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
         let family = sec_kind_family(kind);
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
         let found: Option<DbSecondaryKey> = match kind {
@@ -2658,10 +3156,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Ok((end_itr, None));
         };
         self.on_table_known_present(tab, family);
-        self.sec_key_cache
+        self.frame
+            .sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, primary), sec);
-        let itr =
-            family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, primary));
+        let itr = family_cache_mut(self.frame.caches.as_mut(), family)
+            .add((tab.0, tab.1, tab.2, primary));
         Ok((itr, Some(sec)))
     }
 
@@ -2692,7 +3191,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
         let found: Option<(u64, DbSecondaryKey)> = match secondary {
@@ -2744,9 +3243,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Ok((end_itr, None));
         };
         self.on_table_known_present(tab, family);
-        self.sec_key_cache
+        self.frame
+            .sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
-        let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+        let itr =
+            family_cache_mut(self.frame.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
         Ok((itr, Some(pk)))
     }
 
@@ -2776,7 +3277,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
         let found: Option<(u64, DbSecondaryKey)> = match secondary {
@@ -2823,9 +3324,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Ok((end_itr, None));
         };
         self.on_table_known_present(tab, family);
-        self.sec_key_cache
+        self.frame
+            .sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
-        let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+        let itr =
+            family_cache_mut(self.frame.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
         Ok((itr, Some((pk, found_sec))))
     }
 
@@ -2855,7 +3358,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        if self.table_cache.is_known_missing(tab) {
+        if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
         let found: Option<(u64, DbSecondaryKey)> = match secondary {
@@ -2902,9 +3405,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Ok((end_itr, None));
         };
         self.on_table_known_present(tab, family);
-        self.sec_key_cache
+        self.frame
+            .sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
-        let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+        let itr =
+            family_cache_mut(self.frame.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
         Ok((itr, Some((pk, found_sec))))
     }
 
@@ -2930,7 +3435,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Ok((-1, None));
         }
         let family = sec_kind_family(kind);
-        let row = family_cache_ref(self.caches.as_ref(), family)
+        let row = family_cache_ref(self.frame.caches.as_ref(), family)
             .get(iterator)
             .map_err(state_err)?;
         let cur_sec = self.resolve_secondary_key(kind, row)?;
@@ -2975,15 +3480,16 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             }
         };
         let Some((next_pk, next_sec)) = next else {
-            let ei = family_cache_ref(self.caches.as_ref(), family)
+            let ei = family_cache_ref(self.frame.caches.as_ref(), family)
                 .end_iterator_for((row.0, row.1, row.2))
                 .map_err(state_err)?;
             return Ok((ei, None));
         };
-        self.sec_key_cache
+        self.frame
+            .sec_key_cache
             .put(kind, (row.0, row.1, row.2, next_pk), next_sec);
-        let itr =
-            family_cache_mut(self.caches.as_mut(), family).add((row.0, row.1, row.2, next_pk));
+        let itr = family_cache_mut(self.frame.caches.as_mut(), family)
+            .add((row.0, row.1, row.2, next_pk));
         Ok((itr, Some(next_pk)))
     }
 
@@ -2994,7 +3500,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     ) -> Result<(i32, Option<u64>), HostError> {
         let family = sec_kind_family(kind);
         if iterator < -1 {
-            let tab = match family_cache_ref(self.caches.as_ref(), family)
+            let tab = match family_cache_ref(self.frame.caches.as_ref(), family)
                 .resolve_end_iterator(iterator)
                 .map_err(state_err)?
             {
@@ -3043,12 +3549,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             let Some((pk, sec)) = last else {
                 return Ok((-1, None));
             };
-            self.sec_key_cache.put(kind, (tab.0, tab.1, tab.2, pk), sec);
-            let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+            self.frame
+                .sec_key_cache
+                .put(kind, (tab.0, tab.1, tab.2, pk), sec);
+            let itr =
+                family_cache_mut(self.frame.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
             return Ok((itr, Some(pk)));
         }
 
-        let row = family_cache_ref(self.caches.as_ref(), family)
+        let row = family_cache_ref(self.frame.caches.as_ref(), family)
             .get(iterator)
             .map_err(state_err)?;
         let cur_sec = self.resolve_secondary_key(kind, row)?;
@@ -3095,10 +3604,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let Some((prev_pk, prev_sec)) = prev else {
             return Ok((-1, None));
         };
-        self.sec_key_cache
+        self.frame
+            .sec_key_cache
             .put(kind, (row.0, row.1, row.2, prev_pk), prev_sec);
-        let itr =
-            family_cache_mut(self.caches.as_mut(), family).add((row.0, row.1, row.2, prev_pk));
+        let itr = family_cache_mut(self.frame.caches.as_mut(), family)
+            .add((row.0, row.1, row.2, prev_pk));
         Ok((itr, Some(prev_pk)))
     }
 }
@@ -3110,7 +3620,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         kind: DbSecondaryKind,
         row: (u64, u64, u64, u64),
     ) -> Result<DbSecondaryKey, HostError> {
-        if let Some(sec) = self.sec_key_cache.get(kind, row) {
+        if let Some(sec) = self.frame.sec_key_cache.get(kind, row) {
             return Ok(sec);
         }
         let sec = match kind {
@@ -3167,7 +3677,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                     ))
                 })?,
         };
-        self.sec_key_cache.put(kind, row, sec);
+        self.frame.sec_key_cache.put(kind, row, sec);
         Ok(sec)
     }
 
@@ -3178,9 +3688,10 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         const MAX_LEGACY_PRODUCERS: usize = 125;
         const MAX_SAVANNA_PROPOSERS: usize = 64 * 1024;
 
-        let is_savanna = self.legacy_producer_proposals.is_none();
+        let is_savanna = self.tx.legacy_producer_proposals.is_none();
         if producers.is_empty() {
             if self
+                .tx
                 .features
                 .is_activated(ProtocolFeature::DisallowEmptyProducerSchedule)
             {
@@ -3276,10 +3787,11 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         // deduplication against the last proposed policy happens later in `assemble_block`
         // (`controller.cpp:491-515, 3469-3479`).
         if is_savanna {
-            self.proposed_schedule = Some(producers);
+            self.frame.proposed_schedule = Some(producers);
             return Ok(i64::from(u32::MAX));
         }
-        if self.legacy_producer_proposals == Some(true) || producers == self.last_proposed_producers
+        if self.tx.legacy_producer_proposals == Some(true)
+            || producers == self.tx.last_proposed_producers
         {
             return Ok(-1);
         }
@@ -3292,18 +3804,18 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             })?;
         if global
             .proposed_schedule_block_num
-            .is_some_and(|height| height != self.block_num)
+            .is_some_and(|height| height != self.tx.block_num)
         {
             return Ok(-1);
         }
-        let schedule = encode_legacy_producer_schedule(self.next_proposer_version, producers)?;
+        let schedule = encode_legacy_producer_schedule(self.tx.next_proposer_version, producers)?;
         if global.proposed_schedule_block_num.is_some() && global.proposed_schedule == schedule {
             return Ok(-1);
         }
-        global.proposed_schedule_block_num = Some(self.block_num);
+        global.proposed_schedule_block_num = Some(self.tx.block_num);
         global.proposed_schedule = schedule;
         self.state.put_global_property(&global).map_err(state_err)?;
-        Ok(i64::from(self.next_proposer_version))
+        Ok(i64::from(self.tx.next_proposer_version))
     }
 }
 

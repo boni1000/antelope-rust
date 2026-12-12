@@ -57,7 +57,8 @@ use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadStat
 use crate::deep_hooks::{DeepBlockEvent, DeepEventSink, extract_block_deep_actions};
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::host_adapter::{
-    ApplyActionParams, ApplyHostBackend, ScheduledHostEvent, state_wasm_config_to_frontend,
+    ApplyActionParams, ApplyHostBackend, FrameSavepoint, ScheduledHostEvent,
+    state_wasm_config_to_frontend,
 };
 use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
 use crate::prerecover::{
@@ -478,21 +479,89 @@ type PreparedModuleKey = (Checksum256, u8, u8);
 enum EngineBackend {
     Wasmi {
         frontend: WasmFrontend,
-        engine: WasmiEngine,
-        modules: PreparedModuleLru<PreparedModuleKey, WasmiPreparedModule>,
+        engine: Arc<WasmiEngine>,
+        modules: PreparedModuleLru<PreparedModuleKey, Arc<WasmiPreparedModule>>,
     },
     Wasmtime {
         frontend: WasmFrontend,
-        engine: Box<WasmtimeEngine>,
-        modules: PreparedModuleLru<PreparedModuleKey, (WasmtimePreparedModule, bool)>,
+        engine: Arc<WasmtimeEngine>,
+        modules: PreparedModuleLru<PreparedModuleKey, (Arc<WasmtimePreparedModule>, bool)>,
     },
     Lockstep {
         wasmi_frontend: WasmFrontend,
         wasmtime_frontend: WasmFrontend,
-        engine: Box<LockstepEngine>,
-        modules:
-            PreparedModuleLru<PreparedModuleKey, (WasmiPreparedModule, WasmtimePreparedModule)>,
+        engine: Arc<LockstepEngine>,
+        modules: PreparedModuleLru<
+            PreparedModuleKey,
+            (Arc<WasmiPreparedModule>, Arc<WasmtimePreparedModule>),
+        >,
     },
+}
+
+/// Pinned engine + prepared-module handle that outlives LRU cache eviction and holds no
+/// borrow of [`PreparedCache`] while WASM code runs (sync_call Appendix A.5, invariant B8).
+enum PinnedModule {
+    Wasmi {
+        engine: Arc<WasmiEngine>,
+        module: Arc<WasmiPreparedModule>,
+        tier_name: &'static str,
+    },
+    Wasmtime {
+        engine: Arc<WasmtimeEngine>,
+        module: Arc<WasmtimePreparedModule>,
+        tier_name: &'static str,
+    },
+    Lockstep {
+        engine: Arc<LockstepEngine>,
+        wasmi: Arc<WasmiPreparedModule>,
+        winch: Arc<WasmtimePreparedModule>,
+        tier_name: &'static str,
+    },
+}
+
+impl PinnedModule {
+    fn execute(
+        &self,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+        block_num: u32,
+        cur_receiver: Name,
+        act_account: Name,
+        act_name: Name,
+    ) -> Result<ExecutionOutcome, ChainError> {
+        let map_exec_err = |tier_name: &'static str| {
+            move |e: antelope_wasm_engine::EngineError| ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "WASM engine ({tier_name}) error on {cur_receiver} <= {act_account}::{act_name}: {e}",
+                ),
+            }
+        };
+        match self {
+            Self::Wasmi {
+                engine,
+                module,
+                tier_name,
+            } => engine
+                .execute(module, invocation, host)
+                .map_err(map_exec_err(tier_name)),
+            Self::Wasmtime {
+                engine,
+                module,
+                tier_name,
+            } => engine
+                .execute(module, invocation, host)
+                .map_err(map_exec_err(tier_name)),
+            Self::Lockstep {
+                engine,
+                wasmi,
+                winch,
+                tier_name,
+            } => engine
+                .compare_executions(wasmi, winch, invocation, host)
+                .map_err(map_exec_err(tier_name)),
+        }
+    }
 }
 
 impl EngineBackend {
@@ -515,7 +584,7 @@ impl EngineBackend {
                 })?;
                 Ok(Self::Wasmi {
                     frontend: WasmFrontend::for_wasmi(),
-                    engine,
+                    engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
@@ -525,7 +594,7 @@ impl EngineBackend {
                 })?;
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_native_compiled(),
-                    engine: Box::new(engine),
+                    engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
@@ -540,7 +609,7 @@ impl EngineBackend {
                 }
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_native_compiled(),
-                    engine: Box::new(engine),
+                    engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
@@ -553,7 +622,7 @@ impl EngineBackend {
                 }
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_native_compiled(),
-                    engine: Box::new(engine),
+                    engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
@@ -564,7 +633,7 @@ impl EngineBackend {
                 Ok(Self::Lockstep {
                     wasmi_frontend: WasmFrontend::for_wasmi(),
                     wasmtime_frontend: WasmFrontend::for_in_module_softfloat(),
-                    engine: Box::new(engine),
+                    engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
             }
@@ -799,7 +868,7 @@ impl PreparedCache {
                 self.compile_us_total = self
                     .compile_us_total
                     .saturating_add(c_t0.elapsed().as_micros() as u64);
-                let (slot, _evicted) = modules.insert(key, prepared);
+                let (slot, _evicted) = modules.insert(key, Arc::new(prepared));
                 Ok((slot, false))
             }
             EngineBackend::Wasmtime {
@@ -843,7 +912,7 @@ impl PreparedCache {
                 self.compile_us_total = self
                     .compile_us_total
                     .saturating_add(c_t0.elapsed().as_micros() as u64);
-                let (slot, _evicted) = modules.insert(key, (prepared, needs_savepoint));
+                let (slot, _evicted) = modules.insert(key, (Arc::new(prepared), needs_savepoint));
                 Ok((slot, needs_savepoint))
             }
             EngineBackend::Lockstep {
@@ -908,7 +977,8 @@ impl PreparedCache {
                 self.compile_us_total = self
                     .compile_us_total
                     .saturating_add(c_t0.elapsed().as_micros() as u64);
-                let (slot, _evicted) = modules.insert(key, (wasmi_mod, winch_mod));
+                let (slot, _evicted) =
+                    modules.insert(key, (Arc::new(wasmi_mod), Arc::new(winch_mod)));
                 Ok((slot, false))
             }
         }
@@ -960,29 +1030,26 @@ impl PreparedCache {
                     ),
                 }
             })?;
-            let (slot, _evicted) = modules.insert(key, (prepared, false));
+            let (slot, _evicted) = modules.insert(key, (Arc::new(prepared), false));
             return Ok(slot);
         }
         Ok(LRU_NONE)
     }
 
-    /// Executes an already-cached `(code_hash, vm_type, vm_version)` module directly via its
-    /// pre-resolved LRU slot (zero second hash lookup) and promotes it to MRU in O(1).
+    /// Pins an already-cached `(code_hash, vm_type, vm_version)` module via its pre-resolved
+    /// LRU slot (O(1) MRU promotion, zero second hash lookup) and returns a [`PinnedModule`]
+    /// handle that holds no borrow of `self` during execution (Appendix A.5, invariant B8).
     #[allow(clippy::too_many_arguments)]
-    fn execute_cached_slot(
+    fn pin_cached_slot(
         &mut self,
         slot_idx: usize,
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
         allow_modern_profile: bool,
-        invocation: &ApplyInvocation,
-        host: &mut dyn HostContext,
         block_num: u32,
-        cur_receiver: Name,
-        act: &Action,
         was_hit: bool,
-    ) -> Result<ExecutionOutcome, ChainError> {
+    ) -> Result<PinnedModule, ChainError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
         if !valid_profile {
@@ -996,15 +1063,7 @@ impl PreparedCache {
         }
         let key = (code_hash, vm_type, vm_version);
         let tier_name = self.tier.as_str();
-        let map_exec_err = |e: antelope_wasm_engine::EngineError| ChainError::ValidationFailed {
-            block_num,
-            reason: format!(
-                "WASM engine ({tier_name}) error on {cur_receiver} <= {}::{}: {e}",
-                act.account, act.name
-            ),
-        };
-        let e_t0 = Instant::now();
-        let res = match &mut self.backend {
+        match &mut self.backend {
             EngineBackend::Wasmi {
                 engine, modules, ..
             } => {
@@ -1014,9 +1073,11 @@ impl PreparedCache {
                         reason: format!("missing cached wasmi module {code_hash}"),
                     }
                 })?;
-                engine
-                    .execute(prepared, invocation, host)
-                    .map_err(map_exec_err)
+                Ok(PinnedModule::Wasmi {
+                    engine: Arc::clone(engine),
+                    module: Arc::clone(prepared),
+                    tier_name,
+                })
             }
             EngineBackend::Wasmtime {
                 engine, modules, ..
@@ -1027,9 +1088,11 @@ impl PreparedCache {
                         reason: format!("missing cached wasmtime module {code_hash}"),
                     }
                 })?;
-                engine
-                    .execute(prepared, invocation, host)
-                    .map_err(map_exec_err)
+                Ok(PinnedModule::Wasmtime {
+                    engine: Arc::clone(engine),
+                    module: Arc::clone(prepared),
+                    tier_name,
+                })
             }
             EngineBackend::Lockstep {
                 engine, modules, ..
@@ -1041,16 +1104,20 @@ impl PreparedCache {
                             reason: format!("missing cached lockstep module {code_hash}"),
                         }
                     })?;
-                engine
-                    .compare_executions(wasmi_mod, winch_mod, invocation, host)
-                    .map_err(map_exec_err)
+                Ok(PinnedModule::Lockstep {
+                    engine: Arc::clone(engine),
+                    wasmi: Arc::clone(wasmi_mod),
+                    winch: Arc::clone(winch_mod),
+                    tier_name,
+                })
             }
-        };
+        }
+    }
+
+    #[inline]
+    fn record_exec_stats(&mut self, elapsed_us: u64) {
         self.exec_calls = self.exec_calls.saturating_add(1);
-        self.exec_us_total = self
-            .exec_us_total
-            .saturating_add(e_t0.elapsed().as_micros() as u64);
-        res
+        self.exec_us_total = self.exec_us_total.saturating_add(elapsed_us);
     }
 }
 
@@ -6763,7 +6830,6 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     num_key_types: u32,
     notified_names: &[Name],
     tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
-    block_pending_ref: &BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
     host_deadline: Option<Instant>,
     cancel_flag: Option<&AtomicBool>,
     slot_idx: usize,
@@ -6774,6 +6840,15 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     invocation: &ApplyInvocation,
     was_hit: bool,
 ) -> Result<(ExecutionOutcome, crate::host_adapter::ApplyHostOutputs), ChainError> {
+    let pinned = wasm_cache.pin_cached_slot(
+        slot_idx,
+        code_hash,
+        vm_type,
+        vm_version,
+        allow_modern_profile,
+        env.block_num,
+        was_hit,
+    )?;
     let backend = ApplyHostBackend::with_caches(
         state,
         iterator_caches,
@@ -6813,7 +6888,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     .with_custom_intrinsics(&env.spec.extensions.custom_intrinsics)
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)
-    .with_pending_limits(tx_pending_limits, block_pending_ref);
+    .with_pending_limits_cell(tx_pending_limits, &env.block_pending_limits);
     let backend = match packed_trx_id {
         Some(id) => backend.with_enclosing_transaction_id(id),
         None => backend,
@@ -6827,19 +6902,16 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         None => backend,
     };
     let mut runtime = HostRuntime::new(backend);
-    let res = wasm_cache.execute_cached_slot(
-        slot_idx,
-        code_hash,
-        vm_type,
-        vm_version,
-        allow_modern_profile,
+    let e_t0 = Instant::now();
+    let res = pinned.execute(
         invocation,
         &mut runtime,
         env.block_num,
         cur_receiver,
-        act,
-        was_hit,
+        act.account,
+        act.name,
     )?;
+    wasm_cache.record_exec_stats(e_t0.elapsed().as_micros() as u64);
     let out = runtime.into_backend().into_outputs();
     Ok((res, out))
 }
@@ -7199,21 +7271,16 @@ fn execute_action_tree<B: FinalizedBackend>(
                 deadline_us: invocation_deadline_us,
             };
 
-            // Open an action-level undo frame AND snapshot non-`ChainState` side state
-            // (`iterator_caches` + `tx_pending_limits`) ONLY when this cached module can actually
-            // trigger `NegativeMemoryGrowFallback` (PRR-019).
-            let (saved_iter_caches, saved_tx_pending) = if needs_savepoint {
-                state.start_session(antelope_state::UndoLevel::Transaction);
-                (
-                    Some(Box::new(iterator_caches.clone())),
-                    Some(tx_pending_limits.clone()),
-                )
+            // Open a frame savepoint ONLY when this cached module can trigger
+            // `NegativeMemoryGrowFallback` (PRR-019, sync_call Appendix A.6).
+            // An action that makes no calls and cannot shrink memory opens zero undo sessions.
+            let savepoint = if needs_savepoint {
+                FrameSavepoint::open(state, Some(tx_pending_limits), Some(iterator_caches))
             } else {
-                (None, None)
+                FrameSavepoint::none()
             };
 
             let num_key_types = env.num_supported_key_types(state);
-            let block_pending_ref = env.block_pending_limits.borrow();
             let (exec_res, outputs) = {
                 let res = run_wasm_apply_slot(
                     state,
@@ -7235,7 +7302,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                     num_key_types,
                     notified_names.as_slice(),
                     tx_pending_limits,
-                    &block_pending_ref,
                     tx_deadline.host_deadline(),
                     tx_deadline.cancel_flag(),
                     slot_idx,
@@ -7249,14 +7315,12 @@ fn execute_action_tree<B: FinalizedBackend>(
                 match res {
                     Ok(pair) => pair,
                     Err(e) => {
-                        if needs_savepoint {
-                            let _ = state.undo_session();
-                            if let Some(prev) = saved_iter_caches {
-                                *iterator_caches = *prev;
-                            }
-                            if let Some(prev) = saved_tx_pending {
-                                *tx_pending_limits = prev;
-                            }
+                        if savepoint.is_active() {
+                            let _ = savepoint.rollback(
+                                state,
+                                Some(tx_pending_limits),
+                                Some(iterator_caches),
+                            );
                             env.invalidate_all_caches();
                         }
                         return Err(TxExecError::NonDeterministic(e));
@@ -7270,15 +7334,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     antelope_wasm_engine::TrapKind::NegativeMemoryGrowFallback
                 )
             ) {
-                if needs_savepoint {
-                    state.undo_session()?;
-                }
-                if let Some(prev) = saved_iter_caches {
-                    *iterator_caches = *prev;
-                }
-                if let Some(prev) = saved_tx_pending {
-                    *tx_pending_limits = prev;
-                }
+                savepoint.rollback(state, Some(tx_pending_limits), Some(iterator_caches))?;
                 env.invalidate_all_caches();
                 let code_row = state
                     .get_code(
@@ -7343,7 +7399,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                     num_key_types,
                     notified_names.as_slice(),
                     tx_pending_limits,
-                    &block_pending_ref,
                     tx_deadline.host_deadline(),
                     tx_deadline.cancel_flag(),
                     fb_slot,
@@ -7356,12 +7411,9 @@ fn execute_action_tree<B: FinalizedBackend>(
                 )
                 .map_err(TxExecError::NonDeterministic)?
             } else {
-                if needs_savepoint {
-                    state.squash_session()?;
-                }
+                savepoint.commit(state)?;
                 (exec_res, outputs)
             };
-            drop(block_pending_ref);
 
             if privileged {
                 // A privileged contract may call `set_blockchain_parameters_packed`,
@@ -8956,3 +9008,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sync_call_stage1_tests.rs"]
+mod sync_call_stage1_tests;
