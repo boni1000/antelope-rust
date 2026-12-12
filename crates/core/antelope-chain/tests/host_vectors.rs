@@ -1,0 +1,1968 @@
+//! Runner for the shared host-function test vectors in `tests/fixtures/host-vectors/`.
+//!
+//! Each file there describes one host function: its import, its activation rule, and a list of
+//! calls (arguments plus linear memory) with the single outcome every implementation must
+//! produce. The format is specified by `host-vectors.schema.json` and the `README.md` beside it.
+//!
+//! This runner follows the README's rules for runners:
+//!
+//! 1. A file with an unknown `schema_version` is rejected.
+//! 2. Every case runs on every execution tier (`Wasmi`, `Winch`, `Cranelift`).
+//! 3. Every case runs as a real contract call. A WebAssembly module is generated per case; it
+//!    holds nothing but that case's memory and its one call to the host function.
+//! 4. An unknown field, or an unresolved `blob` or `source` name, fails the load.
+//! 5. The files are vendored, and their SHA-256 is pinned below.
+//!
+//! What this runner does not support yet, and rejects when a file uses it: `out_span`
+//! arguments, `outputs`, and a result type other than `i32`.
+//!
+//! Trap kinds: this implementation reports an out-of-bounds span and a module without memory
+//! through the same pointer check, and an overlap through a separate one, so the kinds
+//! `access_violation` and `aliasing` are told apart. Any other abort maps to `other`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+use antelope_chain::{
+    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
+    ProduceBlockRequest, ProtocolFeature, SavannaChainController,
+    alcor_mldsa_verify_feature_digest, put_chain_permission, well_known_name,
+};
+use antelope_crypto::{
+    CanonicalCheckMode, LocalKeyStore, PrivateKey, bls_public_key_from_secret,
+    bls_secret_key_from_seed, recover_k1, sha256, sign_k1_compact,
+};
+use antelope_finality::{FinalityCore, FinalizerAuthority, FinalizerPolicy, SavannaBootstrapState};
+use antelope_primitives::codec::{FcEncode, FcWriter};
+use antelope_primitives::{
+    Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
+    Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, HeaderExtension,
+    IncrementalMerkleTree, KeyWeight, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
+    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SignedTransaction, Transaction,
+    TransactionHeader, VarUint32, WireBlsPublicKey, WirePublicKey, WireSignature,
+};
+use antelope_state::types::{
+    AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
+    DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow, Ratio,
+    ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    UsageAccumulator, WasmConfig as StateWasmConfig,
+};
+use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
+use antelope_wasm_frontend::{FEAT_ALL, whitelisted_intrinsics_for_mask};
+use serde::Deserialize;
+
+const PROPER_SVNN_SCHEDULE_VERSION: u32 = 1u32 << 31;
+const ALCOR_TOML: &str = include_str!("../../../../specs/alcor-testnet.toml");
+
+// ---------------------------------------------------------------------------------------------
+// Vendored vector files
+// ---------------------------------------------------------------------------------------------
+
+/// A vendored vector file and the SHA-256 of its text with LF line endings.
+///
+/// The hash is taken over LF text so that a checkout with CRLF conversion pins the same value.
+/// Changing a file means changing its hash here in the same commit.
+struct Vendored {
+    name: &'static str,
+    text: &'static str,
+    sha256_lf: &'static str,
+}
+
+const MLDSA_VERIFY: Vendored = Vendored {
+    name: "mldsa_verify.json",
+    text: include_str!("fixtures/host-vectors/mldsa_verify.json"),
+    sha256_lf: "a0923aebcd584a1d7a712967250ed61c61f884162dd9ed74914ee9acd7988beb",
+};
+
+/// The account every generated case contract is deployed to.
+const CASE_ACCOUNT: &str = "hostvec";
+
+/// Bytes in one WebAssembly page.
+const PAGE_BYTES: u64 = 65_536;
+
+// ---------------------------------------------------------------------------------------------
+// Chain and WebAssembly helpers (the same test chain the other suites in this crate build)
+// ---------------------------------------------------------------------------------------------
+
+const WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+const TY_I32: u8 = 0x7F;
+const TY_I64: u8 = 0x7E;
+
+fn n(s: &str) -> Name {
+    Name::from_str(s).expect("valid antelope name")
+}
+
+fn push_leb_u32(out: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn push_leb_i32(out: &mut Vec<u8>, mut val: i32) {
+    loop {
+        let b = (val & 0x7F) as u8;
+        val >>= 7;
+        let done = (val == 0 && (b & 0x40) == 0) || (val == -1 && (b & 0x40) != 0);
+        out.push(if done { b } else { b | 0x80 });
+        if done {
+            break;
+        }
+    }
+}
+
+fn push_leb_i64(out: &mut Vec<u8>, mut val: i64) {
+    loop {
+        let b = (val & 0x7F) as u8;
+        val >>= 7;
+        let done = (val == 0 && (b & 0x40) == 0) || (val == -1 && (b & 0x40) != 0);
+        out.push(if done { b } else { b | 0x80 });
+        if done {
+            break;
+        }
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    push_leb_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn push_section(wasm: &mut Vec<u8>, id: u8, body: &[u8]) {
+    wasm.push(id);
+    push_leb_u32(wasm, body.len() as u32);
+    wasm.extend_from_slice(body);
+}
+
+fn push_func_type(out: &mut Vec<u8>, params: &[u8], results: &[u8]) {
+    out.push(0x60);
+    push_leb_u32(out, params.len() as u32);
+    out.extend_from_slice(params);
+    push_leb_u32(out, results.len() as u32);
+    out.extend_from_slice(results);
+}
+
+fn push_import_func(out: &mut Vec<u8>, module: &str, name: &str, ty_idx: u32) {
+    push_str(out, module);
+    push_str(out, name);
+    out.push(0x00);
+    push_leb_u32(out, ty_idx);
+}
+
+fn deterministic_k1(tag: u8) -> ([u8; 32], WirePublicKey) {
+    let mut sk = sha256(&[b"ALCOR_PARITY_K1".as_slice(), &[tag]].concat()).0;
+    sk[0] &= 0x3F;
+    sk[31] |= 1;
+    let probe = Checksum256([0x33u8; 32]);
+    let sig = sign_k1_compact(&sk, &probe).expect("sign probe");
+    let pk = recover_k1(&probe, &sig, CanonicalCheckMode::EnforceCanonical).expect("recover");
+    (sk, WirePublicKey::K1(pk))
+}
+
+fn sorted_authority(threshold: u32, mut keys: Vec<KeyWeight>) -> Authority {
+    keys.sort_by(|a, b| a.key.cmp(&b.key));
+    Authority {
+        threshold,
+        keys,
+        accounts: Vec::new(),
+        waits: Vec::new(),
+    }
+}
+
+fn default_chain_config() -> ChainConfig {
+    ChainConfig {
+        max_block_net_usage: 1_048_576,
+        target_block_net_usage_pct: 1000,
+        max_transaction_net_usage: 524_288,
+        base_per_transaction_net_usage: 12,
+        net_usage_leeway: 500,
+        context_free_discount_net_usage_num: 20,
+        context_free_discount_net_usage_den: 100,
+        max_block_cpu_usage: 5_000_000,
+        target_block_cpu_usage_pct: 1000,
+        max_transaction_cpu_usage: 2_000_000,
+        min_transaction_cpu_usage: 100,
+        max_transaction_lifetime: 3600,
+        deferred_trx_expiration_window: 600,
+        max_transaction_delay: 45 * 86_400,
+        max_inline_action_size: 524_288,
+        max_inline_action_depth: 6,
+        max_authority_depth: 6,
+        max_action_return_value_size: 256,
+    }
+}
+
+fn seed_account(state: &mut ChainState<MemBackend>, name: Name, auth: Authority, privileged: bool) {
+    state
+        .put_account(&AccountRow {
+            name: name.as_u64(),
+            creation_date: 1000,
+            abi: vec![],
+        })
+        .unwrap();
+    state
+        .put_account_metadata(&AccountMetadataRow {
+            name: name.as_u64(),
+            recv_sequence: 0,
+            auth_sequence: 0,
+            code_sequence: 0,
+            abi_sequence: 0,
+            code_hash: [0u8; 32],
+            last_code_update: 0,
+            flags: if privileged {
+                ACCOUNT_FLAG_PRIVILEGED
+            } else {
+                0
+            },
+            vm_type: 0,
+            vm_version: 0,
+        })
+        .unwrap();
+    for (perm, parent) in [
+        ("owner", 0u64),
+        ("active", well_known_name("owner").as_u64()),
+    ] {
+        put_chain_permission(
+            state,
+            &ChainPermissionRow {
+                owner: name.as_u64(),
+                name: well_known_name(perm).as_u64(),
+                parent,
+                last_updated: 0,
+                last_used: 0,
+                auth: auth.clone(),
+            },
+        )
+        .unwrap();
+        state
+            .put_permission_usage(name.as_u64(), well_known_name(perm).as_u64(), 0)
+            .unwrap();
+    }
+    state
+        .put_resource_limits(&ResourceLimitsRow {
+            owner: name.as_u64(),
+            net_weight: -1,
+            cpu_weight: -1,
+            ram_bytes: -1,
+        })
+        .unwrap();
+    state
+        .put_resource_usage(&ResourceUsageRow {
+            owner: name.as_u64(),
+            net_usage: UsageAccumulator {
+                last_ordinal: 0,
+                value_ex: 0,
+                consumed: 0,
+            },
+            cpu_usage: UsageAccumulator {
+                last_ordinal: 0,
+                value_ex: 0,
+                consumed: 0,
+            },
+            ram_usage: 0,
+        })
+        .unwrap();
+}
+
+fn encode_v8_savanna_state_bytes(
+    bootstrap: &SavannaBootstrapState,
+    genesis_block_num: u32,
+) -> Vec<u8> {
+    let mut bs = FcWriter::new();
+    bs.write_u8(0);
+    bs.write_u8(1);
+    bootstrap.block_id.fc_encode(&mut bs).unwrap();
+    bootstrap.header.fc_encode(&mut bs).unwrap();
+    bs.write_u8(1);
+    bs.write_varuint32(u32::try_from(bootstrap.activated_protocol_features.len()).unwrap());
+    for d in &bootstrap.activated_protocol_features {
+        d.fc_encode(&mut bs).unwrap();
+    }
+    let links = bootstrap.core.links().to_vec();
+    bs.write_varuint32(u32::try_from(links.len()).unwrap());
+    for l in &links {
+        bs.write_raw(&l.source_block_num.to_le_bytes());
+        bs.write_raw(&l.target_block_num.to_le_bytes());
+        bs.write_u8(u8::from(l.is_strong));
+    }
+    let refs = bootstrap.core.refs().to_vec();
+    bs.write_varuint32(u32::try_from(refs.len()).unwrap());
+    for r in &refs {
+        r.block_id.fc_encode(&mut bs).unwrap();
+        r.timestamp.fc_encode(&mut bs).unwrap();
+        r.finality_digest.fc_encode(&mut bs).unwrap();
+        bs.write_raw(&r.active_policy_generation.to_le_bytes());
+        bs.write_raw(&r.pending_policy_generation.to_le_bytes());
+    }
+    bootstrap
+        .core
+        .genesis_timestamp()
+        .fc_encode(&mut bs)
+        .unwrap();
+
+    bs.write_u8(1);
+    bs.write_raw(&bootstrap.active_finalizer_policy.generation.to_le_bytes());
+    bs.write_raw(&bootstrap.active_finalizer_policy.threshold.to_le_bytes());
+    bs.write_varuint32(u32::try_from(bootstrap.active_finalizer_policy.finalizers.len()).unwrap());
+    for f in &bootstrap.active_finalizer_policy.finalizers {
+        bs.write_str(&f.description).unwrap();
+        bs.write_raw(&f.weight.to_le_bytes());
+        WireBlsPublicKey(*f.public_key.as_bytes())
+            .fc_encode(&mut bs)
+            .unwrap();
+    }
+    bs.write_u8(1);
+    bootstrap.active_proposer_policy.fc_encode(&mut bs).unwrap();
+    bs.write_u8(0);
+    bs.write_u8(0);
+    bs.write_varuint32(0);
+    bs.write_u8(0);
+    bs.write_u8(0);
+    bs.write_raw(&bootstrap.finalizer_policy_generation.to_le_bytes());
+    bootstrap
+        .last_pending_finalizer_policy_digest
+        .fc_encode(&mut bs)
+        .unwrap();
+    bootstrap
+        .last_pending_finalizer_policy_start_timestamp
+        .fc_encode(&mut bs)
+        .unwrap();
+
+    let mut tree = IncrementalMerkleTree::default();
+    let genesis_leaf = FinalityLeafNode::new(
+        genesis_block_num,
+        bootstrap.header.timestamp,
+        BlockSlot::new(0),
+        Checksum256::ZERO,
+        Checksum256::ZERO,
+    );
+    tree.append(genesis_leaf.digest().unwrap());
+    let root = tree.root();
+    bs.write_u8(1);
+    tree.fc_encode(&mut bs).unwrap();
+    bs.write_varuint32(1);
+    root.fc_encode(&mut bs).unwrap();
+    bs.into_bytes()
+}
+
+fn build_controller_with_tier(
+    spec: ChainSpec,
+    tier: ExecutionTier,
+    preactivate_alcor_mldsa: bool,
+    k1_pk: WirePublicKey,
+    accounts: &[(Name, bool)],
+) -> (SavannaChainController<MemBackend>, Checksum256, BlockSlot) {
+    let genesis_block_num = 100u32;
+    let genesis_slot = BlockSlot::new(10_000);
+    let chain_id = spec.network.chain_id;
+
+    let prod = ProducerAuthority {
+        producer_name: EOSIO_ACCOUNT,
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: k1_pk.clone(),
+                weight: 1,
+            }],
+        }),
+    };
+    let auth = sorted_authority(
+        1,
+        vec![KeyWeight {
+            key: k1_pk,
+            weight: 1,
+        }],
+    );
+
+    let bls_sk = bls_secret_key_from_seed(&sha256(b"ALCOR_PARITY_BLS").0).unwrap();
+    let bls_pk = bls_public_key_from_secret(&bls_sk).unwrap();
+    let active_finalizer_policy = FinalizerPolicy {
+        generation: 1,
+        threshold: 1,
+        finalizers: vec![FinalizerAuthority {
+            description: "fin0".into(),
+            weight: 1,
+            public_key: bls_pk,
+        }],
+    };
+    let fin_policy_digest = active_finalizer_policy.digest().unwrap();
+    let active_proposer_policy = ProposerPolicy {
+        proposal_time: genesis_slot,
+        proposer_schedule: ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![prod],
+        },
+    };
+    let mut prev_99 = [0u8; 32];
+    prev_99[0..4].copy_from_slice(&99u32.to_be_bytes());
+    let genesis_header = BlockHeader {
+        timestamp: genesis_slot,
+        producer: EOSIO_ACCOUNT,
+        confirmed: 0,
+        previous: Checksum256::from_bytes(prev_99),
+        transaction_mroot: Checksum256::ZERO,
+        action_mroot: Checksum256::ZERO,
+        schedule_version: PROPER_SVNN_SCHEDULE_VERSION,
+        new_producers: None,
+        header_extensions: vec![
+            HeaderExtension::Finality(FinalityExtension {
+                qc_claim: QcClaim {
+                    block_num: genesis_block_num,
+                    is_strong_qc: false,
+                },
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            })
+            .to_extension()
+            .unwrap(),
+        ],
+    };
+    let genesis_id = genesis_header.block_id().unwrap();
+    let core = FinalityCore::create_for_genesis_block(genesis_id, genesis_slot);
+
+    let mut activated_digests: Vec<Checksum256> = ProtocolFeature::ALL
+        .iter()
+        .map(|f| f.default_digest())
+        .collect();
+    let mut whitelisted: Vec<String> = whitelisted_intrinsics_for_mask(FEAT_ALL)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if preactivate_alcor_mldsa {
+        activated_digests.push(alcor_mldsa_verify_feature_digest());
+        whitelisted.push("mldsa_verify".to_owned());
+    }
+    let activated_set: BTreeSet<Checksum256> = activated_digests.iter().copied().collect();
+
+    let bootstrap = SavannaBootstrapState {
+        block_id: genesis_id,
+        header: genesis_header,
+        activated_protocol_features: activated_set,
+        core,
+        active_finalizer_policy,
+        active_proposer_policy,
+        latest_proposed_proposer_policy: None,
+        latest_pending_proposer_policy: None,
+        proposed_finalizer_policies: vec![],
+        pending_finalizer_policy: None,
+        latest_qc_claim_block_active_finalizer_policy: None,
+        finalizer_policy_generation: 1,
+        last_pending_finalizer_policy_digest: fin_policy_digest,
+        last_pending_finalizer_policy_start_timestamp: genesis_slot,
+    };
+
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let raw_bs = encode_v8_savanna_state_bytes(&bootstrap, genesis_block_num);
+    state
+        .put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)
+        .unwrap();
+    state
+        .put_global_property(&GlobalPropertyRow {
+            proposed_schedule_block_num: None,
+            proposed_schedule: antelope_state::types::ProducerAuthoritySchedule {
+                version: 1,
+                producers: vec![],
+            },
+            configuration: default_chain_config(),
+            chain_id: *chain_id.as_bytes(),
+            wasm_configuration: StateWasmConfig {
+                max_mutable_global_bytes: 1024,
+                max_table_elements: 1024,
+                max_section_elements: 8192,
+                max_linear_memory_init: 262_144,
+                max_func_local_bytes: 8192,
+                max_nested_structures: 1024,
+                max_symbol_bytes: 8192,
+                max_module_bytes: 20 * 1024 * 1024,
+                max_code_bytes: 20 * 1024 * 1024,
+                max_pages: 528,
+                max_call_depth: 251,
+            },
+        })
+        .unwrap();
+    state
+        .put_protocol_state(&ProtocolStateRow {
+            activated_protocol_features: activated_digests
+                .iter()
+                .map(|d| ActivatedProtocolFeature {
+                    feature_digest: *d.as_bytes(),
+                    activation_block_num: genesis_block_num,
+                })
+                .collect(),
+            preactivated_protocol_features: vec![],
+            whitelisted_intrinsics: whitelisted,
+            num_supported_key_types: 3,
+        })
+        .unwrap();
+    state
+        .put_dynamic_global_property(&DynamicGlobalPropertyRow {
+            global_action_sequence: 0,
+        })
+        .unwrap();
+    state
+        .put_resource_limits_config(&ResourceLimitsConfigRow {
+            cpu_limit_parameters: ElasticLimitParameters {
+                target: 200_000,
+                max: 5_000_000,
+                periods: 60,
+                max_multiplier: 1000,
+                contract_rate: Ratio {
+                    numerator: 99,
+                    denominator: 100,
+                },
+                expand_rate: Ratio {
+                    numerator: 1000,
+                    denominator: 999,
+                },
+            },
+            net_limit_parameters: ElasticLimitParameters {
+                target: 104_857,
+                max: 1_048_576,
+                periods: 60,
+                max_multiplier: 1000,
+                contract_rate: Ratio {
+                    numerator: 99,
+                    denominator: 100,
+                },
+                expand_rate: Ratio {
+                    numerator: 1000,
+                    denominator: 999,
+                },
+            },
+            account_cpu_usage_average_window: 86_400_000,
+            account_net_usage_average_window: 86_400_000,
+        })
+        .unwrap();
+    state
+        .put_resource_limits_state(&ResourceLimitsStateRow {
+            average_block_net_usage: UsageAccumulator {
+                last_ordinal: 0,
+                value_ex: 0,
+                consumed: 0,
+            },
+            average_block_cpu_usage: UsageAccumulator {
+                last_ordinal: 0,
+                value_ex: 0,
+                consumed: 0,
+            },
+            pending_net_usage: 0,
+            pending_cpu_usage: 0,
+            total_net_weight: 0,
+            total_cpu_weight: 0,
+            total_ram_bytes: 0,
+            virtual_net_limit: 1_048_576,
+            virtual_cpu_limit: 5_000_000,
+        })
+        .unwrap();
+    state
+        .put_block_summary(
+            (genesis_block_num & 0xFFFF) as u16,
+            &BlockSummaryRow {
+                block_id: *genesis_id.as_bytes(),
+            },
+        )
+        .unwrap();
+    for &(acct, priv_flag) in accounts {
+        seed_account(&mut state, acct, auth.clone(), priv_flag);
+    }
+
+    let mut ctrl = SavannaChainController::from_chain_state_with_tier(spec, state, tier)
+        .expect("open controller");
+    ctrl.set_max_transaction_time_us(200_000);
+    (ctrl, genesis_id, genesis_slot)
+}
+
+fn encode_setcode_action(account: Name, vmtype: u8, vmversion: u8, code: &[u8]) -> Action {
+    let mut w = FcWriter::new();
+    account.fc_encode(&mut w).unwrap();
+    vmtype.fc_encode(&mut w).unwrap();
+    vmversion.fc_encode(&mut w).unwrap();
+    code.to_vec().fc_encode(&mut w).unwrap();
+    Action {
+        account: EOSIO_ACCOUNT,
+        name: well_known_name("setcode"),
+        authorization: vec![PermissionLevel {
+            actor: account,
+            permission: well_known_name("active"),
+        }],
+        data: w.into_bytes(),
+    }
+}
+
+fn make_signed_tx(
+    spec: &ChainSpec,
+    slot: BlockSlot,
+    ref_block_num: u32,
+    ref_block_id: Checksum256,
+    actions: Vec<Action>,
+    k1_sk: &[u8; 32],
+) -> PackedTransaction {
+    let exp_sec = ((spec.timing.slot_to_timestamp_ms(slot).unwrap() / 1000) + 600) as u32;
+    let ref_prefix = u32::from_le_bytes(ref_block_id.as_bytes()[8..12].try_into().unwrap());
+    let trx = Transaction {
+        header: TransactionHeader {
+            expiration: exp_sec,
+            ref_block_num: (ref_block_num & 0xFFFF) as u16,
+            ref_block_prefix: ref_prefix,
+            max_net_usage_words: VarUint32(0),
+            max_cpu_usage_ms: 0,
+            delay_sec: VarUint32(0),
+        },
+        context_free_actions: vec![],
+        actions,
+        transaction_extensions: vec![],
+    };
+    let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
+    let sig = WireSignature::K1(sign_k1_compact(k1_sk, &digest).unwrap());
+    let signed = SignedTransaction {
+        transaction: trx,
+        signatures: vec![sig],
+        context_free_data: vec![],
+    };
+    let mut w = FcWriter::new();
+    signed.transaction.fc_encode(&mut w).unwrap();
+    PackedTransaction {
+        signatures: signed.signatures,
+        compression: CompressionType::None,
+        packed_context_free_data: vec![],
+        packed_trx: w.into_bytes(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// File format, read strictly: an unknown field anywhere is an error
+// ---------------------------------------------------------------------------------------------
+
+/// The only `schema_version` this runner reads.
+const SCHEMA_VERSION: u64 = 1;
+
+/// Upper bound on any single byte string a file may describe.
+const MAX_BYTE_STRING: usize = 1 << 24;
+
+/// Upper bound on the memory image a case may need (it travels as action data).
+const MAX_IMAGE_BYTES: usize = 256 * 1024;
+
+/// Where the runner starts placing spans whose address the case leaves open.
+const PLACE_BASE: u64 = 1024;
+
+// Fields marked as unused are part of the format for readers; the runner checks that they
+// parse and otherwise ignores them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawFile {
+    #[serde(rename = "$schema")]
+    schema: Option<String>,
+    schema_version: u64,
+    function: String,
+    module: Option<String>,
+    signature: RawSignature,
+    activation: RawActivation,
+    args: Vec<RawArg>,
+    memory: RawMemory,
+    limits: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    blobs: BTreeMap<String, String>,
+    sources: BTreeMap<String, RawSource>,
+    cases: Vec<RawCase>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSignature {
+    params: Vec<String>,
+    result: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(dead_code)]
+enum RawActivation {
+    ProtocolFeature {
+        feature_name: Option<String>,
+        feature_digest: String,
+        before: String,
+    },
+    Genesis {
+        note: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawArg {
+    name: String,
+    kind: String,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMemory {
+    Pages(RawPages),
+    Keyword(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPages {
+    pages: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawSource {
+    kind: String,
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBytes {
+    hex: Option<String>,
+    blob: Option<String>,
+    repeat: Option<RawRepeat>,
+    concat: Option<Vec<RawBytes>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepeat {
+    byte: String,
+    count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInput {
+    data: Option<RawBytes>,
+    ptr: Option<u32>,
+    len: Option<u32>,
+    value: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawExpect {
+    #[serde(rename = "return")]
+    ret: Option<i64>,
+    outputs: Option<BTreeMap<String, RawBytes>>,
+    trap: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawCase {
+    id: String,
+    description: Option<String>,
+    tags: Option<Vec<String>>,
+    memory: Option<RawMemory>,
+    inputs: BTreeMap<String, RawInput>,
+    expect: RawExpect,
+    source: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loaded form
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArgKind {
+    Span,
+    I32,
+    I64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Memory {
+    Pages(u32),
+    None,
+}
+
+impl Memory {
+    fn byte_len(self) -> u64 {
+        match self {
+            Memory::Pages(pages) => u64::from(pages) * PAGE_BYTES,
+            Memory::None => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapKind {
+    AccessViolation,
+    Aliasing,
+    Other,
+}
+
+/// What a case expects, and what a run observes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Return(i32),
+    Trap(TrapKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Activation {
+    ProtocolFeature { digest: Checksum256 },
+    Genesis,
+}
+
+/// One WebAssembly argument of the call. An `i32` is kept as its bit pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WasmArg {
+    I32(u32),
+    I64(i64),
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    id: String,
+    memory: Memory,
+    /// The call's arguments, in WebAssembly parameter order.
+    args: Vec<WasmArg>,
+    /// Address of the first byte the case writes; meaningless when `image` is empty.
+    image_base: u32,
+    /// The bytes from the first to the last address the case writes, gaps zero.
+    image: Vec<u8>,
+    expect: Outcome,
+}
+
+#[derive(Clone, Debug)]
+struct VectorFile {
+    function: String,
+    module: String,
+    /// WebAssembly parameter types of the import.
+    params: Vec<u8>,
+    activation: Activation,
+    cases: Vec<Case>,
+}
+
+fn decode_hex(text: &str, what: &str) -> Result<Vec<u8>, String> {
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!("{what}: hex must be lowercase 0-9a-f"));
+    }
+    hex::decode(text).map_err(|e| format!("{what}: {e}"))
+}
+
+fn resolve_bytes(raw: &RawBytes, blobs: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    let forms = [
+        raw.hex.is_some(),
+        raw.blob.is_some(),
+        raw.repeat.is_some(),
+        raw.concat.is_some(),
+    ];
+    if forms.iter().filter(|given| **given).count() != 1 {
+        return Err("a byte string needs exactly one of hex, blob, repeat, concat".to_owned());
+    }
+    let bytes = if let Some(text) = &raw.hex {
+        decode_hex(text, "hex")?
+    } else if let Some(name) = &raw.blob {
+        blobs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unresolved blob `{name}`"))?
+    } else if let Some(repeat) = &raw.repeat {
+        let byte = decode_hex(&repeat.byte, "repeat.byte")?;
+        if byte.len() != 1 {
+            return Err("repeat.byte must be one byte".to_owned());
+        }
+        if repeat.count as usize > MAX_BYTE_STRING {
+            return Err("repeat.count is larger than this runner allows".to_owned());
+        }
+        vec![byte[0]; repeat.count as usize]
+    } else {
+        let mut joined = Vec::new();
+        for part in raw.concat.as_deref().unwrap_or_default() {
+            joined.extend_from_slice(&resolve_bytes(part, blobs)?);
+            if joined.len() > MAX_BYTE_STRING {
+                break;
+            }
+        }
+        joined
+    };
+    if bytes.len() > MAX_BYTE_STRING {
+        return Err("byte string is larger than this runner allows".to_owned());
+    }
+    Ok(bytes)
+}
+
+fn resolve_memory(raw: &RawMemory) -> Result<Memory, String> {
+    match raw {
+        RawMemory::Pages(RawPages { pages }) if (1..=528).contains(pages) => {
+            Ok(Memory::Pages(*pages))
+        }
+        RawMemory::Pages(RawPages { pages }) => {
+            Err(format!("memory.pages must be 1..=528, got {pages}"))
+        }
+        RawMemory::Keyword(word) if word == "none" => Ok(Memory::None),
+        RawMemory::Keyword(word) => Err(format!("unknown memory keyword `{word}`")),
+    }
+}
+
+/// One span of a call after placement.
+struct PlacedSpan {
+    ptr: u32,
+    len: u32,
+    /// Bytes to write at `ptr`, if any.
+    write: Option<Vec<u8>>,
+}
+
+/// Turns a case's inputs into WebAssembly arguments and a memory image.
+///
+/// Explicit spans keep the pointer and length the case gives. A placed span gets the lowest
+/// address at or after [`PLACE_BASE`] where it fits without touching any other span.
+fn plan_call(
+    args: &[(String, ArgKind)],
+    inputs: &BTreeMap<String, RawInput>,
+    memory: Memory,
+    blobs: &BTreeMap<String, Vec<u8>>,
+) -> Result<(Vec<WasmArg>, u32, Vec<u8>), String> {
+    for name in inputs.keys() {
+        if !args.iter().any(|(declared, _)| declared == name) {
+            return Err(format!("input `{name}` is not a declared argument"));
+        }
+    }
+    let mem_len = memory.byte_len();
+
+    // Pass 1: read every input; explicit spans claim their ranges first.
+    enum Read {
+        Explicit(PlacedSpan),
+        Placed(Vec<u8>),
+        Scalar(WasmArg),
+    }
+    let mut reads = Vec::with_capacity(args.len());
+    let mut taken: Vec<(u64, u64)> = Vec::new();
+    for (name, kind) in args {
+        let input = inputs
+            .get(name)
+            .ok_or_else(|| format!("argument `{name}` has no input"))?;
+        let read = match kind {
+            ArgKind::Span => {
+                if input.value.is_some() {
+                    return Err(format!("span `{name}` cannot take `value`"));
+                }
+                let data = input
+                    .data
+                    .as_ref()
+                    .map(|raw| resolve_bytes(raw, blobs))
+                    .transpose()
+                    .map_err(|e| format!("`{name}`: {e}"))?;
+                match (input.ptr, input.len, data) {
+                    (Some(ptr), len, data) => {
+                        let len = match (len, &data) {
+                            (Some(len), _) => len,
+                            (None, Some(data)) => u32::try_from(data.len())
+                                .map_err(|_| format!("`{name}`: data too long"))?,
+                            (None, None) => {
+                                return Err(format!("`{name}`: `ptr` needs `len` or `data`"));
+                            }
+                        };
+                        let reach = u64::from(len).max(data.as_ref().map_or(0, |d| d.len() as u64));
+                        if reach > 0 {
+                            taken.push((u64::from(ptr), u64::from(ptr) + reach));
+                        }
+                        Read::Explicit(PlacedSpan {
+                            ptr,
+                            len,
+                            write: data,
+                        })
+                    }
+                    (None, Some(_), _) => return Err(format!("`{name}`: `len` needs `ptr`")),
+                    (None, None, Some(data)) => Read::Placed(data),
+                    (None, None, None) => {
+                        return Err(format!("`{name}`: a span needs `data`, or `ptr` and `len`"));
+                    }
+                }
+            }
+            ArgKind::I32 | ArgKind::I64 => {
+                if input.data.is_some() || input.ptr.is_some() || input.len.is_some() {
+                    return Err(format!("scalar `{name}` takes only `value`"));
+                }
+                let value = input
+                    .value
+                    .ok_or_else(|| format!("scalar `{name}` needs `value`"))?;
+                if *kind == ArgKind::I64 {
+                    Read::Scalar(WasmArg::I64(value))
+                } else if let Ok(signed) = i32::try_from(value) {
+                    Read::Scalar(WasmArg::I32(signed as u32))
+                } else if let Ok(unsigned) = u32::try_from(value) {
+                    Read::Scalar(WasmArg::I32(unsigned))
+                } else {
+                    return Err(format!("`{name}`: {value} does not fit in an i32"));
+                }
+            }
+        };
+        reads.push(read);
+    }
+
+    // Pass 2: place the remaining spans and collect the writes in argument order.
+    let mut wasm_args = Vec::new();
+    let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut cursor = PLACE_BASE;
+    for ((name, _), read) in args.iter().zip(reads) {
+        match read {
+            Read::Scalar(arg) => wasm_args.push(arg),
+            Read::Explicit(span) => {
+                wasm_args.push(WasmArg::I32(span.ptr));
+                wasm_args.push(WasmArg::I32(span.len));
+                if let Some(data) = span.write {
+                    // Written only if it fits; a span that reaches outside memory is the
+                    // point of such a case, and there is nowhere to put its bytes.
+                    if !data.is_empty() && u64::from(span.ptr) + data.len() as u64 <= mem_len {
+                        writes.push((u64::from(span.ptr), data));
+                    }
+                }
+            }
+            Read::Placed(data) => {
+                let len = data.len() as u64;
+                if memory == Memory::None {
+                    if len != 0 {
+                        return Err(format!("`{name}`: cannot place bytes without memory"));
+                    }
+                    wasm_args.push(WasmArg::I32(0));
+                    wasm_args.push(WasmArg::I32(0));
+                    continue;
+                }
+                let mut addr = cursor.next_multiple_of(8);
+                if len > 0 {
+                    while let Some(&(_, end)) = taken
+                        .iter()
+                        .find(|&&(start, end)| addr < end && start < addr + len)
+                    {
+                        addr = end.next_multiple_of(8);
+                    }
+                }
+                if addr + len > mem_len {
+                    return Err(format!("`{name}`: {len} bytes do not fit in memory"));
+                }
+                if len > 0 {
+                    taken.push((addr, addr + len));
+                    writes.push((addr, data));
+                }
+                cursor = addr + len + 8;
+                wasm_args.push(WasmArg::I32(addr as u32));
+                wasm_args.push(WasmArg::I32(len as u32));
+            }
+        }
+    }
+
+    let Some(base) = writes.iter().map(|(addr, _)| *addr).min() else {
+        return Ok((wasm_args, 0, Vec::new()));
+    };
+    let end = writes
+        .iter()
+        .map(|(addr, data)| addr + data.len() as u64)
+        .max()
+        .unwrap_or(base);
+    let image_len = (end - base) as usize;
+    if image_len > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "the case's bytes span {image_len} bytes of memory, more than this runner carries"
+        ));
+    }
+    let mut image = vec![0u8; image_len];
+    for (addr, data) in writes {
+        let at = (addr - base) as usize;
+        image[at..at + data.len()].copy_from_slice(&data);
+    }
+    Ok((wasm_args, base as u32, image))
+}
+
+fn wasm_type(name: &str) -> Result<u8, String> {
+    match name {
+        "i32" => Ok(TY_I32),
+        "i64" => Ok(TY_I64),
+        other => Err(format!("unknown WebAssembly type `{other}`")),
+    }
+}
+
+/// Reads and checks one vector file. Every error names what is wrong; none is skipped.
+fn load_vector_file(text: &str) -> Result<VectorFile, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    match value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(SCHEMA_VERSION) => {}
+        other => {
+            return Err(format!(
+                "schema_version {other:?} is not supported; this runner reads {SCHEMA_VERSION}"
+            ));
+        }
+    }
+    let raw: RawFile = serde_json::from_value(value).map_err(|e| format!("bad file: {e}"))?;
+
+    let mut args = Vec::with_capacity(raw.args.len());
+    let mut expected_params = Vec::new();
+    for arg in &raw.args {
+        if args.iter().any(|(name, _)| name == &arg.name) {
+            return Err(format!("argument `{}` is declared twice", arg.name));
+        }
+        let kind = match arg.kind.as_str() {
+            "span" => {
+                expected_params.extend([TY_I32, TY_I32]);
+                ArgKind::Span
+            }
+            "i32" => {
+                expected_params.push(TY_I32);
+                ArgKind::I32
+            }
+            "i64" => {
+                expected_params.push(TY_I64);
+                ArgKind::I64
+            }
+            "out_span" => {
+                return Err(format!(
+                    "argument `{}`: out_span is not supported by this runner yet",
+                    arg.name
+                ));
+            }
+            other => return Err(format!("argument `{}`: unknown kind `{other}`", arg.name)),
+        };
+        args.push((arg.name.clone(), kind));
+    }
+    let params = raw
+        .signature
+        .params
+        .iter()
+        .map(|ty| wasm_type(ty))
+        .collect::<Result<Vec<u8>, String>>()?;
+    if params != expected_params {
+        return Err("signature.params does not match the declared args".to_owned());
+    }
+    if raw.signature.result != "i32" {
+        return Err(format!(
+            "result type `{}` is not supported by this runner yet",
+            raw.signature.result
+        ));
+    }
+
+    let activation = match &raw.activation {
+        RawActivation::ProtocolFeature {
+            feature_digest,
+            before,
+            ..
+        } => {
+            if before != "setcode_rejected" {
+                return Err(format!("unknown activation.before `{before}`"));
+            }
+            let digest: [u8; 32] = decode_hex(feature_digest, "activation.feature_digest")?
+                .try_into()
+                .map_err(|_| "activation.feature_digest must be 32 bytes".to_owned())?;
+            Activation::ProtocolFeature {
+                digest: Checksum256(digest),
+            }
+        }
+        RawActivation::Genesis { .. } => Activation::Genesis,
+    };
+
+    for (name, source) in &raw.sources {
+        if !["standard", "oracle", "rule", "observed"].contains(&source.kind.as_str()) {
+            return Err(format!("source `{name}`: unknown kind `{}`", source.kind));
+        }
+    }
+    let mut blobs = BTreeMap::new();
+    for (name, text) in &raw.blobs {
+        blobs.insert(name.clone(), decode_hex(text, &format!("blob `{name}`"))?);
+    }
+    let default_memory = resolve_memory(&raw.memory)?;
+
+    let mut seen = BTreeSet::new();
+    let mut cases = Vec::with_capacity(raw.cases.len());
+    for case in &raw.cases {
+        let id = &case.id;
+        let well_formed = id.bytes().enumerate().all(|(at, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (at > 0 && b"_./-".contains(&b))
+        });
+        if id.is_empty() || !well_formed {
+            return Err(format!("case id `{id}` is not well formed"));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(format!("case id `{id}` is used twice"));
+        }
+        if !raw.sources.contains_key(&case.source) {
+            return Err(format!("case `{id}`: unresolved source `{}`", case.source));
+        }
+        let memory = match &case.memory {
+            Some(memory) => resolve_memory(memory).map_err(|e| format!("case `{id}`: {e}"))?,
+            None => default_memory,
+        };
+        if case.expect.outputs.as_ref().is_some_and(|o| !o.is_empty()) {
+            return Err(format!(
+                "case `{id}`: outputs are not supported by this runner yet"
+            ));
+        }
+        let expect = match (case.expect.ret, case.expect.trap.as_deref()) {
+            (Some(value), None) => Outcome::Return(
+                i32::try_from(value)
+                    .map_err(|_| format!("case `{id}`: return {value} is not an i32"))?,
+            ),
+            (None, Some("access_violation")) => Outcome::Trap(TrapKind::AccessViolation),
+            (None, Some("aliasing")) => Outcome::Trap(TrapKind::Aliasing),
+            (None, Some("other")) => {
+                if case.expect.note.as_deref().is_none_or(str::is_empty) {
+                    return Err(format!("case `{id}`: trap `other` needs a note"));
+                }
+                Outcome::Trap(TrapKind::Other)
+            }
+            (None, Some(kind)) => return Err(format!("case `{id}`: unknown trap `{kind}`")),
+            _ => {
+                return Err(format!(
+                    "case `{id}`: expect needs exactly one of return, trap"
+                ));
+            }
+        };
+        let (wasm_args, image_base, image) = plan_call(&args, &case.inputs, memory, &blobs)
+            .map_err(|e| format!("case `{id}`: {e}"))?;
+        cases.push(Case {
+            id: id.clone(),
+            memory,
+            args: wasm_args,
+            image_base,
+            image,
+            expect,
+        });
+    }
+    if cases.is_empty() {
+        return Err("the file has no cases".to_owned());
+    }
+
+    Ok(VectorFile {
+        function: raw.function,
+        module: raw.module.unwrap_or_else(|| "env".to_owned()),
+        params,
+        activation,
+        cases,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The contract generated for one case
+// ---------------------------------------------------------------------------------------------
+
+/// Marks an `eosio_assert_code` value raised by a case contract. The low 32 bits carry the
+/// value the host function returned, so a wrong result is reported, not just detected.
+const REPORT_CODE_BASE: u64 = 0x4856 << 32;
+
+/// Builds the module for one case:
+///
+/// ```text
+/// apply:
+///     read_action_data(image_base, image_len)     ;; only if the case writes memory
+///     rc = <function>(args...)
+///     eosio_assert_code(rc == expected, REPORT_CODE_BASE | rc)
+/// ```
+///
+/// For a case that expects a trap the condition is constant false, so a call that returns is
+/// reported with its value instead of passing.
+fn build_case_wasm(file: &VectorFile, case: &Case) -> Vec<u8> {
+    let has_image = !case.image.is_empty();
+    let mut wasm = WASM_HEADER.to_vec();
+
+    // Types: 0 = the function, 1 = eosio_assert_code, 2 = read_action_data, 3 = apply.
+    let mut type_sec = Vec::new();
+    push_leb_u32(&mut type_sec, 4);
+    push_func_type(&mut type_sec, &file.params, &[TY_I32]);
+    push_func_type(&mut type_sec, &[TY_I32, TY_I64], &[]);
+    push_func_type(&mut type_sec, &[TY_I32, TY_I32], &[TY_I32]);
+    push_func_type(&mut type_sec, &[TY_I64, TY_I64, TY_I64], &[]);
+    push_section(&mut wasm, 1, &type_sec);
+
+    // Imports: func 0 = the function, func 1 = eosio_assert_code, func 2 = read_action_data.
+    let import_count = if has_image { 3 } else { 2 };
+    let mut import_sec = Vec::new();
+    push_leb_u32(&mut import_sec, import_count);
+    push_import_func(&mut import_sec, &file.module, &file.function, 0);
+    push_import_func(&mut import_sec, "env", "eosio_assert_code", 1);
+    if has_image {
+        push_import_func(&mut import_sec, "env", "read_action_data", 2);
+    }
+    push_section(&mut wasm, 2, &import_sec);
+
+    let mut func_sec = Vec::new();
+    push_leb_u32(&mut func_sec, 1);
+    push_leb_u32(&mut func_sec, 3);
+    push_section(&mut wasm, 3, &func_sec);
+
+    if let Memory::Pages(pages) = case.memory {
+        let mut mem_sec = Vec::new();
+        push_leb_u32(&mut mem_sec, 1);
+        mem_sec.push(0x01);
+        push_leb_u32(&mut mem_sec, pages);
+        push_leb_u32(&mut mem_sec, pages);
+        push_section(&mut wasm, 5, &mem_sec);
+    }
+
+    let mut export_sec = Vec::new();
+    push_leb_u32(&mut export_sec, 1);
+    push_str(&mut export_sec, "apply");
+    export_sec.push(0x00);
+    push_leb_u32(&mut export_sec, import_count);
+    push_section(&mut wasm, 7, &export_sec);
+
+    // Local 3 holds the function's result.
+    let mut ops = Vec::new();
+    if has_image {
+        ops.push(0x41);
+        push_leb_i32(&mut ops, case.image_base as i32);
+        ops.push(0x41);
+        push_leb_i32(&mut ops, case.image.len() as i32);
+        ops.extend([0x10, 0x02, 0x1A]); // call read_action_data; drop
+    }
+    for arg in &case.args {
+        match *arg {
+            WasmArg::I32(bits) => {
+                ops.push(0x41);
+                push_leb_i32(&mut ops, bits as i32);
+            }
+            WasmArg::I64(value) => {
+                ops.push(0x42);
+                push_leb_i64(&mut ops, value);
+            }
+        }
+    }
+    ops.extend([0x10, 0x00]); // call the function
+    ops.extend([0x21, 0x03]); // local.set 3
+    match case.expect {
+        Outcome::Return(expected) => {
+            ops.extend([0x20, 0x03]); // local.get 3
+            ops.push(0x41);
+            push_leb_i32(&mut ops, expected);
+            ops.push(0x46); // i32.eq
+        }
+        Outcome::Trap(_) => ops.extend([0x41, 0x00]), // i32.const 0
+    }
+    ops.push(0x42);
+    push_leb_i64(&mut ops, REPORT_CODE_BASE as i64);
+    ops.extend([0x20, 0x03]); // local.get 3
+    ops.push(0xAD); // i64.extend_i32_u
+    ops.push(0x84); // i64.or
+    ops.extend([0x10, 0x01]); // call eosio_assert_code
+
+    let mut body = Vec::new();
+    push_leb_u32(&mut body, 1);
+    push_leb_u32(&mut body, 1);
+    body.push(TY_I32);
+    body.extend_from_slice(&ops);
+    body.push(0x0B);
+
+    let mut code_sec = Vec::new();
+    push_leb_u32(&mut code_sec, 1);
+    push_leb_u32(&mut code_sec, body.len() as u32);
+    code_sec.extend_from_slice(&body);
+    push_section(&mut wasm, 10, &code_sec);
+
+    wasm
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running cases on a chain
+// ---------------------------------------------------------------------------------------------
+
+const TIERS: [ExecutionTier; 3] = [
+    ExecutionTier::Wasmi,
+    ExecutionTier::Winch,
+    ExecutionTier::Cranelift,
+];
+
+/// What this node knows about a function a vector file may describe.
+struct KnownFunction {
+    params: Vec<u8>,
+    activation: Activation,
+}
+
+fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
+    match (module, function) {
+        ("env", "mldsa_verify") => Some(KnownFunction {
+            params: vec![TY_I32; 8],
+            activation: Activation::ProtocolFeature {
+                digest: alcor_mldsa_verify_feature_digest(),
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// One chain on one execution tier, with the case contract's account ready.
+struct TierChain {
+    tier: ExecutionTier,
+    spec: ChainSpec,
+    ctrl: SavannaChainController<MemBackend>,
+    keys: LocalKeyStore,
+    k1_sk: [u8; 32],
+    head_num: u32,
+    head_id: Checksum256,
+    slot: BlockSlot,
+    deployed: Option<Vec<u8>>,
+}
+
+impl TierChain {
+    fn new(tier: ExecutionTier, feature_active: bool) -> Self {
+        let spec = ChainSpec::from_toml_str(ALCOR_TOML).expect("parse alcor-testnet.toml");
+        let (k1_sk, k1_pk) = deterministic_k1(11);
+        let mut keys = LocalKeyStore::new();
+        keys.insert_block_key(PrivateKey::K1(k1_sk));
+        let (ctrl, head_id, slot) = build_controller_with_tier(
+            spec.clone(),
+            tier,
+            feature_active,
+            k1_pk,
+            &[(EOSIO_ACCOUNT, true), (n(CASE_ACCOUNT), false)],
+        );
+        Self {
+            tier,
+            spec,
+            ctrl,
+            keys,
+            k1_sk,
+            head_num: 100,
+            head_id,
+            slot,
+            deployed: None,
+        }
+    }
+
+    /// Deploys `wasm` to the case account in a new block, unless it is already there.
+    fn deploy(&mut self, wasm: &[u8]) -> Result<(), String> {
+        if self.deployed.as_deref() == Some(wasm) {
+            return Ok(());
+        }
+        let slot = BlockSlot::new(self.slot.as_u32() + 1);
+        let tx = make_signed_tx(
+            &self.spec,
+            slot,
+            self.head_num,
+            self.head_id,
+            vec![encode_setcode_action(n(CASE_ACCOUNT), 0, 0, wasm)],
+            &self.k1_sk,
+        );
+        let block = self
+            .ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot,
+                    expected_producer: Some(EOSIO_ACCOUNT),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![tx],
+                    additional_protocol_feature_activations: vec![],
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: Some(200_000),
+                    production_deadline: None,
+                },
+                &self.keys,
+                None,
+            )
+            .map_err(|e| format!("block production failed: {e}"))?;
+        self.slot = slot;
+        self.head_num += 1;
+        self.head_id = block.detailed.outcome.block_id;
+        if !block.rejected_transactions.is_empty() {
+            return Err(format!(
+                "setcode rejected: {:?}",
+                block.rejected_transactions
+            ));
+        }
+        self.deployed = Some(wasm.to_vec());
+        Ok(())
+    }
+
+    /// Deploys the case's contract, calls it once, and reports what the call did.
+    fn run(&mut self, file: &VectorFile, case: &Case) -> Result<Outcome, String> {
+        self.deploy(&build_case_wasm(file, case))
+            .map_err(|e| format!("deploy: {e}"))?;
+        let tx = make_signed_tx(
+            &self.spec,
+            BlockSlot::new(self.slot.as_u32() + 1),
+            self.head_num,
+            self.head_id,
+            vec![Action {
+                account: n(CASE_ACCOUNT),
+                name: n("run"),
+                authorization: vec![PermissionLevel {
+                    actor: n(CASE_ACCOUNT),
+                    permission: n("active"),
+                }],
+                data: case.image.clone(),
+            }],
+            &self.k1_sk,
+        );
+        match self.ctrl.push_transaction_speculative(&tx, false) {
+            // The contract's last step asserts `rc == expected`, so success means exactly that.
+            Ok(_) => match case.expect {
+                Outcome::Return(value) => Ok(Outcome::Return(value)),
+                Outcome::Trap(_) => Err("the transaction succeeded, which the contract for a \
+                                         trap case never allows"
+                    .to_owned()),
+            },
+            Err(err) => classify_failure(&err.to_string()),
+        }
+    }
+}
+
+/// Maps this node's failure text onto the format's outcomes.
+///
+/// A span outside linear memory and a module without memory both fail the pointer check, and
+/// an overlap fails the aliasing check; anything else that aborted execution is `other`. A
+/// failure that is not an abort of the contract (a rejected signature, an expired
+/// transaction) is returned as an error, never as an outcome.
+fn classify_failure(message: &str) -> Result<Outcome, String> {
+    const ASSERT_CODE: &str = "assertion failure with error code: ";
+    if let Some(at) = message.find(ASSERT_CODE) {
+        let digits: String = message[at + ASSERT_CODE.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let code: u64 = digits
+            .parse()
+            .map_err(|_| format!("unreadable assert code in: {message}"))?;
+        if code >> 32 != REPORT_CODE_BASE >> 32 {
+            return Err(format!(
+                "assert code {code} did not come from a case contract"
+            ));
+        }
+        return Ok(Outcome::Return(code as u32 as i32));
+    }
+    // Every abort raised while the contract runs is reported with this prefix.
+    if !message.contains("WASM trap on ") {
+        return Err(format!("the call did not reach the contract: {message}"));
+    }
+    if message.contains("DeadlineExceeded") {
+        return Err(format!(
+            "the test chain's time limit ended the call: {message}"
+        ));
+    }
+    if message.contains("pointers not allowed to alias") {
+        return Ok(Outcome::Trap(TrapKind::Aliasing));
+    }
+    if message.contains("MemoryOutOfBounds") {
+        return Ok(Outcome::Trap(TrapKind::AccessViolation));
+    }
+    Ok(Outcome::Trap(TrapKind::Other))
+}
+
+/// Runs `cases` on one tier and returns one line per case whose outcome differs.
+fn mismatches_on_tier(tier: ExecutionTier, file: &VectorFile, cases: &[Case]) -> Vec<String> {
+    let mut chain = TierChain::new(tier, true);
+    let mut wrong = Vec::new();
+    for case in cases {
+        match chain.run(file, case) {
+            Ok(observed) if observed == case.expect => {}
+            Ok(observed) => wrong.push(format!(
+                "{:?} {}: expected {:?}, observed {observed:?}",
+                chain.tier, case.id, case.expect
+            )),
+            Err(problem) => wrong.push(format!("{:?} {}: {problem}", chain.tier, case.id)),
+        }
+    }
+    wrong
+}
+
+/// Loads a vendored file and checks it against what this node knows about the function.
+fn load_vendored(vendored: &Vendored) -> VectorFile {
+    let file = load_vector_file(vendored.text).unwrap_or_else(|e| panic!("{}: {e}", vendored.name));
+    let known = known_function(&file.module, &file.function).unwrap_or_else(|| {
+        panic!(
+            "{}: this runner has no entry for `{}.{}`",
+            vendored.name, file.module, file.function
+        )
+    });
+    assert_eq!(
+        file.params, known.params,
+        "{}: signature differs from this node's import",
+        vendored.name
+    );
+    assert_eq!(
+        file.activation, known.activation,
+        "{}: activation differs from this node's chain configuration",
+        vendored.name
+    );
+    file
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn vendored_vector_files_match_their_pinned_hashes() {
+    // One entry per vendored file.
+    let files = [&MLDSA_VERIFY];
+    for vendored in files.iter() {
+        let lf_text = vendored.text.replace("\r\n", "\n");
+        assert_eq!(
+            hex::encode(sha256(lf_text.as_bytes()).0),
+            vendored.sha256_lf,
+            "{} changed; a changed expected outcome is a consensus change, so update the \
+             pinned hash only together with the reason",
+            vendored.name
+        );
+    }
+}
+
+#[test]
+fn mldsa_verify_vectors_hold_on_every_execution_tier() {
+    let file = load_vendored(&MLDSA_VERIFY);
+    assert_eq!(file.cases.len(), 71);
+
+    let mut wrong = Vec::new();
+    for tier in TIERS {
+        wrong.extend(mismatches_on_tier(tier, &file, &file.cases));
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} runs differ from mldsa_verify.json:\n{}",
+        wrong.len(),
+        file.cases.len() * TIERS.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `activation.before` says a contract importing the function cannot be deployed until the
+/// feature is active.
+#[test]
+fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
+    let file = load_vendored(&MLDSA_VERIFY);
+    assert!(matches!(
+        file.activation,
+        Activation::ProtocolFeature { .. }
+    ));
+    let wasm = build_case_wasm(&file, &file.cases[0]);
+
+    for tier in TIERS {
+        let mut inactive = TierChain::new(tier, false);
+        let refusal = inactive
+            .deploy(&wasm)
+            .expect_err("setcode must be rejected before activation");
+        assert!(
+            refusal.contains("mldsa_verify"),
+            "{tier:?}: rejected for another reason: {refusal}"
+        );
+
+        // The same module deploys once the feature is active, so the import is the reason.
+        let mut active = TierChain::new(tier, true);
+        active
+            .deploy(&wasm)
+            .unwrap_or_else(|e| panic!("{tier:?}: deploy after activation failed: {e}"));
+    }
+}
+
+/// The runner must fail when a file is wrong about this node. Each altered case below has an
+/// expectation the node does not meet, and the runner has to report exactly those.
+#[test]
+fn runner_reports_cases_whose_expected_outcome_is_wrong() {
+    let file = load_vendored(&MLDSA_VERIFY);
+    let pick = |id: &str| -> Case {
+        file.cases
+            .iter()
+            .find(|case| case.id == id)
+            .unwrap_or_else(|| panic!("no case `{id}`"))
+            .clone()
+    };
+
+    let mut accept_as_reject = pick("44/empty-message-no-context");
+    assert_eq!(accept_as_reject.expect, Outcome::Return(0));
+    accept_as_reject.expect = Outcome::Return(-1);
+
+    let mut reject_as_accept = pick("size/all-empty");
+    assert_eq!(reject_as_accept.expect, Outcome::Return(-1));
+    reject_as_accept.expect = Outcome::Return(0);
+
+    let mut return_as_trap = pick("edge/ctx-empty-ptr-at-end");
+    assert_eq!(return_as_trap.expect, Outcome::Return(0));
+    return_as_trap.expect = Outcome::Trap(TrapKind::AccessViolation);
+
+    let mut trap_as_return = pick("edge/ctx-empty-ptr-past-end");
+    assert_eq!(
+        trap_as_return.expect,
+        Outcome::Trap(TrapKind::AccessViolation)
+    );
+    trap_as_return.expect = Outcome::Return(-1);
+
+    let mut wrong_trap_kind = pick("edge/msg-overlaps-ctx");
+    assert_eq!(wrong_trap_kind.expect, Outcome::Trap(TrapKind::Aliasing));
+    wrong_trap_kind.expect = Outcome::Trap(TrapKind::AccessViolation);
+
+    let unchanged = pick("edge/no-memory");
+
+    let altered = [
+        accept_as_reject,
+        reject_as_accept,
+        return_as_trap,
+        trap_as_return,
+        wrong_trap_kind,
+        unchanged,
+    ];
+    for tier in TIERS {
+        let wrong = mismatches_on_tier(tier, &file, &altered);
+        let expected = [
+            format!(
+                "{tier:?} 44/empty-message-no-context: expected Return(-1), observed Return(0)"
+            ),
+            format!("{tier:?} size/all-empty: expected Return(0), observed Return(-1)"),
+            format!(
+                "{tier:?} edge/ctx-empty-ptr-at-end: expected Trap(AccessViolation), observed \
+                 Return(0)"
+            ),
+            format!(
+                "{tier:?} edge/ctx-empty-ptr-past-end: expected Return(-1), observed \
+                 Trap(AccessViolation)"
+            ),
+            format!(
+                "{tier:?} edge/msg-overlaps-ctx: expected Trap(AccessViolation), observed \
+                 Trap(Aliasing)"
+            ),
+        ];
+        assert_eq!(wrong, expected, "{tier:?}");
+    }
+}
+
+#[test]
+fn only_an_abort_of_the_contract_counts_as_a_trap() {
+    let trap = |what: &str| {
+        format!("block validation failed at height 7: WASM trap on a <= a::run: {what}")
+    };
+
+    assert_eq!(
+        classify_failure(&trap("MemoryOutOfBounds { offset: 9, len: 1 }")),
+        Ok(Outcome::Trap(TrapKind::AccessViolation))
+    );
+    assert_eq!(
+        classify_failure(&trap("HostAbort { message: \"abort() called\" }")),
+        Ok(Outcome::Trap(TrapKind::Other))
+    );
+    let reported = REPORT_CODE_BASE | u64::from(-1i32 as u32);
+    assert_eq!(
+        classify_failure(&trap(&format!(
+            "HostAbort {{ message: \"assertion failure with error code: {reported}\" }}"
+        ))),
+        Ok(Outcome::Return(-1))
+    );
+
+    // Not outcomes: the time limit, an assert the case contract did not raise, and anything
+    // that failed before the contract ran.
+    assert!(classify_failure(&trap("DeadlineExceeded")).is_err());
+    assert!(
+        classify_failure(&trap(
+            "HostAbort { message: \"assertion failure with error code: 7\" }"
+        ))
+        .is_err()
+    );
+    assert!(classify_failure("block validation failed at height 7: expired transaction").is_err());
+}
+
+// --- Loader ----------------------------------------------------------------------------------
+
+/// A small valid file; each loader test changes one thing in it.
+fn minimal_file() -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "function": "mldsa_verify",
+        "signature": { "params": ["i32", "i32", "i32", "i32"], "result": "i32" },
+        "activation": { "kind": "genesis" },
+        "args": [
+            { "name": "a", "kind": "span" },
+            { "name": "b", "kind": "span" }
+        ],
+        "memory": { "pages": 1 },
+        "blobs": { "key": "0102" },
+        "sources": { "rule": { "kind": "rule", "ref": "test" } },
+        "cases": [{
+            "id": "one",
+            "inputs": {
+                "a": { "data": { "blob": "key" } },
+                "b": { "ptr": 16, "len": 2 }
+            },
+            "expect": { "return": 0 },
+            "source": "rule"
+        }]
+    })
+}
+
+fn load_value(value: &serde_json::Value) -> Result<VectorFile, String> {
+    load_vector_file(&value.to_string())
+}
+
+fn load_error(change: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut value = minimal_file();
+    change(&mut value);
+    match load_value(&value) {
+        Ok(_) => panic!("the changed file loaded: {value}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn loader_reads_a_minimal_file_and_places_spans() {
+    let file = load_value(&minimal_file()).expect("minimal file loads");
+    assert_eq!(file.module, "env");
+    assert_eq!(file.activation, Activation::Genesis);
+    let case = &file.cases[0];
+    // `a` is placed at the first free address; `b` keeps the pointer and length it gave.
+    assert_eq!(
+        case.args,
+        [
+            WasmArg::I32(PLACE_BASE as u32),
+            WasmArg::I32(2),
+            WasmArg::I32(16),
+            WasmArg::I32(2)
+        ]
+    );
+    assert_eq!(case.image_base, PLACE_BASE as u32);
+    assert_eq!(case.image, [1, 2]);
+}
+
+#[test]
+fn loader_keeps_placed_spans_clear_of_explicit_ones() {
+    let mut value = minimal_file();
+    // `b` now covers the address where `a` would otherwise be placed.
+    value["cases"][0]["inputs"]["b"] = serde_json::json!({ "ptr": 1020, "len": 16 });
+    let file = load_value(&value).expect("loads");
+    assert_eq!(
+        file.cases[0].args,
+        [
+            WasmArg::I32(1040),
+            WasmArg::I32(2),
+            WasmArg::I32(1020),
+            WasmArg::I32(16)
+        ]
+    );
+}
+
+#[test]
+fn loader_writes_explicit_spans_in_argument_order_and_skips_what_does_not_fit() {
+    let mut value = minimal_file();
+    value["cases"][0]["inputs"] = serde_json::json!({
+        "a": { "ptr": 100, "data": { "hex": "aaaaaaaa" } },
+        "b": { "ptr": 102, "data": { "hex": "bbbb" } }
+    });
+    let file = load_value(&value).expect("loads");
+    assert_eq!(file.cases[0].image_base, 100);
+    assert_eq!(file.cases[0].image, [0xaa, 0xaa, 0xbb, 0xbb]);
+
+    // Data that would reach past the end of memory is not written; the pointer still passes.
+    value["cases"][0]["inputs"]["b"] =
+        serde_json::json!({ "ptr": 65535, "data": { "hex": "bbbb" } });
+    let file = load_value(&value).expect("loads");
+    assert_eq!(file.cases[0].image, [0xaa; 4]);
+    assert_eq!(
+        file.cases[0].args[2..],
+        [WasmArg::I32(65535), WasmArg::I32(2)]
+    );
+}
+
+#[test]
+fn loader_rejects_an_unknown_schema_version() {
+    let e = load_error(|v| v["schema_version"] = 2.into());
+    assert!(e.contains("schema_version"), "{e}");
+    let e = load_error(|v| {
+        v.as_object_mut().unwrap().remove("schema_version");
+    });
+    assert!(e.contains("schema_version"), "{e}");
+}
+
+#[test]
+fn loader_rejects_unknown_fields_at_every_level() {
+    for path in ["", "/signature", "/activation", "/args/0", "/sources/rule"] {
+        let e = load_error(|v| v.pointer_mut(path).unwrap()["surprise"] = 1.into());
+        assert!(e.contains("surprise"), "{path}: {e}");
+    }
+    for path in [
+        "/cases/0",
+        "/cases/0/inputs/a",
+        "/cases/0/inputs/a/data",
+        "/cases/0/expect",
+    ] {
+        let e = load_error(|v| v.pointer_mut(path).unwrap()["surprise"] = 1.into());
+        assert!(e.contains("surprise"), "{path}: {e}");
+    }
+}
+
+#[test]
+fn loader_rejects_unresolved_names() {
+    let e = load_error(|v| v["cases"][0]["inputs"]["a"]["data"]["blob"] = "missing".into());
+    assert!(e.contains("unresolved blob `missing`"), "{e}");
+    let e = load_error(|v| v["cases"][0]["source"] = "missing".into());
+    assert!(e.contains("unresolved source `missing`"), "{e}");
+}
+
+#[test]
+fn loader_rejects_inputs_that_do_not_match_the_declared_arguments() {
+    let e = load_error(|v| {
+        v["cases"][0]["inputs"].as_object_mut().unwrap().remove("b");
+    });
+    assert!(e.contains("argument `b` has no input"), "{e}");
+    let e =
+        load_error(|v| v["cases"][0]["inputs"]["c"] = serde_json::json!({ "ptr": 0, "len": 0 }));
+    assert!(e.contains("`c` is not a declared argument"), "{e}");
+    let e = load_error(|v| v["signature"]["params"] = serde_json::json!(["i32", "i32"]));
+    assert!(e.contains("signature.params"), "{e}");
+    let e = load_error(|v| v["cases"][0]["inputs"]["b"] = serde_json::json!({ "len": 2 }));
+    assert!(e.contains("`len` needs `ptr`"), "{e}");
+}
+
+#[test]
+fn loader_rejects_malformed_cases() {
+    let e = load_error(|v| {
+        let again = v["cases"][0].clone();
+        v["cases"].as_array_mut().unwrap().push(again);
+    });
+    assert!(e.contains("used twice"), "{e}");
+    let e = load_error(|v| v["cases"][0]["expect"]["trap"] = "aliasing".into());
+    assert!(e.contains("exactly one of return, trap"), "{e}");
+    let e = load_error(|v| v["cases"][0]["expect"] = serde_json::json!({ "trap": "other" }));
+    assert!(e.contains("needs a note"), "{e}");
+    let e = load_error(|v| v["cases"][0]["expect"] = serde_json::json!({ "trap": "segfault" }));
+    assert!(e.contains("unknown trap"), "{e}");
+    let e =
+        load_error(|v| v["cases"][0]["inputs"]["a"]["data"] = serde_json::json!({ "hex": "AB" }));
+    assert!(e.contains("lowercase"), "{e}");
+    let e = load_error(|v| {
+        v["cases"][0]["inputs"]["a"]["data"] = serde_json::json!({ "hex": "ab", "blob": "key" });
+    });
+    assert!(
+        e.contains("exactly one of hex, blob, repeat, concat"),
+        "{e}"
+    );
+}
+
+#[test]
+fn loader_rejects_bytes_that_cannot_be_placed() {
+    let e = load_error(|v| v["cases"][0]["memory"] = "none".into());
+    assert!(e.contains("cannot place bytes without memory"), "{e}");
+    let e = load_error(|v| {
+        v["cases"][0]["inputs"]["a"]["data"] =
+            serde_json::json!({ "repeat": { "byte": "00", "count": 65536 } });
+    });
+    assert!(e.contains("do not fit in memory"), "{e}");
+}
+
+#[test]
+fn loader_rejects_what_this_runner_does_not_support_yet() {
+    let e = load_error(|v| v["args"][0]["kind"] = "out_span".into());
+    assert!(e.contains("out_span is not supported"), "{e}");
+    let e = load_error(|v| v["signature"]["result"] = "i64".into());
+    assert!(e.contains("result type `i64` is not supported"), "{e}");
+    let e = load_error(|v| {
+        v["cases"][0]["expect"]["outputs"] = serde_json::json!({ "a": { "hex": "00" } });
+    });
+    assert!(e.contains("outputs are not supported"), "{e}");
+}
