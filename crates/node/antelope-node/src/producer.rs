@@ -1278,18 +1278,49 @@ impl SavannaForkTree {
     {
         let block = SignedBlock::from_fc_bytes(&raw_signed_block)
             .map_err(|e| anyhow::anyhow!("decode fork candidate SignedBlock: {e}"))?;
-        // Verify body integrity (`transaction_mroot` + wallet-key ban) strictly BEFORE caching so
-        // an attacker cannot poison `nodes[block_id]` with a corrupted body under a valid header
-        // (`controller.cpp:4278-4292`).
-        verify_block_body_integrity(&block)
-            .map_err(|e| anyhow::anyhow!("fork candidate body integrity failed: {e}"))?;
+        self.insert_parsed_fork_candidate(raw_signed_block, &block, timing, validate_features)
+    }
 
+    /// Same as [`Self::insert_fork_candidate_checked`], for a block the caller already decoded
+    /// from `raw_signed_block`, so the chain writer does not decode a peer's block twice.
+    pub(crate) fn insert_parsed_fork_candidate<F>(
+        &mut self,
+        raw_signed_block: Vec<u8>,
+        block: &SignedBlock,
+        timing: &TimingSpec,
+        validate_features: F,
+    ) -> Result<(BranchInsertOutcome, Vec<FinalityVoteMessage>)>
+    where
+        F: FnMut(BlockSlot, &BTreeSet<Checksum256>, &[Checksum256]) -> Result<(), String>,
+    {
         let block_id = block
             .signed_header
             .header
             .block_id()
             .map_err(|e| anyhow::anyhow!("compute fork candidate block_id: {e}"))?;
         let prev_id = block.signed_header.header.previous;
+
+        // The producer signature is checked before the body is hashed (PRR-047). A block on a
+        // side branch reaches the chain writer without the header pre-check the P2P gate runs
+        // on blocks extending the head, and anyone can name a public fork-tree block as its
+        // parent. Hashing first would let an unsigned block of maximum size cost the writer a
+        // merkle root over its whole body; this costs one key recovery. The full header
+        // validation below checks the signature again, so this only rejects earlier.
+        if let Some(parent) = self.nodes.get(&prev_id) {
+            crate::block_gate::precheck_header_against_parent(
+                &parent.header_state,
+                &block.signed_header,
+                &block_id,
+                timing,
+            )
+            .map_err(|e| anyhow::anyhow!("fork candidate header validation failed: {e}"))?;
+        }
+
+        // Verify body integrity (`transaction_mroot` + wallet-key ban) strictly BEFORE caching so
+        // an attacker cannot poison `nodes[block_id]` with a corrupted body under a valid header
+        // (`controller.cpp:4278-4292`).
+        verify_block_body_integrity(block)
+            .map_err(|e| anyhow::anyhow!("fork candidate body integrity failed: {e}"))?;
 
         if self.nodes.contains_key(&block_id) {
             return Ok((BranchInsertOutcome::Duplicate, Vec::new()));
@@ -1316,7 +1347,7 @@ impl SavannaForkTree {
                 )
             })?;
 
-        let received_qc = extract_qc_from_signed_block(&block);
+        let received_qc = extract_qc_from_signed_block(block);
         let qc_proof = received_qc
             .as_ref()
             .and_then(|qc| self.matching_verified_qc_proof(&prev_id, qc));
@@ -4378,6 +4409,60 @@ pub(crate) mod tests {
             BranchInsertOutcome::SwitchRequired { .. }
         ));
         assert!(tree.contains(&hs101b.block_id()));
+    }
+
+    /// PRR-047: a side-branch block that nobody signed is rejected on its signature, before
+    /// its body is hashed. The block here fails both checks, so the error names the one that
+    /// ran first.
+    #[test]
+    fn an_unsigned_side_branch_block_is_rejected_before_its_body_is_hashed() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, _fin_sks, sk_a, _) = build_genesis_state();
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+        let (hs101a, v101a, raw101a) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        tree.record_applied_block(hs101a.clone(), v101a.clone(), raw101a, None)
+            .unwrap();
+        let (hs102a, v102a, raw102a) =
+            sign_empty_child(&hs101a, BlockSlot(102), &sk_a, None, &v101a, &timing);
+        tree.record_applied_block(hs102a, v102a, raw102a, None)
+            .unwrap();
+
+        // A competing child of the head's parent, whose id every peer knows: the right
+        // producer for its slot, a signature from a key outside its authority, and a body
+        // that does not hash to `transaction_mroot`.
+        let (_, _, raw_legit) =
+            sign_empty_child(&hs101a, BlockSlot(103), &sk_a, None, &v101a, &timing);
+        let mut forged = SignedBlock::from_fc_bytes(&raw_legit).unwrap();
+        forged
+            .transactions
+            .push(antelope_primitives::TransactionReceipt {
+                header: antelope_primitives::TransactionReceiptHeader {
+                    status: antelope_primitives::TransactionStatus::Executed,
+                    cpu_usage_us: 100,
+                    net_usage_words: antelope_primitives::VarUint32(1),
+                },
+                trx: antelope_primitives::TransactionReceiptTrx::Id(Checksum256([0xEEu8; 32])),
+            });
+        let forged_id = forged.signed_header.header.block_id().unwrap();
+        let outsider = PrivateKey::from_k1_bytes([0x77u8; 32]).unwrap();
+        assert_ne!(outsider.public_key(), sk_a.public_key());
+        forged.signed_header.producer_signature = outsider.sign_digest(&forged_id).unwrap();
+        let raw_forged = forged.to_fc_bytes().unwrap();
+
+        let err = tree
+            .insert_fork_candidate(raw_forged, &timing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("producer_signature is not from a key of"),
+            "the signature must be what rejects it: {err}"
+        );
+        assert!(!err.contains("body integrity"), "{err}");
+        assert!(!tree.contains(&forged_id));
+
+        // The signed block with the same parent is still accepted afterwards.
+        tree.insert_fork_candidate(raw_legit, &timing).unwrap();
     }
 
     #[test]
