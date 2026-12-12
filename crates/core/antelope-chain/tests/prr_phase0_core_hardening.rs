@@ -4217,6 +4217,33 @@ fn iterator_parity_inline_action_reopens_parent_rows_with_fresh_handles() {
         parent = n("parent").as_u64() as i64,
     ))
     .unwrap();
+    // Produce once on the interpreter. Replaying this exact block tests
+    // consensus behavior without charging cold JIT compilation against a
+    // speculative transaction's local wall-clock deadline.
+    let mut producer = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut producer.ctrl, alice, &wasm);
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(producer.eosio_sk));
+    let packed = sign_pack_trx(&producer, vec![action("parent")], &[producer.alice_sk]);
+    let block = producer
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(producer.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![packed],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: Some(150_000),
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert_eq!(block.signed_block.transactions.len(), 1);
     for tier in [
         ExecutionTier::Wasmi,
         ExecutionTier::Winch,
@@ -4226,11 +4253,12 @@ fn iterator_parity_inline_action_reopens_parent_rows_with_fresh_handles() {
     ] {
         let mut env = build_e2e_env(tier);
         deploy_direct(&mut env.ctrl, alice, &wasm);
-        let packed = sign_pack_trx(&env, vec![action("parent")], &[env.alice_sk]);
-        let trace = env
+        let applied = env
             .ctrl
-            .push_transaction_speculative(&packed, false)
-            .unwrap();
+            .apply_block_detailed(&block.raw_signed_block)
+            .unwrap_or_else(|err| panic!("replay failed on {tier:?}: {err}"));
+        assert_eq!(applied.transaction_traces.len(), 1);
+        let trace = &applied.transaction_traces[0];
         assert_eq!(trace.action_traces.len(), 2);
         for (entry, (row, end)) in trace.action_traces.iter().zip([(1i32, -3i32), (0, -2)]) {
             let result = &entry.return_value;
