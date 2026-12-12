@@ -85,6 +85,8 @@ someone confirms them.
 
 1. Reject a file whose `schema_version` the runner does not know.
 2. Run every case on every execution engine the node ships.
+   Check that the engine named is the engine that ran: where an optimizing engine
+   falls back to another one without an error, a run that fell back counts as a failure.
 3. Run each case as a real contract call, not a direct call into the crypto library.
    The memory and trap cases test the host boundary.
 4. Fail on an unknown field or an unresolved `blob` or `source` name.

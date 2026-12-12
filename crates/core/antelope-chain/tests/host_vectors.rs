@@ -7,7 +7,11 @@
 //! This runner follows the README's rules for runners:
 //!
 //! 1. A file with an unknown `schema_version` is rejected.
-//! 2. Every case runs on every execution tier (`Wasmi`, `Winch`, `Cranelift`).
+//! 2. Every case runs on every execution tier (`Wasmi`, `Winch`, `Cranelift`). The
+//!    Cranelift tier compiles out of process and falls back to Winch, silently, when its
+//!    compiler binary is missing or fails. A run that fell back is reported as a failure:
+//!    build the compiler first with
+//!    `cargo build -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler`.
 //! 3. Every case runs as a real contract call. A WebAssembly module is generated per case; it
 //!    holds nothing but that case's memory and its one call to the host function.
 //! 4. An unknown field, or an unresolved `blob` or `source` name, fails the load.
@@ -742,13 +746,43 @@ struct RawRepeat {
     count: u32,
 }
 
+/// An integer, written as a JSON number or, for values a JSON reader may round, as a
+/// decimal string.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawInt {
+    Signed(i64),
+    Unsigned(u64),
+    Text(String),
+}
+
+impl RawInt {
+    fn value(&self) -> Result<i128, String> {
+        match self {
+            RawInt::Signed(value) => Ok(i128::from(*value)),
+            RawInt::Unsigned(value) => Ok(i128::from(*value)),
+            RawInt::Text(text) => {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                if digits.is_empty()
+                    || digits.len() > 20
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(format!("`{text}` is not a decimal integer"));
+                }
+                text.parse::<i128>()
+                    .map_err(|_| format!("`{text}` is not a decimal integer"))
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawInput {
     data: Option<RawBytes>,
     ptr: Option<u32>,
     len: Option<u32>,
-    value: Option<i64>,
+    value: Option<RawInt>,
 }
 
 #[derive(Deserialize)]
@@ -756,7 +790,7 @@ struct RawInput {
 #[allow(dead_code)]
 struct RawExpect {
     #[serde(rename = "return")]
-    ret: Option<i64>,
+    ret: Option<RawInt>,
     outputs: Option<BTreeMap<String, RawBytes>>,
     trap: Option<String>,
     note: Option<String>,
@@ -997,9 +1031,19 @@ fn plan_call(
                 }
                 let value = input
                     .value
-                    .ok_or_else(|| format!("scalar `{name}` needs `value`"))?;
+                    .as_ref()
+                    .ok_or_else(|| format!("scalar `{name}` needs `value`"))?
+                    .value()
+                    .map_err(|e| format!("`{name}`: {e}"))?;
+                // Either signedness is accepted; the argument is the same 32 or 64 bits.
                 if *kind == ArgKind::I64 {
-                    Read::Scalar(WasmArg::I64(value))
+                    if let Ok(signed) = i64::try_from(value) {
+                        Read::Scalar(WasmArg::I64(signed))
+                    } else if let Ok(unsigned) = u64::try_from(value) {
+                        Read::Scalar(WasmArg::I64(unsigned as i64))
+                    } else {
+                        return Err(format!("`{name}`: {value} does not fit in an i64"));
+                    }
                 } else if let Ok(signed) = i32::try_from(value) {
                     Read::Scalar(WasmArg::I32(signed as u32))
                 } else if let Ok(unsigned) = u32::try_from(value) {
@@ -1210,11 +1254,16 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
                 "case `{id}`: outputs are not supported by this runner yet"
             ));
         }
-        let expect = match (case.expect.ret, case.expect.trap.as_deref()) {
-            (Some(value), None) => Outcome::Return(
-                i32::try_from(value)
-                    .map_err(|_| format!("case `{id}`: return {value} is not an i32"))?,
-            ),
+        let expect = match (&case.expect.ret, case.expect.trap.as_deref()) {
+            (Some(value), None) => {
+                let value = value
+                    .value()
+                    .map_err(|e| format!("case `{id}`: return {e}"))?;
+                Outcome::Return(
+                    i32::try_from(value)
+                        .map_err(|_| format!("case `{id}`: return {value} is not an i32"))?,
+                )
+            }
             (None, Some("access_violation")) => Outcome::Trap(TrapKind::AccessViolation),
             (None, Some("aliasing")) => Outcome::Trap(TrapKind::Aliasing),
             (None, Some("other")) => {
@@ -1572,6 +1621,16 @@ fn mismatches_on_tier(tier: ExecutionTier, file: &VectorFile, cases: &[Case]) ->
             )),
             Err(problem) => wrong.push(format!("{:?} {}: {problem}", chain.tier, case.id)),
         }
+    }
+    // The configured tier is not proof of the tier that ran: Cranelift falls back to Winch
+    // without an error. Passing on the fallback would count Winch twice and Cranelift never.
+    if let (fallbacks @ 1.., reason) = chain.ctrl.winch_fallbacks() {
+        wrong.push(format!(
+            "{:?}: {fallbacks} contracts ran on Winch instead ({}); build the compiler with \
+             `cargo build -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler`",
+            chain.tier,
+            reason.unwrap_or("no reason recorded")
+        ));
     }
     wrong
 }
@@ -1953,6 +2012,59 @@ fn loader_rejects_bytes_that_cannot_be_placed() {
             serde_json::json!({ "repeat": { "byte": "00", "count": 65536 } });
     });
     assert!(e.contains("do not fit in memory"), "{e}");
+}
+
+#[test]
+fn loader_reads_integers_written_as_numbers_or_decimal_strings() {
+    let with_scalar = |value: serde_json::Value, ret: serde_json::Value| {
+        let mut file = minimal_file();
+        file["signature"]["params"] = serde_json::json!(["i32", "i32", "i64"]);
+        file["args"] = serde_json::json!([
+            { "name": "a", "kind": "span" },
+            { "name": "n", "kind": "i64" }
+        ]);
+        file["cases"][0]["inputs"] = serde_json::json!({
+            "a": { "ptr": 0, "len": 0 },
+            "n": { "value": value }
+        });
+        file["cases"][0]["expect"]["return"] = ret;
+        load_value(&file).map(|loaded| (loaded.cases[0].args[2], loaded.cases[0].expect))
+    };
+
+    for (value, bits) in [
+        (serde_json::json!(-1), -1i64),
+        (serde_json::json!("-1"), -1),
+        (serde_json::json!(18_446_744_073_709_551_615u64), -1),
+        (serde_json::json!("18446744073709551615"), -1),
+        (serde_json::json!("-9223372036854775808"), i64::MIN),
+        (serde_json::json!("9007199254740993"), 9_007_199_254_740_993),
+    ] {
+        assert_eq!(
+            with_scalar(value.clone(), serde_json::json!("-1")),
+            Ok((WasmArg::I64(bits), Outcome::Return(-1))),
+            "{value}"
+        );
+    }
+    for bad in [
+        "",
+        "-",
+        "0x10",
+        "1.5",
+        " 1",
+        "+1",
+        "18446744073709551616",
+        "-9223372036854775809",
+    ] {
+        assert!(
+            with_scalar(serde_json::json!(bad), serde_json::json!(0)).is_err(),
+            "value {bad:?} was accepted"
+        );
+        assert!(
+            with_scalar(serde_json::json!(0), serde_json::json!(bad)).is_err(),
+            "return {bad:?} was accepted"
+        );
+    }
+    assert!(with_scalar(serde_json::json!(0), serde_json::json!("2147483648")).is_err());
 }
 
 #[test]
