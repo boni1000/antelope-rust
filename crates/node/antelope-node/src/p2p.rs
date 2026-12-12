@@ -1596,11 +1596,6 @@ impl P2pClient {
 /// the bytes already received, whichever is greater (and never larger than the frame).
 pub(crate) const FRAME_BODY_MIN_WINDOW: usize = 64 * 1024;
 
-/// Aggregate window memory, independent of the decoded-event queue.
-/// Never wait here: waiting for growth while holding previous windows can
-/// deadlock multiple readers and stall small control frames behind big ones.
-static FRAME_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256 * 1024 * 1024);
-
 /// Payload reader shared by inbound, outbound and pre-handshake connections.
 /// The caller already checked the global frame ceiling. Larger frames must also pass
 /// the variant-specific ceiling before we allocate space for their payload.
@@ -1612,8 +1607,6 @@ static FRAME_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2
 /// makes the reader hold, beyond the first [`FRAME_BODY_MIN_WINDOW`].
 #[derive(Default)]
 pub(crate) struct FrameBody {
-    // A cancelled partial read still owns its buffer and its reservation.
-    reservation: Option<tokio::sync::SemaphorePermit<'static>>,
     tag_prefix: [u8; 5], // maximum FC varuint32 tag length
     payload: Vec<u8>,
     /// Bytes of the frame received so far. `payload` may be longer: its tail is the zeroed
@@ -1624,51 +1617,11 @@ pub(crate) struct FrameBody {
 }
 
 impl FrameBody {
-    fn charge_window(
-        &mut self,
-        budget: &'static tokio::sync::Semaphore,
-        end: usize,
-    ) -> Result<(), P2pError> {
-        let charged = self.reservation.as_ref().map_or(0, |p| p.num_permits());
-        let extra = budget
-            .try_acquire_many((end - charged) as u32)
-            .map_err(|_| {
-                P2pError::Io(std::io::Error::other("P2P frame window budget exhausted"))
-            })?;
-        if let Some(current) = &mut self.reservation {
-            current.merge(extra);
-        } else {
-            self.reservation = Some(extra);
-        }
-        Ok(())
-    }
-
     /// Retains progress across cancellation, including partial tag prefixes.
     pub(crate) async fn read(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
         len: usize,
-    ) -> Result<Vec<u8>, P2pError> {
-        self.read_with_budget(reader, len, &FRAME_BYTES).await
-    }
-
-    async fn read_with_budget(
-        &mut self,
-        reader: &mut (impl AsyncRead + Unpin),
-        len: usize,
-        budget: &'static tokio::sync::Semaphore,
-    ) -> Result<Vec<u8>, P2pError> {
-        let result = self.read_windowed(reader, len, budget).await;
-        // A protocol or IO failure is terminal; release any partial buffer too.
-        *self = Self::default();
-        result
-    }
-
-    async fn read_windowed(
-        &mut self,
-        reader: &mut (impl AsyncRead + Unpin),
-        len: usize,
-        budget: &'static tokio::sync::Semaphore,
     ) -> Result<Vec<u8>, P2pError> {
         use crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES;
         if !self.started {
@@ -1707,7 +1660,6 @@ impl FrameBody {
                 // the peer fragments it. Growing on every read would copy the whole buffer
                 // each time.
                 let end = len.min((2 * self.pos).max(FRAME_BODY_MIN_WINDOW));
-                self.charge_window(budget, end)?;
                 // `reserve_exact`: the capacity is the window, never rounded up past the frame.
                 self.payload.reserve_exact(end - self.payload.len());
                 self.payload.resize(end, 0);
@@ -1963,57 +1915,6 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn frame_body_charges_windows_without_blocking_other_peers() {
-        const CAP: usize = FRAME_BODY_MIN_WINDOW + 33;
-        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CAP);
-        let mut first = FrameBody::default();
-        let (mut reader, mut writer) = tokio::io::duplex(FRAME_BODY_MIN_WINDOW);
-        let declared = DEFAULT_MAX_FRAME_BYTES;
-        tokio::select! {
-            biased;
-            _ = first.read_with_budget(&mut reader, declared, &POOL) => panic!("header only"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(POOL.available_permits(), CAP);
-        writer.write_all(&[6]).await.unwrap();
-        tokio::select! {
-            biased;
-            _ = first.read_with_budget(&mut reader, declared, &POOL) => panic!("completed a partial frame"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(POOL.available_permits(), 33);
-        let mut second = FrameBody::default();
-        assert_eq!(
-            second
-                .read_with_budget(&mut &[3; 33][..], 33, &POOL)
-                .await
-                .unwrap(),
-            [3; 33]
-        );
-        writer
-            .write_all(&vec![0; FRAME_BODY_MIN_WINDOW - 1])
-            .await
-            .unwrap();
-        // A second window would exceed the pool. Fail this read immediately
-        // instead of waiting with the first window still charged.
-        assert!(
-            first
-                .read_with_budget(&mut reader, declared, &POOL)
-                .await
-                .is_err()
-        );
-        assert_eq!(POOL.available_permits(), CAP);
-        tokio::select! {
-            biased;
-            _ = first.read_with_budget(&mut reader, 64, &POOL) => panic!("partial frame"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(POOL.available_permits(), CAP - 64);
-        drop(first);
-        assert_eq!(POOL.available_permits(), CAP);
-    }
 
     #[test]
     fn handshake_message_fc_roundtrip() {

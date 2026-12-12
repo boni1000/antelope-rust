@@ -129,6 +129,7 @@ async fn fragmented_handshake_coalesced_range_live_notice_and_pinned_auth() {
     let local_public = local_key.public_key();
     local.signer = Some(local_key);
     let session = Session {
+        role: Role::Listener,
         identity: local,
         follow: Follow::new(Checksum256::ZERO, None).unwrap(),
         history: None,
@@ -203,6 +204,59 @@ async fn fragmented_handshake_coalesced_range_live_notice_and_pinned_auth() {
     }
     assert!(save(tmp.path(), 2, &[0]).is_err());
     assert_eq!(fs::read(filename(tmp.path(), 2)).unwrap(), fixture(2));
+}
+
+#[tokio::test]
+async fn two_pinned_instances_exchange_proofs_and_sync_trusted_history() {
+    let source = tempfile::tempdir().unwrap();
+    let capture = tempfile::tempdir().unwrap();
+    let outbound = tempfile::tempdir().unwrap();
+    save(source.path(), 2, &fixture(2)).unwrap();
+    let id1 = block(1).block_id().unwrap();
+    let id2 = block(2).block_id().unwrap();
+    let listener_key = PrivateKey::from_r1_bytes([1; 32]).unwrap();
+    let dialer_key = PrivateKey::from_k1_bytes([2; 32]).unwrap();
+    let listener_public = listener_key.public_key();
+    let server = Session {
+        role: Role::Listener,
+        identity: Identity {
+            pinned: Some(dialer_key.public_key()),
+            signer: Some(listener_key),
+            ..identity(1)
+        },
+        follow: Follow::new(id2, None).unwrap(),
+        history: Some(History::open(source.path().into(), 2, id2, MAX_FRAME).unwrap()),
+        cap: MAX_FRAME,
+        output: outbound.path(),
+    };
+    let client = Session {
+        role: Role::Dialer,
+        identity: Identity {
+            pinned: Some(listener_public),
+            signer: Some(dialer_key),
+            ..identity(2)
+        },
+        follow: Follow::new(id1, Some(2)).unwrap(),
+        history: None,
+        cap: MAX_FRAME,
+        output: capture.path(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dial = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (accept, _) = listener.accept().await.unwrap();
+    timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            result = client.run(dial) => result.unwrap(),
+            result = server.run(accept) => panic!("server stopped before sync: {result:?}"),
+        }
+    })
+    .await
+    .expect("mutual authentication stalled");
+    assert_eq!(fs::read(filename(capture.path(), 2)).unwrap(), fixture(2));
+    assert!(!filename(outbound.path(), 2).exists());
 }
 
 #[test]

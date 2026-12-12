@@ -37,7 +37,7 @@ pub struct SyncArgs {
     /// Connect to this nodeop P2P host:port, not an HTTP endpoint.
     #[arg(long, required_unless_present = "listen", conflicts_with = "listen")]
     peer: Option<String>,
-    /// Accept one inbound connection instead. Requires a pinned --peer-key.
+    /// Accept one pinned connection. A failed handshake ends the command.
     #[arg(long, requires = "peer_key")]
     listen: Option<SocketAddr>,
     /// Operator-trusted irreversible parent ID (64 zeros to request genesis).
@@ -55,7 +55,7 @@ pub struct SyncArgs {
     /// Require proof of this K1/R1 peer identity before starting sync.
     #[arg(long)]
     peer_key: Option<String>,
-    /// Dedicated K1/R1 node authentication key file, never a block signing key.
+    /// Dedicated K1/R1 auth key. Dialing sends proof first, before the peer proves its pin.
     #[arg(long, requires = "peer_key")]
     auth_key_file: Option<PathBuf>,
     /// Optionally serve a separate, trusted FC history ending at --from-id.
@@ -139,6 +139,11 @@ pub async fn sync(args: SyncArgs) -> Result<()> {
         .open(args.output_dir.join(history::CAPTURE_MARKER))?;
     stream.set_nodelay(true)?;
     Session {
+        role: if args.listen.is_some() {
+            Role::Listener
+        } else {
+            Role::Dialer
+        },
         identity,
         follow,
         history,
@@ -149,7 +154,13 @@ pub async fn sync(args: SyncArgs) -> Result<()> {
     .await
 }
 
+enum Role {
+    Dialer,
+    Listener,
+}
+
 struct Session<'a> {
+    role: Role,
     identity: Identity,
     follow: Follow,
     history: Option<History>,
@@ -222,6 +233,13 @@ impl Session<'_> {
                         bail!("nodeop handshake rejected: {reason:?}");
                     }
                     if remote.is_none() {
+                        // Only the operator-selected dialer initiates proof
+                        // exchange so two pinned peers cannot wait on each other.
+                        if matches!(self.role, Role::Dialer)
+                            && let Some(proof) = self.identity.proof(h.node_id)?
+                        {
+                            send(&mut writer, proof, cap).await?;
+                        }
                         admitted = self.identity.pinned.is_none();
                         if admitted {
                             progress = Instant::now();
@@ -244,9 +262,10 @@ impl Session<'_> {
                         send(&mut writer, goodbye(GoAwayReason::Authentication), cap).await?;
                         bail!("invalid nodeop peer authentication");
                     }
-                    // nodeop signs whatever remote node ID the peer sent.
-                    // Do not expose this operation before proving the pin.
-                    if let Some(proof) = self.identity.proof(peer.node_id)? {
+                    // Never sign a node ID supplied by an unauthenticated caller.
+                    if matches!(self.role, Role::Listener)
+                        && let Some(proof) = self.identity.proof(peer.node_id)?
+                    {
                         send(&mut writer, proof, cap).await?;
                     }
                     admitted = true;
