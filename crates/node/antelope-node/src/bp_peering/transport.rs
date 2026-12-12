@@ -359,6 +359,10 @@ impl Link {
         };
         match tokio::time::timeout(timeout, exchange).await {
             Ok(Ok(())) => Ok(None),
+            // A forged or malformed credential is a verdict on the peer in every mode.
+            // `prefer` falls back to an ordinary session for a peer that did not
+            // authenticate, not for one that tried with a credential that cannot be genuine.
+            Ok(Err(err)) if is_auth_misbehavior(&err) => Err(err),
             _ if mode == Mode::Prefer && self.peer_node_id.is_none() && !unsafe_fallback => {
                 // A stalled partial frame is owned by the cancel-safe reader. Resume it on the
                 // normal session; the private packet gate remains closed.
@@ -898,14 +902,21 @@ mod tests {
         }
     }
 
-    /// A listener that requires authentication is handed its own proof back. The proof cannot verify, and the dialer's host must then be refused at
-    /// accept time: without that, each attempt costs the listener a signature and a
-    /// verification and costs the dialer one reconnect.
+    /// A listener is handed its own proof back. The proof cannot verify, and the dialer's
+    /// host must then be refused at accept time: without that, each attempt costs the
+    /// listener a signature and a verification and costs the dialer one reconnect. This holds
+    /// in `prefer` mode too, where the connection must not carry on as an ordinary session.
     #[tokio::test]
     async fn a_proof_that_does_not_verify_starts_the_hosts_cooldown() {
+        for mode in [Mode::Required, Mode::Prefer] {
+            a_returned_proof_starts_the_hosts_cooldown(mode).await;
+        }
+    }
+
+    async fn a_returned_proof_starts_the_hosts_cooldown(mode: Mode) {
         let producer = Fixture::new(1);
         let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), CHAIN);
-        cfg.bp_auth_mode = Mode::Required;
+        cfg.bp_auth_mode = mode;
         cfg.inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
             max_peers_per_host: 0,
             cooldown: Duration::from_secs(60),
@@ -935,7 +946,10 @@ mod tests {
             .await
             .is_ok()
         };
-        assert!(!refused().await, "a host with no strike is admitted");
+        assert!(
+            !refused().await,
+            "{mode:?}: a host with no strike is admitted"
+        );
 
         let mut dialer = client(addr, Checksum256([0xC3; 32])).await;
         dialer.enable_bp_auth();
@@ -971,7 +985,10 @@ mod tests {
         // Wait for the listener to finish with the connection.
         while from.recv_frame_payload(T).await.is_ok() {}
         assert_eq!(producer.admitted.load(Ordering::Acquire), 0);
-        assert!(refused().await, "the host is refused after a failed proof");
+        assert!(
+            refused().await,
+            "{mode:?}: the host is refused after a failed proof"
+        );
     }
 
     #[test]

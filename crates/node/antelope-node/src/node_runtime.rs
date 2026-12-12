@@ -16592,8 +16592,9 @@ async fn run_outbound_p2p_session(
 
         // The body starts after the tag as it was actually encoded (never at a fixed offset).
         let peeked = NetMessage::peek_payload_tag(&raw_payload);
+        let stale_authority = bp_link.suppress_during_sync(peeked.map(|(tag, _)| tag));
         if (mesh_suppresses_tx && matches!(peeked, Some((8, _))))
-            || bp_link.suppress_during_sync(peeked.map(|(tag, _)| tag))
+            || (stale_authority && !matches!(peeked, Some((15, _))))
         {
             continue;
         }
@@ -16606,7 +16607,8 @@ async fn run_outbound_p2p_session(
         let receipt_us =
             (matches!(peeked, Some((7, _))) && topology_service.is_some()).then(current_unix_us);
         if matches!(peeked, Some((15, _))) {
-            if !topology.receive(&raw_payload) {
+            // Checked even when the link's BP authority is not current; then not delivered.
+            if !topology.receive(&raw_payload, !stale_authority) {
                 peer_registry.record_misbehavior_disconnect();
                 break Err(anyhow!(
                     "invalid or unnegotiated topology report from {peer_addr}"

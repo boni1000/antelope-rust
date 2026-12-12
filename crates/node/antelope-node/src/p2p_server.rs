@@ -1077,15 +1077,17 @@ impl InboundPeerControl {
         });
         // The strike is recorded here, by whoever reached the verdict, and not by the
         // connection task. The peer chooses when its socket closes: a task that has already
-        // ended, or is ending for another reason, would let the verdict go unrecorded.
-        if first
-            && matches!(
-                cause,
-                PeerCloseCause::Misbehavior
-                    | PeerCloseCause::InvalidRequest
-                    | PeerCloseCause::SyncTimeout
-            )
-            && let Some(penalty) = self.inner.host_penalty.get()
+        // ended, or is ending for another reason, would let the verdict go unrecorded. It
+        // does not depend on being the first close request either: a connection already
+        // closing for a reason that is not the peer's fault (evicted as a duplicate, lagging)
+        // can still get a verdict on what it sent before. One strike per connection is the
+        // penalty handle's job.
+        if matches!(
+            cause,
+            PeerCloseCause::Misbehavior
+                | PeerCloseCause::InvalidRequest
+                | PeerCloseCause::SyncTimeout
+        ) && let Some(penalty) = self.inner.host_penalty.get()
         {
             penalty.penalize();
         }
@@ -4936,7 +4938,8 @@ async fn handle_peer_connection(
 
         // Every report pays the ordinary peer message charge above. Negotiated
         // sessions additionally apply their independent topology-specific bucket.
-        if (tag == Some(8) && bp_link.blocks_only()) || bp_link.suppress_during_sync(tag) {
+        let stale_authority = bp_link.suppress_during_sync(tag);
+        if (tag == Some(8) && bp_link.blocks_only()) || (stale_authority && tag != Some(15)) {
             continue;
         }
         if tag == Some(16) {
@@ -4948,7 +4951,9 @@ async fn handle_peer_connection(
             continue;
         }
         if tag == Some(15) {
-            if !topology.receive(&payload) {
+            // A report on a link whose BP authority is not current is checked like any other
+            // and then dropped instead of delivered, so a bad one still counts.
+            if !topology.receive(&payload, !stale_authority) {
                 // Unnegotiated, oversized or malformed. A report over the rate budget is
                 // dropped without closing and is not a strike.
                 host_slot.penalize();
@@ -6533,6 +6538,39 @@ mod tests {
                 admission.admit(host).err(),
                 expect_strike.then_some(Refusal::CoolingDown),
                 "verdict {i}"
+            );
+        }
+    }
+
+    /// A connection can be closing for a reason that is not the peer's fault when the runtime
+    /// reaches a verdict on something it sent earlier. The first close request decides how the
+    /// connection is closed; it must not decide whether the host is penalized.
+    #[test]
+    fn a_misbehavior_verdict_after_a_benign_close_still_cools_the_host() {
+        use crate::p2p_admission::{InboundAdmission, InboundAdmissionConfig, Refusal};
+        type Close = fn(&InboundPeerControl) -> bool;
+        let benign: [Close; 3] = [
+            InboundPeerControl::evict_duplicate,
+            InboundPeerControl::disconnect_lagging,
+            InboundPeerControl::close_sync_unavailable,
+        ];
+        let admission = InboundAdmission::new(InboundAdmissionConfig::default());
+        for (i, close) in benign.iter().enumerate() {
+            let host = std::net::IpAddr::from([203, 0, 113, i as u8 + 101]);
+            let slot = admission.admit(host).expect("fresh host");
+            let (control, _close_rx) = InboundPeerControl::with_close_receiver();
+            control.set_host_penalty(slot.penalty());
+            assert!(close(&control), "benign close is the first request");
+            drop(slot);
+            assert_eq!(admission.admit(host).err(), None, "no strike yet ({i})");
+            assert!(
+                !control.disconnect(GoAwayReason::FatalOther),
+                "the verdict is not the first close request"
+            );
+            assert_eq!(
+                admission.admit(host).err(),
+                Some(Refusal::CoolingDown),
+                "the verdict still counts ({i})"
             );
         }
     }
