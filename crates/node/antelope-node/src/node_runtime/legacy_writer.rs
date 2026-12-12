@@ -1,5 +1,4 @@
-//! Single-writer adapter for legacy-only checkpoints. Network admission, the block log,
-//! snapshot publication and peer head announcements are shared with the Savanna writer.
+//! Drive the DPoS phase on the same command channel and provider as its Savanna successor.
 
 use super::legacy_follower::LegacyFollower;
 use super::*;
@@ -26,6 +25,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         base: BlockLogBase,
         snapshot_dir: PathBuf,
         telemetry: Arc<TelemetryHub>,
+        light_cache_blocks: usize,
     ) -> Result<(Self, WriterStartupState)> {
         // Below the checkpoint we have no predecessor signing context. Even a
         // perfectly linked fork_db index cannot authenticate the missing payloads.
@@ -95,7 +95,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             log,
             head,
             None,
-            1,
+            light_cache_blocks,
         ));
         provider.set_block_log_base(base.block_num);
         follower.set_gate(Arc::clone(&provider.block_gate));
@@ -106,7 +106,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             initial_head,
             boot_mode,
             active_chain_id: config.chain_id,
-            latest_header_state: None,
+            latest_header_state: Default::default(),
             published_chain_info: Arc::clone(&info),
             execution_stack_bytes: crate::exec_stack::current_execution_stack_bytes(),
             finalizer_worker: None,
@@ -217,6 +217,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     }
 
     fn export(&self, output: Option<PathBuf>) -> Result<(SnapshotExportSummary, i64)> {
+        ensure!(
+            self.follower.head().is_legacy_block(),
+            "cannot export a transition header without a restorable consensus checkpoint"
+        );
         let head = self.head();
         let path = output.unwrap_or_else(|| {
             self.snapshot_dir.join(format!(
@@ -345,7 +349,20 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         })
     }
 
-    pub(super) fn run(mut self, commands: std_mpsc::Receiver<WriterCommand>) -> Result<()> {
+    pub(super) fn ready(&self) -> bool {
+        self.follower.ready()
+    }
+
+    pub(super) fn handoff(
+        self,
+        tier: ExecutionTier,
+    ) -> Result<(SavannaChainController<B>, ForkDbStore)> {
+        self.follower.into_savanna(tier)
+    }
+
+    /// Stop consuming commands at the critical block. Already queued descendants
+    /// belong to the Savanna writer, even if they arrived in the same network batch.
+    pub(super) fn run(&mut self, commands: &std_mpsc::Receiver<WriterCommand>) -> Result<()> {
         for cmd in commands {
             match cmd {
                 WriterCommand::Shutdown => break,
@@ -369,6 +386,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                         return result.map(|_| ());
                     }
                     let _ = reply.send(result);
+                    if self.ready() {
+                        break;
+                    }
                 }
                 WriterCommand::ExportSnapshotAsync { output_path, reply } => {
                     let _ = reply.send(self.export(output_path).map(|(snapshot, _)| snapshot));

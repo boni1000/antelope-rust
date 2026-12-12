@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, ExecutionTier,
+    ChainError, ExecutionTier, SavannaChainController,
     exec::LegacyBlockExecutor,
     legacy_dpos::{LegacyDposState, LegacyReplayState},
     state_wasm_config_to_frontend,
@@ -26,6 +26,9 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     executor: LegacyBlockExecutor,
     // Front is the durable anchor, not necessarily the DPoS LIB implied by its own votes.
     path: VecDeque<LegacyReplayState>,
+    // A crash can leave part of the signed transition in the immutable log. It fences
+    // fork choice even though its undo sessions must survive until a proper checkpoint.
+    logged_transition: u32,
     // Selected parents already have this context in `path`. Keep only popped parents
     // here, bounded by the same admission and pruning rules as their signed bytes.
     side_parents: HashMap<Checksum256, Arc<LegacyDposState>>,
@@ -33,15 +36,6 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     payload_bytes: u64,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
-}
-
-fn require_legacy(block: &SignedBlock) -> Result<()> {
-    ensure!(
-        !block.is_proper_svnn_block() && block.signed_header.header.is_legacy_block(),
-        "legacy DPoS follower cannot accept transition or Savanna block #{}",
-        block.block_num()
-    );
-    Ok(())
 }
 
 fn rank(head: &LegacyReplayState) -> (u32, u32, Checksum256) {
@@ -62,83 +56,187 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         log: &mut BlockLog,
         before_commit: &mut impl FnMut(&mut BlockLog, &ForkDbEntry, bool) -> Result<()>,
     ) -> Result<Self> {
-        let mut anchor = LegacyReplayState::from_chain_state(spec, &mut state)?;
+        let anchor = LegacyReplayState::from_chain_state(spec, &mut state)?;
         let gp = state
             .get_global_property()?
             .context("missing global properties")?;
         let wasm_config = state_wasm_config_to_frontend(&gp.wasm_configuration);
-        let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir)?;
-
-        // A crash between log sync and the backend commit can leave a finalized suffix.
-        // Its votes may still lag the log tip. Authenticate and execute it as the fixed
-        // prefix, without materializing the entire log or allowing a competing fork to win.
-        let mut height = anchor.header().block_num();
-        let last = log.last_block_num().unwrap_or(0);
-        while height < last {
-            height += 1;
-            let raw = log
-                .get_raw_block_by_num(height)?
-                .with_context(|| format!("missing finalized block #{height}"))?;
-            let block = SignedBlock::from_fc_bytes_exact(&raw, "finalized signed block")?;
-            require_legacy(&block)?;
-            ensure!(
-                block.block_num() == height
-                    && log.get_block_id_by_num(height)? == Some(block.block_id()?),
-                "finalized block #{height} disagrees with block log index"
-            );
-            anchor = anchor
-                .apply_block(&mut state, &mut executor, &block)
-                .with_context(|| format!("replaying finalized legacy block #{height}"))?;
-            state.commit_irreversible_with_sync(height, true)?;
-        }
+        let executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir)?;
 
         let mut follower = Self {
             state,
             executor,
             path: VecDeque::from([anchor]),
+            logged_transition: 0,
             side_parents: HashMap::new(),
             fork_db,
             payload_bytes: 0,
             gate: None,
             failed: false,
         };
+        let inserted = follower.replay_log(log)?;
         let count = follower.fork_db.len();
-        for entry in follower.fork_db.entries() {
-            ensure!(
-                BlockHeader::num_from_id(&entry.block_id) == entry.block_num,
-                "invalid fork_db height for {}",
-                entry.block_id
-            );
-        }
-        follower.prune();
-        ensure!(
-            !Self::exceeds_limits(follower.len(), follower.payload_bytes),
-            "legacy fork_db exceeds reversible limits"
-        );
-        // ForkDbStore is a BTreeMap keyed by ID; its big-endian height prefix puts
-        // every parent before its children. No branch gets finality until all candidates
-        // have been verified, including losing siblings of the recovered head.
-        let ids: Vec<_> = follower.ids().collect();
-        for id in ids {
-            let entry = follower
-                .fork_db
-                .get_by_id(&id)
-                .expect("retained during replay");
-            let block = SignedBlock::from_fc_bytes_exact(&entry.raw_signed_block, "fork_db block")?;
-            require_legacy(&block)?;
-            ensure!(
-                block.block_id()? == id && block.signed_header.header.previous == entry.previous_id,
-                "legacy fork_db metadata mismatch for {id}"
-            );
-            follower
-                .consider(&block, id)
-                .with_context(|| format!("replaying legacy fork_db block {id}"))?;
-        }
+        follower.replay_forks(log)?;
         follower.finalize(&mut |entry, last| before_commit(log, entry, last))?;
-        if follower.fork_db.len() != count {
+        if inserted || follower.fork_db.len() != count {
             follower.fork_db.persist()?;
         }
         Ok(follower)
+    }
+
+    // A log sync can outlive a state commit. Replay this fixed prefix even if its own
+    // DPoS votes lag it. The proper writer takes over the log just after the critical block.
+    fn replay_log(&mut self, log: &BlockLog) -> Result<bool> {
+        let count = self.fork_db.len();
+        let mut height = self.head().block_num();
+        let last = log.last_block_num().unwrap_or(0);
+        while height < last && !self.ready() {
+            height += 1;
+            let raw = log
+                .get_raw_block_by_num(height)?
+                .with_context(|| format!("missing finalized block #{height}"))?;
+            let block = SignedBlock::from_fc_bytes_exact(&raw, "finalized signed block")?;
+            let id = block.block_id()?;
+            ensure!(
+                block.block_num() == height && log.get_block_id_by_num(height)? == Some(id),
+                "finalized block #{height} disagrees with block log index"
+            );
+            self.extend(&block)
+                .with_context(|| format!("replaying finalized DPoS block #{height}"))?;
+            if self.head().is_legacy_block() {
+                self.state.commit_irreversible_with_sync(height, true)?;
+                self.path.pop_front();
+                continue;
+            }
+
+            // IF genesis invalidates the legacy block_state image. Keep all transition
+            // bytes pinned, including records missing from a lagging fork_db.
+            self.logged_transition = height;
+            self.payload_bytes += raw.len() as u64;
+            ensure!(
+                !Self::exceeds_limits(self.len(), self.payload_bytes),
+                "logged transition exceeds reversible limits"
+            );
+            let previous_id = block.signed_header.header.previous;
+            if let Some(entry) = self.fork_db.get_by_id(&id) {
+                ensure!(
+                    entry.block_num == height
+                        && entry.previous_id == previous_id
+                        && entry.raw_signed_block == raw,
+                    "fork_db disagrees with logged transition block #{height}"
+                );
+            } else {
+                self.fork_db.insert(ForkDbEntry {
+                    block_num: height,
+                    block_id: id,
+                    previous_id,
+                    raw_signed_block: raw,
+                })?;
+            }
+        }
+        Ok(self.fork_db.len() != count)
+    }
+
+    fn replay_forks(&mut self, log: &BlockLog) -> Result<()> {
+        let fixed = (self.head().block_num(), self.id());
+        let mut stale = HashSet::new();
+        let mut proper = Vec::new();
+        // ForkDbStore is keyed by ID. Validate the big-endian height prefix before
+        // relying on this parent-first order; only executed parents can be selected.
+        let ids: Vec<_> = self.fork_db.entries().map(|e| e.block_id).collect();
+        for id in ids {
+            let entry = self.fork_db.get_by_id(&id).expect("retained during replay");
+            let height = entry.block_num;
+            ensure!(
+                BlockHeader::num_from_id(&id) == height,
+                "invalid fork_db height for {id}"
+            );
+            if height <= fixed.0 {
+                // The logged transition entries were matched byte-for-byte above.
+                if height <= self.lib().0 || !self.known(&id) {
+                    stale.insert(id);
+                }
+                continue;
+            }
+            let block = SignedBlock::from_fc_bytes_exact(&entry.raw_signed_block, "fork_db block")?;
+            ensure!(
+                block.block_id()? == id && block.signed_header.header.previous == entry.previous_id,
+                "fork_db metadata mismatch for {id}"
+            );
+            if block.is_proper_svnn_block() {
+                proper.push(id);
+                continue;
+            }
+            if entry.previous_id != fixed.1
+                && (height - 1 == fixed.0 || stale.contains(&entry.previous_id))
+            {
+                stale.insert(id);
+                continue;
+            }
+            self.payload_bytes += entry.raw_signed_block.len() as u64;
+            ensure!(
+                !Self::exceeds_limits(self.len() + 1, self.payload_bytes),
+                "legacy fork_db exceeds reversible limits"
+            );
+            self.consider(&block, id)
+                .with_context(|| format!("replaying DPoS fork_db block {id}"))?;
+        }
+
+        // These bytes belong to a previous Savanna writer. Require a chain to the
+        // selected critical head (possibly via the log), but never gate, execute or
+        // trim them as legacy blocks. Their signatures and QCs still need verification.
+        for id in &proper {
+            let entry = self.fork_db.get_by_id(id).expect("retained during replay");
+            let parent = entry.previous_id;
+            let critical = self.head().block_num();
+            ensure!(
+                self.ready()
+                    && entry.block_num > critical
+                    && (parent == self.id()
+                        || proper.binary_search(&parent).is_ok()
+                        || (entry.block_num - 1 > critical
+                            && log.get_block_id_by_num(entry.block_num - 1)? == Some(parent))),
+                "proper Savanna fork_db block {id} does not descend from the critical block"
+            );
+        }
+        for id in stale {
+            self.fork_db.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.tip().is_ready_for_savanna()
+    }
+
+    pub(super) fn into_savanna(
+        mut self,
+        tier: ExecutionTier,
+    ) -> Result<(SavannaChainController<B>, ForkDbStore)> {
+        ensure!(
+            !self.failed,
+            "legacy follower requires restart after storage failure"
+        );
+        let handoff = self
+            .path
+            .pop_back()
+            .expect("durable anchor")
+            .into_savanna()?;
+        drop(self.path);
+        drop(self.executor);
+        let controller = SavannaChainController::from_legacy_transition(self.state, handoff, tier)?;
+        // Transfer the original Arc owners to preserve published weak references.
+        // Only popped DPoS heads are losing forks; proper descendants await replay.
+        if !self.side_parents.is_empty() {
+            for id in self.side_parents.into_keys() {
+                self.fork_db.remove(&id);
+                if let Some(gate) = &self.gate {
+                    gate.forget(&id);
+                }
+            }
+            self.fork_db.persist()?;
+        }
+        Ok((controller, self.fork_db))
     }
 
     pub(super) fn set_gate(&mut self, gate: Arc<BlockGate>) {
@@ -158,12 +256,20 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
-        require_legacy(block)?;
+        ensure!(!self.ready(), "critical block requires Savanna handoff");
+        ensure!(
+            !block.is_proper_svnn_block(),
+            "proper Savanna block before critical block"
+        );
         let id = block.block_id()?;
         if self.known(&id) {
             return Ok(false);
         }
         let height = block.block_num();
+        ensure!(
+            height > self.logged_transition,
+            "fork conflicts with logged transition"
+        );
         // Keep exactly the bytes authenticated by apply_block. A mismatch must never
         // become the input to a later switch, startup replay, or irreversible log append.
         let packed = block.to_fc_bytes()?;
@@ -295,7 +401,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
     ) -> Result<()> {
         let old = self.lib().0;
-        let lib = self.tip().last_irreversible_block_num();
+        // The replay LIB is capped at IF genesis, reached exactly at handoff.
+        // Neither log nor backend may cross the last restartable legacy checkpoint.
+        let lib = self.tip().last_irreversible_block_num() - u32::from(self.ready());
         if lib <= old {
             return Ok(());
         }
@@ -323,7 +431,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     && (entry.block_num - 1 == height || stale.contains(&entry.previous_id)))
             {
                 stale.insert(entry.block_id);
-            } else {
+            } else if self.known(&entry.block_id) {
                 self.payload_bytes += entry.raw_signed_block.len() as u64;
             }
         }
@@ -410,15 +518,20 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     }
 
     pub(super) fn known(&self, id: &Checksum256) -> bool {
-        self.lib().1 == *id || self.fork_db.get_by_id(id).is_some()
+        self.at(BlockHeader::num_from_id(id))
+            .is_some_and(|head| head.block_id() == *id)
+            || self.side_parents.contains_key(id)
     }
 
     pub(super) fn len(&self) -> usize {
-        self.fork_db.len()
+        self.path.len() - 1 + self.side_parents.len()
     }
 
     pub(super) fn ids(&self) -> impl Iterator<Item = Checksum256> + '_ {
-        self.fork_db.entries().map(|e| e.block_id)
+        self.fork_db
+            .entries()
+            .map(|e| e.block_id)
+            .filter(|id| self.known(id))
     }
 
     pub(super) fn canonical(&self, height: u32) -> Option<&Arc<ForkDbEntry>> {
@@ -916,6 +1029,141 @@ mod tests {
     }
 
     #[test]
+    fn logged_transition_prefix_joins_fork_suffix_without_committing_if_genesis() -> Result<()> {
+        use crate::genesis::ALCOR_TESTNET_LEGACY_GENESIS_JSON;
+        use crate::genesis_replay::archive::{GenesisReplayArchive, write_alcor_fixture_archive};
+
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        write_alcor_fixture_archive(&source, &genesis, 86)?;
+        let archive = GenesisReplayArchive::open(&source, None, &genesis)?;
+        let block = |height| -> Result<SignedBlock> {
+            Ok(SignedBlock::from_fc_bytes_exact(
+                &archive.read_raw(height)?,
+                "Alcor block",
+            )?)
+        };
+        let backend = Arc::new(MemBackend::new());
+        let db = || ChainState::with_backend(Arc::clone(&backend), ReversibleLimits::default());
+        let tier = ExecutionTier::Wasmi;
+        {
+            let mut state = db();
+            seed_legacy_genesis_chain_state(&mut state, &spec, &genesis)?;
+            let mut replay = LegacyReplayState::from_genesis(
+                spec.clone(),
+                genesis.header.timestamp,
+                genesis.spring_genesis.initial_key,
+            )?;
+            let mut executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
+            for height in 2..=82 {
+                replay = replay.apply_block(&mut state, &mut executor, &block(height)?)?;
+            }
+            state.commit_irreversible_with_sync(82, true)?;
+        }
+        let anchor = block(82)?.block_id()?;
+        let first = block(83)?.block_id()?;
+        let critical = block(84)?.block_id()?;
+        let proper = block(86)?.block_id()?;
+        let open = |log: &mut BlockLog, forks| {
+            Follower::open(
+                db(),
+                spec.clone(),
+                tier,
+                None,
+                forks,
+                log,
+                &mut |_, _, _| {
+                    panic!("no transition checkpoint may be appended by the legacy writer")
+                },
+            )
+        };
+        // The log can stop inside the signed prefix or already contain the first
+        // proper block. Do not assume fork_db has a second copy of any logged block.
+        for last in [83, 85] {
+            let mut log = BlockLog::open(tmp.path().join(format!("blocks-{last}")))?;
+            for height in 83..=last {
+                log.append_signed_block(&archive.read_raw(height)?)?;
+            }
+            let path = tmp.path().join(format!("fork-{last}.dat"));
+            let mut forks = ForkDbStore::open(&path)?;
+            for height in last + 1..=86 {
+                let child = block(height)?;
+                forks.insert(ForkDbEntry {
+                    block_num: height,
+                    block_id: child.block_id()?,
+                    previous_id: child.signed_header.header.previous,
+                    raw_signed_block: archive.read_raw(height)?,
+                })?;
+            }
+            forks.persist()?;
+            // Even a deferred proper block must have authentic parent metadata.
+            let mut bad = forks.get_by_id(&proper).unwrap().clone();
+            bad.previous_id.0[31] ^= 1;
+            forks.insert(bad)?;
+            let err = open(&mut log, forks)
+                .err()
+                .context("accepted false parent")?;
+            assert!(err.to_string().contains("metadata mismatch"), "{err:#}");
+            let mut follower = open(&mut log, ForkDbStore::open(&path)?)?;
+            assert!(follower.ready());
+            assert_eq!(follower.id(), critical);
+            assert_eq!(follower.lib(), (82, anchor));
+            assert_eq!(log.last_block_num(), Some(last));
+            let gate = Arc::new(BlockGate::default());
+            follower.set_gate(Arc::clone(&gate));
+            assert!(gate.is_known(&first) && gate.is_known(&critical));
+            assert!(!gate.is_known(&proper));
+            let pin = Arc::downgrade(follower.canonical(83).unwrap());
+            let (controller, forks) = follower.into_savanna(tier)?;
+            assert_eq!(controller.header_state().block_id(), critical);
+            assert_eq!(controller.header_state().last_final_block_num(), 83);
+            assert_eq!(controller.committed_lib_block_num(), 82);
+            assert_eq!(db().get_finalized_checkpoint()?.unwrap().block_id, anchor.0);
+            assert!(Arc::ptr_eq(
+                &pin.upgrade().unwrap(),
+                forks.shared_entry(&first).unwrap()
+            ));
+            assert_eq!(
+                forks.get_by_id(&proper).unwrap().raw_signed_block,
+                archive.read_raw(86)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proper_block_cannot_bypass_handoff_on_admission_or_restart() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let anchor = follower.id();
+        let mut early = fixture.base.next(fixture.base.round, 1)?;
+        early.signed_header.header.schedule_version = BlockHeader::PROPER_SVNN_SCHEDULE_VERSION;
+        let id = early.block_id()?;
+        assert!(reversible(&mut follower, &early).is_err());
+        assert!(!follower.known(&id));
+        assert!(!follower.failed());
+        assert_eq!(follower.id(), anchor);
+        follower.fork_db.insert(ForkDbEntry {
+            block_num: early.block_num(),
+            block_id: id,
+            previous_id: anchor,
+            raw_signed_block: early.to_fc_bytes()?,
+        })?;
+        follower.fork_db.persist()?;
+        drop(follower);
+        let err = fixture
+            .open()
+            .err()
+            .context("accepted early proper block")?;
+        assert!(err.to_string().contains("critical block"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
     fn tied_votes_and_height_use_id_and_replay_rejects_corrupt_loser() -> Result<()> {
         let mut fixture = Fixture::new()?;
         let mut follower = fixture.open()?;
@@ -931,17 +1179,34 @@ mod tests {
         assert!(reversible(&mut follower, &high)?);
         assert_eq!(follower.id(), high.block_id()?);
         assert!(follower.known(&low.block_id()?));
-        let mut transition = fixture.base.next(round + 2, 1)?;
-        transition
+        // A transition on the losing fork still needs a DPoS signature before
+        // undo. A valid signature alone cannot bypass IF genesis execution rules.
+        let mut header = fixture
+            .base
+            .clone()
+            .next(round + 2, 1)?
             .signed_header
-            .header
-            .header_extensions
-            .push(Extension {
-                kind: FinalityExtension::EXTENSION_ID,
-                data: vec![],
-            });
+            .header;
+        header.header_extensions.push(Extension {
+            kind: FinalityExtension::EXTENSION_ID,
+            data: FinalityExtension::default().to_fc_bytes()?,
+        });
+        let transition = fixture.base.sign(header)?;
+        let mut forged = transition.clone();
+        forged.signed_header.producer_signature = high.signed_header.producer_signature.clone();
+        follower.state.set_capture_last_write_set(true);
+        assert!(reversible(&mut follower, &forged).is_err());
+        assert!(follower.state.take_last_write_set().is_none());
         let err = reversible(&mut follower, &transition).unwrap_err();
-        assert!(err.to_string().contains("transition or Savanna"));
+        assert!(
+            err.to_string()
+                .contains("IF genesis before SAVANNA activation"),
+            "{err:#}"
+        );
+        assert_eq!(
+            follower.state.take_last_write_set().unwrap().block_id,
+            high.block_id()?
+        );
         assert_eq!(follower.id(), high.block_id()?);
         follower.flush()?;
         drop(follower);
