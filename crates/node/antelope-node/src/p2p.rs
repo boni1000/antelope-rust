@@ -1596,10 +1596,10 @@ impl P2pClient {
 /// the bytes already received, whichever is greater (and never larger than the frame).
 pub(crate) const FRAME_BODY_MIN_WINDOW: usize = 64 * 1024;
 
-/// Process-wide in-flight reads, before the separate decoded-event queue.
-/// Shared by both dialects and directions, including unauthenticated peers.
-static FRAME_BYTES: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(crate::p2p_server::DEFAULT_INBOUND_QUEUE_BYTES);
+/// Aggregate window memory, independent of the decoded-event queue.
+/// Never wait here: waiting for growth while holding previous windows can
+/// deadlock multiple readers and stall small control frames behind big ones.
+static FRAME_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256 * 1024 * 1024);
 
 /// Payload reader shared by inbound, outbound and pre-handshake connections.
 /// The caller already checked the global frame ceiling. Larger frames must also pass
@@ -1624,26 +1624,21 @@ pub(crate) struct FrameBody {
 }
 
 impl FrameBody {
-    pub(crate) async fn reserve(&mut self, len: usize) -> Result<(), P2pError> {
-        self.reserve_from(&FRAME_BYTES, len).await
-    }
-
-    async fn reserve_from(
+    fn charge_window(
         &mut self,
         budget: &'static tokio::sync::Semaphore,
-        len: usize,
+        end: usize,
     ) -> Result<(), P2pError> {
-        if self.reservation.is_none() {
-            let max = crate::p2p_server::DEFAULT_INBOUND_QUEUE_BYTES;
-            if len > max {
-                return Err(P2pError::FrameTooLarge { len, max });
-            }
-            self.reservation = Some(
-                budget
-                    .acquire_many(len as u32)
-                    .await
-                    .map_err(|_| P2pError::Closed)?,
-            );
+        let charged = self.reservation.as_ref().map_or(0, |p| p.num_permits());
+        let extra = budget
+            .try_acquire_many((end - charged) as u32)
+            .map_err(|_| {
+                P2pError::Io(std::io::Error::other("P2P frame window budget exhausted"))
+            })?;
+        if let Some(current) = &mut self.reservation {
+            current.merge(extra);
+        } else {
+            self.reservation = Some(extra);
         }
         Ok(())
     }
@@ -1654,17 +1649,26 @@ impl FrameBody {
         reader: &mut (impl AsyncRead + Unpin),
         len: usize,
     ) -> Result<Vec<u8>, P2pError> {
-        self.reserve(len).await?;
-        let result = self.read_reserved(reader, len).await;
+        self.read_with_budget(reader, len, &FRAME_BYTES).await
+    }
+
+    async fn read_with_budget(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        len: usize,
+        budget: &'static tokio::sync::Semaphore,
+    ) -> Result<Vec<u8>, P2pError> {
+        let result = self.read_windowed(reader, len, budget).await;
         // A protocol or IO failure is terminal; release any partial buffer too.
         *self = Self::default();
         result
     }
 
-    async fn read_reserved(
+    async fn read_windowed(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
         len: usize,
+        budget: &'static tokio::sync::Semaphore,
     ) -> Result<Vec<u8>, P2pError> {
         use crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES;
         if !self.started {
@@ -1703,6 +1707,7 @@ impl FrameBody {
                 // the peer fragments it. Growing on every read would copy the whole buffer
                 // each time.
                 let end = len.min((2 * self.pos).max(FRAME_BODY_MIN_WINDOW));
+                self.charge_window(budget, end)?;
                 // `reserve_exact`: the capacity is the window, never rounded up past the frame.
                 self.payload.reserve_exact(end - self.payload.len());
                 self.payload.resize(end, 0);
@@ -1960,30 +1965,54 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn frame_body_charges_survive_cancellation_but_not_failure_or_drop() {
-        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+    async fn frame_body_charges_windows_without_blocking_other_peers() {
+        const CAP: usize = FRAME_BODY_MIN_WINDOW + 33;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CAP);
         let mut first = FrameBody::default();
-        first.reserve_from(&POOL, 48).await.unwrap();
-        let (mut reader, mut writer) = tokio::io::duplex(8);
+        let (mut reader, mut writer) = tokio::io::duplex(FRAME_BODY_MIN_WINDOW);
+        let declared = DEFAULT_MAX_FRAME_BYTES;
+        tokio::select! {
+            biased;
+            _ = first.read_with_budget(&mut reader, declared, &POOL) => panic!("header only"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(POOL.available_permits(), CAP);
         writer.write_all(&[6]).await.unwrap();
         tokio::select! {
             biased;
-            _ = first.read(&mut reader, 48) => panic!("completed a partial frame"),
+            _ = first.read_with_budget(&mut reader, declared, &POOL) => panic!("completed a partial frame"),
             _ = std::future::ready(()) => {}
         }
-        assert_eq!(POOL.available_permits(), 16);
+        assert_eq!(POOL.available_permits(), 33);
         let mut second = FrameBody::default();
+        assert_eq!(
+            second
+                .read_with_budget(&mut &[3; 33][..], 33, &POOL)
+                .await
+                .unwrap(),
+            [3; 33]
+        );
+        writer
+            .write_all(&vec![0; FRAME_BODY_MIN_WINDOW - 1])
+            .await
+            .unwrap();
+        // A second window would exceed the pool. Fail this read immediately
+        // instead of waiting with the first window still charged.
+        assert!(
+            first
+                .read_with_budget(&mut reader, declared, &POOL)
+                .await
+                .is_err()
+        );
+        assert_eq!(POOL.available_permits(), CAP);
         tokio::select! {
             biased;
-            _ = second.reserve_from(&POOL, 17) => panic!("exceeded shared frame budget"),
+            _ = first.read_with_budget(&mut reader, 64, &POOL) => panic!("partial frame"),
             _ = std::future::ready(()) => {}
         }
-        drop(writer);
-        assert!(first.read(&mut reader, 48).await.is_err());
-        second.reserve_from(&POOL, 64).await.unwrap();
-        assert_eq!(POOL.available_permits(), 0);
-        drop(second);
-        assert_eq!(POOL.available_permits(), 64);
+        assert_eq!(POOL.available_permits(), CAP - 64);
+        drop(first);
+        assert_eq!(POOL.available_permits(), CAP);
     }
 
     #[test]

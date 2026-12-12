@@ -40,25 +40,34 @@ impl Decoder {
             return Ok(bytes);
         }
 
-        // A single Finish call keeps miniz in non-wrapping mode, so a back
-        // reference before byte zero cannot read implicit zeros. Reuse the
-        // spare capacity without initializing 10 MiB for every tiny message.
+        // Keep miniz in non-wrapping mode: a back-reference before byte
+        // zero must not read implicit zeros. Retry Finish with geometrically
+        // larger slices only when the output actually fills the window.
         let limit = self.remaining.min(MAX_STREAM);
-        self.scratch.clear();
-        self.scratch.reserve_exact(limit + 1);
-        self.scratch.shrink_to(limit + 1);
+        let mut window = bytes.len().clamp(256, 64 * 1024).min(limit + 1);
         let mut z = Decompress::new(true);
-        let status = z
-            .decompress_vec(bytes, &mut self.scratch, FlushDecompress::Finish)
-            .map_err(|_| invalid("invalid sysio zlib stream"))?;
-        if self.scratch.len() > limit {
-            return Err(invalid("sysio decompression budget exceeded"));
+        loop {
+            if self.scratch.len() < window {
+                self.scratch.reserve_exact(window - self.scratch.len());
+                self.scratch.resize(window, 0);
+            }
+            let status = z
+                .decompress(bytes, &mut self.scratch[..window], FlushDecompress::Finish)
+                .map_err(|_| invalid("invalid sysio zlib stream"))?;
+            let written = z.total_out() as usize;
+            if written > limit {
+                return Err(invalid("sysio decompression budget exceeded"));
+            }
+            if status == Status::StreamEnd && z.total_in() == bytes.len() as u64 {
+                self.remaining -= written;
+                return Ok(&self.scratch[..written]);
+            }
+            if status == Status::StreamEnd || written < window {
+                return Err(invalid("incomplete or trailing sysio zlib data"));
+            }
+            window = (2 * window).min(limit + 1);
+            z.reset(true);
         }
-        if status != Status::StreamEnd || z.total_in() != bytes.len() as u64 {
-            return Err(invalid("incomplete or trailing sysio zlib data"));
-        }
-        self.remaining -= self.scratch.len();
-        Ok(&self.scratch)
     }
 
     fn inspect<'a>(&'a mut self, trx: &'a PackedTransaction) -> Result<Inspected<'a>, CodecError> {
@@ -195,12 +204,9 @@ fn check_cfd(bytes: &[u8], actions: usize) -> Result<usize, CodecError> {
     for _ in 0..count {
         size += r.read_bytes()?.len();
     }
-    if r.remaining() != 0 {
-        return Err(CodecError::TrailingBytes {
-            kind: "sysio context-free data",
-            remaining: r.remaining(),
-        });
-    }
+    // Unlike unpack_transaction, nodeop's unpack_context_free_data uses
+    // fc::raw::unpack(vector<char>) without checking remaining(). The packed
+    // digest still commits to all decompressed bytes, including this suffix.
     Ok(size)
 }
 
@@ -507,7 +513,7 @@ mod tests {
         let mut trx = plain();
         trx.packed_trx.push(0);
         reject(trx);
-        for data in [vec![0, 0], vec![1, 2, 9], vec![2, 0, 0], vec![1, 0, 1]] {
+        for data in [vec![1, 2, 9], vec![2, 0, 0]] {
             reject(PackedTransaction {
                 packed_context_free_data: data,
                 ..plain()
@@ -571,6 +577,34 @@ mod tests {
             SysioReceipt::from_fc_bytes(&[0xff, 0xff, 0xff, 0xff, 0x0f]),
             Err(CodecError::ArrayTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn cfd_suffix_is_preserved_in_digest_but_not_action_count() {
+        let original = SysioReceipt::new(cpu(), plain()).unwrap();
+        let mut tx = plain();
+        tx.packed_context_free_data.push(9);
+        let extended = SysioReceipt::new(cpu(), tx).unwrap();
+        assert_ne!(
+            original.packed_digest().unwrap(),
+            extended.packed_digest().unwrap()
+        );
+        assert_eq!(
+            SysioReceipt::from_fc_bytes_exact(&extended.to_fc_bytes().unwrap(), "receipt").unwrap(),
+            extended
+        );
+        assert_eq!(check_cfd(&[0, 9], 0).unwrap(), 0);
+        assert_eq!(check_cfd(&[1, 0, 9], 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn small_compressed_receipts_do_not_allocate_the_stream_limit() {
+        let mut decoder = Decoder::new();
+        let tx = compressed();
+        for _ in 0..32 {
+            assert_eq!(decoder.inspect(&tx).unwrap().cfd, &[1, 3, b'a', b'b', b'c']);
+            assert!(decoder.scratch.capacity() <= 1024);
+        }
     }
 
     #[test]

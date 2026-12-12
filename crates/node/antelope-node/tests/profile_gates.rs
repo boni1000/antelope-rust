@@ -68,6 +68,62 @@ fn scaffold_allows_wire_spec_validation_but_not_stateful_requests() {
 }
 
 #[test]
+fn incompatible_commands_reject_before_opening_state_or_connecting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = tmp.path().join("must-not-exist");
+    let binary = env!("CARGO_BIN_EXE_antelope-node");
+    let mut run = Command::new(binary);
+    run.args(["run", "--spec"])
+        .arg(wire_path())
+        .args(["--snapshot", "missing.bin", "--data-dir"])
+        .arg(&output);
+    let mut ship = Command::new(binary);
+    ship.args(["ship", "backfill", "--chain-spec"])
+        .arg(wire_path())
+        .args([
+            "--genesis-json",
+            "missing.json",
+            "--blocks-dir",
+            "missing-blocks",
+            "--stop-block",
+            "1",
+            "--ship-dir",
+        ])
+        .arg(&output);
+    for mut command in [run, ship] {
+        let result = command.output().unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains("requires the Spring profile"),
+            "{error}"
+        );
+    }
+    for (spec, mode, endpoint, expected) in [
+        (
+            "vaulta.toml",
+            "--peer",
+            "127.0.0.1:1",
+            "requires the wire_sysio_v1 profile",
+        ),
+        ("wire-testnet.toml", "--listen", "192.0.2.1:0", "--peer-key"),
+    ] {
+        let result = Command::new(binary)
+            .args(["blocks", "sync", "--chain-spec"])
+            .arg(wire_path().with_file_name(spec))
+            .args([mode, endpoint, "--from-id", &"0".repeat(64), "--output-dir"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{error}"
+        );
+    }
+    assert!(!output.exists());
+}
+
+#[test]
 fn inspect_distinguishes_commitment_checks_from_consensus_verification() {
     let tmp = tempfile::tempdir().unwrap();
     let block = tmp.path().join("block.fc");

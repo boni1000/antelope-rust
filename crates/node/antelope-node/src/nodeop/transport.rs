@@ -22,13 +22,17 @@ pub(super) async fn receive(
     let len = timeout(IO_TIMEOUT, reader.read_u32_le())
         .await
         .context("nodeop header timeout")?? as usize;
+    let ceiling = if admitted {
+        MAX_FRAME
+    } else {
+        crate::bp_peering::transport::MAX_BP_FRAME_BYTES
+    };
     ensure!(
-        (1..=cap.min(MAX_FRAME)).contains(&len),
+        (1..=cap.min(ceiling)).contains(&len),
         "nodeop frame size {len} out of bounds"
     );
     timeout(IO_TIMEOUT, async {
         let mut body = FrameBody::default();
-        body.reserve(len).await?;
         // All nodeop v1 tags are one byte. Never peek into the next frame,
         // or allocate for a variant we cannot accept at this stage.
         let tag = reader.read_u8().await?;

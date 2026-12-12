@@ -36,8 +36,14 @@ pub(super) struct History {
     pending: Option<(u32, u32)>,
 }
 
+pub(super) const CAPTURE_MARKER: &str = ".nodeop-unverified";
+
 impl History {
     pub fn open(dir: PathBuf, first: u32, anchor: Checksum256, cap: usize) -> Result<Self> {
+        ensure!(
+            !dir.join(CAPTURE_MARKER).try_exists()?,
+            "cannot serve a nodeop capture directory"
+        );
         ensure!(
             (1..=height(anchor)).contains(&first),
             "invalid history start"

@@ -37,8 +37,8 @@ pub struct SyncArgs {
     /// Connect to this nodeop P2P host:port, not an HTTP endpoint.
     #[arg(long, required_unless_present = "listen", conflicts_with = "listen")]
     peer: Option<String>,
-    /// Instead accept a single inbound peer on this socket address.
-    #[arg(long)]
+    /// Accept one inbound connection instead. Requires a pinned --peer-key.
+    #[arg(long, requires = "peer_key")]
     listen: Option<SocketAddr>,
     /// Operator-trusted irreversible parent ID (64 zeros to request genesis).
     #[arg(long)]
@@ -101,12 +101,18 @@ pub async fn sync(args: SyncArgs) -> Result<()> {
         pinned,
         signer,
     };
+    fs::create_dir_all(&args.output_dir)?;
+    if let Some(dir) = &args.serve_dir {
+        ensure!(
+            dir.canonicalize()? != args.output_dir.canonicalize()?,
+            "history and capture directories must be separate"
+        );
+    }
     let history = args
         .serve_dir
         .zip(args.serve_from)
         .map(|(dir, first)| History::open(dir, first, args.from_id, cap))
         .transpose()?;
-    fs::create_dir_all(&args.output_dir)?;
     let (stream, _slot) = if let Some(bind) = args.listen {
         let listener = TcpListener::bind(bind).await?;
         eprintln!("nodeop listening on {}", listener.local_addr()?);
@@ -125,6 +131,12 @@ pub async fn sync(args: SyncArgs) -> Result<()> {
             None,
         )
     };
+    // Mark the whole directory before publishing any untrusted history.
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(args.output_dir.join(history::CAPTURE_MARKER))?;
     stream.set_nodelay(true)?;
     Session {
         identity,
@@ -148,6 +160,7 @@ struct Session<'a> {
 fn save(dir: &Path, n: u32, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
+    file.as_file().sync_data()?;
     file.persist_noclobber(filename(dir, n))
         .with_context(|| format!("publishing unverified block #{n} without overwrite"))?;
     Ok(())
@@ -209,9 +222,6 @@ impl Session<'_> {
                         bail!("nodeop handshake rejected: {reason:?}");
                     }
                     if remote.is_none() {
-                        if let Some(auth) = self.identity.proof(h.node_id)? {
-                            send(&mut writer, auth, cap).await?;
-                        }
                         admitted = self.identity.pinned.is_none();
                         if admitted {
                             progress = Instant::now();
@@ -233,6 +243,11 @@ impl Session<'_> {
                     if admitted || !self.identity.authenticates(peer.node_id, &key, &sig) {
                         send(&mut writer, goodbye(GoAwayReason::Authentication), cap).await?;
                         bail!("invalid nodeop peer authentication");
+                    }
+                    // nodeop signs whatever remote node ID the peer sent.
+                    // Do not expose this operation before proving the pin.
+                    if let Some(proof) = self.identity.proof(peer.node_id)? {
+                        send(&mut writer, proof, cap).await?;
                     }
                     admitted = true;
                     progress = Instant::now();

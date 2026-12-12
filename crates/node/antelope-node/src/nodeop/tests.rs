@@ -125,6 +125,9 @@ async fn fragmented_handshake_coalesced_range_live_notice_and_pinned_auth() {
     let mut local = identity(1);
     let signer = PrivateKey::from_k1_bytes([5; 32]).unwrap();
     local.pinned = Some(signer.public_key());
+    let local_key = PrivateKey::from_r1_bytes([6; 32]).unwrap();
+    let local_public = local_key.public_key();
+    local.signer = Some(local_key);
     let session = Session {
         identity: local,
         follow: Follow::new(Checksum256::ZERO, None).unwrap(),
@@ -168,6 +171,15 @@ async fn fragmented_handshake_coalesced_range_live_notice_and_pinned_auth() {
             .concat(),
         );
         peer.write_all(&auth).await.unwrap();
+        let proof = read_packet(&mut peer).await;
+        let Message::PeerAuth { key, sig } =
+            Message::from_fc_bytes_exact(&proof, "local proof").unwrap()
+        else {
+            panic!("expected our proof after peer authentication");
+        };
+        let mut remote = identity(2);
+        remote.pinned = Some(local_public);
+        assert!(remote.authenticates(identity(1).node, &key, &sig));
         assert_eq!(read_packet(&mut peer).await, [5, 1, 0, 0, 0, 1, 0, 0, 0]);
         let first = packet(&[&[6][..], &fixture(1)].concat());
         let notice = packet(&[&[11][..], &id1.0, &id2.0].concat());
@@ -269,8 +281,28 @@ fn only_pinned_history_extends_cancels_and_detects_changes() {
     assert!(history.next(2048).is_err());
 }
 
+#[test]
+fn an_unverified_capture_cannot_be_served_as_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    save(tmp.path(), 1, &fixture(1)).unwrap();
+    fs::write(tmp.path().join(history::CAPTURE_MARKER), []).unwrap();
+    assert!(History::open(tmp.path().into(), 1, block(1).block_id().unwrap(), 2048).is_err());
+}
+
 #[tokio::test]
 async fn preadmission_and_boundaries_reject_without_waiting_for_rest_of_body() {
+    let oversized = crate::bp_peering::transport::MAX_BP_FRAME_BYTES as u32 + 1;
+    let (mut r, mut w) = tokio::io::duplex(4);
+    w.write_u32_le(oversized).await.unwrap();
+    assert!(
+        timeout(
+            std::time::Duration::from_secs(1),
+            receive(&mut r, MAX_FRAME, false)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
     for len in [0, 513, MAX_FRAME + 1] {
         let (mut reader, mut writer) = tokio::io::duplex(16);
         writer.write_u32_le(len as u32).await.unwrap();
