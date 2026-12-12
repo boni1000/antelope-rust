@@ -51,8 +51,8 @@ The follower verifies the finalizer policy against the executed `set_finalizers`
 action. Once DPoS makes the first transition block irreversible, the same process
 starts verifying Savanna QCs. Keep `fork_db.dat` and the block log with the state
 directory: until a proper Savanna block is irreversible, restart replays the
-transition from the last legacy checkpoint. Snapshot export is unavailable while
-the current head is a transition block.
+transition from the last legacy checkpoint. Manual and periodic snapshot exports
+resume once the first proper Savanna checkpoint commits.
 
 Use HTTP head mode. Before the handoff, `get_info` and `get_block` are available
 but operations requiring the Savanna controller are not. Configured SHiP streams

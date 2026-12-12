@@ -8666,6 +8666,13 @@ struct WriterContext<B: FinalizedBackend> {
 }
 
 impl<B: FinalizedBackend> WriterContext<B> {
+    /// A native Savanna genesis is exportable even though its header is not a
+    /// proper descendant. Only a live DPoS handoff has an uncheckpointed bridge.
+    fn awaiting_savanna_checkpoint(&self) -> bool {
+        self.transition_tip
+            .is_some_and(|tip| self.ctrl.committed_lib_block_num() <= tip)
+    }
+
     /// Unix microseconds from the injected [`WallClock`] (the system clock in production).
     fn clock_now(&self) -> i64 {
         (self.clock)()
@@ -10878,6 +10885,10 @@ fn flush_block_log_then_state<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -
     // PRR-074: makes SHiP durable first and never commits past its durable tip.
     flush_state_through_durable_logs(ctx)
         .context("failed flushing deferred irreversible blocks prior to snapshot export")?;
+    ensure!(
+        !ctx.awaiting_savanna_checkpoint(),
+        "cannot export a transition header without a restorable consensus checkpoint"
+    );
     Ok(())
 }
 
@@ -11216,10 +11227,6 @@ fn perform_snapshot_export<B: FinalizedBackend>(
     snapshot_dir: &Path,
     output_path: Option<PathBuf>,
 ) -> Result<(SnapshotExportSummary, i64)> {
-    ensure!(
-        ctrl.header_state().header().is_proper_svnn_block(),
-        "cannot export a transition header without a restorable consensus checkpoint"
-    );
     let head = ctrl.head();
     let head_time_us = ctrl
         .chain_info_snapshot(head.block_num)
@@ -12040,10 +12047,7 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         previous_id: prev_id,
         raw_signed_block,
     }) {
-        if ctx
-            .transition_tip
-            .is_some_and(|tip| ctx.ctrl.committed_lib_block_num() <= tip)
-        {
+        if ctx.awaiting_savanna_checkpoint() {
             return Err(mark_writer_fatal(ctx, err.into()));
         }
         tracing::warn!(block_num, %block_id, %err, "cannot retain canonical block in fork_db");
@@ -12306,7 +12310,9 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         let snap_path = ctx
             .snapshot_dir
             .join(format!("snapshot-h{block_num}-{short}.bin"));
-        if let Ok((_, total_rows)) = export_snapshot_v8_atomic(&mut ctx.ctrl, &snap_path) {
+        if !ctx.awaiting_savanna_checkpoint()
+            && let Ok((_, total_rows)) = export_snapshot_v8_atomic(&mut ctx.ctrl, &snap_path)
+        {
             ctx.telemetry.record_snapshot_export(
                 block_num,
                 &snap_path.display().to_string(),
@@ -12616,12 +12622,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
     pre_recovered: Option<PreRecoveredBlock>,
 ) -> Result<WriterBlockApplyResult> {
     let res = apply_block_in_writer_inner(ctx, raw_signed_block, parsed_block, pre_recovered)?;
-    if ctx
-        .transition_tip
-        .is_some_and(|tip| ctx.ctrl.committed_lib_block_num() <= tip)
-        && res.newly_applied
-        && !ctx.replaying_startup_fork_db
-    {
+    if ctx.awaiting_savanna_checkpoint() && res.newly_applied && !ctx.replaying_startup_fork_db {
         // Until a proper checkpoint commits, even the first QC must survive an
         // unclean restart. Do not defer this suffix to the usual batch boundary.
         ctx.fork_db

@@ -396,7 +396,15 @@ async fn every_transition_restart_reconstructs_the_uninterrupted_finality_state(
             assert!(node.apply_raw_block(rival.to_fc_bytes()?).await.is_err());
             assert_eq!(node.head_state().await?, head);
             assert!(node.writer.savanna_head().is_none());
+            // Enable periodic exports on the next reopen, inside the handoff.
+            cfg.snapshot_interval_blocks = Some(1);
+            cfg.snapshot_dir = Some(tmp.path().join("periodic"));
         }
+        let output = tmp.path().join("manual.bin");
+        let automatic = tmp.path().join("periodic").join(format!(
+            "snapshot-h{height}-{}.bin",
+            &head.block_id.to_string()[..12]
+        ));
         if height < 87 {
             // Observe the acknowledged disk image *before* graceful shutdown
             // can persist any buffered entries or flush a deferred checkpoint.
@@ -408,6 +416,23 @@ async fn every_transition_restart_reconstructs_the_uninterrupted_finality_state(
                     .context("lost acknowledged bridge block")?;
                 assert_eq!(entry.raw_signed_block, signed.to_fc_bytes()?);
             }
+            let error = node
+                .export_snapshot_now(Some(output.clone()))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("restorable consensus checkpoint"));
+            assert!(!output.exists() && !automatic.exists());
+            assert_eq!(node.committed_lib_block_num(), 82);
+        } else {
+            assert!(automatic.is_file());
+            let exported = node.export_snapshot_now(Some(output)).await?;
+            assert_eq!(exported.block_id, head.block_id);
+            let mut copy = ChainState::new_in_memory(ReversibleLimits::default());
+            copy.load_from_v8_snapshot(SnapshotInput::Path(&exported.path))?;
+            assert_eq!(
+                copy.get_finalized_checkpoint()?.unwrap().block_id,
+                head.block_id.0
+            );
         }
         node = reopen_follower(node, &cfg, if height == 87 { 85 } else { 82 }).await?;
         assert_eq!(node.head_state().await?, head);
