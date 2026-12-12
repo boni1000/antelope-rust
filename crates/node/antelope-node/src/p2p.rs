@@ -1592,14 +1592,28 @@ impl P2pClient {
     }
 }
 
+/// Smallest read window of a frame body. A body's buffer is never larger than this, or twice
+/// the bytes already received, whichever is greater (and never larger than the frame).
+pub(crate) const FRAME_BODY_MIN_WINDOW: usize = 64 * 1024;
+
 /// Payload reader shared by inbound, outbound and pre-handshake connections.
 /// The caller already checked the global frame ceiling. Larger frames must also pass
 /// the variant-specific ceiling before we allocate space for their payload.
+///
+/// The buffer grows with the bytes received, never to the declared length up front (PRR-050):
+/// the 4-byte header of a maximum-size frame used to make the reader allocate and zero the
+/// whole frame at once and hold it until the body timeout, so the memory a connection could
+/// pin was unrelated to what it had sent. Now a peer has to send at least half of what it
+/// makes the reader hold, beyond the first [`FRAME_BODY_MIN_WINDOW`].
 #[derive(Default)]
 pub(crate) struct FrameBody {
     tag_prefix: [u8; 5], // maximum FC varuint32 tag length
     payload: Vec<u8>,
+    /// Bytes of the frame received so far. `payload` may be longer: its tail is the zeroed
+    /// window the next read fills.
     pos: usize,
+    /// `true` once the tag check passed and `payload` holds the first `pos` bytes.
+    started: bool,
 }
 
 impl FrameBody {
@@ -1610,7 +1624,7 @@ impl FrameBody {
         len: usize,
     ) -> Result<Vec<u8>, P2pError> {
         use crate::topology::wire::MAX_TOPOLOGY_REPORT_BYTES;
-        if self.payload.is_empty() {
+        if !self.started {
             if len > MAX_TOPOLOGY_REPORT_BYTES {
                 loop {
                     if let Some((tag, _)) =
@@ -1633,18 +1647,37 @@ impl FrameBody {
                     self.pos += n;
                 }
             }
-            self.payload.resize(len, 0);
-            self.payload[..self.pos].copy_from_slice(&self.tag_prefix[..self.pos]);
+            self.payload.clear();
+            self.payload
+                .extend_from_slice(&self.tag_prefix[..self.pos.min(len)]);
+            self.started = true;
         }
         while self.pos < len {
-            let n = reader.read(&mut self.payload[self.pos..]).await?;
+            // The window doubles with the bytes received, so a large frame still takes few
+            // reads, while the buffer stays within twice what the peer actually sent.
+            let end = len.min((2 * self.pos).max(FRAME_BODY_MIN_WINDOW));
+            if self.payload.len() < end {
+                // `reserve_exact`: the capacity is the window, never rounded up past the frame.
+                self.payload.reserve_exact(end - self.payload.len());
+                self.payload.resize(end, 0);
+            }
+            let n = reader.read(&mut self.payload[self.pos..end]).await?;
             if n == 0 {
                 return Err(P2pError::Closed);
             }
             self.pos += n;
         }
         self.pos = 0;
+        self.started = false;
+        // `len` bytes were received and the last window ended exactly at `len`.
+        debug_assert_eq!(self.payload.len(), len);
         Ok(std::mem::take(&mut self.payload))
+    }
+
+    /// Bytes currently allocated for the frame being read.
+    #[cfg(test)]
+    pub(crate) fn buffered_capacity(&self) -> usize {
+        self.payload.capacity()
     }
 }
 
@@ -2215,6 +2248,43 @@ mod tests {
         }
         write.write_all(&bytes[12..]).await.unwrap();
         assert_eq!(body.read(&mut read, len).await.unwrap(), bytes);
+    }
+
+    /// PRR-050: the header of a maximum-size frame must not make the reader allocate the whole
+    /// frame. The buffer follows the bytes received: one minimum window at first, then at most
+    /// twice what has arrived, and exactly the frame once it is complete. Progress survives a
+    /// cancelled read at every stage.
+    #[tokio::test]
+    async fn frame_body_buffer_follows_the_bytes_received_not_the_declared_length() {
+        let len = DEFAULT_MAX_FRAME_BYTES;
+        let bytes: Vec<u8> = (0..len).map(|i| if i == 0 { 7 } else { i as u8 }).collect();
+        let (mut write, mut read) = tokio::io::duplex(len);
+        let mut body = FrameBody::default();
+
+        let mut sent = 0;
+        for upto in [1, 10, 100_000, 100_001, 1_000_000, len - 1] {
+            write.write_all(&bytes[sent..upto]).await.unwrap();
+            sent = upto;
+            tokio::select! {
+                biased;
+                _ = body.read(&mut read, len) => panic!("partial frame unexpectedly finished"),
+                _ = std::future::ready(()) => {}
+            }
+            let bound = (2 * sent).max(FRAME_BODY_MIN_WINDOW).min(len);
+            assert!(
+                body.buffered_capacity() <= bound,
+                "{} bytes buffered after {sent} of {len} received (bound {bound})",
+                body.buffered_capacity()
+            );
+        }
+        write.write_all(&bytes[sent..]).await.unwrap();
+        let payload = body.read(&mut read, len).await.unwrap();
+        assert!(payload.capacity() <= len + FRAME_BODY_MIN_WINDOW);
+        assert_eq!(payload, bytes);
+
+        // The reader is ready for the next frame, small or large.
+        write.write_all(&bytes[..3]).await.unwrap();
+        assert_eq!(body.read(&mut read, 3).await.unwrap(), &bytes[..3]);
     }
 
     #[test]
