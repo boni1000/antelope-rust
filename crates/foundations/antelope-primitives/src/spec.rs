@@ -35,6 +35,9 @@ pub enum SpecError {
     /// The profile fixes the FC variant order and protocol registry.
     #[error("wire_sysio_v1 requires K1,R1,WA,EM,ED,BLS in order and cannot mix Spring extensions")]
     ConflictingProfile,
+    /// A Spring-only operation was requested for a different protocol.
+    #[error("this operation requires the Spring profile")]
+    SpringRequired,
 }
 
 /// Selects a coherent wire protocol. Never infer it from a network name or a peer.
@@ -50,6 +53,7 @@ pub enum ProtocolProfile {
 
 /// Public network identity metadata (`[network]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSpec {
     /// Human-readable public network identifier (e.g. `"vaulta"`, `"telos"`, `"alcor-testnet"`).
     pub name: String,
@@ -59,6 +63,7 @@ pub struct NetworkSpec {
 
 /// Chain account and key prefix conventions (`[identity]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentitySpec {
     /// Privileged system account name (e.g. `"eosio"`).
     pub system_account: Name,
@@ -70,6 +75,7 @@ pub struct IdentitySpec {
 
 /// Fork-specific protocol extensions (`[extensions]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkExtensions {
     /// Block, transport and execution dialect selected before parsing input.
     #[serde(default, skip_serializing_if = "ProtocolProfile::is_spring")]
@@ -134,6 +140,7 @@ impl ForkExtensions {
 
 /// Complete public consensus chain specification (`specs/*.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainSpec {
     /// Network name and consensus chain ID.
     pub network: NetworkSpec,
@@ -147,6 +154,15 @@ pub struct ChainSpec {
 }
 
 impl ChainSpec {
+    /// Reject non-Spring protocols before opening Spring state or processing input.
+    pub fn require_spring_profile(&self) -> Result<(), SpecError> {
+        if self.extensions.profile.is_spring() {
+            Ok(())
+        } else {
+            Err(SpecError::SpringRequired)
+        }
+    }
+
     /// Parses a [`ChainSpec`] from a TOML string and validates its invariants.
     pub fn from_toml_str(input: &str) -> Result<Self, SpecError> {
         let spec: Self = toml::from_str(input)?;

@@ -265,30 +265,23 @@ impl ForkAwareLightClient {
                 chain_id
             );
         }
-        Ok(Self::new_unchecked_chain_id(initial_state, chain_id, spec))
+        Self::new_with_chain_id_override(initial_state, chain_id, spec)
     }
 
     /// Creates a new [`ForkAwareLightClient`] with an explicit `--chain-id` override
     /// (for reusing a timing-compatible `ChainSpec` on a testnet).
-    #[must_use]
+    /// The override does not bypass the Spring protocol requirement.
     pub fn new_with_chain_id_override(
         initial_state: SavannaBlockHeaderState,
         chain_id: Checksum256,
         spec: ChainSpec,
-    ) -> Self {
-        Self::new_unchecked_chain_id(initial_state, chain_id, spec)
-    }
-
-    fn new_unchecked_chain_id(
-        initial_state: SavannaBlockHeaderState,
-        chain_id: Checksum256,
-        spec: ChainSpec,
-    ) -> Self {
+    ) -> Result<Self> {
+        spec.require_spring_profile()?;
         let head_id = initial_state.block_id();
         let best_lib = initial_state.last_final_block_num();
         let mut branches = BTreeMap::new();
         branches.insert(head_id, initial_state);
-        Self {
+        Ok(Self {
             spec,
             chain_id,
             branches,
@@ -307,7 +300,7 @@ impl ForkAwareLightClient {
             transactions_verified: 0,
             fork_switches: 0,
             errors: 0,
-        }
+        })
     }
 
     /// Returns the configured [`ChainSpec`].
@@ -803,6 +796,7 @@ pub async fn run_with_options(
     cfg: LightClientConfig,
     opts: LightClientRunOptions,
 ) -> Result<LightClientReport> {
+    cfg.spec.require_spring_profile()?;
     if cfg.peer.is_none() && cfg.rpc_url.is_none() {
         bail!("must supply --peer <HOST:PORT> or --rpc-url <URL>");
     }
@@ -857,7 +851,7 @@ pub async fn run_with_options(
             loaded.state,
             cfg.chain_id,
             cfg.spec.clone(),
-        )
+        )?
     } else {
         ForkAwareLightClient::new(loaded.state, cfg.chain_id, cfg.spec.clone())?
     };

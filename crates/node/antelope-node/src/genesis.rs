@@ -636,6 +636,7 @@ pub fn resolve_legacy_spring_genesis(
     spec: &ChainSpec,
     explicit_chain_id: Option<Checksum256>,
 ) -> Result<LegacySpringGenesisState> {
+    spec.require_spring_profile()?;
     spec.validate().context("invalid chain specification")?;
     let document: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(json).context("plain Spring genesis.json must be an object")?;
@@ -788,6 +789,7 @@ pub fn load_and_resolve_genesis(
     spec: &ChainSpec,
     finalizer_key_overrides: &[String],
 ) -> Result<ResolvedGenesis> {
+    spec.require_spring_profile()?;
     let path = path.as_ref();
     let contents = fs::read_to_string(path)
         .with_context(|| format!("failed reading genesis.json from {}", path.display()))?;
@@ -802,6 +804,7 @@ pub fn parse_and_resolve_genesis_str(
     spec: &ChainSpec,
     finalizer_key_overrides: &[String],
 ) -> Result<ResolvedGenesis> {
+    spec.require_spring_profile()?;
     spec.validate().context("invalid chain specification")?;
     let parsed: GenesisJson =
         serde_json::from_str(json_str).context("invalid genesis.json schema")?;
@@ -815,6 +818,7 @@ pub fn resolve_genesis(
     spec: &ChainSpec,
     finalizer_key_overrides: &[String],
 ) -> Result<ResolvedGenesis> {
+    spec.require_spring_profile()?;
     spec.validate().context("invalid chain specification")?;
 
     // 1. Parse and validate the 3 standard Spring genesis fields.
@@ -1593,6 +1597,7 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     genesis: &ResolvedGenesis,
 ) -> Result<()> {
+    genesis.spec.require_spring_profile()?;
     let raw_bs = encode_v8_block_state_bytes(&genesis.header_state, &genesis.valid_state)?;
     state.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)?;
     seed_genesis_globals(
@@ -1725,6 +1730,7 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
     spec: &ChainSpec,
     genesis: &LegacySpringGenesisState,
 ) -> Result<()> {
+    spec.require_spring_profile()?;
     ensure!(
         genesis.chain_id == spec.network.chain_id,
         "legacy genesis chain ID mismatch"

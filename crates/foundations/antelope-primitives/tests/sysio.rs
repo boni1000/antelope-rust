@@ -254,7 +254,8 @@ fn malformed_claims_signatures_and_envelopes_are_rejected() {
     assert!(spec.decode_signed_block(&block).is_err());
     let mut b = wire(&fixture!("block-13"));
     b.qc.as_mut().unwrap().active_policy_sig.sig.0.fill(0);
-    assert!(b.to_fc_bytes().is_err());
+    let canonical = b.to_fc_bytes().unwrap();
+    assert!(wire(&canonical).check_qc_points().is_err());
     let mut b = wire(&fixture!("block-4"));
     b.header
         .new_finalizer_policy_diff
@@ -267,4 +268,72 @@ fn malformed_claims_signatures_and_envelopes_are_rejected() {
         .0
         .fill(0);
     assert!(b.to_fc_bytes().is_err());
+}
+
+#[test]
+fn native_finalizer_descriptions_commit_to_raw_fc_bytes() {
+    let mut b = wire(&fixture!("block-4"));
+    let original = b.block_id().unwrap();
+    b.header
+        .new_finalizer_policy_diff
+        .as_mut()
+        .unwrap()
+        .finalizers_diff
+        .insert_indexes[0]
+        .1
+        .description = vec![0xff; 256].into();
+    let encoded = b.to_fc_bytes().unwrap();
+    assert_eq!(wire(&encoded), b);
+    assert_ne!(original, b.block_id().unwrap());
+    b.header
+        .new_finalizer_policy_diff
+        .as_mut()
+        .unwrap()
+        .finalizers_diff
+        .insert_indexes[0]
+        .1
+        .description
+        .0
+        .push(0);
+    assert!(b.to_fc_bytes().is_err());
+}
+
+#[test]
+fn proposer_limit_is_not_the_finalizer_limit() {
+    use antelope_primitives::sysio::SysioProposerPolicy;
+    let mut policy =
+        SysioProposerPolicy::genesis(BlockSlot(1), Name::EMPTY, WirePublicKey::K1([1; 33]));
+    for i in 1..125 {
+        let mut entry = policy.producers[0].clone();
+        entry.producer_name = Name::from_raw(i);
+        policy.producers.push(entry);
+    }
+    let mut bytes = policy.to_fc_bytes().unwrap();
+    assert_eq!(SysioProposerPolicy::from_fc_bytes(&bytes).unwrap(), policy);
+    let mut extra = policy.producers[0].clone();
+    extra.producer_name = Name::from_raw(125);
+    bytes[8] = 126;
+    bytes.extend(extra.to_fc_bytes().unwrap());
+    assert!(SysioProposerPolicy::from_fc_bytes(&bytes).is_err());
+    policy.producers.push(extra);
+    assert!(policy.validate().is_err());
+    let mut diff = SysioProposerPolicyDiff::default();
+    diff.producer_auth_diff.remove_indexes.push(124);
+    let mut bytes = diff.to_fc_bytes().unwrap();
+    bytes[9] = 125;
+    assert!(SysioProposerPolicyDiff::from_fc_bytes(&bytes).is_err());
+}
+
+#[test]
+fn weak_pending_policy_changes_the_header_claim_even_with_a_strong_active_qc() {
+    let mut b = wire(&fixture!("block-7"));
+    let pending = b.qc.as_mut().unwrap().pending_policy_sig.as_mut().unwrap();
+    pending.weak_votes = pending.strong_votes.take();
+    assert!(b.to_fc_bytes().is_err());
+    b.header.qc_claim.is_strong_qc = false;
+    let decoded = wire(&b.to_fc_bytes().unwrap());
+    let proof = decoded.qc.unwrap();
+    assert!(proof.active_policy_sig.is_strong());
+    assert!(proof.is_weak());
+    assert_eq!(proof.to_qc_claim(), decoded.header.qc_claim);
 }

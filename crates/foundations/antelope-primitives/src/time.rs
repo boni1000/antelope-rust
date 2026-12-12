@@ -63,6 +63,7 @@ impl BlockSlot {
 
 /// Data-driven chain timing parameters loaded from `specs/*.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimingSpec {
     /// Duration of one block slot in milliseconds (e.g. `500` on Vaulta/Telos, `200` on Alcor).
     pub block_interval_ms: u64,
