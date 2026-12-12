@@ -78,6 +78,13 @@ const MLDSA_VERIFY: Vendored = Vendored {
     sha256_lf: "a0923aebcd584a1d7a712967250ed61c61f884162dd9ed74914ee9acd7988beb",
 };
 
+/// Written by `tools/host-vectors/gen_ed25519.mjs`; regenerating it must give the same bytes.
+const ED25519_VERIFY: Vendored = Vendored {
+    name: "ed25519_verify.json",
+    text: include_str!("fixtures/host-vectors/ed25519_verify.json"),
+    sha256_lf: "0bbcc92ade8446cc49715b1980562d3660a567763f8004cc29944181f9ff8a6e",
+};
+
 /// The account every generated case contract is deployed to.
 const CASE_ACCOUNT: &str = "hostvec";
 
@@ -1446,6 +1453,17 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
                 digest: alcor_mldsa_verify_feature_digest(),
             },
         }),
+        // A genesis function is one the chain specification lists; no feature gates it.
+        ("env", "ed25519_verify") => ChainSpec::from_toml_str(ALCOR_TOML)
+            .expect("parse alcor-testnet.toml")
+            .extensions
+            .custom_intrinsics
+            .iter()
+            .any(|name| name == "ed25519_verify")
+            .then(|| KnownFunction {
+                params: vec![TY_I32; 6],
+                activation: Activation::Genesis,
+            }),
         _ => None,
     }
 }
@@ -1610,7 +1628,10 @@ fn classify_failure(message: &str) -> Result<Outcome, String> {
 
 /// Runs `cases` on one tier and returns one line per case whose outcome differs.
 fn mismatches_on_tier(tier: ExecutionTier, file: &VectorFile, cases: &[Case]) -> Vec<String> {
-    let mut chain = TierChain::new(tier, true);
+    // A genesis function is run with no protocol feature activated, so that a pass cannot
+    // depend on one.
+    let feature_active = matches!(file.activation, Activation::ProtocolFeature { .. });
+    let mut chain = TierChain::new(tier, feature_active);
     let mut wrong = Vec::new();
     for case in cases {
         match chain.run(file, case) {
@@ -1664,7 +1685,7 @@ fn load_vendored(vendored: &Vendored) -> VectorFile {
 #[test]
 fn vendored_vector_files_match_their_pinned_hashes() {
     // One entry per vendored file.
-    let files = [&MLDSA_VERIFY];
+    let files = [&MLDSA_VERIFY, &ED25519_VERIFY];
     for vendored in files.iter() {
         let lf_text = vendored.text.replace("\r\n", "\n");
         assert_eq!(
@@ -1689,6 +1710,25 @@ fn mldsa_verify_vectors_hold_on_every_execution_tier() {
     assert!(
         wrong.is_empty(),
         "{} of {} runs differ from mldsa_verify.json:\n{}",
+        wrong.len(),
+        file.cases.len() * TIERS.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn ed25519_verify_vectors_hold_on_every_execution_tier() {
+    let file = load_vendored(&ED25519_VERIFY);
+    assert_eq!(file.activation, Activation::Genesis);
+    assert_eq!(file.cases.len(), 57);
+
+    let mut wrong = Vec::new();
+    for tier in TIERS {
+        wrong.extend(mismatches_on_tier(tier, &file, &file.cases));
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} runs differ from ed25519_verify.json:\n{}",
         wrong.len(),
         file.cases.len() * TIERS.len(),
         wrong.join("\n")

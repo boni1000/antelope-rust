@@ -1061,6 +1061,10 @@ impl PreparedCache {
                     ),
                 }
             })?;
+            if prepared.fell_back_to_winch() {
+                self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
+                self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
+            }
             let (slot, _evicted) = modules.insert(key, (Arc::new(prepared), false));
             return Ok(slot);
         }
