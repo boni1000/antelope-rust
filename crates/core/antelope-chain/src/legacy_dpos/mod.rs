@@ -193,11 +193,12 @@ impl LegacyDposState {
         &producers[round as usize % producers.len()]
     }
 
-    /// Authenticate a candidate before switching execution to this parent. This checks
-    /// the signed transaction root and producer authority, not the executed proposal,
-    /// feature queue, votes or action receipts. It never substitutes for full replay.
+    /// Authenticate a DPoS-signed candidate, including a transition block, before switching
+    /// execution to this parent. This checks the signed transaction root and producer authority,
+    /// not the executed proposal, feature queue, votes, finality claims or action receipts.
+    /// It never substitutes for full replay.
     pub fn precheck_block(&self, block: &SignedBlock) -> Result<(), LegacyDposError> {
-        self.authenticate_header(block, &HeaderMode::LegacyOnly)?;
+        self.authenticate_header(block, true)?;
         Ok(())
     }
 
@@ -220,7 +221,7 @@ impl LegacyDposState {
     fn authenticate_header(
         &self,
         block: &SignedBlock,
-        mode: &HeaderMode,
+        allow_transition: bool,
     ) -> Result<AuthenticatedHeader, LegacyDposError> {
         let header = &block.signed_header.header;
         if header.previous != self.id {
@@ -243,11 +244,10 @@ impl LegacyDposState {
         let wtmsig = self
             .activated
             .contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
-        let parsed = match mode {
-            HeaderMode::LegacyOnly => schedule::parse_header(header, self.active.version, wtmsig)?,
-            HeaderMode::Replay { .. } => {
-                schedule::parse_transition_header(header, self.active.version, wtmsig)?
-            }
+        let parsed = if allow_transition {
+            schedule::parse_transition_header(header, self.active.version, wtmsig)?
+        } else {
+            schedule::parse_header(header, self.active.version, wtmsig)?
         };
         let additional = schedule::additional_signatures(&block.block_extensions, wtmsig)?;
         // A new announcement changes this block's signing digest. Otherwise the
@@ -292,7 +292,7 @@ impl LegacyDposState {
             parsed,
             blockroot_nodes,
             wtmsig,
-        } = self.authenticate_header(block, &mode)?;
+        } = self.authenticate_header(block, matches!(mode, HeaderMode::Replay { .. }))?;
         let height = BlockHeader::num_from_id(&id);
         let header = &block.signed_header.header;
         let (confirmations, promoted) = self.confirmations.advance(

@@ -6,9 +6,19 @@ use crate::genesis::{
     seed_legacy_genesis_chain_state,
 };
 use antelope_chain::{exec::LegacyBlockExecutor, legacy_dpos::LegacyReplayState};
-use antelope_primitives::FcReader;
+use antelope_primitives::{FcReader, QuorumCertificateExtension};
 use antelope_wasm_frontend::WasmConfig;
 use tokio::net::TcpListener;
+
+fn append_fixture(blocks: &mut Vec<SignedBlock>, bytes: &[u8]) -> Result<()> {
+    let mut reader = FcReader::new(bytes);
+    while reader.remaining() != 0 {
+        let block = SignedBlock::fc_decode(&mut reader)?;
+        assert_eq!(block.block_num() as usize, blocks.len() + 1);
+        blocks.push(block);
+    }
+    Ok(())
+}
 
 fn snapshot_at_15(spec: &ChainSpec, path: &Path) -> Result<Vec<SignedBlock>> {
     let genesis = resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, spec, None)?;
@@ -21,13 +31,13 @@ fn snapshot_at_15(spec: &ChainSpec, path: &Path) -> Result<Vec<SignedBlock>> {
     )?;
     let mut executor =
         LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)?;
-    let mut reader = FcReader::new(include_bytes!(
-        "../../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
-    ));
     let mut blocks = Vec::new();
-    while reader.remaining() != 0 {
-        blocks.push(SignedBlock::fc_decode(&mut reader)?);
-    }
+    append_fixture(
+        &mut blocks,
+        include_bytes!(
+            "../../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+        ),
+    )?;
     // Advance one past the snapshot so #15 is finalized, then discard reversible #16.
     for block in &blocks[1..=15] {
         replay = replay.apply_block(&mut source, &mut executor, block)?;
@@ -136,6 +146,7 @@ async fn sync_from_peer(
     blocks: &[SignedBlock],
     start: u32,
     end: u32,
+    expected_lib: u32,
 ) -> Result<()> {
     let (mut peer, handshake) = accept_fake_peer(listener, chain_id, end - start + 1).await;
     assert_eq!(handshake.fork_db_head_num, start - 1);
@@ -162,35 +173,462 @@ async fn sync_from_peer(
     .await??;
     assert_eq!(head.block_num, end);
     assert_eq!(head.block_id, blocks[end as usize - 1].block_id()?);
-    assert_eq!(head.last_irreversible_block_num, end - 1);
+    assert_eq!(head.last_irreversible_block_num, expected_lib);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_snapshot_rejects_ship_even_without_finality_data() -> Result<()> {
+async fn peer_batch_crosses_legacy_handoff_with_out_of_order_critical_child() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let snapshot = tmp.path().join("legacy.bin");
-    let spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
-    snapshot_at_15(&spec, &snapshot)?;
-    for (mode, listen, dir) in [
-        ("listen", Some("127.0.0.1:0".parse()?), None),
-        ("archive", None, Some(tmp.path().join("history"))),
-    ] {
-        let mut cfg = test_config(tmp.path().join(mode), ReplayBackendKind::Mem);
-        cfg.chain_id = spec.network.chain_id;
-        cfg.spec = spec.clone();
-        cfg.snapshot = Some(snapshot.display().to_string());
-        cfg.finality_data_history = false;
-        cfg.ship_listen = listen;
-        cfg.ship_dir = dir;
-        let error = NodeRuntime::start(cfg)
-            .await
-            .err()
-            .context("legacy follower started a SHiP service")?;
-        assert!(
-            format!("{error:#}").contains("legacy DPoS follower cannot start Savanna history"),
-            "{mode}: {error:#}"
+    let (mut cfg, blocks) = transition_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let node = NodeRuntime::start(cfg.clone()).await?;
+    for block in &blocks[15..82] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    node.shutdown();
+    node.wait_stopped().await?;
+    fs::remove_file(cfg.snapshot.take().unwrap())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    cfg.p2p_peers = vec![listener.local_addr()?.to_string()];
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let chain_id = cfg.chain_id;
+    let node = NodeRuntime::start(cfg).await?;
+    // Send #84 before #83, then all the proper descendants on this socket.
+    sync_from_peer(&node, &listener, chain_id, &blocks, 83, 90, 88).await?;
+    let info: serde_json::Value = Client::new()
+        .get(format!(
+            "http://{}/v1/chain/get_info",
+            node.http_local_addr().unwrap()
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(info["head_block_id"], blocks[89].block_id()?.to_string());
+    assert_eq!(
+        info["last_irreversible_block_id"],
+        blocks[87].block_id()?.to_string()
+    );
+    for block in &blocks[81..90] {
+        let raw = node
+            .writer
+            .provider
+            .get_raw_block_by_num(block.block_num())
+            .context("handoff left a block gap")?;
+        assert_eq!(raw, block.to_fc_bytes()?);
+    }
+    node.shutdown();
+    node.wait_stopped().await
+}
+
+fn transition_fixture(
+    root: &Path,
+    backend: ReplayBackendKind,
+) -> Result<(NodeRuntimeConfig, Vec<SignedBlock>)> {
+    let mut cfg = test_config(root.join("node"), backend);
+    cfg.spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    cfg.chain_id = cfg.spec.network.chain_id;
+    let snapshot = root.join("legacy.bin");
+    cfg.snapshot = Some(snapshot.display().to_string());
+    let mut blocks = snapshot_at_15(&cfg.spec, &snapshot)?;
+    append_fixture(
+        &mut blocks,
+        include_bytes!(
+            "../../../../core/antelope-chain/tests/fixtures/alcor_transition_blocks_34_to_86.fc"
+        ),
+    )?;
+    append_fixture(
+        &mut blocks,
+        include_bytes!("../../tests/fixtures/alcor_genesis_blocks_87_to_100.fc"),
+    )?;
+    Ok((cfg, blocks))
+}
+
+async fn reject_successor(node: &NodeRuntimeHandle, block: &SignedBlock) -> Result<()> {
+    let head = node.head_state().await?;
+    assert_eq!(block.signed_header.header.previous, head.block_id);
+    let provider = &node.writer.provider;
+    let advertised = provider.head_info();
+    let committed = node.committed_lib_block_num();
+    let log_tip = node.block_log_last_block_num();
+    let savanna_id = || node.writer.savanna_head().map(|h| h.block_id());
+    let published = savanna_id();
+    let ship = node.ship_archive().unwrap();
+    ship.flush_async().await;
+    let status = ship.status_v1();
+
+    let err = node
+        .apply_raw_block(block.to_fc_bytes()?)
+        .await
+        .unwrap_err();
+    assert!(!err.is::<UnlinkableBlockError>(), "{err:#}");
+    assert_eq!(node.head_state().await?, head);
+    assert_eq!(savanna_id(), published);
+    assert_eq!(provider.head_info(), advertised);
+    assert_eq!(node.committed_lib_block_num(), committed);
+    assert_eq!(node.block_log_last_block_num(), log_tip);
+    assert!(!provider.block_gate.is_known(&block.block_id()?));
+    assert!(provider.get_raw_block_by_num(block.block_num()).is_none());
+    ship.flush_async().await;
+    assert_eq!(ship.status_v1(), status);
+    assert!(ship.get_block(block.block_num()).is_none());
+    Ok(())
+}
+
+async fn reopen_follower(
+    node: NodeRuntimeHandle,
+    cfg: &NodeRuntimeConfig,
+    checkpoint: u32,
+) -> Result<NodeRuntimeHandle> {
+    let head = node.head_state().await?;
+    let advertised = node.writer.provider.head_info();
+    node.shutdown();
+    node.wait_stopped().await?;
+    let node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default()).await?;
+    assert!(
+        matches!(
+            node.boot_mode(),
+            BootMode::Resumed { checkpoint_block_num, .. } if *checkpoint_block_num == checkpoint
+        ),
+        "{:?}",
+        node.boot_mode()
+    );
+    assert_eq!(node.head_state().await?, head);
+    assert_eq!(node.writer.provider.head_info(), advertised);
+    assert_eq!(node.committed_lib_block_num(), checkpoint);
+    Ok(node)
+}
+
+async fn check_proper_history(
+    node: &NodeRuntimeHandle,
+    blocks: &[SignedBlock],
+    traces_and_deltas: bool,
+    finality: bool,
+) -> Result<()> {
+    let head = node.head_state().await?;
+    let ship = node.ship_archive().context("missing live SHiP archive")?;
+    ship.flush_async().await;
+    let status = ship.status_v1();
+    assert_eq!(status.base.head.block_id, head.block_id);
+    assert_eq!(
+        status.base.last_irreversible.block_num,
+        head.last_irreversible_block_num
+    );
+    assert_eq!(
+        (
+            status.finality_data_begin_block,
+            status.finality_data_end_block
+        ),
+        if finality {
+            (85, head.block_num + 1)
+        } else {
+            (0, 0)
+        }
+    );
+    assert!(ship.get_block(83).is_none());
+    // A chain-state baseline at the critical head is not a proper block.
+    assert!(
+        ship.get_block(84)
+            .is_none_or(|record| record.finality_data.is_none())
+    );
+    for block in &blocks[84..head.block_num as usize] {
+        let record = ship
+            .get_block(block.block_num())
+            .with_context(|| format!("missing SHiP block #{}", block.block_num()))?;
+        assert_eq!(record.block_id, block.block_id()?);
+        assert_eq!(record.traces.is_some(), traces_and_deltas);
+        assert_eq!(record.deltas.is_some(), traces_and_deltas);
+        assert_eq!(record.finality_data.is_some(), finality);
+        if let Some(bytes) = record.finality_data {
+            // Spring finality_data_t: v1.0, active policy, action and reversible roots, QC.
+            let mut r = FcReader::new(&bytes);
+            assert_eq!((u32::fc_decode(&mut r)?, u32::fc_decode(&mut r)?), (1, 0));
+            assert_eq!(u32::fc_decode(&mut r)?, 1);
+            let _action_root = Checksum256::fc_decode(&mut r)?;
+            let _reversible_root = Checksum256::fc_decode(&mut r)?;
+            let ext = block
+                .signed_header
+                .header
+                .extract_finality_extension()?
+                .unwrap();
+            assert_eq!(u32::fc_decode(&mut r)?, ext.qc_claim.block_num);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_transition_restart_reconstructs_the_uninterrupted_finality_state() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = transition_fixture(tmp.path(), ReplayBackendKind::Redb)?;
+    let mut reference = cfg.clone();
+    reference.data_dir = tmp.path().join("uninterrupted");
+    reference.backend = ReplayBackendKind::Mem;
+    let uninterrupted = NodeRuntime::start(reference).await?;
+    let mut node = NodeRuntime::start(cfg.clone()).await?;
+    fs::remove_file(cfg.snapshot.take().unwrap())?;
+    for block in &blocks[15..87] {
+        let raw = block.to_fc_bytes()?;
+        uninterrupted.apply_raw_block(raw.clone()).await?;
+        node.apply_raw_block(raw).await?;
+        let height = block.block_num();
+        if height < 83 {
+            continue;
+        }
+        let head = uninterrupted.head_state().await?;
+        assert_eq!(node.head_state().await?, head);
+        if height == 83 {
+            // A second, unsigned schedule cannot displace the selected IF genesis.
+            let mut rival = block.clone();
+            let ext = rival
+                .signed_header
+                .header
+                .header_extensions
+                .iter_mut()
+                .find(|e| e.kind == antelope_primitives::FinalityExtension::EXTENSION_ID)
+                .unwrap();
+            let mut policy = antelope_primitives::FinalityExtension::from_fc_bytes(&ext.data)?;
+            policy.new_finalizer_policy_diff.as_mut().unwrap().threshold += 1;
+            ext.data = policy.to_fc_bytes()?;
+            assert_ne!(block.block_id()?, rival.block_id()?);
+            assert!(node.apply_raw_block(rival.to_fc_bytes()?).await.is_err());
+            assert_eq!(node.head_state().await?, head);
+            assert!(node.writer.savanna_head().is_none());
+            // Enable periodic exports on the next reopen, inside the handoff.
+            cfg.snapshot_interval_blocks = Some(1);
+            cfg.snapshot_dir = Some(tmp.path().join("periodic"));
+        }
+        let output = tmp.path().join("manual.bin");
+        let automatic = tmp.path().join("periodic").join(format!(
+            "snapshot-h{height}-{}.bin",
+            &head.block_id.to_string()[..12]
+        ));
+        if height < 87 {
+            // Observe the acknowledged disk image *before* graceful shutdown
+            // can persist any buffered entries or flush a deferred checkpoint.
+            assert_eq!(node.committed_lib_block_num(), 82);
+            let forks = ForkDbStore::open(cfg.data_dir.join("fork_db.dat"))?;
+            for signed in &blocks[82..height as usize] {
+                let entry = forks
+                    .get_by_id(&signed.block_id()?)
+                    .context("lost acknowledged bridge block")?;
+                assert_eq!(entry.raw_signed_block, signed.to_fc_bytes()?);
+            }
+            let error = node
+                .export_snapshot_now(Some(output.clone()))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("restorable consensus checkpoint"));
+            assert!(!output.exists() && !automatic.exists());
+            assert_eq!(node.committed_lib_block_num(), 82);
+        } else {
+            assert!(automatic.is_file());
+            let exported = node.export_snapshot_now(Some(output)).await?;
+            assert_eq!(exported.block_id, head.block_id);
+            let mut copy = ChainState::new_in_memory(ReversibleLimits::default());
+            copy.load_from_v8_snapshot(SnapshotInput::Path(&exported.path))?;
+            assert_eq!(
+                copy.get_finalized_checkpoint()?.unwrap().block_id,
+                head.block_id.0
+            );
+        }
+        node = reopen_follower(node, &cfg, if height == 87 { 85 } else { 82 }).await?;
+        assert_eq!(node.head_state().await?, head);
+        // Includes the whole finality core, active/pending/proposed policies,
+        // last QC, vote digests and feature activations, not just a matching ID.
+        assert_eq!(
+            node.writer.savanna_head(),
+            uninterrupted.writer.savanna_head(),
+            "after #{height}"
         );
+    }
+    uninterrupted.shutdown();
+    node.shutdown();
+    uninterrupted.wait_stopped().await?;
+    node.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_snapshot_crosses_savanna_and_restarts_on_both_sides_of_first_proper_lib()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = transition_fixture(tmp.path(), ReplayBackendKind::Redb)?;
+    cfg.ship_dir = Some(tmp.path().join("history"));
+    cfg.finality_data_history = true;
+    let mut node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default()).await?;
+    fs::remove_file(cfg.snapshot.take().unwrap())?;
+    // #34 starts the second fixture, not IF genesis. Locate the consensus boundaries.
+    let if_genesis = blocks
+        .iter()
+        .find(|b| !b.signed_header.header.is_legacy_block())
+        .unwrap();
+    let proper = blocks.iter().find(|b| b.is_proper_svnn_block()).unwrap();
+    let strong = blocks
+        .iter()
+        .find(|b| {
+            b.is_proper_svnn_block()
+                && extract_qc_from_signed_block(b).is_some_and(|qc| qc.is_strong())
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            if_genesis.block_num(),
+            proper.block_num(),
+            strong.block_num()
+        ),
+        (83, 85, 86)
+    );
+
+    for block in &blocks[15..] {
+        let height = block.block_num();
+        if matches!(height, 83 | 84) {
+            // Invalid DPoS signatures on IF genesis and the critical block leave the
+            // real block's ID unchanged. Subsequent admission must still execute it.
+            let mut forged = block.clone();
+            forged.signed_header.producer_signature = blocks[height as usize - 2]
+                .signed_header
+                .producer_signature
+                .clone();
+            reject_successor(&node, &forged).await?;
+        }
+        match height {
+            84 => {
+                let mut early = proper.clone();
+                early.signed_header.header.previous = if_genesis.block_id()?;
+                reject_successor(&node, &early).await?;
+            }
+            85 => {
+                let mut malformed = block.clone();
+                malformed.signed_header.header.header_extensions.clear();
+                reject_successor(&node, &malformed).await?;
+            }
+            86 => {
+                // Replace only the unsigned QC signature with a valid signature for
+                // a different target. The genuine #86 must remain admissible.
+                let mut forged = block.clone();
+                let mut qc = extract_qc_from_signed_block(block).unwrap();
+                qc.active_policy_sig.sig = extract_qc_from_signed_block(&blocks[86])
+                    .unwrap()
+                    .active_policy_sig
+                    .sig;
+                let ext = forged
+                    .block_extensions
+                    .iter_mut()
+                    .find(|e| e.kind == QuorumCertificateExtension::EXTENSION_ID)
+                    .unwrap();
+                ext.data = QuorumCertificateExtension { qc }.to_fc_bytes()?;
+                assert_eq!(forged.block_id()?, block.block_id()?);
+                reject_successor(&node, &forged).await?;
+            }
+            _ => {}
+        }
+        let result = node
+            .apply_raw_block(block.to_fc_bytes()?)
+            .await
+            .with_context(|| format!("following Alcor #{height}"))?;
+        assert_eq!(result.block_id, block.block_id()?);
+        match height {
+            33 | 82 => node = reopen_follower(node, &cfg, height - 1).await?,
+            83 => {
+                assert!(node.writer.savanna_head().is_none());
+                let ship = node.ship_archive().unwrap();
+                ship.flush_async().await;
+                let status = ship.status_v1();
+                assert_eq!(
+                    (
+                        status.base.trace_end_block,
+                        status.base.chain_state_end_block,
+                        status.finality_data_end_block
+                    ),
+                    (0, 0, 0)
+                );
+            }
+            84 => {
+                let head = node.head_state().await?;
+                let published = node
+                    .writer
+                    .savanna_head()
+                    .context("missing critical head")?;
+                assert_eq!(published.block_id(), head.block_id);
+                assert_eq!(published.active_finalizer_policy().generation, 1);
+                assert_eq!(head.last_irreversible_block_num, 83);
+            }
+            86 => {
+                // Genesis replay oracle: the first strong QC certifies #85 but does
+                // not finalize it. The last restartable legacy checkpoint is #82.
+                assert_eq!(
+                    result.block_id.to_string(),
+                    "000000567be185fa3659a7eb779d17b92158a1bc71b7e40b14c227033e0a625c"
+                );
+                assert_eq!(result.last_irreversible_block_num, 83);
+                check_proper_history(&node, &blocks, true, true).await?;
+                node = reopen_follower(node, &cfg, 82).await?;
+                let head = node.writer.savanna_head().unwrap();
+                assert_eq!(head.block_id(), result.block_id);
+                assert_eq!(head.latest_qc_claim().block_num, 85);
+                assert!(head.latest_qc_claim().is_strong);
+                check_proper_history(&node, &blocks, true, true).await?;
+            }
+            87 => {
+                assert_eq!(result.last_irreversible_block_num, 85);
+                node = reopen_follower(node, &cfg, 85).await?;
+                assert_eq!(
+                    node.writer.provider.head_info().lib_block_id,
+                    proper.block_id()?
+                );
+            }
+            _ => {}
+        }
+    }
+    // Same tip and irreversible prefix as genesis_replay::engine's Spring fixture.
+    let head = node.head_state().await?;
+    assert_eq!(
+        (head.block_num, head.last_irreversible_block_num),
+        (100, 98)
+    );
+    assert_eq!(
+        head.block_id.to_string(),
+        "0000006411e07aa7636610826cf7e1e5cf0e4d03caa1155fabcb2825de7e91e5"
+    );
+    assert_eq!(
+        node.writer.provider.head_info().lib_block_id,
+        blocks[97].block_id()?
+    );
+    check_proper_history(&node, &blocks, true, true).await?;
+    node.shutdown();
+    node.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_snapshot_ship_respects_finality_only_and_disabled_finality() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (cfg, blocks) = transition_fixture(tmp.path(), ReplayBackendKind::Mem)?;
+    for finality_only in [true, false] {
+        let mut cfg = cfg.clone();
+        cfg.finality_data_history = finality_only;
+        if finality_only {
+            cfg.ship_dir = Some(tmp.path().join("history"));
+        } else {
+            cfg.data_dir = tmp.path().join("listener");
+            cfg.ship_listen = Some("127.0.0.1:0".parse()?);
+        }
+        let storage = NodeStorageConfig {
+            ship_format: ShipStorageFormat::Spring,
+            ship_trace_history: !finality_only,
+            ship_chain_state_history: !finality_only,
+            ..Default::default()
+        };
+        let node = NodeRuntime::start_with_storage_options(cfg, storage).await?;
+        assert_eq!(node.ship_local_addr().is_some(), !finality_only);
+        for block in &blocks[15..86] {
+            node.apply_raw_block(block.to_fc_bytes()?).await?;
+        }
+        check_proper_history(&node, &blocks, !finality_only, finality_only).await?;
+        node.shutdown();
+        node.wait_stopped().await?;
     }
     Ok(())
 }
@@ -278,7 +716,7 @@ async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_
         BootMode::Snapshot { block_num: 15 }
     ));
     assert!(node.pause_production().await.is_err());
-    sync_from_peer(&node, &listener, cfg.chain_id, &blocks, 16, 25).await?;
+    sync_from_peer(&node, &listener, cfg.chain_id, &blocks, 16, 25, 24).await?;
     let before = node.head_state().await?;
     let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
     let client = Client::new();
@@ -371,7 +809,7 @@ async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_
     ));
     assert_eq!(node.head_state().await?, before);
     assert_eq!(node.committed_lib_block_num(), 24);
-    sync_from_peer(&node, &listener, chain_id, &blocks, 26, 33).await?;
+    sync_from_peer(&node, &listener, chain_id, &blocks, 26, 33, 32).await?;
     node.shutdown();
     node.wait_stopped().await?;
     Ok(())
