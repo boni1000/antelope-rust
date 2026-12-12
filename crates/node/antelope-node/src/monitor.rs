@@ -4931,6 +4931,8 @@ mod tests {
                 compile_us_total: 4_000,
                 exec_calls: 14,
                 exec_us_total: 8_000,
+                stack_fallbacks: 0,
+                pool_fallbacks: 0,
             },
             live_overlay_bytes: 4096,
             peak_live_overlay_bytes: 8192,

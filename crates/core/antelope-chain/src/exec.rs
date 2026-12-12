@@ -1139,6 +1139,19 @@ impl PreparedCache {
         self.exec_calls = self.exec_calls.saturating_add(1);
         self.exec_us_total = self.exec_us_total.saturating_add(elapsed_us);
     }
+
+    #[cfg(test)]
+    fn cached_winch_fallback_count(&self) -> usize {
+        match &self.backend {
+            EngineBackend::Wasmtime { modules, .. } => modules
+                .nodes
+                .iter()
+                .flatten()
+                .filter(|node| node.value.0.fell_back_to_winch())
+                .count(),
+            _ => 0,
+        }
+    }
 }
 
 /// Request parameters for producing a new Proper Savanna Block via

@@ -1057,13 +1057,23 @@ fn stage1_hard_max_depth_16_runs_on_every_execution_tier() {
                         "tier {tier} must fit all 17 frames in its 32-slot pool with 0 pool fallbacks"
                     );
                 }
-                ExecutionTier::Cranelift | ExecutionTier::Tiered => {
-                    // On Cranelift's 32-slot pool -> 0 pool fallbacks; on cold lean 4-slot
-                    // Winch pool -> frames 4..=16 (13 frames) cleanly take nested pool fallback.
-                    assert!(
-                        stats.pool_fallbacks == 0 || stats.pool_fallbacks == 13,
-                        "tier {tier} expected 0 (Cranelift 32-slot pool) or 13 (lean 4-slot Winch pool) pool fallbacks, got {}",
-                        stats.pool_fallbacks
+                ExecutionTier::Cranelift => {
+                    assert_eq!(
+                        wasm_cache.cached_winch_fallback_count(),
+                        0,
+                        "Cranelift tier must compile via out-of-process Cranelift without falling back to Winch"
+                    );
+                    assert_eq!(
+                        stats.pool_fallbacks, 0,
+                        "Cranelift tier must fit all 17 frames in its 32-slot pool with 0 pool fallbacks"
+                    );
+                }
+                ExecutionTier::Tiered => {
+                    // Cold Tiered module runs on the 4-slot lean Winch pool while background
+                    // Cranelift compiles; frames 4..=16 (13 frames) cleanly take nested pool fallback.
+                    assert_eq!(
+                        stats.pool_fallbacks, 13,
+                        "cold Tiered tier (4-slot lean Winch pool) must trigger exactly 13 nested pool fallbacks"
                     );
                 }
             }
