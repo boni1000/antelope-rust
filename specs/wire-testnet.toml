@@ -1,0 +1,18 @@
+# Wire Testnet — public consensus settings, not a peer or credential file.
+[network]
+name = "wire-testnet"
+chain_id = "9ccd94e823fda51363bd4265ad618a909c4985c445078c79f8d030fe9697b71d"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 1735689600000
+blocks_per_round = 12
+
+[identity]
+system_account = "sysio"
+system_account_prefix = "sysio."
+default_key_prefix = "SYS"
+
+[extensions]
+profile = "wire_sysio_v1"
+key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]

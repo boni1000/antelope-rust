@@ -33,6 +33,7 @@ use antelope_primitives::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::commitments::SavannaCommitmentContext;
 use crate::core::FinalityCore;
 use crate::engine::{FinalityError, QcClaim};
 use crate::qc::{
@@ -760,103 +761,37 @@ impl SavannaBlockHeaderState {
         }
     }
 
+    fn commitment_context(&self) -> SavannaCommitmentContext<'_, ProposerPolicy> {
+        SavannaCommitmentContext {
+            core: &self.core,
+            active_finalizer_policy: &self.active_finalizer_policy,
+            proposed_finalizer_policies: &self.proposed_finalizer_policies,
+            pending_finalizer_policy: self.pending_finalizer_policy(),
+            active_proposer_policy: &self.active_proposer_policy,
+            latest_proposed_proposer_policy: self.latest_proposed_proposer_policy.as_deref(),
+            latest_pending_proposer_policy: self.latest_pending_proposer_policy.as_deref(),
+            activated_protocol_features: &self.activated_protocol_features,
+            last_pending_finalizer_policy_start_timestamp: self
+                .last_pending_finalizer_policy_start_timestamp,
+        }
+    }
+
     /// Computes exact Spring `block_header_state::compute_base_digest()`
     /// (`block_header_state.cpp:15-37`).
     pub fn compute_base_digest(&self) -> Result<Checksum256, FinalityError> {
-        let mut writer = FcWriter::new();
-
-        // 1. header
-        self.header.fc_encode(&mut writer)?;
-        // 2. core.pack_for_digest()
-        self.core.pack_for_digest(&mut writer)?;
-
-        // 3. proposed_finalizer_policies: std::vector<std::pair<block_num_type, shared_ptr<finalizer_policy>>>
-        let prop_len = u32::try_from(self.proposed_finalizer_policies.len()).map_err(|_| {
-            CodecError::ArrayTooLarge {
-                len: self.proposed_finalizer_policies.len(),
-            }
-        })?;
-        writer.write_varuint32(prop_len);
-        for (bn, pol) in &self.proposed_finalizer_policies {
-            bn.fc_encode(&mut writer)?;
-            true.fc_encode(&mut writer)?; // non-null shared_ptr prefix
-            pol.fc_encode(&mut writer)?;
-        }
-
-        // 4. pending_finalizer_policy: std::optional<std::pair<block_num_type, shared_ptr<finalizer_policy>>>
-        match &self.pending_finalizer_policy {
-            None => false.fc_encode(&mut writer)?,
-            Some((bn, pol)) => {
-                true.fc_encode(&mut writer)?; // std::optional engaged
-                bn.fc_encode(&mut writer)?;
-                true.fc_encode(&mut writer)?; // non-null shared_ptr prefix
-                pol.fc_encode(&mut writer)?;
-            }
-        }
-
-        // 5. *active_proposer_policy (dereferenced — NO bool prefix!)
-        self.active_proposer_policy.fc_encode(&mut writer)?;
-
-        // 6. latest_proposed_proposer_policy (shared_ptr -> bool + optional)
-        match &self.latest_proposed_proposer_policy {
-            None => false.fc_encode(&mut writer)?,
-            Some(pol) => {
-                true.fc_encode(&mut writer)?;
-                pol.fc_encode(&mut writer)?;
-            }
-        }
-
-        // 7. latest_pending_proposer_policy (shared_ptr -> bool + optional)
-        match &self.latest_pending_proposer_policy {
-            None => false.fc_encode(&mut writer)?,
-            Some(pol) => {
-                true.fc_encode(&mut writer)?;
-                pol.fc_encode(&mut writer)?;
-            }
-        }
-
-        // 8. *activated_protocol_features (dereferenced flat_set<digest_type> sorted ascending byte-wise)
-        let feat_len = u32::try_from(self.activated_protocol_features.len()).map_err(|_| {
-            CodecError::ArrayTooLarge {
-                len: self.activated_protocol_features.len(),
-            }
-        })?;
-        writer.write_varuint32(feat_len);
-        for digest in self.activated_protocol_features.iter() {
-            digest.fc_encode(&mut writer)?;
-        }
-
-        Ok(sha256(&writer.into_bytes()))
+        self.commitment_context().base_digest(&self.header)
     }
 
     /// Computes exact Spring `level_2_commitments_t` digest (`block_header_state.cpp:41-61`),
     /// which is committed alongside `(major=1, minor=0, active_gen, last_pending_gen, finality_mroot)`
     /// inside [`compute_finality_digest_v1`].
     pub fn compute_l2_commitments_digest(&self) -> Result<Checksum256, FinalityError> {
-        let latest_qc_claim_block_num = self.core.latest_qc_claim().block_num;
-        let latest_qc_claim_finality_digest = self.core.latest_qc_claim_finality_digest();
-        let latest_qc_claim_timestamp = self.core.latest_qc_claim_timestamp();
-        let reversible_blocks_mroot = self.core.get_reversible_blocks_mroot()?;
-        let base_digest = self.compute_base_digest()?;
-
-        // level_3_commitments_t
-        let mut l3 = FcWriter::new();
-        reversible_blocks_mroot.fc_encode(&mut l3)?;
-        latest_qc_claim_block_num.fc_encode(&mut l3)?;
-        latest_qc_claim_finality_digest.fc_encode(&mut l3)?;
-        latest_qc_claim_timestamp.fc_encode(&mut l3)?;
-        self.timestamp().fc_encode(&mut l3)?;
-        base_digest.fc_encode(&mut l3)?;
-        let l3_commitments_digest = sha256(&l3.into_bytes());
-
-        // level_2_commitments_t
-        let mut l2 = FcWriter::new();
-        self.last_pending_finalizer_policy_digest
-            .fc_encode(&mut l2)?;
-        self.last_pending_finalizer_policy_start_timestamp
-            .fc_encode(&mut l2)?;
-        l3_commitments_digest.fc_encode(&mut l2)?;
-        Ok(sha256(&l2.into_bytes()))
+        let context = self.commitment_context();
+        context.l2_digest(
+            self.timestamp(),
+            context.base_digest(&self.header)?,
+            self.last_pending_finalizer_policy_digest,
+        )
     }
 
     /// Computes exact Spring `block_header_state::compute_finality_digest()`

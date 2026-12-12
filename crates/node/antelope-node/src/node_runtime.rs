@@ -5462,6 +5462,9 @@ impl NodeRuntime {
             .spec
             .validate()
             .context("invalid chain specification")?;
+        if !config.spec.extensions.profile.is_spring() {
+            bail!("Wire block codec selected; cannot open Spring state or peer sessions");
+        }
         if config.genesis_json.is_some() && config.snapshot.is_some() {
             bail!(
                 "--genesis-json / [chain].genesis_json is mutually exclusive with --snapshot / [chain].snapshot"

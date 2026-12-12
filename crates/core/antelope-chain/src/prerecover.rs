@@ -1763,8 +1763,7 @@ mod tests {
             },
             extensions: ForkExtensions {
                 key_types,
-                custom_intrinsics: Vec::new(),
-                custom_features: Vec::new(),
+                ..ForkExtensions::default()
             },
         }
     }

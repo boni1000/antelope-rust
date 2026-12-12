@@ -41,6 +41,12 @@ fn parses_all_public_chain_specs() {
             200u64,
             30u32,
         ),
+        (
+            "wire-testnet.toml",
+            "9ccd94e823fda51363bd4265ad618a909c4985c445078c79f8d030fe9697b71d",
+            500u64,
+            12u32,
+        ),
     ];
 
     for (filename, chain_id, interval_ms, blocks_per_round) in expected {
