@@ -100,8 +100,10 @@ impl TopologySession {
     }
 
     /// Returns false for an unnegotiated, oversized or malformed frame. Over-budget reports
-    /// are dropped before decoding and never compete with consensus verification.
-    pub(crate) fn receive(&mut self, payload: &[u8]) -> bool {
+    /// are dropped before decoding and never compete with consensus verification. With
+    /// `deliver` false the report is checked the same way and then dropped: the caller does
+    /// not trust the link enough to use it, but a bad frame is still the peer's fault.
+    pub(crate) fn receive(&mut self, payload: &[u8], deliver: bool) -> bool {
         let (Some(service), Some(ingress)) = (self.service.as_ref(), *self.scope.borrow()) else {
             return false;
         };
@@ -122,7 +124,9 @@ impl TopologySession {
         self.tokens -= 1;
         match NetMessage::decode_negotiated_topology(payload) {
             Ok(NetMessage::TopologyReport(report)) => {
-                service.try_receive(ingress, *report);
+                if deliver {
+                    service.try_receive(ingress, *report);
+                }
                 true
             }
             _ => false,
@@ -358,24 +362,31 @@ mod tests {
         let payload = NetMessage::encode_topology_frame(&report()).unwrap();
         let body = &payload[4..];
         assert!(NetMessage::decode_payload(body).is_err());
-        assert!(!session.receive(body));
+        assert!(!session.receive(body, true));
         for agent in ["spring", "+topo1", "node (+topo10)", "node (+foo,++topo1)"] {
             assert!(!supports_topology(&handshake(agent)));
         }
         let mut hs = handshake("antelope-rust-node (+foo,topo1)");
         assert!(supports_topology(&hs));
         session.negotiate(7, &hs).await;
-        assert!(session.receive(body));
+        assert!(session.receive(body, true));
         assert_eq!(*service.received.lock().unwrap(), [7]);
         session.tokens = 0;
-        assert!(session.receive(body));
+        assert!(session.receive(body, true));
         assert_eq!(*service.received.lock().unwrap(), [7]);
         session.refill -= Duration::from_secs(2);
-        assert!(session.receive(body));
+        assert!(session.receive(body, true));
         assert_eq!(*service.received.lock().unwrap(), [7, 7]);
+        // Checked but not delivered: a good report is accepted without reaching the service,
+        // a malformed one is still reported as bad.
+        session.refill -= Duration::from_secs(4);
+        assert!(session.receive(body, false));
+        assert_eq!(*service.received.lock().unwrap(), [7, 7]);
+        assert!(!session.receive(&body[..body.len() - 1], false));
         hs.p2p_address.push_str(":blk");
         session.negotiate(7, &hs).await;
-        assert!(!session.receive(body));
+        assert!(!session.receive(body, true));
+        assert!(!session.receive(body, false));
     }
 
     #[tokio::test]
