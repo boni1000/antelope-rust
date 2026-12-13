@@ -640,10 +640,24 @@ impl Worker {
             let bodies = self.reports.values().filter_map(|s| s.body.as_ref());
             let view = TopologyMap::build(svc.chain, closed, schedule.version, &names, bodies)
                 .and_then(|map| {
-                    let recommendation = self.advisor.recommend(&map, &names, svc.block_ms, svc.cfg.epoch_duration_secs)?;
-                    Ok(json!({"enabled":true,"epoch":closed,"schedule_version":schedule.version,"graph":map,"schedule_advisor":recommendation}))
+                    let recommendation = self.advisor.recommend(
+                        &map,
+                        &names,
+                        svc.block_ms,
+                        svc.cfg.epoch_duration_secs,
+                    )?;
+                    Ok(json!({
+                        "enabled": true,
+                        "epoch": closed,
+                        "schedule_version": schedule.version,
+                        "block_interval_ms": svc.block_ms,
+                        "graph": map,
+                        "schedule_advisor": recommendation,
+                    }))
                 })
-                .unwrap_or_else(|e| json!({"enabled":true,"status":"unavailable","reason":e.to_string()}));
+                .unwrap_or_else(
+                    |e| json!({"enabled":true,"status":"unavailable","reason":e.to_string()}),
+                );
             self.closed_view = Some((closed, view));
         }
         let mut latest = BTreeMap::new();
@@ -1196,5 +1210,11 @@ mod tests {
         assert_eq!(expired_edge["status"], "imputed");
         assert_eq!(expired_edge["rtt_p50_ms"], 110);
         assert!(expired_edge["last_observed_epoch"].is_null());
+
+        // Live TopologyService snapshot must pass full offline CLI graph verification.
+        let parsed = cli::parse_topology_snapshot(&serde_json::to_vec(&snap_fwd).unwrap(), None)
+            .expect("verify live worker snapshot");
+        assert!(parsed.graph_verified);
+        assert_eq!(parsed.candidate_ring.as_deref(), Some(names.as_slice()));
     }
 }

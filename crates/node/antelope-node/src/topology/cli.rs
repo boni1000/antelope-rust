@@ -1,8 +1,10 @@
 //! Read-only `antelope-node topology` CLI commands.
 //!
 //! Strictly operational tooling: fetches a `/v1/monitor/topology` JSON snapshot over
-//! HTTP(S) or reads an offline JSON snapshot file, verifies its integrity, and renders
-//! a deterministic schedule recommendation diff in human-readable table or JSON form.
+//! HTTP(S) or reads an offline JSON snapshot file, verifies its integrity against the
+//! embedded topology graph when present (recomputing `topology_digest`, `candidate_ring`,
+//! tour metrics, and savings), and renders a deterministic schedule recommendation diff
+//! in human-readable table or JSON form.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -16,13 +18,17 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
-use super::graph::{AdvisorStatus, Evidence, ScheduleRecommendation, TopologyMap, TourMetrics};
+use super::graph::{
+    AdvisorStatus, Evidence, ScheduleAdvisor, ScheduleRecommendation, TopologyMap, TourMetrics,
+};
 
 /// Hard ceiling for `/v1/monitor/topology` HTTP responses and offline JSON files (4 MiB).
 pub const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const MAX_ERROR_BODY_BYTES: usize = 512;
+const GRAPH_VERIFIED_LABEL: &str = "verified";
+const GRAPH_UNVERIFIABLE_LABEL: &str = "unverifiable (snapshot omits graph)";
 
 /// Subcommands under `antelope-node topology`.
 #[derive(Debug, Subcommand)]
@@ -56,6 +62,16 @@ pub struct RecommendScheduleArgs {
     /// Emit machine-readable JSON diff suitable for BP msig tooling.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Chain block interval in milliseconds (e.g. `200` on Alcor, `500` on Vaulta/Telos/WAX).
+    /// Used to verify `candidate_ring` and handoff costs against an embedded `graph` if the
+    /// snapshot omits `block_interval_ms`, or cross-checked if both are present.
+    #[arg(
+        long,
+        value_name = "MS",
+        value_parser = clap::value_parser!(u32).range(1..=60_000)
+    )]
+    pub block_interval_ms: Option<u32>,
 
     /// HTTP request timeout in seconds when fetching from `--url` (default: 10).
     #[arg(
@@ -128,6 +144,10 @@ pub struct RecommendScheduleReport {
     pub schedule_version: u32,
     pub status: AdvisorStatus,
     pub actionable: bool,
+    /// `true` iff the snapshot included `graph` and its `topology_digest`, `candidate_ring`,
+    /// tour metrics, and savings were independently recomputed and verified.
+    pub graph_verified: bool,
+    pub graph_verification: String,
     pub coverage_bps: u16,
     pub fresh_coverage_bps: u16,
     pub consecutive_epochs: u16,
@@ -151,6 +171,8 @@ struct TopologyMonitorEnvelope {
     epoch: Option<u64>,
     #[serde(default)]
     schedule_version: Option<u32>,
+    #[serde(default)]
+    block_interval_ms: Option<u32>,
     #[serde(default)]
     graph: Option<TopologyMap>,
     #[serde(default)]
@@ -281,6 +303,9 @@ fn summarize_tour(ring: &[Name], tour: &TourMetrics, label: &str) -> Result<Tour
         ring.len()
     );
     let mut hops = Vec::with_capacity(ring.len());
+    let mut summed_rtt_ms = 0u64;
+    let mut worst_p95_ms = 0u16;
+    let mut corroborated_hops = 0usize;
     for (i, edge) in tour.hops.iter().enumerate() {
         let from = ring[i];
         let to = ring[(i + 1) % ring.len()];
@@ -290,6 +315,11 @@ fn summarize_tour(ring: &[Name], tour: &TourMetrics, label: &str) -> Result<Tour
             edge.a,
             edge.b
         );
+        summed_rtt_ms = summed_rtt_ms.saturating_add(u64::from(edge.rtt_p50_ms));
+        worst_p95_ms = worst_p95_ms.max(edge.rtt_p95_ms);
+        if edge.status == Evidence::Corroborated && edge.loss_bps.is_some() {
+            corroborated_hops += 1;
+        }
         hops.push(RingHopSummary {
             from,
             to,
@@ -298,6 +328,21 @@ fn summarize_tour(ring: &[Name], tour: &TourMetrics, label: &str) -> Result<Tour
             status: edge.status,
         });
     }
+    ensure!(
+        tour.total_rtt_ms == summed_rtt_ms,
+        "{label} total_rtt_ms ({}) does not match sum of hop rtt_p50_ms ({summed_rtt_ms})",
+        tour.total_rtt_ms
+    );
+    ensure!(
+        tour.worst_p95_ms == worst_p95_ms,
+        "{label} worst_p95_ms ({}) does not match max hop rtt_p95_ms ({worst_p95_ms})",
+        tour.worst_p95_ms
+    );
+    ensure!(
+        tour.corroborated_hops == corroborated_hops,
+        "{label} corroborated_hops ({}) does not match evidenced hop count ({corroborated_hops})",
+        tour.corroborated_hops
+    );
     let max_hop_rtt_p50_ms = hops.iter().map(|h| h.rtt_p50_ms).max().unwrap_or(0);
     Ok(TourMetricsSummary {
         total_cost: tour.total_cost,
@@ -323,8 +368,204 @@ fn validate_ring_names(ring: &[Name], label: &str) -> Result<BTreeSet<Name>> {
     Ok(set)
 }
 
+/// Validate canonical node and edge ordering/completeness on a deserialized `TopologyMap`
+/// before passing it to `ScheduleAdvisor::recommend`.
+fn verify_graph_structure(graph: &TopologyMap) -> Result<()> {
+    ensure!(
+        !graph.nodes.is_empty() && graph.nodes.len() <= 64,
+        "topology graph must contain between 1 and 64 nodes (got {})",
+        graph.nodes.len()
+    );
+    let mut prev_node = Name(0);
+    for node in &graph.nodes {
+        ensure!(
+            node.producer > prev_node,
+            "topology graph nodes must be non-empty and strictly ascending by producer name"
+        );
+        prev_node = node.producer;
+    }
+    let n = graph.nodes.len();
+    let expected_edges = n * (n - 1) / 2;
+    ensure!(
+        graph.edges.len() == expected_edges,
+        "topology graph edge count ({}) does not match complete canonical graph ({expected_edges})",
+        graph.edges.len()
+    );
+    let mut idx = 0usize;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let expected_a = graph.nodes[i].producer;
+            let expected_b = graph.nodes[j].producer;
+            let e = &graph.edges[idx];
+            ensure!(
+                e.a == expected_a && e.b == expected_b,
+                "topology graph edge #{idx} ({} <-> {}) does not match canonical pair ({expected_a} <-> {expected_b})",
+                e.a,
+                e.b
+            );
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Independently verify `topology_digest`, `candidate_ring`, tour metrics, and `savings`
+/// against the embedded `TopologyMap`.
+fn verify_recommendation_against_graph(
+    graph: &TopologyMap,
+    rec: &ScheduleRecommendation,
+    block_interval_ms: Option<u32>,
+) -> Result<()> {
+    verify_graph_structure(graph)?;
+    let computed_digest = graph
+        .compute_digest()
+        .context("recomputing topology_digest from snapshot graph")?;
+    ensure!(
+        computed_digest == graph.topology_digest,
+        "topology graph digest mismatch: claimed {}, computed {computed_digest}",
+        graph.topology_digest
+    );
+    ensure!(
+        graph.topology_digest == rec.topology_digest,
+        "schedule_advisor.topology_digest ({}) does not match graph.topology_digest ({})",
+        rec.topology_digest,
+        graph.topology_digest
+    );
+    ensure!(
+        graph.epoch_id == rec.epoch_id,
+        "schedule_advisor.epoch_id ({}) does not match graph.epoch_id ({})",
+        rec.epoch_id,
+        graph.epoch_id
+    );
+    ensure!(
+        graph.schedule_version == rec.schedule_version,
+        "schedule_advisor.schedule_version ({}) does not match graph.schedule_version ({})",
+        rec.schedule_version,
+        graph.schedule_version
+    );
+    ensure!(
+        graph.coverage_bps == rec.coverage_bps,
+        "schedule_advisor.coverage_bps ({}) does not match graph.coverage_bps ({})",
+        rec.coverage_bps,
+        graph.coverage_bps
+    );
+    ensure!(
+        graph.fresh_coverage_bps == rec.fresh_coverage_bps,
+        "schedule_advisor.fresh_coverage_bps ({}) does not match graph.fresh_coverage_bps ({})",
+        rec.fresh_coverage_bps,
+        graph.fresh_coverage_bps
+    );
+
+    let graph_names: Vec<Name> = graph.nodes.iter().map(|n| n.producer).collect();
+    let mut sorted_current = rec.current_ring.clone();
+    sorted_current.sort_unstable();
+    ensure!(
+        sorted_current == graph_names,
+        "schedule_advisor.current_ring producer set does not match graph.nodes"
+    );
+
+    if matches!(
+        rec.status,
+        AdvisorStatus::Disabled | AdvisorStatus::StaleEpoch | AdvisorStatus::RevisedEpoch
+    ) {
+        ensure!(
+            rec.candidate_ring.is_none()
+                && rec.current.is_none()
+                && rec.candidate.is_none()
+                && rec.savings.is_none(),
+            "schedule_advisor with status '{}' must not include candidate_ring, tour metrics, or savings",
+            rec.status
+        );
+        return Ok(());
+    }
+
+    let needs_solver = (4..=42).contains(&rec.current_ring.len()) && graph.coverage_bps >= 7_500;
+    let effective_block_ms = match block_interval_ms {
+        Some(ms) => {
+            ensure!(ms > 0, "block_interval_ms must be positive");
+            ms
+        }
+        None if needs_solver => {
+            bail!(
+                "snapshot includes 'graph' but omits 'block_interval_ms'; pass --block-interval-ms <MS> to verify candidate_ring and tour metrics against the graph"
+            );
+        }
+        None => 200,
+    };
+
+    let recomputed = ScheduleAdvisor::default()
+        .recommend(graph, &rec.current_ring, effective_block_ms, 1)
+        .context("recomputing schedule recommendation from embedded graph")?;
+
+    ensure!(
+        rec.candidate_ring == recomputed.candidate_ring,
+        "schedule_advisor.candidate_ring does not match deterministic solver output for the embedded graph (claimed {:?}, recomputed {:?})",
+        rec.candidate_ring,
+        recomputed.candidate_ring
+    );
+    ensure!(
+        rec.current == recomputed.current,
+        "schedule_advisor.current tour metrics do not match the embedded graph"
+    );
+    ensure!(
+        rec.candidate == recomputed.candidate,
+        "schedule_advisor.candidate tour metrics do not match the embedded graph"
+    );
+    ensure!(
+        rec.savings == recomputed.savings,
+        "schedule_advisor.savings do not match recomputed before/after tour metrics"
+    );
+
+    if matches!(
+        recomputed.status,
+        AdvisorStatus::InsufficientEvidence
+            | AdvisorStatus::UnsupportedSchedule
+            | AdvisorStatus::NoAlternative
+    ) {
+        ensure!(
+            rec.status == recomputed.status,
+            "schedule_advisor.status ('{}') conflicts with embedded graph (recomputed '{}')",
+            rec.status,
+            recomputed.status
+        );
+    } else {
+        ensure!(
+            matches!(
+                rec.status,
+                AdvisorStatus::HoldNoGain
+                    | AdvisorStatus::HoldHysteresis
+                    | AdvisorStatus::HoldCooldown
+                    | AdvisorStatus::Actionable
+            ),
+            "schedule_advisor.status ('{}') conflicts with evidenced candidate ring from embedded graph",
+            rec.status
+        );
+        if matches!(
+            rec.status,
+            AdvisorStatus::HoldHysteresis | AdvisorStatus::HoldCooldown | AdvisorStatus::Actionable
+        ) {
+            ensure!(
+                rec.candidate_ring.as_ref() != Some(&rec.current_ring),
+                "schedule_advisor.status ('{}') cannot claim a change when candidate_ring equals current_ring",
+                rec.status
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Parse and validate a `/v1/monitor/topology` JSON snapshot into a deterministic report.
-pub fn parse_topology_snapshot(bytes: &[u8]) -> Result<RecommendScheduleReport> {
+///
+/// When the snapshot includes `graph`, this independently recomputes `topology_digest`,
+/// `candidate_ring`, before/after tour metrics, and `savings`, failing closed on any
+/// tampering or mismatch and setting `graph_verified = true`.
+/// When `graph` is omitted, internal consistency is still checked and the report is
+/// explicitly marked `graph_verified = false` (`unverifiable (snapshot omits graph)`).
+pub fn parse_topology_snapshot(
+    bytes: &[u8],
+    cli_block_interval_ms: Option<u32>,
+) -> Result<RecommendScheduleReport> {
     ensure!(!bytes.is_empty(), "topology snapshot input is empty");
     ensure!(
         bytes.len() <= MAX_TOPOLOGY_SNAPSHOT_BYTES,
@@ -358,34 +599,24 @@ pub fn parse_topology_snapshot(bytes: &[u8]) -> Result<RecommendScheduleReport> 
             rec.schedule_version
         );
     }
-    if let Some(graph) = &env.graph {
-        let computed = graph
-            .compute_digest()
-            .context("recomputing topology_digest from snapshot graph")?;
-        ensure!(
-            computed == graph.topology_digest,
-            "topology graph digest mismatch: claimed {}, computed {computed}",
-            graph.topology_digest
-        );
-        ensure!(
-            graph.topology_digest == rec.topology_digest,
-            "schedule_advisor.topology_digest ({}) does not match graph.topology_digest ({})",
-            rec.topology_digest,
-            graph.topology_digest
-        );
-        ensure!(
-            graph.epoch_id == rec.epoch_id,
-            "schedule_advisor.epoch_id ({}) does not match graph.epoch_id ({})",
-            rec.epoch_id,
-            graph.epoch_id
-        );
-        ensure!(
-            graph.schedule_version == rec.schedule_version,
-            "schedule_advisor.schedule_version ({}) does not match graph.schedule_version ({})",
-            rec.schedule_version,
-            graph.schedule_version
-        );
-    }
+    let resolved_block_ms = match (env.block_interval_ms, cli_block_interval_ms) {
+        (Some(snap_ms), Some(cli_ms)) => {
+            ensure!(
+                snap_ms == cli_ms,
+                "--block-interval-ms ({cli_ms}) does not match snapshot block_interval_ms ({snap_ms})"
+            );
+            Some(snap_ms)
+        }
+        (Some(snap_ms), None) => {
+            ensure!(snap_ms > 0, "snapshot block_interval_ms must be positive");
+            Some(snap_ms)
+        }
+        (None, Some(cli_ms)) => {
+            ensure!(cli_ms > 0, "--block-interval-ms must be positive");
+            Some(cli_ms)
+        }
+        (None, None) => None,
+    };
 
     let current_set = validate_ring_names(&rec.current_ring, "schedule_advisor.current_ring")?;
     if let Some(cand_ring) = &rec.candidate_ring {
@@ -395,6 +626,13 @@ pub fn parse_topology_snapshot(bytes: &[u8]) -> Result<RecommendScheduleReport> 
             "schedule_advisor.candidate_ring producer set does not match current_ring"
         );
     }
+
+    let (graph_verified, graph_verification) = if let Some(graph) = &env.graph {
+        verify_recommendation_against_graph(graph, &rec, resolved_block_ms)?;
+        (true, GRAPH_VERIFIED_LABEL.to_owned())
+    } else {
+        (false, GRAPH_UNVERIFIABLE_LABEL.to_owned())
+    };
 
     let current = rec
         .current
@@ -430,6 +668,15 @@ pub fn parse_topology_snapshot(bytes: &[u8]) -> Result<RecommendScheduleReport> 
 
     let savings = match (&rec.savings, &current, &candidate) {
         (Some(s), Some(cur), Some(cand)) => {
+            let expected_cost = cur.total_cost as i64 - cand.total_cost as i64;
+            let expected_rtt = cur.total_rtt_ms as i64 - cand.total_rtt_ms as i64;
+            let expected_p95 = i32::from(cur.worst_p95_ms) - i32::from(cand.worst_p95_ms);
+            ensure!(
+                s.total_cost == expected_cost
+                    && s.total_rtt_ms == expected_rtt
+                    && s.worst_p95_ms == expected_p95,
+                "schedule_advisor.savings do not match current vs candidate tour metrics"
+            );
             let total_cost_improvement_bps = if cur.total_cost > 0 {
                 (i128::from(s.total_cost) * 10_000 / i128::from(cur.total_cost)) as i64
             } else {
@@ -444,13 +691,11 @@ pub fn parse_topology_snapshot(bytes: &[u8]) -> Result<RecommendScheduleReport> 
                 worst_p95_ms: s.worst_p95_ms,
             })
         }
-        (Some(s), _, _) => Some(TourSavingsSummary {
-            total_cost: s.total_cost,
-            total_cost_improvement_bps: 0,
-            total_rtt_ms: s.total_rtt_ms,
-            max_hop_rtt_p50_ms: 0,
-            worst_p95_ms: s.worst_p95_ms,
-        }),
+        (Some(_), _, _) => {
+            bail!(
+                "schedule_advisor contains 'savings' without both 'current' and 'candidate' metrics"
+            )
+        }
         (None, _, _) => None,
     };
 
@@ -460,6 +705,8 @@ pub fn parse_topology_snapshot(bytes: &[u8]) -> Result<RecommendScheduleReport> 
         schedule_version: rec.schedule_version,
         status: rec.status,
         actionable: rec.status == AdvisorStatus::Actionable,
+        graph_verified,
+        graph_verification,
         coverage_bps: rec.coverage_bps,
         fresh_coverage_bps: rec.fresh_coverage_bps,
         consecutive_epochs: rec.consecutive_epochs,
@@ -527,6 +774,11 @@ pub fn format_recommend_schedule_table(report: &RecommendScheduleReport) -> Stri
         report.schedule_version
     );
     let _ = writeln!(out, "  status:                  {}", report.status);
+    let _ = writeln!(
+        out,
+        "  graph_verification:      {}",
+        report.graph_verification
+    );
     let _ = writeln!(
         out,
         "  consecutive_epochs:      {}",
@@ -694,7 +946,7 @@ pub async fn execute_recommend_schedule(args: &RecommendScheduleArgs) -> Result<
         (Some(_), Some(_)) => bail!("specify either --url or --input, not both"),
         (None, None) => bail!("one of --url or --input is required"),
     };
-    let report = parse_topology_snapshot(&bytes)?;
+    let report = parse_topology_snapshot(&bytes, args.block_interval_ms)?;
     if args.json {
         format_recommend_schedule_json(&report)
     } else {
@@ -775,6 +1027,7 @@ mod tests {
             "enabled": true,
             "epoch": map.epoch_id,
             "schedule_version": map.schedule_version,
+            "block_interval_ms": 200,
             "graph": map,
             "schedule_advisor": rec,
             "reports": 6,
@@ -835,9 +1088,11 @@ mod tests {
     #[test]
     fn parse_and_render_actionable_and_hysteresis_snapshots() {
         let hold_bytes = serde_json::to_vec(&sample_snapshot(1)).unwrap();
-        let hold = parse_topology_snapshot(&hold_bytes).unwrap();
+        let hold = parse_topology_snapshot(&hold_bytes, None).unwrap();
         assert_eq!(hold.status, AdvisorStatus::HoldHysteresis);
         assert!(!hold.actionable);
+        assert!(hold.graph_verified);
+        assert_eq!(hold.graph_verification, GRAPH_VERIFIED_LABEL);
         assert_eq!(hold.consecutive_epochs, 1);
         assert_eq!(hold.changed_positions.len(), 4);
         assert_eq!(hold.current.as_ref().unwrap().total_rtt_ms, 600);
@@ -848,14 +1103,16 @@ mod tests {
         assert!(table.contains(&hold.topology_digest.to_string()));
         assert!(table.contains("schedule_version:        9"));
         assert!(table.contains("status:                  hold_hysteresis"));
+        assert!(table.contains("graph_verification:      verified"));
         assert!(table.contains("consecutive_epochs:      1"));
         assert!(table.contains("4/6 positions changed"));
         assert!(table.contains("+360 ms"));
 
         let actionable_bytes = serde_json::to_vec(&sample_snapshot(3)).unwrap();
-        let actionable = parse_topology_snapshot(&actionable_bytes).unwrap();
+        let actionable = parse_topology_snapshot(&actionable_bytes, None).unwrap();
         assert_eq!(actionable.status, AdvisorStatus::Actionable);
         assert!(actionable.actionable);
+        assert!(actionable.graph_verified);
         assert_eq!(actionable.consecutive_epochs, 3);
 
         let json_str = format_recommend_schedule_json(&actionable).unwrap();
@@ -864,10 +1121,87 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_tampered_candidate_ring_and_fake_savings_with_intact_graph() {
+        // 1. Valid graph + valid topology_digest, but forged candidate_ring (reordered valid permutation).
+        let mut forged_ring = sample_snapshot(3);
+        forged_ring["schedule_advisor"]["candidate_ring"] = json!([
+            "bp.alpha",
+            "bp.bravo",
+            "bp.charlie",
+            "bp.echo",
+            "bp.delta",
+            "bp.foxtrot"
+        ]);
+        let err = parse_topology_snapshot(&serde_json::to_vec(&forged_ring).unwrap(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("candidate_ring does not match deterministic solver output"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Valid graph + valid topology_digest + valid candidate_ring, but inflated savings.
+        let mut fake_savings = sample_snapshot(3);
+        fake_savings["schedule_advisor"]["savings"]["total_rtt_ms"] = json!(500);
+        let err = parse_topology_snapshot(&serde_json::to_vec(&fake_savings).unwrap(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("savings do not match"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Valid graph + valid digest, but tampered candidate total_cost.
+        let mut fake_cost = sample_snapshot(3);
+        fake_cost["schedule_advisor"]["candidate"]["total_cost"] = json!(1);
+        let err = parse_topology_snapshot(&serde_json::to_vec(&fake_cost).unwrap(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("candidate tour metrics do not match"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Embedded graph without block_interval_ms fails closed unless --block-interval-ms is supplied.
+        let mut no_interval = sample_snapshot(3);
+        no_interval
+            .as_object_mut()
+            .unwrap()
+            .remove("block_interval_ms");
+        let no_interval_bytes = serde_json::to_vec(&no_interval).unwrap();
+        let err = parse_topology_snapshot(&no_interval_bytes, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("block_interval_ms"), "unexpected error: {err}");
+        let verified_with_flag = parse_topology_snapshot(&no_interval_bytes, Some(200)).unwrap();
+        assert!(verified_with_flag.graph_verified);
+    }
+
+    #[test]
+    fn parse_labels_graphless_snapshot_unverifiable() {
+        let mut snap = sample_snapshot(3);
+        snap.as_object_mut().unwrap().remove("graph");
+        let report = parse_topology_snapshot(&serde_json::to_vec(&snap).unwrap(), None).unwrap();
+        assert!(!report.graph_verified);
+        assert_eq!(report.graph_verification, GRAPH_UNVERIFIABLE_LABEL);
+
+        let table = format_recommend_schedule_table(&report);
+        assert!(table.contains("unverifiable (snapshot omits graph)"));
+
+        let json_val: serde_json::Value =
+            serde_json::from_str(&format_recommend_schedule_json(&report).unwrap()).unwrap();
+        assert_eq!(json_val["graph_verified"], json!(false));
+        assert_eq!(
+            json_val["graph_verification"],
+            json!("unverifiable (snapshot omits graph)")
+        );
+    }
+
+    #[test]
     fn parse_rejects_disabled_not_ready_malformed_and_tampered_snapshots() {
         let disabled = br#"{"enabled": false}"#;
         assert!(
-            parse_topology_snapshot(disabled)
+            parse_topology_snapshot(disabled, None)
                 .unwrap_err()
                 .to_string()
                 .contains("disabled")
@@ -875,22 +1209,27 @@ mod tests {
 
         let awaiting = br#"{"enabled": true, "status": "awaiting_schedule"}"#;
         assert!(
-            parse_topology_snapshot(awaiting)
+            parse_topology_snapshot(awaiting, None)
                 .unwrap_err()
                 .to_string()
                 .contains("awaiting_schedule")
         );
 
-        assert!(parse_topology_snapshot(b"").is_err());
-        assert!(parse_topology_snapshot(b"{not json").is_err());
-        assert!(parse_topology_snapshot(br#"{"enabled": true}"#).is_err());
+        assert!(parse_topology_snapshot(b"", None).is_err());
+        assert!(parse_topology_snapshot(b"{not json", None).is_err());
+        assert!(parse_topology_snapshot(br#"{"enabled": true}"#, None).is_err());
 
         // Tampering with a single edge RTT inside `graph` must fail digest verification.
         let mut tampered = sample_snapshot(1);
         tampered["graph"]["edges"][0]["rtt_p50_ms"] = json!(999);
-        let err = parse_topology_snapshot(&serde_json::to_vec(&tampered).unwrap())
+        let err = parse_topology_snapshot(&serde_json::to_vec(&tampered).unwrap(), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("digest mismatch"), "unexpected error: {err}");
+
+        // Truncated graph edges must fail cleanly without panicking.
+        let mut truncated = sample_snapshot(1);
+        truncated["graph"]["edges"].as_array_mut().unwrap().pop();
+        assert!(parse_topology_snapshot(&serde_json::to_vec(&truncated).unwrap(), None).is_err());
     }
 }

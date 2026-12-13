@@ -641,10 +641,45 @@ fn build_snapshot_from_fixture(hysteresis_epochs: u16, run_epochs: u16) -> serde
         "enabled": true,
         "epoch": map.epoch_id,
         "schedule_version": map.schedule_version,
+        "block_interval_ms": fixture.block_interval_ms,
         "graph": map,
         "schedule_advisor": rec,
         "reports": 6,
         "reports_valid": 6,
+        "reports_rejected": 0,
+        "queue_drops": 0,
+    })
+}
+
+fn build_insufficient_evidence_snapshot() -> serde_json::Value {
+    let (fixture, schedule, _) = load_and_verify_fixture();
+    let active_ring: Vec<Name> = schedule.producers.iter().map(|p| p.producer_name).collect();
+    let map = TopologyMap::build(
+        fixture.chain_id,
+        fixture.cutoff_epoch,
+        fixture.schedule_version,
+        &active_ring,
+        std::iter::empty(),
+    )
+    .expect("build sparse map");
+    let rec = ScheduleAdvisor::default()
+        .recommend(
+            &map,
+            &active_ring,
+            fixture.block_interval_ms,
+            fixture.epoch_duration_secs,
+        )
+        .expect("recommend on sparse map");
+    assert_eq!(rec.status, AdvisorStatus::InsufficientEvidence);
+    json!({
+        "enabled": true,
+        "epoch": map.epoch_id,
+        "schedule_version": map.schedule_version,
+        "block_interval_ms": fixture.block_interval_ms,
+        "graph": map,
+        "schedule_advisor": rec,
+        "reports": 0,
+        "reports_valid": 0,
         "reports_rejected": 0,
         "queue_drops": 0,
     })
@@ -682,6 +717,7 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     assert!(stdout.contains(expected_digest));
     assert!(stdout.contains("schedule_version:        9"));
     assert!(stdout.contains("status:                  hold_hysteresis"));
+    assert!(stdout.contains("graph_verification:      verified"));
     assert!(stdout.contains("consecutive_epochs:      1"));
     assert!(stdout.contains("4/6 positions changed"));
     assert!(stdout.contains("bp.alpha"));
@@ -718,6 +754,8 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
         serde_json::from_slice(&json_out.stdout).expect("parse --json output");
     assert_eq!(parsed.status, AdvisorStatus::Actionable);
     assert!(parsed.actionable);
+    assert!(parsed.graph_verified);
+    assert_eq!(parsed.graph_verification, "verified");
     assert_eq!(parsed.schedule_version, 9);
     assert_eq!(parsed.consecutive_epochs, 3);
     assert_eq!(parsed.changed_positions.len(), 4);
@@ -729,13 +767,8 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     assert_eq!(parsed.savings.as_ref().unwrap().worst_p95_ms, 30);
     assert_eq!(parsed.savings.as_ref().unwrap().total_cost, 581);
 
-    // 3. InsufficientEvidence snapshot (no candidate ring).
-    let mut insuff_snap = hold_snap;
-    insuff_snap["schedule_advisor"]["status"] = json!("insufficient_evidence");
-    insuff_snap["schedule_advisor"]["candidate_ring"] = json!(null);
-    insuff_snap["schedule_advisor"]["candidate"] = json!(null);
-    insuff_snap["schedule_advisor"]["savings"] = json!(null);
-    insuff_snap["schedule_advisor"]["consecutive_epochs"] = json!(0);
+    // 3. Genuine InsufficientEvidence snapshot (verified against sparse graph, no candidate ring).
+    let insuff_snap = build_insufficient_evidence_snapshot();
     let insuff_path = dir.path().join("insufficient.json");
     std::fs::write(
         &insuff_path,
@@ -755,7 +788,91 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     );
     let insuff_text = String::from_utf8(insuff_out.stdout).unwrap();
     assert!(insuff_text.contains("status:                  insufficient_evidence"));
+    assert!(insuff_text.contains("graph_verification:      verified"));
     assert!(insuff_text.contains("no candidate ring available"));
+
+    // 4. Graph-less snapshot is explicitly labeled unverifiable in both table and --json modes.
+    let mut graphless_snap = action_snap.clone();
+    graphless_snap.as_object_mut().unwrap().remove("graph");
+    let graphless_path = dir.path().join("graphless.json");
+    std::fs::write(
+        &graphless_path,
+        serde_json::to_vec_pretty(&graphless_snap).unwrap(),
+    )
+    .unwrap();
+
+    let graphless_table = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        graphless_path.to_str().unwrap(),
+    ]);
+    assert!(
+        graphless_table.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&graphless_table.stderr)
+    );
+    let graphless_stdout = String::from_utf8(graphless_table.stdout).unwrap();
+    assert!(graphless_stdout.contains("unverifiable (snapshot omits graph)"));
+
+    let graphless_json = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        graphless_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        graphless_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&graphless_json.stderr)
+    );
+    let graphless_report: RecommendScheduleReport =
+        serde_json::from_slice(&graphless_json.stdout).expect("parse graphless --json");
+    assert!(!graphless_report.graph_verified);
+    assert_eq!(
+        graphless_report.graph_verification,
+        "unverifiable (snapshot omits graph)"
+    );
+
+    // 5. Embedded graph without block_interval_ms fails closed until --block-interval-ms is passed.
+    let mut no_interval = action_snap;
+    no_interval
+        .as_object_mut()
+        .unwrap()
+        .remove("block_interval_ms");
+    let no_interval_path = dir.path().join("no_interval.json");
+    std::fs::write(
+        &no_interval_path,
+        serde_json::to_vec_pretty(&no_interval).unwrap(),
+    )
+    .unwrap();
+    let missing_interval = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        no_interval_path.to_str().unwrap(),
+    ]);
+    assert!(!missing_interval.status.success());
+    assert!(String::from_utf8_lossy(&missing_interval.stderr).contains("block_interval_ms"));
+
+    let supplied_interval = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        no_interval_path.to_str().unwrap(),
+        "--block-interval-ms",
+        "200",
+        "--json",
+    ]);
+    assert!(
+        supplied_interval.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&supplied_interval.stderr)
+    );
+    let verified_report: RecommendScheduleReport =
+        serde_json::from_slice(&supplied_interval.stdout).expect("parse --block-interval-ms");
+    assert!(verified_report.graph_verified);
 }
 
 #[test]
@@ -819,6 +936,58 @@ fn cli_recommend_schedule_rejects_malformed_missing_tampered_oversized_and_bad_s
     ]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("digest mismatch"));
+
+    // Tampered candidate_ring with intact graph and valid topology_digest must be rejected
+    let mut forged_ring = build_snapshot_from_fixture(3, 3);
+    forged_ring["schedule_advisor"]["candidate_ring"] = json!([
+        "bp.alpha",
+        "bp.bravo",
+        "bp.charlie",
+        "bp.echo",
+        "bp.delta",
+        "bp.foxtrot"
+    ]);
+    let forged_ring_path = dir.path().join("forged_ring.json");
+    std::fs::write(
+        &forged_ring_path,
+        serde_json::to_vec_pretty(&forged_ring).unwrap(),
+    )
+    .unwrap();
+    let out = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        forged_ring_path.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("candidate_ring does not match deterministic solver output"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Fake savings with intact graph, digest, and candidate_ring must be rejected
+    let mut fake_savings = build_snapshot_from_fixture(3, 3);
+    fake_savings["schedule_advisor"]["savings"]["total_rtt_ms"] = json!(999);
+    let fake_savings_path = dir.path().join("fake_savings.json");
+    std::fs::write(
+        &fake_savings_path,
+        serde_json::to_vec_pretty(&fake_savings).unwrap(),
+    )
+    .unwrap();
+    let out = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        fake_savings_path.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("savings do not match"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Oversized input file (> 4 MiB)
     let huge = dir.path().join("huge.json");
