@@ -27,7 +27,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 "context free actions are not currently allowed in generated transactions",
             ));
         }
-        validate_referenced_accounts(self.state, &trx, false, self.block_num)
+        validate_referenced_accounts(self.state, &trx, false, self.tx.block_num)
             .map_err(execution_error)?;
         self.prepare_deferred_header(sender_id, &mut trx)?;
 
@@ -38,22 +38,24 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             .map_err(state_err)?
             .ok_or_else(|| execution_error("global_property_object missing"))?
             .configuration;
-        let net_usage = self
-            .deferred_net_usage
+        let current_deferred_net = self.action_ctx("send_deferred")?.deferred_net_usage;
+        let net_usage = current_deferred_net
             .checked_add(u64::from(cfg.base_per_transaction_net_usage) + TRANSACTION_ID_NET_USAGE)
             .ok_or_else(|| execution_error("deferred transaction NET usage overflow"))?;
         // Spring apply_context.cpp:470-474 charges before payer/authority checks
         // or modifying the generated transaction, even if it would be replaced.
-        if net_usage > self.remaining_net {
-            self.rejected_deferred_net_usage = Some(net_usage);
+        if net_usage > self.tx.remaining_net {
+            self.action_ctx_mut("send_deferred")?
+                .rejected_deferred_net_usage = Some(net_usage);
             return Err(execution_error("send_deferred exceeds remaining NET"));
         }
         let delay_us = i64::from(trx.header.delay_sec.0) * 1_000_000;
-        if !self.privileged {
+        if !self.frame.privileged {
             self.authorize_deferred(payer, &trx.actions, delay_us)?;
         }
 
         let delay_until = self
+            .tx
             .pending_block_time_us
             .checked_add(delay_us)
             .ok_or_else(|| execution_error("deferred transaction delay overflow"))?;
@@ -63,16 +65,16 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         let packed_trx = trx.to_fc_bytes().map_err(execution_error)?;
         let row = GeneratedTransactionRow {
             trx_id: antelope_crypto::sha256(&packed_trx).0,
-            sender: self.receiver.as_u64(),
+            sender: self.frame.receiver.as_u64(),
             sender_id,
             payer: payer.as_u64(),
-            published: self.pending_block_time_us,
+            published: self.tx.pending_block_time_us,
             delay_until,
             expiration,
             packed_trx,
         };
         self.store_deferred(row, replace_existing)?;
-        self.deferred_net_usage = net_usage;
+        self.action_ctx_mut("send_deferred")?.deferred_net_usage = net_usage;
         Ok(())
     }
 
@@ -82,10 +84,11 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         trx: &mut Transaction,
     ) -> Result<(), HostError> {
         if !self
+            .tx
             .features
             .is_activated(ProtocolFeature::NoDuplicateDeferredId)
         {
-            let head_slot = self.block_num.wrapping_sub(1) as u16;
+            let head_slot = self.tx.block_num.wrapping_sub(1) as u16;
             let head = self
                 .state
                 .get_block_summary(head_slot)
@@ -93,22 +96,22 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 .ok_or_else(|| execution_error("missing head block summary for send_deferred"))?;
             trx.header.set_reference_block(&Checksum256(head.block_id));
             trx.header.expiration =
-                u32::try_from(self.pending_block_time_us.saturating_add(999_999) / 1_000_000)
+                u32::try_from(self.tx.pending_block_time_us.saturating_add(999_999) / 1_000_000)
                     .map_err(|_| execution_error("deferred transaction expiration out of range"))?;
             return Ok(());
         }
 
         // FC_REFLECT(deferred_transaction_generation_context, (sender_trx_id)(sender_id)(sender)).
-        let parent_id = match self.enclosing_transaction_id {
+        let parent_id = match self.tx.enclosing_transaction_id {
             Some(id) => id,
-            None => self.trx.id().map_err(execution_error)?,
+            None => self.tx.trx.id().map_err(execution_error)?,
         };
         match trx.transaction_extensions.as_slice() {
             [] => {
                 let mut context = FcWriter::with_capacity(56);
                 context.write_raw(parent_id.as_bytes());
                 context.write_raw(&sender_id.to_le_bytes());
-                context.write_u64(self.receiver.as_u64());
+                context.write_u64(self.frame.receiver.as_u64());
                 trx.transaction_extensions.push(Extension {
                     kind: 0,
                     data: context.into_bytes(),
@@ -122,7 +125,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 let actual_id = u128::fc_decode(&mut reader).map_err(execution_error)?;
                 let actual_sender = Name::fc_decode(&mut reader).map_err(execution_error)?;
                 if (actual_parent, actual_id, actual_sender)
-                    != (parent_id, sender_id, self.receiver)
+                    != (parent_id, sender_id, self.frame.receiver)
                 {
                     return Err(execution_error(
                         "mismatching deferred transaction generation context",
@@ -143,9 +146,13 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         actions: &[Action],
         delay_us: i64,
     ) -> Result<(), HostError> {
-        if payer != self.receiver {
-            let restricted = self.features.is_activated(ProtocolFeature::RamRestrictions);
-            if self.receiver != self.act.account && (restricted || self.is_speculative_block) {
+        if payer != self.frame.receiver {
+            let restricted = self
+                .tx
+                .features
+                .is_activated(ProtocolFeature::RamRestrictions);
+            let act_account = self.action_ctx("send_deferred")?.act.account;
+            if self.frame.receiver != act_account && (restricted || self.tx.is_speculative_block) {
                 return Err(execution_error(
                     "cannot bill deferred transaction RAM to another account in notify context",
                 ));
@@ -163,27 +170,29 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
 
         // Pre-RESTRICT_ACTION_TO_SELF the authority failure was subjective for
         // an all-self transaction. Historical blocks still replay under that rule.
-        if !self.is_speculative_block
+        if !self.tx.is_speculative_block
             && !self
+                .tx
                 .features
                 .is_activated(ProtocolFeature::RestrictActionToSelf)
-            && actions.iter().all(|a| a.account == self.receiver)
+            && actions.iter().all(|a| a.account == self.frame.receiver)
         {
             return Ok(());
         }
         let code = PermissionLevel {
-            actor: self.receiver,
+            actor: self.frame.receiver,
             permission: well_known_name("eosio.code"),
         };
         let cfg = AuthCheckConfig {
-            max_authority_depth: self.max_authority_depth,
-            max_transaction_delay_sec: self.max_transaction_delay_sec,
+            max_authority_depth: self.tx.max_authority_depth,
+            max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: delay_us,
             allow_unused_keys: false,
             fix_linkauth_restriction_activated: self
+                .tx
                 .features
                 .is_activated(ProtocolFeature::FixLinkauthRestriction),
-            block_num: self.block_num,
+            block_num: self.tx.block_num,
         };
         check_actions_authorization(
             &StatePermissionLookup(self.state),
@@ -213,10 +222,14 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 ));
             }
             let refund = generated_trx_billable_size(old.packed_trx.len());
-            if self.features.is_activated(ProtocolFeature::ReplaceDeferred) {
+            if self
+                .tx
+                .features
+                .is_activated(ProtocolFeature::ReplaceDeferred)
+            {
                 deltas.push(old.payer, -(refund as i64));
             } else {
-                if self.is_speculative_block {
+                if self.tx.is_speculative_block {
                     return Err(execution_error(
                         "replacing a deferred transaction is temporarily disabled",
                     ));
@@ -393,7 +406,7 @@ mod tests {
 
     fn scheduled(h: &ApplyHostBackend<'_, MemBackend>) -> GeneratedTransactionRow {
         h.state
-            .get_generated_transaction_by_sender_id(h.receiver.as_u64(), SENDER_ID)
+            .get_generated_transaction_by_sender_id(h.frame.receiver.as_u64(), SENDER_ID)
             .unwrap()
             .unwrap()
     }
@@ -404,7 +417,7 @@ mod tests {
         let set = features(&[ReplaceDeferred, NoDuplicateDeferredId, RestrictActionToSelf]);
         let parent = transaction();
         let mut h = host(&mut state, &set, &parent);
-        let payer = h.receiver;
+        let payer = h.frame.receiver;
         h.send_deferred(SENDER_ID, payer, &parent.to_fc_bytes().unwrap(), false)
             .unwrap();
         let original = scheduled(&h);
@@ -427,7 +440,7 @@ mod tests {
         let parent = transaction();
         let bytes = parent.to_fc_bytes().unwrap();
         let mut h = host(&mut state, &set, &parent).with_remaining_net(92);
-        h.send_deferred(SENDER_ID, h.receiver, &bytes, false)
+        h.send_deferred(SENDER_ID, h.frame.receiver, &bytes, false)
             .unwrap();
         let original = scheduled(&h);
 
@@ -453,7 +466,7 @@ mod tests {
         let parent = transaction();
         let mut h =
             host(&mut state, &set, &parent).with_enclosing_transaction_id(Checksum256([9; 32]));
-        let alice = h.receiver;
+        let alice = h.frame.receiver;
         let mut trx = transaction();
         h.send_deferred(SENDER_ID, alice, &trx.to_fc_bytes().unwrap(), false)
             .unwrap();
@@ -519,7 +532,7 @@ mod tests {
         let set = FeatureSet::empty();
         let parent = transaction();
         let mut h = host(&mut state, &set, &parent);
-        let alice = h.receiver;
+        let alice = h.frame.receiver;
         let mut trx = transaction();
         let bytes = trx.to_fc_bytes().unwrap();
         h.send_deferred(SENDER_ID, alice, &bytes, false).unwrap();
@@ -537,9 +550,9 @@ mod tests {
         );
         assert!(h.send_deferred(SENDER_ID + 1, alice, &bytes, true).is_err());
         assert!(h.send_deferred(SENDER_ID, alice, &bytes, false).is_err());
-        h.is_speculative_block = true;
+        h.tx.is_speculative_block = true;
         assert!(h.send_deferred(SENDER_ID, alice, &bytes, true).is_err());
-        h.is_speculative_block = false;
+        h.tx.is_speculative_block = false;
         assert_eq!(scheduled(&h), first);
         let mut correction = 0;
         for value in [1, 2] {
@@ -579,7 +592,7 @@ mod tests {
         let mut parent = transaction();
         parent.actions[0].authorization[0].actor = bob;
         let mut h = host(&mut state, &set, &parent);
-        let alice = h.receiver;
+        let alice = h.frame.receiver;
         let mut trx = transaction();
         h.send_deferred(SENDER_ID, bob, &trx.to_fc_bytes().unwrap(), false)
             .unwrap();
@@ -597,9 +610,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        h.receiver = bob;
+        h.frame.receiver = bob;
         assert!(!h.cancel_deferred(SENDER_ID).unwrap());
-        h.receiver = alice;
+        h.frame.receiver = alice;
         assert!(h.cancel_deferred(SENDER_ID).unwrap());
         assert!(!h.cancel_deferred(SENDER_ID).unwrap());
         assert!(
@@ -659,7 +672,7 @@ mod tests {
             };
             let mut h = host(&mut state, &set, &parent).with_speculative_block(speculative);
             assert_eq!(
-                h.send_deferred(SENDER_ID, h.receiver, &bytes, false)
+                h.send_deferred(SENDER_ID, h.frame.receiver, &bytes, false)
                     .is_ok(),
                 accepted
             );
@@ -669,12 +682,22 @@ mod tests {
         let mut h = host(&mut state, &set, &parent);
         trx.actions[0].account = well_known_name("bob");
         assert!(
-            h.send_deferred(SENDER_ID, h.receiver, &trx.to_fc_bytes().unwrap(), false)
-                .is_err()
+            h.send_deferred(
+                SENDER_ID,
+                h.frame.receiver,
+                &trx.to_fc_bytes().unwrap(),
+                false
+            )
+            .is_err()
         );
         trx.header.delay_sec = VarUint32(2);
-        h.send_deferred(SENDER_ID, h.receiver, &trx.to_fc_bytes().unwrap(), false)
-            .unwrap();
+        h.send_deferred(
+            SENDER_ID,
+            h.frame.receiver,
+            &trx.to_fc_bytes().unwrap(),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -696,13 +719,13 @@ mod tests {
         let legacy = FeatureSet::empty();
         let mut h = host(&mut state, &legacy, &parent).with_speculative_block(true);
         assert!(h.send_deferred(SENDER_ID, bob, &bytes, false).is_err());
-        h.is_speculative_block = false;
+        h.tx.is_speculative_block = false;
         h.send_deferred(SENDER_ID, bob, &bytes, false).unwrap();
         assert!(h.cancel_deferred(SENDER_ID).unwrap());
 
         let mut h = host(&mut state, &restricted, &parent);
         assert!(h.send_deferred(SENDER_ID, bob, &bytes, false).is_err());
-        h.privileged = true;
+        h.frame.privileged = true;
         let mut bad = trx.clone();
         bad.context_free_actions.push(trx.actions[0].clone());
         bad.context_free_actions[0].authorization.clear();
@@ -733,8 +756,8 @@ mod tests {
         let bytes = parent.to_fc_bytes().unwrap();
         let active = features(&[Savanna]);
         let mut h = host(&mut state, &active, &parent);
-        let alice = h.receiver;
-        h.read_only = true;
+        let alice = h.frame.receiver;
+        h.frame.read_only = true;
         assert!(matches!(
             h.send_deferred(SENDER_ID, alice, &bytes, false),
             Err(HostError::ReadOnlyViolation { .. })
@@ -743,13 +766,13 @@ mod tests {
             h.cancel_deferred(SENDER_ID),
             Err(HostError::ReadOnlyViolation { .. })
         ));
-        h.read_only = false;
+        h.frame.read_only = false;
         h.send_deferred(SENDER_ID, alice, &bytes, false).unwrap();
         let original = scheduled(&h);
 
         let disabled = features(&[DisableDeferredTrxsStage1]);
         let mut h = host(&mut state, &disabled, &parent);
-        h.read_only = true;
+        h.frame.read_only = true;
         assert!(h.send_deferred(SENDER_ID, alice, &[], true).is_err());
         h.send_deferred(SENDER_ID, alice, &bytes, true).unwrap();
         assert!(!h.cancel_deferred(SENDER_ID).unwrap());

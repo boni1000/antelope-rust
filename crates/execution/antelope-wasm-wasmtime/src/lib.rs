@@ -29,6 +29,7 @@ mod softfloat_host;
 mod stack_probe;
 mod tiered;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
@@ -99,6 +100,35 @@ pub const CRANELIFT_ENGINE_ID: &str = "wasmtime-cranelift-oop-51+";
 pub const TIERED_ENGINE_ID: &str = "wasmtime-tiered-51+";
 
 const MAX_CACHED_INSTANCES_PER_MODULE: usize = 4;
+
+thread_local! {
+    /// Active nesting depth of `WasmtimeEngine::execute` on the current thread (`0` = top-level
+    /// action frame, `> 0` = nested frame invoked from inside a host call).
+    static WASMTIME_EXEC_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct ExecDepthGuard {
+    depth: u32,
+}
+
+impl ExecDepthGuard {
+    #[inline]
+    fn enter() -> Self {
+        let depth = WASMTIME_EXEC_DEPTH.with(|d| {
+            let cur = d.get();
+            d.set(cur.saturating_add(1));
+            cur
+        });
+        Self { depth }
+    }
+}
+
+impl Drop for ExecDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        WASMTIME_EXEC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 /// Configuration errors raised when a [`WasmtimeEngineConfig`] violates a required
 /// Wasmtime/Winch safety or determinism invariant.
@@ -1114,6 +1144,8 @@ pub struct WasmtimeEngine {
     cache_dir: Option<PathBuf>,
     strict_thread_stack_check: bool,
     stack_fallback_count: Arc<AtomicU64>,
+    pool_fallback_count: Arc<AtomicU64>,
+    last_pool_fallback_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for WasmtimeEngine {
@@ -1227,6 +1259,8 @@ impl WasmtimeEngine {
             cache_dir: None,
             strict_thread_stack_check: false,
             stack_fallback_count: Arc::new(AtomicU64::new(0)),
+            pool_fallback_count: Arc::new(AtomicU64::new(0)),
+            last_pool_fallback_reason: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1296,6 +1330,24 @@ impl WasmtimeEngine {
     #[must_use]
     pub fn stack_fallback_count(&self) -> u64 {
         self.stack_fallback_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of nested `execute()` invocations (`depth > 0`) routed to
+    /// a fresh heap-backed `wasmi` fallback instance because all Wasmtime pooling allocator slots
+    /// were actively held by outer execution frames (sync_call invariant B6).
+    #[must_use]
+    pub fn pool_fallback_count(&self) -> u64 {
+        self.pool_fallback_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the diagnostic reason recorded for the most recent nested pool-exhaustion
+    /// fallback, if any.
+    #[must_use]
+    pub fn last_pool_fallback_reason(&self) -> Option<String> {
+        self.last_pool_fallback_reason
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// Verifies that the calling OS thread currently has enough remaining stack space for
@@ -1801,6 +1853,7 @@ impl WasmEngine for WasmtimeEngine {
         invocation: &ApplyInvocation,
         host: &mut dyn HostContext,
     ) -> Result<ExecutionOutcome, EngineError> {
+        let exec_depth = ExecDepthGuard::enter();
         if let Err(trap) = host.check_deadline() {
             return Ok(ExecutionOutcome::Trapped(trap));
         }
@@ -1901,14 +1954,41 @@ impl WasmEngine for WasmtimeEngine {
                         InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
                         InstantiateOutcome::PoolExhausted(reason) => {
                             // Evict idle cached instances from other modules sharing this
-                            // engine's pooling allocator and retry before reporting error.
+                            // engine's pooling allocator and retry first.
                             if attempt < max_evict_attempts
                                 && active.pool_registry.evict_up_to(4) > 0
                             {
                                 attempt += 1;
                                 continue;
                             }
-                            return Err(EngineError::InstantiationFailed { reason });
+                            // Preserve exact `main` behavior on top-level (`depth == 0`) execution:
+                            // pool exhaustion at frame 0 remains an `InstantiationFailed` error.
+                            if exec_depth.depth == 0 {
+                                return Err(EngineError::InstantiationFailed { reason });
+                            }
+                            // In Lockstep mode, never silently fall back to `wasmi` and count it
+                            // as a verified compiled-vs-interpreter match.
+                            if crate::lockstep::in_lockstep() {
+                                return Err(EngineError::LockstepDivergence {
+                                    primary: "wasmi".to_owned(),
+                                    secondary: self.engine_id().to_owned(),
+                                    detail: format!(
+                                        "nested lockstep frame (depth={}) hit pooling allocator exhaustion ({reason}); refusing to count wasmi fallback as compiled verification",
+                                        exec_depth.depth
+                                    ),
+                                });
+                            }
+                            // All pool slots are actively held by outer frames (e.g. deep nested
+                            // frames on a lean Winch pool). Fall back deterministically to a fresh
+                            // heap-backed `wasmi` instance rather than failing the transaction (B6).
+                            self.pool_fallback_count.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut slot) = self.last_pool_fallback_reason.lock() {
+                                *slot =
+                                    Some(format!("nested depth {}: {reason}", exec_depth.depth));
+                            }
+                            let wasmi_mod =
+                                module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
+                            return self.wasmi_fallback.execute(wasmi_mod, invocation, host);
                         }
                     }
                 }
@@ -4219,5 +4299,170 @@ mod tests {
             0,
             "failed promotion must not be orphaned in pending_winch_promotions"
         );
+    }
+
+    #[test]
+    fn nested_execution_pool_exhaustion_falls_back_cleanly_to_depth_16() {
+        // Run on an adequately sized execution thread so frames 0..4 enter Winch natively
+        // (occupying all 4 `LEAN_WINCH_POOL_SLOTS`) and frame 5+ hits `PoolExhausted`,
+        // verifying deterministic fallback to `wasmi_fallback` (B6) + isolated memory (B2).
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let stack_bytes = WinchConfig::required_os_thread_stack_bytes(&cfg).max(16 * 1024 * 1024);
+        let handle = std::thread::Builder::new()
+            .name("nested-pool-exhaustion-test".to_owned())
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let engine = WasmtimeEngine::tiered(&cfg)
+                    .expect("tiered engine")
+                    .with_compiler_bin(PathBuf::from("nonexistent-cranelift-compiler-bin-for-test"));
+                assert_eq!(engine.winch_pooling.total_slots, LEAN_WINCH_POOL_SLOTS);
+
+                let mut module = EncModule::new();
+                let mut types = TypeSection::new();
+                types.ty().function([EncValType::I64], []); // 0: env.printi
+                types
+                    .ty()
+                    .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+                module.section(&types);
+
+                let mut imports = ImportSection::new();
+                imports.import("env", "printi", EntityType::Function(0));
+                module.section(&imports);
+
+                let mut funcs = FunctionSection::new();
+                funcs.function(1);
+                module.section(&funcs);
+
+                let mut mems = MemorySection::new();
+                mems.memory(MemoryType {
+                    minimum: 1,
+                    maximum: Some(4),
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                });
+                module.section(&mems);
+
+                let mut exports = ExportSection::new();
+                exports.export("memory", ExportKind::Memory, 0);
+                exports.export("apply", ExportKind::Func, 1);
+                module.section(&exports);
+
+                let mut code = CodeSection::new();
+                let mut func = Function::new([]);
+                // mem[0] = $a (depth)
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+                // env.printi($a) -> host nests to depth 16
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::Call(0));
+                // if mem[0] != $a { unreachable }
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::I64Load(mem_arg(0, 3)));
+                func.instruction(&Instruction::LocalGet(2));
+                func.instruction(&Instruction::I64Ne);
+                func.instruction(&Instruction::If(BlockType::Empty));
+                func.instruction(&Instruction::Unreachable);
+                func.instruction(&Instruction::End);
+                func.instruction(&Instruction::End);
+                code.function(&func);
+                module.section(&code);
+                let wasm = module.finish();
+                let rewritten = antelope_wasm_frontend::WasmFrontend::for_in_module_softfloat()
+                    .validate_and_rewrite(
+                        antelope_crypto::sha256(&wasm),
+                        &wasm,
+                        antelope_wasm_frontend::ValidationMode::Apply,
+                        &cfg,
+                        &["printi"],
+                    )
+                    .expect("rewrite");
+                let prepared = engine.prepare(&rewritten).expect("prepare");
+
+                struct NestedDepthHost<'a> {
+                    engine: &'a WasmtimeEngine,
+                    module: &'a WasmtimePreparedModule,
+                    max_depth: u64,
+                    visited: Vec<u64>,
+                    cfg: WasmConfig,
+                }
+
+                impl HostContext for NestedDepthHost<'_> {
+                    fn receiver(&self) -> Name {
+                        Name::EMPTY
+                    }
+
+                    fn check_deadline(&self) -> Result<(), TrapKind> {
+                        Ok(())
+                    }
+
+                    fn call_host(
+                        &mut self,
+                        symbol: &str,
+                        args: &[u64],
+                        _linear_memory: &mut [u8],
+                    ) -> Result<Option<u64>, TrapKind> {
+                        assert_eq!(symbol, "printi");
+                        let depth = args[0];
+                        self.visited.push(depth);
+                        if depth < self.max_depth {
+                            let next_inv = ApplyInvocation {
+                                receiver: Name::EMPTY,
+                                code: Name::EMPTY,
+                                action: Name::from_raw(depth + 1),
+                                max_pages: self.cfg.max_pages,
+                                max_call_depth: self.cfg.max_call_depth,
+                                deadline_us: 5_000_000,
+                            };
+                            let outcome = self
+                                .engine
+                                .execute(self.module, &next_inv, self)
+                                .expect("nested execute must not fail on pool exhaustion");
+                            assert_eq!(outcome, ExecutionOutcome::Completed);
+                        }
+                        Ok(None)
+                    }
+                }
+
+                let mut host = NestedDepthHost {
+                    engine: &engine,
+                    module: &prepared,
+                    max_depth: 16,
+                    visited: Vec::new(),
+                    cfg,
+                };
+                let inv = ApplyInvocation {
+                    receiver: Name::EMPTY,
+                    code: Name::EMPTY,
+                    action: Name::from_raw(0),
+                    max_pages: cfg.max_pages,
+                    max_call_depth: cfg.max_call_depth,
+                    deadline_us: 5_000_000,
+                };
+                let outcome = engine
+                    .execute(&prepared, &inv, &mut host)
+                    .expect("root execute");
+                assert_eq!(outcome, ExecutionOutcome::Completed);
+                assert_eq!(host.visited, (0..=16).collect::<Vec<u64>>());
+                assert_eq!(
+                    engine.stack_fallback_count(),
+                    0,
+                    "32 MiB/16 MiB execution thread must not trigger stack fallback"
+                );
+                assert_eq!(
+                    engine.pool_fallback_count(),
+                    (17 - LEAN_WINCH_POOL_SLOTS) as u64,
+                    "frames 0..4 occupy the 4 lean Winch pool slots; frames 4..=16 (13 frames) must hit nested pool fallback"
+                );
+                assert!(
+                    engine
+                        .last_pool_fallback_reason()
+                        .is_some_and(|r| r.contains("nested depth")),
+                    "pool fallback reason must be recorded"
+                );
+            })
+            .expect("spawn test thread");
+        handle.join().expect("nested pool exhaustion test thread");
     }
 }
