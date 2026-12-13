@@ -47,12 +47,14 @@ Use the left and right arrow keys while focused on a tab. On narrow screens, use
 
 Speaks standard JSON-RPC 2.0 MCP (`2024-11-05`) over stdio. When `--ui-listen <ADDR>` is supplied, the MCP server and the Mission-Control WebUI share the exact same live sandbox runtime and stream every agent tool call over SSE (`/api/stream`) in real time.
 
+Each transaction may run for 150 ms of wall-clock time before the sandbox refuses it. Set another limit, from 1 to 30000 ms, with `--max-transaction-time-ms` on `serve` or `mcp`, with `ANTELOPE_PLAYGROUND_MAX_TRANSACTION_TIME_MS`, or with `sandbox_reset`. A slow call can pass on one run and be refused on another when the machine is busy. When you compare two contracts call by call, raise the limit so that host load cannot refuse a call on one side only.
+
 ### MCP Tools (`18`)
 
 | Tool | Purpose |
 | --- | --- |
 | `playground_status` | Returns sandbox head/engine/accounts/contracts, installed compiler capabilities, and pending proposal counts. |
-| `sandbox_reset` | Clears contracts, snapshots and table data and returns to genesis (`winch`, `wasmi`, or `lockstep`). |
+| `sandbox_reset` | Clears contracts, snapshots and table data and returns to genesis (`winch`, `wasmi`, or `lockstep`). It can also change the block interval and `max_transaction_time_ms`. |
 | `sandbox_fork_account` | Lazily forks a live account (permissions, WASM, ABI, and multi-index tables) from any Antelope RPC URL. |
 | `account_create` | Creates a funded sandbox account with a deterministic `K1` dev key in the sandbox keyring. |
 | `contract_templates` | Lists or fetches built-in starter templates (`counter_rs`, `vault_audit_rs`, `hello_wat`) with source, ABI, and invariants. |

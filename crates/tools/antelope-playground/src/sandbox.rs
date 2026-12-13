@@ -52,16 +52,39 @@ const GENESIS_BLOCK_NUM: u32 = 100;
 /// Default initial RAM quota in bytes allocated to pre-funded test accounts (10 MiB).
 pub const DEFAULT_ACCOUNT_RAM_BYTES: i64 = 10 * 1024 * 1024;
 
-/// Per-transaction execution CPU budget enforced inside [`PlaygroundSandbox`] (`150 ms`),
-/// matching the sandbox genesis [`ChainConfig::max_transaction_cpu_usage`] rather than the
-/// mainnet `30 ms` speculative producer cap so debug-mode CI runners never spuriously trap
+/// Default per-transaction execution time limit in milliseconds (`150 ms`), above the mainnet
+/// `30 ms` speculative producer cap so debug-mode CI runners never spuriously trap
 /// cryptographic smart-contract actions (e.g. `mpc.signer::respond`).
-const PLAYGROUND_MAX_TRANSACTION_CPU_US: u64 = 150_000;
+pub const DEFAULT_MAX_TRANSACTION_TIME_MS: u64 = 150;
 
-fn configure_playground_controller(controller: &mut SavannaChainController<MemBackend>) {
+/// Accepted values of [`SandboxConfig::max_transaction_time_ms`]: from 1 ms up to the
+/// controller's 30 s validation deadline, which bounds every transaction anyway.
+pub const MAX_TRANSACTION_TIME_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=30_000;
+
+/// Block CPU limit (`max_block_cpu_usage`) while the transaction limit stays at or below 150 ms.
+const BASE_MAX_BLOCK_CPU_US: u64 = 200_000;
+
+/// Room kept between a raised transaction limit and the block CPU limit, so one transaction is
+/// never cut short by the block budget instead of its own limit.
+const BLOCK_CPU_HEADROOM_US: u64 = 50_000;
+
+const fn default_max_transaction_time_ms() -> u64 {
+    DEFAULT_MAX_TRANSACTION_TIME_MS
+}
+
+/// Block CPU limit that goes with a per-transaction limit of `max_transaction_time_us`.
+fn max_block_cpu_us(max_transaction_time_us: u64) -> u64 {
+    BASE_MAX_BLOCK_CPU_US.max(max_transaction_time_us.saturating_add(BLOCK_CPU_HEADROOM_US))
+}
+
+fn configure_playground_controller(
+    controller: &mut SavannaChainController<MemBackend>,
+    config: &SandboxConfig,
+) {
+    let max_time_us = config.max_transaction_time_us();
     controller.set_contracts_console(true);
-    controller.set_max_transaction_time_us(PLAYGROUND_MAX_TRANSACTION_CPU_US);
-    controller.set_read_only_max_transaction_time_us(PLAYGROUND_MAX_TRANSACTION_CPU_US);
+    controller.set_max_transaction_time_us(max_time_us);
+    controller.set_read_only_max_transaction_time_us(max_time_us);
 }
 
 /// Default pre-funded sandbox account names created at genesis.
@@ -78,6 +101,13 @@ pub struct SandboxConfig {
     pub execution_tier: ExecutionTier,
     /// Default RAM quota in bytes for pre-funded non-system test accounts (`-1` = unlimited).
     pub default_ram_bytes: i64,
+    /// Per-transaction execution time limit in milliseconds (default
+    /// [`DEFAULT_MAX_TRANSACTION_TIME_MS`], within [`MAX_TRANSACTION_TIME_MS_RANGE`]). It is the
+    /// controller's wall-clock deadline and the genesis `max_transaction_cpu_usage`; the block CPU
+    /// limit grows with it. Because it is wall-clock time, two sandboxes running the same calls
+    /// can disagree on a slow call under host load: raise it for side-by-side comparisons.
+    #[serde(default = "default_max_transaction_time_ms")]
+    pub max_transaction_time_ms: u64,
 }
 
 impl Default for SandboxConfig {
@@ -87,7 +117,29 @@ impl Default for SandboxConfig {
             block_interval_ms: 500,
             execution_tier: ExecutionTier::Winch,
             default_ram_bytes: DEFAULT_ACCOUNT_RAM_BYTES,
+            max_transaction_time_ms: DEFAULT_MAX_TRANSACTION_TIME_MS,
         }
+    }
+}
+
+impl SandboxConfig {
+    /// The per-transaction execution time limit in microseconds.
+    #[must_use]
+    pub const fn max_transaction_time_us(&self) -> u64 {
+        self.max_transaction_time_ms.saturating_mul(1_000)
+    }
+
+    /// Checks the settings that have a fixed range.
+    pub fn validate(&self) -> Result<()> {
+        if !MAX_TRANSACTION_TIME_MS_RANGE.contains(&self.max_transaction_time_ms) {
+            bail!(
+                "max_transaction_time_ms must be between {} and {} (got {})",
+                MAX_TRANSACTION_TIME_MS_RANGE.start(),
+                MAX_TRANSACTION_TIME_MS_RANGE.end(),
+                self.max_transaction_time_ms
+            );
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +190,9 @@ pub struct SandboxStatus {
     pub head_block_time_iso: String,
     pub block_interval_ms: u64,
     pub engine: String,
+    /// Per-transaction execution time limit in milliseconds ([`SandboxConfig::max_transaction_time_ms`]).
+    #[serde(default = "default_max_transaction_time_ms")]
+    pub max_transaction_time_ms: u64,
     pub accounts: Vec<AccountSummary>,
     pub deployed_contracts: Vec<DeployedContractSummary>,
     pub snapshot_count: usize,
@@ -750,6 +805,7 @@ impl PlaygroundSandbox {
             head_block_time_iso: format_time_point_us(head_time_us),
             block_interval_ms: self.spec.timing.block_interval_ms,
             engine: self.controller.execution_tier().as_str().to_owned(),
+            max_transaction_time_ms: self.config.max_transaction_time_ms,
             accounts,
             deployed_contracts,
             snapshot_count: self.snapshots.len(),
@@ -1374,7 +1430,7 @@ impl PlaygroundSandbox {
             new_state,
             self.config.execution_tier,
         )?;
-        configure_playground_controller(&mut new_ctrl);
+        configure_playground_controller(&mut new_ctrl, &self.config);
 
         self.controller = new_ctrl;
         self.keys = snap.keys;
@@ -1933,7 +1989,7 @@ impl PlaygroundSandbox {
             shadow_state,
             ExecutionTier::Lockstep,
         )?;
-        configure_playground_controller(&mut shadow);
+        configure_playground_controller(&mut shadow, &self.config);
 
         let shadow_out: DetailedBlockOutcome = shadow
             .apply_block_detailed(&primary.raw_signed_block)
@@ -1967,7 +2023,7 @@ impl PlaygroundSandbox {
             shadow_state,
             ExecutionTier::Lockstep,
         )?;
-        configure_playground_controller(&mut shadow);
+        configure_playground_controller(&mut shadow, &self.config);
 
         match shadow.push_transaction_speculative(packed, false) {
             Ok(_) => bail!(
@@ -2366,7 +2422,7 @@ impl PlaygroundSandbox {
             new_state,
             self.config.execution_tier,
         )?;
-        configure_playground_controller(&mut new_ctrl);
+        configure_playground_controller(&mut new_ctrl, &self.config);
 
         self.controller = new_ctrl;
         self.mutation_epoch = self.mutation_epoch.saturating_add(1);
@@ -2470,7 +2526,14 @@ struct GenesisBoot {
 }
 
 fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
+    config.validate()?;
     let timing = timing_for_interval(config.block_interval_ms)?;
+    let max_transaction_cpu_us = config.max_transaction_time_us();
+    let max_block_cpu = max_block_cpu_us(max_transaction_cpu_us);
+    let max_transaction_cpu_usage = u32::try_from(max_transaction_cpu_us)
+        .context("max_transaction_time_ms does not fit the chain's CPU limit")?;
+    let max_block_cpu_usage = u32::try_from(max_block_cpu)
+        .context("max_transaction_time_ms does not fit the chain's block CPU limit")?;
     let chain_id = sha256(
         format!(
             "antelope-playground:genesis:{}:{}",
@@ -2599,9 +2662,9 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
                 net_usage_leeway: 500,
                 context_free_discount_net_usage_num: 20,
                 context_free_discount_net_usage_den: 100,
-                max_block_cpu_usage: 200_000,
+                max_block_cpu_usage,
                 target_block_cpu_usage_pct: 1_000,
-                max_transaction_cpu_usage: PLAYGROUND_MAX_TRANSACTION_CPU_US as u32,
+                max_transaction_cpu_usage,
                 min_transaction_cpu_usage: 100,
                 max_transaction_lifetime: 3_600,
                 deferred_trx_expiration_window: 600,
@@ -2631,8 +2694,9 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
         blk.put_protocol_state(&ProtocolStateRow::default())?;
         blk.put_resource_limits_config(&ResourceLimitsConfigRow {
             cpu_limit_parameters: ElasticLimitParameters {
-                target: 20_000,
-                max: 200_000,
+                // `target_block_cpu_usage_pct` of 10% of the block limit.
+                target: max_block_cpu / 10,
+                max: max_block_cpu,
                 periods: 120,
                 max_multiplier: 1_000,
                 contract_rate: Ratio {
@@ -2662,7 +2726,7 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
             account_net_usage_average_window: 172_800,
         })?;
         blk.put_resource_limits_state(&ResourceLimitsStateRow {
-            virtual_cpu_limit: 200_000,
+            virtual_cpu_limit: max_block_cpu,
             virtual_net_limit: 1_048_576,
             ..ResourceLimitsStateRow::default()
         })?;
@@ -2690,7 +2754,7 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
         state,
         config.execution_tier,
     )?;
-    configure_playground_controller(&mut controller);
+    configure_playground_controller(&mut controller, config);
 
     Ok(GenesisBoot {
         spec,

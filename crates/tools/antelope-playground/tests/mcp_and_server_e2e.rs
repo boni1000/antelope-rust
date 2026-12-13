@@ -602,6 +602,62 @@ async fn mcp_json_rpc_session_full_lifecycle() {
     );
     assert_eq!(reset["engine"], "wasmi");
     assert_eq!(reset["block_interval_ms"], 200);
+    assert_eq!(reset["max_transaction_time_ms"], 150);
+
+    // 10. `sandbox_reset` changes the per-transaction time limit and keeps the other settings;
+    //     an out-of-range limit is refused and leaves the sandbox as it was.
+    let raised = parse_tool_json(
+        &mcp.handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "sandbox_reset",
+                "arguments": { "max_transaction_time_ms": 2000 }
+            }
+        }))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(raised["max_transaction_time_ms"], 2000);
+    assert_eq!(raised["engine"], "wasmi");
+    assert_eq!(raised["block_interval_ms"], 200);
+
+    let refused = mcp
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 26,
+            "method": "tools/call",
+            "params": {
+                "name": "sandbox_reset",
+                "arguments": { "max_transaction_time_ms": 0 }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused["result"]["isError"].as_bool(),
+        Some(true),
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains("max_transaction_time_ms"),
+        "{refused}"
+    );
+    let status = parse_tool_json(
+        &mcp.handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "tools/call",
+            "params": { "name": "playground_status", "arguments": {} }
+        }))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        status["sandbox"]["max_transaction_time_ms"], 2000,
+        "{status}"
+    );
 }
 
 #[tokio::test]

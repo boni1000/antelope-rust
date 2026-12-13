@@ -847,7 +847,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "sandbox_reset",
-            "description": "Reset the deterministic local Savanna sandbox back to clean genesis state, optionally switching WASM execution engine ('winch', 'wasmi', 'lockstep') or block interval.",
+            "description": "Reset the deterministic local Savanna sandbox back to clean genesis state, optionally switching WASM execution engine ('winch', 'wasmi', 'lockstep'), block interval or per-transaction time limit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -865,6 +865,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "chain_name": {
                         "type": "string",
                         "description": "Optional synthetic chain name label."
+                    },
+                    "max_transaction_time_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30000,
+                        "description": "Optional per-transaction execution time limit in milliseconds (default 150). It is wall-clock time, so a slow call can pass on one run and be refused on another under host load; raise it when comparing two sandboxes call by call."
                     }
                 },
                 "additionalProperties": false

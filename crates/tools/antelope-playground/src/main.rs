@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use antelope_playground::compiler::ContractCompiler;
 use antelope_playground::mcp::McpServer;
-use antelope_playground::sandbox::SandboxConfig;
+use antelope_playground::sandbox::{DEFAULT_MAX_TRANSACTION_TIME_MS, SandboxConfig};
 use antelope_playground::server::{
     API_TOKEN_HEADER, CompileResponse, DEFAULT_LISTEN_ADDR, PlaygroundHub, PlaygroundServer,
     PlaygroundServerConfig, PlaygroundServerHandle, parse_execution_tier, parse_frontend,
@@ -93,6 +93,16 @@ enum Commands {
         /// Synthetic chain block interval in milliseconds (`500` or `200`).
         #[arg(long, default_value_t = 500)]
         block_interval_ms: u64,
+        /// Per-transaction execution time limit in milliseconds (1 to 30000). It is wall-clock
+        /// time: raise it when comparing two sandboxes call by call, so host load cannot refuse a
+        /// slow call on one side only.
+        #[arg(
+            long,
+            default_value_t = DEFAULT_MAX_TRANSACTION_TIME_MS,
+            env = "ANTELOPE_PLAYGROUND_MAX_TRANSACTION_TIME_MS",
+            value_parser = clap::value_parser!(u64).range(1..=30_000)
+        )]
+        max_transaction_time_ms: u64,
         #[command(flatten)]
         access: HttpAccessArgs,
     },
@@ -108,6 +118,16 @@ enum Commands {
         /// Synthetic chain block interval in milliseconds (`500` or `200`).
         #[arg(long, default_value_t = 500)]
         block_interval_ms: u64,
+        /// Per-transaction execution time limit in milliseconds (1 to 30000). It is wall-clock
+        /// time: raise it when comparing two sandboxes call by call, so host load cannot refuse a
+        /// slow call on one side only.
+        #[arg(
+            long,
+            default_value_t = DEFAULT_MAX_TRANSACTION_TIME_MS,
+            env = "ANTELOPE_PLAYGROUND_MAX_TRANSACTION_TIME_MS",
+            value_parser = clap::value_parser!(u64).range(1..=30_000)
+        )]
+        max_transaction_time_ms: u64,
         #[command(flatten)]
         access: HttpAccessArgs,
     },
@@ -162,14 +182,22 @@ async fn run_cli(cli: Cli) -> Result<()> {
             listen,
             engine,
             block_interval_ms,
+            max_transaction_time_ms,
             access,
-        } => cmd_serve(listen, &engine, block_interval_ms, &access).await,
+        } => {
+            let config = sandbox_config(&engine, block_interval_ms, max_transaction_time_ms)?;
+            cmd_serve(listen, config, &access).await
+        }
         Commands::Mcp {
             engine,
             ui_listen,
             block_interval_ms,
+            max_transaction_time_ms,
             access,
-        } => cmd_mcp(&engine, ui_listen, block_interval_ms, &access).await,
+        } => {
+            let config = sandbox_config(&engine, block_interval_ms, max_transaction_time_ms)?;
+            cmd_mcp(config, ui_listen, &access).await
+        }
         Commands::Compile {
             frontend,
             input,
@@ -181,27 +209,36 @@ async fn run_cli(cli: Cli) -> Result<()> {
     }
 }
 
-async fn cmd_serve(
-    listen: SocketAddr,
+/// Builds the boot [`SandboxConfig`] shared by `serve` and `mcp`.
+fn sandbox_config(
     engine: &str,
     block_interval_ms: u64,
+    max_transaction_time_ms: u64,
+) -> Result<SandboxConfig> {
+    Ok(SandboxConfig {
+        block_interval_ms: block_interval_ms.clamp(50, 10_000),
+        execution_tier: parse_execution_tier(engine)?,
+        max_transaction_time_ms,
+        ..SandboxConfig::default()
+    })
+}
+
+async fn cmd_serve(
+    listen: SocketAddr,
+    config: SandboxConfig,
     access: &HttpAccessArgs,
 ) -> Result<()> {
-    let tier = parse_execution_tier(engine)?;
-    let hub = PlaygroundHub::new(SandboxConfig {
-        block_interval_ms: block_interval_ms.clamp(50, 10_000),
-        execution_tier: tier,
-        ..SandboxConfig::default()
-    })?;
+    let hub = PlaygroundHub::new(config)?;
     let status = hub.status().await?;
     let handle = PlaygroundServer::bind(access.server_config(listen), hub).await?;
     let bound = handle.local_addr();
 
     println!("antelope-playground Mission-Control WebUI listening on http://{bound}");
     println!(
-        "  engine={}  block_interval={}ms  head=#{}  rust_wasm32={}  wat=ready",
+        "  engine={}  block_interval={}ms  max_transaction_time={}ms  head=#{}  rust_wasm32={}  wat=ready",
         status.sandbox.engine,
         status.sandbox.block_interval_ms,
+        status.sandbox.max_transaction_time_ms,
         status.sandbox.head_block_num,
         if status.capabilities.rust_frontend_ready {
             "ready"
@@ -222,17 +259,11 @@ async fn cmd_serve(
 }
 
 async fn cmd_mcp(
-    engine: &str,
+    config: SandboxConfig,
     ui_listen: Option<SocketAddr>,
-    block_interval_ms: u64,
     access: &HttpAccessArgs,
 ) -> Result<()> {
-    let tier = parse_execution_tier(engine)?;
-    let hub = PlaygroundHub::new(SandboxConfig {
-        block_interval_ms: block_interval_ms.clamp(50, 10_000),
-        execution_tier: tier,
-        ..SandboxConfig::default()
-    })?;
+    let hub = PlaygroundHub::new(config)?;
 
     let ui_handle = if let Some(addr) = ui_listen {
         let h = PlaygroundServer::bind(access.server_config(addr), hub.clone()).await?;

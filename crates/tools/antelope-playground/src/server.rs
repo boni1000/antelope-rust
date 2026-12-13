@@ -238,6 +238,9 @@ pub struct ResetRequest {
     pub block_interval_ms: Option<u64>,
     #[serde(default)]
     pub chain_name: Option<String>,
+    /// Per-transaction execution time limit in milliseconds (1 to 30000).
+    #[serde(default)]
+    pub max_transaction_time_ms: Option<u64>,
 }
 
 /// Request payload for creating a sandbox account (`POST /api/account` & `account_create`).
@@ -638,7 +641,8 @@ impl PlaygroundHub {
         guard.status_envelope()
     }
 
-    /// Resets the sandbox cleanly, optionally switching execution engine or block interval.
+    /// Resets the sandbox cleanly, optionally switching execution engine, block interval or
+    /// per-transaction time limit.
     pub async fn reset(&self, source: &str, req: ResetRequest) -> Result<SandboxStatus> {
         let mut guard = self.runtime.lock().await;
         let current_cfg = guard.sandbox.config().clone();
@@ -659,10 +663,14 @@ impl PlaygroundHub {
             .chain_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| current_cfg.chain_name.clone());
+        let new_max_trx_ms = req
+            .max_transaction_time_ms
+            .unwrap_or(current_cfg.max_transaction_time_ms);
 
         let config_changed = new_tier != current_cfg.execution_tier
             || new_interval != current_cfg.block_interval_ms
-            || new_chain_name != current_cfg.chain_name;
+            || new_chain_name != current_cfg.chain_name
+            || new_max_trx_ms != current_cfg.max_transaction_time_ms;
 
         let status = if config_changed {
             let new_cfg = SandboxConfig {
@@ -670,7 +678,9 @@ impl PlaygroundHub {
                 block_interval_ms: new_interval,
                 execution_tier: new_tier,
                 default_ram_bytes: current_cfg.default_ram_bytes,
+                max_transaction_time_ms: new_max_trx_ms,
             };
+            // An invalid setting fails here and leaves the current sandbox untouched.
             guard.sandbox = PlaygroundSandbox::new(new_cfg)?;
             guard.sandbox.status()?
         } else {
@@ -681,8 +691,11 @@ impl PlaygroundHub {
             source,
             "reset",
             format!(
-                "Sandbox reset (engine={}, interval={}ms, head=#{})",
-                status.engine, status.block_interval_ms, status.head_block_num
+                "Sandbox reset (engine={}, interval={}ms, max_transaction_time={}ms, head=#{})",
+                status.engine,
+                status.block_interval_ms,
+                status.max_transaction_time_ms,
+                status.head_block_num
             ),
             true,
             None,
