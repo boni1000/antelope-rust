@@ -1739,6 +1739,10 @@ pub struct P2pServerStats {
     /// Inbound connections refused at accept time because their host was recently closed for
     /// misbehavior.
     pub inbound_refused_cooldown: u64,
+    /// Gossiped transactions from inbound peers dropped without being executed because their
+    /// host, or the hosts with no queued transaction together, had used up the budget for
+    /// transactions that are not queued.
+    pub inbound_trx_dropped_failure_budget: u64,
     /// Inbound `signed_block` frames decoded by the listener. Every such decode runs only after
     /// the handshake, under a byte reservation and a listener-wide decode slot (PRR-050).
     pub inbound_block_decodes: u64,
@@ -2065,6 +2069,7 @@ pub struct PeerRegistry {
     unauthenticated_frames_rejected: AtomicU64,
     inbound_refused_host_limit: AtomicU64,
     inbound_refused_cooldown: AtomicU64,
+    inbound_trx_dropped_failure_budget: AtomicU64,
     inbound_block_decodes: AtomicU64,
     peer_blocks_duplicate_skipped: AtomicU64,
     peer_blocks_unlinkable_dropped: AtomicU64,
@@ -2166,6 +2171,7 @@ impl PeerRegistry {
             unauthenticated_frames_rejected: AtomicU64::new(0),
             inbound_refused_host_limit: AtomicU64::new(0),
             inbound_refused_cooldown: AtomicU64::new(0),
+            inbound_trx_dropped_failure_budget: AtomicU64::new(0),
             inbound_block_decodes: AtomicU64::new(0),
             peer_blocks_duplicate_skipped: AtomicU64::new(0),
             peer_blocks_unlinkable_dropped: AtomicU64::new(0),
@@ -2652,6 +2658,9 @@ impl PeerRegistry {
                 .load(Ordering::Relaxed),
             inbound_refused_host_limit: self.inbound_refused_host_limit.load(Ordering::Relaxed),
             inbound_refused_cooldown: self.inbound_refused_cooldown.load(Ordering::Relaxed),
+            inbound_trx_dropped_failure_budget: self
+                .inbound_trx_dropped_failure_budget
+                .load(Ordering::Relaxed),
             inbound_block_decodes: self.inbound_block_decodes.load(Ordering::Relaxed),
             peer_blocks_duplicate_skipped: self
                 .peer_blocks_duplicate_skipped
@@ -2743,6 +2752,13 @@ impl PeerRegistry {
             crate::p2p_admission::Refusal::CoolingDown => &self.inbound_refused_cooldown,
         }
         .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one gossiped transaction dropped unexecuted because its host's budget of failed
+    /// transactions was used up.
+    pub(crate) fn record_inbound_trx_dropped_failure_budget(&self) {
+        self.inbound_trx_dropped_failure_budget
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one inbound `signed_block` decode (PRR-050).
@@ -6651,6 +6667,7 @@ mod tests {
             cooldown_max: Duration::from_millis(1500),
             // The test host is loopback, which is exempt by default.
             limit_loopback: true,
+            ..Default::default()
         };
         let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind");
         let addr = handle.local_addr();

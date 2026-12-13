@@ -600,6 +600,28 @@ impl PendingTrxPool {
         self.by_id.contains_key(trx_id) || self.recent_included.contains(trx_id)
     }
 
+    /// Whether a transaction that is not in the pool would be refused for lack of room: the
+    /// pool holds as many transactions as it may, or `packed` does not fit its byte budget.
+    /// Expired transactions are pruned first, as on insertion. A caller that executes a
+    /// transaction before inserting it asks this first, so that it does not execute one the
+    /// pool cannot take.
+    pub fn lacks_room_for(&mut self, packed: &PackedTransaction, now_sec: u32) -> bool {
+        self.prune_expired(now_sec);
+        self.by_id.len() >= self.max_transactions
+            || self
+                .total_bytes
+                .saturating_add(Self::queued_byte_len(packed))
+                > self.max_total_bytes
+    }
+
+    /// Bytes a queued transaction counts for in the pool's byte budget.
+    fn queued_byte_len(packed: &PackedTransaction) -> usize {
+        packed
+            .to_fc_bytes()
+            .map(|b| b.len())
+            .unwrap_or(packed.packed_trx.len() + packed.packed_context_free_data.len())
+    }
+
     /// Inserts a validated [`PackedTransaction`] into the mempool.
     ///
     /// Returns:
@@ -650,10 +672,7 @@ impl PendingTrxPool {
             return Ok(None);
         }
 
-        let byte_len = packed
-            .to_fc_bytes()
-            .map(|b| b.len())
-            .unwrap_or(packed.packed_trx.len() + packed.packed_context_free_data.len());
+        let byte_len = Self::queued_byte_len(&packed);
         if self.by_id.len() >= self.max_transactions {
             bail!(
                 "mempool transaction limit ({}) reached",
@@ -3788,11 +3807,13 @@ pub(crate) mod tests {
         assert_eq!(pool.insert(t1, 50).unwrap(), None); // duplicate ignored
         let id2 = pool.insert(t2, 50).unwrap().expect("queued t2");
         assert!(pool.insert(t3.clone(), 50).is_err()); // capacity 2 reached
+        assert!(pool.lacks_room_for(&t3, 50));
 
         // Prune at t=100 evicts t1 and frees a slot for t3.
         let cands = pool.snapshot_candidates(10, 100);
         assert_eq!(cands.len(), 1);
         assert_eq!(pool.len(), 1);
+        assert!(!pool.lacks_room_for(&t3, 100));
         let id3 = pool.insert(t3, 100).unwrap().expect("queued t3");
         assert_eq!(pool.len(), 2);
 
@@ -3804,6 +3825,29 @@ pub(crate) mod tests {
         pool.evict_permanent(&[id1, id3]);
         assert!(pool.is_empty());
         assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn mempool_reports_lack_of_room_exactly_when_an_insert_would_be_refused() {
+        // Byte budget: the answer agrees with the insert for every transaction until the
+        // pool is full, and prunes expired transactions first as the insert does.
+        let mut pool = PendingTrxPool::new(1_000, 1024);
+        let mut queued = 0u8;
+        loop {
+            let tx = mk_dummy_packed_tx(200, 100 + queued);
+            if pool.lacks_room_for(&tx, 50) {
+                assert!(pool.insert(tx, 50).is_err());
+                break;
+            }
+            pool.insert(tx, 50).unwrap().expect("queued");
+            queued += 1;
+            assert!(queued < 100, "the byte budget is reached first");
+        }
+        assert!(queued > 0);
+        let late = mk_dummy_packed_tx(400, 7);
+        assert!(pool.lacks_room_for(&late, 50));
+        assert!(!pool.lacks_room_for(&late, 200), "expired ones made room");
+        assert!(pool.is_empty());
     }
 
     pub(crate) fn build_genesis_state() -> (

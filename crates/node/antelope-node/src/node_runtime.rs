@@ -1727,7 +1727,11 @@ enum WriterCommand {
         packed_trx: PackedTransaction,
         pre_recovered: Option<PreRecoveredTx>,
         read_only: bool,
-        reply: oneshot::Sender<Result<(TransactionTrace, bool), ChainError>>,
+        /// Upper bound on the compile allowance of this transaction: what its sending host
+        /// has left of its budget for transactions that are not queued. `None` = no bound
+        /// besides [`PUSH_TRX_COMPILE_ALLOWANCE`].
+        compile_allowance: Option<Duration>,
+        reply: oneshot::Sender<PushTrxReply>,
     },
     /// Doorbell: HTTP API work is waiting in the [`WriterApiQueue`] (PRR-012, PRR-045).
     DrainApiQueue,
@@ -3083,6 +3087,21 @@ impl WriterClient {
         packed_trx: PackedTransaction,
         read_only: bool,
     ) -> Result<(TransactionTrace, bool), ChainError> {
+        self.push_transaction_timed(packed_trx, read_only, None)
+            .await
+            .result
+    }
+
+    /// [`Self::push_transaction_async`] for the P2P lane: `compile_allowance` bounds how far
+    /// contract compilation may extend the transaction's time, and the reply reports the
+    /// chain-writer time the execution used, which the lane credits to the sending host if
+    /// the transaction was queued and charges to it otherwise.
+    async fn push_transaction_timed(
+        &self,
+        packed_trx: PackedTransaction,
+        read_only: bool,
+        compile_allowance: Option<Duration>,
+    ) -> PushTrxReply {
         let (packed_trx, pre_recovered) = if !read_only && !packed_trx.signatures.is_empty() {
             let chain_id = self.chain_id;
             let spec = Arc::clone(&self.spec);
@@ -3104,7 +3123,7 @@ impl WriterClient {
                     (packed, pre)
                 }
                 Err(_) => {
-                    return Err(ChainError::Spec(
+                    return PushTrxReply::rejected(ChainError::Spec(
                         "pre-recovery task cancelled during push_transaction".into(),
                     ));
                 }
@@ -3114,16 +3133,23 @@ impl WriterClient {
         };
 
         let (reply, rx) = oneshot::channel();
-        self.send_cmd_async(WriterCommand::PushTransactionAsync {
-            packed_trx,
-            pre_recovered,
-            read_only,
-            reply,
+        if let Err(e) = self
+            .send_cmd_async(WriterCommand::PushTransactionAsync {
+                packed_trx,
+                pre_recovered,
+                read_only,
+                compile_allowance,
+                reply,
+            })
+            .await
+        {
+            return PushTrxReply::rejected(ChainError::Spec(e.to_string()));
+        }
+        rx.await.unwrap_or_else(|_| {
+            PushTrxReply::rejected(ChainError::Spec(
+                "chain writer dropped PushTransaction reply".into(),
+            ))
         })
-        .await
-        .map_err(|e| ChainError::Spec(e.to_string()))?;
-        rx.await
-            .map_err(|_| ChainError::Spec("chain writer dropped PushTransaction reply".into()))?
     }
 }
 
@@ -6705,18 +6731,42 @@ impl NodeRuntime {
                     tokio_mpsc::unbounded_channel::<(SocketAddr, Vec<u8>, InboundCharge)>();
                 let trx_writer = pump_writer.clone();
                 let trx_gossip = pump_gossip.clone();
+                let trx_registry = Arc::clone(&pump_registry);
+                // A transaction that is executed and not queued is billed to no account, so the
+                // writer time it used is charged to the host that sent it; a host with nothing
+                // left has its transactions dropped before signature recovery and execution.
+                // The time of a queued transaction is the host's credit against that.
+                let mut failed_trx_budget =
+                    crate::p2p_admission::FailedTrxBudget::new(config.p2p_inbound_admission);
                 let inbound_trx_task = tokio::spawn(async move {
                     while let Some((peer_addr, raw_payload, charge)) = trx_ev_rx.recv().await {
+                        use crate::p2p_admission::TrxAdmission;
+                        let compile_allowance = match failed_trx_budget.admit(peer_addr.ip()) {
+                            TrxAdmission::Refused => {
+                                trx_registry.record_inbound_trx_dropped_failure_budget();
+                                drop(charge);
+                                continue;
+                            }
+                            TrxAdmission::Within(left) => Some(left),
+                            TrxAdmission::Unlimited => None,
+                        };
                         if let Some((packed, canonical)) =
                             decode_canonical_packed_transaction(&raw_payload)
-                            && let Ok((_, true)) =
-                                trx_writer.push_transaction_async(packed, false).await
                         {
-                            trx_gossip.broadcast_packed_transaction_except(
-                                canonical,
-                                Some(peer_addr),
-                                None,
-                            );
+                            let pushed = trx_writer
+                                .push_transaction_timed(packed, false, compile_allowance)
+                                .await;
+                            if matches!(pushed.result, Ok((_, true))) {
+                                trx_gossip.broadcast_packed_transaction_except(
+                                    canonical,
+                                    Some(peer_addr),
+                                    None,
+                                );
+                                failed_trx_budget.credit(peer_addr.ip(), pushed.exec);
+                            } else {
+                                // Zero for a transaction that never executed.
+                                failed_trx_budget.charge(peer_addr.ip(), pushed.exec);
+                            }
                         }
                         drop(charge);
                     }
@@ -10505,6 +10555,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 packed_trx,
                 pre_recovered,
                 read_only,
+                compile_allowance,
                 reply,
             } => {
                 let _ = reply.send(handle_push_trx_in_writer(
@@ -10512,6 +10563,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     packed_trx,
                     pre_recovered,
                     read_only,
+                    compile_allowance,
                 ));
             }
         }
@@ -10900,21 +10952,111 @@ fn flush_block_log_then_state<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -
     Ok(())
 }
 
+/// Longest a transaction pushed outside the HTTP API lanes may have its time budget extended
+/// while contracts it calls are compiled. It equals the default limit for one synchronous
+/// compile, so a transaction that meets one cold contract keeps its whole budget, and one
+/// that calls many cold contracts cannot hold the chain writer for the sum of their compiles.
+const PUSH_TRX_COMPILE_ALLOWANCE: Duration = Duration::from_secs(2);
+
+/// Longest transaction time limit [`push_trx_hard_deadline`] adds the allowance to. The chain
+/// applies the same bound to a transaction's budget.
+const PUSH_TRX_MAX_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// The hard deadline of a transaction that starts executing at `started` with the node's
+/// transaction time limit `time_limit_us`. `compile_allowance` lowers the allowance for
+/// contract compilation below [`PUSH_TRX_COMPILE_ALLOWANCE`]; it never raises it, and it
+/// never cuts into the time limit itself.
+fn push_trx_hard_deadline(
+    started: Instant,
+    time_limit_us: u64,
+    compile_allowance: Option<Duration>,
+) -> Instant {
+    let allowance = compile_allowance.map_or(PUSH_TRX_COMPILE_ALLOWANCE, |bound| {
+        bound.min(PUSH_TRX_COMPILE_ALLOWANCE)
+    });
+    started + Duration::from_micros(time_limit_us).min(PUSH_TRX_MAX_TIME_LIMIT) + allowance
+}
+
+/// Execution options of a transaction pushed outside the HTTP API lanes.
+fn pushed_trx_options(
+    read_only: bool,
+    started: Instant,
+    time_limit_us: u64,
+    compile_allowance: Option<Duration>,
+) -> SpeculativeTrxOptions {
+    SpeculativeTrxOptions {
+        read_only,
+        hard_deadline: Some(push_trx_hard_deadline(
+            started,
+            time_limit_us,
+            compile_allowance,
+        )),
+        ..SpeculativeTrxOptions::default()
+    }
+}
+
+/// The chain writer's answer to [`WriterCommand::PushTransactionAsync`].
+struct PushTrxReply {
+    result: Result<(TransactionTrace, bool), ChainError>,
+    /// Chain-writer time the execution used. Zero for a transaction rejected before
+    /// execution: one that cannot be decoded, a duplicate, or one the pool has no room for.
+    /// Nobody is billed for the time of an execution that does not end with the transaction
+    /// queued.
+    exec: Duration,
+}
+
+impl PushTrxReply {
+    /// A transaction that never reached execution.
+    fn rejected(error: ChainError) -> Self {
+        Self {
+            result: Err(error),
+            exec: Duration::ZERO,
+        }
+    }
+}
+
+/// Executes a transaction that arrived outside the HTTP API lanes: gossiped by a peer, or
+/// pushed through the runtime handle. Those lanes give each transaction its request deadline
+/// as a hard cap; this one gets the transaction time limit plus a compile allowance (see
+/// [`push_trx_hard_deadline`]), so that compile pauses cannot extend it without bound.
 fn handle_push_trx_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
-) -> Result<(TransactionTrace, bool), ChainError> {
-    handle_push_trx_in_writer_with_options(
+    compile_allowance: Option<Duration>,
+) -> PushTrxReply {
+    let time_limit_us = if read_only {
+        ctx.ctrl.read_only_max_transaction_time_us()
+    } else {
+        ctx.ctrl.max_transaction_time_us()
+    };
+    // A transaction the pool has no room for would be executed and then dropped, with
+    // nobody billed for it. It is refused before execution instead.
+    if !read_only {
+        let now_sec = pool_now_sec(ctx);
+        if ctx.mempool.lacks_room_for(&packed_trx, now_sec) {
+            return PushTrxReply::rejected(ChainError::ValidationFailed {
+                block_num: ctx.ctrl.head().block_num,
+                reason: "transaction pool is full".to_string(),
+            });
+        }
+    }
+    let (result, exec) = push_trx_in_writer_timed(
         ctx,
         packed_trx,
         pre_recovered,
-        &SpeculativeTrxOptions {
-            read_only,
-            ..SpeculativeTrxOptions::default()
-        },
-    )
+        &pushed_trx_options(read_only, Instant::now(), time_limit_us, compile_allowance),
+    );
+    PushTrxReply { result, exec }
+}
+
+/// The head block's time in seconds, which the transaction pool compares expirations with.
+fn pool_now_sec<B: FinalizedBackend>(ctx: &WriterContext<B>) -> u32 {
+    (ctx.timing
+        .slot_to_timestamp_us(ctx.ctrl.head().slot)
+        .unwrap_or(0)
+        / 1_000_000) as u32
 }
 
 /// Executes a speculative transaction with core's [`SpeculativeTrxOptions`] (PRR-012):
@@ -10926,6 +11068,19 @@ fn handle_push_trx_in_writer_with_options<B: FinalizedBackend>(
     pre_recovered: Option<PreRecoveredTx>,
     opts: &SpeculativeTrxOptions,
 ) -> Result<(TransactionTrace, bool), ChainError> {
+    push_trx_in_writer_timed(ctx, packed_trx, pre_recovered, opts).0
+}
+
+/// [`handle_push_trx_in_writer_with_options`] that also returns the chain-writer time the
+/// execution used, whatever its outcome. A transaction rejected before execution
+/// (undecodable, or a duplicate) reports zero.
+fn push_trx_in_writer_timed<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    packed_trx: PackedTransaction,
+    pre_recovered: Option<PreRecoveredTx>,
+    opts: &SpeculativeTrxOptions,
+) -> (Result<(TransactionTrace, bool), ChainError>, Duration) {
+    let rejected = |error: ChainError| (Err(error), Duration::ZERO);
     let read_only = opts.read_only;
     let queues = !read_only && !opts.dry_run;
     // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
@@ -10937,48 +11092,55 @@ fn handle_push_trx_in_writer_with_options<B: FinalizedBackend>(
         {
             pre.tx_id()
         } else {
-            let trx =
-                packed_trx
-                    .unpack_transaction()
-                    .map_err(|e| ChainError::ValidationFailed {
+            let trx = match packed_trx.unpack_transaction() {
+                Ok(trx) => trx,
+                Err(e) => {
+                    return rejected(ChainError::ValidationFailed {
                         block_num: head_bn,
                         reason: format!("failed unpacking packed_transaction: {e}"),
-                    })?;
-            trx.id().map_err(|e| ChainError::ValidationFailed {
-                block_num: head_bn,
-                reason: format!("failed computing transaction id: {e}"),
-            })?
+                    });
+                }
+            };
+            match trx.id() {
+                Ok(id) => id,
+                Err(e) => {
+                    return rejected(ChainError::ValidationFailed {
+                        block_num: head_bn,
+                        reason: format!("failed computing transaction id: {e}"),
+                    });
+                }
+            }
         };
         if ctx.mempool.contains_or_recent(&trx_id) {
-            return Err(ChainError::ValidationFailed {
+            return rejected(ChainError::ValidationFailed {
                 block_num: head_bn,
                 reason: format!("duplicate transaction {trx_id}"),
             });
         }
     }
-    let trace = ctx.ctrl.push_transaction_speculative_with_options(
+    let exec_started = Instant::now();
+    let trace = match ctx.ctrl.push_transaction_speculative_with_options(
         &packed_trx,
         pre_recovered.as_ref(),
         opts,
-    )?;
+    ) {
+        Ok(trace) => trace,
+        Err(error) => return (Err(error), exec_started.elapsed()),
+    };
     let newly_queued = if !queues {
         false
     } else {
-        let head_slot_sec = (ctx
-            .timing
-            .slot_to_timestamp_us(ctx.ctrl.head().slot)
-            .unwrap_or(0)
-            / 1_000_000) as u32;
+        let now_sec = pool_now_sec(ctx);
         match ctx
             .mempool
-            .insert_with_pre_recovered(packed_trx, pre_recovered, head_slot_sec)
+            .insert_with_pre_recovered(packed_trx, pre_recovered, now_sec)
         {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(_) => false,
         }
     };
-    Ok((trace, newly_queued))
+    (Ok((trace, newly_queued)), exec_started.elapsed())
 }
 
 /// The chain writer as seen by an API queue drain (PRR-012, PRR-045).
@@ -22387,6 +22549,171 @@ mod prr047_p2p_tests {
         drop(sync_peer);
         drop(listener);
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A decodable transaction that the chain rejects when it is pushed. `nonce` makes each
+    /// one distinct, so none is a duplicate of another.
+    fn failing_transaction_frame(nonce: u32) -> Vec<u8> {
+        use antelope_primitives::{
+            Action, PermissionLevel, SignedTransaction, Transaction, TransactionHeader,
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: u32::MAX,
+                ref_block_num: 1,
+                ref_block_prefix: 2,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str("eosio").unwrap(),
+                name: Name::from_str("nonce").unwrap(),
+                authorization: vec![PermissionLevel {
+                    actor: Name::from_str("eosio").unwrap(),
+                    permission: Name::from_str("active").unwrap(),
+                }],
+                data: nonce.to_le_bytes().to_vec(),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let signed = SignedTransaction {
+            transaction: trx,
+            signatures: vec![WireSignature::K1([0x5C; 65])],
+            context_free_data: Vec::new(),
+        };
+        let packed = PackedTransaction::from_signed_transaction(&signed, CompressionType::None)
+            .expect("pack transaction");
+        // `packed_transaction` is net message 8.
+        let mut payload = vec![8u8];
+        payload.extend(packed.to_fc_bytes().expect("encode transaction"));
+        payload
+    }
+
+    /// Starts a node whose per-host limits apply to loopback, with the given budget for
+    /// failed transactions, and connects one peer to it.
+    async fn node_with_failed_trx_budget(
+        tmp: &TempDir,
+        burst: Duration,
+    ) -> (NodeRuntimeHandle, TcpStream) {
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_keepalive_interval = FIXTURE_KEEPALIVE;
+        cfg.p2p_inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+            // The test peer is on loopback, which is exempt by default.
+            limit_loopback: true,
+            failed_trx_burst: burst,
+            // The slowest refill, so that nothing returns during the test.
+            failed_trx_refill_per_sec: Duration::from_micros(1),
+            ..Default::default()
+        };
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+        let (peer, _) = connect_peer(addr, chain_id, 0x91).await;
+        (handle, peer)
+    }
+
+    /// A gossiped transaction that fails is billed to no account. The chain-writer time it
+    /// used is taken from its sender's budget, and once that is used up the host's further
+    /// transactions are dropped without being executed.
+    #[tokio::test]
+    async fn gossiped_failing_transactions_use_up_their_host_budget() {
+        let tmp = TempDir::new().expect("temp dir");
+        // The smallest budget: the first failure that takes any time at all empties it.
+        let (handle, mut peer) = node_with_failed_trx_budget(&tmp, Duration::from_micros(1)).await;
+        let reg = handle.peer_registry();
+
+        const SENT: u32 = 6;
+        for nonce in 0..SENT {
+            write_payload(&mut peer, &failing_transaction_frame(nonce))
+                .await
+                .expect("send transaction");
+        }
+        let stats = wait_stats(&reg, "transactions dropped for the failure budget", |s| {
+            s.inbound_trx_dropped_failure_budget >= u64::from(SENT - 1)
+        })
+        .await;
+        assert_eq!(
+            stats.inbound_trx_dropped_failure_budget,
+            u64::from(SENT - 1),
+            "the first is executed and fails, the rest are dropped: {stats:?}"
+        );
+        // Dropping is not misbehavior: an honest peer can relay transactions that fail here.
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_still_open(&mut peer).await;
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// With the budget turned off, every transaction is executed.
+    #[tokio::test]
+    async fn gossiped_failing_transactions_are_all_executed_without_a_budget() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, mut peer) = node_with_failed_trx_budget(&tmp, Duration::ZERO).await;
+        let reg = handle.peer_registry();
+        for nonce in 0..6 {
+            write_payload(&mut peer, &failing_transaction_frame(nonce))
+                .await
+                .expect("send transaction");
+        }
+        assert_still_open(&mut peer).await;
+        // Long enough for six transactions that each fail within microseconds; the round trip
+        // through the writer then follows them in its queue.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        handle.head_state().await.expect("head state");
+        assert_eq!(reg.stats().inbound_trx_dropped_failure_budget, 0);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A transaction pushed outside the HTTP API lanes always runs with a hard deadline: its
+    /// time limit plus the compile allowance, whatever the configured limit.
+    #[test]
+    fn pushed_transaction_hard_deadline_is_bounded() {
+        let t0 = Instant::now();
+        for read_only in [false, true] {
+            let opts = pushed_trx_options(read_only, t0, 30_000, None);
+            assert_eq!(opts.read_only, read_only);
+            assert!(!opts.dry_run);
+            assert_eq!(
+                opts.hard_deadline,
+                Some(t0 + Duration::from_millis(30) + PUSH_TRX_COMPILE_ALLOWANCE),
+                "no pushed transaction runs without a hard deadline"
+            );
+        }
+        assert_eq!(
+            push_trx_hard_deadline(t0, 30_000, None),
+            t0 + Duration::from_millis(30) + PUSH_TRX_COMPILE_ALLOWANCE
+        );
+        assert_eq!(
+            push_trx_hard_deadline(t0, 0, None),
+            t0 + PUSH_TRX_COMPILE_ALLOWANCE
+        );
+        // An absurd configured limit neither overflows nor removes the cap.
+        assert_eq!(
+            push_trx_hard_deadline(t0, u64::MAX, None),
+            t0 + PUSH_TRX_MAX_TIME_LIMIT + PUSH_TRX_COMPILE_ALLOWANCE
+        );
+        // What the sending host has left bounds the compile allowance, so one transaction
+        // cannot use much more than that. It never shortens the time limit itself, and it
+        // never raises the allowance.
+        assert_eq!(
+            pushed_trx_options(false, t0, 30_000, Some(Duration::from_millis(5))).hard_deadline,
+            Some(t0 + Duration::from_millis(35))
+        );
+        assert_eq!(
+            push_trx_hard_deadline(t0, 30_000, Some(Duration::ZERO)),
+            t0 + Duration::from_millis(30)
+        );
+        assert_eq!(
+            push_trx_hard_deadline(t0, 30_000, Some(Duration::from_secs(3_600))),
+            t0 + Duration::from_millis(30) + PUSH_TRX_COMPILE_ALLOWANCE
+        );
     }
 
     /// PRR-047: an inbound peer cannot get forged heavy blocks pre-recovered by chaining them
