@@ -912,10 +912,9 @@ impl FeatureSet {
             || self.is_activated(ProtocolFeature::OnlyBillFirstAuthorizer)
     }
 
-    /// Returns `true` iff `act_digest` includes `action_return_value` and chain config parameter
-    /// id `17` (`max_action_return_value_size`) is enabled (Spring's `ACTION_RETURN_VALUE`, baked
-    /// in at genesis on `WireSysioV1`: `apply_context.cpp:131`, `action.hpp:111-114`,
-    /// `chain_config.cpp:50-52`).
+    /// Returns `true` iff `act_digest` includes `action_return_value` and the return-size
+    /// parameter is enabled (Spring id 17 behind `ACTION_RETURN_VALUE`; Wire id 15 from
+    /// genesis: `apply_context.cpp:131`, `action.hpp:111-114`, `chain_config.cpp:50-52`).
     #[must_use]
     pub fn action_return_value_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1

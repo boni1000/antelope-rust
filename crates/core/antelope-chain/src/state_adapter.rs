@@ -1923,6 +1923,14 @@ const CHAIN_CONFIG_MIN_NET_USAGE_DELTA: u32 = 10 * 1024;
 
 /// Validates `chain_config_v0` invariants verbatim from Spring `libraries/chain/chain_config.cpp:7-40`.
 pub fn validate_chain_config_v0(cfg: &ChainConfig, block_num: u32) -> Result<(), ChainError> {
+    validate_config_limits(cfg, block_num, antelope_primitives::ProtocolProfile::Spring)
+}
+
+fn validate_config_limits(
+    cfg: &ChainConfig,
+    block_num: u32,
+    profile: antelope_primitives::ProtocolProfile,
+) -> Result<(), ChainError> {
     let fail = |msg: &str| ChainError::ValidationFailed {
         block_num,
         reason: msg.to_owned(),
@@ -1953,20 +1961,35 @@ pub fn validate_chain_config_v0(cfg: &ChainConfig, block_num: u32) -> Result<(),
             "max transaction cpu usage must be less than max block cpu usage",
         ));
     }
-    if cfg.base_per_transaction_net_usage >= cfg.max_transaction_net_usage {
-        return Err(fail(
-            "base net usage per transaction must be less than the max transaction net usage",
-        ));
-    }
-    if (cfg.max_transaction_net_usage - cfg.base_per_transaction_net_usage)
-        < CHAIN_CONFIG_MIN_NET_USAGE_DELTA
-    {
-        return Err(ChainError::ValidationFailed {
-            block_num,
-            reason: format!(
-                "max transaction net usage must be at least {CHAIN_CONFIG_MIN_NET_USAGE_DELTA} bytes larger than base net usage per transaction"
-            ),
-        });
+    match profile {
+        antelope_primitives::ProtocolProfile::Spring => {
+            if cfg.base_per_transaction_net_usage >= cfg.max_transaction_net_usage {
+                return Err(fail(
+                    "base net usage per transaction must be less than the max transaction net usage",
+                ));
+            }
+            if cfg.max_transaction_net_usage - cfg.base_per_transaction_net_usage
+                < CHAIN_CONFIG_MIN_NET_USAGE_DELTA
+            {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "max transaction net usage must be at least {CHAIN_CONFIG_MIN_NET_USAGE_DELTA} bytes larger than base net usage per transaction"
+                    ),
+                });
+            }
+        }
+        antelope_primitives::ProtocolProfile::WireSysioV1 => {
+            // sysio 6508c9e8: absolute minimum, not a delta above a Spring base.
+            if cfg.max_transaction_net_usage < CHAIN_CONFIG_MIN_NET_USAGE_DELTA {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "max transaction net usage must be at least {CHAIN_CONFIG_MIN_NET_USAGE_DELTA} bytes"
+                    ),
+                });
+            }
+        }
     }
     if cfg.context_free_discount_net_usage_den == 0 {
         return Err(fail(
@@ -1996,7 +2019,15 @@ pub fn validate_chain_config_v0(cfg: &ChainConfig, block_num: u32) -> Result<(),
 
 /// Validates `chain_config_v1` invariants verbatim from Spring `libraries/chain/chain_config.cpp:42-46`.
 pub fn validate_chain_config_v1(cfg: &ChainConfig, block_num: u32) -> Result<(), ChainError> {
-    validate_chain_config_v0(cfg, block_num)?;
+    validate_packed_chain_config(cfg, block_num, antelope_primitives::ProtocolProfile::Spring)
+}
+
+pub(crate) fn validate_packed_chain_config(
+    cfg: &ChainConfig,
+    block_num: u32,
+    profile: antelope_primitives::ProtocolProfile,
+) -> Result<(), ChainError> {
+    validate_config_limits(cfg, block_num, profile)?;
     if (cfg.max_action_return_value_size as usize) > antelope_primitives::MAX_SIZE_OF_BYTE_ARRAYS {
         return Err(ChainError::ValidationFailed {
             block_num,
