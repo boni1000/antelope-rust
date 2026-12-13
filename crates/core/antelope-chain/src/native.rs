@@ -203,7 +203,7 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, None, receiver, act)
+    dispatch_native_action_inner(ctx, None, SystemAccounts::eosio_default(), receiver, act)
 }
 
 /// Dispatches native `eosio` system contract actions while strictly enforcing
@@ -214,7 +214,25 @@ pub fn dispatch_native_action_for_spec<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, Some(spec), receiver, act)
+    let sys = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
+        ChainError::ValidationFailed {
+            block_num: ctx.block_num,
+            reason: format!("invalid chain spec identity: {e}"),
+        }
+    })?;
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act)
+}
+
+/// Hot-path variant of [`dispatch_native_action_for_spec`] reusing a pre-resolved
+/// [`SystemAccounts`] without per-action string formatting or name parsing.
+pub(crate) fn dispatch_native_action_for_spec_and_system<B: FinalizedBackend>(
+    ctx: &mut NativeActionCtx<'_, B>,
+    spec: &ChainSpec,
+    sys: SystemAccounts,
+    receiver: Name,
+    act: &Action,
+) -> Result<NativeDispatchOutcome, ChainError> {
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act)
 }
 
 fn validate_authority_keys_policy(
@@ -321,18 +339,10 @@ fn validate_authority_keys_policy(
 fn dispatch_native_action_inner<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: Option<&ChainSpec>,
+    sys: SystemAccounts,
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    let sys = match spec {
-        Some(s) => SystemAccounts::from_identity(&s.identity).map_err(|e| {
-            ChainError::ValidationFailed {
-                block_num: ctx.block_num,
-                reason: format!("invalid chain spec identity: {e}"),
-            }
-        })?,
-        None => SystemAccounts::eosio_default(),
-    };
     if receiver != sys.system_account || act.account != sys.system_account {
         return Ok(NativeDispatchOutcome::default());
     }

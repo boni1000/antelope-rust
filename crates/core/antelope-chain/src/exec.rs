@@ -61,7 +61,7 @@ use crate::host_adapter::{
     ApplyActionParams, ApplyHostBackend, FrameSavepoint, ScheduledHostEvent,
     state_wasm_config_to_frontend,
 };
-use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
+use crate::native::{NativeActionCtx, dispatch_native_action_for_spec_and_system};
 use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
 };
@@ -1353,8 +1353,15 @@ impl LegacyBlockExecutor {
         }
         let updated_features = features_for_block(features, &activations, block_num);
         apply_protocol_feature_activations_checked(blk, features, &activations, block_num)?;
+        let system_accounts = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?;
         let mut exec_env = BlockExecEnv::new(
             spec,
+            system_accounts,
             updated_features.as_ref().unwrap_or(features),
             &active_schedule.producers,
             &proposal_base.producers,
@@ -1461,12 +1468,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     let mut block_proposals = TxPolicyProposals::default();
 
     // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`, PRR-003, PRR-087).
-    let sys_accounts = SystemAccounts::from_identity(&exec_env.spec.identity).map_err(|e| {
-        ChainError::ValidationFailed {
-            block_num,
-            reason: format!("invalid chain spec identity: {e}"),
-        }
-    })?;
+    let sys_accounts = exec_env.system_accounts;
     let onblock_trx = build_onblock_transaction_for(
         sys_accounts.system_account,
         prev_header,
@@ -1956,6 +1958,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
 /// `antelope-wasm-{frontend,wasmi,wasmtime}` + `antelope-host` + `antelope-finality`.
 pub struct SavannaChainController<B: FinalizedBackend> {
     spec: ChainSpec,
+    system_accounts: SystemAccounts,
     chain_id: Checksum256,
     features: FeatureSet,
     state: ChainState<B>,
@@ -2055,6 +2058,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         cranelift_cache_dir: Option<PathBuf>,
         allow_implicit_snapshot_features: bool,
     ) -> Result<Self, ChainError> {
+        let system_accounts = SystemAccounts::from_identity(&spec.identity)?;
         let gp = state.get_global_property()?;
         let chain_id = gp
             .as_ref()
@@ -2126,6 +2130,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         Ok(Self {
             spec,
+            system_accounts,
             chain_id,
             features,
             state,
@@ -2707,13 +2712,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &self,
         account: Name,
     ) -> Result<Vec<(Name, Name)>, ChainError> {
-        let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
-            ChainError::ValidationFailed {
-                block_num: 0,
-                reason: format!("invalid chain spec identity: {e}"),
-            }
-        })?;
-        query_account_any_linked_actions(&self.state, account, sys.any_permission)
+        query_account_any_linked_actions(&self.state, account, self.system_accounts.any_permission)
     }
 
     /// Reads raw ABI bytes for `account`.
@@ -2802,13 +2801,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         req: &ProducersQueryRequest,
         budget: &QueryBudget,
     ) -> Result<ProducersQueryResult, ChainError> {
-        let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
-            ChainError::ValidationFailed {
-                block_num: 0,
-                reason: format!("invalid chain spec identity: {e}"),
-            }
-        })?;
-        query_producers_raw_budgeted_for_system(&self.state, req, budget, sys.system_account)
+        query_producers_raw_budgeted_for_system(
+            &self.state,
+            req,
+            budget,
+            self.system_accounts.system_account,
+        )
     }
 
     /// Computes the required subset of `available_keys` needed to authorize `trx`.
@@ -2817,19 +2815,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         trx: &Transaction,
         available_keys: &[antelope_primitives::WirePublicKey],
     ) -> Result<Vec<antelope_primitives::WirePublicKey>, ChainError> {
-        let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
-            ChainError::ValidationFailed {
-                block_num: self.header_state.block_num(),
-                reason: format!("invalid chain spec identity: {e}"),
-            }
-        })?;
         query_required_keys_for_system(
             &self.state,
             &self.features,
             trx,
             available_keys,
             self.header_state.block_num(),
-            sys,
+            self.system_accounts,
         )
     }
 
@@ -3065,12 +3057,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     .fix_linkauth_restriction_enabled(),
                 block_num,
             };
-            let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
-                ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!("invalid chain spec identity: {e}"),
-                }
-            })?;
+            let sys = self.system_accounts;
             if dry_run {
                 check_actions_authorization_dry_run_for_system(
                     &lookup,
@@ -3133,6 +3120,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let exec_env = BlockExecEnv::new(
             &self.spec,
+            self.system_accounts,
             &self.features,
             active_producers,
             last_proposed_producers,
@@ -3549,6 +3537,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let exec_env = BlockExecEnv::new(
             &self.spec,
+            self.system_accounts,
             next_features_ref,
             active_producers,
             last_proposed_producers,
@@ -4198,6 +4187,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // `controller.cpp:5150`, PRR-040) so producer-side `mod_exp` caps are enforced!
         let exec_env = BlockExecEnv::new(
             &self.spec,
+            self.system_accounts,
             next_features_ref,
             active_producers,
             last_proposed_producers,
@@ -4219,12 +4209,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         //    so a slow cold compile or tight `req.production_deadline` can NEVER produce a signed
         //    block missing `onblock` state transitions. Only deterministic contract rejections undo
         //    and continue; non-deterministic/runtime/state errors abort block production cleanly.
-        let sys_accounts = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
-            ChainError::ValidationFailed {
-                block_num,
-                reason: format!("invalid chain spec identity: {e}"),
-            }
-        })?;
+        let sys_accounts = self.system_accounts;
         let onblock_trx = build_onblock_transaction_for(
             sys_accounts.system_account,
             prev_header,
@@ -4999,6 +4984,7 @@ impl<B: FinalizedBackend + Send> ChainController for SavannaChainController<B> {
 
 struct BlockExecEnv<'a> {
     spec: &'a ChainSpec,
+    system_accounts: SystemAccounts,
     timing: antelope_primitives::TimingSpec,
     features: &'a FeatureSet,
     active_producers: &'a [ProducerAuthority],
@@ -5085,6 +5071,7 @@ impl<'a> BlockExecEnv<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         spec: &'a ChainSpec,
+        system_accounts: SystemAccounts,
         features: &'a FeatureSet,
         active_producers: &'a [ProducerAuthority],
         last_proposed_producers: &'a [ProducerAuthority],
@@ -5104,6 +5091,7 @@ impl<'a> BlockExecEnv<'a> {
                 .any(|n| n == "mldsa_verify" || n == "lms_verify" || n == "fndsa_verify");
         Self {
             spec,
+            system_accounts,
             timing: spec.timing,
             features,
             active_producers,
@@ -6081,12 +6069,6 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         fix_linkauth_restriction_activated: env.features.fix_linkauth_restriction_enabled(),
         block_num: env.block_num,
     };
-    let sys = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
-        ChainError::ValidationFailed {
-            block_num: env.block_num,
-            reason: format!("invalid chain spec identity: {e}"),
-        }
-    })?;
     check_actions_authorization_for_system(
         &lookup,
         &trx.actions,
@@ -6094,7 +6076,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         &BTreeSet::new(),
         &BTreeSet::new(),
         &auth_cfg,
-        sys,
+        env.system_accounts,
     )?;
     let authorization_verified = true;
     debug_assert!(authorization_verified);
@@ -6223,12 +6205,6 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         fix_linkauth_restriction_activated: env.features.fix_linkauth_restriction_enabled(),
         block_num: env.block_num,
     };
-    let sys = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
-        ChainError::ValidationFailed {
-            block_num: env.block_num,
-            reason: format!("invalid chain spec identity: {e}"),
-        }
-    })?;
     check_actions_authorization_for_system(
         &lookup,
         &trx.actions,
@@ -6236,7 +6212,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         &BTreeSet::new(),
         &BTreeSet::new(),
         &auth_cfg,
-        sys,
+        env.system_accounts,
     )?;
 
     // Compute per-transaction self cap (`min(max_transaction_time, max_transaction_cpu_usage,
@@ -7006,12 +6982,6 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         env.block_num,
         was_hit,
     )?;
-    let sys_accounts = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
-        ChainError::ValidationFailed {
-            block_num: env.block_num,
-            reason: format!("invalid chain spec identity: {e}"),
-        }
-    })?;
     let backend = ApplyHostBackend::with_caches(
         state,
         iterator_caches,
@@ -7041,7 +7011,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             already_notified: BTreeSet::new(),
         },
     )
-    .with_system_accounts(sys_accounts)
+    .with_system_accounts(env.system_accounts)
     .with_remaining_net(remaining_net)
     .with_num_supported_key_types(num_key_types)
     .with_legacy_producer_proposals(
@@ -7283,7 +7253,7 @@ fn execute_action_tree<B: FinalizedBackend>(
         // 1. Native system handler runs BEFORE WASM ONLY when `cur_receiver == system_account &&
         //    act.account == system_account` (`apply_context.cpp:84-93`). Lazily load `setcode`
         //    validation metadata ONLY for `<system>::setcode` (never on regular token/AMM actions!).
-        let system_account = env.spec.identity.system_account;
+        let system_account = env.system_accounts.system_account;
         let is_native_eosio = cur_receiver == system_account && act.account == system_account;
         let mut skip_wasm = false;
         let receiver_meta_post_native = if is_native_eosio {
@@ -7326,7 +7296,13 @@ fn execute_action_tree<B: FinalizedBackend>(
                         pending_block_slot: env.pending_slot.as_u32(),
                         wasm_validator: Some(&validator),
                     };
-                    dispatch_native_action_for_spec(&mut native_ctx, env.spec, cur_receiver, act)
+                    dispatch_native_action_for_spec_and_system(
+                        &mut native_ctx,
+                        env.spec,
+                        env.system_accounts,
+                        cur_receiver,
+                        act,
+                    )
                 })?
             } else {
                 let mut native_ctx = NativeActionCtx {
@@ -7337,7 +7313,13 @@ fn execute_action_tree<B: FinalizedBackend>(
                     pending_block_slot: env.pending_slot.as_u32(),
                     wasm_validator: None,
                 };
-                dispatch_native_action_for_spec(&mut native_ctx, env.spec, cur_receiver, act)?
+                dispatch_native_action_for_spec_and_system(
+                    &mut native_ctx,
+                    env.spec,
+                    env.system_accounts,
+                    cur_receiver,
+                    act,
+                )?
             };
             skip_wasm = native_out.skip_wasm;
             // Native `eosio` actions (`newaccount`/`updateauth`/`deleteauth`/`linkauth`/`unlinkauth`)
