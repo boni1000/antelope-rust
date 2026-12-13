@@ -74,7 +74,11 @@ one or more calls:  act_digest = SHA-256( 0x01 || base_hash || payload_hash || c
 - The receipt is otherwise unchanged. `act_digest` goes into the receipt leaf and so into `action_mroot` exactly as today.
 - The feature requires Savanna, and Savanna requires the action-return-value form of the digest, so the older `SHA-256(pack(action))` form never coexists with this one.
 
-**No two forms can be confused.** Every hash in the scheme has an input of a different length: a Merkle node and today's action digest take 64 bytes, `calls_digest` takes 36, the extended action digest takes 97, and a record is at least 99. A verifier that does not know the extended form computes the 64-byte form and fails; it cannot be made to accept a different action.
+**The two forms of the action digest cannot be confused.** Their inputs have different lengths, 64 and 97 bytes. A verifier that does not know the extended form computes the 64-byte form and fails; it cannot be made to accept a different action.
+
+Inside the call tree the same holds for the hashes that build its structure: a leaf's input is a record of at least 99 bytes and an interior node's is 64, so a record cannot stand in for a node, and `calls_digest` takes 36 bytes and commits to `n`, which fixes the tree's shape.
+
+This is a statement about those structural hashes only. A Merkle node and today's action digest both take 64 bytes, as they do in the existing action tree. `base_hash`, `payload_hash`, `data_hash` and `return_hash` are hashes of bytes a contract chooses, of any length, as `payload_hash` is today; nothing here relies on the length of their inputs, and a verifier never reads one of them as a digest of another kind.
 
 An earlier idea, folding `calls_digest` into `payload_hash` and keeping a 64-byte outer hash, is rejected for that reason: the two forms would be indistinguishable to a verifier, and a contract could search for call data that makes the extended form parse as an ordinary action with different data.
 
@@ -84,7 +88,13 @@ To show that a given call happened in a given action of a finalized block:
 
 1. the existing proof that the action's receipt is in `action_mroot`, with `act_digest` computed in the extended form;
 2. `base_hash` and `payload_hash` (or the action and its return value), and `n`;
-3. the call's record, and its Merkle path within the call tree.
+3. the call's record, and the sibling hashes on its path within the call tree.
+
+The verifier takes the position from the record and not from the proof:
+
+- it rejects a record unless `1 <= call_ordinal <= n`;
+- the leaf index is `call_ordinal - 1`, and the number of siblings and the side each one is on follow from that index and `n` under the Savanna tree's rule (B.4). A proof supplies sibling hashes only; a proof that carries its own left/right directions, or more or fewer siblings than the shape requires, is rejected;
+- it recomputes `calls_digest` from `n` and the root, and `act_digest` in the extended form, and compares that with the receipt.
 
 A verifier that requires `committed = 1` knows the call's state changes were kept by this action. It does not know that the transaction's later actions did not change the same rows.
 
