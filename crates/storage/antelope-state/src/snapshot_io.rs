@@ -13,49 +13,80 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use antelope_primitives::Checksum256;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use hyperion_snapshot::types::{
-    AccountMetadataRow, AccountRamCorrectionRow, AccountRow, BlockStateDataV8, BlockSummaryRow,
-    ChainSnapshotHeader, CodeRow, DynamicGlobalPropertyRow, GeneratedTransactionRow,
-    GlobalPropertyRow, PermissionLinkRow, ProtocolStateRow, ResourceLimitsConfigRow,
-    ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow, TableIdRow, TransactionRow,
-    UsageAccumulator,
+    BlockStateDataV8, ChainSnapshotHeader, DynamicGlobalPropertyRow, GlobalPropertyRow,
+    ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsStateRow,
 };
 use hyperion_snapshot::{
     BinReader, BinWriter, FILE_FORMAT_VERSION, MAGIC, MAX_SIZE_OF_BYTE_ARRAYS,
 };
-use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::backend::{DurabilityMode, FinalizedBackend, StorageWriteOp};
+use crate::backend::{BulkLoadWriter, DurabilityMode, FinalizedBackend, StorageWriteOp};
+use crate::bulk_sort::{
+    Idx64Entry, Idx128Entry, Idx256Entry, IdxDoubleEntry, IdxLongDoubleEntry, IndexBucketer,
+    KvRadixBucketer, SlotSorter, compute_tid_ranks,
+};
 use crate::keys::{
-    Float64Key, Float128Key, Key256, SINGLETON_KEY, decode_primary_row_key, decode_table_key,
-    encode_block_summary_key, encode_code_key, encode_gen_tx_sender_key,
-    encode_idx_double_secondary_key, encode_idx_long_double_secondary_key,
-    encode_idx64_secondary_key, encode_idx128_secondary_key, encode_idx256_secondary_key,
-    encode_permission_key, encode_permission_link_key, encode_primary_row_key, encode_table_key,
-    encode_tx_expiration_key, encode_u64_key,
+    SINGLETON_KEY, decode_primary_row_key, decode_table_key, encode_block_summary_key,
+    encode_code_key, encode_gen_tx_sender_key, encode_permission_key, encode_permission_link_key,
+    encode_primary_row_key, encode_table_key, encode_tx_expiration_key, encode_u64_key,
 };
 use crate::state::{
     ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, META_SNAPSHOT_LOADING_KEY,
-    decode_kv_value, encode_kv_value,
+    decode_kv_value,
 };
 use crate::store::StateError;
 use crate::tables::StorageSlot;
 
 const IO_BUF_LEN: usize = 256 * 1024;
+const FILE_READ_BUF_BYTES: usize = 2 * 1024 * 1024;
+const PIPE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const PIPE_QUEUE_DEPTH: usize = 4;
 const INCREMENTAL_READ_CHUNK_LEN: usize = 64 * 1024;
 const TABLE_ID_PREALLOC_CAP: usize = 4_096;
-const BULK_BATCH_OPS: usize = 32_768;
 const EXPORT_CHUNK_MAX_ROWS: usize = 4_096;
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const PROGRESS_ROW_MASK: u64 = 0xFFFF; // check clock every 65,536 rows
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Default RAM budget for external sorting during direct `SnapshotLoadOptions::default()` calls
+/// (`256 MiB`, keeping unit tests lightweight while `antelope-node` configures `2048 MiB`+ by default).
+pub const DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Configuration options for [`ChainState::load_from_v8_snapshot_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotLoadOptions {
+    /// Maximum RAM budget in bytes for sorting each snapshot section before spilling compressed
+    /// radix buckets / runs to disk (default: `256 MiB` in library default; `2048 MiB` in node
+    /// runtime, configurable up to high-RAM 64–128+ GiB hosts for zero-spill imports).
+    pub sort_memory_bytes: usize,
+    /// Optional parent directory for temporary external-sort spill files (defaults to
+    /// `std::env::temp_dir()`).
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl Default for SnapshotLoadOptions {
+    fn default() -> Self {
+        Self {
+            sort_memory_bytes: DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES,
+            temp_dir: None,
+        }
+    }
+}
 
 const SEC_HEADER: &str = "eosio::chain::chain_snapshot_header";
 const SEC_BLOCK_STATE: &str = "eosio::chain::block_state";
@@ -168,15 +199,29 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Loads a Spring v8 portable snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
-    /// this [`ChainState`], replacing all existing state cleanly.
+    /// this [`ChainState`], replacing all existing state cleanly using default
+    /// [`SnapshotLoadOptions`].
     ///
     /// Explicitly rejects Spring `v7` (Spring 1.0.0 bug #694) and legacy `v0..=v6` / `v9+`.
     pub fn load_from_v8_snapshot<'a>(
         &mut self,
         source: impl Into<SnapshotInput<'a>>,
     ) -> Result<SnapshotLoadSummary, StateError> {
+        self.load_from_v8_snapshot_with_options(source, SnapshotLoadOptions::default())
+    }
+
+    /// Loads a Spring v8 portable snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
+    /// this [`ChainState`] with explicit sort memory budget and spill directory options.
+    ///
+    /// Uses pipelined native `libzstd` decompression, bounded-RAM parallel external merge sorting,
+    /// and native sorted `MDBX_APPEND` bulk commits (with crash-safe `PRR-058` sentinel protection).
+    pub fn load_from_v8_snapshot_with_options<'a>(
+        &mut self,
+        source: impl Into<SnapshotInput<'a>>,
+        options: SnapshotLoadOptions,
+    ) -> Result<SnapshotLoadSummary, StateError> {
         let input = source.into();
-        let mut reader = open_decompressed_reader(input)?;
+        let (mut reader, progress_counters, seekable_raw_bin) = open_snapshot_stream(input)?;
 
         // Verify file magic & container version.
         let magic = read_u32_io(&mut reader, "snapshot magic")?;
@@ -244,8 +289,16 @@ impl<B: FinalizedBackend> ChainState<B> {
             Some(DurabilityMode::Durable),
         )?;
 
-        let mut batch: Vec<StorageWriteOp> = Vec::with_capacity(BULK_BATCH_OPS);
+        let sort_mem = options.sort_memory_bytes;
+        let half_sort_mem = (sort_mem / 2).max(16 * 1024);
+        let temp_base = options.temp_dir.unwrap_or_else(std::env::temp_dir);
+        let mut progress = ProgressTracker::new(progress_counters);
+
+        let mut bulk = self.backend.begin_bulk_load()?;
+        let mut scratch: Vec<u8> = Vec::with_capacity(4096);
         let mut table_id_map: Vec<(u64, u64, u64)> = Vec::new();
+        let mut tid_ranks: Arc<Vec<u32>> = Arc::new(Vec::new());
+        let mut num_tid_ranks: u32 = 0;
         let mut seen_sections: BTreeSet<String> = BTreeSet::new();
         seen_sections.insert(SEC_HEADER.to_owned());
         let mut head_block_num: Option<u32> = None;
@@ -255,21 +308,14 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut trailing_extensions_preserved = 0usize;
         let mut total_rows_loaded = 1u64;
 
-        let flush_batch =
-            |backend: &B, batch: &mut Vec<StorageWriteOp>| -> Result<(), StateError> {
-                if !batch.is_empty() {
-                    backend.apply_batch(batch, Some(DurabilityMode::Deferred))?;
-                    batch.clear();
-                }
-                Ok(())
-            };
-
         while let Some((sec_name, sec_rows, mut sec)) = read_next_section(&mut reader)? {
             if !seen_sections.insert(sec_name.clone()) {
                 return Err(StateError::Snapshot(format!(
                     "duplicate snapshot section '{sec_name}'"
                 )));
             }
+            let sec_started = Instant::now();
+            let rows_before = total_rows_loaded;
             match sec_name.as_str() {
                 SEC_BLOCK_STATE => {
                     if sec_rows != 1 {
@@ -285,11 +331,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                     head_block_num = bs.block_num();
                     let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::BlockState,
-                        key: SINGLETON_KEY.to_vec(),
-                        value: raw[..encoded_len].to_vec(),
-                    });
+                    bulk.append_sorted(
+                        StorageSlot::BlockState,
+                        &SINGLETON_KEY,
+                        &raw[..encoded_len],
+                    )?;
                     let head_id = bs
                         .savanna
                         .as_ref()
@@ -303,11 +349,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                     });
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: trail_meta_key(SEC_BLOCK_STATE),
-                            value: trailing.to_vec(),
-                        });
+                        bulk.put_unsorted(
+                            StorageSlot::SnapshotMeta,
+                            &trail_meta_key(SEC_BLOCK_STATE),
+                            trailing,
+                        )?;
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
@@ -325,18 +371,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::GlobalProperty,
-                        key: SINGLETON_KEY.to_vec(),
-                        value: raw[..encoded_len].to_vec(),
-                    });
+                    bulk.append_sorted(
+                        StorageSlot::GlobalProperty,
+                        &SINGLETON_KEY,
+                        &raw[..encoded_len],
+                    )?;
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: trail_meta_key(SEC_GLOBAL_PROP),
-                            value: trailing.to_vec(),
-                        });
+                        bulk.put_unsorted(
+                            StorageSlot::SnapshotMeta,
+                            &trail_meta_key(SEC_GLOBAL_PROP),
+                            trailing,
+                        )?;
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
@@ -354,18 +400,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::ProtocolState,
-                        key: SINGLETON_KEY.to_vec(),
-                        value: raw[..encoded_len].to_vec(),
-                    });
+                    bulk.append_sorted(
+                        StorageSlot::ProtocolState,
+                        &SINGLETON_KEY,
+                        &raw[..encoded_len],
+                    )?;
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: trail_meta_key(SEC_PROTOCOL_STATE),
-                            value: trailing.to_vec(),
-                        });
+                        bulk.put_unsorted(
+                            StorageSlot::SnapshotMeta,
+                            &trail_meta_key(SEC_PROTOCOL_STATE),
+                            trailing,
+                        )?;
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
@@ -383,18 +429,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::DynamicGlobalProperty,
-                        key: SINGLETON_KEY.to_vec(),
-                        value: raw[..encoded_len].to_vec(),
-                    });
+                    bulk.append_sorted(
+                        StorageSlot::DynamicGlobalProperty,
+                        &SINGLETON_KEY,
+                        &raw[..encoded_len],
+                    )?;
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: trail_meta_key(SEC_DYN_GLOBAL_PROP),
-                            value: trailing.to_vec(),
-                        });
+                        bulk.put_unsorted(
+                            StorageSlot::SnapshotMeta,
+                            &trail_meta_key(SEC_DYN_GLOBAL_PROP),
+                            trailing,
+                        )?;
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
@@ -412,18 +458,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::ResourceLimitsState,
-                        key: SINGLETON_KEY.to_vec(),
-                        value: raw[..encoded_len].to_vec(),
-                    });
+                    bulk.append_sorted(
+                        StorageSlot::ResourceLimitsState,
+                        &SINGLETON_KEY,
+                        &raw[..encoded_len],
+                    )?;
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: trail_meta_key(SEC_RESOURCE_LIMITS_STATE),
-                            value: trailing.to_vec(),
-                        });
+                        bulk.put_unsorted(
+                            StorageSlot::SnapshotMeta,
+                            &trail_meta_key(SEC_RESOURCE_LIMITS_STATE),
+                            trailing,
+                        )?;
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
@@ -441,75 +487,80 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::ResourceLimitsConfig,
-                        key: SINGLETON_KEY.to_vec(),
-                        value: raw[..encoded_len].to_vec(),
-                    });
+                    bulk.append_sorted(
+                        StorageSlot::ResourceLimitsConfig,
+                        &SINGLETON_KEY,
+                        &raw[..encoded_len],
+                    )?;
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: trail_meta_key(SEC_RESOURCE_LIMITS_CONFIG),
-                            value: trailing.to_vec(),
-                        });
+                        bulk.put_unsorted(
+                            StorageSlot::SnapshotMeta,
+                            &trail_meta_key(SEC_RESOURCE_LIMITS_CONFIG),
+                            trailing,
+                        )?;
                     }
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
                 SEC_ACCOUNT => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_account_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::Account,
-                            key: encode_u64_key(row.name).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let name = sec.read_account_raw_into(&mut scratch)?;
+                        sorter.push(&encode_u64_key(name), &scratch)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_ACCOUNT, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::Account,
+                        SEC_ACCOUNT,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_ACCOUNT_META => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_account_metadata_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::AccountMetadata,
-                            key: encode_u64_key(row.name).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<86>("account_metadata_row")?;
+                        let name = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+                        sorter.push(&encode_u64_key(name), &raw)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_ACCOUNT_META, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::AccountMetadata,
+                        SEC_ACCOUNT_META,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_ACCOUNT_RAM_CORR => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_account_ram_correction_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::AccountRamCorrection,
-                            key: encode_u64_key(row.name).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<16>("account_ram_correction_row")?;
+                        let name = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+                        sorter.push(&encode_u64_key(name), &raw)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_ACCOUNT_RAM_CORR, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::AccountRamCorrection,
+                        SEC_ACCOUNT_RAM_CORR,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_BLOCK_SUMMARY => {
                     if sec_rows > 65_536 {
@@ -517,68 +568,79 @@ impl<B: FinalizedBackend> ChainState<B> {
                             "block_summary_object has {sec_rows} rows (max 65536)"
                         )));
                     }
+                    // Strictly ascending keys `0..sec_rows`: bypass sorter and stream straight
+                    // into `MDBX_APPEND`.
                     for slot_idx in 0..sec_rows {
-                        let row = sec.read_block_summary_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::BlockSummary,
-                            key: encode_block_summary_key(slot_idx as u16).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let block_id = sec.read_array::<32>("block_summary.block_id")?;
+                        bulk.append_sorted(
+                            StorageSlot::BlockSummary,
+                            &encode_block_summary_key(slot_idx as u16),
+                            &block_id,
+                        )?;
                     }
                     sec.ensure_eof()?;
                     standard_sections_loaded += 1;
                     total_rows_loaded += sec_rows;
                 }
                 SEC_TRANSACTION => {
+                    let mut pri_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
+                    let mut exp_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_transaction_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::Transaction,
-                            key: row.trx_id.to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::TransactionByExpiration,
-                            key: encode_tx_expiration_key(row.expiration, &row.trx_id).to_vec(),
-                            value: Vec::new(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<36>("transaction_row")?;
+                        let expiration = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+                        let trx_id: [u8; 32] = raw[4..36].try_into().expect("32 bytes");
+                        pri_sorter.push(&trx_id, &raw)?;
+                        exp_sorter.push(&encode_tx_expiration_key(expiration, &trx_id), &[])?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_TRANSACTION, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        pri_sorter,
+                        StorageSlot::Transaction,
+                        SEC_TRANSACTION,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
+                    drain_slot_to_bulk(
+                        exp_sorter,
+                        StorageSlot::TransactionByExpiration,
+                        SEC_TRANSACTION,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_GEN_TRANSACTION => {
+                    let mut pri_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
+                    let mut snd_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_generated_transaction_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::GeneratedTransaction,
-                            key: row.trx_id.to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::GeneratedTransactionBySenderId,
-                            key: encode_gen_tx_sender_key(row.sender, row.sender_id).to_vec(),
-                            value: row.trx_id.to_vec(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let (trx_id, sender, sender_id) = sec.read_gen_tx_raw_into(&mut scratch)?;
+                        pri_sorter.push(&trx_id, &scratch)?;
+                        snd_sorter.push(&encode_gen_tx_sender_key(sender, sender_id), &trx_id)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_GEN_TRANSACTION, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        pri_sorter,
+                        StorageSlot::GeneratedTransaction,
+                        SEC_GEN_TRANSACTION,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
+                    drain_slot_to_bulk(
+                        snd_sorter,
+                        StorageSlot::GeneratedTransactionBySenderId,
+                        SEC_GEN_TRANSACTION,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_TABLE_ID => {
                     table_id_map.clear();
@@ -593,96 +655,150 @@ impl<B: FinalizedBackend> ChainState<B> {
                         .unwrap_or(0)
                         .min(TABLE_ID_PREALLOC_CAP);
                     table_id_map.reserve(prealloc);
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_table_id_row()?;
-                        table_id_map.push((row.code, row.scope, row.table));
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::TableId,
-                            key: encode_table_key(row.code, row.scope, row.table).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<36>("table_id_row")?;
+                        let code = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+                        let scope = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+                        let table = u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes"));
+                        table_id_map.push((code, scope, table));
+                        sorter.push(&encode_table_key(code, scope, table), &raw)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_TABLE_ID, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    let (ranks, unique_ranks) = compute_tid_ranks(&table_id_map);
+                    tid_ranks = ranks;
+                    num_tid_ranks = unique_ranks;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::TableId,
+                        SEC_TABLE_ID,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_CODE => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_code_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::Code,
-                            key: encode_code_key(&row.code_hash, row.vm_type, row.vm_version)
-                                .to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let (code_hash, vm_type, vm_version) =
+                            sec.read_code_raw_into(&mut scratch)?;
+                        sorter.push(&encode_code_key(&code_hash, vm_type, vm_version), &scratch)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_CODE, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::Code,
+                        SEC_CODE,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_KEY_VALUE => {
-                    let mut count_rows = 0u64;
-                    let mut declared_consumed = 0u64;
-                    while sec.remaining > 0 {
-                        let tid = sec.read_i64("kv.table_id")?;
-                        let (code, scope, table) = resolve_tid(&table_id_map, tid, SEC_KEY_VALUE)?;
-                        let chunk_len = sec.read_varuint32("kv.chunk_len")?;
-                        if chunk_len == 0 {
-                            return Err(StateError::Snapshot(format!(
-                                "{SEC_KEY_VALUE}: empty contract chunk (chunk_len == 0) for table_id {tid}"
-                            )));
-                        }
-                        declared_consumed = declared_consumed
-                            .checked_add(2 + u64::from(chunk_len))
-                            .ok_or_else(|| {
+                    // Seekable uncompressed local `.bin` zero-spill fast path: when payload
+                    // exceeds `sort_mem`, scan chunk offsets once and stream non-overlapping
+                    // ascending chunks directly from the `.bin` file in sorted `tid_rank` order!
+                    let mut handled_seekable = false;
+                    if let Some(ref bin_path) = seekable_raw_bin
+                        && sec.remaining > sort_mem as u64
+                    {
+                        let payload_start = sec.stream_offset();
+                        let payload_len = sec.remaining;
+                        if let Some(rows_added) = try_load_kv_seekable_bin(
+                            bin_path,
+                            payload_start,
+                            payload_len,
+                            sec_rows,
+                            &table_id_map,
+                            &tid_ranks,
+                            &mut sec,
+                            &mut *bulk,
+                            &mut progress,
+                            total_rows_loaded,
+                        )? {
+                            total_rows_loaded += rows_added;
+                            handled_seekable = true;
+                        } else {
+                            // Non-ascending or overlapping chunks in raw `.bin`: reopen payload
+                            // region and route through `KvRadixBucketer` for exact LWW parity.
+                            let mut raw_f = File::open(bin_path).map_err(|e| {
                                 StateError::Snapshot(format!(
-                                    "{SEC_KEY_VALUE}: declared row counter overflow"
+                                    "reopen raw snapshot '{}': {e}",
+                                    bin_path.display()
                                 ))
                             })?;
-                        if declared_consumed > sec_rows {
-                            return Err(StateError::Snapshot(format!(
-                                "{SEC_KEY_VALUE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
-                            )));
-                        }
-                        for _ in 0..chunk_len {
-                            let pk = sec.read_u64("kv.primary_key")?;
-                            let payer = sec.read_u64("kv.payer")?;
-                            let value = sec.read_bytes("kv.value")?;
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::KeyValue,
-                                key: encode_primary_row_key(code, scope, table, pk).to_vec(),
-                                value: encode_kv_value(payer, &value),
-                            });
-                            count_rows += 1;
-                            if batch.len() >= BULK_BATCH_OPS {
-                                flush_batch(&self.backend, &mut batch)?;
-                            }
+                            raw_f.seek(SeekFrom::Start(payload_start)).map_err(|e| {
+                                StateError::Snapshot(format!(
+                                    "seek raw snapshot '{}': {e}",
+                                    bin_path.display()
+                                ))
+                            })?;
+                            let mut sub_stream = BufferedSnapshotStream {
+                                buf: Vec::new(),
+                                pos: 0,
+                                end: 0,
+                                eof: false,
+                                bytes_consumed: 0,
+                                source: StreamSource::Direct(Box::new(BufReader::with_capacity(
+                                    FILE_READ_BUF_BYTES,
+                                    raw_f.take(payload_len),
+                                ))),
+                                uncompressed_read: Arc::new(AtomicU64::new(0)),
+                            };
+                            let mut sub_sec = BoundedSectionReader {
+                                reader: &mut sub_stream,
+                                remaining: payload_len,
+                            };
+                            total_rows_loaded = load_kv_section_radix(
+                                &mut sub_sec,
+                                sec_rows,
+                                &table_id_map,
+                                Arc::clone(&tid_ranks),
+                                num_tid_ranks,
+                                sort_mem,
+                                temp_base.clone(),
+                                &mut scratch,
+                                &mut *bulk,
+                                &mut progress,
+                                total_rows_loaded,
+                            )?;
+                            handled_seekable = true;
                         }
                     }
-                    if declared_consumed != sec_rows {
-                        return Err(StateError::Snapshot(format!(
-                            "{SEC_KEY_VALUE}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
-                        )));
+                    if !handled_seekable {
+                        total_rows_loaded = load_kv_section_radix(
+                            &mut sec,
+                            sec_rows,
+                            &table_id_map,
+                            Arc::clone(&tid_ranks),
+                            num_tid_ranks,
+                            sort_mem,
+                            temp_base.clone(),
+                            &mut scratch,
+                            &mut *bulk,
+                            &mut progress,
+                            total_rows_loaded,
+                        )?;
                     }
                     standard_sections_loaded += 1;
-                    total_rows_loaded += count_rows;
                 }
                 SEC_INDEX64 => {
-                    let mut count_rows = 0u64;
+                    let mut bucketer = IndexBucketer::<Idx64Entry>::new(
+                        Arc::clone(&tid_ranks),
+                        num_tid_ranks,
+                        sort_mem,
+                        temp_base.clone(),
+                    );
                     let mut declared_consumed = 0u64;
                     while sec.remaining > 0 {
                         let tid = sec.read_i64("idx64.table_id")?;
-                        let (code, scope, table) = resolve_tid(&table_id_map, tid, SEC_INDEX64)?;
+                        let tid_u32 = resolve_tid_index(&table_id_map, tid, SEC_INDEX64)?;
                         let chunk_len = sec.read_varuint32("idx64.chunk_len")?;
                         if chunk_len == 0 {
                             return Err(StateError::Snapshot(format!(
@@ -701,44 +817,45 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX64}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
+                        bucketer.begin_chunk(tid_u32);
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx64.primary_key")?;
                             let payer = sec.read_u64("idx64.payer")?;
                             let secondary = sec.read_u64("idx64.secondary_key")?;
-                            let mut val = [0u8; 16];
-                            val[..8].copy_from_slice(&payer.to_le_bytes());
-                            val[8..16].copy_from_slice(&secondary.to_le_bytes());
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::Index64,
-                                key: encode_primary_row_key(code, scope, table, pk).to_vec(),
-                                value: val.to_vec(),
-                            });
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::Index64BySecondary,
-                                key: encode_idx64_secondary_key(code, scope, table, secondary, pk)
-                                    .to_vec(),
-                                value: Vec::new(),
-                            });
-                            count_rows += 1;
-                            if batch.len() >= BULK_BATCH_OPS {
-                                flush_batch(&self.backend, &mut batch)?;
-                            }
+                            bucketer.push_entry(Idx64Entry {
+                                tid: tid_u32,
+                                pk,
+                                payer,
+                                secondary,
+                            })?;
+                            total_rows_loaded += 1;
+                            progress.maybe_log(SEC_INDEX64, "reading", total_rows_loaded);
                         }
+                        bucketer.end_chunk()?;
                     }
                     if declared_consumed != sec_rows {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_INDEX64}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
                         )));
                     }
+                    bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
+                        if (merged & PROGRESS_ROW_MASK) == 0 {
+                            progress.maybe_log(SEC_INDEX64, "merging", total_rows_loaded);
+                        }
+                    })?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += count_rows;
                 }
                 SEC_INDEX128 => {
-                    let mut count_rows = 0u64;
+                    let mut bucketer = IndexBucketer::<Idx128Entry>::new(
+                        Arc::clone(&tid_ranks),
+                        num_tid_ranks,
+                        sort_mem,
+                        temp_base.clone(),
+                    );
                     let mut declared_consumed = 0u64;
                     while sec.remaining > 0 {
                         let tid = sec.read_i64("idx128.table_id")?;
-                        let (code, scope, table) = resolve_tid(&table_id_map, tid, SEC_INDEX128)?;
+                        let tid_u32 = resolve_tid_index(&table_id_map, tid, SEC_INDEX128)?;
                         let chunk_len = sec.read_varuint32("idx128.chunk_len")?;
                         if chunk_len == 0 {
                             return Err(StateError::Snapshot(format!(
@@ -757,44 +874,45 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX128}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
+                        bucketer.begin_chunk(tid_u32);
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx128.primary_key")?;
                             let payer = sec.read_u64("idx128.payer")?;
                             let secondary = sec.read_u128("idx128.secondary_key")?;
-                            let mut val = [0u8; 24];
-                            val[..8].copy_from_slice(&payer.to_le_bytes());
-                            val[8..24].copy_from_slice(&secondary.to_le_bytes());
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::Index128,
-                                key: encode_primary_row_key(code, scope, table, pk).to_vec(),
-                                value: val.to_vec(),
-                            });
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::Index128BySecondary,
-                                key: encode_idx128_secondary_key(code, scope, table, secondary, pk)
-                                    .to_vec(),
-                                value: Vec::new(),
-                            });
-                            count_rows += 1;
-                            if batch.len() >= BULK_BATCH_OPS {
-                                flush_batch(&self.backend, &mut batch)?;
-                            }
+                            bucketer.push_entry(Idx128Entry {
+                                tid: tid_u32,
+                                pk,
+                                payer,
+                                secondary,
+                            })?;
+                            total_rows_loaded += 1;
+                            progress.maybe_log(SEC_INDEX128, "reading", total_rows_loaded);
                         }
+                        bucketer.end_chunk()?;
                     }
                     if declared_consumed != sec_rows {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_INDEX128}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
                         )));
                     }
+                    bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
+                        if (merged & PROGRESS_ROW_MASK) == 0 {
+                            progress.maybe_log(SEC_INDEX128, "merging", total_rows_loaded);
+                        }
+                    })?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += count_rows;
                 }
                 SEC_INDEX256 => {
-                    let mut count_rows = 0u64;
+                    let mut bucketer = IndexBucketer::<Idx256Entry>::new(
+                        Arc::clone(&tid_ranks),
+                        num_tid_ranks,
+                        sort_mem,
+                        temp_base.clone(),
+                    );
                     let mut declared_consumed = 0u64;
                     while sec.remaining > 0 {
                         let tid = sec.read_i64("idx256.table_id")?;
-                        let (code, scope, table) = resolve_tid(&table_id_map, tid, SEC_INDEX256)?;
+                        let tid_u32 = resolve_tid_index(&table_id_map, tid, SEC_INDEX256)?;
                         let chunk_len = sec.read_varuint32("idx256.chunk_len")?;
                         if chunk_len == 0 {
                             return Err(StateError::Snapshot(format!(
@@ -813,47 +931,47 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX256}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
+                        bucketer.begin_chunk(tid_u32);
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx256.primary_key")?;
                             let payer = sec.read_u64("idx256.payer")?;
                             let lo = sec.read_u128("idx256.sec0")?;
                             let hi = sec.read_u128("idx256.sec1")?;
-                            let secondary = Key256([lo, hi]);
-                            let mut val = [0u8; 40];
-                            val[..8].copy_from_slice(&payer.to_le_bytes());
-                            val[8..40].copy_from_slice(&secondary.to_le_bytes());
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::Index256,
-                                key: encode_primary_row_key(code, scope, table, pk).to_vec(),
-                                value: val.to_vec(),
-                            });
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::Index256BySecondary,
-                                key: encode_idx256_secondary_key(code, scope, table, secondary, pk)
-                                    .to_vec(),
-                                value: Vec::new(),
-                            });
-                            count_rows += 1;
-                            if batch.len() >= BULK_BATCH_OPS {
-                                flush_batch(&self.backend, &mut batch)?;
-                            }
+                            bucketer.push_entry(Idx256Entry {
+                                tid: tid_u32,
+                                pk,
+                                payer,
+                                lo,
+                                hi,
+                            })?;
+                            total_rows_loaded += 1;
+                            progress.maybe_log(SEC_INDEX256, "reading", total_rows_loaded);
                         }
+                        bucketer.end_chunk()?;
                     }
                     if declared_consumed != sec_rows {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_INDEX256}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
                         )));
                     }
+                    bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
+                        if (merged & PROGRESS_ROW_MASK) == 0 {
+                            progress.maybe_log(SEC_INDEX256, "merging", total_rows_loaded);
+                        }
+                    })?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += count_rows;
                 }
                 SEC_INDEX_DOUBLE => {
-                    let mut count_rows = 0u64;
+                    let mut bucketer = IndexBucketer::<IdxDoubleEntry>::new(
+                        Arc::clone(&tid_ranks),
+                        num_tid_ranks,
+                        sort_mem,
+                        temp_base.clone(),
+                    );
                     let mut declared_consumed = 0u64;
                     while sec.remaining > 0 {
                         let tid = sec.read_i64("idx_double.table_id")?;
-                        let (code, scope, table) =
-                            resolve_tid(&table_id_map, tid, SEC_INDEX_DOUBLE)?;
+                        let tid_u32 = resolve_tid_index(&table_id_map, tid, SEC_INDEX_DOUBLE)?;
                         let chunk_len = sec.read_varuint32("idx_double.chunk_len")?;
                         if chunk_len == 0 {
                             return Err(StateError::Snapshot(format!(
@@ -872,48 +990,40 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX_DOUBLE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
+                        bucketer.begin_chunk(tid_u32);
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx_double.primary_key")?;
                             let payer = sec.read_u64("idx_double.payer")?;
                             let bits = sec.read_u64("idx_double.secondary_key")?;
-                            let sec_key = Float64Key::from_bits(bits)?;
-                            let mut val = [0u8; 16];
-                            val[..8].copy_from_slice(&payer.to_le_bytes());
-                            val[8..16].copy_from_slice(&bits.to_le_bytes());
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::IndexDouble,
-                                key: encode_primary_row_key(code, scope, table, pk).to_vec(),
-                                value: val.to_vec(),
-                            });
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::IndexDoubleBySecondary,
-                                key: encode_idx_double_secondary_key(
-                                    code, scope, table, sec_key, pk,
-                                )
-                                .to_vec(),
-                                value: bits.to_le_bytes().to_vec(),
-                            });
-                            count_rows += 1;
-                            if batch.len() >= BULK_BATCH_OPS {
-                                flush_batch(&self.backend, &mut batch)?;
-                            }
+                            bucketer.push_entry(IdxDoubleEntry::new(tid_u32, pk, payer, bits)?)?;
+                            total_rows_loaded += 1;
+                            progress.maybe_log(SEC_INDEX_DOUBLE, "reading", total_rows_loaded);
                         }
+                        bucketer.end_chunk()?;
                     }
                     if declared_consumed != sec_rows {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_INDEX_DOUBLE}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
                         )));
                     }
+                    bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
+                        if (merged & PROGRESS_ROW_MASK) == 0 {
+                            progress.maybe_log(SEC_INDEX_DOUBLE, "merging", total_rows_loaded);
+                        }
+                    })?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += count_rows;
                 }
                 SEC_INDEX_LONG_DOUBLE => {
-                    let mut count_rows = 0u64;
+                    let mut bucketer = IndexBucketer::<IdxLongDoubleEntry>::new(
+                        Arc::clone(&tid_ranks),
+                        num_tid_ranks,
+                        sort_mem,
+                        temp_base.clone(),
+                    );
                     let mut declared_consumed = 0u64;
                     while sec.remaining > 0 {
                         let tid = sec.read_i64("idx_long_double.table_id")?;
-                        let (code, scope, table) =
-                            resolve_tid(&table_id_map, tid, SEC_INDEX_LONG_DOUBLE)?;
+                        let tid_u32 = resolve_tid_index(&table_id_map, tid, SEC_INDEX_LONG_DOUBLE)?;
                         let chunk_len = sec.read_varuint32("idx_long_double.chunk_len")?;
                         if chunk_len == 0 {
                             return Err(StateError::Snapshot(format!(
@@ -932,131 +1042,133 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX_LONG_DOUBLE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
+                        bucketer.begin_chunk(tid_u32);
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx_long_double.primary_key")?;
                             let payer = sec.read_u64("idx_long_double.payer")?;
                             let bits = sec.read_array::<16>("idx_long_double.secondary_key")?;
-                            let sec_key = Float128Key::from_bytes(bits)?;
-                            let mut val = [0u8; 24];
-                            val[..8].copy_from_slice(&payer.to_le_bytes());
-                            val[8..24].copy_from_slice(&bits);
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::IndexLongDouble,
-                                key: encode_primary_row_key(code, scope, table, pk).to_vec(),
-                                value: val.to_vec(),
-                            });
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::IndexLongDoubleBySecondary,
-                                key: encode_idx_long_double_secondary_key(
-                                    code, scope, table, sec_key, pk,
-                                )
-                                .to_vec(),
-                                value: bits.to_vec(),
-                            });
-                            count_rows += 1;
-                            if batch.len() >= BULK_BATCH_OPS {
-                                flush_batch(&self.backend, &mut batch)?;
-                            }
+                            bucketer
+                                .push_entry(IdxLongDoubleEntry::new(tid_u32, pk, payer, bits)?)?;
+                            total_rows_loaded += 1;
+                            progress.maybe_log(SEC_INDEX_LONG_DOUBLE, "reading", total_rows_loaded);
                         }
+                        bucketer.end_chunk()?;
                     }
                     if declared_consumed != sec_rows {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_INDEX_LONG_DOUBLE}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
                         )));
                     }
+                    bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
+                        if (merged & PROGRESS_ROW_MASK) == 0 {
+                            progress.maybe_log(SEC_INDEX_LONG_DOUBLE, "merging", total_rows_loaded);
+                        }
+                    })?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += count_rows;
                 }
                 SEC_PERMISSION => {
+                    // 2-for-1 optimization: Permission and PermissionUsage share the exact same
+                    // 16-byte key, and `last_used` sits at fixed offset `32..40` inside raw
+                    // permission bytes (`parent:8 | owner:8 | name:8 | last_updated:8 | last_used:8`).
+                    // Sort once and append both slots simultaneously via `MDBX_APPEND`.
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     let mut has_reserved = false;
                     for index in 0..sec_rows {
-                        let (owner, name, last_used, raw_bytes) = sec.read_permission_row_raw()?;
+                        let (owner, name) = sec.read_permission_row_into(&mut scratch)?;
                         let key = encode_permission_key(owner, name);
                         if index == 0 {
                             has_reserved = owner == 0 && name == 0;
                         } else if index == 1 && has_reserved {
-                            batch.push(StorageWriteOp::Put {
-                                slot: StorageSlot::SnapshotMeta,
-                                key: META_FIRST_PERMISSION.to_vec(),
-                                value: key.to_vec(),
-                            });
+                            bulk.put_unsorted(
+                                StorageSlot::SnapshotMeta,
+                                META_FIRST_PERMISSION,
+                                &key,
+                            )?;
                         }
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::Permission,
-                            key: key.to_vec(),
-                            value: raw_bytes,
-                        });
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::PermissionUsage,
-                            key: key.to_vec(),
-                            value: last_used.to_le_bytes().to_vec(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        sorter.push(&key, &scratch)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_PERMISSION, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    if !sorter.is_empty() {
+                        let mut merged = 0u64;
+                        sorter.drain_into(|k, v| {
+                            bulk.append_sorted(StorageSlot::Permission, k, v)?;
+                            bulk.append_sorted(StorageSlot::PermissionUsage, k, &v[32..40])?;
+                            merged += 1;
+                            if (merged & PROGRESS_ROW_MASK) == 0 {
+                                progress.maybe_log(SEC_PERMISSION, "merging", total_rows_loaded);
+                            }
+                            Ok(())
+                        })?;
+                    }
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_PERMISSION_LINK => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_permission_link_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::PermissionLink,
-                            key: encode_permission_link_key(
-                                row.account,
-                                row.code,
-                                row.message_type,
-                            )
-                            .to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<32>("permission_link_row")?;
+                        let account = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+                        let code = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+                        let message_type =
+                            u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes"));
+                        sorter.push(
+                            &encode_permission_link_key(account, code, message_type),
+                            &raw,
+                        )?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_PERMISSION_LINK, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::PermissionLink,
+                        SEC_PERMISSION_LINK,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_RESOURCE_LIMITS => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_resource_limits_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::ResourceLimits,
-                            key: encode_u64_key(row.owner).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<32>("resource_limits_row")?;
+                        let owner = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+                        sorter.push(&encode_u64_key(owner), &raw)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_RESOURCE_LIMITS, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::ResourceLimits,
+                        SEC_RESOURCE_LIMITS,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 SEC_RESOURCE_USAGE => {
+                    let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
-                        let row = sec.read_resource_usage_row()?;
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::ResourceUsage,
-                            key: encode_u64_key(row.owner).to_vec(),
-                            value: w.into_bytes(),
-                        });
-                        if batch.len() >= BULK_BATCH_OPS {
-                            flush_batch(&self.backend, &mut batch)?;
-                        }
+                        let raw = sec.read_array::<56>("resource_usage_row")?;
+                        let owner = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+                        sorter.push(&encode_u64_key(owner), &raw)?;
+                        total_rows_loaded += 1;
+                        progress.maybe_log(SEC_RESOURCE_USAGE, "reading", total_rows_loaded);
                     }
                     sec.ensure_eof()?;
+                    drain_slot_to_bulk(
+                        sorter,
+                        StorageSlot::ResourceUsage,
+                        SEC_RESOURCE_USAGE,
+                        &mut *bulk,
+                        &mut progress,
+                        total_rows_loaded,
+                    )?;
                     standard_sections_loaded += 1;
-                    total_rows_loaded += sec_rows;
                 }
                 _ => {
                     // Fork-specific unknown section (e.g. Ultra account_free_actions_object):
@@ -1068,39 +1180,46 @@ impl<B: FinalizedBackend> ChainState<B> {
                     encoded.extend_from_slice(&(sec_name.len() as u32).to_le_bytes());
                     encoded.extend_from_slice(sec_name.as_bytes());
                     encoded.extend_from_slice(&payload);
-                    batch.push(StorageWriteOp::Put {
-                        slot: StorageSlot::SnapshotMeta,
-                        key: meta_key,
-                        value: encoded,
-                    });
+                    bulk.put_unsorted(StorageSlot::SnapshotMeta, &meta_key, &encoded)?;
                     unknown_sections_preserved += 1;
-                    if batch.len() >= BULK_BATCH_OPS {
-                        flush_batch(&self.backend, &mut batch)?;
-                    }
                 }
+            }
+            let sec_rows_added = total_rows_loaded.saturating_sub(rows_before);
+            let sec_elapsed = sec_started.elapsed();
+            if sec_rows_added >= 10_000 || sec_elapsed >= Duration::from_secs(1) {
+                progress.log_section_done(
+                    &sec_name,
+                    sec_rows_added,
+                    sec_elapsed,
+                    total_rows_loaded,
+                );
             }
         }
 
-        // Commit all remaining rows, clear the in-DB loading sentinel, and publish
-        // `META_CHECKPOINT_KEY` atomically in one final durable Sync transaction (`PRR-058`).
-        batch.push(StorageWriteOp::Delete {
+        // Flush final bulk chunk and restore original MDBX sync flags & geometry before the
+        // final durable checkpoint commit (`PRR-058`).
+        bulk.finish()?;
+
+        let mut final_ops = Vec::with_capacity(2);
+        final_ops.push(StorageWriteOp::Delete {
             slot: StorageSlot::SnapshotMeta,
             key: META_SNAPSHOT_LOADING_KEY.to_vec(),
         });
         if let Some(ckpt) = finalized_ckpt {
-            batch.push(StorageWriteOp::Put {
+            final_ops.push(StorageWriteOp::Put {
                 slot: StorageSlot::SnapshotMeta,
                 key: META_CHECKPOINT_KEY.to_vec(),
                 value: ckpt.encode().to_vec(),
             });
         }
         self.backend
-            .apply_batch(&batch, Some(DurabilityMode::Durable))?;
-        batch.clear();
+            .apply_batch(&final_ops, Some(DurabilityMode::Durable))?;
         self.backend.sync()?;
         if let Some(bn) = head_block_num {
             self.committed_lib = bn;
         }
+
+        progress.log_complete(head_block_num, total_rows_loaded);
 
         Ok(SnapshotLoadSummary {
             version: hdr.version,
@@ -2155,20 +2274,257 @@ fn decode_unknown_meta(v: &[u8]) -> Result<(u64, &str, &[u8]), StateError> {
     Ok((rows, name, &v[12 + name_len..]))
 }
 
-fn resolve_tid(
-    map: &[(u64, u64, u64)],
-    tid: i64,
-    section: &str,
-) -> Result<(u64, u64, u64), StateError> {
+fn resolve_tid_index(map: &[(u64, u64, u64)], tid: i64, section: &str) -> Result<u32, StateError> {
     let idx = usize::try_from(tid).map_err(|_| {
         StateError::Snapshot(format!("{section}: negative flattened table_id {tid}"))
     })?;
-    map.get(idx).copied().ok_or_else(|| {
-        StateError::Snapshot(format!(
+    if idx >= map.len() {
+        return Err(StateError::Snapshot(format!(
             "{section}: flattened table_id {tid} out of bounds (table_id count = {})",
             map.len()
-        ))
+        )));
+    }
+    u32::try_from(idx).map_err(|_| {
+        StateError::Snapshot(format!("{section}: flattened table_id {tid} overflows u32"))
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_kv_section_radix(
+    sec: &mut BoundedSectionReader<'_, '_>,
+    sec_rows: u64,
+    table_id_map: &[(u64, u64, u64)],
+    tid_ranks: Arc<Vec<u32>>,
+    num_tid_ranks: u32,
+    sort_mem: usize,
+    temp_base: PathBuf,
+    scratch: &mut Vec<u8>,
+    bulk: &mut dyn BulkLoadWriter,
+    progress: &mut ProgressTracker,
+    mut total_rows_loaded: u64,
+) -> Result<u64, StateError> {
+    let mut bucketer = KvRadixBucketer::new(tid_ranks, num_tid_ranks, sort_mem, temp_base);
+    let mut declared_consumed = 0u64;
+    while sec.remaining > 0 {
+        let tid = sec.read_i64("kv.table_id")?;
+        let tid_u32 = resolve_tid_index(table_id_map, tid, SEC_KEY_VALUE)?;
+        let chunk_len = sec.read_varuint32("kv.chunk_len")?;
+        if chunk_len == 0 {
+            return Err(StateError::Snapshot(format!(
+                "{SEC_KEY_VALUE}: empty contract chunk (chunk_len == 0) for table_id {tid}"
+            )));
+        }
+        declared_consumed = declared_consumed
+            .checked_add(2 + u64::from(chunk_len))
+            .ok_or_else(|| {
+                StateError::Snapshot(format!("{SEC_KEY_VALUE}: declared row counter overflow"))
+            })?;
+        if declared_consumed > sec_rows {
+            return Err(StateError::Snapshot(format!(
+                "{SEC_KEY_VALUE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
+            )));
+        }
+        bucketer.begin_chunk(tid_u32);
+        for _ in 0..chunk_len {
+            let pk = sec.read_u64("kv.primary_key")?;
+            let payer = sec.read_u64("kv.payer")?;
+            scratch.clear();
+            scratch.extend_from_slice(&payer.to_le_bytes());
+            sec.read_bytes_append_into(scratch, "kv.value")?;
+            bucketer.push_row(pk, scratch)?;
+            total_rows_loaded += 1;
+            progress.maybe_log(SEC_KEY_VALUE, "reading", total_rows_loaded);
+        }
+        bucketer.end_chunk()?;
+    }
+    if declared_consumed != sec_rows {
+        return Err(StateError::Snapshot(format!(
+            "{SEC_KEY_VALUE}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
+        )));
+    }
+    bucketer.drain_into(table_id_map, bulk, |merged| {
+        if (merged & PROGRESS_ROW_MASK) == 0 {
+            progress.maybe_log(SEC_KEY_VALUE, "merging", total_rows_loaded);
+        }
+    })?;
+    Ok(total_rows_loaded)
+}
+
+/// Seekable uncompressed local `.bin` zero-spill fast path for `SEC_KEY_VALUE`:
+/// 1. Scans `sec` sequentially once, recording `(tid, tid_rank, rows_file_offset, chunk_len,
+///    min_pk, max_pk, is_asc)` while validating all framing and byte bounds.
+/// 2. If all chunks have strictly ascending `pk`s and sorting chunks by `(tid_rank, min_pk)`
+///    shows zero overlapping `pk` ranges within any `tid_rank`, seeks directly into `bin_path`
+///    in sorted order and streams every row straight to `MDBX_APPEND` with ZERO temp disk spill!
+/// 3. Returns `Ok(None)` if chunks are unsorted or overlap so the caller seamlessly falls back
+///    to `KvRadixBucketer` for exact last-write-wins deduplication.
+#[allow(clippy::too_many_arguments)]
+fn try_load_kv_seekable_bin(
+    bin_path: &Path,
+    _payload_start: u64,
+    _payload_len: u64,
+    sec_rows: u64,
+    table_id_map: &[(u64, u64, u64)],
+    tid_ranks: &[u32],
+    sec: &mut BoundedSectionReader<'_, '_>,
+    bulk: &mut dyn BulkLoadWriter,
+    progress: &mut ProgressTracker,
+    base_rows_loaded: u64,
+) -> Result<Option<u64>, StateError> {
+    struct SeekKvChunk {
+        tid: u32,
+        tid_rank: u32,
+        rows_file_offset: u64,
+        chunk_len: u32,
+        min_pk: u64,
+        max_pk: u64,
+    }
+    let mut chunks: Vec<SeekKvChunk> = Vec::new();
+    let mut all_asc = true;
+    let mut declared_consumed = 0u64;
+    let mut total_kv_rows = 0u64;
+
+    while sec.remaining > 0 {
+        let tid = sec.read_i64("kv.table_id")?;
+        let tid_u32 = resolve_tid_index(table_id_map, tid, SEC_KEY_VALUE)?;
+        let chunk_len = sec.read_varuint32("kv.chunk_len")?;
+        if chunk_len == 0 {
+            return Err(StateError::Snapshot(format!(
+                "{SEC_KEY_VALUE}: empty contract chunk (chunk_len == 0) for table_id {tid}"
+            )));
+        }
+        declared_consumed = declared_consumed
+            .checked_add(2 + u64::from(chunk_len))
+            .ok_or_else(|| {
+                StateError::Snapshot(format!("{SEC_KEY_VALUE}: declared row counter overflow"))
+            })?;
+        if declared_consumed > sec_rows {
+            return Err(StateError::Snapshot(format!(
+                "{SEC_KEY_VALUE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
+            )));
+        }
+        let rows_file_offset = sec.stream_offset();
+        let mut min_pk = u64::MAX;
+        let mut max_pk = 0u64;
+        let mut last_pk = 0u64;
+        for row_idx in 0..chunk_len {
+            let pk = sec.read_u64("kv.primary_key")?;
+            let _payer = sec.read_u64("kv.payer")?;
+            let val_len = sec.read_varuint32("kv.value")? as usize;
+            if val_len > MAX_SIZE_OF_BYTE_ARRAYS {
+                return Err(StateError::Snapshot(format!(
+                    "kv.value length {val_len} exceeds MAX_SIZE_OF_BYTE_ARRAYS"
+                )));
+            }
+            sec.skip_bytes(val_len, "kv.value")?;
+            if row_idx == 0 {
+                min_pk = pk;
+                max_pk = pk;
+                last_pk = pk;
+            } else {
+                if pk <= last_pk {
+                    all_asc = false;
+                }
+                if pk < min_pk {
+                    min_pk = pk;
+                }
+                if pk > max_pk {
+                    max_pk = pk;
+                }
+                last_pk = pk;
+            }
+            total_kv_rows += 1;
+        }
+        if all_asc {
+            chunks.push(SeekKvChunk {
+                tid: tid_u32,
+                tid_rank: tid_ranks[tid_u32 as usize],
+                rows_file_offset,
+                chunk_len,
+                min_pk,
+                max_pk,
+            });
+        }
+    }
+    if declared_consumed != sec_rows {
+        return Err(StateError::Snapshot(format!(
+            "{SEC_KEY_VALUE}: declared row_count {sec_rows} != actual chunk framing+rows {declared_consumed}"
+        )));
+    }
+    if !all_asc {
+        return Ok(None);
+    }
+    chunks.sort_unstable_by(|a, b| {
+        a.tid_rank
+            .cmp(&b.tid_rank)
+            .then_with(|| a.min_pk.cmp(&b.min_pk))
+    });
+    let non_overlapping = chunks
+        .windows(2)
+        .all(|w| w[0].tid_rank < w[1].tid_rank || w[0].max_pk < w[1].min_pk);
+    if !non_overlapping {
+        return Ok(None);
+    }
+
+    let file = File::open(bin_path).map_err(|e| {
+        StateError::Snapshot(format!(
+            "reopen seekable raw snapshot '{}': {e}",
+            bin_path.display()
+        ))
+    })?;
+    let mut br = BufReader::with_capacity(256 * 1024, file);
+    let mut val_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut loaded = 0u64;
+    let mut cur_file_pos = u64::MAX;
+
+    for chunk in chunks {
+        if cur_file_pos != chunk.rows_file_offset {
+            br.seek(SeekFrom::Start(chunk.rows_file_offset))
+                .map_err(|e| {
+                    StateError::Snapshot(format!("seek raw snapshot '{}': {e}", bin_path.display()))
+                })?;
+        }
+        let (code, scope, table) = table_id_map[chunk.tid as usize];
+        let mut chunk_bytes = 0u64;
+        for _ in 0..chunk.chunk_len {
+            let mut pk_payer = [0u8; 16];
+            br.read_exact(&mut pk_payer)
+                .map_err(|e| StateError::Snapshot(format!("read seekable kv row header: {e}")))?;
+            let pk = u64::from_le_bytes(pk_payer[0..8].try_into().expect("8 bytes"));
+            let (val_len, varint_bytes) = read_varuint32_from_read(&mut br)?;
+            chunk_bytes += 16 + varint_bytes as u64 + u64::from(val_len);
+            val_buf.clear();
+            val_buf.extend_from_slice(&pk_payer[8..16]);
+            let start = val_buf.len();
+            val_buf.resize(start + val_len as usize, 0);
+            br.read_exact(&mut val_buf[start..])
+                .map_err(|e| StateError::Snapshot(format!("read seekable kv row value: {e}")))?;
+            let key = encode_primary_row_key(code, scope, table, pk);
+            bulk.append_sorted(StorageSlot::KeyValue, &key, &val_buf)?;
+            loaded += 1;
+            progress.maybe_log(SEC_KEY_VALUE, "merging", base_rows_loaded + loaded);
+        }
+        cur_file_pos = chunk.rows_file_offset + chunk_bytes;
+    }
+    Ok(Some(total_kv_rows))
+}
+
+fn read_varuint32_from_read<R: Read>(r: &mut R) -> Result<(u32, usize), StateError> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    let mut b = [0u8; 1];
+    for count in 1..=5 {
+        r.read_exact(&mut b)
+            .map_err(|e| StateError::Snapshot(format!("read seekable varuint32: {e}")))?;
+        val |= u32::from(b[0] & 0x7f) << shift;
+        if (b[0] & 0x80) == 0 {
+            return Ok((val, count));
+        }
+        shift += 7;
+    }
+    Err(StateError::Snapshot(
+        "malformed varuint32 in seekable kv row".to_owned(),
+    ))
 }
 
 const fn varuint32_len(mut v: u32) -> u64 {
@@ -2180,27 +2536,502 @@ const fn varuint32_len(mut v: u32) -> u64 {
     len
 }
 
-fn open_decompressed_reader<'a>(
+struct ProgressCounters {
+    compressed_read: Arc<AtomicU64>,
+    uncompressed_read: Arc<AtomicU64>,
+    total_compressed: Option<u64>,
+}
+
+struct ProgressTracker {
+    started: Instant,
+    last_log: Instant,
+    counters: ProgressCounters,
+}
+
+impl ProgressTracker {
+    fn new(counters: ProgressCounters) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_log: now,
+            counters,
+        }
+    }
+
+    #[inline]
+    fn maybe_log(&mut self, section: &str, phase: &'static str, rows_loaded: u64) {
+        if (rows_loaded & PROGRESS_ROW_MASK) != 0 {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_log) < PROGRESS_LOG_INTERVAL {
+            return;
+        }
+        self.last_log = now;
+        self.emit_log(section, phase, rows_loaded, now);
+    }
+
+    fn emit_log(&self, section: &str, phase: &'static str, rows_loaded: u64, now: Instant) {
+        let elapsed_s = now.duration_since(self.started).as_secs_f64().max(1e-6);
+        let compressed_bytes = self.counters.compressed_read.load(Ordering::Relaxed);
+        let uncompressed_bytes = self.counters.uncompressed_read.load(Ordering::Relaxed);
+        let compressed_mb = compressed_bytes as f64 / (1024.0 * 1024.0);
+        let uncompressed_mb = uncompressed_bytes as f64 / (1024.0 * 1024.0);
+        let rows_per_sec = (rows_loaded as f64 / elapsed_s) as u64;
+        if let Some(total) = self.counters.total_compressed.filter(|&t| t > 0) {
+            let total_mb = total as f64 / (1024.0 * 1024.0);
+            let pct = ((compressed_bytes as f64 / total as f64) * 100.0).min(100.0);
+            let eta_s = if compressed_bytes > 0 && compressed_bytes < total {
+                let rate = compressed_bytes as f64 / elapsed_s;
+                ((total - compressed_bytes) as f64 / rate) as u64
+            } else {
+                0
+            };
+            tracing::info!(
+                target: "snapshot",
+                section,
+                phase,
+                compressed_mb = format_args!("{compressed_mb:.1}"),
+                total_mb = format_args!("{total_mb:.1}"),
+                pct = format_args!("{pct:.1}"),
+                uncompressed_mb = format_args!("{uncompressed_mb:.1}"),
+                rows_loaded,
+                rows_per_sec,
+                elapsed_s = format_args!("{elapsed_s:.1}"),
+                eta_s,
+                "snapshot import: {section} ({phase}) {compressed_mb:.1}/{total_mb:.1} MiB ({pct:.1}%) uncomp={uncompressed_mb:.1} MiB rows={rows_loaded} ({rows_per_sec}/s) elapsed={elapsed_s:.1}s eta={eta_s}s"
+            );
+        } else {
+            tracing::info!(
+                target: "snapshot",
+                section,
+                phase,
+                compressed_mb = format_args!("{compressed_mb:.1}"),
+                uncompressed_mb = format_args!("{uncompressed_mb:.1}"),
+                rows_loaded,
+                rows_per_sec,
+                elapsed_s = format_args!("{elapsed_s:.1}"),
+                "snapshot import: {section} ({phase}) comp={compressed_mb:.1} MiB uncomp={uncompressed_mb:.1} MiB rows={rows_loaded} ({rows_per_sec}/s) elapsed={elapsed_s:.1}s"
+            );
+        }
+    }
+
+    fn log_section_done(
+        &mut self,
+        section: &str,
+        section_rows: u64,
+        sec_elapsed: Duration,
+        total_rows: u64,
+    ) {
+        let now = Instant::now();
+        self.last_log = now;
+        let sec_s = sec_elapsed.as_secs_f64();
+        let elapsed_s = now.duration_since(self.started).as_secs_f64();
+        let uncompressed_mb =
+            self.counters.uncompressed_read.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            target: "snapshot",
+            section,
+            section_rows,
+            section_s = format_args!("{sec_s:.2}"),
+            total_rows,
+            uncompressed_mb = format_args!("{uncompressed_mb:.1}"),
+            elapsed_s = format_args!("{elapsed_s:.1}"),
+            "snapshot section done: {section} rows={section_rows} in {sec_s:.2}s (total_rows={total_rows}, uncomp={uncompressed_mb:.1} MiB, elapsed={elapsed_s:.1}s)"
+        );
+    }
+
+    fn log_complete(&self, head_block_num: Option<u32>, total_rows: u64) {
+        let elapsed_s = self.started.elapsed().as_secs_f64().max(1e-6);
+        let compressed_mb =
+            self.counters.compressed_read.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let uncompressed_mb =
+            self.counters.uncompressed_read.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let rows_per_sec = (total_rows as f64 / elapsed_s) as u64;
+        tracing::info!(
+            target: "snapshot",
+            head_block_num = ?head_block_num,
+            total_rows,
+            rows_per_sec,
+            compressed_mb = format_args!("{compressed_mb:.1}"),
+            uncompressed_mb = format_args!("{uncompressed_mb:.1}"),
+            elapsed_s = format_args!("{elapsed_s:.2}"),
+            "snapshot import complete: head={head_block_num:?} rows={total_rows} ({rows_per_sec}/s) comp={compressed_mb:.1} MiB uncomp={uncompressed_mb:.1} MiB in {elapsed_s:.2}s"
+        );
+    }
+}
+
+fn drain_slot_to_bulk(
+    sorter: SlotSorter,
+    slot: StorageSlot,
+    section: &str,
+    bulk: &mut dyn BulkLoadWriter,
+    progress: &mut ProgressTracker,
+    total_rows_loaded: u64,
+) -> Result<(), StateError> {
+    if sorter.is_empty() {
+        return Ok(());
+    }
+    let mut merged = 0u64;
+    sorter.drain_into(|k, v| {
+        bulk.append_sorted(slot, k, v)?;
+        merged += 1;
+        if (merged & PROGRESS_ROW_MASK) == 0 {
+            progress.maybe_log(section, "merging", total_rows_loaded);
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Counting `Read` wrapper tracking raw (compressed or raw `.bin`) bytes consumed from disk/memory.
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+enum StreamSource<'a> {
+    /// Background reader/decompressor thread streaming recycled 2 MiB chunks so disk read and
+    /// native `libzstd` decompression overlap 100% with row parsing and sorting.
+    Pipelined {
+        rx: Option<Receiver<io::Result<Vec<u8>>>>,
+        recycle_tx: Option<SyncSender<Vec<u8>>>,
+        handle: Option<JoinHandle<()>>,
+    },
+    /// Synchronous direct stream used for borrowed in-memory slices (`SnapshotInput::Bytes`).
+    Direct(Box<dyn Read + 'a>),
+}
+
+/// Concrete buffered snapshot stream with inline slice reads (zero virtual dispatch per field).
+struct BufferedSnapshotStream<'a> {
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+    eof: bool,
+    bytes_consumed: u64,
+    source: StreamSource<'a>,
+    uncompressed_read: Arc<AtomicU64>,
+}
+
+impl Drop for BufferedSnapshotStream<'_> {
+    fn drop(&mut self) {
+        if let StreamSource::Pipelined {
+            rx,
+            recycle_tx,
+            handle,
+        } = &mut self.source
+        {
+            // Drop both channels before joining so the background thread exits promptly on
+            // early return/error instead of blocking on a full channel.
+            drop(rx.take());
+            drop(recycle_tx.take());
+            if let Some(h) = handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl BufferedSnapshotStream<'_> {
+    fn refill(&mut self) -> Result<bool, StateError> {
+        if self.eof {
+            return Ok(false);
+        }
+        match &mut self.source {
+            StreamSource::Pipelined { rx, recycle_tx, .. } => {
+                // Return previous chunk buffer to background pool for reuse (zero reallocs).
+                if let Some(rtx) = recycle_tx.as_ref()
+                    && self.buf.capacity() >= PIPE_CHUNK_BYTES
+                {
+                    let old = std::mem::take(&mut self.buf);
+                    let _ = rtx.try_send(old);
+                }
+                let Some(rx_ref) = rx.as_ref() else {
+                    self.eof = true;
+                    return Ok(false);
+                };
+                match rx_ref.recv() {
+                    Ok(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            self.eof = true;
+                            self.pos = 0;
+                            self.end = 0;
+                            return Ok(false);
+                        }
+                        self.uncompressed_read
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        self.pos = 0;
+                        self.end = chunk.len();
+                        self.buf = chunk;
+                        Ok(true)
+                    }
+                    Ok(Err(e)) => Err(StateError::Snapshot(format!("read snapshot stream: {e}"))),
+                    Err(_) => {
+                        self.eof = true;
+                        self.pos = 0;
+                        self.end = 0;
+                        Ok(false)
+                    }
+                }
+            }
+            StreamSource::Direct(inner) => {
+                if self.buf.is_empty() {
+                    self.buf.resize(IO_BUF_LEN, 0);
+                }
+                let n = inner
+                    .read(&mut self.buf)
+                    .map_err(|e| StateError::Snapshot(format!("read snapshot stream: {e}")))?;
+                if n == 0 {
+                    self.eof = true;
+                    self.pos = 0;
+                    self.end = 0;
+                    return Ok(false);
+                }
+                self.uncompressed_read
+                    .fetch_add(n as u64, Ordering::Relaxed);
+                self.pos = 0;
+                self.end = n;
+                Ok(true)
+            }
+        }
+    }
+
+    #[inline]
+    fn read_exact_fast(&mut self, mut dst: &mut [u8], ctx: &'static str) -> Result<(), StateError> {
+        let total = dst.len() as u64;
+        let avail = self.end - self.pos;
+        if avail >= dst.len() {
+            let next = self.pos + dst.len();
+            dst.copy_from_slice(&self.buf[self.pos..next]);
+            self.pos = next;
+            self.bytes_consumed += total;
+            return Ok(());
+        }
+        while !dst.is_empty() {
+            let avail = self.end - self.pos;
+            if avail == 0 {
+                if !self.refill()? {
+                    return Err(StateError::Snapshot(format!("read {ctx}: unexpected EOF")));
+                }
+                continue;
+            }
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            self.bytes_consumed += take as u64;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_fast(&mut self, mut len: usize, ctx: &'static str) -> Result<(), StateError> {
+        while len > 0 {
+            let avail = self.end - self.pos;
+            if avail == 0 {
+                if !self.refill()? {
+                    return Err(StateError::Snapshot(format!("skip {ctx}: unexpected EOF")));
+                }
+                continue;
+            }
+            let take = avail.min(len);
+            self.pos += take;
+            self.bytes_consumed += take as u64;
+            len -= take;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_u8_fast(&mut self, ctx: &'static str) -> Result<u8, StateError> {
+        if self.pos < self.end {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            self.bytes_consumed += 1;
+            return Ok(b);
+        }
+        let mut arr = [0u8; 1];
+        self.read_exact_fast(&mut arr, ctx)?;
+        Ok(arr[0])
+    }
+}
+
+fn open_snapshot_stream<'a>(
     input: SnapshotInput<'a>,
-) -> Result<Box<dyn Read + 'a>, StateError> {
+) -> Result<
+    (
+        BufferedSnapshotStream<'a>,
+        ProgressCounters,
+        Option<PathBuf>,
+    ),
+    StateError,
+> {
+    let compressed_read = Arc::new(AtomicU64::new(0));
+    let uncompressed_read = Arc::new(AtomicU64::new(0));
+
     match input {
         SnapshotInput::Path(path) => {
             let mut file = File::open(path).map_err(|e| {
                 StateError::Snapshot(format!("open snapshot '{}': {e}", path.display()))
             })?;
+            let total_compressed = file.metadata().ok().map(|m| m.len());
             let mut magic = [0u8; 4];
             let n = read_prefix(&mut file, &mut magic).map_err(|e| {
                 StateError::Snapshot(format!("peek snapshot '{}': {e}", path.display()))
             })?;
+            let is_zst = is_zstd_input(&magic[..n], Some(path));
+            let is_gz = !is_zst && is_gzip_input(&magic[..n], Some(path));
+            let seekable_raw_bin =
+                (!is_zst && !is_gz && total_compressed.is_some()).then(|| path.to_path_buf());
+
             let chained = Cursor::new(magic[..n].to_vec()).chain(file);
-            let buffered = BufReader::with_capacity(IO_BUF_LEN, chained);
-            wrap_decompressor(buffered, &magic[..n], Some(path))
+            let counting = CountingReader {
+                inner: chained,
+                bytes_read: Arc::clone(&compressed_read),
+            };
+            let buffered = BufReader::with_capacity(FILE_READ_BUF_BYTES, counting);
+            let mut decompressed: Box<dyn Read + Send> = if is_zst {
+                let dec = zstd::stream::read::Decoder::with_buffer(buffered)
+                    .map_err(|e| StateError::Snapshot(format!("init zstd decoder: {e}")))?;
+                Box::new(dec)
+            } else if is_gz {
+                Box::new(GzDecoder::new(buffered))
+            } else {
+                Box::new(buffered)
+            };
+
+            let (chunk_tx, chunk_rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(PIPE_QUEUE_DEPTH);
+            let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_QUEUE_DEPTH + 2);
+            let handle = thread::Builder::new()
+                .name("antelope-snap-read".to_owned())
+                .spawn(move || {
+                    loop {
+                        let mut buf = recycle_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(PIPE_CHUNK_BYTES));
+                        buf.resize(PIPE_CHUNK_BYTES, 0);
+                        let mut filled = 0usize;
+                        let mut err: Option<io::Error> = None;
+                        while filled < PIPE_CHUNK_BYTES {
+                            match decompressed.read(&mut buf[filled..]) {
+                                Ok(0) => break,
+                                Ok(n) => filled += n,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if filled > 0 {
+                            buf.truncate(filled);
+                            if chunk_tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        if let Some(e) = err {
+                            let _ = chunk_tx.send(Err(e));
+                            break;
+                        }
+                        if filled < PIPE_CHUNK_BYTES {
+                            let _ = chunk_tx.send(Ok(Vec::new()));
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| StateError::Snapshot(format!("spawn snapshot reader thread: {e}")))?;
+
+            let stream = BufferedSnapshotStream {
+                buf: Vec::new(),
+                pos: 0,
+                end: 0,
+                eof: false,
+                bytes_consumed: 0,
+                source: StreamSource::Pipelined {
+                    rx: Some(chunk_rx),
+                    recycle_tx: Some(recycle_tx),
+                    handle: Some(handle),
+                },
+                uncompressed_read: Arc::clone(&uncompressed_read),
+            };
+            Ok((
+                stream,
+                ProgressCounters {
+                    compressed_read,
+                    uncompressed_read,
+                    total_compressed,
+                },
+                seekable_raw_bin,
+            ))
         }
         SnapshotInput::Bytes(bytes) => {
+            let total_compressed = Some(bytes.len() as u64);
             let prefix_len = bytes.len().min(4);
-            wrap_decompressor(Cursor::new(bytes), &bytes[..prefix_len], None)
+            let is_zst = is_zstd_input(&bytes[..prefix_len], None);
+            let is_gz = !is_zst && is_gzip_input(&bytes[..prefix_len], None);
+            let counting = CountingReader {
+                inner: Cursor::new(bytes),
+                bytes_read: Arc::clone(&compressed_read),
+            };
+            let decompressed: Box<dyn Read + 'a> = if is_zst {
+                let dec = zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(
+                    IO_BUF_LEN, counting,
+                ))
+                .map_err(|e| StateError::Snapshot(format!("init zstd decoder: {e}")))?;
+                Box::new(dec)
+            } else if is_gz {
+                Box::new(GzDecoder::new(BufReader::with_capacity(
+                    IO_BUF_LEN, counting,
+                )))
+            } else {
+                Box::new(counting)
+            };
+            let stream = BufferedSnapshotStream {
+                buf: Vec::new(),
+                pos: 0,
+                end: 0,
+                eof: false,
+                bytes_consumed: 0,
+                source: StreamSource::Direct(decompressed),
+                uncompressed_read: Arc::clone(&uncompressed_read),
+            };
+            Ok((
+                stream,
+                ProgressCounters {
+                    compressed_read,
+                    uncompressed_read,
+                    total_compressed,
+                },
+                None,
+            ))
         }
     }
+}
+
+fn is_zstd_input(prefix: &[u8], path: Option<&Path>) -> bool {
+    (prefix.len() >= 4 && prefix[..4] == ZSTD_MAGIC)
+        || path.is_some_and(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
+        })
+}
+
+fn is_gzip_input(prefix: &[u8], path: Option<&Path>) -> bool {
+    (prefix.len() >= 2 && prefix[..2] == GZIP_MAGIC)
+        || path.is_some_and(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+        })
 }
 
 fn read_prefix<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
@@ -2215,57 +3046,36 @@ fn read_prefix<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-fn wrap_decompressor<'a, R: Read + 'a>(
-    reader: R,
-    prefix: &[u8],
-    path: Option<&Path>,
-) -> Result<Box<dyn Read + 'a>, StateError> {
-    let is_zst = prefix.len() >= 4 && prefix[..4] == ZSTD_MAGIC
-        || path.is_some_and(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
-        });
-    if is_zst {
-        let dec = StreamingDecoder::new(reader)
-            .map_err(|e| StateError::Snapshot(format!("init zstd decoder: {e}")))?;
-        return Ok(Box::new(BufReader::with_capacity(IO_BUF_LEN, dec)));
+#[inline]
+fn write_varuint32_into(out: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+            out.push(b);
+        } else {
+            out.push(b);
+            break;
+        }
     }
-    let is_gz = prefix.len() >= 2 && prefix[..2] == GZIP_MAGIC
-        || path.is_some_and(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
-        });
-    if is_gz {
-        return Ok(Box::new(BufReader::with_capacity(
-            IO_BUF_LEN,
-            GzDecoder::new(reader),
-        )));
-    }
-    Ok(Box::new(reader))
 }
 
-fn read_exact_io<R: Read>(r: &mut R, buf: &mut [u8], ctx: &'static str) -> Result<(), StateError> {
-    r.read_exact(buf)
-        .map_err(|e| StateError::Snapshot(format!("read {ctx}: {e}")))
-}
-
-fn read_u32_io<R: Read>(r: &mut R, ctx: &'static str) -> Result<u32, StateError> {
+fn read_u32_io(r: &mut BufferedSnapshotStream<'_>, ctx: &'static str) -> Result<u32, StateError> {
     let mut b = [0u8; 4];
-    read_exact_io(r, &mut b, ctx)?;
+    r.read_exact_fast(&mut b, ctx)?;
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_u64_io<R: Read>(r: &mut R, ctx: &'static str) -> Result<u64, StateError> {
+fn read_u64_io(r: &mut BufferedSnapshotStream<'_>, ctx: &'static str) -> Result<u64, StateError> {
     let mut b = [0u8; 8];
-    read_exact_io(r, &mut b, ctx)?;
+    r.read_exact_fast(&mut b, ctx)?;
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_next_section<'a, R: Read>(
-    r: &'a mut R,
-) -> Result<Option<(String, u64, BoundedSectionReader<'a, R>)>, StateError> {
+fn read_next_section<'a, 'r>(
+    r: &'a mut BufferedSnapshotStream<'r>,
+) -> Result<Option<(String, u64, BoundedSectionReader<'a, 'r>)>, StateError> {
     let section_size = read_u64_io(r, "section size")?;
     if section_size == u64::MAX {
         return Ok(None);
@@ -2277,13 +3087,12 @@ fn read_next_section<'a, R: Read>(
     }
     let row_count = read_u64_io(r, "section row_count")?;
     let mut name_bytes = Vec::with_capacity(64);
-    let mut b = [0u8; 1];
     loop {
-        read_exact_io(r, &mut b, "section name")?;
-        if b[0] == 0 {
+        let b = r.read_u8_fast("section name")?;
+        if b == 0 {
             break;
         }
-        name_bytes.push(b[0]);
+        name_bytes.push(b);
         if name_bytes.len() > 256 {
             return Err(StateError::Snapshot(
                 "section name exceeded 256 bytes without NUL terminator".to_owned(),
@@ -2309,12 +3118,32 @@ fn read_next_section<'a, R: Read>(
     )))
 }
 
-struct BoundedSectionReader<'a, R: Read> {
-    reader: &'a mut R,
+struct BoundedSectionReader<'a, 'r> {
+    reader: &'a mut BufferedSnapshotStream<'r>,
     remaining: u64,
 }
 
-impl<R: Read> BoundedSectionReader<'_, R> {
+impl BoundedSectionReader<'_, '_> {
+    #[inline]
+    fn stream_offset(&self) -> u64 {
+        self.reader.bytes_consumed
+    }
+
+    #[inline]
+    fn skip_bytes(&mut self, len: usize, ctx: &'static str) -> Result<(), StateError> {
+        let need = len as u64;
+        if need > self.remaining {
+            return Err(StateError::Snapshot(format!(
+                "section underflow skipping {ctx}: need {need}, remaining {}",
+                self.remaining
+            )));
+        }
+        self.reader.skip_fast(len, ctx)?;
+        self.remaining -= need;
+        Ok(())
+    }
+
+    #[inline]
     fn read_exact(&mut self, buf: &mut [u8], ctx: &'static str) -> Result<(), StateError> {
         let need = buf.len() as u64;
         if need > self.remaining {
@@ -2323,9 +3152,7 @@ impl<R: Read> BoundedSectionReader<'_, R> {
                 self.remaining
             )));
         }
-        self.reader
-            .read_exact(buf)
-            .map_err(|e| StateError::Snapshot(format!("read {ctx}: {e}")))?;
+        self.reader.read_exact_fast(buf, ctx)?;
         self.remaining -= need;
         Ok(())
     }
@@ -2340,11 +3167,12 @@ impl<R: Read> BoundedSectionReader<'_, R> {
         Ok(())
     }
 
-    fn read_exact_incremental(
+    fn read_exact_append_into(
         &mut self,
+        out: &mut Vec<u8>,
         len: usize,
         ctx: &'static str,
-    ) -> Result<Vec<u8>, StateError> {
+    ) -> Result<(), StateError> {
         let need = len as u64;
         if need > self.remaining {
             return Err(StateError::Snapshot(format!(
@@ -2352,16 +3180,21 @@ impl<R: Read> BoundedSectionReader<'_, R> {
                 self.remaining
             )));
         }
-        let mut buf = Vec::with_capacity(len.min(INCREMENTAL_READ_CHUNK_LEN));
-        let mut scratch = [0u8; INCREMENTAL_READ_CHUNK_LEN];
+        if len <= INCREMENTAL_READ_CHUNK_LEN {
+            let start = out.len();
+            out.resize(start + len, 0);
+            self.read_exact(&mut out[start..start + len], ctx)?;
+            return Ok(());
+        }
         let mut left = len;
         while left > 0 {
             let chunk = left.min(INCREMENTAL_READ_CHUNK_LEN);
-            self.read_exact(&mut scratch[..chunk], ctx)?;
-            buf.extend_from_slice(&scratch[..chunk]);
+            let start = out.len();
+            out.resize(start + chunk, 0);
+            self.read_exact(&mut out[start..start + chunk], ctx)?;
             left -= chunk;
         }
-        Ok(buf)
+        Ok(())
     }
 
     fn read_all_bounded(&mut self, max_len: usize) -> Result<Vec<u8>, StateError> {
@@ -2372,39 +3205,46 @@ impl<R: Read> BoundedSectionReader<'_, R> {
                 "section length {len} exceeds bound {max_len}"
             )));
         }
-        self.read_exact_incremental(len, "section payload")
+        let mut buf = Vec::with_capacity(len.min(INCREMENTAL_READ_CHUNK_LEN));
+        self.read_exact_append_into(&mut buf, len, "section payload")?;
+        Ok(buf)
     }
 
+    #[inline]
     fn read_array<const N: usize>(&mut self, ctx: &'static str) -> Result<[u8; N], StateError> {
         let mut arr = [0u8; N];
         self.read_exact(&mut arr, ctx)?;
         Ok(arr)
     }
 
+    #[inline]
     fn read_u8(&mut self, ctx: &'static str) -> Result<u8, StateError> {
-        Ok(self.read_array::<1>(ctx)?[0])
+        if self.remaining == 0 {
+            return Err(StateError::Snapshot(format!(
+                "section underflow reading {ctx}: need 1, remaining 0"
+            )));
+        }
+        let b = self.reader.read_u8_fast(ctx)?;
+        self.remaining -= 1;
+        Ok(b)
     }
 
-    fn read_u16(&mut self, ctx: &'static str) -> Result<u16, StateError> {
-        Ok(u16::from_le_bytes(self.read_array::<2>(ctx)?))
-    }
-
-    fn read_u32(&mut self, ctx: &'static str) -> Result<u32, StateError> {
-        Ok(u32::from_le_bytes(self.read_array::<4>(ctx)?))
-    }
-
+    #[inline]
     fn read_u64(&mut self, ctx: &'static str) -> Result<u64, StateError> {
         Ok(u64::from_le_bytes(self.read_array::<8>(ctx)?))
     }
 
+    #[inline]
     fn read_i64(&mut self, ctx: &'static str) -> Result<i64, StateError> {
         Ok(i64::from_le_bytes(self.read_array::<8>(ctx)?))
     }
 
+    #[inline]
     fn read_u128(&mut self, ctx: &'static str) -> Result<u128, StateError> {
         Ok(u128::from_le_bytes(self.read_array::<16>(ctx)?))
     }
 
+    #[inline]
     fn read_varuint32(&mut self, ctx: &'static str) -> Result<u32, StateError> {
         let mut val = 0u32;
         let mut shift = 0u32;
@@ -2421,123 +3261,103 @@ impl<R: Read> BoundedSectionReader<'_, R> {
         )))
     }
 
-    fn read_bytes(&mut self, ctx: &'static str) -> Result<Vec<u8>, StateError> {
+    /// Reads a varuint32-prefixed byte array and appends ONLY the raw bytes (without the length
+    /// prefix) into `out`.
+    fn read_bytes_append_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        ctx: &'static str,
+    ) -> Result<usize, StateError> {
         let len = self.read_varuint32(ctx)? as usize;
         if len > MAX_SIZE_OF_BYTE_ARRAYS {
             return Err(StateError::Snapshot(format!(
                 "{ctx} length {len} exceeds MAX_SIZE_OF_BYTE_ARRAYS"
             )));
         }
-        self.read_exact_incremental(len, ctx)
+        self.read_exact_append_into(out, len, ctx)?;
+        Ok(len)
     }
 
-    fn read_account_row(&mut self) -> Result<AccountRow, StateError> {
-        Ok(AccountRow {
-            name: self.read_u64("account.name")?,
-            creation_date: self.read_u32("account.creation_date")?,
-            abi: self.read_bytes("account.abi")?,
-        })
+    /// Reads a varuint32-prefixed byte array and appends both the canonical varuint32 length and
+    /// raw payload bytes into `out`.
+    fn read_bytes_with_len_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        ctx: &'static str,
+    ) -> Result<usize, StateError> {
+        let len = self.read_varuint32(ctx)?;
+        if (len as usize) > MAX_SIZE_OF_BYTE_ARRAYS {
+            return Err(StateError::Snapshot(format!(
+                "{ctx} length {len} exceeds MAX_SIZE_OF_BYTE_ARRAYS"
+            )));
+        }
+        write_varuint32_into(out, len);
+        self.read_exact_append_into(out, len as usize, ctx)?;
+        Ok(len as usize)
     }
 
-    fn read_account_metadata_row(&mut self) -> Result<AccountMetadataRow, StateError> {
-        Ok(AccountMetadataRow {
-            name: self.read_u64("account_metadata.name")?,
-            recv_sequence: self.read_u64("account_metadata.recv_sequence")?,
-            auth_sequence: self.read_u64("account_metadata.auth_sequence")?,
-            code_sequence: self.read_u64("account_metadata.code_sequence")?,
-            abi_sequence: self.read_u64("account_metadata.abi_sequence")?,
-            code_hash: self.read_array::<32>("account_metadata.code_hash")?,
-            last_code_update: self.read_i64("account_metadata.last_code_update")?,
-            flags: self.read_u32("account_metadata.flags")?,
-            vm_type: self.read_u8("account_metadata.vm_type")?,
-            vm_version: self.read_u8("account_metadata.vm_version")?,
-        })
+    fn read_account_raw_into(&mut self, out: &mut Vec<u8>) -> Result<u64, StateError> {
+        out.clear();
+        let hdr = self.read_array::<12>("account.header")?;
+        let name = u64::from_le_bytes(hdr[0..8].try_into().expect("8 bytes"));
+        out.extend_from_slice(&hdr);
+        self.read_bytes_with_len_into(out, "account.abi")?;
+        Ok(name)
     }
 
-    fn read_account_ram_correction_row(&mut self) -> Result<AccountRamCorrectionRow, StateError> {
-        Ok(AccountRamCorrectionRow {
-            name: self.read_u64("account_ram_correction.name")?,
-            ram_correction: self.read_u64("account_ram_correction.ram_correction")?,
-        })
+    fn read_gen_tx_raw_into(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<([u8; 32], u64, u128), StateError> {
+        out.clear();
+        // trx_id:32 | sender:8 | sender_id:16 | payer:8 | delay_until:8 | expiration:8 | published:8
+        let hdr = self.read_array::<88>("generated_transaction.header")?;
+        let trx_id: [u8; 32] = hdr[0..32].try_into().expect("32 bytes");
+        let sender = u64::from_le_bytes(hdr[32..40].try_into().expect("8 bytes"));
+        let sender_id = u128::from_le_bytes(hdr[40..56].try_into().expect("16 bytes"));
+        out.extend_from_slice(&hdr);
+        self.read_bytes_with_len_into(out, "generated_transaction.packed_trx")?;
+        Ok((trx_id, sender, sender_id))
     }
 
-    fn read_block_summary_row(&mut self) -> Result<BlockSummaryRow, StateError> {
-        Ok(BlockSummaryRow {
-            block_id: self.read_array::<32>("block_summary.block_id")?,
-        })
+    fn read_code_raw_into(&mut self, out: &mut Vec<u8>) -> Result<([u8; 32], u8, u8), StateError> {
+        out.clear();
+        let code_hash = self.read_array::<32>("code.code_hash")?;
+        out.extend_from_slice(&code_hash);
+        self.read_bytes_with_len_into(out, "code.code")?;
+        // code_ref_count:8 | first_block_used:4 | vm_type:1 | vm_version:1
+        let tail = self.read_array::<14>("code.tail")?;
+        out.extend_from_slice(&tail);
+        Ok((code_hash, tail[12], tail[13]))
     }
 
-    fn read_transaction_row(&mut self) -> Result<TransactionRow, StateError> {
-        Ok(TransactionRow {
-            expiration: self.read_u32("transaction.expiration")?,
-            trx_id: self.read_array::<32>("transaction.trx_id")?,
-        })
-    }
-
-    fn read_generated_transaction_row(&mut self) -> Result<GeneratedTransactionRow, StateError> {
-        Ok(GeneratedTransactionRow {
-            trx_id: self.read_array::<32>("generated_transaction.trx_id")?,
-            sender: self.read_u64("generated_transaction.sender")?,
-            sender_id: self.read_u128("generated_transaction.sender_id")?,
-            payer: self.read_u64("generated_transaction.payer")?,
-            delay_until: self.read_i64("generated_transaction.delay_until")?,
-            expiration: self.read_i64("generated_transaction.expiration")?,
-            published: self.read_i64("generated_transaction.published")?,
-            packed_trx: self.read_bytes("generated_transaction.packed_trx")?,
-        })
-    }
-
-    fn read_table_id_row(&mut self) -> Result<TableIdRow, StateError> {
-        Ok(TableIdRow {
-            code: self.read_u64("table_id.code")?,
-            scope: self.read_u64("table_id.scope")?,
-            table: self.read_u64("table_id.table")?,
-            payer: self.read_u64("table_id.payer")?,
-            count: self.read_u32("table_id.count")?,
-        })
-    }
-
-    fn read_code_row(&mut self) -> Result<CodeRow, StateError> {
-        Ok(CodeRow {
-            code_hash: self.read_array::<32>("code.code_hash")?,
-            code: self.read_bytes("code.code")?,
-            code_ref_count: self.read_u64("code.code_ref_count")?,
-            first_block_used: self.read_u32("code.first_block_used")?,
-            vm_type: self.read_u8("code.vm_type")?,
-            vm_version: self.read_u8("code.vm_version")?,
-        })
-    }
-
-    fn read_public_key_into(&mut self, w: &mut BinWriter) -> Result<(), StateError> {
+    fn read_public_key_into(&mut self, out: &mut Vec<u8>) -> Result<(), StateError> {
         let variant = self.read_varuint32("public_key.variant")?;
-        w.write_varuint32(variant);
+        write_varuint32_into(out, variant);
         match variant {
             // 0 = K1 (33B compressed), 1 = R1 (33B compressed), 3 = Alcor EM (33B compressed secp256k1)
             0 | 1 | 3 => {
                 let pt = self.read_array::<33>("public_key.point")?;
-                w.write_raw(&pt);
+                out.extend_from_slice(&pt);
                 Ok(())
             }
             // 2 = WebAuthn (33B point + 1B user_presence + non-empty raw byte rpid;
             // Spring `elliptic_webauthn.hpp:55-63` & `elliptic_webauthn.cpp:276-278` do NOT require UTF-8)
             2 => {
-                let pt = self.read_array::<33>("public_key.wa.point")?;
-                let up = self.read_u8("public_key.wa.user_presence")?;
-                let rpid = self.read_bytes("public_key.wa.rpid")?;
-                if rpid.is_empty() {
+                let hdr = self.read_array::<34>("public_key.wa.point_and_up")?;
+                out.extend_from_slice(&hdr);
+                let rpid_len = self.read_bytes_with_len_into(out, "public_key.wa.rpid")?;
+                if rpid_len == 0 {
                     return Err(StateError::Snapshot(
                         "webauthn pubkey must have non empty rpid".to_owned(),
                     ));
                 }
-                w.write_raw(&pt);
-                w.write_u8(up);
-                w.write_bytes(&rpid);
                 Ok(())
             }
             // 4 = Alcor ED (32B Ed25519 Solana/Phantom public key)
             4 => {
                 let pt = self.read_array::<32>("public_key.ed")?;
-                w.write_raw(&pt);
+                out.extend_from_slice(&pt);
                 Ok(())
             }
             other => Err(StateError::Snapshot(format!(
@@ -2546,80 +3366,50 @@ impl<R: Read> BoundedSectionReader<'_, R> {
         }
     }
 
-    fn read_authority_into(&mut self, w: &mut BinWriter) -> Result<(), StateError> {
-        let threshold = self.read_u32("authority.threshold")?;
-        w.write_u32(threshold);
+    fn read_authority_into(&mut self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        let threshold = self.read_array::<4>("authority.threshold")?;
+        out.extend_from_slice(&threshold);
         let keys_len = self.read_varuint32("authority.keys.len")?;
-        w.write_varuint32(keys_len);
+        write_varuint32_into(out, keys_len);
         for _ in 0..keys_len {
-            self.read_public_key_into(w)?;
-            let weight = self.read_u16("key_weight.weight")?;
-            w.write_u16(weight);
+            self.read_public_key_into(out)?;
+            let weight = self.read_array::<2>("key_weight.weight")?;
+            out.extend_from_slice(&weight);
         }
         let accounts_len = self.read_varuint32("authority.accounts.len")?;
-        w.write_varuint32(accounts_len);
-        for _ in 0..accounts_len {
-            let entry = self.read_array::<18>("permission_level_weight")?;
-            w.write_raw(&entry);
+        write_varuint32_into(out, accounts_len);
+        if accounts_len > 0 {
+            let bytes = usize::try_from(accounts_len)
+                .ok()
+                .and_then(|n| n.checked_mul(18))
+                .ok_or_else(|| {
+                    StateError::Snapshot("authority.accounts byte length overflow".to_owned())
+                })?;
+            self.read_exact_append_into(out, bytes, "permission_level_weight")?;
         }
         let waits_len = self.read_varuint32("authority.waits.len")?;
-        w.write_varuint32(waits_len);
-        for _ in 0..waits_len {
-            let entry = self.read_array::<6>("wait_weight")?;
-            w.write_raw(&entry);
+        write_varuint32_into(out, waits_len);
+        if waits_len > 0 {
+            let bytes = usize::try_from(waits_len)
+                .ok()
+                .and_then(|n| n.checked_mul(6))
+                .ok_or_else(|| {
+                    StateError::Snapshot("authority.waits byte length overflow".to_owned())
+                })?;
+            self.read_exact_append_into(out, bytes, "wait_weight")?;
         }
         Ok(())
     }
 
-    fn read_permission_row_raw(&mut self) -> Result<(u64, u64, i64, Vec<u8>), StateError> {
-        let parent = self.read_u64("permission.parent")?;
-        let owner = self.read_u64("permission.owner")?;
-        let name = self.read_u64("permission.name")?;
-        let last_updated = self.read_i64("permission.last_updated")?;
-        let last_used = self.read_i64("permission.last_used")?;
-        let mut w = BinWriter::new();
-        w.write_u64(parent);
-        w.write_u64(owner);
-        w.write_u64(name);
-        w.write_i64(last_updated);
-        w.write_i64(last_used);
-        self.read_authority_into(&mut w)?;
-        Ok((owner, name, last_used, w.into_bytes()))
-    }
-
-    fn read_permission_link_row(&mut self) -> Result<PermissionLinkRow, StateError> {
-        Ok(PermissionLinkRow {
-            account: self.read_u64("permission_link.account")?,
-            code: self.read_u64("permission_link.code")?,
-            message_type: self.read_u64("permission_link.message_type")?,
-            required_permission: self.read_u64("permission_link.required_permission")?,
-        })
-    }
-
-    fn read_resource_limits_row(&mut self) -> Result<ResourceLimitsRow, StateError> {
-        Ok(ResourceLimitsRow {
-            owner: self.read_u64("resource_limits.owner")?,
-            net_weight: self.read_i64("resource_limits.net_weight")?,
-            cpu_weight: self.read_i64("resource_limits.cpu_weight")?,
-            ram_bytes: self.read_i64("resource_limits.ram_bytes")?,
-        })
-    }
-
-    fn read_usage_accumulator(&mut self) -> Result<UsageAccumulator, StateError> {
-        Ok(UsageAccumulator {
-            last_ordinal: self.read_u32("usage_accumulator.last_ordinal")?,
-            value_ex: self.read_u64("usage_accumulator.value_ex")?,
-            consumed: self.read_u64("usage_accumulator.consumed")?,
-        })
-    }
-
-    fn read_resource_usage_row(&mut self) -> Result<ResourceUsageRow, StateError> {
-        Ok(ResourceUsageRow {
-            owner: self.read_u64("resource_usage.owner")?,
-            net_usage: self.read_usage_accumulator()?,
-            cpu_usage: self.read_usage_accumulator()?,
-            ram_usage: self.read_u64("resource_usage.ram_usage")?,
-        })
+    fn read_permission_row_into(&mut self, out: &mut Vec<u8>) -> Result<(u64, u64), StateError> {
+        out.clear();
+        // parent:8 | owner:8 | name:8 | last_updated:8 | last_used:8
+        let hdr = self.read_array::<40>("permission.header")?;
+        let owner = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+        let name = u64::from_le_bytes(hdr[16..24].try_into().expect("8 bytes"));
+        out.extend_from_slice(&hdr);
+        self.read_authority_into(out)?;
+        Ok((owner, name))
     }
 }
 
@@ -3010,9 +3800,11 @@ mod tests {
 
     use antelope_primitives::Name;
     use hyperion_snapshot::types::{
-        Authority, BlockHeader, BlockRef, BlockStateV8, ChainConfig, FinalityCore,
-        FinalizerAuthority, FinalizerPolicy, KeyWeight, PermissionRow, ProposerPolicy, PublicKey,
-        QcLink, WasmConfig,
+        AccountMetadataRow, AccountRamCorrectionRow, AccountRow, Authority, BlockHeader, BlockRef,
+        BlockStateV8, BlockSummaryRow, ChainConfig, CodeRow, FinalityCore, FinalizerAuthority,
+        FinalizerPolicy, GeneratedTransactionRow, KeyWeight, PermissionLinkRow, PermissionRow,
+        ProposerPolicy, PublicKey, QcLink, ResourceLimitsRow, ResourceUsageRow, TableIdRow,
+        TransactionRow, UsageAccumulator, WasmConfig,
     };
     use tempfile::TempDir;
 
@@ -3141,7 +3933,7 @@ mod tests {
     /// - all section names with declared row counts in wire order
     /// - all emitted permission rows as `(parent, owner, name, last_used)` in exact wire order
     fn inspect_v8_snapshot_sections_and_permissions(bytes: &[u8]) -> InspectedSnapshot {
-        let mut reader = Cursor::new(bytes);
+        let (mut reader, _, _) = open_snapshot_stream(SnapshotInput::Bytes(bytes)).unwrap();
         assert_eq!(read_u32_io(&mut reader, "magic").unwrap(), MAGIC);
         assert_eq!(
             read_u32_io(&mut reader, "fmt_ver").unwrap(),
@@ -3150,12 +3942,14 @@ mod tests {
 
         let mut sections = Vec::new();
         let mut permissions = Vec::new();
+        let mut raw = Vec::new();
         while let Some((name, rows, mut sec)) = read_next_section(&mut reader).unwrap() {
             sections.push((name.clone(), rows));
             if name == SEC_PERMISSION {
                 for _ in 0..rows {
-                    let (owner, perm_name, last_used, raw) = sec.read_permission_row_raw().unwrap();
+                    let (owner, perm_name) = sec.read_permission_row_into(&mut raw).unwrap();
                     let parent = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let last_used = i64::from_le_bytes(raw[32..40].try_into().unwrap());
                     permissions.push((parent, owner, perm_name, last_used));
                 }
                 sec.ensure_eof().unwrap();
@@ -3570,6 +4364,848 @@ mod tests {
             .unwrap();
         for &(_, name) in &rows {
             assert!(reloaded.has_permission(acct, name).unwrap());
+        }
+    }
+
+    /// Builds a rich synthetic 25-section + unknown-section + trailing-extension Spring v8
+    /// snapshot with out-of-order rows, duplicate keys across multiple chunks (testing
+    /// last-write-wins), and `SEC_PERMISSION` reserved ID 0.
+    fn build_rich_synthetic_v8_snapshot_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+        out.extend_from_slice(&FILE_FORMAT_VERSION.to_le_bytes());
+
+        let write_sec = |out: &mut Vec<u8>, name: &str, rows: u64, payload: &[u8]| {
+            let size = 8u64 + name.len() as u64 + 1 + payload.len() as u64;
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&rows.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(payload);
+        };
+
+        // 1. chain_snapshot_header
+        let mut w = BinWriter::new();
+        ChainSnapshotHeader { version: 8 }.encode(&mut w);
+        write_sec(&mut out, SEC_HEADER, 1, w.as_slice());
+
+        // Base singletons with fork trailing extensions on two of them.
+        let base_state = minimal_state_with_singletons();
+        let mut bs_bytes = base_state
+            .get_slot(StorageSlot::BlockState, &SINGLETON_KEY)
+            .unwrap()
+            .unwrap();
+        bs_bytes.extend_from_slice(b"fork_bs_trail");
+        write_sec(&mut out, SEC_BLOCK_STATE, 1, &bs_bytes);
+
+        // 2. account_object (out-of-order + duplicate name testing last-write-wins)
+        let mut w = BinWriter::new();
+        for (name, cdate, abi) in [
+            (n("zzzacct"), 100u32, b"old_zzz".as_slice()),
+            (n("aaaacct"), 101, b"abi_aaa"),
+            (n("mmmacct"), 102, b"abi_mmm"),
+            (n("zzzacct"), 200, b"winner_zzz"),
+        ] {
+            AccountRow {
+                name,
+                creation_date: cdate,
+                abi: abi.to_vec(),
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_ACCOUNT, 4, w.as_slice());
+
+        // 3. account_metadata_object (out-of-order + duplicate)
+        let mut w = BinWriter::new();
+        for (name, seq) in [(n("zzzacct"), 1u64), (n("aaaacct"), 2), (n("zzzacct"), 9)] {
+            AccountMetadataRow {
+                name,
+                recv_sequence: seq,
+                auth_sequence: seq + 1,
+                code_sequence: 1,
+                abi_sequence: 1,
+                code_hash: [seq as u8; 32],
+                last_code_update: 500,
+                flags: 0,
+                vm_type: 0,
+                vm_version: 0,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_ACCOUNT_META, 3, w.as_slice());
+
+        // 4. account_ram_correction_object (out-of-order)
+        let mut w = BinWriter::new();
+        for (name, corr) in [(n("zzzacct"), 42u64), (n("aaaacct"), 7)] {
+            AccountRamCorrectionRow {
+                name,
+                ram_correction: corr,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_ACCOUNT_RAM_CORR, 2, w.as_slice());
+
+        // 5-7. global_property (+ trailing), protocol_state, dynamic_global_property
+        let mut gp = base_state
+            .get_slot(StorageSlot::GlobalProperty, &SINGLETON_KEY)
+            .unwrap()
+            .unwrap();
+        gp.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        write_sec(&mut out, SEC_GLOBAL_PROP, 1, &gp);
+        write_sec(
+            &mut out,
+            SEC_PROTOCOL_STATE,
+            1,
+            &base_state
+                .get_slot(StorageSlot::ProtocolState, &SINGLETON_KEY)
+                .unwrap()
+                .unwrap(),
+        );
+        write_sec(
+            &mut out,
+            SEC_DYN_GLOBAL_PROP,
+            1,
+            &base_state
+                .get_slot(StorageSlot::DynamicGlobalProperty, &SINGLETON_KEY)
+                .unwrap()
+                .unwrap(),
+        );
+
+        // 8. block_summary_object (16 slots)
+        let mut w = BinWriter::new();
+        for idx in 0..16u8 {
+            BlockSummaryRow {
+                block_id: [idx.wrapping_add(1); 32],
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_BLOCK_SUMMARY, 16, w.as_slice());
+
+        // 9. transaction_object (out-of-order)
+        let mut w = BinWriter::new();
+        for (exp, b) in [(900u32, 0xEEu8), (300, 0x11), (600, 0x55)] {
+            TransactionRow {
+                expiration: exp,
+                trx_id: [b; 32],
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_TRANSACTION, 3, w.as_slice());
+
+        // 10. generated_transaction_object (out-of-order)
+        let mut w = BinWriter::new();
+        for (b, sender, sid) in [(0xCCu8, n("zzzacct"), 99u128), (0x22, n("aaaacct"), 11)] {
+            GeneratedTransactionRow {
+                trx_id: [b; 32],
+                sender,
+                sender_id: sid,
+                payer: sender,
+                delay_until: 10,
+                expiration: 20,
+                published: 5,
+                packed_trx: vec![b; 24],
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_GEN_TRANSACTION, 2, w.as_slice());
+
+        // 11. table_id_object (out-of-order table_id insertion order, as in real Spring!)
+        let mut w = BinWriter::new();
+        let tables = [
+            (n("zzzacct"), n("scopez"), n("tblz")),
+            (n("aaaacct"), n("scopea"), n("tbla")),
+            (n("mmmacct"), n("scopem"), n("tblm")),
+        ];
+        for (code, scope, table) in tables {
+            TableIdRow {
+                code,
+                scope,
+                table,
+                payer: code,
+                count: 10,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_TABLE_ID, tables.len() as u64, w.as_slice());
+
+        // 12. code_object (out-of-order)
+        let mut w = BinWriter::new();
+        for b in [0x99u8, 0x11] {
+            CodeRow {
+                code_hash: [b; 32],
+                code: vec![0x00, 0x61, 0x73, 0x6d, b],
+                code_ref_count: 1,
+                first_block_used: 10,
+                vm_type: 0,
+                vm_version: 0,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_CODE, 2, w.as_slice());
+
+        // 13. key_value_object: enough rows (>100 KiB) across out-of-order table_ids + duplicate
+        //     keys across multiple chunks to force multi-run external merge at 32 KiB sort budget!
+        let mut w = BinWriter::new();
+        let mut kv_declared = 0u64;
+        // Chunk 1: tid=0, 600 rows (some reversed PKs)
+        w.write_i64(0);
+        w.write_varuint32(600);
+        kv_declared += 2 + 600;
+        for i in (0..600u64).rev() {
+            w.write_u64(i);
+            w.write_u64(n("zzzacct"));
+            let payload = vec![(i & 0xff) as u8; 128];
+            w.write_bytes(&payload);
+        }
+        // Chunk 2: tid=1, 600 rows
+        w.write_i64(1);
+        w.write_varuint32(600);
+        kv_declared += 2 + 600;
+        for i in 0..600u64 {
+            let pk = (i * 7919) % 100_000;
+            w.write_u64(pk);
+            w.write_u64(n("aaaacct"));
+            let payload = vec![((i + 7) & 0xff) as u8; 128];
+            w.write_bytes(&payload);
+        }
+        // Chunk 3: tid=0 again, overwriting PKs 0..20 (cross-chunk duplicate last-write-wins!)
+        w.write_i64(0);
+        w.write_varuint32(20);
+        kv_declared += 2 + 20;
+        for i in 0..20u64 {
+            w.write_u64(i);
+            w.write_u64(n("mmmacct"));
+            let payload = format!("lww_winner_pk_{i:04}").into_bytes();
+            w.write_bytes(&payload);
+        }
+        write_sec(&mut out, SEC_KEY_VALUE, kv_declared, w.as_slice());
+
+        // 14. index64_object (out-of-order + duplicate)
+        let mut w = BinWriter::new();
+        w.write_i64(0);
+        w.write_varuint32(3);
+        w.write_u64(10);
+        w.write_u64(n("zzzacct"));
+        w.write_u64(500);
+        w.write_u64(5);
+        w.write_u64(n("zzzacct"));
+        w.write_u64(100);
+        w.write_u64(10);
+        w.write_u64(n("aaaacct"));
+        w.write_u64(500); // duplicate same (pk, sec) with updated payer
+        write_sec(&mut out, SEC_INDEX64, 5, w.as_slice());
+
+        // 15. index128_object
+        let mut w = BinWriter::new();
+        w.write_i64(1);
+        w.write_varuint32(2);
+        w.write_u64(20);
+        w.write_u64(n("aaaacct"));
+        w.write_u128(0xdead_beef_0000_0002);
+        w.write_u64(10);
+        w.write_u64(n("aaaacct"));
+        w.write_u128(0xdead_beef_0000_0001);
+        write_sec(&mut out, SEC_INDEX128, 4, w.as_slice());
+
+        // 16. index256_object
+        let mut w = BinWriter::new();
+        w.write_i64(2);
+        w.write_varuint32(2);
+        w.write_u64(2);
+        w.write_u64(n("mmmacct"));
+        w.write_u128(9);
+        w.write_u128(8);
+        w.write_u64(1);
+        w.write_u64(n("mmmacct"));
+        w.write_u128(1);
+        w.write_u128(2);
+        write_sec(&mut out, SEC_INDEX256, 4, w.as_slice());
+
+        // 17. index_double_object
+        let mut w = BinWriter::new();
+        w.write_i64(1);
+        w.write_varuint32(2);
+        w.write_u64(2);
+        w.write_u64(n("aaaacct"));
+        w.write_u64(3.5f64.to_bits());
+        w.write_u64(1);
+        w.write_u64(n("aaaacct"));
+        w.write_u64((-1.25f64).to_bits());
+        write_sec(&mut out, SEC_INDEX_DOUBLE, 4, w.as_slice());
+
+        // 18. index_long_double_object
+        let mut w = BinWriter::new();
+        w.write_i64(1);
+        w.write_varuint32(2);
+        w.write_u64(2);
+        w.write_u64(n("aaaacct"));
+        w.write_raw(&[0u8; 16]); // +0.0
+        w.write_u64(1);
+        w.write_u64(n("aaaacct"));
+        let mut one_f128 = [0u8; 16];
+        one_f128[14] = 0xff;
+        one_f128[15] = 0x3f; // 1.0 in IEEE 754 binary128 LE
+        w.write_raw(&one_f128);
+        write_sec(&mut out, SEC_INDEX_LONG_DOUBLE, 4, w.as_slice());
+
+        // 19. permission_object (with reserved ID 0 + first permission + out-of-order owners)
+        let mut w = BinWriter::new();
+        let perms = [
+            (0u64, 0u64, 0u64, 999i64, Authority::default()),
+            (0, n("eosio"), n("owner"), 999, sample_authority(1)),
+            (0, n("zzzacct"), n("owner"), 200, sample_authority(2)),
+            (
+                n("owner"),
+                n("zzzacct"),
+                n("active"),
+                201,
+                sample_authority(3),
+            ),
+            (0, n("aaaacct"), n("owner"), 100, sample_authority(4)),
+            (
+                n("owner"),
+                n("aaaacct"),
+                n("active"),
+                101,
+                sample_authority(5),
+            ),
+        ];
+        for (parent, owner, name, last_used, auth) in perms {
+            PermissionRow {
+                parent,
+                owner,
+                name,
+                last_updated: 50,
+                last_used,
+                auth,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_PERMISSION, 6, w.as_slice());
+
+        // 20. permission_link_object (out-of-order)
+        let mut w = BinWriter::new();
+        for (acc, code, msg, req) in [
+            (n("zzzacct"), n("eosio"), n("transfer"), n("active")),
+            (n("aaaacct"), n("eosio"), n("transfer"), n("active")),
+        ] {
+            PermissionLinkRow {
+                account: acc,
+                code,
+                message_type: msg,
+                required_permission: req,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_PERMISSION_LINK, 2, w.as_slice());
+
+        // 21. resource_limits_object (out-of-order)
+        let mut w = BinWriter::new();
+        for (owner, ram) in [(n("zzzacct"), 1000i64), (n("aaaacct"), 2000)] {
+            ResourceLimitsRow {
+                owner,
+                net_weight: 10,
+                cpu_weight: 20,
+                ram_bytes: ram,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_RESOURCE_LIMITS, 2, w.as_slice());
+
+        // 22. resource_usage_object (out-of-order)
+        let mut w = BinWriter::new();
+        for (owner, ram) in [(n("zzzacct"), 300u64), (n("aaaacct"), 400)] {
+            ResourceUsageRow {
+                owner,
+                net_usage: UsageAccumulator::default(),
+                cpu_usage: UsageAccumulator::default(),
+                ram_usage: ram,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_RESOURCE_USAGE, 2, w.as_slice());
+
+        // 23-24. resource_limits_state, resource_limits_config
+        write_sec(
+            &mut out,
+            SEC_RESOURCE_LIMITS_STATE,
+            1,
+            &base_state
+                .get_slot(StorageSlot::ResourceLimitsState, &SINGLETON_KEY)
+                .unwrap()
+                .unwrap(),
+        );
+        write_sec(
+            &mut out,
+            SEC_RESOURCE_LIMITS_CONFIG,
+            1,
+            &base_state
+                .get_slot(StorageSlot::ResourceLimitsConfig, &SINGLETON_KEY)
+                .unwrap()
+                .unwrap(),
+        );
+
+        // 25. Unknown fork-specific section preserved verbatim.
+        write_sec(
+            &mut out,
+            "fork::custom_extension_object",
+            2,
+            b"custom_payload_v1",
+        );
+
+        // End-of-snapshot sentinel.
+        out.extend_from_slice(&u64::MAX.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn bulk_sorted_mdbx_load_with_forced_external_merge_matches_mem_bit_for_bit_across_all_codecs()
+    {
+        use std::sync::Arc;
+
+        use crate::mdbx_backend::MdbxBackend;
+        use crate::tables::StorageSlot;
+
+        let raw_snap = build_rich_synthetic_v8_snapshot_bytes();
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Write raw .bin, .bin.gz, single-frame .bin.zst, and multi-frame concatenated .bin.zst.
+        let bin_path = tmp.path().join("rich.bin");
+        std::fs::write(&bin_path, &raw_snap).unwrap();
+
+        let gz_path = tmp.path().join("rich.bin.gz");
+        {
+            let f = File::create(&gz_path).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            gz.write_all(&raw_snap).unwrap();
+            gz.finish().unwrap();
+        }
+
+        let zst_path = tmp.path().join("rich.bin.zst");
+        {
+            let f = File::create(&zst_path).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            enc.write_all(&raw_snap).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let multiframe_zst_path = tmp.path().join("rich_multiframe.bin.zst");
+        {
+            let mut mf = Vec::new();
+            for chunk in raw_snap.chunks(raw_snap.len().div_ceil(4)) {
+                let mut enc = zstd::stream::write::Encoder::new(&mut mf, 1).unwrap();
+                enc.write_all(chunk).unwrap();
+                enc.finish().unwrap();
+            }
+            std::fs::write(&multiframe_zst_path, &mf).unwrap();
+        }
+
+        // 2. Reference MemBackend load + export.
+        let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+        let mem_load = mem
+            .load_from_v8_snapshot(SnapshotInput::Bytes(&raw_snap))
+            .unwrap();
+        assert_eq!(mem_load.standard_sections_loaded, 25);
+        assert_eq!(mem_load.unknown_sections_preserved, 1);
+        assert_eq!(mem_load.trailing_extensions_preserved, 2);
+        let mut mem_export = Vec::new();
+        let mem_exp_sum = mem.export_to_v8_snapshot_writer(&mut mem_export).unwrap();
+
+        // Verify duplicate last-write-wins took effect on KV pk=0 and account zzzacct.
+        let kv0 = mem
+            .kv_get(n("zzzacct"), n("scopez"), n("tblz"), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kv0.payer, n("mmmacct"));
+        assert_eq!(kv0.value, b"lww_winner_pk_0000");
+
+        // 3. Load each codec into MdbxBackend (and Arc<MdbxBackend>) with forced 32 KiB sort budget!
+        let sort_tmp = tmp.path().join("sort_spill");
+        std::fs::create_dir_all(&sort_tmp).unwrap();
+
+        for (label, path) in [
+            ("raw_bin", &bin_path),
+            ("gzip", &gz_path),
+            ("zst_single", &zst_path),
+            ("zst_multiframe", &multiframe_zst_path),
+        ] {
+            let db_dir = tmp.path().join(format!("mdbx_{label}"));
+            let backend =
+                Arc::new(MdbxBackend::open_or_create(&db_dir, DurabilityMode::NoMetaSync).unwrap());
+            let mut mdbx_state = ChainState::with_backend(backend, ReversibleLimits::default());
+            let opts = SnapshotLoadOptions {
+                sort_memory_bytes: 32 * 1024,
+                temp_dir: Some(sort_tmp.clone()),
+            };
+            let load_sum = mdbx_state
+                .load_from_v8_snapshot_with_options(SnapshotInput::Path(path), opts)
+                .unwrap();
+            assert_eq!(load_sum, mem_load, "summary mismatch for {label}");
+
+            let mut mdbx_export = Vec::new();
+            let exp_sum = mdbx_state
+                .export_to_v8_snapshot_writer(&mut mdbx_export)
+                .unwrap();
+            assert_eq!(
+                exp_sum.uncompressed_sha256, mem_exp_sum.uncompressed_sha256,
+                "export SHA-256 mismatch for {label}"
+            );
+            assert_eq!(mdbx_export, mem_export, "export bytes mismatch for {label}");
+
+            // Assert exact slot-by-slot parity across all 36 storage slots!
+            for slot in StorageSlot::ALL {
+                let mut mem_rows = Vec::new();
+                mem.backend()
+                    .for_each_in_slot(slot, &mut |k, v| {
+                        mem_rows.push((k.to_vec(), v.to_vec()));
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut mdbx_rows = Vec::new();
+                mdbx_state
+                    .backend()
+                    .for_each_in_slot(slot, &mut |k, v| {
+                        mdbx_rows.push((k.to_vec(), v.to_vec()));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(mdbx_rows, mem_rows, "slot {slot:?} mismatch for {label}");
+            }
+
+            // Assert zero leaked temp directories inside sort_tmp.
+            let leaked: Vec<_> = std::fs::read_dir(&sort_tmp)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "leaked temp sort dirs after {label}: {leaked:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn bulk_mdbx_truncated_import_preserves_loading_sentinel_cleans_temp_and_restores_env() {
+        use crate::mdbx_backend::MdbxBackend;
+
+        let raw_snap = build_rich_synthetic_v8_snapshot_bytes();
+        // Truncate right in the middle of SEC_KEY_VALUE after multiple 16 KiB runs have spilled!
+        let truncated = &raw_snap[..raw_snap.len() / 2];
+
+        let tmp = TempDir::new().unwrap();
+        let trunc_zst = tmp.path().join("truncated.bin.zst");
+        {
+            let f = File::create(&trunc_zst).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            enc.write_all(truncated).unwrap();
+            enc.finish().unwrap();
+        }
+        let sort_tmp = tmp.path().join("sort_tmp");
+        std::fs::create_dir_all(&sort_tmp).unwrap();
+
+        for mode in [DurabilityMode::NoMetaSync, DurabilityMode::Durable] {
+            let db_dir = tmp.path().join(format!("crash_{mode:?}"));
+            let orig_flags;
+            let orig_dp_limit;
+            let orig_grow;
+            {
+                let backend = MdbxBackend::open_or_create(&db_dir, mode).unwrap();
+                orig_flags = backend.env_flags_raw().unwrap();
+                orig_dp_limit = backend.txn_dp_limit_raw().unwrap();
+                orig_grow = backend.env_geo_bytes_raw().unwrap().3;
+
+                let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+                let res = state.load_from_v8_snapshot_with_options(
+                    SnapshotInput::Path(&trunc_zst),
+                    SnapshotLoadOptions {
+                        sort_memory_bytes: 32 * 1024,
+                        temp_dir: Some(sort_tmp.clone()),
+                    },
+                );
+                assert!(res.is_err(), "truncated snapshot must fail in {mode:?}");
+
+                // 1. Temp sort directory must be completely clean (RAII Drop).
+                let leaked: Vec<_> = std::fs::read_dir(&sort_tmp)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                assert!(
+                    leaked.is_empty(),
+                    "leaked temp files after truncated import in {mode:?}: {leaked:?}"
+                );
+
+                // 2. MDBX env flags, txn_dp_limit, and growth_step must be 100% restored!
+                let after_flags = state.backend().env_flags_raw().unwrap();
+                let after_dp_limit = state.backend().txn_dp_limit_raw().unwrap();
+                let after_grow = state.backend().env_geo_bytes_raw().unwrap().3;
+                assert_eq!(after_flags, orig_flags, "flags not restored in {mode:?}");
+                assert_eq!(
+                    after_flags & (mdbx_sys::MDBX_SAFE_NOSYNC as u32),
+                    0,
+                    "MDBX_SAFE_NOSYNC must not remain set in {mode:?}"
+                );
+                assert_eq!(
+                    after_flags & (mdbx_sys::MDBX_UTTERLY_NOSYNC as u32),
+                    0,
+                    "MDBX_UTTERLY_NOSYNC must never be set in {mode:?}"
+                );
+                assert_eq!(
+                    after_dp_limit, orig_dp_limit,
+                    "txn_dp_limit not restored in {mode:?}"
+                );
+                assert_eq!(
+                    after_grow, orig_grow,
+                    "growth_step not restored in {mode:?}"
+                );
+            }
+
+            // 3. Reopen database and assert PRR-058 loading sentinel remained durably set!
+            let reopened = ChainState::open_mdbx(
+                &db_dir,
+                DurabilityMode::Durable,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                reopened.has_incomplete_snapshot_load().unwrap(),
+                "META_SNAPSHOT_LOADING_KEY must remain durably persisted across reopen ({mode:?})"
+            );
+        }
+
+        // 4. Verify exclusive WriteMap bulk_import_v8_snapshot_into_dir ALSO preserves the PRR-058
+        //    sentinel on truncated import and cleans up all temp spill files!
+        let wm_dir = tmp.path().join("crash_writemap");
+        let wm_err = MdbxBackend::bulk_import_v8_snapshot_into_dir(
+            &wm_dir,
+            crate::mdbx_backend::MdbxOptions::default(),
+            SnapshotInput::Path(&trunc_zst),
+            SnapshotLoadOptions {
+                sort_memory_bytes: 32 * 1024,
+                temp_dir: Some(sort_tmp.clone()),
+            },
+        );
+        assert!(
+            wm_err.is_err(),
+            "truncated snapshot must fail under WriteMap"
+        );
+        let leaked: Vec<_> = std::fs::read_dir(&sort_tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "leaked temp files after truncated WriteMap import: {leaked:?}"
+        );
+        let reopened_wm = ChainState::open_mdbx(
+            &wm_dir,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            reopened_wm.has_incomplete_snapshot_load().unwrap(),
+            "META_SNAPSHOT_LOADING_KEY must remain durably persisted after truncated WriteMap import"
+        );
+    }
+
+    #[test]
+    fn vaulta_style_giant_single_tid_index256_skew_writemap_and_seekable_bin_match_mem_bit_for_bit()
+    {
+        use crate::mdbx_backend::{MdbxBackend, MdbxOptions};
+        use crate::tables::StorageSlot;
+
+        // Build a synthetic Vaulta-like snapshot:
+        // - 3 tables in out-of-order insertion order
+        // - `key_value_object` with strictly ascending non-overlapping chunks (>100 KiB -> exercises
+        //   BOTH seekable raw `.bin` zero-spill fast path AND `.bin.zst` KvRadixBucketer chunk-order fast path!)
+        // - `index256_object` where ONE giant `tid` has 6,000 rows (>300 KiB -> 10x larger than
+        //   forced 32 KiB sort budget -> exercises `drain_skewed_idx_bucket` ->
+        //   `drain_giant_singleton_tid_index` -> 64-way `sec_top_byte` radix sub-bucketing!)
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+        out.extend_from_slice(&FILE_FORMAT_VERSION.to_le_bytes());
+        let write_sec = |out: &mut Vec<u8>, name: &str, rows: u64, payload: &[u8]| {
+            let size = 8u64 + name.len() as u64 + 1 + payload.len() as u64;
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&rows.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(payload);
+        };
+
+        let mut w = BinWriter::new();
+        ChainSnapshotHeader { version: 8 }.encode(&mut w);
+        write_sec(&mut out, SEC_HEADER, 1, w.as_slice());
+
+        let base = minimal_state_with_singletons();
+        for (sec_name, slot) in [
+            (SEC_BLOCK_STATE, StorageSlot::BlockState),
+            (SEC_GLOBAL_PROP, StorageSlot::GlobalProperty),
+            (SEC_PROTOCOL_STATE, StorageSlot::ProtocolState),
+            (SEC_DYN_GLOBAL_PROP, StorageSlot::DynamicGlobalProperty),
+            (SEC_RESOURCE_LIMITS_STATE, StorageSlot::ResourceLimitsState),
+            (
+                SEC_RESOURCE_LIMITS_CONFIG,
+                StorageSlot::ResourceLimitsConfig,
+            ),
+        ] {
+            write_sec(
+                &mut out,
+                sec_name,
+                1,
+                &base.get_slot(slot, &SINGLETON_KEY).unwrap().unwrap(),
+            );
+        }
+
+        // table_id_object: 3 tables out of lexicographical order (tid 0 is largest, tid 1 is giant middle, tid 2 is smallest)
+        let tables = [
+            (n("zzzacct"), n("scopez"), n("tblz")),
+            (n("mmmacct"), n("scopem"), n("tblm")),
+            (n("aaaacct"), n("scopea"), n("tbla")),
+        ];
+        let mut w = BinWriter::new();
+        for (code, scope, table) in tables {
+            TableIdRow {
+                code,
+                scope,
+                table,
+                payer: code,
+                count: 1,
+            }
+            .encode(&mut w);
+        }
+        write_sec(&mut out, SEC_TABLE_ID, 3, w.as_slice());
+
+        // key_value_object: ascending non-overlapping chunks across out-of-order tids (>160 KiB)
+        let mut w = BinWriter::new();
+        let mut kv_declared = 0u64;
+        for (tid, count) in [(0i64, 400u32), (2, 400), (1, 500)] {
+            w.write_i64(tid);
+            w.write_varuint32(count);
+            kv_declared += 2 + u64::from(count);
+            for pk in 0..u64::from(count) {
+                w.write_u64(pk * 3 + 1);
+                w.write_u64(n("mmmacct"));
+                let payload = vec![((pk + tid as u64) & 0xff) as u8; 96];
+                w.write_bytes(&payload);
+            }
+        }
+        write_sec(&mut out, SEC_KEY_VALUE, kv_declared, w.as_slice());
+
+        // index256_object: 20 rows in tid 0, 6,000 rows in GIANT tid 1 (strictly ascending pk,
+        // uniformly spread + duplicate 256-bit secondary keys!), 20 rows in tid 2.
+        let mut w = BinWriter::new();
+        let mut idx_declared = 0u64;
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        for (tid, count) in [(0i64, 20u32), (1, 6_000), (2, 20)] {
+            w.write_i64(tid);
+            w.write_varuint32(count);
+            idx_declared += 2 + u64::from(count);
+            for pk in 0..u64::from(count) {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let lo = (u128::from(rng) << 64) | u128::from(rng.rotate_left(23));
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let hi = (u128::from(rng) << 64) | u128::from(pk);
+                w.write_u64(pk * 2 + 10);
+                w.write_u64(n("mmmacct"));
+                w.write_u128(lo);
+                w.write_u128(hi);
+            }
+        }
+        write_sec(&mut out, SEC_INDEX256, idx_declared, w.as_slice());
+        out.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let tmp = TempDir::new().unwrap();
+        let bin_path = tmp.path().join("skew.bin");
+        std::fs::write(&bin_path, &out).unwrap();
+        let zst_path = tmp.path().join("skew.bin.zst");
+        {
+            let f = File::create(&zst_path).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            enc.write_all(&out).unwrap();
+            enc.finish().unwrap();
+        }
+        let sort_tmp = tmp.path().join("skew_sort_tmp");
+        std::fs::create_dir_all(&sort_tmp).unwrap();
+
+        // Reference MemBackend
+        let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+        let mem_sum = mem
+            .load_from_v8_snapshot(SnapshotInput::Bytes(&out))
+            .unwrap();
+        let mut mem_exp = Vec::new();
+        let mem_exp_sum = mem.export_to_v8_snapshot_writer(&mut mem_exp).unwrap();
+
+        // Test BOTH raw `.bin` (seekable zero-spill KV + WriteMap) AND `.bin.zst` (radix bucketed
+        // KV + giant single-tid 64-way `sec_top_byte` index256 sub-bucketing + WriteMap)!
+        for (label, path) in [
+            ("seekable_bin_writemap", &bin_path),
+            ("zst_skew_writemap", &zst_path),
+        ] {
+            let db_dir = tmp.path().join(label);
+            let sum = MdbxBackend::bulk_import_v8_snapshot_into_dir(
+                &db_dir,
+                MdbxOptions::default(),
+                SnapshotInput::Path(path),
+                SnapshotLoadOptions {
+                    sort_memory_bytes: 32 * 1024,
+                    temp_dir: Some(sort_tmp.clone()),
+                },
+            )
+            .unwrap();
+            assert_eq!(sum, mem_sum, "load summary mismatch for {label}");
+
+            // Reopen finished `mdbx.dat` in normal safe `NoWriteMap` + `NoMetaSync` mode!
+            let reopened = ChainState::open_mdbx(
+                &db_dir,
+                DurabilityMode::NoMetaSync,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            assert!(!reopened.has_incomplete_snapshot_load().unwrap());
+
+            let mut wm_exp = Vec::new();
+            let wm_exp_sum = reopened.export_to_v8_snapshot_writer(&mut wm_exp).unwrap();
+            assert_eq!(
+                wm_exp_sum.uncompressed_sha256, mem_exp_sum.uncompressed_sha256,
+                "export SHA-256 mismatch for {label}"
+            );
+            assert_eq!(wm_exp, mem_exp);
+
+            for slot in [
+                StorageSlot::KeyValue,
+                StorageSlot::Index256,
+                StorageSlot::Index256BySecondary,
+            ] {
+                let mut mem_rows = Vec::new();
+                mem.backend()
+                    .for_each_in_slot(slot, &mut |k, v| {
+                        mem_rows.push((k.to_vec(), v.to_vec()));
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut mdbx_rows = Vec::new();
+                reopened
+                    .backend()
+                    .for_each_in_slot(slot, &mut |k, v| {
+                        mdbx_rows.push((k.to_vec(), v.to_vec()));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(mdbx_rows, mem_rows, "slot {slot:?} mismatch for {label}");
+            }
+
+            let leaked: Vec<_> = std::fs::read_dir(&sort_tmp)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "leaked temp files after {label}: {leaked:?}"
+            );
         }
     }
 }

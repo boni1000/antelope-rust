@@ -87,6 +87,26 @@ pub const DEFAULT_STORAGE_STRIDE: u32 = DEFAULT_STRIDE;
 /// Default RFC 1950 zlib compression level (`0..=9`) for Spring SHiP storage (`1` = fast ~5x).
 pub const DEFAULT_SHIP_ZLIB_LEVEL: u32 = DEFAULT_SPRING_ZLIB_LEVEL as u32;
 
+/// Default MDBX maximum virtual memory-map ceiling in GiB (`1024` GiB = `1 TiB` on 64-bit,
+/// `1` GiB on 32-bit).
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_MDBX_MAX_SIZE_GB: u64 = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_MDBX_MAX_SIZE_GB: u64 = 1;
+
+/// Default MDBX runtime incremental growth step in MiB (`64` MiB).
+pub const DEFAULT_MDBX_GROWTH_STEP_MB: u64 = 64;
+
+/// Default RAM budget in MiB for external sorting during Spring v8 snapshot import (`2048` MiB
+/// on 64-bit, `256` MiB on 32-bit; configurable up to high-RAM hosts for zero-spill imports).
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_SNAPSHOT_SORT_MEMORY_MB: u64 = 2048;
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_SNAPSHOT_SORT_MEMORY_MB: u64 = 256;
+
+/// Minimum allowed RAM budget in MiB for `[node].snapshot_sort_memory_mb` (`16` MiB).
+pub const MIN_SNAPSHOT_SORT_MEMORY_MB: u64 = 16;
+
 /// Storage backend selector accepted in `[node].backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -198,6 +218,18 @@ pub struct NodeConfigSection {
     pub redb_path: Option<PathBuf>,
     /// Optional explicit path to `libmdbx` directory (defaults to `<data_dir>/state-mdbx`).
     pub mdbx_path: Option<PathBuf>,
+    /// Maximum MDBX virtual memory-map ceiling in GiB (default `1024` GiB = `1 TiB` on 64-bit,
+    /// `1` GiB on 32-bit; must be `>= 1`). Virtual address space costs zero RAM/disk until pages
+    /// are allocated.
+    pub mdbx_max_size_gb: Option<u64>,
+    /// MDBX incremental growth step in MiB during normal runtime (default `64` MiB; must be `>= 1`).
+    pub mdbx_growth_step_mb: Option<u64>,
+    /// RAM budget in MiB for sorting snapshot sections before spilling compressed runs during
+    /// bulk snapshot import (default `1024` MiB; must be `>= 16`).
+    pub snapshot_sort_memory_mb: Option<u64>,
+    /// Optional temporary directory for external-sort spill files during bulk snapshot import
+    /// (defaults to `<state_dir>/.snapshot-sort-tmp`).
+    pub snapshot_temp_dir: Option<PathBuf>,
     /// WASM contract execution engine (`"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"`, or `"lockstep"`).
     pub engine: Option<ConfigEngine>,
     /// Per-socket I/O timeout in seconds (default: 30).
@@ -733,6 +765,15 @@ pub struct NodeStorageConfig {
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
     /// action-proof cache (default `18_000`, valid range `1..=100_000`).
     pub light_proof_cache_blocks: usize,
+    /// Maximum MDBX virtual memory-map ceiling in GiB (default `1024` on 64-bit; `>= 1`).
+    pub mdbx_max_size_gb: u64,
+    /// MDBX incremental runtime growth step in MiB (default `64`; `>= 1`).
+    pub mdbx_growth_step_mb: u64,
+    /// RAM budget in MiB for external sorting during bulk snapshot import (default `1024`; `>= 16`).
+    pub snapshot_sort_memory_mb: u64,
+    /// Optional temporary directory for external-sort spill files during bulk snapshot import
+    /// (`None` = `<state_dir>/.snapshot-sort-tmp`).
+    pub snapshot_temp_dir: Option<PathBuf>,
 }
 
 impl Default for NodeStorageConfig {
@@ -770,6 +811,10 @@ impl Default for NodeStorageConfig {
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
             reversible_max_resident_bytes: DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
             light_proof_cache_blocks: DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+            mdbx_max_size_gb: DEFAULT_MDBX_MAX_SIZE_GB,
+            mdbx_growth_step_mb: DEFAULT_MDBX_GROWTH_STEP_MB,
+            snapshot_sort_memory_mb: DEFAULT_SNAPSHOT_SORT_MEMORY_MB,
+            snapshot_temp_dir: None,
         }
     }
 }
@@ -824,6 +869,87 @@ impl NodeStorageConfig {
             max_resident_bytes: self.reversible_max_resident_bytes,
         }
     }
+
+    /// Validates and builds [`antelope_state::MdbxOptions`] from the configured MDBX geometry knobs.
+    pub fn mdbx_options(&self) -> Result<antelope_state::MdbxOptions> {
+        let (max_size_bytes, growth_step_bytes) =
+            validate_mdbx_geometry_mb(self.mdbx_max_size_gb, self.mdbx_growth_step_mb)?;
+        Ok(antelope_state::MdbxOptions {
+            max_size_bytes,
+            growth_step_bytes,
+            ..antelope_state::MdbxOptions::default()
+        })
+    }
+
+    /// Validates and builds [`antelope_state::SnapshotLoadOptions`] for bulk snapshot loading,
+    /// defaulting `temp_dir` to `<state_dir>/.snapshot-sort-tmp`.
+    pub fn snapshot_load_options(
+        &self,
+        state_dir: &Path,
+    ) -> Result<antelope_state::SnapshotLoadOptions> {
+        let sort_memory_bytes = validate_snapshot_sort_memory_mb(self.snapshot_sort_memory_mb)?;
+        let temp_dir = self
+            .snapshot_temp_dir
+            .clone()
+            .unwrap_or_else(|| state_dir.join(".snapshot-sort-tmp"));
+        Ok(antelope_state::SnapshotLoadOptions {
+            sort_memory_bytes,
+            temp_dir: Some(temp_dir),
+        })
+    }
+}
+
+fn validate_mdbx_geometry_mb(max_size_gb: u64, growth_step_mb: u64) -> Result<(usize, usize)> {
+    anyhow::ensure!(
+        max_size_gb >= 1,
+        "[node].mdbx_max_size_gb must be >= 1 (got {max_size_gb})"
+    );
+    anyhow::ensure!(
+        growth_step_mb >= 1,
+        "[node].mdbx_growth_step_mb must be >= 1 (got {growth_step_mb})"
+    );
+    let max_size_u64 = max_size_gb
+        .checked_mul(1024 * 1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("[node].mdbx_max_size_gb ({max_size_gb}) overflows u64"))?;
+    let max_size_bytes = usize::try_from(max_size_u64)
+        .ok()
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "[node].mdbx_max_size_gb ({max_size_gb}) exceeds addressable memory on this platform"
+            )
+        })?;
+    let growth_step_u64 = growth_step_mb.checked_mul(1024 * 1024).ok_or_else(|| {
+        anyhow::anyhow!("[node].mdbx_growth_step_mb ({growth_step_mb}) overflows u64")
+    })?;
+    let growth_step_bytes = usize::try_from(growth_step_u64)
+        .ok()
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "[node].mdbx_growth_step_mb ({growth_step_mb}) exceeds addressable memory on this platform"
+            )
+        })?;
+    anyhow::ensure!(
+        growth_step_bytes <= max_size_bytes,
+        "[node].mdbx_growth_step_mb ({growth_step_mb} MiB) must not exceed mdbx_max_size_gb ({max_size_gb} GiB)"
+    );
+    Ok((max_size_bytes, growth_step_bytes))
+}
+
+fn validate_snapshot_sort_memory_mb(sort_memory_mb: u64) -> Result<usize> {
+    anyhow::ensure!(
+        sort_memory_mb >= MIN_SNAPSHOT_SORT_MEMORY_MB,
+        "[node].snapshot_sort_memory_mb must be >= {MIN_SNAPSHOT_SORT_MEMORY_MB} (got {sort_memory_mb})"
+    );
+    let bytes_u64 = sort_memory_mb.checked_mul(1024 * 1024).ok_or_else(|| {
+        anyhow::anyhow!("[node].snapshot_sort_memory_mb ({sort_memory_mb}) overflows u64")
+    })?;
+    usize::try_from(bytes_u64).map_err(|_| {
+        anyhow::anyhow!(
+            "[node].snapshot_sort_memory_mb ({sort_memory_mb}) exceeds addressable memory on this platform"
+        )
+    })
 }
 
 /// `[monitor]` section of an `antelope-node` TOML configuration file.
@@ -1194,6 +1320,7 @@ pub struct RunCliOverrides {
     pub data_dir: Option<PathBuf>,
     pub redb_path: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
+    pub snapshot_sort_memory_mb: Option<u64>,
     pub blocks_dir: Option<PathBuf>,
     pub blocks_format: Option<ConfigStorageFormat>,
     pub blocks_stride: Option<u32>,
@@ -1405,6 +1532,10 @@ pub struct ResolvedRunOptions {
     pub data_dir: PathBuf,
     pub redb_path: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
+    pub mdbx_max_size_gb: u64,
+    pub mdbx_growth_step_mb: u64,
+    pub snapshot_sort_memory_mb: u64,
+    pub snapshot_temp_dir: Option<PathBuf>,
     pub blocks_dir: Option<PathBuf>,
     pub blocks_format: ConfigStorageFormat,
     pub blocks_stride: u32,
@@ -1560,6 +1691,10 @@ impl ResolvedRunOptions {
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
             reversible_max_resident_bytes: self.reversible_max_resident_bytes,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            mdbx_max_size_gb: self.mdbx_max_size_gb,
+            mdbx_growth_step_mb: self.mdbx_growth_step_mb,
+            snapshot_sort_memory_mb: self.snapshot_sort_memory_mb,
+            snapshot_temp_dir: self.snapshot_temp_dir.clone(),
         }
     }
 
@@ -2233,6 +2368,31 @@ pub fn resolve_run_options(
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
         redb_path: cli.redb_path.or(cfg.node.redb_path),
         mdbx_path: cli.mdbx_path.or(cfg.node.mdbx_path),
+        mdbx_max_size_gb: {
+            let max_gb = cfg
+                .node
+                .mdbx_max_size_gb
+                .unwrap_or(DEFAULT_MDBX_MAX_SIZE_GB);
+            let grow_mb = cfg
+                .node
+                .mdbx_growth_step_mb
+                .unwrap_or(DEFAULT_MDBX_GROWTH_STEP_MB);
+            let _ = validate_mdbx_geometry_mb(max_gb, grow_mb)?;
+            max_gb
+        },
+        mdbx_growth_step_mb: cfg
+            .node
+            .mdbx_growth_step_mb
+            .unwrap_or(DEFAULT_MDBX_GROWTH_STEP_MB),
+        snapshot_sort_memory_mb: {
+            let mem_mb = cli
+                .snapshot_sort_memory_mb
+                .or(cfg.node.snapshot_sort_memory_mb)
+                .unwrap_or(DEFAULT_SNAPSHOT_SORT_MEMORY_MB);
+            let _ = validate_snapshot_sort_memory_mb(mem_mb)?;
+            mem_mb
+        },
+        snapshot_temp_dir: non_empty_path(cfg.node.snapshot_temp_dir),
         blocks_dir,
         blocks_format,
         blocks_stride,
@@ -5284,5 +5444,121 @@ genesis_finalizer_keys = ["PUB_BLS_from_toml"]
         )
         .expect_err("finalizer keys without genesis_json must be rejected");
         assert!(err.to_string().contains("requires"), "got: {err}");
+    }
+
+    #[test]
+    fn mdbx_geometry_and_snapshot_sort_node_config_defaults_parsing_and_validation() {
+        let base_toml = "[chain]\nspec = \"specs/vaulta.toml\"\n";
+        let default_opts = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base_toml).expect("parses")),
+            RunCliOverrides::default(),
+        )
+        .expect("defaults resolve");
+        assert_eq!(default_opts.mdbx_max_size_gb, DEFAULT_MDBX_MAX_SIZE_GB);
+        assert_eq!(
+            default_opts.mdbx_growth_step_mb,
+            DEFAULT_MDBX_GROWTH_STEP_MB
+        );
+        assert_eq!(
+            default_opts.snapshot_sort_memory_mb,
+            DEFAULT_SNAPSHOT_SORT_MEMORY_MB
+        );
+        assert_eq!(default_opts.snapshot_temp_dir, None);
+
+        let storage_default = default_opts.storage_config();
+        let mdbx_default = storage_default.mdbx_options().expect("valid default mdbx");
+        assert_eq!(
+            mdbx_default.max_size_bytes,
+            (DEFAULT_MDBX_MAX_SIZE_GB as usize) * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            mdbx_default.growth_step_bytes,
+            (DEFAULT_MDBX_GROWTH_STEP_MB as usize) * 1024 * 1024
+        );
+        let snap_default = storage_default
+            .snapshot_load_options(Path::new("state-mdbx"))
+            .expect("valid default snapshot opts");
+        assert_eq!(
+            snap_default.sort_memory_bytes,
+            (DEFAULT_SNAPSHOT_SORT_MEMORY_MB as usize) * 1024 * 1024
+        );
+        assert_eq!(
+            snap_default.temp_dir,
+            Some(PathBuf::from("state-mdbx").join(".snapshot-sort-tmp"))
+        );
+
+        // Explicit custom TOML values parse and forward cleanly.
+        let custom_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[node]
+mdbx_max_size_gb = 512
+mdbx_growth_step_mb = 128
+snapshot_sort_memory_mb = 2048
+snapshot_temp_dir = "custom-sort-spill"
+"#;
+        let custom_opts = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom_toml).expect("parses custom")),
+            RunCliOverrides::default(),
+        )
+        .expect("custom resolves");
+        assert_eq!(custom_opts.mdbx_max_size_gb, 512);
+        assert_eq!(custom_opts.mdbx_growth_step_mb, 128);
+        assert_eq!(custom_opts.snapshot_sort_memory_mb, 2048);
+        assert_eq!(
+            custom_opts.snapshot_temp_dir,
+            Some(PathBuf::from("custom-sort-spill"))
+        );
+        let custom_storage = custom_opts.storage_config();
+        let custom_mdbx = custom_storage.mdbx_options().expect("custom mdbx opts");
+        assert_eq!(custom_mdbx.max_size_bytes, 512 * 1024 * 1024 * 1024);
+        assert_eq!(custom_mdbx.growth_step_bytes, 128 * 1024 * 1024);
+        let custom_snap = custom_storage
+            .snapshot_load_options(Path::new("ignored-state-dir"))
+            .expect("custom snap opts");
+        assert_eq!(custom_snap.sort_memory_bytes, 2048 * 1024 * 1024);
+        assert_eq!(
+            custom_snap.temp_dir,
+            Some(PathBuf::from("custom-sort-spill"))
+        );
+
+        // CLI `--snapshot-sort-memory-mb` overrides TOML and supports high-RAM hosts (e.g. 64 GiB).
+        let cli_high_ram = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom_toml).expect("parses custom")),
+            RunCliOverrides {
+                snapshot_sort_memory_mb: Some(65_536),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI 64 GiB sort RAM resolves");
+        assert_eq!(cli_high_ram.snapshot_sort_memory_mb, 65_536);
+
+        // Validation failures.
+        for (bad_node_lines, expected_substr) in [
+            ("mdbx_max_size_gb = 0", "mdbx_max_size_gb"),
+            ("mdbx_growth_step_mb = 0", "mdbx_growth_step_mb"),
+            (
+                "mdbx_max_size_gb = 1\nmdbx_growth_step_mb = 2048",
+                "must not exceed mdbx_max_size_gb",
+            ),
+            ("snapshot_sort_memory_mb = 15", "snapshot_sort_memory_mb"),
+        ] {
+            let bad_toml =
+                format!("[chain]\nspec = \"specs/vaulta.toml\"\n[node]\n{bad_node_lines}\n");
+            let err = resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(&bad_toml).expect("valid TOML syntax")),
+                RunCliOverrides::default(),
+            )
+            .expect_err("invalid config must be rejected");
+            assert!(
+                err.to_string().contains(expected_substr),
+                "expected '{expected_substr}' in error: {err}"
+            );
+        }
+
+        // Unknown `[node]` field must still fail under `#[serde(deny_unknown_fields)]`.
+        let unknown_toml = "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\nmdbx_unknown_knob = 1\n";
+        assert!(NodeConfigFile::from_toml_str(unknown_toml).is_err());
     }
 }

@@ -176,6 +176,98 @@ pub(crate) fn decode_watermark_pair(
 /// large `limit` (e.g. `usize::MAX`) never trigger an OOM reservation before scanning.
 pub(crate) const SCAN_PAGE_INITIAL_CAP_MAX: usize = 1024;
 
+/// High-throughput bulk-load session returned by [`FinalizedBackend::begin_bulk_load`].
+///
+/// Callers stream strictly ascending unique keys per [`StorageSlot`] via [`Self::append_sorted`]
+/// (enabling native B+tree right-edge append fast paths such as `MDBX_APPEND`), and tiny
+/// unsorted metadata entries via [`Self::put_unsorted`].
+///
+/// Implementations that temporarily tune environment flags or geometry MUST restore them
+/// unconditionally on [`Drop`] (normal return, error, or panic unwind).
+pub trait BulkLoadWriter {
+    /// Appends `(key, value)` to `slot`.
+    ///
+    /// Callers MUST supply strictly ascending unique keys per `slot`, with `slot` starting empty
+    /// or every appended key strictly greater than all existing keys in `slot`.
+    fn append_sorted(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), StateError>;
+
+    /// Inserts or overwrites `(key, value)` in `slot` without requiring sorted key order
+    /// (used for small `SnapshotMeta` entries).
+    fn put_unsorted(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), StateError>;
+
+    /// Flushes and commits all pending writes and restores normal backend settings.
+    fn finish(self: Box<Self>) -> Result<(), StateError>;
+}
+
+const DEFAULT_BULK_BATCH_OPS: usize = 32_768;
+
+/// Fallback [`BulkLoadWriter`] batching writes into [`FinalizedBackend::apply_batch`] calls
+/// (`DurabilityMode::Deferred`) for backends without a specialized native append cursor.
+struct DefaultBulkLoadWriter<'a, B: FinalizedBackend + ?Sized> {
+    backend: &'a B,
+    batch: Vec<StorageWriteOp>,
+}
+
+impl<'a, B: FinalizedBackend + ?Sized> DefaultBulkLoadWriter<'a, B> {
+    fn new(backend: &'a B) -> Self {
+        Self {
+            backend,
+            batch: Vec::with_capacity(DEFAULT_BULK_BATCH_OPS),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), StateError> {
+        if !self.batch.is_empty() {
+            self.backend
+                .apply_batch(&self.batch, Some(DurabilityMode::Deferred))?;
+            self.batch.clear();
+        }
+        Ok(())
+    }
+}
+
+impl<B: FinalizedBackend + ?Sized> BulkLoadWriter for DefaultBulkLoadWriter<'_, B> {
+    fn append_sorted(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), StateError> {
+        self.batch.push(StorageWriteOp::Put {
+            slot,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
+        if self.batch.len() >= DEFAULT_BULK_BATCH_OPS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn put_unsorted(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), StateError> {
+        self.append_sorted(slot, key, value)
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), StateError> {
+        self.flush()
+    }
+}
+
 /// Ordered key-value storage backend holding finalized (irreversible) Antelope state
 /// across all [`NUM_STORAGE_SLOTS`] physical tables.
 pub trait FinalizedBackend: Send + Sync {
@@ -562,6 +654,16 @@ pub trait FinalizedBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Begins a high-throughput bulk-load session optimized for strictly ascending unique key
+    /// insertion per [`StorageSlot`] (used during fresh Spring v8 snapshot import).
+    ///
+    /// Defaults to a batched [`Self::apply_batch`] fallback (`DurabilityMode::Deferred`), while
+    /// [`crate::MdbxBackend`] overrides this with native chunked `MDBX_APPEND` cursor commits
+    /// under a crash-safe RAII `MDBX_SAFE_NOSYNC` + geometry guard.
+    fn begin_bulk_load(&self) -> Result<Box<dyn BulkLoadWriter + '_>, StateError> {
+        Ok(Box::new(DefaultBulkLoadWriter::new(self)))
+    }
+
     /// Removes all rows across all 34 physical slots atomically (used before fresh snapshot load).
     fn clear_all(&self) -> Result<(), StateError>;
 
@@ -752,6 +854,10 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
         f: SlotScanVisitor<'_>,
     ) -> Result<(), StateError> {
         (**self).prev_le_while(slot, target, f)
+    }
+
+    fn begin_bulk_load(&self) -> Result<Box<dyn BulkLoadWriter + '_>, StateError> {
+        (**self).begin_bulk_load()
     }
 
     fn clear_all(&self) -> Result<(), StateError> {

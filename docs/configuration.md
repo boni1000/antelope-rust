@@ -69,6 +69,10 @@ keys, HA, indexing or WebTransport light proofs on a legacy start.
 | `engine` | String | `winch` | CLI `--engine`. WASM execution tier: `"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"` (Winch cold start + background OOP Cranelift promotion cached in `<data_dir>/cranelift-cache`), or `"lockstep"`. |
 | `redb_path` | Path | `<data_dir>/state.redb` | CLI `--redb-path`. Explicit file path when `backend = "redb"`. |
 | `mdbx_path` | Path | `<data_dir>/state-mdbx` | CLI `--mdbx-path`. Explicit directory path when `backend = "mdbx"`. |
+| `mdbx_max_size_gb` | Integer (`u64`) | `1024` (64-bit) / `1` (32-bit) | TOML-only. Maximum MDBX virtual memory-map ceiling in GiB (`>= 1`). Virtual address space consumes zero RAM or disk until pages are allocated, allowing Vaulta-scale (~150+ GiB) state databases to grow cleanly. |
+| `mdbx_growth_step_mb` | Integer (`u64`) | `64` | TOML-only. Incremental MDBX file growth step in MiB during normal runtime (`>= 1`; must not exceed `mdbx_max_size_gb`). During bulk snapshot import, MDBX temporarily bumps growth step up to 512 MiB and restores it on completion or error. |
+| `snapshot_sort_memory_mb` | Integer (`u64`) | `2048` (64-bit) / `256` (32-bit) | CLI `--snapshot-sort-memory-mb <MB>`. RAM budget in MiB for parallel sorting of each snapshot section before spilling zstd-compressed radix buckets during bulk Spring v8 snapshot import (`>= 16`; no low artificial cap — raise to e.g. `32768`–`98304` on high-RAM hosts for zero-spill imports). |
+| `snapshot_temp_dir` | Path | `<state_dir>/.snapshot-sort-tmp` | TOML-only. Optional temporary spill directory for external merge sorting of large snapshot sections (deleted automatically after each section and on error). |
 | `timeout_secs` | Integer (`u64`) | `30` | CLI `--timeout-secs`. Per-socket network I/O timeout in seconds (`>= 1`). |
 | `contracts_console` | Bool | `false` | CLI `--contracts-console[=true\|false]`. Capture contract `prints*` debug console output. |
 | `state_commitment_hook` | Bool | `false` | CLI `--state-commitment-hook[=true\|false]`. Enable deterministic rolling SHA-256 finalized state commitments at LIB. |

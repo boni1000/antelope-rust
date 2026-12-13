@@ -17,10 +17,11 @@ hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "e
 libmdbx = "0.9"
 mdbx-sys = "=14.4.0"
 redb = "5.0"
-ruzstd = "0.9.1"
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+zstd = "0.13"
 
 [dev-dependencies]
 antelope-snapshot.workspace = true

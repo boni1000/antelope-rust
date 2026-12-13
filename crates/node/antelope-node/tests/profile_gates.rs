@@ -185,6 +185,7 @@ async fn wire_cannot_start_spring_replay_shadow_or_light_client() {
             backend: ReplayBackendKind::Redb,
             redb_path: Some(dir.join("replay.redb")),
             mdbx_path: None,
+            snapshot_sort_memory_mb: None,
             engine: ExecutionTier::Wasmi,
             source: None,
             max_blocks: Some(0),
