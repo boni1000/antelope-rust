@@ -641,6 +641,7 @@ pub(crate) struct ExecutionFrame<'a> {
     pub(crate) proposed_finalizers: Option<FinalizerPolicy>,
     // Per-frame caches:
     caches: CacheBacking<'a>,
+    retirements: IteratorRetirements,
     table_cache: InlineTableCache,
     last_kv_key: Option<KvRowKey>,
     sec_key_cache: InlineSecKeyCache,
@@ -649,6 +650,28 @@ pub(crate) struct ExecutionFrame<'a> {
 }
 
 impl ExecutionFrame<'_> {
+    /// Record erases by family and row identity, never by a frame-local handle.
+    /// A second erase of the same key must not undo a prior table retirement.
+    #[inline]
+    fn record_erase(&mut self, family: usize, row: KvRowKey, table_removed: bool) {
+        if self.depth != 0 {
+            *self.retirements.entry((family, row)).or_default() |= table_removed;
+        }
+    }
+
+    /// Only called after the child savepoint commits. Forward even keys we never
+    /// cached, but touch no grandparent until our own savepoint commits (A.7).
+    fn apply_retirements(&mut self, retirements: IteratorRetirements) {
+        for ((family, row), table_removed) in retirements {
+            let caches = self.caches.as_mut();
+            family_cache_mut(caches, family).retire_row(row);
+            if table_removed {
+                caches.retire_table((row.0, row.1, row.2));
+            }
+            self.record_erase(family, row, table_removed);
+        }
+    }
+
     /// Clears the three small per-run inline caches after a read-write child frame commits (R6).
     #[inline]
     pub(crate) fn clear_small_caches(&mut self) {
@@ -656,6 +679,16 @@ impl ExecutionFrame<'_> {
         self.sec_key_cache.clear();
         self.last_kv_key = None;
     }
+}
+
+/// Deduplicate repeated erases inside one frame. The flag records the removal
+/// of a table incarnation. An empty map (including every root frame) allocates nothing.
+type IteratorRetirements = BTreeMap<(usize, KvRowKey), bool>;
+
+/// Keep the journal with the buffered effects so rollback drops both together.
+pub(crate) struct NestedFrameOutputs {
+    pub(crate) effects: FrameOutputs,
+    retirements: IteratorRetirements,
 }
 
 /// Buffered outputs drained from a single [`ExecutionFrame`] when it finishes.
@@ -1067,6 +1100,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 proposed_schedule: None,
                 proposed_finalizers: None,
                 caches: CacheBacking::Owned(Box::new(ActionIteratorCaches::new())),
+                retirements: IteratorRetirements::new(),
                 table_cache: InlineTableCache::new(),
                 last_kv_key: None,
                 sec_key_cache: InlineSecKeyCache::new(),
@@ -1113,7 +1147,12 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// Merges a committed child frame's buffered effects into this frame in call order and
     /// invalidates this frame's small inline DB caches if the child was read-write (A.6, R6).
     #[allow(dead_code)]
-    pub(crate) fn merge_child_frame_outputs(&mut self, child: FrameOutputs, child_read_only: bool) {
+    pub(crate) fn merge_child_frame_outputs(
+        &mut self,
+        outputs: NestedFrameOutputs,
+        child_read_only: bool,
+    ) {
+        let child = outputs.effects;
         self.frame.console.push_str(&child.console);
         for inl in child.inline_actions {
             if let Some(action) = self.action.as_mut() {
@@ -1139,6 +1178,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             self.frame.proposed_finalizers = Some(fin);
         }
         if !child_read_only {
+            self.frame.apply_retirements(outputs.retirements);
             self.frame.clear_small_caches();
         }
     }
@@ -1152,16 +1192,19 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
     /// Consumes a nested frame backend and extracts its frame-local buffered outputs.
     #[must_use]
     #[allow(dead_code)]
-    pub(crate) fn into_frame_outputs(self) -> FrameOutputs {
-        FrameOutputs {
-            call_return_value: self.frame.call_return_value,
-            console: self.frame.console,
-            inline_actions: self.frame.inline_actions,
-            ram_deltas: self.frame.ram_deltas,
-            validate_ram_usage: self.frame.validate_ram_usage,
-            local_pending_limits: self.frame.local_pending_limits,
-            proposed_schedule: self.frame.proposed_schedule,
-            proposed_finalizers: self.frame.proposed_finalizers,
+    pub(crate) fn into_frame_outputs(self) -> NestedFrameOutputs {
+        NestedFrameOutputs {
+            retirements: self.frame.retirements,
+            effects: FrameOutputs {
+                call_return_value: self.frame.call_return_value,
+                console: self.frame.console,
+                inline_actions: self.frame.inline_actions,
+                ram_deltas: self.frame.ram_deltas,
+                validate_ram_usage: self.frame.validate_ram_usage,
+                local_pending_limits: self.frame.local_pending_limits,
+                proposed_schedule: self.frame.proposed_schedule,
+                proposed_finalizers: self.frame.proposed_finalizers,
+            },
         }
     }
 
@@ -1249,6 +1292,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 proposed_schedule: None,
                 proposed_finalizers: None,
                 caches,
+                retirements: IteratorRetirements::new(),
                 table_cache: InlineTableCache::new(),
                 last_kv_key: None,
                 sec_key_cache: InlineSecKeyCache::new(),
@@ -2538,6 +2582,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .kv
             .remove(iterator)
             .map_err(state_err)?;
+        self.frame
+            .record_erase(FAMILY_KV, (code, scope, table, pk), remaining_tab.is_none());
         self.record_stack_ram_deltas(deltas)
     }
 
@@ -2990,6 +3036,8 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         family_cache_mut(self.frame.caches.as_mut(), family)
             .remove(iterator)
             .map_err(state_err)?;
+        self.frame
+            .record_erase(family, row, remaining_tab.is_none());
         self.record_stack_ram_deltas(deltas)
     }
 
@@ -4683,12 +4731,8 @@ mod tests {
         assert!(host.into_outputs().proposed_schedule.is_none());
     }
 
-    #[test]
-    fn fork9_shared_iterator_caches_and_set_finalizers_limits() {
+    fn iterator_test_state(alice: Name) -> ChainState<antelope_state::MemBackend> {
         let mut state = ChainState::new_in_memory(ReversibleLimits::default());
-        let alice = well_known_name("alice");
-        let bob = well_known_name("bob");
-        let tbl = well_known_name("items");
         state
             .put_resource_usage(&ResourceUsageRow {
                 owner: alice.as_u64(),
@@ -4697,6 +4741,158 @@ mod tests {
                 ram_usage: 0,
             })
             .unwrap();
+        state
+    }
+
+    #[test]
+    fn nested_erases_are_family_specific_until_the_table_is_removed() {
+        type Host<'a> = ApplyHostBackend<'a, antelope_state::MemBackend>;
+
+        fn commit_child(parent: &mut Host<'_>, f: impl FnOnce(&mut Host<'_>)) {
+            let (state, pending, tx, receiver, depth, _) = parent.reborrow_for_nested_frame();
+            let savepoint = FrameSavepoint::open(state, Some(pending), None);
+            let mut child = ApplyHostBackend::for_nested_frame(
+                state,
+                Some(pending),
+                tx,
+                receiver,
+                receiver,
+                depth + 1,
+                false,
+                false,
+                vec![],
+            );
+            f(&mut child);
+            let outputs = child.into_frame_outputs();
+            savepoint.commit(state).unwrap();
+            parent.merge_child_frame_outputs(outputs, false);
+        }
+
+        let alice = well_known_name("alice");
+        let mut state = iterator_test_state(alice);
+        let table = well_known_name("items");
+        let features = FeatureSet::all_savanna_active(1);
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let mut shared = ActionIteratorCaches::new();
+        let mut host = ApplyHostBackend::with_caches(
+            &mut state,
+            &mut shared,
+            dummy_params(&features, &act, &trx, alice),
+        );
+        let keys = [
+            DbSecondaryKey::Idx64(15),
+            DbSecondaryKey::Idx128(16),
+            DbSecondaryKey::Idx256([17, 18]),
+            DbSecondaryKey::IdxDouble(1.5_f64.to_bits()),
+            DbSecondaryKey::IdxLongDouble([0, 0]),
+        ];
+        let kv = host.db_store_i64(alice, table, alice, 7, b"old").unwrap();
+        let kv_end = host.db_end_i64(alice, alice, table).unwrap();
+        let handles = keys.map(|key| {
+            let row = host.db_sec_store(alice, table, alice, 7, key).unwrap();
+            let end = host.db_sec_end(key.kind(), alice, alice, table).unwrap();
+            (row, end)
+        });
+
+        // Equal keys and numeric handles across families are independent.
+        // A child update keeps the parent's iterator but changes the value.
+        commit_child(&mut host, |child| {
+            assert!(child.db_get_i64(kv).is_err());
+            let row = child.db_find_i64(alice, alice, table, 7).unwrap();
+            child.db_update_i64(row, alice, b"new").unwrap();
+            let kind = keys[0].kind();
+            let (sec, _) = child
+                .db_sec_find_primary(kind, alice, alice, table, 7)
+                .unwrap();
+            child
+                .db_sec_update(kind, sec, alice, DbSecondaryKey::Idx64(91))
+                .unwrap();
+        });
+        assert_eq!(host.db_get_i64(kv).unwrap(), b"new");
+        assert_eq!(
+            host.db_sec_previous(keys[0].kind(), handles[0].1).unwrap(),
+            (handles[0].0, Some(7))
+        );
+        assert_eq!(
+            host.db_sec_find_primary(keys[0].kind(), alice, alice, table, 7)
+                .unwrap(),
+            (handles[0].0, Some(DbSecondaryKey::Idx64(91)))
+        );
+
+        for (index, key) in keys.into_iter().enumerate() {
+            let kind = key.kind();
+            let (old, end) = handles[index];
+            assert_eq!(host.db_sec_previous(kind, end).unwrap(), (old, Some(7)));
+            commit_child(&mut host, |child| {
+                let (row, _) = child
+                    .db_sec_find_primary(kind, alice, alice, table, 7)
+                    .unwrap();
+                child.db_sec_remove(kind, row).unwrap();
+                child.db_sec_store(alice, table, alice, 7, key).unwrap();
+            });
+            assert!(host.db_sec_next(kind, old).is_err());
+            let (new, value) = host
+                .db_sec_find_primary(kind, alice, alice, table, 7)
+                .unwrap();
+            assert_ne!(old, new);
+            assert_eq!(value, Some(key));
+            assert_eq!(host.db_sec_previous(kind, end).unwrap(), (new, Some(7)));
+            assert_eq!(host.db_previous_i64(kv_end).unwrap(), (kv, Some(7)));
+        }
+
+        // Removing the final secondary row retires all six ends. Recreate
+        // the table and check the same shared caches from a notified receiver.
+        commit_child(&mut host, |child| {
+            let row = child.db_find_i64(alice, alice, table, 7).unwrap();
+            child.db_remove_i64(row).unwrap();
+            for key in keys {
+                let kind = key.kind();
+                let (row, _) = child
+                    .db_sec_find_primary(kind, alice, alice, table, 7)
+                    .unwrap();
+                child.db_sec_remove(kind, row).unwrap();
+            }
+            child
+                .db_store_i64(alice, table, alice, 7, b"replacement")
+                .unwrap();
+            for key in keys {
+                child.db_sec_store(alice, table, alice, 7, key).unwrap();
+            }
+        });
+        let mut notified = ApplyHostBackend::with_caches(
+            &mut state,
+            &mut shared,
+            dummy_params(&features, &act, &trx, well_known_name("bob")),
+        );
+        assert!(notified.db_get_i64(kv).is_err());
+        assert_eq!(notified.db_previous_i64(kv_end).unwrap(), (-1, None));
+        assert_ne!(notified.db_end_i64(alice, alice, table).unwrap(), kv_end);
+        for (key, (_, end)) in keys.into_iter().zip(handles) {
+            assert_eq!(
+                notified.db_sec_previous(key.kind(), end).unwrap(),
+                (-1, None)
+            );
+            assert_ne!(
+                notified
+                    .db_sec_end(key.kind(), alice, alice, table)
+                    .unwrap(),
+                end
+            );
+        }
+    }
+
+    #[test]
+    fn fork9_shared_iterator_caches_and_set_finalizers_limits() {
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let tbl = well_known_name("items");
+        let mut state = iterator_test_state(alice);
 
         let features = FeatureSet::all_savanna_active(1);
         let trx = dummy_trx();
