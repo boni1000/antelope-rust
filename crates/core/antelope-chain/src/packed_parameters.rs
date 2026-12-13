@@ -10,6 +10,8 @@ use antelope_state::types::ChainConfig;
 
 use super::{FeatureSet, state_err};
 
+const WIRE_PARAMS_COUNT: u32 = 19;
+
 // Bind the field and its width together, for both reads and writes. These are
 // references into the local configuration, never into live consensus state.
 enum Field<'a> {
@@ -18,12 +20,31 @@ enum Field<'a> {
     U64(&'a mut u64),
 }
 
+impl Field<'_> {
+    fn encode(self, writer: &mut FcWriter) {
+        match self {
+            Self::U16(v) => writer.write_u16(*v),
+            Self::U32(v) => writer.write_u32(*v),
+            Self::U64(v) => writer.write_u64(*v),
+        }
+    }
+
+    fn decode(self, reader: &mut FcReader<'_>) -> Result<(), CodecError> {
+        match self {
+            Self::U16(v) => *v = u16::fc_decode(reader)?,
+            Self::U32(v) => *v = u32::fc_decode(reader)?,
+            Self::U64(v) => *v = u64::fc_decode(reader)?,
+        }
+        Ok(())
+    }
+}
+
 struct Selection<'a, B: FinalizedBackend> {
     state: &'a ChainState<B>,
     features: &'a FeatureSet,
     cfg: &'a mut ChainConfig,
     kv: Option<KvLimits>,
-    seen: [bool; 19],
+    seen: [bool; WIRE_PARAMS_COUNT as usize],
 }
 
 impl<'a, B: FinalizedBackend> Selection<'a, B> {
@@ -33,7 +54,7 @@ impl<'a, B: FinalizedBackend> Selection<'a, B> {
             features,
             cfg,
             kv: None,
-            seen: [false; 19],
+            seen: [false; WIRE_PARAMS_COUNT as usize],
         }
     }
 
@@ -92,6 +113,20 @@ impl<'a, B: FinalizedBackend> Selection<'a, B> {
     }
 }
 
+// sysio privileged.cpp:199-223: FC_REFLECT order is ID order, with no count or IDs.
+pub(super) fn get_wire_v0<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    features: &FeatureSet,
+    cfg: &mut ChainConfig,
+) -> Result<Vec<u8>, HostError> {
+    let mut selection = Selection::new(state, features, cfg);
+    let mut writer = FcWriter::new();
+    for id in 0..WIRE_PARAMS_COUNT {
+        selection.select(id)?.encode(&mut writer);
+    }
+    Ok(writer.into_bytes())
+}
+
 pub(super) fn get<B: FinalizedBackend>(
     state: &ChainState<B>,
     features: &FeatureSet,
@@ -110,13 +145,14 @@ pub(super) fn get<B: FinalizedBackend>(
         let id = reader.read_varuint32().map_err(err)?;
         let field = selection.select(id)?;
         writer.write_varuint32(id);
-        match field {
-            Field::U16(v) => writer.write_u16(*v),
-            Field::U32(v) => writer.write_u32(*v),
-            Field::U64(v) => writer.write_u64(*v),
-        }
+        field.encode(&mut writer);
     }
     Ok(writer.into_bytes())
+}
+
+pub(super) enum Layout {
+    Selected,
+    WireV0,
 }
 
 pub(super) fn apply<B: FinalizedBackend>(
@@ -124,20 +160,23 @@ pub(super) fn apply<B: FinalizedBackend>(
     features: &FeatureSet,
     cfg: &mut ChainConfig,
     packed: &[u8],
+    layout: Layout,
 ) -> Result<Option<KvLimits>, HostError> {
     let err = |e: CodecError| HostError::Execution {
         reason: format!("unpack chain_config parameter: {e}"),
     };
     let mut selection = Selection::new(state, features, cfg);
     let mut reader = FcReader::new(packed);
-    let count = reader.read_varuint32().map_err(err)?;
-    for _ in 0..count {
-        let id = reader.read_varuint32().map_err(err)?;
-        match selection.select(id)? {
-            Field::U16(v) => *v = u16::fc_decode(&mut reader).map_err(err)?,
-            Field::U32(v) => *v = u32::fc_decode(&mut reader).map_err(err)?,
-            Field::U64(v) => *v = u64::fc_decode(&mut reader).map_err(err)?,
-        }
+    let count = match layout {
+        Layout::Selected => reader.read_varuint32().map_err(err)?,
+        Layout::WireV0 => WIRE_PARAMS_COUNT,
+    };
+    for index in 0..count {
+        let id = match layout {
+            Layout::Selected => reader.read_varuint32().map_err(err)?,
+            Layout::WireV0 => index,
+        };
+        selection.select(id)?.decode(&mut reader).map_err(err)?;
     }
     Ok(selection.kv)
 }

@@ -2210,13 +2210,20 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn get_blockchain_parameters_packed(&self) -> Result<Vec<u8>, HostError> {
-        let gp = self
+        let mut gp = self
             .state
             .get_global_property()
             .map_err(state_err)?
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
+        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
+            return packed_parameters::get_wire_v0(
+                self.state,
+                self.tx.features,
+                &mut gp.configuration,
+            );
+        }
         encode_blockchain_parameters_v0(&gp.configuration).map_err(|e| HostError::Execution {
             reason: e.to_string(),
         })
@@ -2224,6 +2231,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn set_blockchain_parameters_packed(&mut self, packed: &[u8]) -> Result<(), HostError> {
         self.require_writable("set_blockchain_parameters_packed")?;
+        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
+            return self.apply_packed_parameters(packed, packed_parameters::Layout::WireV0);
+        }
         let mut gp = self
             .state
             .get_global_property()
@@ -2265,35 +2275,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn set_parameters_packed(&mut self, packed_parameters: &[u8]) -> Result<(), HostError> {
         self.require_writable("set_parameters_packed")?;
-        let mut gp = self
-            .state
-            .get_global_property()
-            .map_err(state_err)?
-            .ok_or_else(|| HostError::Execution {
-                reason: "global_property_object missing".into(),
-            })?;
-        let wire_kv_limits = packed_parameters::apply(
-            self.state,
-            self.tx.features,
-            &mut gp.configuration,
-            packed_parameters,
-        )?;
-        validate_packed_chain_config(
-            &gp.configuration,
-            self.tx.block_num,
-            self.tx.features.profile(),
-        )
-        .map_err(|e| HostError::Execution {
-            reason: e.to_string(),
-        })?;
-        if let Some(limits) = wire_kv_limits {
-            limits.validate().map_err(kv_err)?;
-            self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
-            if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
-                ctx.update_limits(limits).map_err(kv_err)?;
-            }
-        }
-        self.state.put_global_property(&gp).map_err(state_err)
+        self.apply_packed_parameters(packed_parameters, packed_parameters::Layout::Selected)
     }
 
     fn get_wasm_parameters_packed(&self, _max_version: u32) -> Result<Vec<u8>, HostError> {
@@ -3931,6 +3913,43 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 }
 
 impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
+    fn apply_packed_parameters(
+        &mut self,
+        packed_parameters: &[u8],
+        layout: packed_parameters::Layout,
+    ) -> Result<(), HostError> {
+        let mut gp = self
+            .state
+            .get_global_property()
+            .map_err(state_err)?
+            .ok_or_else(|| HostError::Execution {
+                reason: "global_property_object missing".into(),
+            })?;
+        let wire_kv_limits = packed_parameters::apply(
+            self.state,
+            self.tx.features,
+            &mut gp.configuration,
+            packed_parameters,
+            layout,
+        )?;
+        validate_packed_chain_config(
+            &gp.configuration,
+            self.tx.block_num,
+            self.tx.features.profile(),
+        )
+        .map_err(|e| HostError::Execution {
+            reason: e.to_string(),
+        })?;
+        if let Some(limits) = wire_kv_limits {
+            limits.validate().map_err(kv_err)?;
+            self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
+            if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
+                ctx.update_limits(limits).map_err(kv_err)?;
+            }
+        }
+        self.state.put_global_property(&gp).map_err(state_err)
+    }
+
     fn ensure_wire_kv_ctx(&mut self) -> Result<(), HostError> {
         if self.frame.wire_kv_ctx.is_none() {
             let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
@@ -4272,11 +4291,20 @@ mod tests {
         "0b 100e0000 0c 58020000 0d 80510100 0e 00000100 0f 0700 10 0600 11 00100000",
     );
 
-    #[test]
-    fn packed_parameters_match_named_fields_and_profile_bytes() {
-        use antelope_state::kv::KvLimits;
+    // Whole-struct FC encodings of the same named fields. Wire has no Spring
+    // base/deferred window; Spring v0 has no return size or KV limits.
+    const WIRE_V0: &str = concat!(
+        "0000100001000000 e8030000 00000800 f4010000 14000000 64000000 400d0300 ",
+        "d0070000 f0490200 65000000 100e0000 80510100 00000100 0700 0600 ",
+        "00100000 00020000 01000400 01020000",
+    );
+    const SPRING_V0: &str = concat!(
+        "0000100001000000 e8030000 00000800 0c000000 f4010000 14000000 64000000 ",
+        "400d0300 d0070000 f0490200 65000000 100e0000 58020000 80510100 00000100 0700 0600",
+    );
 
-        let expected = storage::ChainConfig {
+    fn expected_config() -> storage::ChainConfig {
+        storage::ChainConfig {
             max_block_net_usage: 0x1_0010_0000,
             target_block_net_usage_pct: 1000,
             max_transaction_net_usage: 524_288,
@@ -4295,7 +4323,112 @@ mod tests {
             max_inline_action_depth: 7,
             max_authority_depth: 6,
             max_action_return_value_size: 4096,
+        }
+    }
+
+    fn expected_limits() -> antelope_state::kv::KvLimits {
+        antelope_state::kv::KvLimits {
+            max_key_size: 512,
+            max_value_size: 262_145,
+            max_secondary_key_size: 513,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn packed_parameters_whole_config_matches_profile_and_updates_live_limits() {
+        let trx = dummy_trx();
+        let act = Action {
+            account: well_known_name("alice"),
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
         };
+        for (features, fixture, len) in [
+            (FeatureSet::wire_empty(), WIRE_V0, 76),
+            (FeatureSet::empty(), SPRING_V0, 68),
+        ] {
+            let wire = features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1;
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut expected = expected_config();
+            let mut cfg = storage::ChainConfig::default();
+            if wire {
+                cfg.base_per_transaction_net_usage = 12;
+                cfg.deferred_trx_expiration_window = 600;
+            } else {
+                // Spring's legacy getter/setter must not expose or overwrite this value.
+                cfg.max_action_return_value_size = 333;
+                expected.max_action_return_value_size = 333;
+            }
+            state
+                .put_global_property(&storage::GlobalPropertyRow {
+                    proposed_schedule_block_num: None,
+                    proposed_schedule: Default::default(),
+                    configuration: cfg,
+                    chain_id: [0; 32],
+                    wasm_configuration: Default::default(),
+                })
+                .unwrap();
+            let mut host =
+                ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, act.account));
+            if wire {
+                host.ensure_wire_kv_ctx().unwrap();
+            }
+            let packed = hex::decode(fixture.replace(' ', "")).unwrap();
+            assert_eq!(packed.len(), len);
+            host.set_blockchain_parameters_packed(&packed).unwrap();
+            assert_eq!(
+                host.state
+                    .get_global_property()
+                    .unwrap()
+                    .unwrap()
+                    .configuration,
+                expected
+            );
+            assert_eq!(host.get_blockchain_parameters_packed().unwrap(), packed);
+            let limits = if wire {
+                expected_limits()
+            } else {
+                Default::default()
+            };
+            assert_eq!(host.state.get_wire_kv_limits().unwrap(), limits);
+            if wire {
+                assert_eq!(*host.frame.wire_kv_ctx.as_ref().unwrap().limits(), limits);
+                let selected = hex::decode(WIRE_PARAMS.replace(' ', "")).unwrap();
+                let ids: Vec<_> = std::iter::once(19).chain(0..19).collect();
+                assert_eq!(host.get_parameters_packed(&ids).unwrap(), selected);
+            }
+            let mut bad = packed.clone();
+            bad[8..12].copy_from_slice(&1234u32.to_le_bytes());
+            assert!(
+                host.set_blockchain_parameters_packed(&bad[..len - 1])
+                    .is_err()
+            );
+            // Invalid last field after a valid change: zero secondary limit or authority depth.
+            bad[len - if wire { 4 } else { 2 }..].fill(0);
+            assert!(host.set_blockchain_parameters_packed(&bad).is_err());
+            assert_eq!(host.get_blockchain_parameters_packed().unwrap(), packed);
+            assert_eq!(host.state.get_wire_kv_limits().unwrap(), limits);
+            if wire {
+                assert_eq!(*host.frame.wire_kv_ctx.as_ref().unwrap().limits(), limits);
+                let mut boundary = packed.clone();
+                boundary[12..16].copy_from_slice(&10240u32.to_le_bytes());
+                host.set_blockchain_parameters_packed(&boundary).unwrap();
+                assert_eq!(host.get_blockchain_parameters_packed().unwrap(), boundary);
+                boundary[12..16].fill(0);
+                assert!(
+                    host.set_blockchain_parameters_packed(&boundary)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("10240")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_parameters_match_named_fields_and_profile_bytes() {
+        let expected = expected_config();
         let trx = dummy_trx();
         let act = Action {
             account: well_known_name("alice"),
@@ -4337,14 +4470,9 @@ mod tests {
             };
             assert_eq!(cfg(), expected);
             let kv = if wire {
-                KvLimits {
-                    max_key_size: 512,
-                    max_value_size: 262_145,
-                    max_secondary_key_size: 513,
-                    ..KvLimits::default()
-                }
+                expected_limits()
             } else {
-                KvLimits::default()
+                Default::default()
             };
             assert_eq!(host.state.get_wire_kv_limits().unwrap(), kv);
             let ids: Vec<_> = std::iter::once(count).chain(0..count).collect();
