@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use antelope_state::DurabilityMode as StateDurabilityMode;
 use anyhow::{Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 
 /// Finalized-block interval between durable runtime checkpoints in [`DurabilityCadence::Strict`]
 /// mode (preserves historical `RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS = 25`).
@@ -63,8 +63,11 @@ pub const BATCHED_TIP_WAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Operator-facing durability cadence accepted in `[node].durability`, `[blocks].durability`,
 /// `[ship].durability`, and CLI `--durability` / `--blocks-durability` / `--ship-durability`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+///
+/// Accepts case-insensitive `"strict"`, `"checkpoint"`, `"periodic"`, or `"none"` in both TOML
+/// and CLI flags. Per-store overrides (`[blocks]` / `[ship]`) may only be equal or stricter than
+/// `[node].durability` (`strict > checkpoint > periodic > none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DurabilityCadence {
     /// Strict crash-durable cadence (default; always the default for producers and finalizers).
     #[default]
@@ -73,14 +76,40 @@ pub enum DurabilityCadence {
     /// per-append `fsync` while preserving `PRR-054`, `PRR-055`, and `PRR-074`.
     Checkpoint,
     /// Sync at most once every `sync_interval_blocks` finalized blocks or `sync_interval_ms`
-    /// milliseconds, plus clean shutdown; batches chunk seals with `PRR-055` ordering.
+    /// milliseconds (evaluated on block apply), plus clean shutdown; batches chunk seals with
+    /// `PRR-055` ordering and preserves `PRR-054` / `PRR-074` logs-before-state ordering.
     Periodic,
-    /// Spring-like OS page-cache writes during live sync (zero live `fsync`s); clean shutdown
-    /// and snapshot exports still flush and `sync_all()`. Never relaxes `safety.dat` (`SB-04`).
+    /// Spring-like OS page-cache writes during live sync (zero live `fsync`s except rare stride
+    /// rotations); clean shutdown and snapshot exports still flush and `sync_all()`. Never
+    /// relaxes `safety.dat` (`SB-04`).
     None,
 }
 
+impl<'de> Deserialize<'de> for DurabilityCadence {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(de::Error::custom)
+    }
+}
+
 impl DurabilityCadence {
+    /// Relative durability strength (`strict > checkpoint > periodic > none`).
+    ///
+    /// Used to enforce that `[blocks].durability` and `[ship].durability` are never weaker than
+    /// `[node].durability` (so durable finalized state cannot outrun the logs that back it).
+    #[must_use]
+    pub const fn strength(self) -> u8 {
+        match self {
+            Self::Strict => 3,
+            Self::Checkpoint => 2,
+            Self::Periodic => 1,
+            Self::None => 0,
+        }
+    }
+
     /// Returns `true` when strict default durability is active.
     #[must_use]
     pub const fn is_strict(self) -> bool {
@@ -231,11 +260,11 @@ impl DurabilityPolicy {
     /// Resolves and validates a [`DurabilityPolicy`] for TOML section `section`.
     ///
     /// For [`DurabilityCadence::Periodic`]:
-    /// - If both `sync_interval_blocks` and `sync_interval_ms` are `None`, defaults to
-    ///   [`DEFAULT_PERIODIC_SYNC_INTERVAL_BLOCKS`] (`1000`) and
-    ///   [`DEFAULT_PERIODIC_SYNC_INTERVAL_MS`] (`5000`).
-    /// - If at least one is explicitly provided, `Some(0)` disables that trigger axis and at
-    ///   least one axis must remain positive (`>= 1`).
+    /// - Omitting `sync_interval_blocks` (`None`) uses [`DEFAULT_PERIODIC_SYNC_INTERVAL_BLOCKS`]
+    ///   (`1000`); setting `Some(0)` disables the block-count trigger.
+    /// - Omitting `sync_interval_ms` (`None`) uses [`DEFAULT_PERIODIC_SYNC_INTERVAL_MS`]
+    ///   (`5000`); setting `Some(0)` disables the elapsed-time trigger.
+    /// - At least one trigger axis must remain enabled (`>= 1`).
     ///
     /// For non-periodic cadences, interval overrides are cleared (so CLI `--durability strict`
     /// overrides a TOML file configured with `periodic` intervals cleanly without failing).
@@ -253,16 +282,15 @@ impl DurabilityPolicy {
             });
         }
 
-        let (blocks, ms) = if sync_interval_blocks.is_none() && sync_interval_ms.is_none() {
-            (
-                Some(DEFAULT_PERIODIC_SYNC_INTERVAL_BLOCKS),
-                Some(DEFAULT_PERIODIC_SYNC_INTERVAL_MS),
-            )
-        } else {
-            (
-                sync_interval_blocks.filter(|&v| v > 0),
-                sync_interval_ms.filter(|&v| v > 0),
-            )
+        let blocks = match sync_interval_blocks {
+            None => Some(DEFAULT_PERIODIC_SYNC_INTERVAL_BLOCKS),
+            Some(0) => None,
+            Some(v) => Some(v),
+        };
+        let ms = match sync_interval_ms {
+            None => Some(DEFAULT_PERIODIC_SYNC_INTERVAL_MS),
+            Some(0) => None,
+            Some(v) => Some(v),
         };
 
         if blocks.is_none() && ms.is_none() {
@@ -278,14 +306,11 @@ impl DurabilityPolicy {
         })
     }
 
-    /// Returns `true` when this policy requires strict `fsync` durability before every finalized
-    /// state commit (`strict` or `checkpoint`).
+    /// Returns `true` when this policy requires strict `PRR-054`/`PRR-074` logs-before-state
+    /// `fsync` ordering (`strict`, `checkpoint`, or `periodic`; only `none` skips live `fsync`).
     #[must_use]
     pub const fn syncs_before_state_commit(self) -> bool {
-        matches!(
-            self.cadence,
-            DurabilityCadence::Strict | DurabilityCadence::Checkpoint
-        )
+        !matches!(self.cadence, DurabilityCadence::None)
     }
 
     /// Returns the [`ZstdChunkSyncMode`] for `ZstdSegmentStore` backing this policy.
@@ -350,20 +375,42 @@ impl NodeDurabilityConfig {
             || self.ship.cadence.is_relaxed()
     }
 
+    /// Validates cross-section durability invariants: neither `[blocks]` nor `[ship]` may run
+    /// with a weaker cadence than `[node]` (`strict > checkpoint > periodic > none`), so durable
+    /// finalized state can never advance past the block log or SHiP archive that back it.
+    pub fn validate(&self) -> Result<()> {
+        if self.blocks.cadence.strength() < self.node.cadence.strength() {
+            bail!(
+                "[blocks].durability ({}) cannot be weaker than [node].durability ({}); per-store overrides may only be equal or stricter (strict > checkpoint > periodic > none)",
+                self.blocks.cadence,
+                self.node.cadence,
+            );
+        }
+        if self.ship.cadence.strength() < self.node.cadence.strength() {
+            bail!(
+                "[ship].durability ({}) cannot be weaker than [node].durability ({}); per-store overrides may only be equal or stricter (strict > checkpoint > periodic > none)",
+                self.ship.cadence,
+                self.node.cadence,
+            );
+        }
+        Ok(())
+    }
+
     /// Returns the `antelope_state::DurabilityMode` used when opening `MdbxBackend`.
     ///
-    /// - `strict` keeps `DurabilityMode::NoMetaSync` (exact historical behavior).
-    /// - `checkpoint`, `periodic`, and `none` use `DurabilityMode::Deferred`
-    ///   (`MDBX_SAFE_NOSYNC`, still crash-safe CoW without per-commit data `fdatasync`; steady
-    ///   commits advance on explicit `sync_async()` / `sync_backend()` barriers and clean
-    ///   shutdown).
+    /// - `strict`, `checkpoint`, and `periodic` keep `DurabilityMode::NoMetaSync` (avoiding
+    ///   `SafeNoSync` steady-reclaim commit spikes while committing finalized batches only at
+    ///   strict/checkpoint/periodic barriers after the logs are durable).
+    /// - `none` uses `DurabilityMode::Deferred` (`MDBX_SAFE_NOSYNC`) to skip live data-page
+    ///   `fdatasync` on page-cache commits, with an explicit durable `sync()` on clean shutdown
+    ///   and snapshot exports.
     #[must_use]
     pub const fn state_mdbx_durability(&self) -> StateDurabilityMode {
         match self.node.cadence {
-            DurabilityCadence::Strict => StateDurabilityMode::NoMetaSync,
-            DurabilityCadence::Checkpoint
-            | DurabilityCadence::Periodic
-            | DurabilityCadence::None => StateDurabilityMode::Deferred,
+            DurabilityCadence::Strict
+            | DurabilityCadence::Checkpoint
+            | DurabilityCadence::Periodic => StateDurabilityMode::NoMetaSync,
+            DurabilityCadence::None => StateDurabilityMode::Deferred,
         }
     }
 
@@ -373,11 +420,9 @@ impl NodeDurabilityConfig {
         StateDurabilityMode::Deferred
     }
 
-    /// Returns the runtime finalized-block LIB commit batch interval.
-    ///
-    /// If any subsystem runs in `strict` mode, keeps the 25-block cadence so strict subsystems
-    /// retain their exact historical commit/sync cadence; otherwise uses the 64-block cadence
-    /// aligned with columnar Zstd chunk boundaries.
+    /// Returns the runtime finalized-block LIB commit batch interval for `strict`, `checkpoint`,
+    /// and `none` modes (in `periodic` mode, finalized state commits run at the unified periodic
+    /// barrier after BlockLog and SHiP are durably synced).
     #[must_use]
     pub const fn runtime_lib_commit_interval_blocks(&self) -> u32 {
         if self.node.cadence.is_strict()
@@ -390,16 +435,30 @@ impl NodeDurabilityConfig {
         }
     }
 
+    /// Formats the startup warning emitted when a producer or active finalizer explicitly runs
+    /// with relaxed storage durability, or `None` when not applicable.
+    #[must_use]
+    pub fn producer_relaxed_warning(&self, is_producer_or_finalizer: bool) -> Option<String> {
+        if is_producer_or_finalizer && self.is_any_relaxed() {
+            Some(format!(
+                "producer/finalizer node configured with relaxed storage durability (node={}, blocks={}, ship={}); an unclean crash or power loss may require block-log replay or snapshot recovery for unflushed tail blocks. Savanna FileSafetyStore (safety.dat, SB-04 equivocation protection) and HA epoch fencing (ha_state.dat) ALWAYS remain strictly fsynced.",
+                self.node, self.blocks, self.ship
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Emits a clear startup warning if a producer or active finalizer explicitly opted into
     /// relaxed storage durability, clarifying crash-recovery behavior and guaranteeing that
     /// `FileSafetyStore` (`safety.dat`, `SB-04`) remains strictly `fsync`ed.
     pub fn warn_if_producer_relaxed(&self, is_producer_or_finalizer: bool) {
-        if is_producer_or_finalizer && self.is_any_relaxed() {
+        if let Some(msg) = self.producer_relaxed_warning(is_producer_or_finalizer) {
             tracing::warn!(
                 node_durability = %self.node,
                 blocks_durability = %self.blocks,
                 ship_durability = %self.ship,
-                "producer/finalizer node configured with relaxed storage durability; an unclean crash or power loss may require block-log replay or snapshot recovery for unflushed tail blocks. Savanna FileSafetyStore (safety.dat, SB-04 equivocation protection) and HA epoch fencing (ha_state.dat) ALWAYS remain strictly fsynced."
+                "{msg}"
             );
         }
     }
@@ -519,17 +578,30 @@ mod tests {
         assert_eq!(blocks_only.sync_interval_blocks, Some(250));
         assert_eq!(blocks_only.sync_interval_ms, None);
 
+        // Specifying only one axis preserves the default for the other axis unless set to 0.
+        let blocks_override =
+            DurabilityPolicy::periodic(Some(250), None).expect("blocks override keeps default ms");
+        assert_eq!(blocks_override.sync_interval_blocks, Some(250));
+        assert_eq!(
+            blocks_override.sync_interval_ms,
+            Some(DEFAULT_PERIODIC_SYNC_INTERVAL_MS)
+        );
+
         let ms_only = DurabilityPolicy::periodic(Some(0), Some(2_000)).expect("ms only");
         assert_eq!(ms_only.sync_interval_blocks, None);
         assert_eq!(ms_only.sync_interval_ms, Some(2_000));
 
+        let ms_override = DurabilityPolicy::periodic(None, Some(2_000))
+            .expect("ms override keeps default blocks");
+        assert_eq!(
+            ms_override.sync_interval_blocks,
+            Some(DEFAULT_PERIODIC_SYNC_INTERVAL_BLOCKS)
+        );
+        assert_eq!(ms_override.sync_interval_ms, Some(2_000));
+
         let err =
             DurabilityPolicy::periodic(Some(0), Some(0)).expect_err("both zero must be rejected");
         assert!(err.to_string().contains("sync_interval_blocks >= 1"));
-
-        let err2 = DurabilityPolicy::periodic(Some(0), None)
-            .expect_err("only zero blocks must be rejected");
-        assert!(err2.to_string().contains("sync_interval_ms >= 1"));
 
         // Non-periodic ignores leftover interval overrides (e.g. CLI --durability strict).
         let strict =
@@ -578,7 +650,10 @@ mod tests {
 
         let ckpt = NodeDurabilityConfig::uniform(DurabilityPolicy::checkpoint());
         assert!(ckpt.is_any_relaxed());
-        assert_eq!(ckpt.state_mdbx_durability(), StateDurabilityMode::Deferred);
+        assert_eq!(
+            ckpt.state_mdbx_durability(),
+            StateDurabilityMode::NoMetaSync
+        );
         assert_eq!(ckpt.blocks.zstd_chunk_sync(), ZstdChunkSyncMode::Strict);
         assert_eq!(
             ckpt.runtime_lib_commit_interval_blocks(),
@@ -589,17 +664,63 @@ mod tests {
             NodeDurabilityConfig::uniform(DurabilityPolicy::periodic(None, None).unwrap());
         assert_eq!(
             periodic.state_mdbx_durability(),
-            StateDurabilityMode::Deferred
+            StateDurabilityMode::NoMetaSync
         );
         assert_eq!(
             periodic.blocks.zstd_chunk_sync(),
             ZstdChunkSyncMode::Batched
         );
         assert!(periodic.blocks.cadence.preserves_chunk_wal_ordering());
+        assert!(periodic.blocks.syncs_before_state_commit());
 
         let none = NodeDurabilityConfig::uniform(DurabilityPolicy::none());
         assert_eq!(none.state_mdbx_durability(), StateDurabilityMode::Deferred);
         assert_eq!(none.blocks.zstd_chunk_sync(), ZstdChunkSyncMode::None);
         assert!(!none.blocks.cadence.preserves_chunk_wal_ordering());
+        assert!(!none.blocks.syncs_before_state_commit());
+
+        // Cross-section validation rejects stores weaker than `[node]` and allows equal/stricter.
+        let valid_mixed = NodeDurabilityConfig {
+            node: DurabilityPolicy::periodic(None, None).unwrap(),
+            blocks: DurabilityPolicy::strict(),
+            ship: DurabilityPolicy::checkpoint(),
+        };
+        assert!(valid_mixed.validate().is_ok());
+
+        let weaker_blocks = NodeDurabilityConfig {
+            node: DurabilityPolicy::strict(),
+            blocks: DurabilityPolicy::checkpoint(),
+            ship: DurabilityPolicy::strict(),
+        };
+        assert!(
+            weaker_blocks
+                .validate()
+                .expect_err("weaker blocks must be rejected")
+                .to_string()
+                .contains("[blocks].durability")
+        );
+
+        let weaker_ship = NodeDurabilityConfig {
+            node: DurabilityPolicy::periodic(None, None).unwrap(),
+            blocks: DurabilityPolicy::periodic(None, None).unwrap(),
+            ship: DurabilityPolicy::none(),
+        };
+        assert!(
+            weaker_ship
+                .validate()
+                .expect_err("weaker ship must be rejected")
+                .to_string()
+                .contains("[ship].durability")
+        );
+
+        // Producer warning fires only for producers/finalizers running relaxed durability.
+        assert!(strict.producer_relaxed_warning(true).is_none());
+        assert!(none.producer_relaxed_warning(false).is_none());
+        let warn = none
+            .producer_relaxed_warning(true)
+            .expect("relaxed producer must emit warning");
+        assert!(warn.contains("FileSafetyStore"));
+        assert!(warn.contains("SB-04"));
+        assert!(warn.contains("ha_state.dat"));
     }
 }

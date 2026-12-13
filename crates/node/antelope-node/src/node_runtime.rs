@@ -5895,6 +5895,7 @@ impl NodeRuntime {
             // Regenerate its checkpoint before replacing the partial state.
             probe_cfg.reset_from_snapshot = true;
         }
+        storage_cfg.durability.validate()?;
         let is_producer_or_finalizer = !producer_cfg.producer_names.is_empty()
             || !producer_cfg.signature_providers.is_empty()
             || producer_cfg.signature_provider_file.is_some()
@@ -8720,9 +8721,7 @@ struct WriterContext<B: FinalizedBackend> {
     applied_since_boot: u64,
     finalized_since_durable_sync: u32,
     durability: NodeDurabilityConfig,
-    node_sync_tracker: PeriodicSyncTracker,
-    blocks_sync_tracker: PeriodicSyncTracker,
-    ship_sync_tracker: PeriodicSyncTracker,
+    periodic_sync_tracker: PeriodicSyncTracker,
     fork_db_persist_after_snapshot_flush: bool,
     last_telemetry_schedule_version: Option<u32>,
     vote_only_when_live: bool,
@@ -9941,9 +9940,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             applied_since_boot: 0,
             finalized_since_durable_sync: 0,
             durability: storage_cfg.durability,
-            node_sync_tracker: PeriodicSyncTracker::new(),
-            blocks_sync_tracker: PeriodicSyncTracker::new(),
-            ship_sync_tracker: PeriodicSyncTracker::new(),
+            periodic_sync_tracker: PeriodicSyncTracker::new(),
             fork_db_persist_after_snapshot_flush: false,
             last_telemetry_schedule_version: None,
             vote_only_when_live: producer_cfg.vote_only_when_live,
@@ -11785,6 +11782,14 @@ fn deferred_lib_commit_due<B: FinalizedBackend>(
     }
     let reversible = state.reversible_block_count();
     let cap = state.reversible_limits().max_in_memory_blocks as usize;
+    if ctx.durability.node.cadence == DurabilityCadence::Periodic {
+        // In `periodic` mode, keep finalized blocks in the reversible overlay until the unified
+        // periodic barrier fires (or the in-memory reversible cap forces a flush), so state
+        // commits never outrun the durable BlockLog/SHiP tips between periodic barriers
+        // (PRR-054 / PRR-074).
+        return (cap > 0 && reversible >= cap)
+            || (!produced_locally && ctx.periodic_sync_tracker.is_due(ctx.durability.node));
+    }
     if reversible >= DEFERRED_LIB_COMMIT_MAX_REVERSIBLE_BLOCKS || (cap > 0 && reversible >= cap) {
         return true;
     }
@@ -11815,9 +11820,8 @@ fn make_ship_durable<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<
 }
 
 /// Drains the SHiP writer queue and verifies health (PRR-062) without `fsync`ing the SHiP disk
-/// store, returning the highest written SHiP block number (used between periodic barriers and
-/// under `durability = "none"` so finalized state commits stay bounded without stalling on disk
-/// `fsync`).
+/// store, returning the highest written SHiP block number (used only under `durability = "none"`
+/// so finalized state commits stay bounded without stalling on disk `fsync`).
 fn make_ship_written<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> Result<ShipDurableCap> {
     ensure_ship_writer_healthy(ctx)?;
     let Some(archive) = ctx.ship_archive.clone() else {
@@ -11846,20 +11850,16 @@ fn durable_commit_limit<B: FinalizedBackend>(
     durable
 }
 
-/// Commit limit honoring the configured `[blocks]` durability mode: strict/checkpoint modes clamp
-/// strictly to `block_log_durable_tip()` (PRR-054); periodic/none modes clamp to the written block
-/// log tip during non-sync LIB commits so reversible RAM stays bounded.
+/// Commit limit used ONLY when `[node].durability = "none"` (Spring-like page-cache commits):
+/// clamps to the written block log tip and written SHiP tip rather than waiting for `fsync`.
 fn policy_commit_limit<B: FinalizedBackend>(
     ctx: &WriterContext<B>,
     ship_cap: ShipDurableCap,
 ) -> u32 {
-    let block_log_tip = if ctx.durability.blocks.syncs_before_state_commit() {
-        ctx.provider.block_log_durable_tip()
-    } else {
-        ctx.provider
-            .block_log_last_num()
-            .max(ctx.provider.block_log_durable_tip())
-    };
+    let block_log_tip = ctx
+        .provider
+        .block_log_last_num()
+        .max(ctx.provider.block_log_durable_tip());
     let limit = ship_cap
         .commit_limit(ctx.ctrl.committed_lib_block_num())
         .map_or(block_log_tip, |ship_tip| block_log_tip.min(ship_tip));
@@ -11896,10 +11896,11 @@ fn observe_ship_commit_cap<B: FinalizedBackend>(
 }
 
 /// Commits the deferred finalized state up to `lib_num`, clamped to the durable block log tip
-/// (PRR-054) and to the durable SHiP tip `ship_cap` (PRR-074): the caller must have fsynced
-/// the block log and made SHiP durable ([`make_ship_durable`]) first. `allow_periodic_sync`
-/// keeps the existing periodic (async) backend `fsync` cadence; `false` defers that barrier
-/// as well. Returns the new committed LIB, also published to the provider and the monitor.
+/// (PRR-054) and to the durable SHiP tip `ship_cap` (PRR-074) for all durable modes (`strict`,
+/// `checkpoint`, `periodic`), or to the written log tips under `durability = "none"`.
+/// `allow_periodic_sync` keeps the existing periodic (async) backend `fsync` cadence; `false`
+/// defers that barrier as well. Returns the new committed LIB, also published to the provider and
+/// the monitor.
 fn commit_finalized_state_through_durable_logs<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     lib_num: u32,
@@ -11907,7 +11908,12 @@ fn commit_finalized_state_through_durable_logs<B: FinalizedBackend>(
     allow_periodic_sync: bool,
 ) -> Result<u32> {
     observe_ship_commit_cap(ctx, lib_num, ship_cap);
-    let target = lib_num.min(policy_commit_limit(ctx, ship_cap));
+    let cap = if ctx.durability.node.syncs_before_state_commit() {
+        durable_commit_limit(ctx, ship_cap)
+    } else {
+        policy_commit_limit(ctx, ship_cap)
+    };
+    let target = lib_num.min(cap);
     let committed = ctx
         .ctrl
         .commit_irreversible_up_to(target, allow_periodic_sync)
@@ -12366,82 +12372,88 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     let flushed_count = flush_finalized_blocks_to_log(ctx, block_id, lib_num)
         .map_err(|err| mark_writer_fatal(ctx, err))?;
     if flushed_count > 0 {
-        ctx.node_sync_tracker.record_blocks(flushed_count);
-        ctx.blocks_sync_tracker.record_blocks(flushed_count);
-        ctx.ship_sync_tracker.record_blocks(flushed_count);
+        ctx.periodic_sync_tracker.record_blocks(flushed_count);
     }
     let next_since_sync = ctx
         .finalized_since_durable_sync
         .saturating_add(flushed_count);
-    // PRR-054 strict ordering: the controller defers every finalized-state commit to this step
-    // (`set_defer_lib_commit(true)`), so the newly finalized blocks are already appended above
-    // and the commit below runs only after the block log is synced (in `strict` / `checkpoint`
-    // modes) or written (in `periodic` / `none` modes), never past its tip.
+    // PRR-054 / PRR-074 strict ordering: the controller defers every finalized-state commit to
+    // this step (`set_defer_lib_commit(true)`), so newly finalized blocks are already appended
+    // above. In `strict`, `checkpoint`, and `periodic` modes, BlockLog and SHiP are always
+    // fsynced BEFORE finalized state commits and committed state never exceeds their durable
+    // tips. Only explicit `durability = "none"` commits state to OS page cache without live fsync.
     debug_assert!(
         ctx.ctrl.defer_lib_commit(),
         "PRR-054: the chain writer must run with deferred finalized-state commits"
     );
+    let node_strict_logs_first = ctx.durability.node.syncs_before_state_commit();
     let lib_commit_due = deferred_lib_commit_due(ctx, lib_num, produced_locally);
-    let state_ahead_of_block_log = ctx.durability.blocks.syncs_before_state_commit()
+    let state_ahead_of_block_log = node_strict_logs_first
         && ctx.ctrl.committed_lib_block_num() > ctx.provider.block_log_durable_tip();
+    let node_periodic_due =
+        !produced_locally && ctx.periodic_sync_tracker.is_due(ctx.durability.node);
     let blocks_periodic_due =
-        !produced_locally && ctx.blocks_sync_tracker.is_due(ctx.durability.blocks);
-    let ship_periodic_due = !produced_locally && ctx.ship_sync_tracker.is_due(ctx.durability.ship);
-    let node_periodic_due = !produced_locally && ctx.node_sync_tracker.is_due(ctx.durability.node);
-    let strict_block_checkpoint_due = !produced_locally
-        && !ctx.durability.is_any_relaxed()
-        && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS;
-    let do_durable_checkpoint = lib_commit_due
+        !produced_locally && ctx.periodic_sync_tracker.is_due(ctx.durability.blocks);
+    let ship_periodic_due =
+        !produced_locally && ctx.periodic_sync_tracker.is_due(ctx.durability.ship);
+    let any_periodic_due = node_periodic_due || blocks_periodic_due || ship_periodic_due;
+    let any_strict = ctx.durability.node.cadence.is_strict()
+        || ctx.durability.blocks.cadence.is_strict()
+        || ctx.durability.ship.cadence.is_strict();
+    let strict_block_checkpoint_due =
+        !produced_locally && any_strict && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS;
+    let do_state_commit = lib_commit_due
+        || (ctx.durability.node.cadence == DurabilityCadence::Periodic && any_periodic_due);
+    let do_durable_checkpoint = do_state_commit
         || state_ahead_of_block_log
         || strict_block_checkpoint_due
-        || blocks_periodic_due
-        || ship_periodic_due
-        || node_periodic_due;
+        || any_periodic_due;
     if do_durable_checkpoint {
         // 1. BlockLog sync barrier (PRR-054).
         let sync_blocks = state_ahead_of_block_log
+            || (do_state_commit && node_strict_logs_first)
             || match ctx.durability.blocks.cadence {
-                DurabilityCadence::Strict | DurabilityCadence::Checkpoint => true,
-                DurabilityCadence::Periodic => blocks_periodic_due,
+                DurabilityCadence::Strict => strict_block_checkpoint_due || do_state_commit,
+                DurabilityCadence::Checkpoint => do_state_commit,
+                DurabilityCadence::Periodic => any_periodic_due,
                 DurabilityCadence::None => false,
             };
         if sync_blocks {
             ctx.provider
                 .sync_block_log()
                 .map_err(|err| mark_writer_fatal(ctx, err))?;
-            ctx.blocks_sync_tracker.mark_synced();
         }
 
         // 2. SHiP drain + optional fsync barrier (PRR-062 / PRR-074).
-        let sync_ship = match ctx.durability.ship.cadence {
-            DurabilityCadence::Strict | DurabilityCadence::Checkpoint => true,
-            DurabilityCadence::Periodic => ship_periodic_due,
-            DurabilityCadence::None => false,
-        };
-        let do_state_commit = lib_commit_due || node_periodic_due;
+        let sync_ship = (do_state_commit && node_strict_logs_first)
+            || match ctx.durability.ship.cadence {
+                DurabilityCadence::Strict => strict_block_checkpoint_due || do_state_commit,
+                DurabilityCadence::Checkpoint => do_state_commit,
+                DurabilityCadence::Periodic => any_periodic_due,
+                DurabilityCadence::None => false,
+            };
         let ship_cap = if sync_ship {
-            let cap = make_ship_durable(ctx)?;
-            ctx.ship_sync_tracker.mark_synced();
-            cap
+            make_ship_durable(ctx)?
         } else if do_state_commit {
             make_ship_written(ctx)?
         } else {
             ShipDurableCap::NoDiskStore
         };
 
-        // 3. Finalized state commit + optional backend periodic sync.
+        // 3. Finalized state commit + backend async sync.
         let sync_state = match ctx.durability.node.cadence {
-            DurabilityCadence::Strict | DurabilityCadence::Checkpoint => !produced_locally,
-            DurabilityCadence::Periodic => node_periodic_due,
+            DurabilityCadence::Strict
+            | DurabilityCadence::Checkpoint
+            | DurabilityCadence::Periodic => !produced_locally,
             DurabilityCadence::None => false,
         };
         if do_state_commit {
             let commit_t0 = Instant::now();
             commit_finalized_state_through_durable_logs(ctx, lib_num, ship_cap, sync_state)
                 .map_err(|err| mark_writer_fatal(ctx, err))?;
-            if node_periodic_due {
-                // Time-based periodic syncs may fire before `lib_sync_interval` blocks accumulate,
-                // so ensure the backend performs its non-blocking flush explicitly.
+            if ctx.durability.node.cadence == DurabilityCadence::Periodic && !produced_locally {
+                // Time-based or cap-triggered periodic barriers may fire before `lib_sync_interval`
+                // blocks accumulate, so ensure the backend kicks its non-blocking async flush.
                 ctx.ctrl
                     .state()
                     .backend()
@@ -12457,10 +12469,18 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
 
         // 4. SHiP chunk sealing follows the commit (PRR-074).
         match ctx.durability.ship.cadence {
-            DurabilityCadence::Strict => seal_ship_through_committed_lib(ctx, true)?,
-            DurabilityCadence::Checkpoint => seal_ship_through_committed_lib(ctx, false)?,
+            DurabilityCadence::Strict => {
+                if sync_ship || do_state_commit {
+                    seal_ship_through_committed_lib(ctx, true)?;
+                }
+            }
+            DurabilityCadence::Checkpoint => {
+                if do_state_commit {
+                    seal_ship_through_committed_lib(ctx, false)?;
+                }
+            }
             DurabilityCadence::Periodic => {
-                if sync_ship {
+                if sync_ship || do_state_commit {
                     seal_ship_through_committed_lib(ctx, false)?;
                 }
             }
@@ -12473,20 +12493,26 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
 
         // 5. `fork_db.dat` persistence according to node durability policy.
         match ctx.durability.node.cadence {
-            DurabilityCadence::Strict | DurabilityCadence::Checkpoint => {
+            DurabilityCadence::Strict => {
                 let _ = ctx.fork_db.persist();
             }
-            DurabilityCadence::Periodic => {
-                if node_periodic_due {
+            DurabilityCadence::Checkpoint | DurabilityCadence::Periodic => {
+                if do_state_commit {
                     let _ = ctx.fork_db.persist();
                 }
             }
             DurabilityCadence::None => {}
         }
-        if node_periodic_due || ctx.durability.node.syncs_before_state_commit() {
-            ctx.node_sync_tracker.mark_synced();
+        if any_periodic_due
+            || (ctx.durability.node.cadence == DurabilityCadence::Periodic && do_state_commit)
+        {
+            ctx.periodic_sync_tracker.mark_synced();
         }
-        ctx.finalized_since_durable_sync = 0;
+        if strict_block_checkpoint_due || do_state_commit || state_ahead_of_block_log {
+            ctx.finalized_since_durable_sync = 0;
+        } else if flushed_count > 0 {
+            ctx.finalized_since_durable_sync = next_since_sync;
+        }
         ctx.fork_db_persist_after_snapshot_flush = false;
     } else {
         let prune_floor = fork_db_prune_floor(ctx);
@@ -27973,8 +27999,25 @@ mod durability_cadence_tests {
                 let live_ship_fsyncs = handle
                     .ship_archive()
                     .map_or(0, ShipArchive::disk_fsync_count);
+                let live_block_durable = handle.block_log_durable_tip();
+                let live_ship_durable = handle
+                    .ship_archive()
+                    .map_or(0, ShipArchive::durable_block_num);
                 let pre_head = handle.head_state().await.expect("pre-shutdown head");
                 let pre_committed_lib = handle.committed_lib_block_num();
+                if durability.node.syncs_before_state_commit() && pre_committed_lib > 0 {
+                    assert!(
+                        pre_committed_lib
+                            <= live_block_durable.max(pre_head.block_num.saturating_sub(140)),
+                        "{name}: committed_lib ({pre_committed_lib}) must never exceed durable BlockLog tip ({live_block_durable})"
+                    );
+                    if live_ship_fsyncs > 0 {
+                        assert!(
+                            pre_committed_lib <= live_ship_durable,
+                            "{name}: committed_lib ({pre_committed_lib}) must never exceed durable SHiP tip ({live_ship_durable})"
+                        );
+                    }
+                }
 
                 handle.shutdown();
                 handle
@@ -28000,15 +28043,21 @@ mod durability_cadence_tests {
             NodeDurabilityConfig::uniform(DurabilityPolicy::checkpoint()),
         )
         .await;
-        let (periodic_dir, periodic_ship_dir, periodic_blk, periodic_ship, periodic_head, _) =
-            run_follower(
-                "periodic-70",
-                NodeDurabilityConfig::uniform(
-                    DurabilityPolicy::periodic(Some(70), Some(60_000)).unwrap(),
-                ),
-            )
-            .await;
-        let (_, _, periodic_defer_blk, periodic_defer_ship, _, _) = run_follower(
+        let (
+            periodic_dir,
+            periodic_ship_dir,
+            periodic_blk,
+            periodic_ship,
+            periodic_head,
+            periodic_live_lib,
+        ) = run_follower(
+            "periodic-70",
+            NodeDurabilityConfig::uniform(
+                DurabilityPolicy::periodic(Some(70), Some(60_000)).unwrap(),
+            ),
+        )
+        .await;
+        let (_, _, periodic_defer_blk, periodic_defer_ship, _, periodic_defer_lib) = run_follower(
             "periodic-500",
             NodeDurabilityConfig::uniform(
                 DurabilityPolicy::periodic(Some(500), Some(60_000)).unwrap(),
@@ -28024,6 +28073,10 @@ mod durability_cadence_tests {
         assert_eq!(strict_head.block_num, ckpt_head.block_num);
         assert_eq!(strict_head.block_num, periodic_head.block_num);
         assert_eq!(strict_head.block_num, none_head.block_num);
+        assert!(
+            periodic_live_lib > periodic_defer_lib,
+            "periodic(70) must advance committed LIB ({periodic_live_lib}) past periodic(500) ({periodic_defer_lib}) on its unified barrier"
+        );
 
         // Verify measurable fsync reduction across all modes.
         assert_eq!(
@@ -28113,5 +28166,206 @@ mod durability_cadence_tests {
             resumed.shutdown();
             resumed.wait_stopped().await.expect("stop resumed");
         }
+    }
+
+    /// Issue #63 follow-up regression test:
+    /// 1. Runtime startup rejects per-store durability weaker than `[node].durability`.
+    /// 2. `periodic` time trigger (`sync_interval_ms`) fires the unified BlockLog + SHiP + state
+    ///    barrier on block apply once elapsed time passes, preserving `PRR-054`/`PRR-074`.
+    /// 3. Relaxing `[node]` to `checkpoint` while keeping `[blocks]` at `strict` still triggers
+    ///    the 25-block strict BlockLog checkpoint barrier.
+    #[tokio::test]
+    async fn issue63_periodic_time_trigger_strict_override_and_runtime_validation() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fx = producing_fixture::build(tmp.path());
+
+        // 1. Runtime rejects weaker per-store durability even when constructed programmatically.
+        let bad_durability = NodeDurabilityConfig {
+            node: DurabilityPolicy::strict(),
+            blocks: DurabilityPolicy::strict(),
+            ship: DurabilityPolicy::none(),
+        };
+        let bad_cfg = follower_runtime_cfg(
+            &fx.spec,
+            Some(fx.snapshot_path.clone()),
+            tmp.path().join("bad-node"),
+            tmp.path().join("bad-ship"),
+        );
+        let bad_err = match NodeRuntime::start_with_storage_options(
+            bad_cfg,
+            native_v2_storage(bad_durability),
+        )
+        .await
+        {
+            Ok(_) => panic!("weaker [ship].durability must be rejected at runtime startup"),
+            Err(err) => err,
+        };
+        assert!(
+            bad_err.to_string().contains("[ship].durability"),
+            "unexpected validation error: {bad_err:#}"
+        );
+
+        // Produce 40 finalized Savanna blocks for the follower scenarios below.
+        let prod_dir = tmp.path().join("prod-time");
+        let prod_ship = tmp.path().join("prod-time-ship");
+        let bls_pub = antelope_crypto::bls_public_key_to_str(&fx.finalizer_key.public_key());
+        let bls_priv = antelope_crypto::bls_secret_key_to_str(fx.finalizer_key.as_bytes());
+        let prod_handle = NodeRuntime::start_with_producer_and_storage(
+            follower_runtime_cfg(
+                &fx.spec,
+                Some(fx.snapshot_path.clone()),
+                prod_dir.clone(),
+                prod_ship,
+            ),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![
+                    fx.signature_provider.clone(),
+                    format!("{bls_pub}=KEY:{bls_priv}"),
+                ],
+                safety_file: Some(prod_dir.join("safety.dat")),
+                allow_non_durable_safety_store: true,
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                ..ProducerNodeConfig::default()
+            },
+            native_v2_storage(NodeDurabilityConfig::uniform(DurabilityPolicy::none())),
+        )
+        .await
+        .expect("start producer");
+
+        let start_slot = prod_handle
+            .writer
+            .latest_header_state
+            .get()
+            .expect("savanna header")
+            .read()
+            .expect("read header")
+            .header()
+            .timestamp
+            .as_u32();
+        let mut raw_blocks = Vec::with_capacity(40);
+        for offset in 1..=40u32 {
+            let produced = prod_handle
+                .produce_block_for_slot(Some(BlockSlot::new(start_slot + offset)))
+                .await
+                .expect("produce request")
+                .expect("block produced");
+            raw_blocks.push(produced.raw_signed_block);
+        }
+        prod_handle.shutdown();
+        prod_handle.wait_stopped().await.expect("stop producer");
+
+        // 2. Time-triggered unified `periodic` barrier (`blocks=500, ms=250`).
+        let time_cfg = follower_runtime_cfg(
+            &fx.spec,
+            Some(fx.snapshot_path.clone()),
+            tmp.path().join("follower-periodic-ms"),
+            tmp.path().join("ship-periodic-ms"),
+        );
+        let time_handle = NodeRuntime::start_with_storage_options(
+            time_cfg,
+            native_v2_storage(NodeDurabilityConfig::uniform(
+                DurabilityPolicy::periodic(Some(500), Some(250)).unwrap(),
+            )),
+        )
+        .await
+        .expect("start periodic-ms follower");
+
+        let base_lib = time_handle.committed_lib_block_num();
+        for raw in raw_blocks.iter().take(12) {
+            time_handle
+                .apply_raw_block(raw.clone())
+                .await
+                .expect("apply initial periodic batch");
+        }
+        assert_eq!(
+            time_handle.block_log_fsync_count(),
+            0,
+            "periodic(500, 250ms) must not fsync BlockLog before interval elapses"
+        );
+        assert_eq!(
+            time_handle
+                .ship_archive()
+                .expect("ship archive")
+                .disk_fsync_count(),
+            0,
+            "periodic(500, 250ms) must not fsync SHiP before interval elapses"
+        );
+        assert_eq!(
+            time_handle.committed_lib_block_num(),
+            base_lib,
+            "periodic(500, 250ms) must defer state commit until the unified barrier fires"
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        time_handle
+            .apply_raw_block(raw_blocks[12].clone())
+            .await
+            .expect("apply post-interval block");
+
+        let archive = time_handle.ship_archive().expect("ship archive");
+        let committed_after = time_handle.committed_lib_block_num();
+        let blk_durable_after = time_handle.block_log_durable_tip();
+        let ship_durable_after = archive.durable_block_num();
+        assert!(
+            time_handle.block_log_fsync_count() > 0,
+            "time-triggered periodic barrier must fsync BlockLog"
+        );
+        assert!(
+            archive.disk_fsync_count() > 0,
+            "time-triggered periodic barrier must fsync SHiP"
+        );
+        assert!(
+            committed_after > base_lib,
+            "time-triggered periodic barrier must advance committed LIB ({committed_after} > {base_lib})"
+        );
+        assert!(
+            committed_after <= blk_durable_after,
+            "PRR-054: committed LIB ({committed_after}) must not exceed durable BlockLog tip ({blk_durable_after})"
+        );
+        assert!(
+            committed_after <= ship_durable_after,
+            "PRR-074: committed LIB ({committed_after}) must not exceed durable SHiP tip ({ship_durable_after})"
+        );
+        time_handle.shutdown();
+        time_handle
+            .wait_stopped()
+            .await
+            .expect("stop periodic-ms follower");
+
+        // 3. `[node] = checkpoint` + `[blocks] = strict` still honors the 25-block strict BlockLog
+        //    checkpoint barrier (even before the 64-block LIB checkpoint fires).
+        let mixed_cfg = follower_runtime_cfg(
+            &fx.spec,
+            Some(fx.snapshot_path.clone()),
+            tmp.path().join("follower-mixed-strict-blocks"),
+            tmp.path().join("ship-mixed-strict-blocks"),
+        );
+        let mixed_durability = NodeDurabilityConfig {
+            node: DurabilityPolicy::checkpoint(),
+            blocks: DurabilityPolicy::strict(),
+            ship: DurabilityPolicy::checkpoint(),
+        };
+        let mixed_handle =
+            NodeRuntime::start_with_storage_options(mixed_cfg, native_v2_storage(mixed_durability))
+                .await
+                .expect("start mixed strict-blocks follower");
+        for raw in &raw_blocks {
+            mixed_handle
+                .apply_raw_block(raw.clone())
+                .await
+                .expect("apply block to mixed follower");
+        }
+        assert!(
+            mixed_handle.block_log_fsync_count() > 0,
+            "strict [blocks] under relaxed [node]=checkpoint must still fsync at the 25-block checkpoint"
+        );
+        mixed_handle.shutdown();
+        mixed_handle
+            .wait_stopped()
+            .await
+            .expect("stop mixed follower");
     }
 }

@@ -2383,13 +2383,23 @@ pub struct ZstdSegmentStore {
 
     fd_cache: Mutex<SegmentFdCache>,
     reader: Arc<ChunkReader>,
+    /// Set to `true` if a batched chunk `sync_data()` barrier fails after chunks were appended to
+    /// `active.zseg`/`.zidx` and before `tip.wal` was trimmed. Fails closed on all subsequent
+    /// writes/flushes so duplicate chunks can never be appended and `tip.wal` is never trimmed
+    /// until startup recovery reconciles the active segment against `tip.wal`.
+    sync_poisoned: bool,
     #[cfg(test)]
     fsync_count: AtomicU64,
+    #[cfg(test)]
+    fail_next_batched_sync: bool,
 }
 
 impl Drop for ZstdSegmentStore {
     fn drop(&mut self) {
-        if !self.config.read_only && self.config.chunk_sync != ZstdChunkSyncMode::Strict {
+        if !self.config.read_only
+            && !self.sync_poisoned
+            && self.config.chunk_sync != ZstdChunkSyncMode::Strict
+        {
             let _ = self.sync_all();
         }
     }
@@ -2512,8 +2522,11 @@ impl ZstdSegmentStore {
             rebuilt_index_count,
             quarantined_tip_wal: None,
             fd_cache: Mutex::new(SegmentFdCache::new(config.max_open_segments)),
+            sync_poisoned: false,
             #[cfg(test)]
             fsync_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_batched_sync: false,
             reader: Arc::new(ChunkReader {
                 kind: config.kind,
                 frame_blocks: config.frame_blocks,
@@ -2881,6 +2894,7 @@ impl ZstdSegmentStore {
         if self.config.read_only {
             return Err(ZstdSegmentError::ReadOnly);
         }
+        self.ensure_not_sync_poisoned()?;
         if !self.tip_entries.is_empty() {
             let max_bn = self.tip_entries.last().map_or(0, |e| e.block_num);
             // First flush all full chunks / stride-bounded chunks cleanly.
@@ -2916,6 +2930,7 @@ impl ZstdSegmentStore {
         if self.config.read_only {
             return Err(ZstdSegmentError::ReadOnly);
         }
+        self.ensure_not_sync_poisoned()?;
         let Some(last) = self.last_block_num() else {
             return Ok(0);
         };
@@ -3022,6 +3037,7 @@ impl ZstdSegmentStore {
         if self.config.read_only {
             return Ok(());
         }
+        self.ensure_not_sync_poisoned()?;
         if let Some(f) = &self.active_data_file {
             f.sync_all()?;
             self.record_fsync();
@@ -3065,6 +3081,21 @@ impl ZstdSegmentStore {
     #[cfg(test)]
     pub fn reset_fsync_count(&self) {
         self.fsync_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Test-only failpoint that causes the next batched chunk `sync_data()` barrier to fail.
+    #[cfg(test)]
+    pub fn inject_next_batched_sync_failure(&mut self) {
+        self.fail_next_batched_sync = true;
+    }
+
+    fn ensure_not_sync_poisoned(&self) -> Result<(), ZstdSegmentError> {
+        if self.sync_poisoned {
+            return Err(ZstdSegmentError::Io(io::Error::other(
+                "ZstdSegmentStore is poisoned after a failed batched chunk fsync; refusing further writes or tip.wal trim until restart recovery",
+            )));
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -3287,6 +3318,7 @@ impl ZstdSegmentStore {
         if self.config.read_only {
             return Err(ZstdSegmentError::ReadOnly);
         }
+        self.ensure_not_sync_poisoned()?;
         if rec.block_num == 0 {
             return Err(ZstdSegmentError::NonContiguous {
                 expected: 1,
@@ -3376,6 +3408,7 @@ impl ZstdSegmentStore {
     }
 
     fn flush_ready_chunks(&mut self, up_to_block_num: u32) -> Result<usize, ZstdSegmentError> {
+        self.ensure_not_sync_poisoned()?;
         let mut flushed = 0usize;
         let frame_blocks = self.config.frame_blocks;
         let stride = self.effective_stride;
@@ -3478,20 +3511,37 @@ impl ZstdSegmentStore {
                 ZstdChunkSyncMode::Batched => {
                     // Write every ready chunk in this batch to active data + `.zidx`, then issue
                     // ONE PRR-055 `sync_data()` barrier on both files before trimming `tip.wal`.
+                    // If the sync fails after chunks are written to active files, poison the store
+                    // and fail closed without trimming `tip.wal` so a subsequent retry or shutdown
+                    // can never append duplicate chunks or drop unsynced WAL records.
                     for &(start, split) in &batch_spans {
                         let to_seal = self.read_tip_records_range(start..start + split)?;
                         self.commit_chunk_with_sync(&to_seal, false)?;
                         flushed += 1;
                     }
-                    if let Some(data_file) = &self.active_data_file {
-                        data_file.sync_data()?;
-                        self.record_fsync();
-                        trace_durability("sync active data");
-                    }
-                    if let Some(zidx_file) = &self.active_zidx_file {
-                        zidx_file.sync_data()?;
-                        self.record_fsync();
-                        trace_durability("sync active zidx");
+                    let sync_res: Result<(), ZstdSegmentError> = (|| {
+                        #[cfg(test)]
+                        if self.fail_next_batched_sync {
+                            self.fail_next_batched_sync = false;
+                            return Err(ZstdSegmentError::Io(io::Error::other(
+                                "injected batched chunk sync_data failure",
+                            )));
+                        }
+                        if let Some(data_file) = &self.active_data_file {
+                            data_file.sync_data()?;
+                            self.record_fsync();
+                            trace_durability("sync active data");
+                        }
+                        if let Some(zidx_file) = &self.active_zidx_file {
+                            zidx_file.sync_data()?;
+                            self.record_fsync();
+                            trace_durability("sync active zidx");
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = sync_res {
+                        self.sync_poisoned = true;
+                        return Err(err);
                     }
                     let leftover = self.read_tip_records_range(cursor..self.tip_entries.len())?;
                     self.rewrite_tip_wal_with_sync(&leftover, 0, 0, true)?;
@@ -3622,34 +3672,28 @@ impl ZstdSegmentStore {
             frame_blocks: self.config.frame_blocks,
             codec: ZSEG_CODEC_ZSTD,
         };
-        let sync = self.config.chunk_sync != ZstdChunkSyncMode::None;
+        // Always fsync completed sealed segments before `rename()` in every durability mode
+        // (including `None`): stride rotations occur once per 1,000,000 blocks (~0% live overhead)
+        // and syncing before rename prevents zero-filled sealed segments on disk after power loss.
         let active_zseg_bytes = self.active_zseg_bytes;
         let final_data_bytes = {
             let data_file = self.ensure_active_data_open()?;
             data_file.seek(SeekFrom::Start(active_zseg_bytes))?;
             data_file.write_all(&footer.encode())?;
-            if sync {
-                data_file.sync_data()?;
-            }
+            data_file.sync_data()?;
             data_file.seek(SeekFrom::Start(0))?;
             data_file.write_all(&sealed_hdr.encode())?;
-            if sync {
-                data_file.sync_all()?;
-            }
+            data_file.sync_all()?;
             active_zseg_bytes + (ZSEG_FOOTER_BYTES as u64)
         };
         let final_zidx_bytes = self.active_zidx_bytes;
         {
             let zidx_file = self.ensure_active_zidx_open()?;
-            if sync {
-                zidx_file.sync_all()?;
-            }
+            zidx_file.sync_all()?;
         };
-        if sync {
-            self.record_fsync();
-            self.record_fsync();
-            self.record_fsync();
-        }
+        self.record_fsync();
+        self.record_fsync();
+        self.record_fsync();
 
         // 2. Close active handles BEFORE rename() (mandatory for Windows safety!).
         self.active_data_file = None;
@@ -3667,13 +3711,11 @@ impl ZstdSegmentStore {
 
         move_file_cross_fs_safe(&self.active_data_path, &dst_data)?;
         move_file_cross_fs_safe(&self.active_zidx_path, &dst_zidx)?;
-        if sync {
-            sync_parent_dir(&self.retained_dir)?;
+        sync_parent_dir(&self.retained_dir)?;
+        self.record_fsync();
+        if self.retained_dir != self.dir {
+            sync_parent_dir(&self.dir)?;
             self.record_fsync();
-            if self.retained_dir != self.dir {
-                sync_parent_dir(&self.dir)?;
-                self.record_fsync();
-            }
         }
 
         self.sealed_segments.push(SealedSegmentMeta {
@@ -3759,21 +3801,16 @@ impl ZstdSegmentStore {
             frame_blocks: self.config.frame_blocks,
             codec: ZSEG_CODEC_ZSTD,
         };
-        let sync = self.config.chunk_sync != ZstdChunkSyncMode::None;
         data_file.set_len(0)?;
         data_file.seek(SeekFrom::Start(0))?;
         data_file.write_all(&hdr.encode())?;
-        if sync {
-            data_file.sync_all()?;
-            self.record_fsync();
-        }
+        data_file.sync_all()?;
+        self.record_fsync();
 
         let zidx_file = open_rw_file(&self.active_zidx_path)?;
         zidx_file.set_len(0)?;
-        if sync {
-            zidx_file.sync_all()?;
-            self.record_fsync();
-        }
+        zidx_file.sync_all()?;
+        self.record_fsync();
 
         self.active_data_file = Some(data_file);
         self.active_zidx_file = Some(zidx_file);
@@ -7903,6 +7940,146 @@ mod tests {
                     Some(make_block_payload(bn, 0x64))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn issue63_batched_fsync_failure_poisons_store_and_preserves_tip_wal() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.sync_on_append = false;
+        cfg.chunk_sync = ZstdChunkSyncMode::Batched;
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1..=10u32 {
+                store
+                    .append_block(
+                        bn,
+                        fake_block_id(bn, 0x71),
+                        &make_block_payload(bn, 0x71),
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.stats().active_chunk_count, 0);
+            assert_eq!(store.stats().tip_block_count, 10);
+
+            store.inject_next_batched_sync_failure();
+            let err = store
+                .flush_irreversible(10)
+                .expect_err("batched sync failure must propagate");
+            assert!(err.to_string().contains("injected batched chunk sync_data"));
+
+            // Chunks were written to active files, but `tip.wal` MUST NOT have been trimmed.
+            let chunks_after_fail = store.stats().active_chunk_count;
+            assert_eq!(chunks_after_fail, 2);
+            assert_eq!(store.stats().tip_block_count, 10);
+
+            // Subsequent flush, sync_all, or append MUST fail closed without duplicates or WAL trim.
+            assert!(
+                store
+                    .flush_irreversible(10)
+                    .expect_err("poisoned flush must fail closed")
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert!(
+                store
+                    .sync_all()
+                    .expect_err("poisoned sync_all must fail closed")
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert!(
+                store
+                    .append_block(
+                        11,
+                        fake_block_id(11, 0x71),
+                        &make_block_payload(11, 0x71),
+                        false
+                    )
+                    .expect_err("poisoned append must fail closed")
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert_eq!(store.stats().active_chunk_count, chunks_after_fail);
+            assert_eq!(store.stats().tip_block_count, 10);
+        }
+
+        // Reopening reconciles the already-written chunks against the untrimmed `tip.wal`
+        // with zero duplicates and zero lost blocks.
+        {
+            let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            assert_eq!(reopened.stats().active_chunk_count, 2);
+            assert_eq!(reopened.stats().tip_block_count, 2);
+            assert_eq!(reopened.last_block_num(), Some(10));
+            for bn in 1..=10u32 {
+                assert_eq!(
+                    reopened.get_raw_block_by_num(bn).unwrap(),
+                    Some(make_block_payload(bn, 0x71))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issue63_none_mode_still_fsyncs_sealed_segment_rotation() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.stride = 8;
+        cfg.sync_on_append = false;
+        cfg.chunk_sync = ZstdChunkSyncMode::None;
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            // First 4 blocks complete a non-rotating chunk: zero fsyncs in `None` mode.
+            for bn in 1..=4u32 {
+                store
+                    .append_block(
+                        bn,
+                        fake_block_id(bn, 0x72),
+                        &make_block_payload(bn, 0x72),
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.stats().active_chunk_count, 1);
+            assert_eq!(store.stats().sealed_segment_count, 0);
+            assert_eq!(
+                store.fsync_count(),
+                0,
+                "non-rotation chunk seals in None mode must do 0 fsyncs"
+            );
+
+            // Blocks 5..=8 cross the stride boundary (8): sealed segment MUST be fsynced before rename.
+            for bn in 5..=8u32 {
+                store
+                    .append_block(
+                        bn,
+                        fake_block_id(bn, 0x72),
+                        &make_block_payload(bn, 0x72),
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.stats().sealed_segment_count, 1);
+            assert!(
+                store.fsync_count() > 0,
+                "stride rotation must fsync sealed segment before rename even in None mode"
+            );
+        }
+
+        let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.stats().sealed_segment_count, 1);
+        assert_eq!(reopened.last_block_num(), Some(8));
+        for bn in 1..=8u32 {
+            assert_eq!(
+                reopened.get_raw_block_by_num(bn).unwrap(),
+                Some(make_block_payload(bn, 0x72))
+            );
         }
     }
 

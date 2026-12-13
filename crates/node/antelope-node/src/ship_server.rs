@@ -3027,8 +3027,7 @@ impl ShipArchive {
     }
 
     /// Drains the SHiP writer queue and returns the highest block written to the backing
-    /// [`ShipDiskStore`] WITHOUT calling `fsync` (used between periodic sync barriers and under
-    /// `durability = "none"`).
+    /// [`ShipDiskStore`] WITHOUT calling `fsync` (used only under `durability = "none"`).
     #[must_use]
     pub fn written_disk_cap(&self) -> ShipDurableCap {
         self.flush();
@@ -3041,6 +3040,14 @@ impl ShipArchive {
         };
         disk.last_block_num()
             .map_or(ShipDurableCap::Empty, ShipDurableCap::Through)
+    }
+
+    /// Test-only accessor for the highest block number durably `fsync`ed to the backing
+    /// [`ShipDiskStore`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn durable_block_num(&self) -> u32 {
+        self.progress.durable_block_num.load(Ordering::Acquire)
     }
 
     /// Test-only counter of `fsync` calls performed by the backing [`ShipDiskStore`].

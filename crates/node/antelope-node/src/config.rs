@@ -2259,10 +2259,23 @@ pub fn resolve_run_options(
         node_sync_interval_blocks,
         node_sync_interval_ms,
     )?;
-    let blocks_cadence = cli
-        .blocks_durability
-        .or(cfg.blocks.durability)
-        .unwrap_or(node_cadence);
+    let resolve_store_cadence = |cli_store: Option<DurabilityCadence>,
+                                 toml_store: Option<DurabilityCadence>|
+     -> DurabilityCadence {
+        if let Some(c) = cli_store {
+            return c;
+        }
+        if let Some(cli_n) = cli.durability {
+            // An explicit CLI `--durability` flag tightens any weaker TOML per-store override
+            // cleanly while keeping any stricter TOML override intact.
+            return match toml_store {
+                Some(toml_s) if toml_s.strength() >= cli_n.strength() => toml_s,
+                _ => cli_n,
+            };
+        }
+        toml_store.unwrap_or(node_cadence)
+    };
+    let blocks_cadence = resolve_store_cadence(cli.blocks_durability, cfg.blocks.durability);
     let blocks_durability = DurabilityPolicy::resolve(
         "[blocks]",
         blocks_cadence,
@@ -2271,10 +2284,7 @@ pub fn resolve_run_options(
             .or(node_sync_interval_blocks),
         cfg.blocks.sync_interval_ms.or(node_sync_interval_ms),
     )?;
-    let ship_cadence = cli
-        .ship_durability
-        .or(cfg.ship.durability)
-        .unwrap_or(node_cadence);
+    let ship_cadence = resolve_store_cadence(cli.ship_durability, cfg.ship.durability);
     let ship_durability = DurabilityPolicy::resolve(
         "[ship]",
         ship_cadence,
@@ -2286,6 +2296,7 @@ pub fn resolve_run_options(
         blocks: blocks_durability,
         ship: ship_durability,
     };
+    durability.validate()?;
 
     cfg.topology.validate()?;
     let bp = crate::bp_peering::BpOptions {
@@ -5387,60 +5398,105 @@ names = ["proda"]
         assert_eq!(resolved.durability, NodeDurabilityConfig::default());
         assert!(!resolved.durability.is_any_relaxed());
 
-        // All four modes parse cleanly; per-store overrides inherit or override `[node]`.
+        // All four modes parse cleanly (case-insensitive in TOML); per-store overrides may be
+        // equal or stricter than `[node]`.
         let mixed_toml = r#"
 [chain]
 spec = "specs/vaulta.toml"
 
 [node]
+durability = "NONE"
+
+[blocks]
+durability = "Checkpoint"
+
+[ship]
 durability = "periodic"
 sync_interval_blocks = 2000
 sync_interval_ms = 10000
-
-[blocks]
-durability = "checkpoint"
-
-[ship]
-durability = "none"
 "#;
         let parsed = NodeConfigFile::from_toml_str(mixed_toml).expect("mixed TOML parses");
         let resolved = resolve_run_options(Some(parsed.clone()), RunCliOverrides::default())
-            .expect("resolves");
+            .expect("equal/stricter per-store overrides resolve");
+        assert_eq!(resolved.durability.node, DurabilityPolicy::none());
+        assert_eq!(resolved.durability.blocks, DurabilityPolicy::checkpoint());
         assert_eq!(
-            resolved.durability.node.cadence,
+            resolved.durability.ship.cadence,
             DurabilityCadence::Periodic
         );
-        assert_eq!(resolved.durability.node.sync_interval_blocks, Some(2000));
-        assert_eq!(resolved.durability.node.sync_interval_ms, Some(10_000));
-        assert_eq!(resolved.durability.blocks, DurabilityPolicy::checkpoint());
-        assert_eq!(resolved.durability.ship, DurabilityPolicy::none());
+        assert_eq!(resolved.durability.ship.sync_interval_blocks, Some(2000));
+        assert_eq!(resolved.durability.ship.sync_interval_ms, Some(10_000));
         assert_eq!(resolved.storage_config().durability, resolved.durability);
 
-        // CLI `--durability strict` cleanly overrides TOML `periodic` (even with TOML intervals)
-        // while `--ship-durability` overrides `[ship]`.
-        let cli_overridden = resolve_run_options(
-            Some(parsed),
+        // CLI `--durability strict` cleanly tightens weaker TOML per-store overrides without failing.
+        let cli_tightened = resolve_run_options(
+            Some(parsed.clone()),
             RunCliOverrides {
                 durability: Some(DurabilityCadence::Strict),
-                blocks_durability: Some(DurabilityCadence::Strict),
-                ship_durability: Some(DurabilityCadence::Periodic),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI --durability strict tightens relaxed TOML");
+        assert_eq!(cli_tightened.durability, NodeDurabilityConfig::default());
+
+        // CLI `--durability periodic` keeps stricter TOML `[blocks] = checkpoint` intact and
+        // applies CLI periodic interval overrides.
+        let cli_periodic = resolve_run_options(
+            Some(parsed),
+            RunCliOverrides {
+                durability: Some(DurabilityCadence::Periodic),
                 sync_interval_blocks: Some(500),
                 sync_interval_ms: Some(0),
                 ..RunCliOverrides::default()
             },
         )
-        .expect("CLI overrides resolve");
-        assert_eq!(cli_overridden.durability.node, DurabilityPolicy::strict());
-        assert_eq!(cli_overridden.durability.blocks, DurabilityPolicy::strict());
+        .expect("CLI --durability periodic resolves");
         assert_eq!(
-            cli_overridden.durability.ship.cadence,
+            cli_periodic.durability.node.cadence,
             DurabilityCadence::Periodic
         );
+        assert_eq!(cli_periodic.durability.node.sync_interval_blocks, Some(500));
+        assert_eq!(cli_periodic.durability.node.sync_interval_ms, None);
         assert_eq!(
-            cli_overridden.durability.ship.sync_interval_blocks,
-            Some(500)
+            cli_periodic.durability.blocks,
+            DurabilityPolicy::checkpoint()
         );
-        assert_eq!(cli_overridden.durability.ship.sync_interval_ms, None);
+        assert_eq!(
+            cli_periodic.durability.ship.cadence,
+            DurabilityCadence::Periodic
+        );
+
+        // Rejects `[blocks]` or `[ship]` weaker than `[node]` (both in TOML and via CLI).
+        for weaker_toml in [
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"strict\"\n[blocks]\ndurability = \"checkpoint\"\n",
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"strict\"\n[ship]\ndurability = \"none\"\n",
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"checkpoint\"\n[blocks]\ndurability = \"periodic\"\n",
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"periodic\"\n[ship]\ndurability = \"none\"\n",
+        ] {
+            let cfg = NodeConfigFile::from_toml_str(weaker_toml).expect("syntax valid");
+            let err = resolve_run_options(Some(cfg), RunCliOverrides::default())
+                .expect_err("store weaker than [node] must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("cannot be weaker than [node].durability"),
+                "got: {err}"
+            );
+        }
+        let err = resolve_run_options(
+            None,
+            RunCliOverrides {
+                spec: Some(PathBuf::from("specs/vaulta.toml")),
+                durability: Some(DurabilityCadence::Strict),
+                ship_durability: Some(DurabilityCadence::None),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect_err("explicit CLI weaker store override must be rejected");
+        assert!(
+            err.to_string()
+                .contains("cannot be weaker than [node].durability"),
+            "got: {err}"
+        );
 
         // `[node]` periodic inherits defaults (1000 blocks / 5000 ms) into `[blocks]` and `[ship]`.
         let periodic_default_toml = r#"

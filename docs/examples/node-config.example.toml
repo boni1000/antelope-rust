@@ -158,8 +158,9 @@ enable_producer_api = false
 # spring_dir = "/var/lib/spring/data/blocks"
 # spring_retained_dir = "/var/lib/spring/data/blocks/retained"
 # hybrid_cutoff_block = 420_000_000
-# Optional per-store durability override (inherits [node].durability when omitted):
-# durability = "periodic"
+# Optional per-store durability override (must be equal to or stricter than `[node].durability`:
+# strict > checkpoint > periodic > none; inherits `[node].durability` when omitted):
+# durability = "strict"
 # sync_interval_blocks = 1000
 # sync_interval_ms = 5000
 
@@ -194,8 +195,9 @@ finality_data_history = true
 # spring_dir = "/var/lib/spring/data/state-history"
 # spring_retained_dir = "/var/lib/spring/data/state-history/retained"
 # hybrid_cutoff_block = 420_000_000
-# Optional per-store durability override (inherits [node].durability when omitted):
-# durability = "none"
+# Optional per-store durability override (must be equal to or stricter than `[node].durability`:
+# strict > checkpoint > periodic > none; inherits `[node].durability` when omitted):
+# durability = "strict"
 # sync_interval_blocks = 1000
 # sync_interval_ms = 5000
 
