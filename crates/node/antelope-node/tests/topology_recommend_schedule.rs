@@ -755,7 +755,10 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     assert_eq!(parsed.status, AdvisorStatus::Actionable);
     assert!(parsed.actionable);
     assert!(parsed.graph_verified);
-    assert_eq!(parsed.graph_verification, "verified");
+    assert!(parsed.graph_verification.starts_with("verified"));
+    assert_eq!(parsed.chain_id, Some(Checksum256([0x42; 32])));
+    assert!(parsed.source.starts_with("file:"));
+    assert!(parsed.history_note.contains("reported by source"));
     assert_eq!(parsed.schedule_version, 9);
     assert_eq!(parsed.consecutive_epochs, 3);
     assert_eq!(parsed.changed_positions.len(), 4);
@@ -791,7 +794,8 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     assert!(insuff_text.contains("graph_verification:      verified"));
     assert!(insuff_text.contains("no candidate ring available"));
 
-    // 4. Graph-less snapshot is explicitly labeled unverifiable in both table and --json modes.
+    // 4. Graph-less snapshot fails closed by default; explicit --allow-unverified-no-graph
+    //    succeeds and clearly labels output as UNVERIFIED (no graph) / graph_verified=false.
     let mut graphless_snap = action_snap.clone();
     graphless_snap.as_object_mut().unwrap().remove("graph");
     let graphless_path = dir.path().join("graphless.json");
@@ -801,11 +805,23 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     )
     .unwrap();
 
+    let rejected_graphless = run_cli(&[
+        "topology",
+        "recommend-schedule",
+        "--input",
+        graphless_path.to_str().unwrap(),
+    ]);
+    assert!(!rejected_graphless.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected_graphless.stderr).contains("--allow-unverified-no-graph")
+    );
+
     let graphless_table = run_cli(&[
         "topology",
         "recommend-schedule",
         "--input",
         graphless_path.to_str().unwrap(),
+        "--allow-unverified-no-graph",
     ]);
     assert!(
         graphless_table.status.success(),
@@ -813,13 +829,14 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
         String::from_utf8_lossy(&graphless_table.stderr)
     );
     let graphless_stdout = String::from_utf8(graphless_table.stdout).unwrap();
-    assert!(graphless_stdout.contains("unverifiable (snapshot omits graph)"));
+    assert!(graphless_stdout.contains("UNVERIFIED (no graph)"));
 
     let graphless_json = run_cli(&[
         "topology",
         "recommend-schedule",
         "--input",
         graphless_path.to_str().unwrap(),
+        "--allow-unverified-no-graph",
         "--json",
     ]);
     assert!(
@@ -830,10 +847,8 @@ fn cli_recommend_schedule_input_file_table_and_json_modes() {
     let graphless_report: RecommendScheduleReport =
         serde_json::from_slice(&graphless_json.stdout).expect("parse graphless --json");
     assert!(!graphless_report.graph_verified);
-    assert_eq!(
-        graphless_report.graph_verification,
-        "unverifiable (snapshot omits graph)"
-    );
+    assert_eq!(graphless_report.graph_verification, "UNVERIFIED (no graph)");
+    assert_eq!(graphless_report.chain_id, None);
 
     // 5. Embedded graph without block_interval_ms fails closed until --block-interval-ms is passed.
     let mut no_interval = action_snap;
@@ -1090,7 +1105,16 @@ async fn cli_recommend_schedule_url_mode_live_http_enabled_disabled_and_oversize
         serde_json::from_slice(&out.stdout).expect("parse live --url --json");
     assert_eq!(parsed.status, AdvisorStatus::Actionable);
     assert!(parsed.actionable);
+    assert!(parsed.graph_verified);
+    assert_eq!(parsed.chain_id, Some(Checksum256([0x42; 32])));
+    assert!(parsed.source.starts_with("url:http://"));
     assert_eq!(parsed.savings.as_ref().unwrap().total_rtt_ms, 360);
+    // Plain http:// emits a transport warning strictly on stderr (stdout stays valid JSON).
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unencrypted http://"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 2. Live HTTP with topology disabled -> clean error.
     let (disabled_url, srv) = spawn_single_response_http_server(
@@ -1124,11 +1148,11 @@ async fn cli_recommend_schedule_url_mode_live_http_enabled_disabled_and_oversize
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("byte limit"));
 
-    // 4. Live HTTP 503 error -> clean HTTP error.
+    // 4. Live HTTP 503 error with ANSI escape sequence in body -> control chars escaped cleanly.
     let (err_url, srv) = spawn_single_response_http_server(
         "/v1/monitor/topology",
         "503 Service Unavailable",
-        b"monitor overloaded".to_vec(),
+        b"monitor \x1b[31moverloaded\x1b[0m".to_vec(),
     )
     .await;
     let out = tokio::task::spawn_blocking(move || {
@@ -1140,8 +1164,74 @@ async fn cli_recommend_schedule_url_mode_live_http_enabled_disabled_and_oversize
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("503"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains('\x1b'),
+        "raw ANSI escape leaked: {stderr:?}"
+    );
+    assert!(stderr.contains("\\u{1b}"), "escaped ESC missing: {stderr}");
 
-    // 5. Unreachable local port -> clean connection error.
+    // 5. Live HTTP 302 redirect -> rejected cleanly (redirects disabled).
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let redir_addr = redir_listener.local_addr().expect("local_addr");
+    let redir_srv = tokio::spawn(async move {
+        let (mut sock, _) = redir_listener.accept().await.expect("accept");
+        let mut req_buf = vec![0u8; 4096];
+        let _ = sock.read(&mut req_buf).await;
+        let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+    let redir_url = format!("http://{redir_addr}");
+    let out = tokio::task::spawn_blocking(move || {
+        run_cli(&["topology", "recommend-schedule", "--url", &redir_url])
+    })
+    .await
+    .unwrap();
+    redir_srv.await.unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("302"), "stderr: {stderr}");
+
+    // 6. Live HTTP chunked oversized body (no Content-Length) -> rejected while streaming.
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let chunked_addr = chunked_listener.local_addr().expect("local_addr");
+    let chunked_srv = tokio::spawn(async move {
+        let (mut sock, _) = chunked_listener.accept().await.expect("accept");
+        let mut req_buf = vec![0u8; 4096];
+        let _ = sock.read(&mut req_buf).await;
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        if sock.write_all(header.as_bytes()).await.is_err() {
+            return;
+        }
+        let chunk_payload = vec![b'a'; 64 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", chunk_payload.len());
+        // Stream 65 chunks of 64 KiB = 4,259,840 bytes (> 4 MiB ceiling) with no Content-Length.
+        for _ in 0..65 {
+            if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                || sock.write_all(&chunk_payload).await.is_err()
+                || sock.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+        }
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+        let _ = sock.shutdown().await;
+    });
+    let chunked_url = format!("http://{chunked_addr}");
+    let out = tokio::task::spawn_blocking(move || {
+        run_cli(&["topology", "recommend-schedule", "--url", &chunked_url])
+    })
+    .await
+    .unwrap();
+    let _ = chunked_srv.await;
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("byte limit"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 7. Unreachable local port -> clean connection error.
     let unused_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let dead_addr = unused_listener.local_addr().expect("local_addr");
     drop(unused_listener);

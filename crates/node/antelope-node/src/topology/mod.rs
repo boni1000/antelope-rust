@@ -1021,165 +1021,147 @@ mod tests {
 
     #[test]
     fn two_independent_workers_converge_to_identical_digest_and_ring_regardless_of_order() {
+        use antelope_primitives::{FcDecode, WirePublicKey};
+        use std::path::Path;
         use std::str::FromStr;
 
-        let names = [
-            Name::from_str("bp.alpha").unwrap(),
-            Name::from_str("bp.bravo").unwrap(),
-            Name::from_str("bp.charlie").unwrap(),
-            Name::from_str("bp.delta").unwrap(),
-            Name::from_str("bp.echo").unwrap(),
-            Name::from_str("bp.foxtrot").unwrap(),
-        ];
-        // Active schedule intentionally interleaved across two regions.
-        let active_order = [names[0], names[3], names[1], names[4], names[2], names[5]];
-        let keys: Vec<PrivateKey> = (0..6u8)
-            .map(|i| PrivateKey::from_k1_bytes([0x41 + i; 32]).unwrap())
-            .collect();
-        let key_by_name: BTreeMap<Name, &PrivateKey> =
-            names.iter().copied().zip(keys.iter()).collect();
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("topology-ring-determinism.json");
+        let fixture: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fixture_path).unwrap()).unwrap();
+
+        let chain = Checksum256::from_str(fixture["chain_id"].as_str().unwrap()).unwrap();
+        let epoch_duration_secs = fixture["epoch_duration_secs"].as_u64().unwrap() as u32;
+        let epoch_ms = u64::from(epoch_duration_secs) * 1_000;
+        let block_ms = fixture["block_interval_ms"].as_u64().unwrap() as u32;
+        let cutoff_epoch = fixture["cutoff_epoch"].as_u64().unwrap();
+        let schedule_version = fixture["schedule_version"].as_u64().unwrap() as u32;
+
         let schedule = ProducerAuthoritySchedule {
-            version: 9,
-            producers: active_order
+            version: schedule_version,
+            producers: fixture["active_schedule"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .map(|&name| ProducerAuthority {
-                    producer_name: name,
-                    authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
-                        threshold: 1,
-                        keys: vec![KeyWeight {
-                            key: key_by_name[&name].public_key(),
-                            weight: 1,
-                        }],
-                    }),
+                .map(|entry| {
+                    let producer_name =
+                        Name::from_str(entry["producer"].as_str().unwrap()).unwrap();
+                    let key_bytes = hex::decode(entry["public_key_fc_hex"].as_str().unwrap())
+                        .expect("valid pubkey hex");
+                    let key = WirePublicKey::from_fc_bytes(&key_bytes).expect("decode key");
+                    ProducerAuthority {
+                        producer_name,
+                        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                            threshold: 1,
+                            keys: vec![KeyWeight { key, weight: 1 }],
+                        }),
+                    }
                 })
                 .collect(),
         };
 
-        let make_signed = |reporter: Name, epoch: u64, seq: u64, edges: Vec<PeerEdgeMetric>| {
-            let body = TopologyReportBody {
-                version: 1,
-                chain_id_prefix: CHAIN.0[..8].try_into().unwrap(),
-                reporter,
-                epoch_id: epoch,
-                seq,
-                timestamp_ms: epoch * EPOCH_MS,
-                schedule_version: 9,
-                self_metrics: NodeSelfMetrics::default(),
-                edges,
-            };
-            let digest = body.signing_digest(&CHAIN).unwrap();
-            let sig = key_by_name[&reporter].sign_digest(&digest).unwrap();
-            WireSignedTopologyReport {
-                ttl: 4,
-                body,
-                auth: TopologySignerAuth::ProducerBlockKey {
-                    signatures: vec![sig],
-                },
-            }
-        };
-
-        // 1. Expired link at epoch 95 (outside rolling window 96..=100): tempting 5 ms shortcut
-        //    between bp.alpha and bp.echo.
-        let expired_reports = vec![
-            make_signed(
-                names[0],
-                95,
-                9501,
-                vec![PeerEdgeMetric {
-                    peer_producer: names[4],
-                    rtt_p50_ms: 5,
-                    rtt_p95_ms: 6,
-                    jitter_ms: 1,
-                    loss_bps: 0,
-                    flags_and_samples: PeerEdgeMetric::DIRECT_P2P_PEER | 10,
-                    ..Default::default()
-                }],
-            ),
-            make_signed(
-                names[4],
-                95,
-                9502,
-                vec![PeerEdgeMetric {
-                    peer_producer: names[0],
-                    rtt_p50_ms: 5,
-                    rtt_p95_ms: 6,
-                    jitter_ms: 1,
-                    loss_bps: 0,
-                    flags_and_samples: PeerEdgeMetric::DIRECT_P2P_PEER | 10,
-                    ..Default::default()
-                }],
-            ),
-        ];
-
-        // 2. Fresh epoch 100 reports with symmetric clusters (creating equal-cost ties)
-        //    and omitting (bp.alpha, bp.echo) so the expired link must not survive.
-        let fresh_reports: Vec<WireSignedTopologyReport> = names
+        let all_reports: Vec<(u64, WireSignedTopologyReport)> = fixture["signed_reports"]
+            .as_array()
+            .unwrap()
             .iter()
-            .enumerate()
-            .map(|(idx, &src)| {
-                let edges = names
-                    .iter()
-                    .copied()
-                    .filter(|&dst| dst != src)
-                    .filter(|&dst| {
-                        !matches!((src, dst), (a, b) if (a == names[0] && b == names[4]) || (a == names[4] && b == names[0]))
-                    })
-                    .map(|dst| {
-                        let same_region = (src <= names[2]) == (dst <= names[2]);
-                        let (p50, p95) = if same_region {
-                            (10, 12)
-                        } else if (src == names[0] && dst == names[3])
-                            || (src == names[3] && dst == names[0])
-                        {
-                            (100, 140)
-                        } else {
-                            (100, 110)
-                        };
-                        PeerEdgeMetric {
-                            peer_producer: dst,
-                            rtt_p50_ms: p50,
-                            rtt_p95_ms: p95,
-                            jitter_ms: 1,
-                            loss_bps: 0,
-                            flags_and_samples: PeerEdgeMetric::DIRECT_P2P_PEER | 8,
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                make_signed(src, 100, 10000 + idx as u64, edges)
+            .map(|entry| {
+                let verify_now_ms = entry["verify_now_ms"].as_u64().unwrap();
+                let wire_bytes = hex::decode(entry["wire_fc_hex"].as_str().unwrap()).unwrap();
+                let report = WireSignedTopologyReport::from_fc_bytes(&wire_bytes).unwrap();
+                (verify_now_ms, report)
             })
             .collect();
 
-        let run_worker = |reverse_order: bool| -> Value {
-            let svc = service();
-            let mut worker = Worker::default();
-            worker.replace_schedule(&svc, Arc::new(schedule.clone()), 95 * EPOCH_MS);
+        let expired_reports: Vec<_> = all_reports
+            .iter()
+            .filter(|(_, r)| r.body.epoch_id == 95)
+            .cloned()
+            .collect();
+        let fresh_reports: Vec<_> = all_reports
+            .iter()
+            .filter(|(_, r)| r.body.epoch_id == cutoff_epoch)
+            .cloned()
+            .collect();
+        assert_eq!(expired_reports.len(), 2);
+        assert_eq!(fresh_reports.len(), 6);
 
+        let bp_alpha = Name::from_str("bp.alpha").unwrap();
+        let bp_echo = Name::from_str("bp.echo").unwrap();
+
+        let run_worker = |reverse_order: bool| -> Value {
+            let svc = TopologyService {
+                cfg: TopologyConfig {
+                    epoch_duration_secs,
+                    ..TopologyConfig::default()
+                },
+                chain,
+                telemetry: Weak::new(),
+                block_ms,
+                schedule: Default::default(),
+                samples: Default::default(),
+                ingress: mpsc::sync_channel(1).0,
+                relay: broadcast::channel(16).0,
+                published: RwLock::new(Arc::new(json!({}))),
+                accepted: Default::default(),
+                dropped: Default::default(),
+                rejected: Default::default(),
+            };
+            let mut worker = Worker::default();
+            worker.replace_schedule(&svc, Arc::new(schedule.clone()), 95 * epoch_ms);
+
+            // 1. Admit epoch-95 shortcut reports and prove they genuinely enter and affect
+            //    the closed graph while fresh (closed epoch 95 at tick 97).
             let mut exp = expired_reports.clone();
             if reverse_order {
                 exp.reverse();
             }
-            for (i, rep) in exp.into_iter().enumerate() {
-                worker.admit(&svc, &schedule, 95 * EPOCH_MS, Some(i as u64 + 1), rep);
+            for (i, (now_ms, rep)) in exp.into_iter().enumerate() {
+                worker.admit(&svc, &schedule, now_ms, Some(i as u64 + 1), rep);
             }
+            assert_eq!(svc.accepted.load(Ordering::Relaxed), 2);
+            assert!(worker.reports.contains_key(&(95, bp_alpha)));
+            assert!(worker.reports.contains_key(&(95, bp_echo)));
 
+            worker.tick(&svc, &schedule, None, 97 * epoch_ms);
+            let snap_95 = svc.snapshot();
+            assert_eq!(snap_95["epoch"], 95);
+            let shortcut_at_95 = snap_95["graph"]["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["a"] == "bp.alpha" && e["b"] == "bp.echo")
+                .unwrap();
+            assert_eq!(shortcut_at_95["status"], "corroborated");
+            assert_eq!(shortcut_at_95["rtt_p50_ms"], 5);
+            assert_eq!(shortcut_at_95["last_observed_epoch"], 95);
+
+            // 2. Admit epoch-100 reports and close epoch 100 (at tick 102); epoch-95 reports
+            //    must now expire out of the rolling 5-epoch window (96..=100).
             let mut fresh = fresh_reports.clone();
             if reverse_order {
                 fresh.reverse();
             }
-            for (i, rep) in fresh.into_iter().enumerate() {
-                worker.admit(&svc, &schedule, 100 * EPOCH_MS, Some(i as u64 + 10), rep);
+            for (i, (now_ms, rep)) in fresh.into_iter().enumerate() {
+                worker.admit(&svc, &schedule, now_ms, Some(i as u64 + 10), rep);
             }
+            assert_eq!(svc.accepted.load(Ordering::Relaxed), 8);
 
-            // Epoch 102 closes epoch 100 (closed = epoch - 2) and retains 96..=103, expiring 95.
-            worker.tick(&svc, &schedule, None, 102 * EPOCH_MS);
+            worker.tick(&svc, &schedule, None, (cutoff_epoch + 2) * epoch_ms);
+            assert!(!worker.reports.contains_key(&(95, bp_alpha)));
+            assert!(!worker.reports.contains_key(&(95, bp_echo)));
             svc.snapshot()
         };
 
         let snap_fwd = run_worker(false);
         let snap_rev = run_worker(true);
 
-        assert_eq!(snap_fwd["epoch"], 100);
+        assert_eq!(snap_fwd["epoch"], cutoff_epoch);
+        assert_eq!(
+            snap_fwd["graph"]["topology_digest"],
+            fixture["expected"]["topology_digest"]
+        );
         assert_eq!(
             snap_fwd["graph"]["topology_digest"],
             snap_rev["graph"]["topology_digest"]
@@ -1191,16 +1173,8 @@ mod tests {
         );
         assert_eq!(
             snap_fwd["schedule_advisor"]["candidate_ring"],
-            json!([
-                "bp.alpha",
-                "bp.bravo",
-                "bp.charlie",
-                "bp.delta",
-                "bp.echo",
-                "bp.foxtrot"
-            ])
+            fixture["expected"]["candidate_ring"]
         );
-        // Verify expired (bp.alpha, bp.echo) became imputed at 110 ms, not 5 ms.
         let expired_edge = snap_fwd["graph"]["edges"]
             .as_array()
             .unwrap()
@@ -1212,9 +1186,15 @@ mod tests {
         assert!(expired_edge["last_observed_epoch"].is_null());
 
         // Live TopologyService snapshot must pass full offline CLI graph verification.
-        let parsed = cli::parse_topology_snapshot(&serde_json::to_vec(&snap_fwd).unwrap(), None)
-            .expect("verify live worker snapshot");
+        let parsed = cli::parse_topology_snapshot(
+            &serde_json::to_vec(&snap_fwd).unwrap(),
+            &cli::ParseOptions {
+                source: "url:http://127.0.0.1:9090/v1/monitor/topology".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("verify live worker snapshot");
         assert!(parsed.graph_verified);
-        assert_eq!(parsed.candidate_ring.as_deref(), Some(names.as_slice()));
+        assert_eq!(parsed.chain_id, Some(chain));
     }
 }

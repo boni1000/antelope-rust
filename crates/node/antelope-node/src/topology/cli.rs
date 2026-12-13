@@ -1,10 +1,14 @@
 //! Read-only `antelope-node topology` CLI commands.
 //!
 //! Strictly operational tooling: fetches a `/v1/monitor/topology` JSON snapshot over
-//! HTTP(S) or reads an offline JSON snapshot file, verifies its integrity against the
-//! embedded topology graph when present (recomputing `topology_digest`, `candidate_ring`,
-//! tour metrics, and savings), and renders a deterministic schedule recommendation diff
-//! in human-readable table or JSON form.
+//! HTTP(S) or reads an offline JSON snapshot file, independently verifies internal
+//! self-consistency between the embedded `graph` and `schedule_advisor` (recomputing
+//! `topology_digest`, `candidate_ring`, tour metrics, and savings), and renders a
+//! deterministic schedule recommendation diff in human-readable table or JSON form.
+//!
+//! Security note: `topology_digest` and embedded-graph verification establish internal
+//! self-consistency only; the underlying telemetry is only as trustworthy as its source
+//! (the queried node or offline snapshot file).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use antelope_primitives::{Checksum256, Name};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +31,11 @@ pub const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const MAX_ERROR_BODY_BYTES: usize = 512;
-const GRAPH_VERIFIED_LABEL: &str = "verified";
-const GRAPH_UNVERIFIABLE_LABEL: &str = "unverifiable (snapshot omits graph)";
+const GRAPH_VERIFIED_LABEL: &str =
+    "verified (internal self-consistency only; data is as trustworthy as its source)";
+const GRAPH_UNVERIFIED_LABEL: &str = "UNVERIFIED (no graph)";
+const HISTORY_PROVENANCE_NOTE: &str =
+    "reported by source (depends on node history, not verified from graph alone)";
 
 /// Subcommands under `antelope-node topology`.
 #[derive(Debug, Subcommand)]
@@ -38,9 +45,22 @@ pub enum TopologyCommand {
 }
 
 /// CLI arguments for `antelope-node topology recommend-schedule`.
+///
+/// Note on trust and networking:
+/// - Embedded `graph` verification checks internal self-consistency between `graph`,
+///   `topology_digest`, `candidate_ring`, tour metrics, and savings; telemetry data is
+///   only as trustworthy as its source. `status` and `consecutive_epochs` depend on
+///   multi-epoch node history and are reported by the source rather than verified from
+///   the graph alone.
+/// - HTTP(S) fetches honor standard `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
+///   environment variables, disable redirects, and enforce a 4 MiB response limit.
 #[derive(Debug, Args)]
+#[command(
+    long_about = "Inspect or verify a deterministic Tier 2 producer schedule recommendation from a running node's /v1/monitor/topology endpoint or an offline JSON snapshot.\n\nTrust model: topology_digest and embedded-graph recomputation verify internal self-consistency only; telemetry data is only as trustworthy as its source. status and consecutive_epochs depend on node history and cannot be verified from a single graph snapshot.\n\nNetworking: --url honors standard HTTP_PROXY, HTTPS_PROXY, and NO_PROXY environment variables, rejects non-HTTP(S) schemes and redirects, and caps responses at 4 MiB."
+)]
 pub struct RecommendScheduleArgs {
     /// Running node monitor base URL (e.g. `http://127.0.0.1:9090` or `http://127.0.0.1:9090/v1/monitor/topology`).
+    /// Honors `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` environment variables.
     #[arg(
         long,
         alias = "monitor",
@@ -73,6 +93,11 @@ pub struct RecommendScheduleArgs {
     )]
     pub block_interval_ms: Option<u32>,
 
+    /// Allow inspecting a snapshot that omits `graph` (disables digest and solver verification
+    /// and marks the output `UNVERIFIED (no graph)` / `"graph_verified": false`).
+    #[arg(long, default_value_t = false)]
+    pub allow_unverified_no_graph: bool,
+
     /// HTTP request timeout in seconds when fetching from `--url` (default: 10).
     #[arg(
         long,
@@ -94,6 +119,14 @@ impl TopologyCommand {
             }
         }
     }
+}
+
+/// Options controlling offline/live snapshot verification in [`parse_topology_snapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct ParseOptions {
+    pub cli_block_interval_ms: Option<u32>,
+    pub allow_unverified_no_graph: bool,
+    pub source: String,
 }
 
 /// Single ring slot where the candidate schedule differs from the active schedule.
@@ -139,15 +172,23 @@ pub struct TourSavingsSummary {
 /// Machine-readable schedule recommendation report emitted by `--json` and rendered into tables.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecommendScheduleReport {
+    /// Chain ID from the embedded `graph` (`None` when `--allow-unverified-no-graph` is used
+    /// on a graph-less snapshot).
+    pub chain_id: Option<Checksum256>,
+    /// Input provenance (`url:...` or `file:...`), sanitized of control characters.
+    pub source: String,
     pub topology_digest: Checksum256,
     pub epoch_id: u64,
     pub schedule_version: u32,
     pub status: AdvisorStatus,
     pub actionable: bool,
     /// `true` iff the snapshot included `graph` and its `topology_digest`, `candidate_ring`,
-    /// tour metrics, and savings were independently recomputed and verified.
+    /// tour metrics, and savings were independently recomputed and verified for internal
+    /// self-consistency.
     pub graph_verified: bool,
     pub graph_verification: String,
+    /// Provenance caveat for `status` and `consecutive_epochs` (multi-epoch node state).
+    pub history_note: String,
     pub coverage_bps: u16,
     pub fresh_coverage_bps: u16,
     pub consecutive_epochs: u16,
@@ -179,20 +220,42 @@ struct TopologyMonitorEnvelope {
     schedule_advisor: Option<ScheduleRecommendation>,
 }
 
+/// Escape all Unicode control characters (including ANSI ESC, CR, LF, NUL) before printing
+/// untrusted strings to terminal stderr/stdout.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Validate an HTTP(S) monitor URL and normalize its path to `/v1/monitor/topology`.
 pub fn resolve_topology_url(raw: &str) -> Result<reqwest::Url> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "monitor URL must not be empty");
-    let mut url =
-        reqwest::Url::parse(trimmed).with_context(|| format!("invalid monitor URL '{trimmed}'"))?;
+    let mut url = reqwest::Url::parse(trimmed).map_err(|e| {
+        anyhow!(
+            "invalid monitor URL '{}': {}",
+            sanitize_terminal_text(trimmed),
+            sanitize_terminal_text(&e.to_string())
+        )
+    })?;
     ensure!(
         matches!(url.scheme(), "http" | "https"),
         "unsupported URL scheme '{}': only http and https are allowed",
-        url.scheme()
+        sanitize_terminal_text(url.scheme())
     );
     ensure!(
         url.host_str().is_some(),
-        "monitor URL '{trimmed}' must include a host"
+        "monitor URL '{}' must include a host",
+        sanitize_terminal_text(trimmed)
     );
     ensure!(
         url.username().is_empty() && url.password().is_none(),
@@ -216,18 +279,20 @@ pub async fn fetch_topology_snapshot(url: &reqwest::Url, timeout: Duration) -> R
     ensure!(
         matches!(url.scheme(), "http" | "https"),
         "unsupported URL scheme '{}': only http and https are allowed",
-        url.scheme()
+        sanitize_terminal_text(url.scheme())
     );
+    let safe_url = sanitize_terminal_text(url.as_str());
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to build HTTP client")?;
-    let mut resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .with_context(|| format!("GET {url} failed"))?;
+    let mut resp = client.get(url.clone()).send().await.map_err(|e| {
+        anyhow!(
+            "GET {safe_url} failed: {}",
+            sanitize_terminal_text(&e.to_string())
+        )
+    })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let mut snippet = Vec::new();
@@ -238,12 +303,12 @@ pub async fn fetch_topology_snapshot(url: &reqwest::Url, timeout: Duration) -> R
             }
             snippet.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
         }
-        let body = String::from_utf8_lossy(&snippet);
-        let body = body.trim();
-        if body.is_empty() {
-            bail!("GET {url} returned HTTP {status}");
+        let raw_body = String::from_utf8_lossy(&snippet);
+        let safe_body = sanitize_terminal_text(raw_body.trim());
+        if safe_body.is_empty() {
+            bail!("GET {safe_url} returned HTTP {status}");
         }
-        bail!("GET {url} returned HTTP {status}: {body}");
+        bail!("GET {safe_url} returned HTTP {status}: {safe_body}");
     }
     if let Some(len) = resp.content_length() {
         ensure!(
@@ -252,11 +317,12 @@ pub async fn fetch_topology_snapshot(url: &reqwest::Url, timeout: Duration) -> R
         );
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .with_context(|| format!("reading response body from {url}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        anyhow!(
+            "reading response body from {safe_url}: {}",
+            sanitize_terminal_text(&e.to_string())
+        )
+    })? {
         ensure!(
             bytes.len().saturating_add(chunk.len()) <= MAX_TOPOLOGY_SNAPSHOT_BYTES,
             "topology HTTP response exceeds {MAX_TOPOLOGY_SNAPSHOT_BYTES} byte limit"
@@ -268,25 +334,36 @@ pub async fn fetch_topology_snapshot(url: &reqwest::Url, timeout: Duration) -> R
 
 /// Read an offline `/v1/monitor/topology` JSON snapshot file with a strict byte ceiling.
 pub fn read_topology_snapshot_file(path: &Path) -> Result<Vec<u8>> {
-    let file = File::open(path)
-        .with_context(|| format!("opening topology snapshot file {}", path.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("reading metadata for {}", path.display()))?;
+    let safe_path = sanitize_terminal_text(&path.display().to_string());
+    let file = File::open(path).map_err(|e| {
+        anyhow!(
+            "opening topology snapshot file {safe_path}: {}",
+            sanitize_terminal_text(&e.to_string())
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        anyhow!(
+            "reading metadata for {safe_path}: {}",
+            sanitize_terminal_text(&e.to_string())
+        )
+    })?;
     ensure!(
         meta.len() <= MAX_TOPOLOGY_SNAPSHOT_BYTES as u64,
-        "topology snapshot file {} exceeds {MAX_TOPOLOGY_SNAPSHOT_BYTES} byte limit ({} bytes)",
-        path.display(),
+        "topology snapshot file {safe_path} exceeds {MAX_TOPOLOGY_SNAPSHOT_BYTES} byte limit ({} bytes)",
         meta.len()
     );
     let mut bytes = Vec::new();
     file.take((MAX_TOPOLOGY_SNAPSHOT_BYTES as u64) + 1)
         .read_to_end(&mut bytes)
-        .with_context(|| format!("reading topology snapshot file {}", path.display()))?;
+        .map_err(|e| {
+            anyhow!(
+                "reading topology snapshot file {safe_path}: {}",
+                sanitize_terminal_text(&e.to_string())
+            )
+        })?;
     ensure!(
         bytes.len() <= MAX_TOPOLOGY_SNAPSHOT_BYTES,
-        "topology snapshot file {} exceeds {MAX_TOPOLOGY_SNAPSHOT_BYTES} byte limit",
-        path.display()
+        "topology snapshot file {safe_path} exceeds {MAX_TOPOLOGY_SNAPSHOT_BYTES} byte limit"
     );
     Ok(bytes)
 }
@@ -557,31 +634,38 @@ fn verify_recommendation_against_graph(
 
 /// Parse and validate a `/v1/monitor/topology` JSON snapshot into a deterministic report.
 ///
-/// When the snapshot includes `graph`, this independently recomputes `topology_digest`,
-/// `candidate_ring`, before/after tour metrics, and `savings`, failing closed on any
-/// tampering or mismatch and setting `graph_verified = true`.
-/// When `graph` is omitted, internal consistency is still checked and the report is
-/// explicitly marked `graph_verified = false` (`unverifiable (snapshot omits graph)`).
+/// By default, `graph` is required and independently verified (recomputing `topology_digest`,
+/// `candidate_ring`, before/after tour metrics, and `savings`). If `graph` is omitted, this
+/// fails closed unless `options.allow_unverified_no_graph` is set, in which case the output
+/// is explicitly marked `graph_verified = false` (`UNVERIFIED (no graph)`).
 pub fn parse_topology_snapshot(
     bytes: &[u8],
-    cli_block_interval_ms: Option<u32>,
+    options: &ParseOptions,
 ) -> Result<RecommendScheduleReport> {
     ensure!(!bytes.is_empty(), "topology snapshot input is empty");
     ensure!(
         bytes.len() <= MAX_TOPOLOGY_SNAPSHOT_BYTES,
         "topology snapshot exceeds {MAX_TOPOLOGY_SNAPSHOT_BYTES} byte limit"
     );
-    let env: TopologyMonitorEnvelope =
-        serde_json::from_slice(bytes).context("failed to parse topology snapshot JSON")?;
+    let env: TopologyMonitorEnvelope = serde_json::from_slice(bytes).map_err(|e| {
+        anyhow!(
+            "failed to parse topology snapshot JSON: {}",
+            sanitize_terminal_text(&e.to_string())
+        )
+    })?;
     if !env.enabled {
         bail!("topology gossip is disabled on this node (enabled=false)");
     }
     let Some(rec) = env.schedule_advisor else {
         if let Some(status) = env.status {
+            let safe_status = sanitize_terminal_text(&status);
             if let Some(reason) = env.reason {
-                bail!("topology snapshot is not ready (status: {status}, reason: {reason})");
+                let safe_reason = sanitize_terminal_text(&reason);
+                bail!(
+                    "topology snapshot is not ready (status: {safe_status}, reason: {safe_reason})"
+                );
             }
-            bail!("topology snapshot is not ready (status: {status})");
+            bail!("topology snapshot is not ready (status: {safe_status})");
         }
         bail!("topology snapshot is missing required 'schedule_advisor' field");
     };
@@ -599,7 +683,7 @@ pub fn parse_topology_snapshot(
             rec.schedule_version
         );
     }
-    let resolved_block_ms = match (env.block_interval_ms, cli_block_interval_ms) {
+    let resolved_block_ms = match (env.block_interval_ms, options.cli_block_interval_ms) {
         (Some(snap_ms), Some(cli_ms)) => {
             ensure!(
                 snap_ms == cli_ms,
@@ -627,11 +711,15 @@ pub fn parse_topology_snapshot(
         );
     }
 
-    let (graph_verified, graph_verification) = if let Some(graph) = &env.graph {
+    let (chain_id, graph_verified, graph_verification) = if let Some(graph) = &env.graph {
         verify_recommendation_against_graph(graph, &rec, resolved_block_ms)?;
-        (true, GRAPH_VERIFIED_LABEL.to_owned())
+        (Some(graph.chain_id), true, GRAPH_VERIFIED_LABEL.to_owned())
+    } else if options.allow_unverified_no_graph {
+        (None, false, GRAPH_UNVERIFIED_LABEL.to_owned())
     } else {
-        (false, GRAPH_UNVERIFIABLE_LABEL.to_owned())
+        bail!(
+            "topology snapshot omits 'graph' and cannot be verified; pass --allow-unverified-no-graph to inspect an unverified snapshot"
+        );
     };
 
     let current = rec
@@ -668,8 +756,20 @@ pub fn parse_topology_snapshot(
 
     let savings = match (&rec.savings, &current, &candidate) {
         (Some(s), Some(cur), Some(cand)) => {
-            let expected_cost = cur.total_cost as i64 - cand.total_cost as i64;
-            let expected_rtt = cur.total_rtt_ms as i64 - cand.total_rtt_ms as i64;
+            let expected_cost = i64::try_from(cur.total_cost)
+                .context("current total_cost out of i64 range")?
+                .checked_sub(
+                    i64::try_from(cand.total_cost)
+                        .context("candidate total_cost out of i64 range")?,
+                )
+                .context("total_cost saving overflow")?;
+            let expected_rtt = i64::try_from(cur.total_rtt_ms)
+                .context("current total_rtt_ms out of i64 range")?
+                .checked_sub(
+                    i64::try_from(cand.total_rtt_ms)
+                        .context("candidate total_rtt_ms out of i64 range")?,
+                )
+                .context("total_rtt_ms saving overflow")?;
             let expected_p95 = i32::from(cur.worst_p95_ms) - i32::from(cand.worst_p95_ms);
             ensure!(
                 s.total_cost == expected_cost
@@ -678,7 +778,11 @@ pub fn parse_topology_snapshot(
                 "schedule_advisor.savings do not match current vs candidate tour metrics"
             );
             let total_cost_improvement_bps = if cur.total_cost > 0 {
-                (i128::from(s.total_cost) * 10_000 / i128::from(cur.total_cost)) as i64
+                let scaled = i128::from(s.total_cost)
+                    .checked_mul(10_000)
+                    .context("total_cost improvement bps overflow")?
+                    / i128::from(cur.total_cost);
+                i64::try_from(scaled).context("total_cost improvement bps out of i64 range")?
             } else {
                 0
             };
@@ -700,6 +804,8 @@ pub fn parse_topology_snapshot(
     };
 
     Ok(RecommendScheduleReport {
+        chain_id,
+        source: sanitize_terminal_text(&options.source),
         topology_digest: rec.topology_digest,
         epoch_id: rec.epoch_id,
         schedule_version: rec.schedule_version,
@@ -707,6 +813,7 @@ pub fn parse_topology_snapshot(
         actionable: rec.status == AdvisorStatus::Actionable,
         graph_verified,
         graph_verification,
+        history_note: HISTORY_PROVENANCE_NOTE.to_owned(),
         coverage_bps: rec.coverage_bps,
         fresh_coverage_bps: rec.fresh_coverage_bps,
         consecutive_epochs: rec.consecutive_epochs,
@@ -766,6 +873,12 @@ fn format_hop_cell(hop: Option<&RingHopSummary>) -> String {
 pub fn format_recommend_schedule_table(report: &RecommendScheduleReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Topology Schedule Recommendation");
+    if !report.source.is_empty() {
+        let _ = writeln!(out, "  source:                  {}", report.source);
+    }
+    if let Some(chain_id) = report.chain_id {
+        let _ = writeln!(out, "  chain_id:                {chain_id}");
+    }
     let _ = writeln!(out, "  topology_digest:         {}", report.topology_digest);
     let _ = writeln!(out, "  epoch_id:                {}", report.epoch_id);
     let _ = writeln!(
@@ -773,16 +886,20 @@ pub fn format_recommend_schedule_table(report: &RecommendScheduleReport) -> Stri
         "  schedule_version:        {}",
         report.schedule_version
     );
-    let _ = writeln!(out, "  status:                  {}", report.status);
+    let _ = writeln!(
+        out,
+        "  status:                  {}  [{}]",
+        report.status, report.history_note
+    );
+    let _ = writeln!(
+        out,
+        "  consecutive_epochs:      {}  [{}]",
+        report.consecutive_epochs, report.history_note
+    );
     let _ = writeln!(
         out,
         "  graph_verification:      {}",
         report.graph_verification
-    );
-    let _ = writeln!(
-        out,
-        "  consecutive_epochs:      {}",
-        report.consecutive_epochs
     );
     let _ = writeln!(
         out,
@@ -937,16 +1054,32 @@ pub fn format_recommend_schedule_json(report: &RecommendScheduleReport) -> Resul
 
 /// Execute `antelope-node topology recommend-schedule` and return the formatted output string.
 pub async fn execute_recommend_schedule(args: &RecommendScheduleArgs) -> Result<String> {
-    let bytes = match (&args.url, &args.input) {
+    let (bytes, source) = match (&args.url, &args.input) {
         (Some(raw_url), None) => {
             let url = resolve_topology_url(raw_url)?;
-            fetch_topology_snapshot(&url, Duration::from_secs(args.timeout_secs)).await?
+            if url.scheme() == "http" {
+                eprintln!(
+                    "warning: fetching topology snapshot over unencrypted http:// ({}); digest checks internal self-consistency only",
+                    sanitize_terminal_text(url.as_str())
+                );
+            }
+            let bytes =
+                fetch_topology_snapshot(&url, Duration::from_secs(args.timeout_secs)).await?;
+            (bytes, format!("url:{}", url.as_str()))
         }
-        (None, Some(path)) => read_topology_snapshot_file(path)?,
+        (None, Some(path)) => {
+            let bytes = read_topology_snapshot_file(path)?;
+            (bytes, format!("file:{}", path.display()))
+        }
         (Some(_), Some(_)) => bail!("specify either --url or --input, not both"),
         (None, None) => bail!("one of --url or --input is required"),
     };
-    let report = parse_topology_snapshot(&bytes, args.block_interval_ms)?;
+    let options = ParseOptions {
+        cli_block_interval_ms: args.block_interval_ms,
+        allow_unverified_no_graph: args.allow_unverified_no_graph,
+        source,
+    };
+    let report = parse_topology_snapshot(&bytes, &options)?;
     if args.json {
         format_recommend_schedule_json(&report)
     } else {
@@ -964,6 +1097,14 @@ mod tests {
 
     fn name(s: &str) -> Name {
         Name::from_str(s).unwrap()
+    }
+
+    fn default_opts() -> ParseOptions {
+        ParseOptions {
+            cli_block_interval_ms: None,
+            allow_unverified_no_graph: false,
+            source: "file:test-snapshot.json".to_owned(),
+        }
     }
 
     fn sample_snapshot(status_epochs: u16) -> serde_json::Value {
@@ -1087,12 +1228,16 @@ mod tests {
 
     #[test]
     fn parse_and_render_actionable_and_hysteresis_snapshots() {
+        let opts = default_opts();
         let hold_bytes = serde_json::to_vec(&sample_snapshot(1)).unwrap();
-        let hold = parse_topology_snapshot(&hold_bytes, None).unwrap();
+        let hold = parse_topology_snapshot(&hold_bytes, &opts).unwrap();
+        assert_eq!(hold.chain_id, Some(Checksum256([0x42; 32])));
+        assert_eq!(hold.source, "file:test-snapshot.json");
         assert_eq!(hold.status, AdvisorStatus::HoldHysteresis);
         assert!(!hold.actionable);
         assert!(hold.graph_verified);
         assert_eq!(hold.graph_verification, GRAPH_VERIFIED_LABEL);
+        assert_eq!(hold.history_note, HISTORY_PROVENANCE_NOTE);
         assert_eq!(hold.consecutive_epochs, 1);
         assert_eq!(hold.changed_positions.len(), 4);
         assert_eq!(hold.current.as_ref().unwrap().total_rtt_ms, 600);
@@ -1103,13 +1248,14 @@ mod tests {
         assert!(table.contains(&hold.topology_digest.to_string()));
         assert!(table.contains("schedule_version:        9"));
         assert!(table.contains("status:                  hold_hysteresis"));
+        assert!(table.contains(HISTORY_PROVENANCE_NOTE));
         assert!(table.contains("graph_verification:      verified"));
         assert!(table.contains("consecutive_epochs:      1"));
         assert!(table.contains("4/6 positions changed"));
         assert!(table.contains("+360 ms"));
 
         let actionable_bytes = serde_json::to_vec(&sample_snapshot(3)).unwrap();
-        let actionable = parse_topology_snapshot(&actionable_bytes, None).unwrap();
+        let actionable = parse_topology_snapshot(&actionable_bytes, &opts).unwrap();
         assert_eq!(actionable.status, AdvisorStatus::Actionable);
         assert!(actionable.actionable);
         assert!(actionable.graph_verified);
@@ -1122,6 +1268,8 @@ mod tests {
 
     #[test]
     fn parse_rejects_tampered_candidate_ring_and_fake_savings_with_intact_graph() {
+        let opts = default_opts();
+
         // 1. Valid graph + valid topology_digest, but forged candidate_ring (reordered valid permutation).
         let mut forged_ring = sample_snapshot(3);
         forged_ring["schedule_advisor"]["candidate_ring"] = json!([
@@ -1132,7 +1280,7 @@ mod tests {
             "bp.delta",
             "bp.foxtrot"
         ]);
-        let err = parse_topology_snapshot(&serde_json::to_vec(&forged_ring).unwrap(), None)
+        let err = parse_topology_snapshot(&serde_json::to_vec(&forged_ring).unwrap(), &opts)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1143,7 +1291,7 @@ mod tests {
         // 2. Valid graph + valid topology_digest + valid candidate_ring, but inflated savings.
         let mut fake_savings = sample_snapshot(3);
         fake_savings["schedule_advisor"]["savings"]["total_rtt_ms"] = json!(500);
-        let err = parse_topology_snapshot(&serde_json::to_vec(&fake_savings).unwrap(), None)
+        let err = parse_topology_snapshot(&serde_json::to_vec(&fake_savings).unwrap(), &opts)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1154,7 +1302,7 @@ mod tests {
         // 3. Valid graph + valid digest, but tampered candidate total_cost.
         let mut fake_cost = sample_snapshot(3);
         fake_cost["schedule_advisor"]["candidate"]["total_cost"] = json!(1);
-        let err = parse_topology_snapshot(&serde_json::to_vec(&fake_cost).unwrap(), None)
+        let err = parse_topology_snapshot(&serde_json::to_vec(&fake_cost).unwrap(), &opts)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1169,39 +1317,78 @@ mod tests {
             .unwrap()
             .remove("block_interval_ms");
         let no_interval_bytes = serde_json::to_vec(&no_interval).unwrap();
-        let err = parse_topology_snapshot(&no_interval_bytes, None)
+        let err = parse_topology_snapshot(&no_interval_bytes, &opts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("block_interval_ms"), "unexpected error: {err}");
-        let verified_with_flag = parse_topology_snapshot(&no_interval_bytes, Some(200)).unwrap();
+        let mut with_interval = opts;
+        with_interval.cli_block_interval_ms = Some(200);
+        let verified_with_flag =
+            parse_topology_snapshot(&no_interval_bytes, &with_interval).unwrap();
         assert!(verified_with_flag.graph_verified);
     }
 
     #[test]
-    fn parse_labels_graphless_snapshot_unverifiable() {
+    fn parse_requires_graph_by_default_and_labels_explicit_unverified_override() {
         let mut snap = sample_snapshot(3);
         snap.as_object_mut().unwrap().remove("graph");
-        let report = parse_topology_snapshot(&serde_json::to_vec(&snap).unwrap(), None).unwrap();
+        let bytes = serde_json::to_vec(&snap).unwrap();
+
+        // Fail closed by default when `graph` is omitted.
+        let err = parse_topology_snapshot(&bytes, &default_opts())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--allow-unverified-no-graph"),
+            "unexpected error: {err}"
+        );
+
+        // Explicit opt-in succeeds and clearly labels output as UNVERIFIED (no graph).
+        let mut opt_in = default_opts();
+        opt_in.allow_unverified_no_graph = true;
+        let report = parse_topology_snapshot(&bytes, &opt_in).unwrap();
+        assert_eq!(report.chain_id, None);
         assert!(!report.graph_verified);
-        assert_eq!(report.graph_verification, GRAPH_UNVERIFIABLE_LABEL);
+        assert_eq!(report.graph_verification, GRAPH_UNVERIFIED_LABEL);
 
         let table = format_recommend_schedule_table(&report);
-        assert!(table.contains("unverifiable (snapshot omits graph)"));
+        assert!(table.contains("UNVERIFIED (no graph)"));
 
         let json_val: serde_json::Value =
             serde_json::from_str(&format_recommend_schedule_json(&report).unwrap()).unwrap();
         assert_eq!(json_val["graph_verified"], json!(false));
         assert_eq!(
             json_val["graph_verification"],
-            json!("unverifiable (snapshot omits graph)")
+            json!("UNVERIFIED (no graph)")
         );
+        assert_eq!(json_val["chain_id"], json!(null));
+        assert_eq!(json_val["source"], json!("file:test-snapshot.json"));
+    }
+
+    #[test]
+    fn parse_escapes_control_characters_in_untrusted_error_strings() {
+        let payload = json!({
+            "enabled": true,
+            "status": "unavailable\u{001b}[31m",
+            "reason": "boom\r\n\u{001b}[2J"
+        });
+        let err = parse_topology_snapshot(&serde_json::to_vec(&payload).unwrap(), &default_opts())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.chars().any(char::is_control),
+            "raw control char in error: {err:?}"
+        );
+        assert!(err.contains("\\u{1b}"));
+        assert!(err.contains("\\r\\n"));
     }
 
     #[test]
     fn parse_rejects_disabled_not_ready_malformed_and_tampered_snapshots() {
+        let opts = default_opts();
         let disabled = br#"{"enabled": false}"#;
         assert!(
-            parse_topology_snapshot(disabled, None)
+            parse_topology_snapshot(disabled, &opts)
                 .unwrap_err()
                 .to_string()
                 .contains("disabled")
@@ -1209,20 +1396,20 @@ mod tests {
 
         let awaiting = br#"{"enabled": true, "status": "awaiting_schedule"}"#;
         assert!(
-            parse_topology_snapshot(awaiting, None)
+            parse_topology_snapshot(awaiting, &opts)
                 .unwrap_err()
                 .to_string()
                 .contains("awaiting_schedule")
         );
 
-        assert!(parse_topology_snapshot(b"", None).is_err());
-        assert!(parse_topology_snapshot(b"{not json", None).is_err());
-        assert!(parse_topology_snapshot(br#"{"enabled": true}"#, None).is_err());
+        assert!(parse_topology_snapshot(b"", &opts).is_err());
+        assert!(parse_topology_snapshot(b"{not json", &opts).is_err());
+        assert!(parse_topology_snapshot(br#"{"enabled": true}"#, &opts).is_err());
 
         // Tampering with a single edge RTT inside `graph` must fail digest verification.
         let mut tampered = sample_snapshot(1);
         tampered["graph"]["edges"][0]["rtt_p50_ms"] = json!(999);
-        let err = parse_topology_snapshot(&serde_json::to_vec(&tampered).unwrap(), None)
+        let err = parse_topology_snapshot(&serde_json::to_vec(&tampered).unwrap(), &opts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("digest mismatch"), "unexpected error: {err}");
@@ -1230,6 +1417,6 @@ mod tests {
         // Truncated graph edges must fail cleanly without panicking.
         let mut truncated = sample_snapshot(1);
         truncated["graph"]["edges"].as_array_mut().unwrap().pop();
-        assert!(parse_topology_snapshot(&serde_json::to_vec(&truncated).unwrap(), None).is_err());
+        assert!(parse_topology_snapshot(&serde_json::to_vec(&truncated).unwrap(), &opts).is_err());
     }
 }
