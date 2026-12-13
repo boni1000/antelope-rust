@@ -1309,6 +1309,36 @@
    "source": "observed"
   },
   {
+   "id": "edge/r-identity-key-ordinary",
+   "description": "R the identity with an ordinary key and S = k * a; the equation holds, and only the small-order check on R rejects it",
+   "tags": [
+    "edge",
+    "equation:cofactorless-holds",
+    "builtin-verifier:accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f72732065643235353139206964656e746974792052206f7264696e617279206b6579"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000ff999e70ada86f517805c4faaad634c0a6feace069dd96cb9f926a07e38e530c"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "355ea38d4e73321ae6eb91566b39a19535fa6995529a290ee5ee1e75444c7bcf"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
    "id": "edge/key-mixed-order-k-multiple-of-8",
    "description": "public key = [a]B + (order-8 point), message chosen so k is a multiple of 8; the plain equation holds",
    "tags": [

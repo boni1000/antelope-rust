@@ -52,7 +52,7 @@ use antelope_state::types::{
     UsageAccumulator, WasmConfig as StateWasmConfig,
 };
 use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
-use antelope_wasm_frontend::{FEAT_ALL, whitelisted_intrinsics_for_mask};
+use antelope_wasm_frontend::{FEAT_ALL, FEAT_GENESIS, whitelisted_intrinsics_for_mask};
 use serde::Deserialize;
 
 const PROPER_SVNN_SCHEDULE_VERSION: u32 = 1u32 << 31;
@@ -82,7 +82,7 @@ const MLDSA_VERIFY: Vendored = Vendored {
 const ED25519_VERIFY: Vendored = Vendored {
     name: "ed25519_verify.json",
     text: include_str!("fixtures/host-vectors/ed25519_verify.json"),
-    sha256_lf: "0bbcc92ade8446cc49715b1980562d3660a567763f8004cc29944181f9ff8a6e",
+    sha256_lf: "4cdd6d9b4f7e285ba705389eacda0f223a2258be9009cd53ff20d773f40e9400",
 };
 
 /// The account every generated case contract is deployed to.
@@ -363,10 +363,22 @@ fn encode_v8_savanna_state_bytes(
     bs.into_bytes()
 }
 
+/// The protocol features a test chain has active from its first block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveFeatures {
+    /// None, and only the genesis functions whitelisted. A function that works here needs no
+    /// protocol feature.
+    None,
+    /// Every standard feature, without the one that activates `mldsa_verify`.
+    Standard,
+    /// Every standard feature and the one that activates `mldsa_verify`.
+    StandardAndMldsa,
+}
+
 fn build_controller_with_tier(
     spec: ChainSpec,
     tier: ExecutionTier,
-    preactivate_alcor_mldsa: bool,
+    features: ActiveFeatures,
     k1_pk: WirePublicKey,
     accounts: &[(Name, bool)],
 ) -> (SavannaChainController<MemBackend>, Checksum256, BlockSlot) {
@@ -438,15 +450,21 @@ fn build_controller_with_tier(
     let genesis_id = genesis_header.block_id().unwrap();
     let core = FinalityCore::create_for_genesis_block(genesis_id, genesis_slot);
 
-    let mut activated_digests: Vec<Checksum256> = ProtocolFeature::ALL
-        .iter()
-        .map(|f| f.default_digest())
-        .collect();
-    let mut whitelisted: Vec<String> = whitelisted_intrinsics_for_mask(FEAT_ALL)
+    let (mut activated_digests, feature_mask): (Vec<Checksum256>, u32) = match features {
+        ActiveFeatures::None => (Vec::new(), FEAT_GENESIS),
+        ActiveFeatures::Standard | ActiveFeatures::StandardAndMldsa => (
+            ProtocolFeature::ALL
+                .iter()
+                .map(|f| f.default_digest())
+                .collect(),
+            FEAT_ALL,
+        ),
+    };
+    let mut whitelisted: Vec<String> = whitelisted_intrinsics_for_mask(feature_mask)
         .into_iter()
         .map(str::to_owned)
         .collect();
-    if preactivate_alcor_mldsa {
+    if features == ActiveFeatures::StandardAndMldsa {
         activated_digests.push(alcor_mldsa_verify_feature_digest());
         whitelisted.push("mldsa_verify".to_owned());
     }
@@ -1482,7 +1500,7 @@ struct TierChain {
 }
 
 impl TierChain {
-    fn new(tier: ExecutionTier, feature_active: bool) -> Self {
+    fn new(tier: ExecutionTier, features: ActiveFeatures) -> Self {
         let spec = ChainSpec::from_toml_str(ALCOR_TOML).expect("parse alcor-testnet.toml");
         let (k1_sk, k1_pk) = deterministic_k1(11);
         let mut keys = LocalKeyStore::new();
@@ -1490,7 +1508,7 @@ impl TierChain {
         let (ctrl, head_id, slot) = build_controller_with_tier(
             spec.clone(),
             tier,
-            feature_active,
+            features,
             k1_pk,
             &[(EOSIO_ACCOUNT, true), (n(CASE_ACCOUNT), false)],
         );
@@ -1632,10 +1650,13 @@ fn mismatches_on_this_thread(
     file: &VectorFile,
     cases: &[Case],
 ) -> Vec<String> {
-    // A genesis function is run with no protocol feature activated, so that a pass cannot
-    // depend on one.
-    let feature_active = matches!(file.activation, Activation::ProtocolFeature { .. });
-    let mut chain = TierChain::new(tier, feature_active);
+    // A genesis function is run on a chain with no protocol feature at all, so that a pass
+    // cannot depend on one.
+    let features = match file.activation {
+        Activation::Genesis => ActiveFeatures::None,
+        Activation::ProtocolFeature { .. } => ActiveFeatures::StandardAndMldsa,
+    };
+    let mut chain = TierChain::new(tier, features);
     let mut wrong = Vec::new();
     for case in cases {
         match chain.run(file, case) {
@@ -1659,12 +1680,21 @@ fn mismatches_on_this_thread(
     }
     // Same for the stack check: on a thread with too little stack the compiled tiers hand
     // every execution to the interpreter, again without an error.
-    let on_interpreter = chain.ctrl.wasm_cache_stats().stack_fallbacks;
+    let stats = chain.ctrl.wasm_cache_stats();
+    let on_interpreter = stats.stack_fallbacks;
     if on_interpreter > 0 {
         wrong.push(format!(
             "{:?}: {on_interpreter} executions ran on the interpreter because the thread's \
              stack was too small for a compiled tier",
             chain.tier
+        ));
+    }
+    // And for the instance pool: a nested execution that finds it exhausted also runs on the
+    // interpreter. The case contracts make no nested calls, so none is expected.
+    if stats.pool_fallbacks > 0 {
+        wrong.push(format!(
+            "{:?}: {} executions ran on the interpreter because the instance pool was exhausted",
+            chain.tier, stats.pool_fallbacks
         ));
     }
     wrong
@@ -1751,7 +1781,7 @@ fn mldsa_verify_vectors_hold_on_every_execution_tier() {
 fn ed25519_verify_vectors_hold_on_every_execution_tier() {
     let file = load_vendored(&ED25519_VERIFY);
     assert_eq!(file.activation, Activation::Genesis);
-    assert_eq!(file.cases.len(), 57);
+    assert_eq!(file.cases.len(), 58);
 
     let mut wrong = Vec::new();
     for tier in TIERS {
@@ -1778,7 +1808,7 @@ fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
     let wasm = build_case_wasm(&file, &file.cases[0]);
 
     for tier in TIERS {
-        let mut inactive = TierChain::new(tier, false);
+        let mut inactive = TierChain::new(tier, ActiveFeatures::Standard);
         let refusal = inactive
             .deploy(&wasm)
             .expect_err("setcode must be rejected before activation");
@@ -1788,7 +1818,7 @@ fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
         );
 
         // The same module deploys once the feature is active, so the import is the reason.
-        let mut active = TierChain::new(tier, true);
+        let mut active = TierChain::new(tier, ActiveFeatures::StandardAndMldsa);
         active
             .deploy(&wasm)
             .unwrap_or_else(|e| panic!("{tier:?}: deploy after activation failed: {e}"));

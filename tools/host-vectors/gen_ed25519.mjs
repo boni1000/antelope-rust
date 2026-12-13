@@ -474,6 +474,25 @@ function edge({ name, description, msg, sig, pub, cofactorless, cofactored }) {
     cofactored: true,
   });
 }
+// R the identity with an ordinary key: S = k * a gives [S]B = [k]A = R + [k]A, so the
+// equation holds as written. Every other rule passes too, so the small-order check on R is
+// the only one that rejects this input.
+{
+  const rEnc = encode(IDENTITY);
+  const msg = ascii("host-vectors ed25519 identity R ordinary key");
+  check(!isSmallOrder(decode(signer.pub).point), "the signer key is not of small order");
+  const expect = edge({
+    name: "r-identity-key-ordinary",
+    description:
+      "R the identity with an ordinary key and S = k * a; the equation holds, and only the small-order check on R rejects it",
+    msg,
+    sig: sigWith(signer.a, 0n, rEnc, signer.pub, msg),
+    pub: signer.pub,
+    cofactorless: true,
+    cofactored: true,
+  });
+  check(expect === -1, "strict verification rejects an identity R");
+}
 
 // 5d. Mixed-order points: a prime-order point plus T8. They are not of small order, so a
 //     check for small order does not catch them.

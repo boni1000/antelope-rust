@@ -119,7 +119,8 @@ each one:
 
 - `equation:cofactorless-holds`, `equation:cofactored-only` or `equation:fails`: whether
   `[S]B = R + [k]A` holds as written, only after multiplying both sides by 8, or not
-  at all, with no check on the points.
+  at all, with no check on the points. `k` is SHA-512 of `R || A || message` reduced
+  modulo the group order.
 - `builtin-verifier:accept` or `builtin-verifier:reject`: present only where the
   runtime's built-in verifier gives the other answer than the expected outcome. An
   implementation that verifies with a library of that kind will differ on these
