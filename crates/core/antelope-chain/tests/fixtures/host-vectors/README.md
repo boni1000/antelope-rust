@@ -99,3 +99,29 @@ someone confirms them.
 - Changing a case's expected outcome: a consensus change. It needs both
   implementations' maintainers to agree, and the case keeps its `id`.
 - Removing a case: only with a reason recorded in the commit.
+
+## Generated files
+
+`ed25519_verify.json` is written by `tools/host-vectors/gen_ed25519.mjs`, which needs
+no dependency and no network:
+
+    bun tools/host-vectors/gen_ed25519.mjs <output.json>
+
+The output is deterministic. The script implements RFC 8032 itself, reproduces the
+RFC's published vectors, and compares every signature it makes with the one the
+runtime's built-in Ed25519 makes; it stops if any of those differ.
+
+Its `edge/` cases are inputs on which verification rules differ. Their expected
+outcomes follow one stated rule set: S below the group order, both points on the
+curve, neither of small order, and the equation checked without the cofactor. They
+are `observed` until a second node implementation confirms them. Two tags describe
+each one:
+
+- `equation:cofactorless-holds`, `equation:cofactored-only` or `equation:fails`: whether
+  `[S]B = R + [k]A` holds as written, only after multiplying both sides by 8, or not
+  at all, with no check on the points. `k` is SHA-512 of `R || A || message` reduced
+  modulo the group order.
+- `builtin-verifier:accept` or `builtin-verifier:reject`: present only where the
+  runtime's built-in verifier gives the other answer than the expected outcome. An
+  implementation that verifies with a library of that kind will differ on these
+  cases, and a difference here is a consensus difference.
