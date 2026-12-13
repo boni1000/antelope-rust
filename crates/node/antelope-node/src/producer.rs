@@ -552,6 +552,10 @@ pub struct PendingTrxPool {
     by_id: HashMap<Checksum256, QueuedTrx>,
     recent_included: HashSet<Checksum256>,
     recent_included_order: VecDeque<Checksum256>,
+    /// Time of the last prune of expired transactions. Pruning again at that time finds
+    /// nothing and is skipped: insertion prunes first, at its own time, and only queues a
+    /// transaction that expires later than that.
+    pruned_at_sec: Option<u32>,
 }
 
 impl Default for PendingTrxPool {
@@ -572,6 +576,7 @@ impl PendingTrxPool {
             by_id: HashMap::new(),
             recent_included: HashSet::new(),
             recent_included_order: VecDeque::new(),
+            pruned_at_sec: None,
         }
     }
 
@@ -602,16 +607,23 @@ impl PendingTrxPool {
 
     /// Whether a transaction that is not in the pool would be refused for lack of room: the
     /// pool holds as many transactions as it may, or `packed` does not fit its byte budget.
-    /// Expired transactions are pruned first, as on insertion. A caller that executes a
-    /// transaction before inserting it asks this first, so that it does not execute one the
-    /// pool cannot take.
+    /// A caller that executes a transaction before inserting it asks this first, so that it
+    /// does not execute one the pool cannot take.
+    ///
+    /// Expired transactions are pruned as on insertion, but only when the pool looks full,
+    /// since pruning can only make room.
     pub fn lacks_room_for(&mut self, packed: &PackedTransaction, now_sec: u32) -> bool {
+        let byte_len = Self::queued_byte_len(packed);
+        if !self.is_full_for(byte_len) {
+            return false;
+        }
         self.prune_expired(now_sec);
+        self.is_full_for(byte_len)
+    }
+
+    fn is_full_for(&self, byte_len: usize) -> bool {
         self.by_id.len() >= self.max_transactions
-            || self
-                .total_bytes
-                .saturating_add(Self::queued_byte_len(packed))
-                > self.max_total_bytes
+            || self.total_bytes.saturating_add(byte_len) > self.max_total_bytes
     }
 
     /// Bytes a queued transaction counts for in the pool's byte budget.
@@ -704,6 +716,10 @@ impl PendingTrxPool {
 
     /// Prunes all transactions with `expiration_sec <= now_sec`, returning the removed count.
     pub fn prune_expired(&mut self, now_sec: u32) -> usize {
+        if self.pruned_at_sec == Some(now_sec) {
+            return 0;
+        }
+        self.pruned_at_sec = Some(now_sec);
         let mut removed = 0usize;
         self.by_id.retain(|_, q| {
             if q.expiration_sec <= now_sec {
@@ -3848,6 +3864,23 @@ pub(crate) mod tests {
         assert!(pool.lacks_room_for(&late, 50));
         assert!(!pool.lacks_room_for(&late, 200), "expired ones made room");
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn mempool_skips_only_a_prune_that_can_find_nothing() {
+        let mut pool = PendingTrxPool::new(10, 1024 * 1024);
+        pool.insert(mk_dummy_packed_tx(150, 1), 100).unwrap();
+        assert_eq!(pool.prune_expired(100), 0);
+        assert_eq!(pool.prune_expired(100), 0);
+        // The head went back, and a transaction that expires before the earlier prune time
+        // was queued. A prune at that earlier time must not be skipped.
+        pool.insert(mk_dummy_packed_tx(95, 2), 90).unwrap();
+        assert_eq!(pool.prune_expired(100), 1);
+        assert_eq!(pool.prune_expired(100), 0);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.prune_expired(150), 1);
+        assert!(pool.is_empty());
+        assert_eq!(pool.total_bytes(), 0);
     }
 
     pub(crate) fn build_genesis_state() -> (

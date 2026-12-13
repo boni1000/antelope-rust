@@ -323,9 +323,9 @@ impl Drop for HostSlot {
 /// Each host has a token bucket of writer time. A transaction that is not queued takes the
 /// time it ran out of it; one that is queued, and a duplicate, take nothing. While a host's
 /// bucket is empty its transactions are dropped before signature recovery and execution. A
-/// transaction that is admitted may have its time budget extended for contract compilation
-/// only as far as its host's remaining tokens, so a host cannot spend much more than it has.
-/// The buckets refill at a fixed rate.
+/// transaction that is admitted may not run for longer than its sender has left, contract
+/// compilation included, so a sender cannot overdraw by more than the slack in stopping a
+/// transaction. The buckets refill at a fixed rate.
 ///
 /// The charge is the time spent, not a count, because an honest peer does relay
 /// transactions that fail here: one that depends on a transaction this node has not seen
@@ -334,14 +334,19 @@ impl Drop for HostSlot {
 ///
 /// A sender that keeps changing address would get a full bucket each time, so hosts with no
 /// record also share one node-wide bucket, and are refused while it is empty. A host gets a
-/// record by having transactions queued: the time those ran is its credit, and its unqueued
-/// time is set against that credit before it touches the node-wide bucket. A peer whose
-/// transactions are mostly good is therefore never refused because of what other hosts
-/// send. The time a sender can use for free beyond the node-wide bucket is no more than the
-/// time of the transactions it got queued, and those are billed to an account once a block
-/// includes them. While the node-wide bucket is empty, a host with no record has to wait
-/// for it. Transactions from configured outbound peers and from the HTTP API are not
-/// limited here.
+/// record by delivering transactions that are queued: the time those ran is its credit. Its
+/// unqueued time is set against that credit before it touches the node-wide bucket, and
+/// while that bucket is empty the host is admitted for as much as its credit and no more.
+/// A peer whose transactions are mostly good is therefore not refused because of what
+/// other hosts send.
+///
+/// Credit says that a host delivered useful transactions, not that it paid for them:
+/// relaying other people's transactions first earns it too. So a host's credit is at most
+/// one burst, and unused credit halves every [`CREDIT_HALF_LIFE`], which keeps the credit
+/// that can be held at one time in proportion to what the node queued lately.
+///
+/// While the node-wide bucket is empty, a host with no credit has to wait for it.
+/// Transactions from configured outbound peers and from the HTTP API are not limited here.
 ///
 /// Hosts are keyed as in [`InboundAdmission`], and loopback is exempt unless configured.
 /// The limiter is used from one task and needs no lock.
@@ -354,9 +359,9 @@ pub(crate) struct FailedTrxBudget {
     hosts: HashMap<HostKey, TrxBucket>,
     /// The bucket shared by the hosts that have no credit.
     shared: TrxBucket,
-    /// Per host, the writer time in microseconds of its queued transactions that has not
-    /// been set against its unqueued ones yet. Only hosts with some.
-    credits: HashMap<HostKey, i64>,
+    /// Per host, the writer time of its queued transactions that has neither been set
+    /// against its unqueued ones nor decayed yet. Only hosts with some.
+    credits: HashMap<HostKey, Credit>,
 }
 
 /// The node-wide burst, as a multiple of one host's.
@@ -407,12 +412,37 @@ impl TrxBucket {
     }
 }
 
+/// Time after which a host's unused credit halves.
+const CREDIT_HALF_LIFE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+struct Credit {
+    /// Microseconds of writer time.
+    us: i64,
+    /// Instant up to which the decay has been applied.
+    halved_at: Instant,
+}
+
+impl Credit {
+    fn decay(&mut self, now: Instant) {
+        let half_life = CREDIT_HALF_LIFE.as_secs();
+        let halvings = now.saturating_duration_since(self.halved_at).as_secs() / half_life;
+        if halvings >= 63 {
+            self.us = 0;
+            self.halved_at = now;
+        } else if halvings > 0 {
+            self.us >>= halvings;
+            self.halved_at += Duration::from_secs(halvings * half_life);
+        }
+    }
+}
+
 /// What [`FailedTrxBudget::admit`] decided for one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrxAdmission {
     /// The sender is exempt or the limit is off.
     Unlimited,
-    /// Execute it. Its host has this much writer time left.
+    /// Execute it, for no longer than this: what its sender has left.
     Within(Duration),
     /// Drop it: the host's budget, or the node's, is used up.
     Refused,
@@ -473,13 +503,11 @@ impl FailedTrxBudget {
                 bucket.tokens_us
             }
         };
-        // The node-wide bucket is for senders with no record, whose addresses cost nothing.
-        let left = if self.credits.contains_key(&key) {
-            host_left
-        } else {
-            self.shared.refill(self.total, now);
-            host_left.min(self.shared.tokens_us)
-        };
+        // Hosts with no credit share the node-wide bucket. A host with credit may go beyond
+        // that bucket by its credit, and by no more.
+        let credit = self.credit_left(&key, now);
+        self.shared.refill(self.total, now);
+        let left = host_left.min(self.shared.tokens_us.max(0).saturating_add(credit));
         match u64::try_from(left) {
             Ok(left @ 1..) => TrxAdmission::Within(Duration::from_micros(left)),
             _ => TrxAdmission::Refused,
@@ -489,6 +517,10 @@ impl FailedTrxBudget {
     /// Records `ran`, the chain-writer time of a transaction from `ip` that was queued, as
     /// credit of that host. A host's credit is at most one burst.
     pub(crate) fn credit(&mut self, ip: IpAddr, ran: Duration) {
+        self.credit_at(ip, ran, Instant::now());
+    }
+
+    fn credit_at(&mut self, ip: IpAddr, ran: Duration, now: Instant) {
         let Some(key) = self.key(ip) else {
             return;
         };
@@ -496,16 +528,33 @@ impl FailedTrxBudget {
         if ran_us == 0 {
             return;
         }
-        if !self.credits.contains_key(&key) && self.credits.len() >= MAX_TRACKED_HOSTS {
+        let held = self.credit_left(&key, now);
+        if held == 0 && self.credits.len() >= MAX_TRACKED_HOSTS {
             // Full: the host with the least credit gives way, so that hosts with a long
             // record cannot be pushed out by ones that have barely any.
-            let least = self.credits.iter().min_by_key(|(_, credit)| **credit);
+            let least = self.credits.iter().min_by_key(|(_, credit)| credit.us);
             if let Some((&least, _)) = least {
                 self.credits.remove(&least);
             }
         }
-        let credit = self.credits.entry(key).or_insert(0);
-        *credit = credit.saturating_add(ran_us).min(self.host.burst_us);
+        let credit = self.credits.entry(key).or_insert(Credit {
+            us: 0,
+            halved_at: now,
+        });
+        credit.us = held.saturating_add(ran_us).min(self.host.burst_us);
+    }
+
+    /// The credit a host has at `now`, after decay. Forgets a host whose credit is gone.
+    fn credit_left(&mut self, key: &HostKey, now: Instant) -> i64 {
+        let Some(credit) = self.credits.get_mut(key) else {
+            return 0;
+        };
+        credit.decay(now);
+        let left = credit.us;
+        if left <= 0 {
+            self.credits.remove(key);
+        }
+        left.max(0)
     }
 
     /// A duration in microseconds, rounded up so that any time at all counts.
@@ -528,17 +577,13 @@ impl FailedTrxBudget {
         if spent_us == 0 {
             return;
         }
-        let covered = match self.credits.get_mut(&key) {
-            Some(credit) => {
-                let covered = (*credit).min(spent_us);
-                *credit -= covered;
-                if *credit == 0 {
-                    self.credits.remove(&key);
-                }
-                covered
-            }
-            None => 0,
-        };
+        let held = self.credit_left(&key, now);
+        let covered = held.min(spent_us);
+        if covered == held {
+            self.credits.remove(&key);
+        } else if let Some(credit) = self.credits.get_mut(&key) {
+            credit.us -= covered;
+        }
         if spent_us > covered {
             self.shared.refill(self.total, now);
             self.shared.take(spent_us - covered);
@@ -601,7 +646,7 @@ impl FailedTrxBudget {
 
     #[cfg(test)]
     fn credit_of(&self, ip: IpAddr) -> Duration {
-        let credit = self.credits.get(&HostKey::new(ip)).copied().unwrap_or(0);
+        let credit = self.credits.get(&HostKey::new(ip)).map_or(0, |c| c.us);
         Duration::from_micros(credit as u64)
     }
 }
@@ -1031,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_with_queued_transactions_is_not_held_to_the_node_wide_budget() {
+    fn a_host_with_queued_transactions_goes_beyond_the_node_wide_budget_by_its_credit() {
         // Per host: 100 ms burst. For all hosts without credit: 400 ms.
         let mut b = FailedTrxBudget::new(cfg());
         let t0 = Instant::now();
@@ -1039,10 +1084,12 @@ mod tests {
         let relay = ip("203.0.113.7");
         let newcomer = ip("203.0.113.8");
 
-        // The relay had transactions queued that ran for 30 ms in all.
-        b.credit(relay, 10 * MS);
-        b.credit(relay, 20 * MS);
+        // The relay delivered transactions that were queued and ran for 30 ms in all.
+        b.credit_at(relay, 10 * MS, t0);
+        b.credit_at(relay, 20 * MS, t0);
         assert_eq!(b.credit_of(relay), 30 * MS);
+        // While the node-wide bucket has tokens the relay's own bucket is the bound.
+        assert_eq!(b.admit_at(relay, t0), TrxAdmission::Within(100 * MS));
 
         // Senders on ever-new addresses use up the node-wide budget.
         for i in 0..5 {
@@ -1051,29 +1098,55 @@ mod tests {
         assert_eq!(b.admit_at(newcomer, t0), TrxAdmission::Refused);
         assert_eq!(
             b.admit_at(relay, t0),
-            TrxAdmission::Within(100 * MS),
-            "a host with credit is admitted on its own budget"
+            TrxAdmission::Within(30 * MS),
+            "a host with credit is admitted for as much as its credit, and no more"
         );
 
         // Its unqueued time comes out of its credit first, not out of the node-wide bucket,
         // and always out of its own bucket.
         b.charge_at(relay, 20 * MS, t0);
         assert_eq!(b.credit_of(relay), 10 * MS);
-        assert_eq!(b.admit_at(relay, t0), TrxAdmission::Within(80 * MS));
+        assert_eq!(b.admit_at(relay, t0), TrxAdmission::Within(10 * MS));
         // Beyond its credit it is a host with no record again.
         b.charge_at(relay, 30 * MS, t0);
         assert_eq!(b.credit_of(relay), Duration::ZERO);
         assert_eq!(b.admit_at(relay, t0), TrxAdmission::Refused);
-        // A queued transaction restores it.
-        b.credit(relay, MS);
-        assert_eq!(b.admit_at(relay, t0), TrxAdmission::Within(50 * MS));
+        // The smallest credit admits it for that much: one microsecond buys one.
+        b.credit_at(relay, Duration::from_micros(1), t0);
+        assert_eq!(
+            b.admit_at(relay, t0),
+            TrxAdmission::Within(Duration::from_micros(1))
+        );
 
         // Credit does not lift a host's own budget.
-        b.charge_at(relay, MS, t0);
-        b.credit(relay, 60 * MS);
-        b.charge_at(relay, 49 * MS, t0);
+        b.credit_at(relay, 80 * MS, t0);
+        b.charge_at(relay, 50 * MS, t0);
         assert!(b.credit_of(relay) > Duration::ZERO);
         assert_eq!(b.admit_at(relay, t0), TrxAdmission::Refused);
+    }
+
+    #[test]
+    fn unused_credit_halves_every_minute() {
+        let mut b = FailedTrxBudget::new(cfg());
+        let relay = ip("203.0.113.7");
+        let key = HostKey::new(relay);
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        b.credit_at(relay, 80 * MS, t0);
+        assert_eq!(b.credit_left(&key, t0 + secs(59)), 80_000);
+        assert_eq!(b.credit_left(&key, t0 + secs(60)), 40_000);
+        assert_eq!(b.credit_left(&key, t0 + secs(119)), 40_000);
+        assert_eq!(b.credit_left(&key, t0 + secs(185)), 10_000);
+        // Credit earned later is added to what is left, and decays with it.
+        b.credit_at(relay, 30 * MS, t0 + secs(185));
+        assert_eq!(b.credit_left(&key, t0 + secs(185)), 40_000);
+        assert_eq!(b.credit_left(&key, t0 + secs(240)), 20_000);
+        // A host that stops delivering is in time a host with no record again.
+        assert_eq!(b.credit_left(&key, t0 + secs(240 + 60 * 20)), 0);
+        assert!(b.credits.is_empty());
+        b.credit_at(relay, MS, t0);
+        assert_eq!(b.credit_left(&key, t0 + secs(86_400 * 365)), 0);
+        assert!(b.credits.is_empty());
     }
 
     #[test]
