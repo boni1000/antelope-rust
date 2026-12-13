@@ -94,6 +94,9 @@ pub enum Commands {
     /// Provision a delegated BP peering credential offline.
     #[command(subcommand)]
     BpPeering(antelope_node::bp_peering::cert_cli::BpPeeringCommand),
+    /// Inspect P2P topology gossip and deterministic producer schedule recommendations.
+    #[command(subcommand)]
+    Topology(antelope_node::topology::cli::TopologyCommand),
     /// Build a deterministic Spring v8 Savanna genesis snapshot (`#1`) from a Spring-compatible `genesis.json`.
     InitGenesis(InitGenesisArgs),
     /// Sign or verify Spring v8 snapshots and release artifacts with FIPS 204 ML-DSA-87 manifests.
@@ -2921,6 +2924,7 @@ async fn run_cli() -> Result<()> {
             run_shadow_cmd(args).await
         }
         Some(Commands::BpPeering(cmd)) => cmd.run(),
+        Some(Commands::Topology(cmd)) => cmd.run().await,
         Some(Commands::Keygen(args)) => {
             init_logging();
             run_keygen_cmd(args)
