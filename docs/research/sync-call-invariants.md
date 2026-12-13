@@ -217,12 +217,12 @@ Use cases the design is sized for, in order of value: on-chain quotes and oracle
 
 ## 11. Not yet specified
 
-These are needed before code that depends on them, and are not invariants. Each should be a short appendix reviewed on its own.
+These are needed before code that depends on them, and are not invariants. Each is a short appendix reviewed on its own. All four exist as drafts; none is adopted until it has been reviewed.
 
-- The byte layout of the call-tree digest and how it enters the action digest (Q1).
-- Names and signatures of the two allowance host functions (A8) and the numeric value of the `allow_reentry` flag bit (R2).
-- Default values and hard maxima for calls per transaction and total call bytes (B4, B5), from measurements.
-- The state-history ABI for call traces (D7).
+- The byte layout of the call-tree digest and how it enters the action digest (Q1): [appendix B](sync-call-appendix-b-call-digest.md).
+- Names and signatures of the two allowance host functions (A8) and the numeric value of the `allow_reentry` flag bit (R2): [appendix C](sync-call-appendix-c-host-interface.md).
+- Default values and hard maxima for calls per transaction and total call bytes (B4, B5), from measurements: [appendix D](sync-call-appendix-d-limits.md). Its values for these two limits are provisional until the stage 6 measurements.
+- The state-history ABI for call traces (D7): [appendix E](sync-call-appendix-e-state-history.md). It proposes a separate stream instead of the action-trace variant D7 names, which needs an amendment to D7 before it can be adopted.
 
 A comparison of all published Spring branches (123 heads) found no newer sync-call interface than the commit this document was read from. Spring's feature digest for `SYNC_CALL` is not adopted (D4).
 
