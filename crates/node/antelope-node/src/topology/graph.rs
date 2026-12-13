@@ -26,7 +26,7 @@ fn median<T: Ord + Copy>(mut values: Vec<T>) -> Option<T> {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Evidence {
     Corroborated = 0,
@@ -36,7 +36,7 @@ pub enum Evidence {
     Imputed = 4,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CanonicalEdge {
     pub a: Name,
     pub b: Name,
@@ -60,7 +60,7 @@ impl CanonicalEdge {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeSummary {
     pub producer: Name,
     pub reported_epochs: u8,
@@ -78,7 +78,7 @@ pub struct NodeSummary {
     pub active_peers: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TopologyMap {
     pub chain_id: Checksum256,
     pub epoch_id: u64,
@@ -527,6 +527,11 @@ impl TopologyMap {
         Ok(map)
     }
 
+    /// Recompute the canonical domain-separated `topology_digest` from this map's fields.
+    pub fn compute_digest(&self) -> Result<Checksum256> {
+        self.digest()
+    }
+
     fn digest(&self) -> Result<Checksum256> {
         let mut w = FcWriter::new();
         w.write_raw(b"antelope-topology-map-v1\0");
@@ -571,7 +576,7 @@ impl TopologyMap {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TourMetrics {
     pub total_cost: u64,
     pub total_rtt_ms: u64,
@@ -580,7 +585,7 @@ pub struct TourMetrics {
     pub hops: Vec<CanonicalEdge>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdvisorStatus {
     Disabled,
@@ -595,15 +600,40 @@ pub enum AdvisorStatus {
     Actionable,
 }
 
+impl AdvisorStatus {
+    /// Canonical snake_case status label matching `/v1/monitor/topology`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::InsufficientEvidence => "insufficient_evidence",
+            Self::UnsupportedSchedule => "unsupported_schedule",
+            Self::NoAlternative => "no_alternative",
+            Self::HoldNoGain => "hold_no_gain",
+            Self::HoldHysteresis => "hold_hysteresis",
+            Self::HoldCooldown => "hold_cooldown",
+            Self::RevisedEpoch => "revised_epoch",
+            Self::StaleEpoch => "stale_epoch",
+            Self::Actionable => "actionable",
+        }
+    }
+}
+
+impl std::fmt::Display for AdvisorStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Signed improvements relative to the current ring. A negative value denotes a regression.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TourSavings {
     pub total_cost: i64,
     pub total_rtt_ms: i64,
     pub worst_p95_ms: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleRecommendation {
     pub status: AdvisorStatus,
     pub topology_digest: Checksum256,

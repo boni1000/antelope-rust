@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "description": "Shared cross-node determinism test vector for Antelope Topology Gossip Phase 3: verifies ingestion-order independence, equal-cost Name(u64) tie-breaking across four optimal tours, and deterministic 5-epoch rolling-window link expiry.",
+  "chain_id": "4242424242424242424242424242424242424242424242424242424242424242",
+  "epoch_duration_secs": 120,
+  "block_interval_ms": 200,
+  "cutoff_epoch": 100,
+  "schedule_version": 9,
+  "active_schedule": [
+    {
+      "producer": "bp.alpha",
+      "public_key": "PUB_K1_7S7oY6Jrjzq8txrPmBwUhUmKzpN64835E7ura1HDDAVUsriHtC",
+      "public_key_fc_hex": "00034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+    },
+    {
+      "producer": "bp.delta",
+      "public_key": "PUB_K1_7AdbbXWZoZRp8GZUuS7xG6k8115EyMUkq1CSk4Q6Ncw5swwy8y",
+      "public_key_fc_hex": "00032c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991"
+    },
+    {
+      "producer": "bp.bravo",
+      "public_key": "PUB_R1_8TdumMD2mXnkEUGD6NaJ6oo4NRcDhXUNYes7AzTqVfQiFih4PK",
+      "public_key_fc_hex": "0103d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf3"
+    },
+    {
+      "producer": "bp.echo",
+      "public_key": "PUB_R1_5ZCwu9HXZj6BxX7QUqizshFxk4oYt82fjtmHbqZTpSH3nrwXTr",
+      "public_key_fc_hex": "010257e977f6db7e33c3fe7acf2842ed987009caf56d458682fca447b7d3d762ab34"
+    },
+    {
+      "producer": "bp.charlie",
+      "public_key": "PUB_ED_2btLJAAb1S3x6hZYdVyAePjqtQYi2ZBSRGy4569RZu8h",
+      "public_key_fc_hex": "0417cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce"
+    },
+    {
+      "producer": "bp.foxtrot",
+      "public_key": "PUB_ED_4Yk9HoDSfJv9QcmJbLcXdWVgS7nfvdUqiVcvbSu8VBru",
+      "public_key_fc_hex": "0434b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746"
+    }
+  ],
+  "signed_reports": [
+    {
+      "label": "expired-epoch-95-bp.alpha-to-bp.echo",
+      "verify_now_ms": 11400000,
+      "wire_fc_hex": "04014242424242424242000000a6d568403d5f000000000000001d2500000000000040f3ad000000000009000000bc0200007805000034080000102700000000050069000000010000008036a4403d0500060001000000ffffffffffff0a80000100203fd2027b81186fc97f9f8b9efa0e7cab3dc24d4d8f7c5af818696916d058c29a631eadacca3c994e329bb21bd88e8d72cb023f3c912a04e4179042420dc9dcec"
+    },
+    {
+      "label": "expired-epoch-95-bp.echo-to-bp.alpha",
+      "verify_now_ms": 11400000,
+      "wire_fc_hex": "040142424242424242420000008036a4403d5f000000000000001e2500000000000040f3ad000000000009000000bc020000780500003408000010270000000005006900000001000000a6d568403d0500060001000000ffffffffffff0a80000101201b28070c58b542525cbb769370dd60e276c99e5a4737d02a02b24666fd2dc598365b92674be1871e298deb73369495ee91bfc2e8dc70f03caf1b2d0cf96340b5"
+    },
+    {
+      "label": "epoch-100-bp.alpha",
+      "verify_now_ms": 12000000,
+      "wire_fc_hex": "04014242424242424242000000a6d568403d64000000000000001027000000000000001bb7000000000009000000bc020000780500003408000010270000000005006900000004000000749b7b403d0a000c0001000000ffffffffffff0880008072f19a86403d0a000c0001000000ffffffffffff0880000000264795403d64008c0006000000ffffffffffff08800040a63777ba403d64006e0004000000ffffffffffff08800001001f3915fb6f4d90020e9bc63c067433728c0aba29a4c98586f24611805560f7d4f025f1e63ef39169e40063d46e86fbbdaecf55ffb3ffe16de0805f411b7812abe9"
+    },
+    {
+      "label": "epoch-100-bp.bravo",
+      "verify_now_ms": 12000000,
+      "wire_fc_hex": "04014242424242424242000000749b7b403d64000000000000001127000000000000001bb7000000000009000000bc020000780500003408000010270000000005006900000005000000a6d568403d0a000c0001000000ffffffffffff0880008072f19a86403d0a000c0001000000ffffffffffff0880000000264795403d64006e0004000000ffffffffffff08800000008036a4403d64006e0004000000ffffffffffff08800040a63777ba403d64006e0004000000ffffffffffff08800001011f4a5311945384beeb9803a99a4e1ed8de3de9d30563d50a4b1b0d32830f366f7a4810e38bc4d3318333ec4e5d2ef160aad628ee396080e96d9d4493ea234581e7"
+    },
+    {
+      "label": "epoch-100-bp.charlie",
+      "verify_now_ms": 12000000,
+      "wire_fc_hex": "04014242424242424242008072f19a86403d64000000000000001227000000000000001bb7000000000009000000bc020000780500003408000010270000000005006900000005000000a6d568403d0a000c0001000000ffffffffffff0880000000749b7b403d0a000c0001000000ffffffffffff0880000000264795403d64006e0004000000ffffffffffff08800000008036a4403d64006e0004000000ffffffffffff08800040a63777ba403d64006e0004000000ffffffffffff088000010417cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce9f202521a4caa8a5ea550a34164170e994cf77e8198378aa9ee6b5f19e5e8a591a597e7a99c0043489484c9d2fd1cfa6c4b918a5a7759b81b0cdbdf446dce307"
+    },
+    {
+      "label": "epoch-100-bp.delta",
+      "verify_now_ms": 12000000,
+      "wire_fc_hex": "04014242424242424242000000264795403d64000000000000001327000000000000001bb7000000000009000000bc020000780500003408000010270000000005006900000005000000a6d568403d64008c0006000000ffffffffffff0880000000749b7b403d64006e0004000000ffffffffffff0880008072f19a86403d64006e0004000000ffffffffffff08800000008036a4403d0a000c0001000000ffffffffffff08800040a63777ba403d0a000c0001000000ffffffffffff0880000100203cf359d824fa291efad456b138b27644f8a4b2c1d068938b1c9aaeacd344e61123718f7f8b41dff7c532c8658510d6ebc6a68c5aa561189a6ab8f36f71b200ba"
+    },
+    {
+      "label": "epoch-100-bp.echo",
+      "verify_now_ms": 12000000,
+      "wire_fc_hex": "040142424242424242420000008036a4403d64000000000000001427000000000000001bb7000000000009000000bc020000780500003408000010270000000005006900000004000000749b7b403d64006e0004000000ffffffffffff0880008072f19a86403d64006e0004000000ffffffffffff0880000000264795403d0a000c0001000000ffffffffffff08800040a63777ba403d0a000c0001000000ffffffffffff08800001011f949195547b8e511602399a4204c9bc70171cc5fb703ce04d1ca2195acdeb066c201631f583ff6c2dc91937b3c0f4ecdaf268b4b0ea3339561e8d833a75adca15"
+    },
+    {
+      "label": "epoch-100-bp.foxtrot",
+      "verify_now_ms": 12000000,
+      "wire_fc_hex": "040142424242424242420040a63777ba403d64000000000000001527000000000000001bb7000000000009000000bc020000780500003408000010270000000005006900000005000000a6d568403d64006e0004000000ffffffffffff0880000000749b7b403d64006e0004000000ffffffffffff0880008072f19a86403d64006e0004000000ffffffffffff0880000000264795403d0a000c0001000000ffffffffffff08800000008036a4403d0a000c0001000000ffffffffffff088000010434b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a74688d2c8e658ab574d8e1ddb6769cd758d6d18656d9342517abd9b477fcd1ecb31b8a8aebca1a69e31e4bb051976adbe7ba24c3f3b01c76e7b5511b9922a6ad10f"
+    }
+  ],
+  "expected": {
+    "topology_digest": "a34ddf67e3a2302b938239798380a04dfdc70a7417b091b731334984a57a4542",
+    "candidate_ring": [
+      "bp.alpha",
+      "bp.bravo",
+      "bp.charlie",
+      "bp.delta",
+      "bp.echo",
+      "bp.foxtrot"
+    ],
+    "tied_optimal_rings": [
+      [
+        "bp.alpha",
+        "bp.bravo",
+        "bp.charlie",
+        "bp.delta",
+        "bp.echo",
+        "bp.foxtrot"
+      ],
+      [
+        "bp.alpha",
+        "bp.bravo",
+        "bp.charlie",
+        "bp.echo",
+        "bp.delta",
+        "bp.foxtrot"
+      ],
+      [
+        "bp.alpha",
+        "bp.charlie",
+        "bp.bravo",
+        "bp.delta",
+        "bp.echo",
+        "bp.foxtrot"
+      ],
+      [
+        "bp.alpha",
+        "bp.charlie",
+        "bp.bravo",
+        "bp.echo",
+        "bp.delta",
+        "bp.foxtrot"
+      ]
+    ],
+    "expired_edge": {
+      "a": "bp.alpha",
+      "b": "bp.echo",
+      "status": "imputed",
+      "rtt_p50_ms": 110,
+      "last_observed_epoch": null
+    },
+    "current_total_rtt_ms": 600,
+    "candidate_total_rtt_ms": 240,
+    "current_worst_p95_ms": 140,
+    "candidate_worst_p95_ms": 110,
+    "current_total_cost": 855,
+    "candidate_total_cost": 274
+  }
+}
