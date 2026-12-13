@@ -2392,6 +2392,8 @@ pub struct ZstdSegmentStore {
     fsync_count: AtomicU64,
     #[cfg(test)]
     fail_next_batched_sync: bool,
+    #[cfg(test)]
+    fail_batched_commit_at_index: Option<usize>,
 }
 
 impl Drop for ZstdSegmentStore {
@@ -2527,6 +2529,8 @@ impl ZstdSegmentStore {
             fsync_count: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_batched_sync: false,
+            #[cfg(test)]
+            fail_batched_commit_at_index: None,
             reader: Arc::new(ChunkReader {
                 kind: config.kind,
                 frame_blocks: config.frame_blocks,
@@ -3089,6 +3093,14 @@ impl ZstdSegmentStore {
         self.fail_next_batched_sync = true;
     }
 
+    /// Test-only failpoint that causes the batched chunk loop to fail right before committing
+    /// the chunk at zero-based index `chunk_index` (e.g. `1` = fail on the second chunk of a
+    /// multi-chunk batch after the first chunk was already written to active files).
+    #[cfg(test)]
+    pub fn inject_batched_commit_failure_at(&mut self, chunk_index: usize) {
+        self.fail_batched_commit_at_index = Some(chunk_index);
+    }
+
     fn ensure_not_sync_poisoned(&self) -> Result<(), ZstdSegmentError> {
         if self.sync_poisoned {
             return Err(ZstdSegmentError::Io(io::Error::other(
@@ -3511,15 +3523,27 @@ impl ZstdSegmentStore {
                 ZstdChunkSyncMode::Batched => {
                     // Write every ready chunk in this batch to active data + `.zidx`, then issue
                     // ONE PRR-055 `sync_data()` barrier on both files before trimming `tip.wal`.
-                    // If the sync fails after chunks are written to active files, poison the store
-                    // and fail closed without trimming `tip.wal` so a subsequent retry or shutdown
-                    // can never append duplicate chunks or drop unsynced WAL records.
-                    for &(start, split) in &batch_spans {
-                        let to_seal = self.read_tip_records_range(start..start + split)?;
-                        self.commit_chunk_with_sync(&to_seal, false)?;
-                        flushed += 1;
-                    }
-                    let sync_res: Result<(), ZstdSegmentError> = (|| {
+                    // Once at least one chunk has been committed to active files, any error before
+                    // `tip.wal` is trimmed (mid-batch read/write failure, `sync_data` failure, or
+                    // WAL trim failure) poisons the store and fails closed so a subsequent retry
+                    // or shutdown can never re-append committed chunks or drop unsynced WAL data.
+                    let mut chunks_committed = 0usize;
+                    let batch_res: Result<Vec<StoredRecord>, ZstdSegmentError> = (|| {
+                        for &(start, split) in &batch_spans {
+                            let to_seal = self.read_tip_records_range(start..start + split)?;
+                            #[cfg(test)]
+                            if let Some(fail_idx) = self.fail_batched_commit_at_index
+                                && chunks_committed == fail_idx
+                            {
+                                self.fail_batched_commit_at_index = None;
+                                return Err(ZstdSegmentError::Io(io::Error::other(
+                                    "injected batched chunk commit failure",
+                                )));
+                            }
+                            self.commit_chunk_with_sync(&to_seal, false)?;
+                            chunks_committed += 1;
+                            flushed += 1;
+                        }
                         #[cfg(test)]
                         if self.fail_next_batched_sync {
                             self.fail_next_batched_sync = false;
@@ -3537,14 +3561,22 @@ impl ZstdSegmentStore {
                             self.record_fsync();
                             trace_durability("sync active zidx");
                         }
-                        Ok(())
-                    })();
-                    if let Err(err) = sync_res {
+                        self.read_tip_records_range(cursor..self.tip_entries.len())
+                    })(
+                    );
+                    let leftover = match batch_res {
+                        Ok(leftover) => leftover,
+                        Err(err) => {
+                            if chunks_committed > 0 {
+                                self.sync_poisoned = true;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) = self.rewrite_tip_wal_with_sync(&leftover, 0, 0, true) {
                         self.sync_poisoned = true;
                         return Err(err);
                     }
-                    let leftover = self.read_tip_records_range(cursor..self.tip_entries.len())?;
-                    self.rewrite_tip_wal_with_sync(&leftover, 0, 0, true)?;
                 }
             }
 
@@ -8011,7 +8043,7 @@ mod tests {
         // Reopening reconciles the already-written chunks against the untrimmed `tip.wal`
         // with zero duplicates and zero lost blocks.
         {
-            let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+            let reopened = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
             assert_eq!(reopened.stats().active_chunk_count, 2);
             assert_eq!(reopened.stats().tip_block_count, 2);
             assert_eq!(reopened.last_block_num(), Some(10));
@@ -8019,6 +8051,83 @@ mod tests {
                 assert_eq!(
                     reopened.get_raw_block_by_num(bn).unwrap(),
                     Some(make_block_payload(bn, 0x71))
+                );
+            }
+        }
+
+        // Case 2: Mid-batch commit failure on the SECOND chunk (after chunk #1 was already
+        // committed to active files) MUST also poison the store, keep `tip.wal` untrimmed, and
+        // prevent a subsequent flush/shutdown from re-appending chunk #1.
+        let tmp_mid = TempDir::new().unwrap();
+        {
+            let mut store = ZstdSegmentStore::open(tmp_mid.path(), cfg.clone()).unwrap();
+            for bn in 1..=10u32 {
+                store
+                    .append_block(
+                        bn,
+                        fake_block_id(bn, 0x72),
+                        &make_block_payload(bn, 0x72),
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.stats().active_chunk_count, 0);
+            assert_eq!(store.stats().tip_block_count, 10);
+
+            // Fail right before chunk #2 (index 1), after chunk #1 (blocks 1..=4) is committed.
+            store.inject_batched_commit_failure_at(1);
+            let err = store
+                .flush_irreversible(10)
+                .expect_err("mid-batch chunk #2 failure must propagate");
+            assert!(err.to_string().contains("injected batched chunk commit"));
+
+            // Chunk #1 was written, chunk #2 was not, and `tip.wal` MUST remain untrimmed.
+            assert_eq!(store.stats().active_chunk_count, 1);
+            assert_eq!(store.stats().tip_block_count, 10);
+
+            // Subsequent flush, sync_all (shutdown path), or append MUST fail closed without
+            // duplicating chunk #1 or trimming `tip.wal`.
+            assert!(
+                store
+                    .flush_irreversible(10)
+                    .expect_err("poisoned flush must fail closed")
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert!(
+                store
+                    .sync_all()
+                    .expect_err("poisoned sync_all must fail closed")
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert!(
+                store
+                    .append_block(
+                        11,
+                        fake_block_id(11, 0x72),
+                        &make_block_payload(11, 0x72),
+                        false
+                    )
+                    .expect_err("poisoned append must fail closed")
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert_eq!(store.stats().active_chunk_count, 1);
+            assert_eq!(store.stats().tip_block_count, 10);
+        }
+
+        // Reopening reconciles chunk #1 (blocks 1..=4) against `tip.wal` (blocks 5..=10),
+        // with zero duplicate chunks and zero lost blocks.
+        {
+            let reopened = ZstdSegmentStore::open(tmp_mid.path(), cfg).unwrap();
+            assert_eq!(reopened.stats().active_chunk_count, 1);
+            assert_eq!(reopened.stats().tip_block_count, 6);
+            assert_eq!(reopened.last_block_num(), Some(10));
+            for bn in 1..=10u32 {
+                assert_eq!(
+                    reopened.get_raw_block_by_num(bn).unwrap(),
+                    Some(make_block_payload(bn, 0x72))
                 );
             }
         }
