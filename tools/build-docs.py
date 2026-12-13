@@ -76,7 +76,7 @@ CORE_PAGES: list[DocSpec] = [
     DocSpec("docs/deep-api.md", "deep-api.html", "Deep API & WormDB", "Operations",
             "ADEP v1 binary MVCC LIB bulk scanner, gapless delta streaming, native WormWire v1 push sink, and state commitments."),
     DocSpec("docs/playground.md", "playground.html", "AI Contract Playground", "Operations",
-            "Zero-CDT Rust/WAT smart contract studio, stdio MCP server, live RPC fork, invariant fuzzer, and Mission-Control WebUI."),
+            "Build Rust contracts with the embedded SDK, test multi-action transactions, query indexes and fuzz invariants through MCP."),
     DocSpec("docs/architecture.md", "architecture.html", "Architecture", "Internals",
             "Five-layer crate boundaries, single-writer runtime, MDBX/WAL storage, and Savanna invariants."),
     DocSpec("docs/vm-and-conformance.md", "vm-and-conformance.html", "WASM VM & Conformance", "Internals",
@@ -2792,6 +2792,15 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
     site = repo_root / "tools" / "site"
     shutil.copytree(site / "assets", out_dir / "assets", dirs_exist_ok=True)
     landing = (site / "index.html").read_text(encoding="utf-8")
+    # Use the first dated release, skipping Unreleased and leaving historical
+    # benchmark versions alone. This also works in a shallow Pages checkout.
+    changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+    release = re.search(
+        r"^## \[(\d+\.\d+\.\d+(?:-[\w.-]+)?)\] - \d{4}-\d{2}-\d{2}$", changelog, re.M
+    )
+    if not release:
+        raise ValueError("No dated release found in CHANGELOG.md")
+    landing = landing.replace("{{release_tag}}", "v" + release[1])
     # A Python-only checkout has the static signature examples. Pages builds
     # the optional verifier explicitly and checks the bundle before upload.
     if (site / "assets" / "pq.js").is_file():

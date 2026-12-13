@@ -11,6 +11,13 @@
 - [Tally case](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contracts/assets/tally.json) — Arguments, expected rows and payers, rejection reasons and seeded invariants.
 - [Local runner](https://raw.githubusercontent.com/eosrio/antelope-rust/main/.agents/skills/antelope-contract-testing/scripts/check_contract.py) — Python client for a fresh stdio MCP session. Review alongside the fixture before use.
 
+## Embedded Rust SDK
+
+Read `playground://sdk/rust` on the local MCP server for the API that matches your binary.
+
+- [Token example](https://raw.githubusercontent.com/eosrio/antelope-rust/main/crates/tools/antelope-playground/sdk/examples/token.rs) — Typed balances, supply, RAM payers and transfer notifications.
+- [Lockbox example](https://raw.githubusercontent.com/eosrio/antelope-rust/main/crates/tools/antelope-playground/sdk/examples/lockbox.rs) — Token deposits and time-locked withdrawals.
+
 ## Reference
 
 - [Playground and MCP](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/playground.md) — CLI, tool names and resources. Query tools/list and playground://sdk/rust on the installed server for exact signatures.
