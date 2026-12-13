@@ -875,11 +875,118 @@ impl FeatureSet {
 
     /// Returns `true` iff non-system contracts are allowed to link actions named
     /// `updateauth`/`deleteauth`/`linkauth`/`unlinkauth`/`canceldelay` (Spring's
-    /// `FIX_LINKAUTH_RESTRICTION`, baked in at genesis on `WireSysioV1`).
+    /// `FIX_LINKAUTH_RESTRICTION`, baked in at genesis on `WireSysioV1`:
+    /// `Wire-Network/wire-sysio@6508c9e8` `sysio_contract.cpp:361-417`).
     #[must_use]
     pub fn fix_linkauth_restriction_enabled(&self) -> bool {
         self.profile == ProtocolProfile::WireSysioV1
             || self.is_activated(ProtocolFeature::FixLinkauthRestriction)
+    }
+
+    /// Returns `true` iff delayed/deferred transactions are disallowed (Spring's
+    /// `DISABLE_DEFERRED_TRXS_STAGE_1`, baked in at genesis on `WireSysioV1`:
+    /// `transaction_context.cpp:287,298` enforces `delay_sec == 0` and Wire removes
+    /// `send_deferred`/`cancel_deferred`/`canceldelay`).
+    #[must_use]
+    pub fn disable_deferred_trxs_stage1_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
+    }
+
+    /// Returns `true` iff implicit `onblock` (and deferred generation contexts) use zeroed
+    /// header expiration/TAPoS fields instead of legacy `pending_block_time`/`prev_block_id`
+    /// (Spring's `NO_DUPLICATE_DEFERRED_ID`, baked in at genesis on `WireSysioV1`:
+    /// `controller.cpp:955-959,3502-3515`).
+    #[must_use]
+    pub fn no_duplicate_deferred_id_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::NoDuplicateDeferredId)
+    }
+
+    /// Returns `true` iff transaction resource billing bills only the first authorizer rather
+    /// than every authorizer across all actions (Spring's `ONLY_BILL_FIRST_AUTHORIZER`, baked in
+    /// at genesis on `WireSysioV1`: `transaction_context.cpp:206-219,747-774,804`).
+    #[must_use]
+    pub fn only_bill_first_authorizer_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::OnlyBillFirstAuthorizer)
+    }
+
+    /// Returns `true` iff `act_digest` includes `action_return_value` and chain config parameter
+    /// id `17` (`max_action_return_value_size`) is enabled (Spring's `ACTION_RETURN_VALUE`, baked
+    /// in at genesis on `WireSysioV1`: `apply_context.cpp:131`, `action.hpp:111-114`,
+    /// `chain_config.cpp:50-52`).
+    #[must_use]
+    pub fn action_return_value_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::ActionReturnValue)
+    }
+
+    /// Returns `true` iff post-action `RAM_RESTRICTIONS` are enforced (unprivileged contracts
+    /// cannot increase another account's RAM in notify context or without authorization; baked in
+    /// at genesis on `WireSysioV1`: `apply_context.cpp:191-211`).
+    #[must_use]
+    pub fn ram_restrictions_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::RamRestrictions)
+    }
+
+    /// Returns `true` iff Savanna finality is active (Spring's `SAVANNA` protocol feature,
+    /// baked in from block 1 on `WireSysioV1`: `block_state.cpp:110-140`).
+    #[must_use]
+    pub fn savanna_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1 || self.is_activated(ProtocolFeature::Savanna)
+    }
+
+    /// Returns `true` iff all-self deferred/inline action authorization checks are strictly
+    /// enforced (Spring's `RESTRICT_ACTION_TO_SELF`, baked in at genesis on `WireSysioV1`).
+    #[must_use]
+    pub fn restrict_action_to_self_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::RestrictActionToSelf)
+    }
+
+    /// Returns `true` iff pre-`REPLACE_DEFERRED` legacy RAM-correction bug workarounds are
+    /// disabled (Spring's `REPLACE_DEFERRED`, baked in at genesis on `WireSysioV1`).
+    #[must_use]
+    pub fn replace_deferred_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::ReplaceDeferred)
+    }
+
+    /// Returns `true` iff `<system>::setcode` forwards execution to the system contract's WASM
+    /// `apply()` after the native handler (Spring's `FORWARD_SETCODE`, baked in at genesis on
+    /// `WireSysioV1`: `apply_context.cpp:98-117`, `controller.cpp:1053`).
+    #[must_use]
+    pub fn forward_setcode_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::ForwardSetcode)
+    }
+
+    /// Returns `true` iff `set_proposed_producers*` rejects empty producer schedules (Spring's
+    /// `DISALLOW_EMPTY_PRODUCER_SCHEDULE`, baked in at genesis on `WireSysioV1`:
+    /// `proposer_policy.hpp:58-59`, `webassembly/privileged.cpp:55-59`).
+    #[must_use]
+    pub fn disallow_empty_producer_schedule_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::DisallowEmptyProducerSchedule)
+    }
+
+    /// Returns `true` iff configurable WASM limits (`global_property_object::wasm_configuration`)
+    /// are active (Spring's `CONFIGURABLE_WASM_LIMITS2`, baked in at genesis on `WireSysioV1`:
+    /// `config.hpp:90-100`, `webassembly/runtimes/sys-vm.cpp:87-111`).
+    #[must_use]
+    pub fn configurable_wasm_limits_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::ConfigurableWasmLimits)
+    }
+
+    /// Returns `true` iff `EM` and `ED` public key types are allowed in authority storage
+    /// (native at genesis on `WireSysioV1`: `public_key.hpp:44-52`; opt-in via `em_ed_keys`
+    /// custom feature on Spring forks).
+    #[must_use]
+    pub fn em_ed_keys_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1 || self.has_custom_feature("em_ed_keys")
     }
 
     /// Removes `feature` (and its default digest) from the active set (useful when configuring

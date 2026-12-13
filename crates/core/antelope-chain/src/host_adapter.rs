@@ -10,15 +10,17 @@ use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
 use antelope_host::{CodeHashInfo, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError};
 use antelope_primitives::{
     Action, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, FcDecode,
-    FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority, TimingSpec,
-    Transaction, VarUint32, WireBlsPublicKey, WirePublicKey,
+    FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority,
+    ProtocolProfile, TimingSpec, Transaction, VarUint32, WireBlsPublicKey, WirePublicKey,
 };
 use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::{ActionIteratorCaches, EndIteratorTarget, TableIteratorCache};
-use antelope_state::keys::{Float64Key, Float128Key, Key256};
+use antelope_state::keys::{Float64Key, Float128Key, Key256, encode_permission_key};
+use antelope_state::kv::{KvError, KvIteratorContext};
 use antelope_state::ram::RamDeltaList;
 use antelope_state::state::{ChainState, StackRamDeltas};
+use antelope_state::tables::StorageSlot;
 use antelope_state::types::{self as storage, ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
 #[cfg(test)]
@@ -28,10 +30,12 @@ use crate::authority::{
     check_actions_authorization_for_host_for_system, check_actions_authorization_for_system,
     check_permission_authorization, lookup_minimum_permission_for_system, permission_satisfies,
 };
-use crate::features::{FeatureSet, ProtocolFeature};
+use crate::features::FeatureSet;
+#[cfg(test)]
+use crate::features::ProtocolFeature;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
-    apply_blockchain_parameters_v0, encode_blockchain_parameters_v0,
+    apply_blockchain_parameters_v0, decode_chain_permission_bytes, encode_blockchain_parameters_v0,
     get_chain_permission_without_usage, is_account_privileged, validate_chain_config_v0,
     validate_chain_config_v1,
 };
@@ -213,6 +217,15 @@ impl<B: FinalizedBackend> PermissionLookup for CachedStatePermissionLookup<'_, B
 fn state_err(err: antelope_state::StateError) -> HostError {
     HostError::Database {
         reason: err.to_string(),
+    }
+}
+
+fn kv_err(err: KvError) -> HostError {
+    match err {
+        KvError::ReadOnly { op } => HostError::ReadOnlyViolation { op },
+        other => HostError::Database {
+            reason: other.to_string(),
+        },
     }
 }
 
@@ -629,6 +642,8 @@ pub(crate) struct ExecutionFrame<'a> {
     table_cache: InlineTableCache,
     last_kv_key: Option<KvRowKey>,
     sec_key_cache: InlineSecKeyCache,
+    /// Per-action Wire `sysio` KV iterator context (lazily initialized only on Wire KV calls).
+    wire_kv_ctx: Option<KvIteratorContext>,
 }
 
 impl ExecutionFrame<'_> {
@@ -1053,6 +1068,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 table_cache: InlineTableCache::new(),
                 last_kv_key: None,
                 sec_key_cache: InlineSecKeyCache::new(),
+                wire_kv_ctx: None,
             },
         }
     }
@@ -1234,6 +1250,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 table_cache: InlineTableCache::new(),
                 last_kv_key: None,
                 sec_key_cache: InlineSecKeyCache::new(),
+                wire_kv_ctx: None,
             },
         }
     }
@@ -1280,11 +1297,8 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         if slice.is_empty() {
             return Ok(());
         }
-        let enforce_pre_ram_restrictions = !self.frame.privileged
-            && !self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::RamRestrictions);
+        let enforce_pre_ram_restrictions =
+            !self.frame.privileged && !self.tx.features.ram_restrictions_enabled();
         // Coalesce `add_pending_ram_usage` when both deltas apply to the exact same account
         // (same-sign table create or table erase), while preserving both individual events in
         // `self.frame.ram_deltas`.
@@ -1979,11 +1993,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: format!("send_deferred failed to unpack transaction: {e}"),
             }
         })?;
-        if self
-            .tx
-            .features
-            .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
-        {
+        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
+            return Err(HostError::UnknownIntrinsic {
+                symbol: "send_deferred".to_owned(),
+            });
+        }
+        if self.tx.features.disable_deferred_trxs_stage1_enabled() {
             return Ok(());
         }
         self.require_writable("send_deferred")?;
@@ -1992,11 +2007,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn cancel_deferred(&mut self, sender_id: u128) -> Result<bool, HostError> {
         let _ = self.action_ctx("cancel_deferred")?;
-        if self
-            .tx
-            .features
-            .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
-        {
+        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
+            return Err(HostError::UnknownIntrinsic {
+                symbol: "cancel_deferred".to_owned(),
+            });
+        }
+        if self.tx.features.disable_deferred_trxs_stage1_enabled() {
             return Ok(false);
         }
         self.require_writable("cancel_deferred")?;
@@ -2238,6 +2254,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "global_property_object missing".into(),
             })?;
         let cfg = &gp.configuration;
+        let is_wire = self.tx.features.profile() == ProtocolProfile::WireSysioV1;
+        let wire_kv_limits = if is_wire {
+            Some(self.state.get_wire_kv_limits().map_err(state_err)?)
+        } else {
+            None
+        };
         let mut r = FcReader::new(packed_parameter_ids);
         let ids = Vec::<VarUint32>::fc_decode(&mut r).map_err(|e| HostError::Execution {
             reason: format!("unpack parameter ids: {e}"),
@@ -2250,10 +2272,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         VarUint32(ids.len() as u32)
             .fc_encode(&mut w)
             .map_err(enc_err)?;
-        let mut visited = [false; 18];
+        let max_param_count = if is_wire { 21 } else { 18 };
+        let mut visited = [false; 21];
         for uid in ids {
             let id = uid.0 as usize;
-            if id >= visited.len() {
+            if id >= max_param_count {
                 return Err(HostError::Execution {
                     reason: format!("unknown chain_config parameter id {id}"),
                 });
@@ -2264,12 +2287,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 });
             }
             visited[id] = true;
-            if id == 17
-                && !self
-                    .tx
-                    .features
-                    .is_activated(ProtocolFeature::ActionReturnValue)
-            {
+            if id == 17 && !self.tx.features.action_return_value_enabled() {
                 return Err(HostError::Execution {
                     reason: "config id 17 requires ACTION_RETURN_VALUE protocol feature".into(),
                 });
@@ -2336,6 +2354,21 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     .max_action_return_value_size
                     .fc_encode(&mut w)
                     .map_err(enc_err)?,
+                18 => wire_kv_limits
+                    .expect("wire_kv_limits loaded for wire")
+                    .max_key_size
+                    .fc_encode(&mut w)
+                    .map_err(enc_err)?,
+                19 => wire_kv_limits
+                    .expect("wire_kv_limits loaded for wire")
+                    .max_value_size
+                    .fc_encode(&mut w)
+                    .map_err(enc_err)?,
+                20 => wire_kv_limits
+                    .expect("wire_kv_limits loaded for wire")
+                    .max_secondary_key_size
+                    .fc_encode(&mut w)
+                    .map_err(enc_err)?,
                 _ => unreachable!(),
             }
         }
@@ -2351,15 +2384,23 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
+        let is_wire = self.tx.features.profile() == ProtocolProfile::WireSysioV1;
+        let mut wire_kv_limits = if is_wire {
+            Some(self.state.get_wire_kv_limits().map_err(state_err)?)
+        } else {
+            None
+        };
+        let mut kv_limits_dirty = false;
         let mut r = FcReader::new(packed_parameters);
         let dec_err = |e: antelope_primitives::CodecError| HostError::Execution {
             reason: format!("unpack chain_config parameter: {e}"),
         };
         let count = VarUint32::fc_decode(&mut r).map_err(dec_err)?.0;
-        let mut visited = [false; 18];
+        let max_param_count = if is_wire { 21 } else { 18 };
+        let mut visited = [false; 21];
         for _ in 0..count {
             let id = VarUint32::fc_decode(&mut r).map_err(dec_err)?.0 as usize;
-            if id >= visited.len() {
+            if id >= max_param_count {
                 return Err(HostError::Execution {
                     reason: format!("unknown chain_config parameter id {id}"),
                 });
@@ -2370,12 +2411,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 });
             }
             visited[id] = true;
-            if id == 17
-                && !self
-                    .tx
-                    .features
-                    .is_activated(ProtocolFeature::ActionReturnValue)
-            {
+            if id == 17 && !self.tx.features.action_return_value_enabled() {
                 return Err(HostError::Execution {
                     reason: "config id 17 requires ACTION_RETURN_VALUE protocol feature".into(),
                 });
@@ -2410,6 +2446,23 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 15 => cfg.max_inline_action_depth = u16::fc_decode(&mut r).map_err(dec_err)?,
                 16 => cfg.max_authority_depth = u16::fc_decode(&mut r).map_err(dec_err)?,
                 17 => cfg.max_action_return_value_size = u32::fc_decode(&mut r).map_err(dec_err)?,
+                18 => {
+                    wire_kv_limits.as_mut().expect("wire").max_key_size =
+                        u32::fc_decode(&mut r).map_err(dec_err)?;
+                    kv_limits_dirty = true;
+                }
+                19 => {
+                    wire_kv_limits.as_mut().expect("wire").max_value_size =
+                        u32::fc_decode(&mut r).map_err(dec_err)?;
+                    kv_limits_dirty = true;
+                }
+                20 => {
+                    wire_kv_limits
+                        .as_mut()
+                        .expect("wire")
+                        .max_secondary_key_size = u32::fc_decode(&mut r).map_err(dec_err)?;
+                    kv_limits_dirty = true;
+                }
                 _ => unreachable!(),
             }
         }
@@ -2419,6 +2472,13 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: e.to_string(),
             }
         })?;
+        if kv_limits_dirty && let Some(limits) = wire_kv_limits {
+            limits.validate().map_err(kv_err)?;
+            self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
+            if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
+                ctx.update_limits(limits).map_err(kv_err)?;
+            }
+        }
         self.state.put_global_property(&gp).map_err(state_err)
     }
 
@@ -3641,9 +3701,432 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .add((row.0, row.1, row.2, prev_pk));
         Ok((itr, Some(prev_pk)))
     }
+
+    // =========================================================================
+    // Wire `sysio` v1 State Readers & 22 KV Database Operations
+    // =========================================================================
+
+    fn get_ram_usage(&self, account: Name) -> Result<i64, HostError> {
+        let usage = self
+            .state
+            .get_resource_usage(account.as_u64())
+            .map_err(state_err)?
+            .ok_or_else(|| HostError::Execution {
+                reason: format!("resource usage for account {account} not found"),
+            })?;
+        i64::try_from(usage.ram_usage).map_err(|_| HostError::Execution {
+            reason: format!("ram_usage overflow for account {account}"),
+        })
+    }
+
+    fn get_permission_lower_bound(
+        &self,
+        account: Name,
+        permission: Name,
+        buf: &mut [u8],
+    ) -> Result<i32, HostError> {
+        let seek = encode_permission_key(account.as_u64(), permission.as_u64());
+        let owner_prefix = account.as_u64().to_be_bytes();
+        let packed_opt: Option<Result<Vec<u8>, HostError>> = self
+            .state
+            .with_lower_bound_slot(StorageSlot::Permission, &seek, |k, v| {
+                if k.len() != 16 || k[..8] != owner_prefix {
+                    return Ok(None);
+                }
+                let row = match decode_chain_permission_bytes(v) {
+                    Ok(row) => row,
+                    Err(e) => {
+                        return Ok(Some(Err(HostError::Execution {
+                            reason: e.to_string(),
+                        })));
+                    }
+                };
+                if row.owner != account.as_u64() {
+                    return Ok(None);
+                }
+                let mut w = FcWriter::new();
+                let enc_err = |e: antelope_primitives::CodecError| HostError::Execution {
+                    reason: format!("pack permission_lower_bound: {e}"),
+                };
+                if let Err(e) = Name::from_raw(row.name)
+                    .fc_encode(&mut w)
+                    .and_then(|()| Name::from_raw(row.parent).fc_encode(&mut w))
+                    .and_then(|()| row.last_updated.fc_encode(&mut w))
+                    .and_then(|()| row.auth.fc_encode(&mut w))
+                {
+                    return Ok(Some(Err(enc_err(e))));
+                }
+                Ok(Some(Ok(w.into_bytes())))
+            })
+            .map_err(state_err)?
+            .flatten();
+
+        let Some(packed_res) = packed_opt else {
+            return Ok(-1);
+        };
+        let packed = packed_res?;
+        let copy_len = buf.len().min(packed.len());
+        if copy_len > 0 {
+            buf[..copy_len].copy_from_slice(&packed[..copy_len]);
+        }
+        i32::try_from(packed.len()).map_err(|_| HostError::Execution {
+            reason: "serialized permission exceeds i32::MAX".to_owned(),
+        })
+    }
+
+    fn kv_set(
+        &mut self,
+        table_id: u32,
+        payer: Name,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<i64, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let res = {
+            let ctx = self
+                .frame
+                .wire_kv_ctx
+                .as_mut()
+                .expect("wire_kv_ctx initialized");
+            ctx.kv_set(self.state, table_id, payer.as_u64(), key, value)
+                .map_err(kv_err)?
+        };
+        self.record_stack_ram_deltas(res.ram_deltas)?;
+        Ok(res.ram_return_delta)
+    }
+
+    fn kv_get(
+        &self,
+        table_id: u32,
+        code: Name,
+        key: &[u8],
+        out: &mut [u8],
+    ) -> Result<i32, HostError> {
+        if let Some(ctx) = self.frame.wire_kv_ctx.as_ref() {
+            ctx.kv_get(self.state, table_id, code.as_u64(), key, out)
+                .map_err(kv_err)
+        } else {
+            let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
+            let ctx =
+                KvIteratorContext::new(self.frame.receiver.as_u64(), self.frame.read_only, limits)
+                    .map_err(kv_err)?;
+            ctx.kv_get(self.state, table_id, code.as_u64(), key, out)
+                .map_err(kv_err)
+        }
+    }
+
+    fn kv_erase(&mut self, table_id: u32, key: &[u8]) -> Result<i64, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let res = {
+            let ctx = self
+                .frame
+                .wire_kv_ctx
+                .as_mut()
+                .expect("wire_kv_ctx initialized");
+            ctx.kv_erase(self.state, table_id, key).map_err(kv_err)?
+        };
+        self.record_stack_ram_deltas(res.ram_deltas)?;
+        Ok(res.ram_return_delta)
+    }
+
+    fn kv_contains(&self, table_id: u32, code: Name, key: &[u8]) -> Result<i32, HostError> {
+        if let Some(ctx) = self.frame.wire_kv_ctx.as_ref() {
+            ctx.kv_contains(self.state, table_id, code.as_u64(), key)
+                .map_err(kv_err)
+        } else {
+            let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
+            let ctx =
+                KvIteratorContext::new(self.frame.receiver.as_u64(), self.frame.read_only, limits)
+                    .map_err(kv_err)?;
+            ctx.kv_contains(self.state, table_id, code.as_u64(), key)
+                .map_err(kv_err)
+        }
+    }
+
+    fn kv_it_create(&mut self, table_id: u32, code: Name, prefix: &[u8]) -> Result<u32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_it_create(self.state, table_id, code.as_u64(), prefix)
+            .map_err(kv_err)
+    }
+
+    fn kv_it_destroy(&mut self, handle: u32) -> Result<(), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_it_destroy(handle).map_err(kv_err)
+    }
+
+    fn kv_it_status(&mut self, handle: u32) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_ref()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_it_status(handle).map(|s| s.as_i32()).map_err(kv_err)
+    }
+
+    fn kv_it_next(&mut self, handle: u32) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_it_next(self.state, handle)
+            .map(|s| s.as_i32())
+            .map_err(kv_err)
+    }
+
+    fn kv_it_prev(&mut self, handle: u32) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_it_prev(self.state, handle)
+            .map(|s| s.as_i32())
+            .map_err(kv_err)
+    }
+
+    fn kv_it_lower_bound(&mut self, handle: u32, key: &[u8]) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_it_lower_bound(self.state, handle, key)
+            .map(|s| s.as_i32())
+            .map_err(kv_err)
+    }
+
+    fn kv_it_key(
+        &mut self,
+        handle: u32,
+        offset: u32,
+        dest: &mut [u8],
+    ) -> Result<(i32, u32), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        let res = ctx
+            .kv_it_key(self.state, handle, offset, dest)
+            .map_err(kv_err)?;
+        Ok((res.status.as_i32(), res.actual_size))
+    }
+
+    fn kv_it_value(
+        &mut self,
+        handle: u32,
+        offset: u32,
+        dest: &mut [u8],
+    ) -> Result<(i32, u32), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        let res = ctx
+            .kv_it_value(self.state, handle, offset, dest)
+            .map_err(kv_err)?;
+        Ok((res.status.as_i32(), res.actual_size))
+    }
+
+    fn kv_idx_store(
+        &mut self,
+        payer: Name,
+        table_id: u32,
+        pri_key: &[u8],
+        sec_key: &[u8],
+    ) -> Result<(), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let deltas = {
+            let ctx = self
+                .frame
+                .wire_kv_ctx
+                .as_mut()
+                .expect("wire_kv_ctx initialized");
+            ctx.kv_idx_store(self.state, payer.as_u64(), table_id, pri_key, sec_key)
+                .map_err(kv_err)?
+        };
+        self.record_stack_ram_deltas(deltas)
+    }
+
+    fn kv_idx_remove(
+        &mut self,
+        table_id: u32,
+        pri_key: &[u8],
+        sec_key: &[u8],
+    ) -> Result<(), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let deltas = {
+            let ctx = self
+                .frame
+                .wire_kv_ctx
+                .as_mut()
+                .expect("wire_kv_ctx initialized");
+            ctx.kv_idx_remove(self.state, table_id, pri_key, sec_key)
+                .map_err(kv_err)?
+        };
+        self.record_stack_ram_deltas(deltas)
+    }
+
+    fn kv_idx_update(
+        &mut self,
+        payer: Name,
+        table_id: u32,
+        pri_key: &[u8],
+        old_sec_key: &[u8],
+        new_sec_key: &[u8],
+    ) -> Result<(), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let deltas = {
+            let ctx = self
+                .frame
+                .wire_kv_ctx
+                .as_mut()
+                .expect("wire_kv_ctx initialized");
+            ctx.kv_idx_update(
+                self.state,
+                payer.as_u64(),
+                table_id,
+                pri_key,
+                old_sec_key,
+                new_sec_key,
+            )
+            .map_err(kv_err)?
+        };
+        self.record_stack_ram_deltas(deltas)
+    }
+
+    fn kv_idx_find_secondary(
+        &mut self,
+        code: Name,
+        table_id: u32,
+        sec_key: &[u8],
+    ) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_idx_find_secondary(self.state, code.as_u64(), table_id, sec_key)
+            .map_err(kv_err)
+    }
+
+    fn kv_idx_lower_bound(
+        &mut self,
+        code: Name,
+        table_id: u32,
+        sec_key: &[u8],
+    ) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_idx_lower_bound(self.state, code.as_u64(), table_id, sec_key)
+            .map_err(kv_err)
+    }
+
+    fn kv_idx_next(&mut self, handle: u32) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_idx_next(self.state, handle)
+            .map(|s| s.as_i32())
+            .map_err(kv_err)
+    }
+
+    fn kv_idx_prev(&mut self, handle: u32) -> Result<i32, HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_idx_prev(self.state, handle)
+            .map(|s| s.as_i32())
+            .map_err(kv_err)
+    }
+
+    fn kv_idx_key(
+        &mut self,
+        handle: u32,
+        offset: u32,
+        dest: &mut [u8],
+    ) -> Result<(i32, u32), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        let res = ctx
+            .kv_idx_key(self.state, handle, offset, dest)
+            .map_err(kv_err)?;
+        Ok((res.status.as_i32(), res.actual_size))
+    }
+
+    fn kv_idx_primary_key(
+        &mut self,
+        handle: u32,
+        offset: u32,
+        dest: &mut [u8],
+    ) -> Result<(i32, u32), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        let res = ctx
+            .kv_idx_primary_key(self.state, handle, offset, dest)
+            .map_err(kv_err)?;
+        Ok((res.status.as_i32(), res.actual_size))
+    }
+
+    fn kv_idx_destroy(&mut self, handle: u32) -> Result<(), HostError> {
+        self.ensure_wire_kv_ctx()?;
+        let ctx = self
+            .frame
+            .wire_kv_ctx
+            .as_mut()
+            .expect("wire_kv_ctx initialized");
+        ctx.kv_idx_destroy(handle).map_err(kv_err)
+    }
 }
 
 impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
+    fn ensure_wire_kv_ctx(&mut self) -> Result<(), HostError> {
+        if self.frame.wire_kv_ctx.is_none() {
+            let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
+            let ctx =
+                KvIteratorContext::new(self.frame.receiver.as_u64(), self.frame.read_only, limits)
+                    .map_err(kv_err)?;
+            self.frame.wire_kv_ctx = Some(ctx);
+        }
+        Ok(())
+    }
     #[inline]
     fn resolve_secondary_key(
         &mut self,
@@ -3720,11 +4203,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
 
         let is_savanna = self.tx.legacy_producer_proposals.is_none();
         if producers.is_empty() {
-            if self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::DisallowEmptyProducerSchedule)
-            {
+            if self.tx.features.disallow_empty_producer_schedule_enabled() {
                 return Err(HostError::Execution {
                     reason: "producer schedule cannot be empty".into(),
                 });

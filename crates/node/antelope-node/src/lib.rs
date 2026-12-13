@@ -54,5 +54,6 @@ pub mod tail_recovery;
 pub mod topology;
 pub mod trx_time_limits;
 mod vote_processor;
+pub mod wire_snapshot_import;
 pub mod wormwire;
 pub mod zstd_segment;

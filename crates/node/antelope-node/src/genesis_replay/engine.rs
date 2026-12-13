@@ -129,7 +129,7 @@ impl Engine {
                         ship_trace_extras: out.ship_trace_extras,
                         no_dup_deferred_id_active: controller
                             .features()
-                            .is_activated(antelope_chain::ProtocolFeature::NoDuplicateDeferredId),
+                            .no_duplicate_deferred_id_enabled(),
                     },
                     deltas: emit_deltas.then_some(out.ship_deltas),
                     finality_data: Some(out.finality_data),

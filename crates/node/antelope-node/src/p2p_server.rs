@@ -1755,6 +1755,9 @@ pub struct P2pServerStats {
     /// Inbound connections refused at accept time because their host was recently closed for
     /// misbehavior.
     pub inbound_refused_cooldown: u64,
+    /// Private handshakes refused because the budget for handshakes that have not
+    /// authenticated yet was used up, by their host or by all hosts together.
+    pub bp_preauth_refused: u64,
     /// Gossiped transactions from inbound peers dropped without being executed because their
     /// host, or the hosts with no queued transaction together, had used up the budget for
     /// transactions that are not queued.
@@ -2088,6 +2091,10 @@ pub struct PeerRegistry {
     unauthenticated_frames_rejected: AtomicU64,
     inbound_refused_host_limit: AtomicU64,
     inbound_refused_cooldown: AtomicU64,
+    bp_preauth_refused: AtomicU64,
+    /// Shared by every listener and the outbound sessions: any of them can learn that a
+    /// host authenticated.
+    bp_known_hosts: Arc<bp::KnownHosts>,
     inbound_trx_dropped_failure_budget: AtomicU64,
     inbound_block_decodes: AtomicU64,
     peer_blocks_duplicate_skipped: AtomicU64,
@@ -2191,6 +2198,8 @@ impl PeerRegistry {
             unauthenticated_frames_rejected: AtomicU64::new(0),
             inbound_refused_host_limit: AtomicU64::new(0),
             inbound_refused_cooldown: AtomicU64::new(0),
+            bp_preauth_refused: AtomicU64::new(0),
+            bp_known_hosts: Arc::default(),
             inbound_trx_dropped_failure_budget: AtomicU64::new(0),
             inbound_block_decodes: AtomicU64::new(0),
             peer_blocks_duplicate_skipped: AtomicU64::new(0),
@@ -2245,6 +2254,16 @@ impl PeerRegistry {
         Arc::clone(&self.inbound_budget().block_decodes)
             .try_acquire_many_owned(MAX_CONCURRENT_BLOCK_DECODES as u32)
             .expect("all decode slots free")
+    }
+
+    /// The hosts that completed BP authentication with this node.
+    pub(crate) fn bp_known_hosts(&self) -> &Arc<bp::KnownHosts> {
+        &self.bp_known_hosts
+    }
+
+    /// Counts one private handshake refused by a listener's [`bp::PreauthBudget`].
+    pub(crate) fn record_bp_preauth_refused(&self) {
+        self.bp_preauth_refused.fetch_add(1, Ordering::Relaxed);
     }
 
     fn install_inbound_budget(&self, budget: InboundBudget) -> Arc<InboundBudget> {
@@ -2679,6 +2698,7 @@ impl PeerRegistry {
                 .load(Ordering::Relaxed),
             inbound_refused_host_limit: self.inbound_refused_host_limit.load(Ordering::Relaxed),
             inbound_refused_cooldown: self.inbound_refused_cooldown.load(Ordering::Relaxed),
+            bp_preauth_refused: self.bp_preauth_refused.load(Ordering::Relaxed),
             inbound_trx_dropped_failure_budget: self
                 .inbound_trx_dropped_failure_budget
                 .load(Ordering::Relaxed),
@@ -3273,7 +3293,10 @@ impl P2pServer {
                 config.bp_auth_mode != BpMode::Off,
             );
         }
-        let preauth = Arc::new(bp::PreauthBudget::default());
+        // One budget per listener. Only the record of authenticated hosts is the node's.
+        let preauth = Arc::new(bp::PreauthBudget::new(Arc::clone(
+            registry.bp_known_hosts(),
+        )));
         let admission = crate::p2p_admission::InboundAdmission::new(config.inbound_admission);
         let max_frame_bytes = config.max_frame_bytes;
 
@@ -3315,7 +3338,8 @@ impl P2pServer {
                         let established_slots = Arc::clone(&peer_slots);
                         let preauth = Arc::clone(&preauth);
                         let (preauth_slot, permit) = if config.bp_auth_mode == BpMode::Required {
-                            let Some(slot) = preauth.admit(peer_addr.ip().to_canonical()) else {
+                            let Some(slot) = preauth.admit(peer_addr.ip()) else {
+                                registry_clone.record_bp_preauth_refused();
                                 continue;
                             };
                             (Some(slot), None)
@@ -5325,8 +5349,9 @@ async fn handle_peer_connection(
 
                     if config.bp_auth_mode != BpMode::Off {
                         if bp::supports(&hs) && preauth_slot.is_none() {
-                            preauth_slot = preauth.admit(peer_addr.ip().to_canonical());
+                            preauth_slot = preauth.admit(peer_addr.ip());
                             if preauth_slot.is_none() {
+                                registry.record_bp_preauth_refused();
                                 break;
                             }
                         }
@@ -5357,7 +5382,14 @@ async fn handle_peer_connection(
                             auth.await
                         };
                         match result {
-                            Ok(ordinary) => prefetched = ordinary,
+                            Ok(ordinary) => {
+                                // Set only by a verified proof; a `prefer` session that fell
+                                // back to an ordinary one has none.
+                                if bp_link.producer().is_some() {
+                                    preauth.mark_authenticated(peer_addr.ip());
+                                }
+                                prefetched = ordinary;
+                            }
                             Err(err) => {
                                 // The pre-authentication permit is kept until this task ends,
                                 // so the connection stays counted while it is torn down.

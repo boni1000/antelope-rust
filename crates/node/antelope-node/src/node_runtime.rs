@@ -41,8 +41,8 @@ use antelope_chain::{
     CurrencyStatsBudgetedResult, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome,
     ExecutionTier, HeadState, PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool,
     ProduceBlockRequest, ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult,
-    ProtocolFeature, QueryBudget, RawCodeAndAbi, SavannaChainController, ShipBlockDeltas,
-    ShipTraceExtras, SpeculativeTrxOptions, TableRowsRawResult, TableRowsRequest, TransactionTrace,
+    QueryBudget, RawCodeAndAbi, SavannaChainController, ShipBlockDeltas, ShipTraceExtras,
+    SpeculativeTrxOptions, TableRowsRawResult, TableRowsRequest, TransactionTrace,
     speculative_advance_header_state,
 };
 use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
@@ -58,7 +58,7 @@ use antelope_primitives::{
 #[cfg(test)]
 use antelope_state::DurabilityMode;
 use antelope_state::{
-    BlockWriteSet, ChainState, FinalizedBackend, MdbxBackend, MemBackend, RedbBackend,
+    BlockWriteSet, ChainState, FinalizedBackend, MdbxBackend, MdbxOptions, MemBackend, RedbBackend,
     ReversibleLimits, RollingSha256CommitmentHook, SnapshotInput, StateCommitmentHook, StateError,
     StateStore, get_finalized_account_abi,
 };
@@ -151,7 +151,7 @@ use crate::producer::{
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
-    query_activated_protocol_features, query_consensus_parameters,
+    query_activated_protocol_features_for_profile, query_consensus_parameters_for_profile,
     query_finalizer_info_from_bootstrap, query_finalizer_info_from_state,
     query_producer_schedule_from_bootstrap, query_producer_schedule_from_state,
     query_table_by_scope,
@@ -3764,7 +3764,10 @@ impl ChainApiService for RuntimeChainApiService {
 
     fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
         if let Some(view) = &self.read_view {
-            return self.in_view(view, |scope, _| query_consensus_parameters(scope.state));
+            let profile = view.protocol_profile();
+            return self.in_view(view, |scope, _| {
+                query_consensus_parameters_for_profile(scope.state, profile)
+            });
         }
         self.call_api(|reply| WriterApiJob::GetConsensusParameters { reply })?
     }
@@ -3774,8 +3777,9 @@ impl ChainApiService for RuntimeChainApiService {
         req: &ActivatedProtocolFeaturesRequest,
     ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
         if let Some(view) = &self.read_view {
+            let profile = view.protocol_profile();
             return self.in_view(view, |scope, _| {
-                query_activated_protocol_features(scope.state, req)
+                query_activated_protocol_features_for_profile(scope.state, req, profile)
             });
         }
         self.call_api(|reply| WriterApiJob::GetActivatedProtocolFeatures { req: *req, reply })?
@@ -5563,9 +5567,19 @@ fn open_and_probe_state_with_limits(
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
+            let mdbx_options = match config.spec.extensions.profile {
+                antelope_primitives::ProtocolProfile::WireSysioV1 => {
+                    MdbxOptions::for_wire_profile()
+                }
+                antelope_primitives::ProtocolProfile::Spring => MdbxOptions::default(),
+            };
             let backend = Arc::new(
-                MdbxBackend::open_or_create(&path, durability.state_mdbx_durability())
-                    .with_context(|| format!("failed opening mdbx state at {}", path.display()))?,
+                MdbxBackend::open_or_create_with_options(
+                    &path,
+                    durability.state_mdbx_durability(),
+                    mdbx_options,
+                )
+                .with_context(|| format!("failed opening mdbx state at {}", path.display()))?,
             );
             let shared_backend: Arc<dyn FinalizedBackend> =
                 Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
@@ -6989,7 +7003,8 @@ impl NodeRuntime {
                         config.spec.timing,
                         headers,
                     )
-                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
+                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?
+                    .with_protocol_profile(config.spec.extensions.profile);
                     telemetry.attach_read_view_metrics(view.metrics());
                     Some(Arc::new(view))
                 }
@@ -11407,12 +11422,18 @@ fn run_api_job<B: FinalizedBackend>(
             let _ = reply.send(Ok(Ok(query_finalizer_info_from_bootstrap(&boot))));
         }
         WriterApiJob::GetConsensusParameters { reply } => {
-            let _ = reply.send(Ok(query_consensus_parameters(ctx.ctrl.state())));
+            let profile = ctx.ctrl.spec().extensions.profile;
+            let _ = reply.send(Ok(query_consensus_parameters_for_profile(
+                ctx.ctrl.state(),
+                profile,
+            )));
         }
         WriterApiJob::GetActivatedProtocolFeatures { req, reply } => {
-            let _ = reply.send(Ok(query_activated_protocol_features(
+            let profile = ctx.ctrl.spec().extensions.profile;
+            let _ = reply.send(Ok(query_activated_protocol_features_for_profile(
                 ctx.ctrl.state(),
                 &req,
+                profile,
             )));
         }
         WriterApiJob::GetCurrencyBalance {
@@ -12604,10 +12625,7 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
                 .timing
                 .slot_to_timestamp_us(header_timestamp)
                 .unwrap_or_default(),
-            no_dup_deferred_id_active: ctx
-                .ctrl
-                .features()
-                .is_activated(ProtocolFeature::NoDuplicateDeferredId),
+            no_dup_deferred_id_active: ctx.ctrl.features().no_duplicate_deferred_id_enabled(),
             onblock_trace: payload.onblock_trace,
             onblock_trace_extras: payload.onblock_trace_extras,
             transaction_traces: payload.transaction_traces,
@@ -16226,6 +16244,11 @@ async fn run_outbound_p2p_session(
         }
     };
     rx_half.set_frame_limit(max_frame_bytes);
+    // A producer verified on a connection this node dialed is as good a reason to keep a
+    // pending slot for its host as one verified on the listener. The address stays in memory.
+    if let Some(ip) = peer_ip.filter(|_| bp_link.producer().is_some()) {
+        peer_registry.bp_known_hosts().mark_authenticated(ip);
+    }
     let mesh_suppresses_tx =
         bp_link.blocks_only() || (dynamic_producer.is_some() && suppress_tx_gossip);
     let suppress_outbound_tx = suppress_outbound_tx || mesh_suppresses_tx;
@@ -27805,6 +27828,97 @@ mod local_vote_gossip_stop_tests {
                 .unwrap_or_else(|err| panic!("cycle {cycle}: reopen block log: {err:?}"));
             drop(log);
         }
+    }
+
+    #[test]
+    fn wire_profile_open_chain_state_uses_16kib_mdbx_pages_and_rejects_4kib_db() {
+        let tmp = TempDir::new().expect("temp dir");
+        let chain_id = Checksum256([0x42; 32]);
+        let wire_spec = ChainSpec::from_toml_str(&format!(
+            r#"
+[network]
+name = "wire-test"
+chain_id = "{chain_id}"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 1735689600000
+blocks_per_round = 12
+
+[identity]
+system_account = "sysio"
+system_account_prefix = "sysio."
+default_key_prefix = "SYS"
+
+[extensions]
+profile = "wire_sysio_v1"
+key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]
+"#
+        ))
+        .expect("valid wire spec");
+
+        // 1. Fresh Wire-profile startup creates a 16 KiB MDBX database (`R1`).
+        let wire_dir = tmp.path().join("wire-fresh");
+        let mut wire_cfg = test_config(wire_dir.clone(), ReplayBackendKind::Mdbx);
+        wire_cfg.chain_id = chain_id;
+        wire_cfg.spec = wire_spec.clone();
+        let (opened, _decision) = open_and_probe_state_with_limits(
+            &wire_cfg,
+            ReversibleLimits::default(),
+            NodeDurabilityConfig::default(),
+        )
+        .expect("open fresh wire MDBX");
+        drop(opened);
+
+        let wire_db = MdbxBackend::open_or_create_with_options(
+            wire_dir.join("state-mdbx"),
+            DurabilityMode::NoMetaSync,
+            MdbxOptions::for_wire_profile(),
+        )
+        .expect("reopen wire MDBX");
+        assert_eq!(
+            wire_db.page_size().expect("page size") as usize,
+            antelope_state::WIRE_MDBX_PAGE_SIZE_BYTES
+        );
+        assert!(
+            wire_db.max_key_size().expect("max key size")
+                >= antelope_state::WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES
+        );
+        drop(wire_db);
+
+        // 2. Wire-profile startup MUST reject an existing 4 KiB MDBX database (`R2`).
+        let small_dir = tmp.path().join("wire-4kib");
+        let small_mdbx_path = small_dir.join("state-mdbx");
+        {
+            let opts_4k = MdbxOptions {
+                page_size: Some(4096),
+                min_max_key_size_bytes: None,
+                ..MdbxOptions::default()
+            };
+            let db_4k = MdbxBackend::open_or_create_with_options(
+                &small_mdbx_path,
+                DurabilityMode::NoMetaSync,
+                opts_4k,
+            )
+            .expect("create 4 KiB MDBX");
+            assert_eq!(db_4k.page_size().expect("4k page size"), 4096);
+        }
+        let mut bad_cfg = test_config(small_dir, ReplayBackendKind::Mdbx);
+        bad_cfg.chain_id = chain_id;
+        bad_cfg.spec = wire_spec;
+        let err = match open_and_probe_state_with_limits(
+            &bad_cfg,
+            ReversibleLimits::default(),
+            NodeDurabilityConfig::default(),
+        ) {
+            Ok(_) => panic!("Wire-profile open_and_probe_state_with_limits must reject 4 KiB MDBX"),
+            Err(err) => err,
+        };
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("max_key_size") && err_msg.contains("3084"),
+            "unexpected 4 KiB rejection error: {err_msg}"
+        );
     }
 }
 

@@ -862,7 +862,8 @@ mod sysio_full_authorization_suite {
         };
 
         // --- Wire profile (`sysio.code`) ---
-        // 1a. Inline & deferred send succeed when `vault@active` trusts `caller@sysio.code`.
+        // 1a. Inline send succeeds when `vault@active` trusts `caller@sysio.code`;
+        //     `send_deferred` is removed at Wire genesis and fails closed even with valid auth.
         let mut state_sysio = make_state(wire_sys.code_permission);
         {
             let mut backend = ApplyHostBackend::new(
@@ -873,14 +874,17 @@ mod sysio_full_authorization_suite {
             backend
                 .send_inline(&inline_bytes)
                 .expect("Wire send_inline must authorize via caller@sysio.code");
-            backend
-                .send_deferred(1, n("caller"), &deferred_bytes, false)
-                .expect("Wire send_deferred must authorize via caller@sysio.code");
+            assert!(
+                backend
+                    .send_deferred(1, n("caller"), &deferred_bytes, false)
+                    .is_err(),
+                "Wire send_deferred must be rejected (deferred transactions removed at Wire genesis)"
+            );
             let out = backend.into_outputs();
             assert_eq!(out.inline_actions.len(), 1);
         }
 
-        // 1b. Inline & deferred send REJECT under Wire when `vault@active` only trusts `caller@eosio.code`.
+        // 1b. Inline send REJECTS under Wire when `vault@active` only trusts `caller@eosio.code`.
         let mut state_wrong = make_state(spring_sys.code_permission);
         {
             let mut backend = ApplyHostBackend::new(
@@ -897,6 +901,34 @@ mod sysio_full_authorization_suite {
                     .send_deferred(2, n("caller"), &deferred_bytes, false)
                     .is_err(),
                 "Wire send_deferred must NOT accept caller@eosio.code"
+            );
+        }
+
+        // 1c. Deferred authorization path itself honors `system_accounts.code_permission`
+        //     when deferred transactions are enabled on a non-Wire feature set.
+        let mut state_deferred_sysio = make_state(wire_sys.code_permission);
+        {
+            let mut backend = ApplyHostBackend::new(
+                &mut state_deferred_sysio,
+                base_params(&spring_features, &outer_act, &outer_trx, n("caller")),
+            )
+            .with_system_accounts(wire_sys);
+            backend
+                .send_deferred(1, n("caller"), &deferred_bytes, false)
+                .expect("deferred send with wire_sys must authorize via caller@sysio.code");
+        }
+        let mut state_deferred_wrong = make_state(spring_sys.code_permission);
+        {
+            let mut backend = ApplyHostBackend::new(
+                &mut state_deferred_wrong,
+                base_params(&spring_features, &outer_act, &outer_trx, n("caller")),
+            )
+            .with_system_accounts(wire_sys);
+            assert!(
+                backend
+                    .send_deferred(2, n("caller"), &deferred_bytes, false)
+                    .is_err(),
+                "deferred send with wire_sys must NOT accept caller@eosio.code"
             );
         }
 
