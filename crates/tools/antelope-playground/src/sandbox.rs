@@ -52,16 +52,39 @@ const GENESIS_BLOCK_NUM: u32 = 100;
 /// Default initial RAM quota in bytes allocated to pre-funded test accounts (10 MiB).
 pub const DEFAULT_ACCOUNT_RAM_BYTES: i64 = 10 * 1024 * 1024;
 
-/// Per-transaction execution CPU budget enforced inside [`PlaygroundSandbox`] (`150 ms`),
-/// matching the sandbox genesis [`ChainConfig::max_transaction_cpu_usage`] rather than the
-/// mainnet `30 ms` speculative producer cap so debug-mode CI runners never spuriously trap
+/// Default per-transaction execution time limit in milliseconds (`150 ms`), above the mainnet
+/// `30 ms` speculative producer cap so debug-mode CI runners never spuriously trap
 /// cryptographic smart-contract actions (e.g. `mpc.signer::respond`).
-const PLAYGROUND_MAX_TRANSACTION_CPU_US: u64 = 150_000;
+pub const DEFAULT_MAX_TRANSACTION_TIME_MS: u64 = 150;
 
-fn configure_playground_controller(controller: &mut SavannaChainController<MemBackend>) {
+/// Accepted values of [`SandboxConfig::max_transaction_time_ms`]: from 1 ms up to the
+/// controller's 30 s validation deadline, which bounds every transaction anyway.
+pub const MAX_TRANSACTION_TIME_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=30_000;
+
+/// Block CPU limit (`max_block_cpu_usage`) while the transaction limit stays at or below 150 ms.
+const BASE_MAX_BLOCK_CPU_US: u64 = 200_000;
+
+/// Room kept between a raised transaction limit and the block CPU limit, so one transaction is
+/// never cut short by the block budget instead of its own limit.
+const BLOCK_CPU_HEADROOM_US: u64 = 50_000;
+
+const fn default_max_transaction_time_ms() -> u64 {
+    DEFAULT_MAX_TRANSACTION_TIME_MS
+}
+
+/// Block CPU limit that goes with a per-transaction limit of `max_transaction_time_us`.
+fn max_block_cpu_us(max_transaction_time_us: u64) -> u64 {
+    BASE_MAX_BLOCK_CPU_US.max(max_transaction_time_us.saturating_add(BLOCK_CPU_HEADROOM_US))
+}
+
+fn configure_playground_controller(
+    controller: &mut SavannaChainController<MemBackend>,
+    config: &SandboxConfig,
+) {
+    let max_time_us = config.max_transaction_time_us();
     controller.set_contracts_console(true);
-    controller.set_max_transaction_time_us(PLAYGROUND_MAX_TRANSACTION_CPU_US);
-    controller.set_read_only_max_transaction_time_us(PLAYGROUND_MAX_TRANSACTION_CPU_US);
+    controller.set_max_transaction_time_us(max_time_us);
+    controller.set_read_only_max_transaction_time_us(max_time_us);
 }
 
 /// Default pre-funded sandbox account names created at genesis.
@@ -78,6 +101,13 @@ pub struct SandboxConfig {
     pub execution_tier: ExecutionTier,
     /// Default RAM quota in bytes for pre-funded non-system test accounts (`-1` = unlimited).
     pub default_ram_bytes: i64,
+    /// Per-transaction execution time limit in milliseconds (default
+    /// [`DEFAULT_MAX_TRANSACTION_TIME_MS`], within [`MAX_TRANSACTION_TIME_MS_RANGE`]). It is the
+    /// controller's wall-clock deadline and the genesis `max_transaction_cpu_usage`; the block CPU
+    /// limit grows with it. Because it is wall-clock time, two sandboxes running the same calls
+    /// can disagree on a slow call under host load: raise it for side-by-side comparisons.
+    #[serde(default = "default_max_transaction_time_ms")]
+    pub max_transaction_time_ms: u64,
 }
 
 impl Default for SandboxConfig {
@@ -87,7 +117,29 @@ impl Default for SandboxConfig {
             block_interval_ms: 500,
             execution_tier: ExecutionTier::Winch,
             default_ram_bytes: DEFAULT_ACCOUNT_RAM_BYTES,
+            max_transaction_time_ms: DEFAULT_MAX_TRANSACTION_TIME_MS,
         }
+    }
+}
+
+impl SandboxConfig {
+    /// The per-transaction execution time limit in microseconds.
+    #[must_use]
+    pub const fn max_transaction_time_us(&self) -> u64 {
+        self.max_transaction_time_ms.saturating_mul(1_000)
+    }
+
+    /// Checks the settings that have a fixed range.
+    pub fn validate(&self) -> Result<()> {
+        if !MAX_TRANSACTION_TIME_MS_RANGE.contains(&self.max_transaction_time_ms) {
+            bail!(
+                "max_transaction_time_ms must be between {} and {} (got {})",
+                MAX_TRANSACTION_TIME_MS_RANGE.start(),
+                MAX_TRANSACTION_TIME_MS_RANGE.end(),
+                self.max_transaction_time_ms
+            );
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +190,9 @@ pub struct SandboxStatus {
     pub head_block_time_iso: String,
     pub block_interval_ms: u64,
     pub engine: String,
+    /// Per-transaction execution time limit in milliseconds ([`SandboxConfig::max_transaction_time_ms`]).
+    #[serde(default = "default_max_transaction_time_ms")]
+    pub max_transaction_time_ms: u64,
     pub accounts: Vec<AccountSummary>,
     pub deployed_contracts: Vec<DeployedContractSummary>,
     pub snapshot_count: usize,
@@ -397,8 +452,16 @@ pub struct TableQueryResult {
 /// Largest number of empty blocks one [`PlaygroundSandbox::advance_blocks`] call may produce.
 pub const MAX_ADVANCE_BLOCKS: u32 = 100_000;
 
+/// Longest wait one [`PlaygroundSandbox::advance_time`] call may skip: ten years.
+pub const MAX_ADVANCE_SECONDS: u32 = 10 * 365 * 24 * 60 * 60;
+
 /// Reversible blocks the sandbox keeps before folding them into its base state.
 const MAX_REVERSIBLE_HISTORY_BLOCKS: usize = 256;
+
+/// Bytes of reversible history the sandbox keeps before folding it into its base state. A block's
+/// share of the history grows with the height of the chain, so on a tall chain the byte budget
+/// of the state store runs out long before [`MAX_REVERSIBLE_HISTORY_BLOCKS`] blocks.
+const MAX_REVERSIBLE_HISTORY_BYTES: usize = 192 * 1024 * 1024;
 
 /// Table query with an index, key bounds and direction, for [`PlaygroundSandbox::query_table_rows`].
 ///
@@ -742,6 +805,7 @@ impl PlaygroundSandbox {
             head_block_time_iso: format_time_point_us(head_time_us),
             block_interval_ms: self.spec.timing.block_interval_ms,
             engine: self.controller.execution_tier().as_str().to_owned(),
+            max_transaction_time_ms: self.config.max_transaction_time_ms,
             accounts,
             deployed_contracts,
             snapshot_count: self.snapshots.len(),
@@ -1066,12 +1130,37 @@ impl PlaygroundSandbox {
     /// A contract needs this before it can, for example, transfer tokens it holds. The account's
     /// dev key stays on the permission, so the account can still sign its own transactions.
     pub fn grant_code_permission(&mut self, account: &str) -> Result<()> {
+        self.grant_code_permission_to(account, &[account])
+    }
+
+    /// Lets the contracts deployed on `contracts` send inline actions as `account@active`, by
+    /// putting `contract@eosio.code` of each of them on the `active` permission of `account`
+    /// through a real signed `eosio::updateauth`. The list replaces any earlier grant, so name
+    /// `account` itself in it to keep its own contract able to act.
+    ///
+    /// This is how a contract pays out of a balance held by another account, for example a
+    /// separate treasury or rewards account. The account's dev key stays on the permission.
+    pub fn grant_code_permission_to(&mut self, account: &str, contracts: &[&str]) -> Result<()> {
         let acct_name = parse_name(account)?;
         let Some(sk) = self.keys.get(&acct_name) else {
             bail!(
                 "no dev signing key registered for '{acct_name}' in sandbox keyring; create the account in the sandbox or call `add_dev_key` first"
             );
         };
+        if contracts.is_empty() {
+            bail!("name at least one contract account to grant `{acct_name}@active` to");
+        }
+        // An authority lists its accounts in ascending order, each once.
+        let mut code_accounts = Vec::with_capacity(contracts.len());
+        for contract in contracts {
+            let contract_name = parse_name(contract)?;
+            if !self.has_account(&contract_name.to_string()) {
+                bail!("contract account '{contract_name}' does not exist in the sandbox");
+            }
+            code_accounts.push(contract_name);
+        }
+        code_accounts.sort_by_key(|name| name.as_u64());
+        code_accounts.dedup();
         let active = well_known_name("active");
         let auth = Authority {
             threshold: 1,
@@ -1079,13 +1168,16 @@ impl PlaygroundSandbox {
                 key: sk.public_key(),
                 weight: 1,
             }],
-            accounts: vec![PermissionLevelWeight {
-                permission: PermissionLevel {
-                    actor: acct_name,
-                    permission: well_known_name("eosio.code"),
-                },
-                weight: 1,
-            }],
+            accounts: code_accounts
+                .into_iter()
+                .map(|actor| PermissionLevelWeight {
+                    permission: PermissionLevel {
+                        actor,
+                        permission: well_known_name("eosio.code"),
+                    },
+                    weight: 1,
+                })
+                .collect(),
             waits: Vec::new(),
         };
 
@@ -1137,6 +1229,30 @@ impl PlaygroundSandbox {
             self.produce_block_with(Vec::new())?;
             self.record_head_linear_block();
         }
+        self.status()
+    }
+
+    /// Moves chain time forward by `seconds` with a single empty block: the block is produced at
+    /// a later slot and the slots in between stay empty, as on a chain whose producers missed
+    /// them. Block height goes up by one.
+    ///
+    /// Use it for long waits (hours, days, months): [`Self::advance_blocks`] produces every
+    /// block, which costs time and memory that grow with the height of the chain. A wait shorter
+    /// than one block interval still produces the next block.
+    pub fn advance_time(&mut self, seconds: u32) -> Result<SandboxStatus> {
+        if seconds == 0 {
+            bail!("seconds must be greater than zero");
+        }
+        if seconds > MAX_ADVANCE_SECONDS {
+            bail!(
+                "cannot skip more than {MAX_ADVANCE_SECONDS} seconds in one call (asked for {seconds})"
+            );
+        }
+        let slots = (u64::from(seconds) * 1000 / self.spec.timing.block_interval_ms).max(1);
+        let slots = u32::try_from(slots)
+            .map_err(|_| anyhow!("{seconds} seconds is more slots than a block can skip"))?;
+        self.produce_block_after(slots, Vec::new())?;
+        self.record_head_linear_block();
         self.status()
     }
 
@@ -1314,7 +1430,7 @@ impl PlaygroundSandbox {
             new_state,
             self.config.execution_tier,
         )?;
-        configure_playground_controller(&mut new_ctrl);
+        configure_playground_controller(&mut new_ctrl, &self.config);
 
         self.controller = new_ctrl;
         self.keys = snap.keys;
@@ -1873,7 +1989,7 @@ impl PlaygroundSandbox {
             shadow_state,
             ExecutionTier::Lockstep,
         )?;
-        configure_playground_controller(&mut shadow);
+        configure_playground_controller(&mut shadow, &self.config);
 
         let shadow_out: DetailedBlockOutcome = shadow
             .apply_block_detailed(&primary.raw_signed_block)
@@ -1907,7 +2023,7 @@ impl PlaygroundSandbox {
             shadow_state,
             ExecutionTier::Lockstep,
         )?;
-        configure_playground_controller(&mut shadow);
+        configure_playground_controller(&mut shadow, &self.config);
 
         match shadow.push_transaction_speculative(packed, false) {
             Ok(_) => bail!(
@@ -2026,8 +2142,22 @@ impl PlaygroundSandbox {
         &mut self,
         candidate_transactions: Vec<PackedTransaction>,
     ) -> Result<ProducedBlockOutcome> {
+        self.produce_block_after(1, candidate_transactions)
+    }
+
+    /// Produces the next block `slots` slots after the head (1 = the very next slot).
+    fn produce_block_after(
+        &mut self,
+        slots: u32,
+        candidate_transactions: Vec<PackedTransaction>,
+    ) -> Result<ProducedBlockOutcome> {
         self.fold_reversible_history_if_long()?;
-        let next_slot = BlockSlot::new(self.controller.head().slot.as_u32().saturating_add(1));
+        let head_slot = self.controller.head().slot.as_u32();
+        let next_slot = BlockSlot::new(
+            head_slot
+                .checked_add(slots)
+                .ok_or_else(|| anyhow!("chain time cannot move {slots} slots further"))?,
+        );
         self.controller
             .produce_block(
                 ProduceBlockRequest {
@@ -2048,7 +2178,7 @@ impl PlaygroundSandbox {
     }
 
     /// Folds the reversible block history into the base state once it is
-    /// [`MAX_REVERSIBLE_HISTORY_BLOCKS`] long.
+    /// [`MAX_REVERSIBLE_HISTORY_BLOCKS`] long or holds [`MAX_REVERSIBLE_HISTORY_BYTES`].
     ///
     /// The sandbox produces blocks without quorum certificates, so nothing ever becomes
     /// irreversible on its own and every block would stay in the undo history. Each block's
@@ -2056,7 +2186,12 @@ impl PlaygroundSandbox {
     /// after a couple of thousand. Folding keeps the head block, its id and all state; snapshots
     /// taken earlier still revert, through the full-restore path.
     fn fold_reversible_history_if_long(&mut self) -> Result<()> {
-        if self.controller.reversible_history_len() >= MAX_REVERSIBLE_HISTORY_BLOCKS {
+        let history_blocks = self.controller.reversible_history_len();
+        if history_blocks >= MAX_REVERSIBLE_HISTORY_BLOCKS
+            || (history_blocks > 0
+                && self.controller.state().total_unfinalized_ram_bytes()
+                    >= MAX_REVERSIBLE_HISTORY_BYTES)
+        {
             self.apply_direct_state_mutation(|_| Ok(()))?;
         }
         Ok(())
@@ -2287,7 +2422,7 @@ impl PlaygroundSandbox {
             new_state,
             self.config.execution_tier,
         )?;
-        configure_playground_controller(&mut new_ctrl);
+        configure_playground_controller(&mut new_ctrl, &self.config);
 
         self.controller = new_ctrl;
         self.mutation_epoch = self.mutation_epoch.saturating_add(1);
@@ -2391,7 +2526,14 @@ struct GenesisBoot {
 }
 
 fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
+    config.validate()?;
     let timing = timing_for_interval(config.block_interval_ms)?;
+    let max_transaction_cpu_us = config.max_transaction_time_us();
+    let max_block_cpu = max_block_cpu_us(max_transaction_cpu_us);
+    let max_transaction_cpu_usage = u32::try_from(max_transaction_cpu_us)
+        .context("max_transaction_time_ms does not fit the chain's CPU limit")?;
+    let max_block_cpu_usage = u32::try_from(max_block_cpu)
+        .context("max_transaction_time_ms does not fit the chain's block CPU limit")?;
     let chain_id = sha256(
         format!(
             "antelope-playground:genesis:{}:{}",
@@ -2520,9 +2662,9 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
                 net_usage_leeway: 500,
                 context_free_discount_net_usage_num: 20,
                 context_free_discount_net_usage_den: 100,
-                max_block_cpu_usage: 200_000,
+                max_block_cpu_usage,
                 target_block_cpu_usage_pct: 1_000,
-                max_transaction_cpu_usage: PLAYGROUND_MAX_TRANSACTION_CPU_US as u32,
+                max_transaction_cpu_usage,
                 min_transaction_cpu_usage: 100,
                 max_transaction_lifetime: 3_600,
                 deferred_trx_expiration_window: 600,
@@ -2552,8 +2694,9 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
         blk.put_protocol_state(&ProtocolStateRow::default())?;
         blk.put_resource_limits_config(&ResourceLimitsConfigRow {
             cpu_limit_parameters: ElasticLimitParameters {
-                target: 20_000,
-                max: 200_000,
+                // `target_block_cpu_usage_pct` of 10% of the block limit.
+                target: max_block_cpu / 10,
+                max: max_block_cpu,
                 periods: 120,
                 max_multiplier: 1_000,
                 contract_rate: Ratio {
@@ -2583,7 +2726,7 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
             account_net_usage_average_window: 172_800,
         })?;
         blk.put_resource_limits_state(&ResourceLimitsStateRow {
-            virtual_cpu_limit: 200_000,
+            virtual_cpu_limit: max_block_cpu,
             virtual_net_limit: 1_048_576,
             ..ResourceLimitsStateRow::default()
         })?;
@@ -2611,7 +2754,7 @@ fn boot_genesis(config: &SandboxConfig) -> Result<GenesisBoot> {
         state,
         config.execution_tier,
     )?;
-    configure_playground_controller(&mut controller);
+    configure_playground_controller(&mut controller, config);
 
     Ok(GenesisBoot {
         spec,

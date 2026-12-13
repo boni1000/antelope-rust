@@ -591,7 +591,7 @@ fn rust_counter_contract_compiles_validates_mvp_synthesizes_abi_and_executes_in_
     for expected_import in [
         "read_action_data",
         "require_auth",
-        "eosio_assert",
+        "eosio_assert_message",
         "db_find_i64",
         "db_store_i64",
         "db_get_i64",

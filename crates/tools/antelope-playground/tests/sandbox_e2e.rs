@@ -18,8 +18,8 @@ use antelope_playground::fuzzer::{
     FuzzActionSpec, FuzzConfig, FuzzParamSpec, InvariantFuzzer, InvariantRule, extract_field_i128,
 };
 use antelope_playground::sandbox::{
-    ActionAuthorization, ActionRequest, DiffKind, ExecutionStatus, PlaygroundSandbox,
-    ProposalInput, ProposalStatus, SandboxConfig,
+    ActionAuthorization, ActionRequest, DEFAULT_MAX_TRANSACTION_TIME_MS, DiffKind, ExecutionStatus,
+    PlaygroundSandbox, ProposalInput, ProposalStatus, SandboxConfig,
 };
 use antelope_playground::templates::{
     HELLO_WAT_ABI_JSON, HELLO_WAT_SOURCE, VAULT_AUDIT_ABI_JSON, all_templates, get_template,
@@ -56,6 +56,7 @@ fn genesis_boot_accounts_create_reset_and_mvp_rejection() {
         block_interval_ms: 200,
         execution_tier: ExecutionTier::Wasmi,
         default_ram_bytes: 1_048_576,
+        ..SandboxConfig::default()
     })
     .expect("boot 200ms sandbox");
     let st200 = sb_200.status().expect("status 200ms");
@@ -1136,4 +1137,167 @@ fn long_sessions_keep_producing_blocks_and_old_snapshots_still_revert() {
     let rows_back = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
     assert_eq!(rows_back.len(), rows_early.len());
     assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+}
+
+#[test]
+fn a_time_skip_moves_the_clock_by_days_with_a_single_block() {
+    let mut sb = PlaygroundSandbox::new(SandboxConfig::default()).expect("boot sandbox");
+    let wasm = wat::parse_str(HELLO_WAT_SOURCE).expect("compile hello_wat");
+    assert!(
+        sb.deploy_contract("dev", &wasm, Some(HELLO_WAT_ABI_JSON), &[])
+            .unwrap()
+            .success
+    );
+    let greet = |sb: &mut PlaygroundSandbox, user: &str| {
+        sb.execute_action(ActionRequest::json(
+            "dev",
+            "hi",
+            user,
+            json!({ "user": user }),
+        ))
+        .expect("execute hi")
+    };
+    assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+    let before = sb.take_snapshot("before").expect("snapshot");
+    let rows_before = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+
+    // Thirty days pass with one block: the slots in between stay empty.
+    let start = sb.status().unwrap();
+    let thirty_days: u32 = 30 * 24 * 60 * 60;
+    let skipped = sb.advance_time(thirty_days).expect("skip thirty days");
+    assert_eq!(skipped.head_block_num, start.head_block_num + 1);
+    assert_eq!(
+        skipped.head_block_time_us - start.head_block_time_us,
+        i64::from(thirty_days) * 1_000_000
+    );
+
+    // The chain carries on from the new time: transactions run and the next block is one block
+    // interval later.
+    assert_eq!(greet(&mut sb, "bob").status, ExecutionStatus::Executed);
+    let next = sb.status().unwrap();
+    assert_eq!(next.head_block_num, skipped.head_block_num + 1);
+    assert_eq!(
+        next.head_block_time_us - skipped.head_block_time_us,
+        500_000
+    );
+
+    // A wait shorter than a block interval still produces the next block; a zero or absurd wait
+    // is refused.
+    let short = sb.advance_time(1).expect("skip one second");
+    assert_eq!(
+        short.head_block_time_us - next.head_block_time_us,
+        1_000_000
+    );
+    assert!(sb.advance_time(0).is_err());
+    assert!(sb.advance_time(u32::MAX).is_err());
+
+    // Several long skips in a row, then blocks one by one.
+    for _ in 0..5 {
+        sb.advance_time(365 * 24 * 60 * 60).expect("skip a year");
+    }
+    let st = sb.advance_blocks(10).expect("ten blocks after the skips");
+    assert_eq!(st.head_block_num, short.head_block_num + 15);
+    assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+
+    // A snapshot taken before the skips still reverts.
+    let back = sb.revert_snapshot("before").expect("revert");
+    assert_eq!(back.head_block_num, before.block_num);
+    assert_eq!(back.head_block_id, before.block_id);
+    assert_eq!(back.head_block_time_us, start.head_block_time_us);
+    let rows_back = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+    assert_eq!(rows_back.len(), rows_before.len());
+}
+
+/// Counts `rounds` down to zero, so a call takes as long as the caller asks.
+const SPIN_WAT: &str = r#"(module
+  (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
+  (memory 1)
+  (func (export "apply") (param i64 i64 i64)
+    (local $n i64)
+    (drop (call $read_action_data (i32.const 0) (i32.const 8)))
+    (local.set $n (i64.load (i32.const 0)))
+    (block $done
+      (loop $spin
+        (br_if $done (i64.eqz (local.get $n)))
+        (local.set $n (i64.sub (local.get $n) (i64.const 1)))
+        (br $spin))))
+)"#;
+
+const SPIN_ABI: &str = r#"{
+  "version": "eosio::abi/1.2",
+  "types": [],
+  "structs": [{ "name": "spin", "base": "", "fields": [{ "name": "rounds", "type": "uint64" }] }],
+  "actions": [{ "name": "spin", "type": "spin", "ricardian_contract": "" }],
+  "tables": [], "ricardian_clauses": [], "error_messages": [], "abi_extensions": [], "variants": [], "action_results": []
+}"#;
+
+#[test]
+fn a_raised_transaction_time_limit_lets_slow_calls_finish() {
+    // Out-of-range limits are refused at boot.
+    for bad in [0, 30_001] {
+        let err = PlaygroundSandbox::new(SandboxConfig {
+            max_transaction_time_ms: bad,
+            ..SandboxConfig::default()
+        })
+        .err()
+        .expect("out-of-range limit refused");
+        assert!(err.to_string().contains("max_transaction_time_ms"), "{err}");
+    }
+
+    let wasm = wat::parse_str(SPIN_WAT).expect("parse spin_wat");
+    let boot = |max_transaction_time_ms: u64| {
+        let mut sb = PlaygroundSandbox::new(SandboxConfig {
+            max_transaction_time_ms,
+            ..SandboxConfig::default()
+        })
+        .expect("boot sandbox");
+        assert!(
+            sb.deploy_contract("charlie", &wasm, Some(SPIN_ABI), &[])
+                .unwrap()
+                .success
+        );
+        sb
+    };
+    let spin = |sb: &mut PlaygroundSandbox, rounds: u64| {
+        sb.execute_action(ActionRequest::json(
+            "charlie",
+            "spin",
+            "charlie",
+            json!({ "rounds": rounds }),
+        ))
+        .expect("execute spin")
+    };
+
+    let mut patient = boot(30_000);
+    assert_eq!(patient.status().unwrap().max_transaction_time_ms, 30_000);
+    let mut default = boot(DEFAULT_MAX_TRANSACTION_TIME_MS);
+    assert_eq!(
+        default.status().unwrap().max_transaction_time_ms,
+        DEFAULT_MAX_TRANSACTION_TIME_MS
+    );
+
+    // Size the loop to about 750 ms on this machine, five times the default limit. `elapsed_us`
+    // includes signing and block production, so time an empty call too and take the difference.
+    let empty = spin(&mut patient, 0);
+    let probe_rounds: u64 = 20_000_000;
+    let probe = spin(&mut patient, probe_rounds);
+    assert_eq!(probe.status, ExecutionStatus::Executed, "{probe:?}");
+    let loop_us = probe.elapsed_us.saturating_sub(empty.elapsed_us).max(1_000);
+    let rounds = probe_rounds * 750_000 / loop_us;
+
+    // The default limit refuses it; the raised limit lets it finish.
+    let refused = spin(&mut default, rounds);
+    assert_ne!(refused.status, ExecutionStatus::Executed, "{refused:?}");
+    let reason = format!("{:?} {:?}", refused.error, refused.diagnostics);
+    assert!(
+        reason.contains("deadline") || reason.contains("CPU limit"),
+        "refused for another reason: {reason}"
+    );
+    let finished = spin(&mut patient, rounds);
+    assert_eq!(finished.status, ExecutionStatus::Executed, "{finished:?}");
+    assert!(
+        finished.elapsed_us > DEFAULT_MAX_TRANSACTION_TIME_MS * 1_000,
+        "the call ran in {}us, under the default limit",
+        finished.elapsed_us
+    );
 }

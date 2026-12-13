@@ -238,6 +238,9 @@ pub struct ResetRequest {
     pub block_interval_ms: Option<u64>,
     #[serde(default)]
     pub chain_name: Option<String>,
+    /// Per-transaction execution time limit in milliseconds (1 to 30000).
+    #[serde(default)]
+    pub max_transaction_time_ms: Option<u64>,
 }
 
 /// Request payload for creating a sandbox account (`POST /api/account` & `account_create`).
@@ -444,13 +447,21 @@ pub struct TransactInput {
 /// Request payload for `POST /api/advance` & `chain_advance`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvanceBlocksRequest {
+    /// Empty blocks to produce, one per block interval.
+    #[serde(default)]
     pub blocks: u32,
+    /// Instead of `blocks`: seconds to skip with a single block produced at a later slot.
+    #[serde(default)]
+    pub seconds: u32,
 }
 
 /// Request payload for `POST /api/code-permission` & `account_grant_code`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrantCodePermissionRequest {
     pub account: String,
+    /// Contract accounts whose code may act as `account@active`. Empty means `account` itself.
+    #[serde(default)]
+    pub code_accounts: Vec<String>,
 }
 
 /// Request payload for `POST /api/snapshot`, `POST /api/revert`, `state_snapshot`, `state_revert`.
@@ -630,7 +641,8 @@ impl PlaygroundHub {
         guard.status_envelope()
     }
 
-    /// Resets the sandbox cleanly, optionally switching execution engine or block interval.
+    /// Resets the sandbox cleanly, optionally switching execution engine, block interval or
+    /// per-transaction time limit.
     pub async fn reset(&self, source: &str, req: ResetRequest) -> Result<SandboxStatus> {
         let mut guard = self.runtime.lock().await;
         let current_cfg = guard.sandbox.config().clone();
@@ -651,10 +663,14 @@ impl PlaygroundHub {
             .chain_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| current_cfg.chain_name.clone());
+        let new_max_trx_ms = req
+            .max_transaction_time_ms
+            .unwrap_or(current_cfg.max_transaction_time_ms);
 
         let config_changed = new_tier != current_cfg.execution_tier
             || new_interval != current_cfg.block_interval_ms
-            || new_chain_name != current_cfg.chain_name;
+            || new_chain_name != current_cfg.chain_name
+            || new_max_trx_ms != current_cfg.max_transaction_time_ms;
 
         let status = if config_changed {
             let new_cfg = SandboxConfig {
@@ -662,7 +678,9 @@ impl PlaygroundHub {
                 block_interval_ms: new_interval,
                 execution_tier: new_tier,
                 default_ram_bytes: current_cfg.default_ram_bytes,
+                max_transaction_time_ms: new_max_trx_ms,
             };
+            // An invalid setting fails here and leaves the current sandbox untouched.
             guard.sandbox = PlaygroundSandbox::new(new_cfg)?;
             guard.sandbox.status()?
         } else {
@@ -673,8 +691,11 @@ impl PlaygroundHub {
             source,
             "reset",
             format!(
-                "Sandbox reset (engine={}, interval={}ms, head=#{})",
-                status.engine, status.block_interval_ms, status.head_block_num
+                "Sandbox reset (engine={}, interval={}ms, max_transaction_time={}ms, head=#{})",
+                status.engine,
+                status.block_interval_ms,
+                status.max_transaction_time_ms,
+                status.head_block_num
             ),
             true,
             None,
@@ -1070,19 +1091,36 @@ impl PlaygroundHub {
         req: AdvanceBlocksRequest,
     ) -> Result<SandboxStatus> {
         let mut guard = self.runtime.lock().await;
-        let status = guard.sandbox.advance_blocks(req.blocks)?;
+        let (status, summary) = match (req.blocks, req.seconds) {
+            (0, 0) => bail!("give `blocks` or `seconds`, greater than zero"),
+            (blocks, 0) => {
+                let status = guard.sandbox.advance_blocks(blocks)?;
+                let summary = format!(
+                    "Advanced {blocks} blocks to #{} ({})",
+                    status.head_block_num, status.head_block_time_iso
+                );
+                (status, summary)
+            }
+            (0, seconds) => {
+                let status = guard.sandbox.advance_time(seconds)?;
+                let summary = format!(
+                    "Skipped {seconds} seconds to #{} ({})",
+                    status.head_block_num, status.head_block_time_iso
+                );
+                (status, summary)
+            }
+            _ => bail!("give either `blocks` or `seconds`, not both"),
+        };
         let ev = guard.record_activity(
             source,
             "chain_advance",
-            format!(
-                "Advanced {} blocks to #{} ({})",
-                req.blocks, status.head_block_num, status.head_block_time_iso
-            ),
+            summary,
             true,
             None,
             Some(status.head_block_num),
             json!({
                 "blocks": req.blocks,
+                "seconds": req.seconds,
                 "head_block_num": status.head_block_num,
                 "head_block_time_iso": status.head_block_time_iso,
             }),
@@ -1099,7 +1137,14 @@ impl PlaygroundHub {
         req: GrantCodePermissionRequest,
     ) -> Result<AccountSummary> {
         let mut guard = self.runtime.lock().await;
-        guard.sandbox.grant_code_permission(&req.account)?;
+        if req.code_accounts.is_empty() {
+            guard.sandbox.grant_code_permission(&req.account)?;
+        } else {
+            let contracts: Vec<&str> = req.code_accounts.iter().map(String::as_str).collect();
+            guard
+                .sandbox
+                .grant_code_permission_to(&req.account, &contracts)?;
+        }
         let status = guard.sandbox.status()?;
         let summary = status
             .accounts

@@ -365,8 +365,12 @@ impl ContractCompiler {
             .arg(emit_path_arg("dep-info", &out_dep_info))
             // Keep the host temp path (which includes the OS user name) out of `file!()`, panic
             // locations and diagnostics. dep-info keeps the real paths, which the check below
-            // relies on.
+            // relies on. The two files written here get fixed names, so the same source always
+            // builds to the same bytes: the workspace's own name changes with every build. rustc
+            // applies the last matching remap, so the file remaps come after the workspace one.
             .arg(remap_path_prefix_arg(temp_dir.path(), &virtual_root))
+            .arg(remap_path_prefix_arg(&lib_path, VIRTUAL_LIB_FILE))
+            .arg(remap_path_prefix_arg(&sdk_path, VIRTUAL_SDK_FILE))
             .arg(&lib_path);
 
         let output = run_command_with_timeout(cmd, self.compile_timeout).map_err(|e| {
@@ -396,6 +400,7 @@ impl ContractCompiler {
                 || rustc_diagnostics_reference_outside_files(
                     &stderr_str,
                     &[temp_dir.path().to_string_lossy().into_owned(), virtual_root],
+                    &[VIRTUAL_LIB_FILE, VIRTUAL_SDK_FILE],
                 )
             {
                 return Err(CompileError::single(
@@ -552,6 +557,13 @@ fn emit_path_arg(kind: &str, path: &Path) -> std::ffi::OsString {
     arg
 }
 
+/// Name `rustc` records for the contract's `lib.rs` (see `--remap-path-prefix`). It is relative
+/// and fixed, so panic locations and `file!()` are the same in every build of the same source.
+const VIRTUAL_LIB_FILE: &str = "lib.rs";
+
+/// Name `rustc` records for the embedded SDK source, for the same reason as [`VIRTUAL_LIB_FILE`].
+const VIRTUAL_SDK_FILE: &str = "antelope_sdk.rs";
+
 /// Virtual path `rustc` reports instead of the host temp workspace (see `--remap-path-prefix`).
 /// It reuses the workspace's unique directory name, so it cannot collide with a real host path
 /// a source might try to read.
@@ -572,9 +584,14 @@ fn remap_path_prefix_arg(from: &Path, to: &str) -> std::ffi::OsString {
 }
 
 /// Returns `true` if any span in `rustc`'s JSON diagnostics names a file that is neither under
-/// one of `allowed_roots` nor part of the Rust toolchain's own sources. Every `file_name` key at
+/// one of `allowed_roots`, nor exactly one of `allowed_files` (the fixed names the workspace's own
+/// files are remapped to), nor part of the Rust toolchain's own sources. Every `file_name` key at
 /// any depth is inspected (primary spans, children, macro expansion backtraces).
-fn rustc_diagnostics_reference_outside_files(stderr: &str, allowed_roots: &[String]) -> bool {
+fn rustc_diagnostics_reference_outside_files(
+    stderr: &str,
+    allowed_roots: &[String],
+    allowed_files: &[&str],
+) -> bool {
     fn collect_file_names<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match v {
             serde_json::Value::Object(map) => {
@@ -609,7 +626,8 @@ fn rustc_diagnostics_reference_outside_files(stderr: &str, allowed_roots: &[Stri
         if norm.split('/').any(|seg| seg == "..") {
             return false;
         }
-        roots.iter().any(|r| norm.starts_with(r.as_str()))
+        allowed_files.iter().any(|f| norm == normalize_dep_path(f))
+            || roots.iter().any(|r| norm.starts_with(r.as_str()))
             // The toolchain's standard library, either remapped or via the `rust-src` component.
             || norm.starts_with("/rustc/")
             || norm.contains("/lib/rustlib/src/rust/")
@@ -2107,6 +2125,7 @@ mod tests {
             "/tmp/antelope-pg-rust-1-2".to_owned(),
             "/antelope-pg-rust-1-2".to_owned(),
         ];
+        let files = [VIRTUAL_LIB_FILE, VIRTUAL_SDK_FILE];
         let line = |file: &str| {
             format!(
                 "{{\"message\":\"m\",\"level\":\"error\",\"spans\":[{{\"file_name\":\"/antelope-pg-rust-1-2/lib.rs\"}}],\"children\":[{{\"spans\":[{{\"file_name\":\"{file}\",\"expansion\":null}}]}}]}}"
@@ -2115,12 +2134,14 @@ mod tests {
         for inside in [
             "/tmp/antelope-pg-rust-1-2/lib.rs",
             "/antelope-pg-rust-1-2\\\\antelope_sdk.rs",
+            "lib.rs",
+            "antelope_sdk.rs",
             "/rustc/0123abcd/library/core\\\\src\\\\panic.rs",
             "/home/u/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/fmt/mod.rs",
             "<anon>",
         ] {
             assert!(
-                !rustc_diagnostics_reference_outside_files(&line(inside), &roots),
+                !rustc_diagnostics_reference_outside_files(&line(inside), &roots, &files),
                 "{inside}"
             );
         }
@@ -2130,18 +2151,24 @@ mod tests {
             "/tmp/antelope-pg-rust-1-2/../secret.txt",
             "/rustc/../etc/hostname",
             "/tmp/antelope-pg-rust-1-20/lib.rs",
+            "lib.rs.txt",
+            "other/lib.rs",
+            "lib.rs/../secret.txt",
         ] {
             assert!(
-                rustc_diagnostics_reference_outside_files(&line(outside), &roots),
+                rustc_diagnostics_reference_outside_files(&line(outside), &roots, &files),
                 "{outside}"
             );
         }
         // Nested macro-expansion spans are inspected too.
         let nested = "{\"spans\":[{\"file_name\":\"/antelope-pg-rust-1-2/lib.rs\",\"expansion\":{\"def_site_span\":{\"file_name\":\"/etc/hostname\"}}}]}";
-        assert!(rustc_diagnostics_reference_outside_files(nested, &roots));
+        assert!(rustc_diagnostics_reference_outside_files(
+            nested, &roots, &files
+        ));
         assert!(!rustc_diagnostics_reference_outside_files(
             "plain text",
-            &roots
+            &roots,
+            &files
         ));
     }
 
@@ -2206,9 +2233,28 @@ mod tests {
         let tmp = tmp.trim_end_matches(['/', '\\']);
         assert!(!haystack.contains(tmp), "WASM embeds the host temp path");
         assert!(
-            haystack.contains("/antelope-pg-rust-"),
-            "file!() must use the virtual root"
+            !haystack.contains("antelope-pg-"),
+            "WASM embeds the workspace's name"
         );
+        assert!(
+            haystack.contains(VIRTUAL_LIB_FILE),
+            "file!() must use the fixed virtual name"
+        );
+    }
+
+    #[test]
+    fn rust_builds_of_the_same_source_are_identical() {
+        // Each build runs in a fresh workspace with a new name; a panic location must not carry it.
+        let source = "#[no_mangle]\npub extern \"C\" fn apply(receiver: u64, _code: u64, _action: u64) {\n    check(receiver != 0, file!());\n    let v: [u64; 2] = [receiver, 1];\n    check(v[(receiver % 3) as usize] != 0, \"index\");\n}\n";
+        let Some(first) = compile_rust_unchecked(source.to_owned()) else {
+            return;
+        };
+        let second = compile_rust_unchecked(source.to_owned()).expect("toolchain was available");
+        let (first, second) = (
+            first.expect("contract must compile"),
+            second.expect("contract must compile"),
+        );
+        assert_eq!(first, second, "two builds of the same source differ");
     }
 
     #[test]

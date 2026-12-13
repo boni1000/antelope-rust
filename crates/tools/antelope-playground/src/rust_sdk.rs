@@ -55,6 +55,7 @@ pub mod raw {
         pub fn eosio_assert(test: u32, msg: *const u8);
         pub fn eosio_assert_message(test: u32, msg: *const u8, len: u32);
         pub fn eosio_assert_code(test: u32, code: u64);
+        pub fn abort();
 
         // Multi-index primary i64 database table API
         pub fn db_store_i64(
@@ -308,16 +309,24 @@ pub fn print_hex(data: &[u8]) {
     unsafe { raw::printhex(data.as_ptr(), data.len() as u32) };
 }
 
-/// Cold assertion failure path forwarding a NUL-terminated message to `env.eosio_assert(0, ...)`.
+/// Cold assertion failure path: aborts the action with `msg` (`env.eosio_assert_message`).
+///
+/// The message is passed with its length, so it needs no terminator and is not cut short here;
+/// the chain keeps the first 1,024 bytes.
 #[cold]
 #[inline(never)]
 pub fn assert_fail(msg: &str) -> ! {
-    let bytes = msg.as_bytes();
-    let mut buf = [0u8; 256];
-    let n = if bytes.len() < 255 { bytes.len() } else { 255 };
-    copy_bytes(&mut buf[..n], &bytes[..n]);
-    buf[n] = 0;
-    unsafe { raw::eosio_assert(0, buf.as_ptr()) };
+    unsafe { raw::eosio_assert_message(0, msg.as_ptr(), msg.len() as u32) };
+    loop {}
+}
+
+/// Ends the action at once with no message (`env.abort`), the way a C or C++ contract's
+/// `abort()` does. The chain reports it as a trap, not as a failed assertion; prefer
+/// [`assert_fail`] unless that exact outcome is wanted.
+#[cold]
+#[inline(never)]
+pub fn abort() -> ! {
+    unsafe { raw::abort() };
     loop {}
 }
 
