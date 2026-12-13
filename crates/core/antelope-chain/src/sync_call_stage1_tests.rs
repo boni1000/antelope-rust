@@ -198,7 +198,7 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
         let frame_outcome = match exec_res {
             ExecutionOutcome::Completed => FrameOutcome::Returned {
                 status: if force_rollback { -10_001 } else { 0 },
-                return_value: child_outputs.call_return_value.clone(),
+                return_value: child_outputs.effects.call_return_value.clone(),
             },
             ExecutionOutcome::Exited { code } => {
                 let status = if code < 0 { i64::from(code) } else { 0 };
@@ -207,7 +207,7 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
                     return_value: if status < 0 {
                         Vec::new()
                     } else {
-                        child_outputs.call_return_value.clone()
+                        child_outputs.effects.call_return_value.clone()
                     },
                 }
             }
@@ -233,7 +233,7 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
                 self.env.invalidate_all_caches();
                 self.runtime
                     .backend_mut()
-                    .record_rolled_back_child_console(&child_outputs.console);
+                    .record_rolled_back_child_console(&child_outputs.effects.console);
                 Ok(status)
             }
             FrameOutcome::Returned { status, .. } => {
@@ -1087,6 +1087,102 @@ fn stage1_hard_max_depth_16_runs_on_every_execution_tier() {
                     );
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn stage1_descendant_erase_is_visible_only_through_committed_savepoints() {
+    run_on_exec_thread("nested-iterator", || {
+        let alice = well_known_name("alice");
+        // Re-enter twice. The middle frame never looks up the row, so it must
+        // forward the erase even though it has no matching iterator of its own.
+        let wat = format!(
+            r#"(module
+              (import "env" "db_store_i64" (func $store (param i64 i64 i64 i64 i32 i32) (result i32)))
+              (import "env" "db_find_i64" (func $find (param i64 i64 i64 i64) (result i32)))
+              (import "env" "prints_l" (func $print (param i32 i32)))
+              (import "env" "db_update_i64" (func $update (param i32 i64 i32 i32)))
+              (import "env" "db_remove_i64" (func $erase (param i32)))
+              (import "env" "db_get_i64" (func $get (param i32 i32 i32) (result i32)))
+              (import "env" "db_end_i64" (func $end (param i64 i64 i64) (result i32)))
+              (import "env" "db_previous_i64" (func $prev (param i32 i32) (result i32)))
+              (import "env" "get_code_hash" (func $call (param i64 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 32) "before stale read")
+              (func $read (param $it i32) (result i64)
+                (drop (call $get (local.get $it) (i32.const 0) (i32.const 8)))
+                (i64.load (i32.const 0)))
+              (func (export "apply") (param $r i64) (param i64) (param $depth i64)
+                (local $old i32) (local $old_end i32) (local $survivor i32)
+                (if (i64.eq (local.get $depth) (i64.const 2)) (then
+                  (call $erase (call $find (local.get $r) (local.get $r) (i64.const 1) (i64.const 7)))
+                  (i64.store (i32.const 0) (i64.const 99))
+                  ;; The same primary key in table 2 is updated in place.
+                  (call $update (call $find (local.get $r) (local.get $r) (i64.const 2) (i64.const 7))
+                    (local.get $r) (i32.const 0) (i32.const 8))
+                  (drop (call $store (local.get $r) (i64.const 1) (local.get $r) (i64.const 7) (i32.const 0) (i32.const 8)))
+                  (return)))
+                (if (i64.eq (local.get $depth) (i64.const 1)) (then
+                  (if (call $call (local.get $r) (i32.const {commit}) (i32.const 0) (i32.const 0)) (then unreachable))
+                  (return)))
+                (i64.store (i32.const 0) (i64.const 42))
+                (local.set $old (call $store (local.get $r) (i64.const 1) (local.get $r) (i64.const 7) (i32.const 0) (i32.const 8)))
+                (local.set $survivor (call $store (local.get $r) (i64.const 2) (local.get $r) (i64.const 7) (i32.const 0) (i32.const 8)))
+                (local.set $old_end (call $end (local.get $r) (local.get $r) (i64.const 1)))
+                ;; Inner commit, outer rollback. Both original handles must still work.
+                (if (i32.ne (call $call (local.get $r) (i32.const {rollback}) (i32.const 0) (i32.const 0)) (i32.const -10001)) (then unreachable))
+                (if (i64.ne (call $read (local.get $old)) (i64.const 42)) (then unreachable))
+                (if (i64.ne (call $read (local.get $survivor)) (i64.const 42)) (then unreachable))
+                (if (i32.ne (call $prev (local.get $old_end) (i32.const 8)) (local.get $old)) (then unreachable))
+                ;; Both commit. The retired end is empty and a fresh lookup sees the replacement.
+                (if (call $call (local.get $r) (i32.const {commit}) (i32.const 0) (i32.const 0)) (then unreachable))
+                (if (i32.ne (call $prev (local.get $old_end) (i32.const 8)) (i32.const -1)) (then unreachable))
+                (if (i64.ne (call $read (call $find (local.get $r) (local.get $r) (i64.const 1) (i64.const 7))) (i64.const 99)) (then unreachable))
+                (if (i64.ne (call $read (local.get $survivor)) (i64.const 99)) (then unreachable))
+                (call $print (i32.const 32) (i32.const 17))
+                ;; The old handle must trap, even after looking the same key up again.
+                (drop (call $read (local.get $old)))))"#,
+            commit = TEST_NESTED_CALL_MAGIC,
+            rollback = TEST_NESTED_CALL_MAGIC | TEST_FLAG_EXPECT_ROLLBACK,
+        );
+
+        for tier in [
+            ExecutionTier::Wasmi,
+            ExecutionTier::Winch,
+            ExecutionTier::Cranelift,
+            ExecutionTier::Tiered,
+            ExecutionTier::Lockstep,
+        ] {
+            let (mut state, cfg) = setup_test_state();
+            deploy_contract(&mut state, alice, false, &wat);
+            let mut cache = PreparedCache::new(tier, &cfg, None).expect("cache");
+            let (outcome, outputs, calls) = run_root_with_nested_host(
+                &mut state,
+                &mut cache,
+                &cfg,
+                alice,
+                false,
+                &mut BTreeMap::new(),
+                false,
+            );
+            if matches!(tier, ExecutionTier::Cranelift) {
+                assert_eq!(
+                    cache.cached_winch_fallback_count(),
+                    0,
+                    "expected native Cranelift"
+                );
+            }
+            assert_eq!(
+                outputs.console, "before stale read",
+                "{tier:?}: {outcome:?}"
+            );
+            assert_eq!(calls.len(), 4, "{tier:?}: {outcome:?}");
+            assert!(
+                matches!(&outcome, ExecutionOutcome::Trapped(TrapKind::HostAbort { message })
+                    if message.contains("dereference of deleted object")),
+                "{tier:?}: {outcome:?}"
+            );
         }
     });
 }

@@ -243,6 +243,18 @@ impl TableIteratorCache {
         slot.ok_or_else(|| StateError::InvalidIterator("dereference of deleted object".to_owned()))
     }
 
+    /// Retires a row erased in another frame, whose iterator numbers are unrelated
+    /// to this cache. Missing rows are a no-op. Never recycle a retired handle.
+    pub fn retire_row(&mut self, row: RowTuple) {
+        if self.row_map_active {
+            if let Some(iterator) = self.row_to_itr.remove(&row) {
+                self.itr_to_row[iterator as usize] = None;
+            }
+        } else if let Some(slot) = self.itr_to_row.iter_mut().find(|slot| **slot == Some(row)) {
+            *slot = None;
+        }
+    }
+
     /// Marks `iterator` as deleted (no-op if already deleted; errors on `-1`, end iterators, or OOB).
     #[inline]
     pub fn remove(&mut self, iterator: i32) -> Result<(), StateError> {
@@ -1659,6 +1671,25 @@ mod tests {
 
     use super::*;
     use crate::store::ReversibleLimits;
+
+    #[test]
+    fn retire_row_by_key_preserves_unrelated_handles_and_never_rebinds() {
+        for count in [2, LINEAR_SCAN_THRESHOLD + 1] {
+            let mut cache = TableIteratorCache::default();
+            let row = (1, 2, 3, 0);
+            for pk in 0..count {
+                cache.add((1, 2, 3, pk as u64));
+            }
+            cache.retire_row((1, 2, 4, 0));
+            assert_eq!(cache.get(0).unwrap(), row);
+            cache.retire_row(row);
+            cache.retire_row(row);
+            assert_eq!(cache.get(1).unwrap(), (1, 2, 3, 1));
+            assert_eq!(cache.add(row), count as i32);
+            assert_eq!(cache.add(row), count as i32);
+            assert!(matches!(cache.get(0), Err(StateError::InvalidIterator(_))));
+        }
+    }
 
     fn mod_inv_u64(k: u64) -> u64 {
         debug_assert!(k & 1 == 1);
