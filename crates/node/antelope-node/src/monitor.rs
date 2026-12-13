@@ -2281,7 +2281,7 @@ fn render_ship_durability_metrics(out: &mut String, p: &ShipWriterProgress) {
 /// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
 /// off-writer vote verification).
 fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
-    let series: [(&str, &str, &str, u64); 40] = [
+    let series: [(&str, &str, &str, u64); 41] = [
         (
             "antelope_p2p_inbound_queued_bytes",
             "gauge",
@@ -2491,6 +2491,12 @@ fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
             "counter",
             "Peer Savanna votes dropped on arrival because vote processing is disabled (vote-threads = 0).",
             g.votes_dropped_disabled,
+        ),
+        (
+            "antelope_p2p_pq_votes_dropped_total",
+            "counter",
+            "Peer post-quantum Savanna votes (net_message variant 14) dropped on arrival: the node does not verify or aggregate peer PQ votes.",
+            g.pq_votes_dropped,
         ),
         (
             "antelope_p2p_prerecover_block_mroot_mismatch_skips_total",
@@ -5132,12 +5138,17 @@ mod tests {
         registry.record_vote_relay_suppressed_syncing();
         registry.record_vote_dropped_disabled();
         registry.record_vote_dropped_disabled();
+        registry.record_pq_vote_dropped();
+        registry.record_pq_vote_dropped();
+        registry.record_pq_vote_dropped();
         registry.record_prerecover_mroot_mismatch_skip();
         let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
         assert!(prom.contains("# TYPE antelope_p2p_vote_threads gauge"));
         assert!(prom.contains("antelope_p2p_vote_threads 4"));
         assert!(prom.contains("antelope_p2p_votes_relay_suppressed_syncing_total 1"));
         assert!(prom.contains("antelope_p2p_votes_dropped_disabled_total 2"));
+        assert!(prom.contains("# TYPE antelope_p2p_pq_votes_dropped_total counter"));
+        assert!(prom.contains("antelope_p2p_pq_votes_dropped_total 3"));
         assert!(
             prom.contains(
                 "# TYPE antelope_p2p_prerecover_block_mroot_mismatch_skips_total counter"

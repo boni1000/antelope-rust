@@ -800,7 +800,9 @@ pub enum InboundP2pEvent {
         /// outside the policy, or too many queued votes close it, as Spring `on_voted` does.
         peer: InboundPeerControl,
     },
-    /// Post-Quantum Savanna finalizer vote received from a peer (variant `14`, gated on `PQ_SAVANNA_FINALITY`).
+    /// Post-Quantum Savanna finalizer vote received from a peer (variant `14`). The node runtime
+    /// drops these on arrival (see `drop_peer_pq_vote` in `node_runtime`); the event exists for
+    /// embedders that run their own PQ vote aggregation on top of the listener.
     #[non_exhaustive]
     PqVote {
         /// Remote peer socket address.
@@ -1411,6 +1413,18 @@ fn vote_event_weight() -> usize {
     std::mem::size_of::<VoteMessage>().saturating_add(INBOUND_EVENT_OVERHEAD_BYTES)
 }
 
+/// Weight charged for a queued post-quantum vote event (variant `14`) of `frame_len` wire
+/// bytes (PRR-046, PRR-050). Unlike a classical vote its size varies: the signature is up to
+/// 32 KiB. Charged at a classical vote's fixed weight, as it used to be, a connection's vote
+/// share (2,501 votes) could hold about 80 MiB of them and the node-wide vote budget about
+/// 512 MiB, against the 1.4 MiB and 9.5 MiB those budgets are meant to be. Never less than a
+/// classical vote, so the number of queued vote events stays bounded as before.
+fn pq_vote_event_weight(frame_len: usize) -> usize {
+    frame_len
+        .saturating_add(INBOUND_EVENT_OVERHEAD_BYTES)
+        .max(vote_event_weight())
+}
+
 /// Takes `bytes` permits from `sem`, waiting when they are not immediately available. The first
 /// wait of a reservation is counted in `inbound_backpressure_waits` as it starts, so a stalled
 /// connection is visible while it is stalled. Returns `None` only if the semaphore was closed.
@@ -1477,8 +1491,10 @@ async fn reserve_vote_charge(
     budget: &InboundBudget,
     vote_share: &Arc<Semaphore>,
     registry: &Arc<PeerRegistry>,
+    weight: usize,
 ) -> Option<InboundCharge> {
-    let bytes = vote_event_weight();
+    // Never more than a connection's whole vote share, which would wait forever.
+    let bytes = weight.min(budget.vote_peer_bytes);
     let mut waited = false;
     let peer = take_budget_permits(vote_share, bytes, registry, &mut waited).await?;
     let global = take_budget_permits(&budget.votes, bytes, registry, &mut waited).await?;
@@ -1783,6 +1799,9 @@ pub struct P2pServerStats {
     pub votes_relay_suppressed_syncing: u64,
     /// Peer votes dropped on arrival because vote processing is disabled (`vote-threads = 0`).
     pub votes_dropped_disabled: u64,
+    /// Peer post-quantum Savanna votes (variant `14`) dropped on arrival: the node does not
+    /// verify or aggregate peer PQ votes, so they never reach the chain writer (PRR-046).
+    pub pq_votes_dropped: u64,
     /// Peer blocks whose receipts did not hash to the header `transaction_mroot`: no signature
     /// was pre-recovered for them (PRR-047).
     pub prerecover_block_mroot_mismatch_skips: u64,
@@ -2085,6 +2104,7 @@ pub struct PeerRegistry {
     vote_threads: AtomicU64,
     votes_relay_suppressed_syncing: AtomicU64,
     votes_dropped_disabled: AtomicU64,
+    pq_votes_dropped: AtomicU64,
     prerecover_block_mroot_mismatch_skips: AtomicU64,
     peer_blocks_execution_rejected: AtomicU64,
     outbound_block_decodes: AtomicU64,
@@ -2187,6 +2207,7 @@ impl PeerRegistry {
             vote_threads: AtomicU64::new(0),
             votes_relay_suppressed_syncing: AtomicU64::new(0),
             votes_dropped_disabled: AtomicU64::new(0),
+            pq_votes_dropped: AtomicU64::new(0),
             prerecover_block_mroot_mismatch_skips: AtomicU64::new(0),
             peer_blocks_execution_rejected: AtomicU64::new(0),
             outbound_block_decodes: AtomicU64::new(0),
@@ -2682,6 +2703,7 @@ impl PeerRegistry {
                 .votes_relay_suppressed_syncing
                 .load(Ordering::Relaxed),
             votes_dropped_disabled: self.votes_dropped_disabled.load(Ordering::Relaxed),
+            pq_votes_dropped: self.pq_votes_dropped.load(Ordering::Relaxed),
             prerecover_block_mroot_mismatch_skips: self
                 .prerecover_block_mroot_mismatch_skips
                 .load(Ordering::Relaxed),
@@ -2835,6 +2857,11 @@ impl PeerRegistry {
     /// Counts one peer vote dropped because vote processing is disabled (`vote-threads = 0`).
     pub(crate) fn record_vote_dropped_disabled(&self) {
         self.votes_dropped_disabled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one peer post-quantum Savanna vote (variant `14`) dropped on arrival (PRR-046).
+    pub(crate) fn record_pq_vote_dropped(&self) {
+        self.pq_votes_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one peer block whose receipts did not hash to its `transaction_mroot`, so none of
@@ -5573,7 +5600,7 @@ async fn handle_peer_connection(
                 // PRR-050: votes have their own sub-budget, so a block reservation waiting on
                 // the shared block budget never delays them.
                 let Some(Some(charge)) = until_connection_closed(
-                    reserve_vote_charge(&budget, &vote_share, &registry),
+                    reserve_vote_charge(&budget, &vote_share, &registry, vote_event_weight()),
                     &mut shutdown_rx,
                     &consensus_tx,
                 )
@@ -5592,10 +5619,15 @@ async fn handle_peer_connection(
                 }
             }
             NetMessage::PqVote(vote) => {
-                // Forward strictly to the node runtime for PQ_SAVANNA_FINALITY gate + signature
-                // verification before any outbound peer relay, bounded by the PRR-050 vote budget.
+                // Forwarded to the listener's consumer, bounded by the PRR-050 vote budget. The
+                // node runtime drops it there without touching the chain writer (PRR-046).
                 let Some(Some(charge)) = until_connection_closed(
-                    reserve_vote_charge(&budget, &vote_share, &registry),
+                    reserve_vote_charge(
+                        &budget,
+                        &vote_share,
+                        &registry,
+                        pq_vote_event_weight(payload.len()),
+                    ),
                     &mut shutdown_rx,
                     &consensus_tx,
                 )
@@ -7074,6 +7106,71 @@ mod tests {
             .expect("block B in time")
             .expect("event channel open");
         assert!(matches!(ev, InboundP2pEvent::SignedBlock { .. }), "{ev:?}");
+        handle.wait_stopped().await;
+    }
+
+    /// PRR-046: a queued post-quantum vote is charged its wire size against the vote budget.
+    /// It used to be charged a classical vote's fixed weight (about 600 bytes) while holding a
+    /// signature of up to 32 KiB, so the vote budget bounded the number of queued votes but
+    /// not their memory.
+    #[tokio::test]
+    async fn prr046_queued_pq_vote_is_charged_its_wire_size() {
+        let chain_id = Checksum256::from_bytes([0x57; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        let (handle, mut events) = P2pServer::bind(cfg, provider).await.expect("bind");
+        let (_r, mut w) = handshaked_writer(handle.local_addr(), chain_id).await;
+
+        let sig_len = antelope_primitives::MAX_WIRE_LMS_SIGNATURE_LEN;
+        let payload = encode_pq_vote_payload(&WirePqVoteMessage {
+            block_id: Checksum256::from_bytes([0x5B; 32]),
+            strong: true,
+            key_hint: [0x11; 32],
+            signature: antelope_primitives::PqQcVoteSignature::LmsHss(vec![0xA5; sig_len]),
+        })
+        .expect("encode PQ vote");
+        w.send_raw_frame(
+            &frame_payload(&payload, DEFAULT_MAX_FRAME_BYTES).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("send PQ vote");
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("PQ vote in time")
+            .expect("event channel open");
+        match ev {
+            InboundP2pEvent::PqVote { charge, vote, .. } => {
+                assert_eq!(vote.key_hint, [0x11; 32]);
+                assert_eq!(charge.bytes(), pq_vote_event_weight(payload.len()));
+                assert!(charge.bytes() > sig_len, "charged its real size");
+                assert!(charge.bytes() > 50 * vote_event_weight());
+                assert_eq!(
+                    handle.stats().inbound_queued_bytes,
+                    charge.bytes() as u64,
+                    "counted while queued"
+                );
+            }
+            other => panic!("expected the PQ vote, got {other:?}"),
+        }
+        assert_eq!(handle.stats().inbound_queued_bytes, 0, "released");
+
+        // A small PQ vote is never charged less than a classical one, and no single vote is
+        // charged more than a connection's whole vote share (it would wait forever).
+        assert_eq!(pq_vote_event_weight(1), vote_event_weight());
+        let budget = InboundBudget::defaults();
+        assert!(pq_vote_event_weight(DEFAULT_MAX_FRAME_BYTES) > budget.vote_peer_bytes);
+        let share = budget.new_vote_share();
+        let registry = Arc::new(PeerRegistry::new());
+        let charge = reserve_vote_charge(
+            &budget,
+            &share,
+            &registry,
+            pq_vote_event_weight(DEFAULT_MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("reserved");
+        assert_eq!(charge.bytes(), budget.vote_peer_bytes);
         handle.wait_stopped().await;
     }
 

@@ -6693,7 +6693,6 @@ impl NodeRuntime {
             }
             let pump_writer = writer_client.clone();
             let pump_gossip = gossip.clone();
-            let pump_telemetry = Arc::clone(&telemetry);
             let pump_registry = Arc::clone(&peer_registry);
             let pump_votes = vote_processor.clone();
             let mut pump_shutdown = shutdown_rx.clone();
@@ -6856,24 +6855,10 @@ impl NodeRuntime {
                                 Some(charge),
                             );
                         }
-                        InboundP2pEvent::PqVote {
-                            peer_addr,
-                            vote,
-                            charge,
-                            ..
-                        } => {
-                            // Strictly gated on PQ_SAVANNA_FINALITY; verify PQ signature BEFORE relay.
-                            let _charge = charge;
-                            if let Ok(outcome) = pump_writer.ingest_pq_vote((*vote).clone()).await {
-                                record_vote_telemetry(&pump_telemetry, &outcome);
-                                if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
-                                    pump_gossip.broadcast_pq_vote_except(
-                                        &vote,
-                                        Some(peer_addr),
-                                        None,
-                                    );
-                                }
-                            }
+                        InboundP2pEvent::PqVote { charge, .. } => {
+                            // PRR-046: never awaited here and never sent to the chain writer.
+                            drop_peer_pq_vote(&pump_registry);
+                            drop(charge);
                         }
                     }
                 }
@@ -15270,6 +15255,32 @@ async fn hand_verified_vote_to_writer(
     }
 }
 
+/// Drops a post-quantum Savanna vote (`net_message` variant `14`) received from a peer
+/// (PRR-046).
+///
+/// The node cannot check a peer's PQ vote: no block is ever registered with the chain writer's
+/// [`PqSavannaForkTracker`], so the writer has no finalizer policy or finality digest to verify
+/// the signature against, on any chain. Before, every such frame was sent to the chain writer
+/// and its reply awaited on the read path it arrived on. For inbound connections that is the
+/// one loop shared by all of them, so while the writer was busy (applying a block, say) each
+/// PQ vote frame from any peer held back the classical votes and blocks of every inbound peer
+/// queued behind it. On a chain with `PQ_SAVANNA_FINALITY` active the writer then parked the
+/// unverified vote in a 256-block first-in-first-out buffer that nothing reads; on any other
+/// chain it answered "unknown finalizer". No vote was ever verified, aggregated or relayed.
+///
+/// A peer PQ vote is therefore counted and dropped where it arrives, without a penalty: it
+/// was not checked, and a peer that already applied the activating block may honestly send
+/// one. What a connection can send is bounded by its message rate and its vote byte share
+/// (PRR-050).
+///
+/// When live PQ vote aggregation is wired into the runtime, peer PQ votes must go through the
+/// vote processor like classical ones (dropped at or below LIB and far above head, a quota per
+/// connection, verified off the chain writer, the connection closed on a bad vote), and never
+/// back through an awaited writer call.
+fn drop_peer_pq_vote(peer_registry: &PeerRegistry) {
+    peer_registry.record_pq_vote_dropped();
+}
+
 fn record_vote_telemetry(telemetry: &TelemetryHub, outcome: &ForkVoteOutcome) {
     match outcome {
         ForkVoteOutcome::Accepted {
@@ -17255,13 +17266,9 @@ async fn run_outbound_p2p_session(
                 // queued votes are still bounded by the vote processor's per-connection quota.
                 let _ = votes.submit(&vote_peer, vote, None);
             }
-            NetMessage::PqVote(vote) => {
-                if let Ok(outcome) = writer.ingest_pq_vote((*vote).clone()).await {
-                    record_vote_telemetry(telemetry, &outcome);
-                    if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
-                        gossip.broadcast_pq_vote_except(&vote, None, Some(outbound_peer_id));
-                    }
-                }
+            NetMessage::PqVote(_) => {
+                // PRR-046: never awaited here and never sent to the chain writer.
+                drop_peer_pq_vote(peer_registry);
             }
             NetMessage::Time(tm) => {
                 if tm.xmt == 0 {
@@ -23405,6 +23412,82 @@ mod prr046_vote_tests {
         handle.wait_stopped().await.expect("clean shutdown");
     }
 
+    /// A well-formed post-quantum vote (`net_message` variant `14`) with a full-size ML-DSA-87
+    /// signature. Nothing about it is valid; the node cannot check it either way.
+    pub(super) fn pq_vote_payload(tag: u8) -> Vec<u8> {
+        encode_pq_vote_payload(&WirePqVoteMessage {
+            block_id: Checksum256::from_bytes([tag; 32]),
+            strong: true,
+            key_hint: [tag; 32],
+            signature: antelope_primitives::PqQcVoteSignature::MlDsa87(Box::new(
+                [tag; antelope_primitives::WIRE_MLDSA87_SIGNATURE_LEN],
+            )),
+        })
+        .expect("encode PQ vote")
+    }
+
+    /// PRR-046: a post-quantum vote from a peer is dropped where it arrives. It used to be sent
+    /// to the chain writer and its reply awaited on the loop all inbound connections share, so
+    /// with the writer busy one peer's PQ vote frames held back every inbound peer's votes and
+    /// blocks behind them, and the writer never verified, aggregated or relayed any of them.
+    /// Here the writer is held for the whole test: the PQ votes are all counted as dropped and
+    /// the classical votes sent after them still reach the vote processor.
+    #[tokio::test]
+    async fn prr046_peer_pq_votes_never_wait_for_the_chain_writer() {
+        const PQ: u64 = 48;
+        const STALE: u64 = 8;
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut peer, _) = connect_peer(addr, chain_id, 0x64).await;
+        let info = handle.writer.provider.head_info();
+        let key = handle
+            .writer
+            .latest_header_state
+            .get()
+            .expect("Savanna fixture")
+            .read()
+            .expect("head state")
+            .active_finalizer_policy()
+            .finalizers
+            .first()
+            .expect("Savanna fixture has finalizers")
+            .public_key;
+
+        // The chain writer is busy (held) until `release` is dropped.
+        let (release, hold) = std_mpsc::channel::<()>();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::HoldForTest(hold))
+            .await
+            .expect("hold the writer");
+
+        for i in 0..PQ {
+            write_payload(&mut peer, &pq_vote_payload(i as u8))
+                .await
+                .expect("send PQ vote");
+        }
+        // Classical votes right behind them, for the LIB block, so the vote processor settles
+        // them at once without the chain.
+        for _ in 0..STALE {
+            write_payload(&mut peer, &forged_vote_payload(info.lib_block_id, key))
+                .await
+                .expect("send stale vote");
+        }
+        let stats = wait_stats(&reg, "PQ votes dropped, later votes handled", |s| {
+            s.pq_votes_dropped == PQ && s.votes_dropped_below_lib == STALE
+        })
+        .await;
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_eq!(stats.votes_rejected_invalid, 0, "{stats:?}");
+        assert_eq!(stats.inbound_queued_bytes, 0, "charges released: {stats:?}");
+        assert_still_open(&mut peer).await;
+
+        drop(release);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
     /// Connects an inbound full-node peer whose handshake advertises LIB and head `lib`.
     async fn connect_peer_at_lib(
         addr: SocketAddr,
@@ -24463,6 +24546,64 @@ mod prr048_prr049_runtime_tests {
         write_payload(&mut peer, &vote).await.expect("send vote");
         let stats = wait_stats(&reg, "vote handed to the vote processor", |s| {
             s.votes_dropped_below_lib + s.votes_dropped_disabled >= 1
+        })
+        .await;
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+
+        drop(release);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-046: an outbound session used to send each post-quantum vote from its peer to the
+    /// chain writer and wait for the reply on its read loop, so nothing the configured peer
+    /// sent after it was read until the writer got to it. PQ votes are now dropped where they
+    /// arrive: with the chain writer held busy, a vote sent after them still reaches the vote
+    /// processor at once.
+    #[tokio::test]
+    async fn prr046_outbound_peer_pq_votes_never_wait_for_the_chain_writer() {
+        use antelope_finality::{BlsSecretKey, bls_sign_vote};
+        const PQ: u64 = 16;
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            super::prr050_prr051_p2p_tests::start_node_with_fake_peer(
+                &tmp,
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await;
+        let reg = handle.peer_registry();
+        let (mut peer, _node_hs) = accept_fake_peer(&listener, chain_id, 0).await;
+
+        // The chain writer is busy (held) until `release` is dropped.
+        let (release, hold) = std_mpsc::channel::<()>();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::HoldForTest(hold))
+            .await
+            .expect("hold the writer");
+
+        for i in 0..PQ {
+            write_payload(
+                &mut peer,
+                &super::prr046_vote_tests::pq_vote_payload(i as u8),
+            )
+            .await
+            .expect("send PQ vote");
+        }
+        // A classical vote right behind them (for a block at or below LIB, so the vote
+        // processor settles it at once without the chain).
+        let sk = BlsSecretKey::from_seed(&[0x5Bu8; 32]).expect("bls key");
+        let sig = bls_sign_vote(&sk, &Checksum256::ZERO, true).expect("sign");
+        let vote = encode_vote_payload(&WireVoteMessage {
+            block_id: Checksum256::ZERO,
+            strong: true,
+            finalizer_key: antelope_primitives::WireBlsPublicKey(*sk.public_key().as_bytes()),
+            sig: antelope_primitives::WireBlsSignature(*sig.as_bytes()),
+        })
+        .expect("encode vote");
+        write_payload(&mut peer, &vote).await.expect("send vote");
+        let stats = wait_stats(&reg, "PQ votes dropped, later vote handled", |s| {
+            s.pq_votes_dropped == PQ && s.votes_dropped_below_lib + s.votes_dropped_disabled >= 1
         })
         .await;
         assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
