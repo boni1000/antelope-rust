@@ -3,6 +3,29 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.14] - 2026-12-13
+
+Coordinated `bpauth2` BP Peering Security Upgrade, Per-Host P2P Admission & Gossiped-Transaction DoS Caps, Bounded RSS & Zero-Scratch Fork-DB, Windows exFAT/NTFS/ReFS WAL Rollover + Hosted Windows CI, Live Legacy DPoS -> Savanna Follower Transition, Spring Consensus & Chain API Parity, Independent Alcor Finalizer Cross-Check, Playground & Agent Skills, Wire/`sysio` `S1`-`S4` Foundation, `sync_call` v1 Spec + Stage 1, and Multi-Tier Host-Function Vectors (`mldsa_verify` + `ed25519_verify`) release of **`antelope-rust`**.
+
+### Breaking Changes & Operator Notes
+
+- **Coordinated `bpauth1` -> `bpauth2` BP Peering Upgrade (#42):** Binds BP peering auth proofs to connection role (`Dialer`/`Listener`) under `antelope-bp-auth-v2`. `v0.1.0-beta.14` nodes advertise and accept only `bpauth2`; upgrade peering nodes together.
+- **Per-Host P2P Admission Caps & Misbehavior Cooldown (#48):** Adds `[p2p]` `max_peers_per_host = 8`, `misbehavior_cooldown_secs = 10`, `misbehavior_cooldown_max_secs = 600` (per IPv4 or IPv6 `/64`, loopback exempt; raise or disable behind external NAT/proxies).
+- **Gossiped-Transaction Failure Budgets & Hard Deadlines (#68):** Adds `[p2p]` `failed_trx_budget_ms = 250` and `failed_trx_refill_ms_per_sec = 50`, a shared node-wide `FailedTrxBudget` across public and BP listeners, hard deadlines on non-HTTP push lanes, and full-pool pre-check after deduplication.
+
+### Highlights
+
+- **RSS Memory Cap, Zero-Scratch Fork-DB & Bounded Cold Reads (#34, #36, #38, #39, #41, #51):** Bounds PQ action-proof payloads (4 MiB/block, 32 MiB/window, `details_omitted` + code `3990001`), zero-scratch fork-DB branch switches, off-lock cold block reads, 8-handle runtime cap, and 6-slot P2P sync cap with HTTP 408 admission deadlines.
+- **Windows exFAT / NTFS / ReFS WAL Rollover & Hosted Windows CI (#40, #44, #46, #47):** Atomic `blocks_tip.wal.previous` fallback with delete-shared detached readers, hardened recovery/cleanup, and hosted `Windows Storage` CI job.
+- **Live Legacy DPoS -> Savanna Follower Transition (#57, #31):** Legacy DPoS snapshot followers cross `switchtosvnn` live with restart/snapshot parity and zero chain-name special cases.
+- **P2P Intake & DoS Hardening (#42, #48, #54, #58, #68):** `bpauth2`, per-host limits & cooldowns, side-branch producer-signature-first validation, progressive 64 KiB->2x frame buffer sizing with 16 KiB pre-handshake cap, and gossiped-transaction failure budgets.
+- **Spring Consensus & Chain API Parity (#32, #33, #35, #64):** Native auth action parity, hard-fail scheduled tx billing, 5 new Spring chain routes, and `get_account` `cpu_limit.available` / `net_limit.available` parity (`max - used`).
+- **Alcor Light-Client Finalizer Cross-Check (#52) & Docs/Pages (#37):** Opt-in snapshot verifier cross-checks WASM finalizer policy against Spring `get_finalizer_info` before reporting ready.
+- **Smart Contract Playground, MCP Resources & Agent Skills (#43, #45, #49):** Theme refresh, keyboard nav, bundled `playground://skills/` MCP resources, and portable `.agents/skills` contract guides.
+- **Wire / `sysio` Single-Binary Parity (`S1`-`S4` Foundation: #50, #56, #59, #61):** Parity spec, `wire_sysio_v1` codecs & finality hashes, `nodeop` P2P catch-up & capture CLI, indexed WIRE v1 BLAKE3 snapshot reader library, and profile-tied `eosio`/`sysio` identity validation.
+- **`sync_call` v1 Spec & Stage 1 Preconditions (#55, #53, #62):** Locked `docs/research/sync-call-invariants.md`, iterator parity characterization, three-scope host context split, `FrameSavepoint`, `Arc`-pinned modules, nested-only `PoolExhausted` fallback, and depth-16 multi-tier tests.
+- **Cross-Implementation Host-Function Vectors (#60, #65):** Draft-1 JSON schema, 71 `mldsa_verify` + 58 `ed25519_verify` vectors, and 32 MiB native multi-tier runner asserting zero stack/pool/Winch fallbacks.
+
 ## [0.1.0-beta.13] - 2026-12-12
 
 SHiP Genesis Block `#1` + Offline Backfill, Spring 1.2.2 P2P Catch-Up Parity, `ModernCryptoV2`, Topology Gossip Phase 2 Encrypted BP Auto-Peering, Quiet Follower `-65%` CPU Optimization, and One-Binary Legacy DPoS / WAX Core (`W1`–`W4`) release of **`antelope-rust`**.
