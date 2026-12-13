@@ -118,6 +118,17 @@ pub enum EngineError {
     /// Engine failed to compile or prepare a rewritten module.
     #[error("module preparation failed: {reason}")]
     CompilationFailed { reason: String },
+    /// The module was not prepared before the limit given to
+    /// [`WasmEngine::prepare_until`]. Nothing is wrong with the module, and a later call
+    /// may succeed.
+    #[error("module preparation did not finish before the caller's limit")]
+    PrepareLimitExceeded,
+    /// The engine could not start preparing the module for a caller with a limit, see
+    /// [`WasmEngine::prepare_until`]: the work it would have to wait for is not running and
+    /// cannot be started now. Nothing is wrong with the module, and a later call may
+    /// succeed.
+    #[error("module preparation could not be started: the engine's compiler is busy")]
+    PrepareBusy,
     /// Engine could not allocate runtime resources or instance state.
     #[error("module instantiation failed: {reason}")]
     InstantiationFailed { reason: String },
@@ -224,6 +235,24 @@ pub trait WasmEngine: Send + Sync {
 
     /// Compiles or prepares an already-validated and rewritten module.
     fn prepare(&self, module: &RewrittenModule) -> Result<Self::Module, EngineError>;
+
+    /// [`Self::prepare`] for a caller that cannot wait past `wait_until`.
+    ///
+    /// An engine that compiles on the calling thread cannot be interrupted and ignores the
+    /// limit, which is the default. An engine that waits for a compile running elsewhere
+    /// stops waiting at the limit and returns [`EngineError::PrepareLimitExceeded`]; the
+    /// compile goes on and a later call picks up its result. Such an engine starts no
+    /// compile for a caller whose limit has already passed, and returns
+    /// [`EngineError::PrepareBusy`] without waiting when it cannot start one. The module an
+    /// engine returns must not depend on the limit, only whether it returns one.
+    fn prepare_until(
+        &self,
+        module: &RewrittenModule,
+        wait_until: Option<std::time::Instant>,
+    ) -> Result<Self::Module, EngineError> {
+        let _ = wait_until;
+        self.prepare(module)
+    }
 
     /// Executes `apply(receiver, code, action)` against `host` using dynamic limits
     /// supplied in `invocation`.

@@ -832,9 +832,8 @@ impl PreparedCache {
         }
     }
 
-    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution),
-    /// evicting the least-recently-used module if at capacity, and returns
-    /// `(lru_slot, needs_negative_grow_savepoint)`.
+    /// [`Self::prepare_on_miss_until`] with no wait limit.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn prepare_on_miss(
         &mut self,
@@ -848,13 +847,58 @@ impl PreparedCache {
         allow_modern_profile: bool,
         block_num: u32,
     ) -> Result<(usize, bool), ChainError> {
+        match self.prepare_on_miss_until(
+            code_hash,
+            vm_type,
+            vm_version,
+            raw_wasm,
+            wasm_cfg,
+            whitelisted,
+            custom_intrinsics,
+            allow_modern_profile,
+            block_num,
+            None,
+        ) {
+            Ok(prepared) => Ok(prepared),
+            Err(PrepareMissError::Chain(error)) => Err(error),
+            Err(PrepareMissError::WaitLimit | PrepareMissError::Busy) => {
+                Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: "module preparation stopped at a wait limit that was not set".into(),
+                })
+            }
+        }
+    }
+
+    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution),
+    /// evicting the least-recently-used module if at capacity, and returns
+    /// `(lru_slot, needs_negative_grow_savepoint)`.
+    ///
+    /// With `wait_until`, an engine that waits for a compilation running elsewhere stops
+    /// waiting then, and this returns [`PrepareMissError::WaitLimit`] with nothing cached,
+    /// or [`PrepareMissError::Busy`] at once if the engine cannot start that compilation.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_on_miss_until(
+        &mut self,
+        code_hash: Checksum256,
+        vm_type: u8,
+        vm_version: u8,
+        raw_wasm: &[u8],
+        wasm_cfg: &WasmConfig,
+        whitelisted: &[&str],
+        custom_intrinsics: &[&str],
+        allow_modern_profile: bool,
+        block_num: u32,
+        wait_until: Option<Instant>,
+    ) -> Result<(usize, bool), PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
         if !valid_profile {
             return Err(ChainError::ValidationFailed {
                 block_num,
                 reason: format!("unsupported contract VM profile ({vm_type}, {vm_version})"),
-            });
+            }
+            .into());
         }
         self.ensure_wasm_config(wasm_cfg)?;
         let key = (code_hash, vm_type, vm_version);
@@ -925,16 +969,25 @@ impl PreparedCache {
                     })?;
                 let needs_savepoint = rewritten.may_shrink_memory
                     && rewritten.internal_exports.mem_bytes_global.is_none();
-                let prepared =
-                    engine
-                        .prepare(&rewritten)
-                        .map_err(|e| ChainError::ValidationFailed {
+                let prepared = match engine.prepare_until(&rewritten, wait_until) {
+                    Ok(prepared) => prepared,
+                    Err(antelope_wasm_engine::EngineError::PrepareLimitExceeded) => {
+                        return Err(PrepareMissError::WaitLimit);
+                    }
+                    Err(antelope_wasm_engine::EngineError::PrepareBusy) => {
+                        return Err(PrepareMissError::Busy);
+                    }
+                    Err(e) => {
+                        return Err(ChainError::ValidationFailed {
                             block_num,
                             reason: format!(
                                 "wasmtime ({}) module preparation failed for {code_hash}: {e}",
                                 self.tier.as_str()
                             ),
-                        })?;
+                        }
+                        .into());
+                    }
+                };
                 if prepared.fell_back_to_winch() {
                     self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
                     self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
@@ -1017,6 +1070,9 @@ impl PreparedCache {
 
     /// Replaces a native-guard-page cached Wasmtime module with a full software-bounds-guarded
     /// compiled module after a rare contract invokes signed-negative `memory.grow(delta < 0)`.
+    ///
+    /// This is a second compilation of the contract, under its own cache key, so
+    /// `wait_until` bounds it exactly as it bounds [`Self::prepare_on_miss_until`].
     #[allow(clippy::too_many_arguments)]
     fn reprepare_software_bounds_fallback(
         &mut self,
@@ -1028,7 +1084,8 @@ impl PreparedCache {
         whitelisted: &[&str],
         custom_intrinsics: &[&str],
         block_num: u32,
-    ) -> Result<usize, ChainError> {
+        wait_until: Option<Instant>,
+    ) -> Result<usize, PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let key = (code_hash, vm_type, vm_version);
         if let EngineBackend::Wasmtime {
@@ -1052,15 +1109,25 @@ impl PreparedCache {
                         "WASM software-bounds fallback rewrite failed for {code_hash}: {e}"
                     ),
                 })?;
-            let prepared = engine.prepare(&rewritten).map_err(|e| {
-                ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!(
-                        "wasmtime ({}) software-bounds fallback preparation failed for {code_hash}: {e}",
-                        self.tier.as_str()
-                    ),
+            let prepared = match engine.prepare_until(&rewritten, wait_until) {
+                Ok(prepared) => prepared,
+                Err(antelope_wasm_engine::EngineError::PrepareLimitExceeded) => {
+                    return Err(PrepareMissError::WaitLimit);
                 }
-            })?;
+                Err(antelope_wasm_engine::EngineError::PrepareBusy) => {
+                    return Err(PrepareMissError::Busy);
+                }
+                Err(e) => {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "wasmtime ({}) software-bounds fallback preparation failed for {code_hash}: {e}",
+                            self.tier.as_str()
+                        ),
+                    }
+                    .into());
+                }
+            };
             if prepared.fell_back_to_winch() {
                 self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
                 self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
@@ -5669,6 +5736,55 @@ impl TxDeadline {
     }
 }
 
+/// Why [`PreparedCache::prepare_on_miss_until`] or
+/// [`PreparedCache::reprepare_software_bounds_fallback`] returned no module.
+enum PrepareMissError {
+    Chain(ChainError),
+    /// The engine did not finish before the caller's wait limit. Nothing is wrong with the
+    /// contract: a compilation of it that was running goes on, and a later transaction
+    /// finds it done.
+    WaitLimit,
+    /// The engine could not start compiling the contract now, and did not wait. Nothing is
+    /// wrong with the contract.
+    Busy,
+}
+
+impl PrepareMissError {
+    /// The failure of a transaction that had to stop at `receiver` because of this.
+    /// `what` names the compilation: "" for the first one of a contract.
+    fn into_tx_error(
+        self,
+        billing_mode: &TxCpuBillingMode<'_>,
+        tx_deadline: &TxDeadline,
+        block_num: u32,
+        receiver: Name,
+        act: &Action,
+        what: &str,
+    ) -> TxExecError {
+        let reason = match self {
+            Self::Chain(error) => return TxExecError::NonDeterministic(error),
+            Self::WaitLimit => format!(
+                "transaction deadline exceeded while {receiver} was being compiled{what} <= {}::{}",
+                act.account, act.name
+            ),
+            // "compiler busy" is what the HTTP API maps to a retryable deadline error.
+            Self::Busy => format!(
+                "compiler busy: {receiver} is not compiled{what} and no compilation could be started for it <= {}::{}",
+                act.account, act.name
+            ),
+        };
+        // Not a failure of the transaction's own making: block production defers it
+        // unless it has used up its own CPU cap.
+        classify_deadline_err(billing_mode, tx_deadline, block_num, reason)
+    }
+}
+
+impl From<ChainError> for PrepareMissError {
+    fn from(error: ChainError) -> Self {
+        Self::Chain(error)
+    }
+}
+
 fn classify_deadline_err(
     billing_mode: &TxCpuBillingMode<'_>,
     tx_deadline: &TxDeadline,
@@ -7361,10 +7477,27 @@ fn execute_action_tree<B: FinalizedBackend>(
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
                 let custom_refs = env.effective_custom_intrinsics();
+                // Not worth starting a compilation for: the check after it would fail the
+                // transaction in the same way.
+                if tx_deadline.is_expired() {
+                    return Err(classify_deadline_err(
+                        billing_mode,
+                        tx_deadline,
+                        env.block_num,
+                        format!(
+                            "transaction deadline exceeded before compiling {cur_receiver} <= {}::{}",
+                            act.account, act.name
+                        ),
+                    ));
+                }
                 let compile_t0 = Instant::now();
-                let (slot, savepoint) = env
+                // A transaction with a hard cap does not wait for a compilation past it.
+                // Speculative execution has one, and so does block production (its
+                // production deadline). Applying a block has none and is unchanged.
+                let wait_until = tx_deadline.hard_cap;
+                let prepared = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {
-                        wasm_cache.prepare_on_miss(
+                        match wasm_cache.prepare_on_miss_until(
                             code_hash,
                             receiver_meta_post_native.vm_type,
                             receiver_meta_post_native.vm_version,
@@ -7374,10 +7507,28 @@ fn execute_action_tree<B: FinalizedBackend>(
                             &custom_refs,
                             allow_modern_profile,
                             env.block_num,
-                        )
+                            wait_until,
+                        ) {
+                            Ok(prepared) => Ok(Ok(prepared)),
+                            Err(PrepareMissError::Chain(error)) => Err(error),
+                            Err(stopped) => Ok(Err(stopped)),
+                        }
                     })
                     .map_err(TxExecError::NonDeterministic)?;
                 tx_deadline.pause_for(compile_t0.elapsed());
+                let (slot, savepoint) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(stopped) => {
+                        return Err(stopped.into_tx_error(
+                            billing_mode,
+                            tx_deadline,
+                            env.block_num,
+                            cur_receiver,
+                            act,
+                            "",
+                        ));
+                    }
+                };
                 (slot, savepoint, false)
             };
 
@@ -7481,7 +7632,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 let fb_compile_t0 = Instant::now();
                 let fb_slot = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {
-                        wasm_cache.reprepare_software_bounds_fallback(
+                        match wasm_cache.reprepare_software_bounds_fallback(
                             code_hash,
                             receiver_meta_post_native.vm_type,
                             receiver_meta_post_native.vm_version,
@@ -7490,10 +7641,28 @@ fn execute_action_tree<B: FinalizedBackend>(
                             wl_refs,
                             &custom_refs,
                             env.block_num,
-                        )
+                            tx_deadline.hard_cap,
+                        ) {
+                            Ok(slot) => Ok(Ok(slot)),
+                            Err(PrepareMissError::Chain(error)) => Err(error),
+                            Err(stopped) => Ok(Err(stopped)),
+                        }
                     })
                     .map_err(TxExecError::NonDeterministic)?;
                 tx_deadline.pause_for(fb_compile_t0.elapsed());
+                let fb_slot = match fb_slot {
+                    Ok(slot) => slot,
+                    Err(stopped) => {
+                        return Err(stopped.into_tx_error(
+                            billing_mode,
+                            tx_deadline,
+                            env.block_num,
+                            cur_receiver,
+                            act,
+                            " for its fallback retry",
+                        ));
+                    }
+                };
                 if tx_deadline.is_expired() {
                     return Err(classify_deadline_err(
                         billing_mode,
@@ -7870,6 +8039,67 @@ mod tests {
     use core::str::FromStr;
 
     use super::*;
+
+    /// A transaction that had to stop because its contract is not compiled has done
+    /// nothing wrong: block production defers it, and only a transaction that had already
+    /// used up its own CPU cap fails for good.
+    #[test]
+    fn a_transaction_stopped_at_a_compilation_is_deferred_by_block_production() {
+        let alice = Name::from_str("alice").expect("name");
+        let act = Action {
+            account: alice,
+            name: Name::from_str("write").expect("name"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let start = Instant::now();
+        let deadline = TxDeadline::from_budget(start, 1_000_000, None);
+        let producing = |tx_self_cap_us| TxCpuBillingMode::Producing {
+            tx_start: start,
+            min_cpu_us: 100,
+            tx_self_cap_us,
+            remaining_block_cpu_us: 1_000_000,
+            production_deadline: None,
+        };
+        let speculative = TxCpuBillingMode::SpeculativeSigned {
+            tx_start: start,
+            max_time_us: 1_000_000,
+        };
+        let stopped = || [PrepareMissError::Busy, PrepareMissError::WaitLimit];
+        let texts = ["compiler busy: alice is not compiled", "was being compiled"];
+
+        for (stopped, text) in stopped().into_iter().zip(texts) {
+            match stopped.into_tx_error(&producing(1_000_000), &deadline, 7, alice, &act, "") {
+                TxExecError::TransientBudget(e) => {
+                    assert!(e.to_string().contains(text), "{e}");
+                }
+                _ => panic!("block production must defer the transaction"),
+            }
+        }
+        for stopped in stopped() {
+            assert!(matches!(
+                stopped.into_tx_error(&producing(0), &deadline, 7, alice, &act, ""),
+                TxExecError::Permanent(_)
+            ));
+        }
+        for (stopped, text) in stopped().into_iter().zip(texts) {
+            match stopped.into_tx_error(&speculative, &deadline, 7, alice, &act, " again") {
+                TxExecError::Permanent(e) => {
+                    assert!(e.to_string().contains(text), "{e}");
+                    assert!(e.to_string().contains(" again"), "{e}");
+                }
+                _ => panic!("a speculative transaction fails"),
+            }
+        }
+        let other = PrepareMissError::Chain(ChainError::ValidationFailed {
+            block_num: 7,
+            reason: "rewrite failed".into(),
+        });
+        assert!(matches!(
+            other.into_tx_error(&speculative, &deadline, 7, alice, &act, ""),
+            TxExecError::NonDeterministic(_)
+        ));
+    }
 
     #[test]
     fn execution_tier_parses_formats_and_defaults_to_wasmi() {

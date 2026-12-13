@@ -1042,7 +1042,12 @@ fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
     {
         return SpringRpcError::TxCpuUsageExceeded(owned);
     }
-    if lower.contains("deadline exceeded") || lower.contains("deadline_exception") {
+    // "compiler busy": the contract is not compiled and the node would not wait for it.
+    // Like a deadline, it says nothing about the transaction, which may be sent again.
+    if lower.contains("deadline exceeded")
+        || lower.contains("deadline_exception")
+        || lower.contains("compiler busy")
+    {
         return SpringRpcError::DeadlineException(owned);
     }
 
@@ -6635,6 +6640,24 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A contract that is not compiled yet says nothing about the transaction, so the
+    /// client must get the retryable deadline error and not an action failure.
+    #[test]
+    fn a_busy_compiler_is_reported_as_a_deadline_and_not_as_an_action_failure() {
+        for reason in [
+            "compiler busy: alice is not compiled and no compilation could be started for it <= alice::write",
+            "transaction deadline exceeded while alice was being compiled <= alice::write",
+        ] {
+            assert!(
+                matches!(
+                    classify_chain_validation_error(reason),
+                    SpringRpcError::DeadlineException(_)
+                ),
+                "{reason}"
+            );
+        }
+    }
     use std::sync::atomic::AtomicBool;
 
     use antelope_chain::{Authority, RawTableRow};

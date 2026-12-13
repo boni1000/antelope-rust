@@ -10978,9 +10978,12 @@ const PUSH_TRX_MAX_TIME_LIMIT: Duration = Duration::from_secs(30);
 /// [`PUSH_TRX_COMPILE_ALLOWANCE`], and no later than `sender_left` from the start when the
 /// sender has a budget.
 ///
-/// The chain checks the deadline before each action and enforces it inside contract
-/// execution. It does not interrupt a contract compilation that is under way, so a
-/// transaction can pass its deadline by one compilation, which the compiler bounds itself.
+/// The chain checks the deadline before each action and before it compiles a contract, and
+/// enforces it inside contract execution. A transaction also stops waiting for the
+/// out-of-process compiler at its deadline: it fails, the compilation goes on, and a later
+/// transaction finds the contract compiled. A compilation on the writer thread itself (every
+/// engine but `cranelift`) cannot be interrupted once started, so a transaction can pass
+/// its deadline by one of those.
 fn push_trx_hard_deadline(
     started: Instant,
     time_limit_us: u64,
