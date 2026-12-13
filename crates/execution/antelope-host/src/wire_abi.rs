@@ -2202,7 +2202,11 @@ pub fn validate_wire_wasm_setcode_imports(wasm: &[u8]) -> Result<Vec<String>, Ab
             }
             // Custom (0) and remaining MVP sections (3..=11): framing and order already validated above.
             0 | 3..=11 => {}
-            12.. => unreachable!("section_id > 11 rejected above"),
+            12.. => {
+                return Err(AbiImportError::InvalidWasm(format!(
+                    "unknown non-MVP WASM section id {section_id}"
+                )));
+            }
         }
     }
 

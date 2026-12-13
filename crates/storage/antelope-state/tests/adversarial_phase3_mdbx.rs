@@ -1184,6 +1184,7 @@ fn mdbx_drop_reopen_crash_durability_across_all_durability_modes() {
             growth_step_bytes: 512 * 1024,
             max_readers: 64,
             max_tables: 64,
+            ..MdbxOptions::default()
         };
 
         {

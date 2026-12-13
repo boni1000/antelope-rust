@@ -7,7 +7,8 @@ use antelope_state::{
     KV_DEFAULT_MAX_ITERATORS, KV_DEFAULT_MAX_KEY_SIZE, KV_DEFAULT_MAX_SECONDARY_KEY_SIZE,
     KV_DEFAULT_MAX_VALUE_SIZE, KV_HARD_MAX_ITERATORS, KV_HARD_MAX_KEY_SIZE, KV_HARD_MAX_VALUE_SIZE,
     KV_MAX_TABLE_ID, KV_SECONDARY_HANDLE_TAG, KvError, KvIteratorContext, KvIteratorStatus,
-    KvLimits, RamDelta, ReversibleLimits, StateStore, StorageSlot, UndoLevel, UndoSession,
+    KvLimits, MdbxOptions, RamDelta, ReversibleLimits, StateError, StateStore, StorageSlot,
+    UndoLevel, UndoSession, WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES, WIRE_MDBX_PAGE_SIZE_BYTES,
     WireKvIndexRow, WireKvRow, byte_successor, checked_table_id, decode_wire_kv_index_key,
     decode_wire_kv_key, encode_wire_kv_index_key, encode_wire_kv_key, wire_kv_index_object_ram,
     wire_kv_object_ram,
@@ -1066,12 +1067,18 @@ fn mdbx_and_redb_ceiling_3084b_index_keys_and_merged_overlay_iteration() {
     // --- 1. MDBX: store & commit 3,084B escaped WireKvIndex key + 1 MiB WireKv row, reopen, iterate ---
     let mdbx_dir = dir.path().join("wire_kv_mdbx_ceilings");
     {
-        let mut s = ChainState::open_mdbx(
+        let mut s = ChainState::open_mdbx_with_options(
             &mdbx_dir,
             DurabilityMode::Durable,
+            MdbxOptions::for_wire_profile(),
             ReversibleLimits::default(),
         )
         .unwrap();
+        assert_eq!(
+            s.backend().page_size().unwrap() as usize,
+            WIRE_MDBX_PAGE_SIZE_BYTES
+        );
+        assert!(s.backend().max_key_size().unwrap() >= WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES);
         let mut blk = s.open_block_session().unwrap();
         let mut c = KvIteratorContext::new(CONTRACT_A, false, KvLimits::hard_ceilings()).unwrap();
 
@@ -1100,12 +1107,18 @@ fn mdbx_and_redb_ceiling_3084b_index_keys_and_merged_overlay_iteration() {
         s.commit_irreversible(1).unwrap();
     }
     {
-        let mut s = ChainState::open_mdbx(
+        let mut s = ChainState::open_mdbx_with_options(
             &mdbx_dir,
             DurabilityMode::Durable,
+            MdbxOptions::for_wire_profile(),
             ReversibleLimits::default(),
         )
         .unwrap();
+        assert_eq!(
+            s.backend().page_size().unwrap() as usize,
+            WIRE_MDBX_PAGE_SIZE_BYTES
+        );
+        assert!(s.backend().max_key_size().unwrap() >= WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES);
         let mut c = KvIteratorContext::new(CONTRACT_A, false, KvLimits::hard_ceilings()).unwrap();
 
         // Verify 1,024B primary key + 1 MiB value survived MDBX round-trip.
@@ -1332,4 +1345,113 @@ fn oversized_keys_on_read_erase_and_lower_bound_paths_are_bounded_and_exact() {
     let r_end = ctx.kv_idx_key(&state, hs_end as u32, 0, &mut dst).unwrap();
     assert_eq!(r_end.status, KvIteratorStatus::End);
     ctx.kv_idx_destroy(hs_end as u32).unwrap();
+}
+
+#[test]
+fn mdbx_default_preserves_os_page_size_and_wire_profile_rejects_4k_db_on_open() {
+    // Default MdbxOptions keeps OS-default page_size (`None`) and no extra key-size gate
+    // so Spring-family chains see zero layout change.
+    let def = MdbxOptions::default();
+    assert_eq!(def.page_size, None);
+    assert_eq!(def.min_max_key_size_bytes, None);
+
+    let wire = MdbxOptions::for_wire_profile();
+    assert_eq!(wire.page_size, Some(WIRE_MDBX_PAGE_SIZE_BYTES));
+    assert_eq!(
+        wire.min_max_key_size_bytes,
+        Some(WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES)
+    );
+    assert_eq!(WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES, 3084);
+
+    let dir = tempdir().unwrap();
+    let db_4k_dir = dir.path().join("spring_4k_db");
+
+    // Create a 4 KiB page-size MDBX environment (standard 4 KiB OS page size).
+    {
+        let opts_4k = MdbxOptions {
+            page_size: Some(4096),
+            ..MdbxOptions::default()
+        };
+        let s = ChainState::open_mdbx_with_options(
+            &db_4k_dir,
+            DurabilityMode::Durable,
+            opts_4k,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(s.backend().page_size().unwrap(), 4096);
+        assert!(s.backend().max_key_size().unwrap() < WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES);
+    }
+
+    // Reopening with default Spring options succeeds cleanly.
+    {
+        let s = ChainState::open_mdbx(
+            &db_4k_dir,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(s.backend().page_size().unwrap(), 4096);
+    }
+
+    // Reopening that 4 KiB DB with `MdbxOptions::for_wire_profile()` fails loudly at open time!
+    match ChainState::open_mdbx_with_options(
+        &db_4k_dir,
+        DurabilityMode::Durable,
+        MdbxOptions::for_wire_profile(),
+        ReversibleLimits::default(),
+    ) {
+        Err(StateError::Backend(msg)) => {
+            assert!(
+                msg.contains("max_key_size") && msg.contains("3084"),
+                "unexpected error message: {msg}"
+            );
+        }
+        Err(other) => panic!("expected StateError::Backend, got {other:?}"),
+        Ok(_) => panic!("expected opening 4 KiB DB with for_wire_profile() to fail"),
+    }
+}
+
+#[test]
+fn kv_idx_store_accepts_empty_pri_key_and_empty_sec_key_matching_upstream() {
+    // Verified against Wire-Network/wire-sysio@6508c9e8 `apply_context.cpp:1858-1919` &
+    // `kv_database.cpp:94-99`: `kv_idx_store` checks `!read_only`, key ceilings, and
+    // `payer != 0`, and permits both 0-byte `sec_key` and 0-byte `pri_key`.
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let mut ctx = KvIteratorContext::with_defaults(CONTRACT_A, false);
+
+    let d_store = ctx
+        .kv_idx_store(&mut state, PAYER_ALICE, 7, b"", b"")
+        .unwrap();
+    assert_eq!(
+        d_store.as_slice(),
+        &[RamDelta {
+            account: PAYER_ALICE,
+            delta: BILLABLE_SIZE_WIRE_KV_INDEX_OBJECT as i64,
+        }]
+    );
+
+    let sh = ctx
+        .kv_idx_find_secondary(&state, CONTRACT_A, 7, b"")
+        .unwrap();
+    assert!(sh >= 0);
+    let mut buf = [0u8; 8];
+    let rk = ctx.kv_idx_key(&state, sh as u32, 0, &mut buf).unwrap();
+    assert_eq!(rk.status, KvIteratorStatus::Ok);
+    assert_eq!(rk.actual_size, 0);
+    let rpk = ctx
+        .kv_idx_primary_key(&state, sh as u32, 0, &mut buf)
+        .unwrap();
+    assert_eq!(rpk.status, KvIteratorStatus::Ok);
+    assert_eq!(rpk.actual_size, 0);
+    ctx.kv_idx_destroy(sh as u32).unwrap();
+
+    let d_rm = ctx.kv_idx_remove(&mut state, 7, b"", b"").unwrap();
+    assert_eq!(
+        d_rm.as_slice(),
+        &[RamDelta {
+            account: PAYER_ALICE,
+            delta: -(BILLABLE_SIZE_WIRE_KV_INDEX_OBJECT as i64),
+        }]
+    );
 }

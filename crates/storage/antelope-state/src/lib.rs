@@ -67,12 +67,13 @@ pub use kv::{
     KV_DEFAULT_MAX_VALUE_SIZE, KV_HANDLE_RESERVED_MASK, KV_HANDLE_SLOT_INDEX_MASK,
     KV_HARD_MAX_ITERATORS, KV_HARD_MAX_KEY_SIZE, KV_HARD_MAX_SECONDARY_KEY_SIZE,
     KV_HARD_MAX_VALUE_SIZE, KV_MAX_TABLE_ID, KV_SECONDARY_HANDLE_TAG, KvEraseResult, KvError,
-    KvIteratorContext, KvIteratorStatus, KvLimits, KvReadSliceResult, KvSetResult, WireKvIndexRow,
-    WireKvRow, byte_successor, checked_table_id, decode_wire_kv_index_key, decode_wire_kv_key,
-    decode_wire_kv_value, encode_wire_kv_index_key, encode_wire_kv_index_sec_prefix,
-    encode_wire_kv_key, encode_wire_kv_value,
+    KvIteratorContext, KvIteratorStatus, KvLimits, KvReadSliceResult, KvSetResult,
+    WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES, WireKvIndexRow, WireKvRow, byte_successor,
+    checked_table_id, decode_wire_kv_index_key, decode_wire_kv_key, decode_wire_kv_value,
+    encode_wire_kv_index_key, encode_wire_kv_index_sec_prefix, encode_wire_kv_key,
+    encode_wire_kv_value,
 };
-pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
+pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats, WIRE_MDBX_PAGE_SIZE_BYTES};
 pub use ram::{
     BILLABLE_ALIGNMENT, BILLABLE_SIZE_GENERATED_TRANSACTION, BILLABLE_SIZE_INDEX_DOUBLE,
     BILLABLE_SIZE_INDEX_LONG_DOUBLE, BILLABLE_SIZE_INDEX64, BILLABLE_SIZE_INDEX128,

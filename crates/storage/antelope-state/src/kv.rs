@@ -78,7 +78,7 @@ const WIRE_KV_MAX_ENCODED_KEY_LEN: usize = KV_TABLE_PREFIX_LEN + (KV_HARD_MAX_KE
 
 /// Maximum encoded B+tree key length in [`StorageSlot::WireKvIndex`]
 /// (`10 + 2 * 1024 + 2 + 1024 = 3084`).
-const WIRE_KV_INDEX_MAX_ENCODED_KEY_LEN: usize = KV_TABLE_PREFIX_LEN
+pub const WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES: usize = KV_TABLE_PREFIX_LEN
     + (KV_HARD_MAX_SECONDARY_KEY_SIZE as usize) * 2
     + 2
     + (KV_HARD_MAX_KEY_SIZE as usize);
@@ -1583,6 +1583,11 @@ impl KvIteratorContext {
     // =========================================================================
 
     /// 13. `kv_idx_store(payer, table_id, pri_key, sec_key)` (`apply_context.cpp:1858-1919`).
+    ///
+    /// Note: Matches upstream `Wire-Network/wire-sysio@6508c9e8` (`kv_database.cpp:94-99` and
+    /// `apply_context.cpp:1858-1919`) — enforces `!read_only`, `sec_key <= max_secondary_key_size`,
+    /// `pri_key <= max_key_size`, and `payer != 0`, while permitting 0-byte `sec_key` and 0-byte
+    /// `pri_key`.
     pub fn kv_idx_store<B: FinalizedBackend>(
         &mut self,
         state: &mut ChainState<B>,
@@ -1939,7 +1944,7 @@ impl KvIteratorContext {
             if let Some(next_prefix) = next_table_prefix(code, tid) {
                 next_prefix.to_vec()
             } else {
-                vec![0xFFu8; WIRE_KV_INDEX_MAX_ENCODED_KEY_LEN + 1]
+                vec![0xFFu8; WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES + 1]
             }
         } else {
             encode_wire_kv_index_key(code, tid, &current_sec, &current_pri)

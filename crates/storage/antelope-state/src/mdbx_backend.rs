@@ -25,6 +25,7 @@ use crate::backend::{
     DurabilityMode, FinalizedBackend, MvccScanPage, MvccWatermark, SCAN_PAGE_INITIAL_CAP_MAX,
     SlotScanVisitor, SlotVisitor, StorageWriteOp, decode_watermark_pair,
 };
+use crate::kv::WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES;
 use crate::state::{META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY};
 use crate::store::{KeyValuePair, StateError};
 use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
@@ -50,11 +51,11 @@ const DEFAULT_MAX_READERS: u32 = 126;
 /// Default maximum named tables (`64 >= NUM_STORAGE_SLOTS (36)`).
 const DEFAULT_MAX_TABLES: u64 = 64;
 
-/// Creation page size for new MDBX environments (`16 KiB`, `BRANCH_NODE_MAX ≈ 8,172 B`),
-/// ensuring worst-case Wire `kv_index_object` keys (1,024 B all-zero `sec_key` + 1,024 B
-/// `pri_key` = `3,084 B` escaped) fit comfortably within MDBX B+tree branch nodes on both
-/// Linux and Windows. Existing on-disk databases keep their existing page size automatically.
-const DEFAULT_CREATE_PAGE_SIZE: usize = 16 * 1024;
+/// Recommended creation page size for Wire-profile MDBX environments (`16 KiB`,
+/// `BRANCH_NODE_MAX ≈ 8,172 B`), ensuring worst-case Wire `kv_index_object` keys
+/// (1,024 B all-zero `sec_key` + 1,024 B `pri_key` = `3,084 B` escaped) fit comfortably
+/// within MDBX B+tree branch nodes on both Linux and Windows.
+pub const WIRE_MDBX_PAGE_SIZE_BYTES: usize = 16 * 1024;
 
 /// Configuration options for opening an [`MdbxBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,14 @@ pub struct MdbxOptions {
     pub max_readers: u32,
     /// Maximum named tables (clamped to `>= NUM_STORAGE_SLOTS`; default: `64`).
     pub max_tables: u64,
+    /// Optional page size in bytes when creating a brand-new MDBX environment (`None` = OS
+    /// default page size, preserving exact existing Spring-family database layout). Ignored
+    /// when opening an existing `mdbx.dat`, which always keeps its on-disk page size.
+    pub page_size: Option<usize>,
+    /// Optional minimum MDBX `max_key_size()` required on open (`None` = no extra check).
+    /// When set (e.g. via [`MdbxOptions::for_wire_profile`]), opening an environment whose
+    /// page size cannot store keys of at least this length fails loudly at open time.
+    pub min_max_key_size_bytes: Option<usize>,
 }
 
 impl Default for MdbxOptions {
@@ -79,6 +88,22 @@ impl Default for MdbxOptions {
             growth_step_bytes: DEFAULT_GROWTH_STEP_BYTES,
             max_readers: DEFAULT_MAX_READERS,
             max_tables: DEFAULT_MAX_TABLES,
+            page_size: None,
+            min_max_key_size_bytes: None,
+        }
+    }
+}
+
+impl MdbxOptions {
+    /// Returns MDBX options tuned for Wire-profile chains (`16 KiB` page size on creation and
+    /// open-time enforcement that `max_key_size() >= WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES`
+    /// (`3,084 B`), failing loudly if opened against an undersized 4 KiB database).
+    #[must_use]
+    pub fn for_wire_profile() -> Self {
+        Self {
+            page_size: Some(WIRE_MDBX_PAGE_SIZE_BYTES),
+            min_max_key_size_bytes: Some(WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES),
+            ..Self::default()
         }
     }
 }
@@ -360,6 +385,29 @@ mod ffi_bridge {
             })
         }
 
+        /// Returns the MDBX environment's maximum supported key size in bytes for default
+        /// non-dupsort tables (`mdbx_env_get_maxkeysize_ex(env, MDBX_DB_DEFAULTS)`).
+        pub(super) fn max_key_size(&self) -> Result<usize, StateError> {
+            // SAFETY: `self.db` owns a live, opened `MDBX_env*` valid for `&self`.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_get_maxkeysize_ex(self.db.ptr().0, mdbx_sys::MDBX_DB_DEFAULTS)
+            };
+            if rc < 0 {
+                return Err(map_mdbx_err("max_key_size", MdbxError::from_err_code(rc)));
+            }
+            usize::try_from(rc).map_err(|_| {
+                StateError::Backend(format!("mdbx max_key_size overflowed usize: {rc}"))
+            })
+        }
+
+        /// Returns the MDBX environment's active on-disk page size in bytes.
+        pub(super) fn page_size(&self) -> Result<u32, StateError> {
+            self.db
+                .stat()
+                .map(|stat| stat.page_size())
+                .map_err(|e| map_mdbx_err("stat page_size", e))
+        }
+
         pub(super) fn pin_ro_scope(self: &Arc<Self>) -> Result<PinnedRoScopeGuard, StateError> {
             let mut guard = self.acquire_ro_txn()?;
             let shard = guard.shard;
@@ -578,7 +626,7 @@ impl MdbxBackend {
         let page_size = if dir_path.join("mdbx.dat").exists() {
             None
         } else {
-            Some(PageSize::Set(DEFAULT_CREATE_PAGE_SIZE))
+            options.page_size.map(PageSize::Set)
         };
 
         let db_opts = DatabaseOptions {
@@ -600,6 +648,17 @@ impl MdbxBackend {
 
         let env = Arc::new(MdbxEnvOwner::open(&dir_path, db_opts)?);
 
+        if let Some(required_max_key_size) = options.min_max_key_size_bytes {
+            let actual_max_key_size = env.max_key_size()?;
+            if actual_max_key_size < required_max_key_size {
+                let actual_page_size = env.page_size().unwrap_or(0);
+                return Err(StateError::Backend(format!(
+                    "mdbx environment '{}' has max_key_size={actual_max_key_size} B (page_size={actual_page_size} B), which is below required minimum {required_max_key_size} B; recreate the database with a larger page size (e.g. MdbxOptions::for_wire_profile())",
+                    dir_path.display()
+                )));
+            }
+        }
+
         Ok(Self {
             env,
             dir_path,
@@ -617,6 +676,16 @@ impl MdbxBackend {
     #[must_use]
     pub const fn durability(&self) -> DurabilityMode {
         self.durability
+    }
+
+    /// Returns the active MDBX environment page size in bytes.
+    pub fn page_size(&self) -> Result<u32, StateError> {
+        self.env.page_size()
+    }
+
+    /// Returns the MDBX environment's maximum key size in bytes for default tables.
+    pub fn max_key_size(&self) -> Result<usize, StateError> {
+        self.env.max_key_size()
     }
 
     /// Returns current sharded `RO` transaction pool (`reset`/`renew`) telemetry counters.
