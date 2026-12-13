@@ -61,8 +61,8 @@ Speaks standard JSON-RPC 2.0 MCP (`2024-11-05`) over stdio. When `--ui-listen <A
 | `tx_simulate` | Dry-runs an action with zero persistent state mutation, returning full trace, ABI-decoded diffs, RAM deltas, and optional lockstep proof. |
 | `tx_execute` | Commits an action in a real Savanna block, returning console output, nested action tree, before → after table diffs, and RAM deltas. |
 | `tx_transact` | Runs several actions as one transaction: all of them apply or none does. Set `simulate` for a dry run. |
-| `account_grant_code` | Adds `account@eosio.code` to the account's active permission so its contract can send inline actions, for example to pay out tokens it holds. |
-| `chain_advance` | Produces empty blocks so block time and height move forward, for testing expiry, vesting and cooldowns. |
+| `account_grant_code` | Adds `account@eosio.code` to the account's active permission so its contract can send inline actions, for example to pay out tokens it holds. With `code_accounts`, other contracts are trusted instead, so a contract can pay out of a treasury or rewards account. |
+| `chain_advance` | Moves chain time forward for testing expiry, vesting and cooldowns: `blocks` produces that many empty blocks, `seconds` skips a long wait with a single block. |
 | `table_query` | Queries any multi-index table through its primary or a secondary index (`index_position`, `key_type`), with inclusive bounds and reverse order. Returns raw hex and `rs_abieos` ABI-decoded JSON rows. |
 | `state_snapshot` / `state_revert` | Save or restore a named local checkpoint. |
 | `invariant_fuzz` | Runs deterministic property-based fuzzing and returns minimized counterexample traces on invariant failure. |
@@ -94,7 +94,7 @@ The SDK has two layers, and a contract can mix them:
 | Layer | What it gives you | Example |
 | --- | --- | --- |
 | Core, no allocation | Host calls, `Name`, the primary table handle `TableI64`, and a fixed-buffer `Reader` and `Writer`. | [tally.rs](../.agents/skills/antelope-contracts/assets/tally.rs) |
-| Heap-backed | `Vec`, `String`, `BTreeMap` and `format!`; `Symbol`, `Asset` and 128-bit integers; the `Pack` and `Unpack` codec; typed `Table<R>` with 64, 128 and 256-bit secondary indexes; `Singleton`; inline `Action`s; typed return values; `keccak256`, `sha512` and `k1_recover`. | [token.rs](../crates/tools/antelope-playground/sdk/examples/token.rs), [lockbox.rs](../crates/tools/antelope-playground/sdk/examples/lockbox.rs) |
+| Heap-backed | `Vec`, `String`, `BTreeMap` and `format!`; `Symbol`, `Asset`, 128-bit integers and `U256` with full-width `mul_div`; integer and float square roots; the `Pack` and `Unpack` codec; typed `Table<R>` with 64, 128 and 256-bit secondary indexes; `Singleton`; inline `Action`s; typed return values; `keccak256`, `sha512` and `k1_recover`. | [token.rs](../crates/tools/antelope-playground/sdk/examples/token.rs), [lockbox.rs](../crates/tools/antelope-playground/sdk/examples/lockbox.rs) |
 
 A contract that never allocates gets none of the heap code in its WASM. Tables written through `Table<R>` use the same storage layout as the C++ toolchain, so a Rust contract can read tables a C++ contract wrote and the other way round.
 
