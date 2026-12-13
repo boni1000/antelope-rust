@@ -52,6 +52,7 @@ use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::durability::ZstdChunkSyncMode;
 use crate::ship_initial_state::{
     self as initial_state, ShipInitialState, ShipInitialStateLocation,
 };
@@ -496,6 +497,9 @@ pub struct ShipDiskStoreOptions {
     /// [`DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES`], 256 MiB). Larger entries, such as Spring's
     /// initial full-state entry, are streamed to SHiP clients (PRR-061). Must be `>= 1`.
     pub max_inline_payload_bytes: usize,
+    /// Columnar Zstd chunk-sealing and `tip.wal` trim durability strategy (`NativeV2`/`Hybrid`;
+    /// default [`ZstdChunkSyncMode::Strict`]).
+    pub chunk_sync: ZstdChunkSyncMode,
 }
 
 impl Default for ShipDiskStoreOptions {
@@ -518,6 +522,7 @@ impl Default for ShipDiskStoreOptions {
             streams: ShipStreamMask::ALL,
             tail_recovery: TailRecoveryMode::Bounded,
             max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
+            chunk_sync: ZstdChunkSyncMode::Strict,
         }
     }
 }
@@ -3083,6 +3088,10 @@ trait ShipHistoryBackend: Send + Sync + std::fmt::Debug {
     ) -> Result<bool, ShipStoreError>;
     fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError>;
     fn sync_all(&self) -> Result<(), ShipStoreError>;
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        0
+    }
     fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError>;
     fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError>;
     fn get_block_filtered(
@@ -3499,6 +3508,15 @@ impl ShipHistoryBackend for NativeV2ShipStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.sync_all()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        self.inner_lock().map_or(0, |lock| {
+            lock.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fsync_count()
+        })
     }
 
     fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
@@ -4402,6 +4420,11 @@ impl ShipHistoryBackend for HybridShipStore {
         self.native.sync_all()
     }
 
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        self.native.fsync_count()
+    }
+
     fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
         let begin = self.begin_block();
         let end = self.end_block();
@@ -5260,6 +5283,13 @@ impl ShipDiskStore {
     /// Durably flushes all active log/index/WAL files to disk.
     pub fn sync_all(&self) -> Result<(), ShipStoreError> {
         self.backend().sync_all()
+    }
+
+    /// Test-only counter of `fsync` calls performed by the backing store.
+    #[cfg(test)]
+    #[must_use]
+    pub fn fsync_count(&self) -> u64 {
+        self.backend().fsync_count()
     }
 
     /// Brings the per-stream catalogs back to one common tip on open (PRR-082).
@@ -6183,6 +6213,7 @@ fn build_zstd_ship_config(options: &ShipDiskStoreOptions) -> ZstdSegmentConfig {
     // Always leave inner `sync_on_append = true` so the per-call `sync` argument controls
     // durability faithfully for both `append_with_sync(..., true)` and `append_with_sync(..., false)`.
     cfg.sync_on_append = true;
+    cfg.chunk_sync = options.chunk_sync;
     cfg.tail_recovery = options.tail_recovery;
     cfg
 }

@@ -39,6 +39,7 @@ use crate::block_log_spring::{
     SPRING_BLOCK_LOG_MAX_VERSION, SPRING_BLOCK_LOG_MIN_VERSION, SPRING_PRUNED_VERSION_FLAG,
     SpringBlockLog, SpringBlockLogConfig,
 };
+use crate::durability::ZstdChunkSyncMode;
 use crate::segment_catalog::{
     DirLock, SegmentCatalogError, parse_segment_filename, read_exact_at, resolve_catalog_dir,
     sync_dir,
@@ -194,6 +195,9 @@ pub struct BlockLogConfig {
     /// only a backed-up torn tail; deeper corruption fails closed). [`TailRecoveryMode::Repair`]
     /// is reserved for [`repair_block_log`].
     pub tail_recovery: TailRecoveryMode,
+    /// Columnar Zstd chunk-sealing and `tip.wal` trim durability strategy (`NativeV2`/`Hybrid`;
+    /// default [`ZstdChunkSyncMode::Strict`]).
+    pub chunk_sync: ZstdChunkSyncMode,
 }
 
 impl Default for BlockLogConfig {
@@ -214,6 +218,7 @@ impl Default for BlockLogConfig {
             hybrid_cutoff_block: None,
             read_only: false,
             tail_recovery: TailRecoveryMode::Bounded,
+            chunk_sync: ZstdChunkSyncMode::Strict,
         }
     }
 }
@@ -303,6 +308,13 @@ impl BlockLogConfig {
     #[must_use]
     pub const fn with_compression_level(mut self, compression_level: u8) -> Self {
         self.compression_level = compression_level;
+        self
+    }
+
+    /// Sets the columnar Zstd chunk-sealing durability mode (`NativeV2`/`Hybrid`).
+    #[must_use]
+    pub const fn with_chunk_sync(mut self, chunk_sync: ZstdChunkSyncMode) -> Self {
+        self.chunk_sync = chunk_sync;
         self
     }
 
@@ -403,6 +415,18 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
 
     /// Durably flushes active log and index files to disk.
     fn sync_all(&self) -> Result<(), BlockLogError>;
+
+    /// Flushes any batched ready chunks from `tip.wal` into committed columnar segments
+    /// (`NativeV2`/`Hybrid` in [`ZstdChunkSyncMode::Batched`]; no-op on other formats).
+    fn flush_pending_chunks(&mut self) -> Result<usize, BlockLogError> {
+        Ok(0)
+    }
+
+    /// Test-only counter of `fsync` calls performed by this backend.
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        0
+    }
 
     /// Returns the stored block ID for `block_num` in `O(1)` time.
     fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>, BlockLogError>;
@@ -1446,6 +1470,7 @@ impl NativeV2BlockLog {
         zcfg.compression_level = config.compression_level;
         zcfg.read_only = config.read_only;
         zcfg.tail_recovery = config.tail_recovery;
+        zcfg.chunk_sync = config.chunk_sync;
         zcfg
     }
 
@@ -1663,6 +1688,17 @@ impl BlockLogBackend for NativeV2BlockLog {
 
     fn sync_all(&self) -> Result<(), BlockLogError> {
         self.store.sync_all().map_err(map_zstd_error)
+    }
+
+    fn flush_pending_chunks(&mut self) -> Result<usize, BlockLogError> {
+        self.store
+            .flush_irreversible(u32::MAX)
+            .map_err(map_zstd_error)
+    }
+
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        self.store.fsync_count()
     }
 
     fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>, BlockLogError> {
@@ -2278,6 +2314,15 @@ impl BlockLogBackend for HybridBlockLog {
         self.native.sync_all()
     }
 
+    fn flush_pending_chunks(&mut self) -> Result<usize, BlockLogError> {
+        self.native.flush_pending_chunks()
+    }
+
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        self.native.fsync_count()
+    }
+
     fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>, BlockLogError> {
         if block_num == 0 {
             return Ok(None);
@@ -2536,6 +2581,19 @@ impl BlockLog {
     /// Durably flushes active log and index files to disk.
     pub fn sync_all(&self) -> Result<(), BlockLogError> {
         self.backend.sync_all()
+    }
+
+    /// Flushes any batched pending chunks from `tip.wal` into committed columnar chunks
+    /// (`NativeV2`/`Hybrid` in [`ZstdChunkSyncMode::Batched`]; returns `Ok(0)` otherwise).
+    pub fn flush_pending_chunks(&mut self) -> Result<usize, BlockLogError> {
+        self.backend.flush_pending_chunks()
+    }
+
+    /// Test-only counter of `fsync` calls performed by the backing store.
+    #[cfg(test)]
+    #[must_use]
+    pub fn fsync_count(&self) -> u64 {
+        self.backend.fsync_count()
     }
 
     /// Decodes a raw `fc::raw`-encoded [`SignedBlock`] to extract `(block_num, block_id)` and
@@ -3185,6 +3243,13 @@ impl ForkDbStore {
     /// Atomically persists all entries to disk via write-temp -> `sync_all` -> `rename`
     /// (+ Unix parent-directory `fsync`).
     pub fn persist(&self) -> Result<(), BlockLogError> {
+        self.persist_with_sync(true)
+    }
+
+    /// Atomically persists all entries to disk via write-temp -> `rename`, optionally skipping
+    /// `file.sync_all()` and parent-directory `fsync` when `sync == false` (used during live
+    /// sync under `durability = "none"`; clean shutdown always calls [`Self::persist`]).
+    pub fn persist_with_sync(&self, sync: bool) -> Result<(), BlockLogError> {
         let encoded = encode_fork_db_file(&self.entries)?;
         let parent = self
             .path
@@ -3207,11 +3272,13 @@ impl ForkDbStore {
                 .create_new(true)
                 .open(&tmp_path)?;
             file.write_all(&encoded)?;
-            file.sync_all()?;
+            if sync {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(&tmp_path, &self.path)?;
             #[cfg(unix)]
-            {
+            if sync {
                 let dir_handle = File::open(parent)?;
                 dir_handle.sync_all()?;
             }

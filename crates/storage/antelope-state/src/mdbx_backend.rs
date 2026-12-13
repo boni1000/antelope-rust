@@ -8,8 +8,9 @@
 //! - Sharded per-thread parked `RO` transaction pool using `mdbx_txn_reset` / `mdbx_txn_renew`
 //!   (eliminates Spike 4's 20× `mdbx.lck` reader-slot allocation contention while immediately
 //!   releasing MVCC read-snapshot pins between reads so freelist pages reclaim freely).
-//! - Strict `SyncMode::Durable` or `SyncMode::NoMetaSync` (never `SafeNoSync`, avoiding Spike 4's
-//!   bimodal 92–217 ms steady-reclaim commit spikes).
+//! - Strict `SyncMode::Durable` or `SyncMode::NoMetaSync` for normal live operation (`SafeNoSync`
+//!   / `DurabilityMode::Deferred` is reserved for explicit `durability = "none"` and bulk import,
+//!   avoiding Spike 4's bimodal 92–217 ms steady-reclaim commit spikes in durable modes).
 //! - Explicit crash-durable `db.sync(true)` barrier when `apply_batch` receives
 //!   `Some(DurabilityMode::Durable)` on a `NoMetaSync`/`Deferred` database, guaranteeing
 //!   crash-durable LIB finalization across drop/reopen.
@@ -3419,6 +3420,31 @@ mod tests {
         }
         assert_eq!(wm_env.get_sync_bytes().unwrap(), wm_orig_sync_bytes);
         assert_eq!(wm_env.get_sync_period().unwrap(), wm_orig_sync_period);
+
+        // 5. `DurabilityMode::Deferred` (`durability = "none"` / `MDBX_SAFE_NOSYNC` already set):
+        //    `BulkEnvGuard::Drop` must preserve `MDBX_SAFE_NOSYNC` intact and restore
+        //    `sync_bytes`, `sync_period`, `txn_dp_limit`, and `growth_step` cleanly!
+        let tmp_def = TempDir::new().unwrap();
+        let def_db = MdbxBackend::open_or_create(tmp_def.path(), DurabilityMode::Deferred).unwrap();
+        let def_orig_flags = def_db.env_flags_raw().unwrap();
+        let def_orig_grow = def_db.env_geo_bytes_raw().unwrap().3;
+        let def_orig_dp = def_db.txn_dp_limit_raw().unwrap();
+        let def_orig_sync_bytes = def_db.sync_bytes_raw().unwrap();
+        let def_orig_sync_period = def_db.sync_period_raw().unwrap();
+        {
+            let mut bulk = def_db.begin_bulk_load().unwrap();
+            assert_eq!(def_db.sync_bytes_raw().unwrap(), 0);
+            assert_eq!(def_db.sync_period_raw().unwrap(), 0);
+            bulk.append_sorted(StorageSlot::KeyValue, b"k1", b"v1")
+                .unwrap();
+            bulk.finish().unwrap();
+        }
+        assert_eq!(def_db.env_flags_raw().unwrap(), def_orig_flags);
+        assert_eq!(def_db.env_geo_bytes_raw().unwrap().3, def_orig_grow);
+        assert_eq!(def_db.txn_dp_limit_raw().unwrap(), def_orig_dp);
+        assert_eq!(def_db.sync_bytes_raw().unwrap(), def_orig_sync_bytes);
+        assert_eq!(def_db.sync_period_raw().unwrap(), def_orig_sync_period);
+        assert_eq!(def_db.slot_len(StorageSlot::KeyValue).unwrap(), 1);
     }
 
     #[test]
