@@ -15981,6 +15981,11 @@ async fn run_outbound_p2p_session(
         }
     };
     rx_half.set_frame_limit(max_frame_bytes);
+    // A producer verified on a connection this node dialed is as good a reason to keep a
+    // pending slot for its host as one verified on the listener. The address stays in memory.
+    if let Some(ip) = peer_ip.filter(|_| bp_link.producer().is_some()) {
+        peer_registry.bp_known_hosts().mark_authenticated(ip);
+    }
     let mesh_suppresses_tx =
         bp_link.blocks_only() || (dynamic_producer.is_some() && suppress_tx_gossip);
     let suppress_outbound_tx = suppress_outbound_tx || mesh_suppresses_tx;
