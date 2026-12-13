@@ -3,6 +3,25 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.15] - 2026-12-13
+
+Vaulta-Scale 1 TiB MDBX Geometry & Sorted `MDBX_APPEND` Bulk Snapshot Loader, Configurable Storage Durability Cadence, Wire Network `S4` Parity & Native Governance Parameters, P2P & BP Peering Hardening, Bounded Cranelift Compile Deadlines, Multi-Tier Host-Function Vectors, `topology recommend-schedule` CLI, Playground `#![no_std]` Contract SDK, and `sync_call` Stage 0 Appendices release of **`antelope-rust`**.
+
+### Upgrade & Operator Notes
+
+- **MDBX 1 TiB Virtual Geometry Adoption (#66 / #78):** Existing MDBX state databases automatically adopt the new 1 TiB virtual map ceiling and 64 MiB default growth step on open—no manual migration or snapshot re-import is required.
+- **Configurable Storage Durability Cadence (#63 / #77):** Adds `[node].durability` (`strict` [default: sync every 25 finalized blocks, 64-block chunk seals, segment rotations, and `fork_db.dat`], `checkpoint`, `periodic` with `sync_interval_blocks` / `sync_interval_ms`, and `none`) with equal-or-stricter `[blocks]` and `[ship]` overrides. Savanna `safety.dat` (`SB-04`) and `ha_state.dat` are never relaxed.
+- **Wire-Compatible `bpauth2` BP Listener Upgrade (#79):** BP listeners now prove their identity only after verifying the dialer's proof while preserving `bpauth2` wire compatibility, so `v0.1.0-beta.15` producers peer seamlessly with `v0.1.0-beta.14` peers in either role.
+
+### Highlights
+
+- **Vaulta-Scale 1 TiB MDBX Geometry & Sorted `MDBX_APPEND` Bulk Snapshot Loader (#66 / #78):** Loads full Vaulta-scale snapshots in 5m 42s (32 GiB) / 9m 11s (2 GiB default) with 0.99x write amplification, Linux GNU `malloc_trim(0)` arena reclaim (~63 MiB post-import `RssAnon`), and a verified 668.5M-row 25/25-section 0-diff round-trip (2m 15s export).
+- **Configurable Storage Durability Cadence (#63 / #77):** Unified fail-closed durability hierarchy across block log, SHiP, and state with batched zstd sync hardening and strict Savanna safety preservation.
+- **Wire Network `S4` Parity & Native Governance Parameters (#70, #71, #76, #82):** Completes `sysio` authorization sites and the Wire protocol feature registry, adds the Wire KV storage engine + 29 intrinsics across Wasmi/Winch/Cranelift with 16 KiB `for_wire_profile()`, implements `wire_v1` trust-anchored snapshot import, Wire KV state commitment + SHiP full-state/deltas, and native 19-field Wire `chain_config_v0` layouts (`0..=18` indexed + 76-byte whole-struct).
+- **P2P & BP Peering Hardening (#72, #75, #79):** Drops peer post-quantum votes at P2P intake rather than on the chain writer, keys per-listener BP pre-authentication budgets by host while reserving slots for known peers, and requires BP listeners to prove last (`bpauth2`-compatible with `beta.14` in either role).
+- **Execution, Host Vectors & Topology CLI (#69, #73, #74):** Bounds Cranelift compiler wait and fallback recompile to transaction hard deadlines, adds shared multi-tier host-function vectors for FN-DSA, LMS/HSS, BIP-340, and Ed25519 batch, and ships the `topology recommend-schedule` CLI with cross-node determinism vectors.
+- **Playground Contract SDK & `sync_call` Stage 0 Specs (#80, #81):** Adds a heap-backed `#![no_std]` Rust contract SDK with multi-action transactions, index queries, and 256-block sandbox fold fixes, and adopts `sync_call` Appendices B–E.
+
 ## [0.1.0-beta.14] - 2026-12-13
 
 Coordinated `bpauth2` BP Peering Security Upgrade, Per-Host P2P Admission & Gossiped-Transaction DoS Caps, Bounded RSS & Zero-Scratch Fork-DB, Windows exFAT/NTFS/ReFS WAL Rollover + Hosted Windows CI, Live Legacy DPoS -> Savanna Follower Transition, Spring Consensus & Chain API Parity, Independent Alcor Finalizer Cross-Check, Playground & Agent Skills, Wire/`sysio` `S1`-`S4` Foundation, `sync_call` v1 Spec + Stage 1, and Multi-Tier Host-Function Vectors (`mldsa_verify` + `ed25519_verify`) release of **`antelope-rust`**.
