@@ -10,8 +10,8 @@ use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
 use antelope_host::{CodeHashInfo, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError};
 use antelope_primitives::{
     Action, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, FcDecode,
-    FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority,
-    ProtocolProfile, TimingSpec, Transaction, VarUint32, WireBlsPublicKey, WirePublicKey,
+    FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority, TimingSpec,
+    Transaction, WireBlsPublicKey, WirePublicKey,
 };
 use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
@@ -37,11 +37,13 @@ use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
     apply_blockchain_parameters_v0, decode_chain_permission_bytes, encode_blockchain_parameters_v0,
     get_chain_permission_without_usage, is_account_privileged, validate_chain_config_v0,
-    validate_chain_config_v1,
+    validate_packed_chain_config,
 };
 
 #[path = "deferred_host.rs"]
 mod deferred_host;
+#[path = "packed_parameters.rs"]
+mod packed_parameters;
 
 type PermCacheMap = HashMap<(u64, u64), Option<Arc<PermissionRecord>>>;
 type PermLinkCacheMap = HashMap<(u64, u64, u64), Option<Name>>;
@@ -2246,133 +2248,19 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn get_parameters_packed(&self, packed_parameter_ids: &[u8]) -> Result<Vec<u8>, HostError> {
-        let gp = self
+        let mut gp = self
             .state
             .get_global_property()
             .map_err(state_err)?
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        let cfg = &gp.configuration;
-        let is_wire = self.tx.features.profile() == ProtocolProfile::WireSysioV1;
-        let wire_kv_limits = if is_wire {
-            Some(self.state.get_wire_kv_limits().map_err(state_err)?)
-        } else {
-            None
-        };
-        let mut r = FcReader::new(packed_parameter_ids);
-        let ids = Vec::<VarUint32>::fc_decode(&mut r).map_err(|e| HostError::Execution {
-            reason: format!("unpack parameter ids: {e}"),
-        })?;
-
-        let mut w = FcWriter::new();
-        let enc_err = |e: antelope_primitives::CodecError| HostError::Execution {
-            reason: e.to_string(),
-        };
-        VarUint32(ids.len() as u32)
-            .fc_encode(&mut w)
-            .map_err(enc_err)?;
-        let max_param_count = if is_wire { 21 } else { 18 };
-        let mut visited = [false; 21];
-        for uid in ids {
-            let id = uid.0 as usize;
-            if id >= max_param_count {
-                return Err(HostError::Execution {
-                    reason: format!("unknown chain_config parameter id {id}"),
-                });
-            }
-            if visited[id] {
-                return Err(HostError::Execution {
-                    reason: format!("duplicate chain_config parameter id {id}"),
-                });
-            }
-            visited[id] = true;
-            if id == 17 && !self.tx.features.action_return_value_enabled() {
-                return Err(HostError::Execution {
-                    reason: "config id 17 requires ACTION_RETURN_VALUE protocol feature".into(),
-                });
-            }
-            VarUint32(uid.0).fc_encode(&mut w).map_err(enc_err)?;
-            match id {
-                0 => cfg.max_block_net_usage.fc_encode(&mut w).map_err(enc_err)?,
-                1 => cfg
-                    .target_block_net_usage_pct
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                2 => cfg
-                    .max_transaction_net_usage
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                3 => cfg
-                    .base_per_transaction_net_usage
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                4 => cfg.net_usage_leeway.fc_encode(&mut w).map_err(enc_err)?,
-                5 => cfg
-                    .context_free_discount_net_usage_num
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                6 => cfg
-                    .context_free_discount_net_usage_den
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                7 => cfg.max_block_cpu_usage.fc_encode(&mut w).map_err(enc_err)?,
-                8 => cfg
-                    .target_block_cpu_usage_pct
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                9 => cfg
-                    .max_transaction_cpu_usage
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                10 => cfg
-                    .min_transaction_cpu_usage
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                11 => cfg
-                    .max_transaction_lifetime
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                12 => cfg
-                    .deferred_trx_expiration_window
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                13 => cfg
-                    .max_transaction_delay
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                14 => cfg
-                    .max_inline_action_size
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                15 => cfg
-                    .max_inline_action_depth
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                16 => cfg.max_authority_depth.fc_encode(&mut w).map_err(enc_err)?,
-                17 => cfg
-                    .max_action_return_value_size
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                18 => wire_kv_limits
-                    .expect("wire_kv_limits loaded for wire")
-                    .max_key_size
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                19 => wire_kv_limits
-                    .expect("wire_kv_limits loaded for wire")
-                    .max_value_size
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                20 => wire_kv_limits
-                    .expect("wire_kv_limits loaded for wire")
-                    .max_secondary_key_size
-                    .fc_encode(&mut w)
-                    .map_err(enc_err)?,
-                _ => unreachable!(),
-            }
-        }
-        Ok(w.into_bytes())
+        packed_parameters::get(
+            self.state,
+            self.tx.features,
+            &mut gp.configuration,
+            packed_parameter_ids,
+        )
     }
 
     fn set_parameters_packed(&mut self, packed_parameters: &[u8]) -> Result<(), HostError> {
@@ -2384,95 +2272,21 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        let is_wire = self.tx.features.profile() == ProtocolProfile::WireSysioV1;
-        let mut wire_kv_limits = if is_wire {
-            Some(self.state.get_wire_kv_limits().map_err(state_err)?)
-        } else {
-            None
-        };
-        let mut kv_limits_dirty = false;
-        let mut r = FcReader::new(packed_parameters);
-        let dec_err = |e: antelope_primitives::CodecError| HostError::Execution {
-            reason: format!("unpack chain_config parameter: {e}"),
-        };
-        let count = VarUint32::fc_decode(&mut r).map_err(dec_err)?.0;
-        let max_param_count = if is_wire { 21 } else { 18 };
-        let mut visited = [false; 21];
-        for _ in 0..count {
-            let id = VarUint32::fc_decode(&mut r).map_err(dec_err)?.0 as usize;
-            if id >= max_param_count {
-                return Err(HostError::Execution {
-                    reason: format!("unknown chain_config parameter id {id}"),
-                });
-            }
-            if visited[id] {
-                return Err(HostError::Execution {
-                    reason: format!("duplicate chain_config parameter id {id}"),
-                });
-            }
-            visited[id] = true;
-            if id == 17 && !self.tx.features.action_return_value_enabled() {
-                return Err(HostError::Execution {
-                    reason: "config id 17 requires ACTION_RETURN_VALUE protocol feature".into(),
-                });
-            }
-            let cfg = &mut gp.configuration;
-            match id {
-                0 => cfg.max_block_net_usage = u64::fc_decode(&mut r).map_err(dec_err)?,
-                1 => cfg.target_block_net_usage_pct = u32::fc_decode(&mut r).map_err(dec_err)?,
-                2 => cfg.max_transaction_net_usage = u32::fc_decode(&mut r).map_err(dec_err)?,
-                3 => {
-                    cfg.base_per_transaction_net_usage = u32::fc_decode(&mut r).map_err(dec_err)?
-                }
-                4 => cfg.net_usage_leeway = u32::fc_decode(&mut r).map_err(dec_err)?,
-                5 => {
-                    cfg.context_free_discount_net_usage_num =
-                        u32::fc_decode(&mut r).map_err(dec_err)?;
-                }
-                6 => {
-                    cfg.context_free_discount_net_usage_den =
-                        u32::fc_decode(&mut r).map_err(dec_err)?;
-                }
-                7 => cfg.max_block_cpu_usage = u32::fc_decode(&mut r).map_err(dec_err)?,
-                8 => cfg.target_block_cpu_usage_pct = u32::fc_decode(&mut r).map_err(dec_err)?,
-                9 => cfg.max_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(dec_err)?,
-                10 => cfg.min_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(dec_err)?,
-                11 => cfg.max_transaction_lifetime = u32::fc_decode(&mut r).map_err(dec_err)?,
-                12 => {
-                    cfg.deferred_trx_expiration_window = u32::fc_decode(&mut r).map_err(dec_err)?
-                }
-                13 => cfg.max_transaction_delay = u32::fc_decode(&mut r).map_err(dec_err)?,
-                14 => cfg.max_inline_action_size = u32::fc_decode(&mut r).map_err(dec_err)?,
-                15 => cfg.max_inline_action_depth = u16::fc_decode(&mut r).map_err(dec_err)?,
-                16 => cfg.max_authority_depth = u16::fc_decode(&mut r).map_err(dec_err)?,
-                17 => cfg.max_action_return_value_size = u32::fc_decode(&mut r).map_err(dec_err)?,
-                18 => {
-                    wire_kv_limits.as_mut().expect("wire").max_key_size =
-                        u32::fc_decode(&mut r).map_err(dec_err)?;
-                    kv_limits_dirty = true;
-                }
-                19 => {
-                    wire_kv_limits.as_mut().expect("wire").max_value_size =
-                        u32::fc_decode(&mut r).map_err(dec_err)?;
-                    kv_limits_dirty = true;
-                }
-                20 => {
-                    wire_kv_limits
-                        .as_mut()
-                        .expect("wire")
-                        .max_secondary_key_size = u32::fc_decode(&mut r).map_err(dec_err)?;
-                    kv_limits_dirty = true;
-                }
-                _ => unreachable!(),
-            }
-        }
-        // Exact Spring `chain_config_v1::validate()` (`privileged.cpp:266`, `chain_config.cpp:42-46`).
-        validate_chain_config_v1(&gp.configuration, self.tx.block_num).map_err(|e| {
-            HostError::Execution {
-                reason: e.to_string(),
-            }
+        let wire_kv_limits = packed_parameters::apply(
+            self.state,
+            self.tx.features,
+            &mut gp.configuration,
+            packed_parameters,
+        )?;
+        validate_packed_chain_config(
+            &gp.configuration,
+            self.tx.block_num,
+            self.tx.features.profile(),
+        )
+        .map_err(|e| HostError::Execution {
+            reason: e.to_string(),
         })?;
-        if kv_limits_dirty && let Some(limits) = wire_kv_limits {
+        if let Some(limits) = wire_kv_limits {
             limits.validate().map_err(kv_err)?;
             self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
             if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
@@ -4441,6 +4255,149 @@ mod tests {
             contracts_console: false,
             is_speculative_block: false,
             already_notified: BTreeSet::new(),
+        }
+    }
+
+    // Independently hand-packed FC vectors: varuint count, then (varuint id, LE value).
+    // Wire-Network/wire-sysio@6508c9e8 chain_config.hpp:19-39,195-252.
+    const WIRE_PARAMS: &str = concat!(
+        "13 00 0000100001000000 01 e8030000 02 00000800 03 f4010000 04 14000000 ",
+        "05 64000000 06 400d0300 07 d0070000 08 f0490200 09 65000000 0a 100e0000 ",
+        "0b 80510100 0c 00000100 0d 0700 0e 0600 0f 00100000 10 00020000 ",
+        "11 01000400 12 01020000",
+    );
+    const SPRING_PARAMS: &str = concat!(
+        "12 00 0000100001000000 01 e8030000 02 00000800 03 0c000000 04 f4010000 ",
+        "05 14000000 06 64000000 07 400d0300 08 d0070000 09 f0490200 0a 65000000 ",
+        "0b 100e0000 0c 58020000 0d 80510100 0e 00000100 0f 0700 10 0600 11 00100000",
+    );
+
+    #[test]
+    fn packed_parameters_match_named_fields_and_profile_bytes() {
+        use antelope_state::kv::KvLimits;
+
+        let expected = storage::ChainConfig {
+            max_block_net_usage: 0x1_0010_0000,
+            target_block_net_usage_pct: 1000,
+            max_transaction_net_usage: 524_288,
+            base_per_transaction_net_usage: 12,
+            net_usage_leeway: 500,
+            context_free_discount_net_usage_num: 20,
+            context_free_discount_net_usage_den: 100,
+            max_block_cpu_usage: 200_000,
+            target_block_cpu_usage_pct: 2000,
+            max_transaction_cpu_usage: 150_000,
+            min_transaction_cpu_usage: 101,
+            max_transaction_lifetime: 3600,
+            deferred_trx_expiration_window: 600,
+            max_transaction_delay: 86_400,
+            max_inline_action_size: 65_536,
+            max_inline_action_depth: 7,
+            max_authority_depth: 6,
+            max_action_return_value_size: 4096,
+        };
+        let trx = dummy_trx();
+        let act = Action {
+            account: well_known_name("alice"),
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        for (features, fixture, count) in [
+            (FeatureSet::wire_empty(), WIRE_PARAMS, 19u8),
+            (FeatureSet::all_savanna_active(1), SPRING_PARAMS, 18),
+        ] {
+            let wire = features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1;
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut cfg = storage::ChainConfig::default();
+            if wire {
+                // Imported Spring compatibility fields must survive Wire changes untouched.
+                cfg.base_per_transaction_net_usage = 12;
+                cfg.deferred_trx_expiration_window = 600;
+            }
+            state
+                .put_global_property(&storage::GlobalPropertyRow {
+                    proposed_schedule_block_num: None,
+                    proposed_schedule: Default::default(),
+                    configuration: cfg,
+                    chain_id: [0; 32],
+                    wasm_configuration: Default::default(),
+                })
+                .unwrap();
+            let mut host =
+                ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, act.account));
+            let packed = hex::decode(fixture.replace(' ', "")).unwrap();
+            host.set_parameters_packed(&packed).unwrap();
+            let cfg = || {
+                host.state
+                    .get_global_property()
+                    .unwrap()
+                    .unwrap()
+                    .configuration
+            };
+            assert_eq!(cfg(), expected);
+            let kv = if wire {
+                KvLimits {
+                    max_key_size: 512,
+                    max_value_size: 262_145,
+                    max_secondary_key_size: 513,
+                    ..KvLimits::default()
+                }
+            } else {
+                KvLimits::default()
+            };
+            assert_eq!(host.state.get_wire_kv_limits().unwrap(), kv);
+            let ids: Vec<_> = std::iter::once(count).chain(0..count).collect();
+            assert_eq!(host.get_parameters_packed(&ids).unwrap(), packed);
+            for id in count..=21 {
+                assert!(host.get_parameters_packed(&[1, id]).is_err());
+                // A valid common change and (on Wire) a KV change precede the bad id.
+                let mut update = vec![2, 1, 0xd2, 4, 0, 0];
+                if wire {
+                    update[0] = 3;
+                    update.extend([16, 128, 0, 0, 0]);
+                }
+                update.extend([id, 1, 0, 0, 0]);
+                assert!(host.set_parameters_packed(&update).is_err());
+                assert_eq!(
+                    host.state
+                        .get_global_property()
+                        .unwrap()
+                        .unwrap()
+                        .configuration,
+                    expected
+                );
+                assert_eq!(host.state.get_wire_kv_limits().unwrap(), kv);
+            }
+            assert!(host.get_parameters_packed(&[2, 1, 1]).is_err());
+            assert!(
+                host.set_parameters_packed(&[2, 1, 10, 0, 0, 0, 1, 20, 0, 0, 0])
+                    .is_err()
+            );
+            // Wire's 10 KiB minimum is absolute; Spring adds the 12-byte base.
+            assert!(host.set_parameters_packed(&[1, 2, 255, 39, 0, 0]).is_err());
+            assert_eq!(
+                host.set_parameters_packed(&[1, 2, 0, 40, 0, 0]).is_ok(),
+                wire
+            );
+            if wire {
+                assert_eq!(
+                    host.get_parameters_packed(&[2, 17, 15]).unwrap(),
+                    [2, 17, 1, 0, 4, 0, 15, 0, 16, 0, 0]
+                );
+            } else {
+                let inactive = FeatureSet::empty();
+                let mut pre_activation = ApplyHostBackend::new(
+                    &mut state,
+                    dummy_params(&inactive, &act, &trx, act.account),
+                );
+                assert!(pre_activation.get_parameters_packed(&[1, 17]).is_err());
+                assert!(
+                    pre_activation
+                        .set_parameters_packed(&[1, 17, 0, 1, 0, 0])
+                        .is_err()
+                );
+            }
         }
     }
 

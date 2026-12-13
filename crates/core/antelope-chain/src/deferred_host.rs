@@ -268,6 +268,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
 
 #[cfg(test)]
 mod tests {
+    use antelope_primitives::VarUint32;
     use antelope_state::types::{AccountRow, ChainConfig, GlobalPropertyRow, ResourceUsageRow};
     use antelope_state::{MemBackend, ReversibleLimits};
 

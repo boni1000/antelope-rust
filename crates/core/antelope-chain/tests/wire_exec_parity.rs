@@ -1958,15 +1958,15 @@ fn wire_kv_and_kv_index_mutations_drive_state_commitment_and_ship_deltas_with_ze
 }
 
 // =============================================================================
-// 5. Wire Config Params 18..=20 (KV Limits), Profile Bounds, & Live Iterator Preservation
+// 5. Wire Config Params 16..=18 (KV Limits), Profile Bounds, & Live Iterator Preservation
 // =============================================================================
 
 #[test]
-fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bounds() {
+fn wire_config_params_preserve_open_iterators_and_enforce_profile_bounds() {
     // Privileged Wire contract: opens a primary KV iterator BEFORE calling set_parameters_packed
-    // with Wire KV config params 18..=20 (512 B keys, 512 KiB values, 512 B sec keys), verifies
+    // with Wire KV config params 16..=18 (512 B keys, 512 KiB values, 512 B sec keys), verifies
     // the open iterator handle survives intact, verifies a 300-byte key now succeeds, and
-    // returns get_parameters_packed for ids 18..=20. Also tests out-of-range id 21 rejection.
+    // returns get_parameters_packed for ids 16..=18. Also tests out-of-range id 19 rejection.
     let wire_params_wat = format!(
         r#"(module
             (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
@@ -1987,7 +1987,7 @@ fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bound
                         ;; Open primary KV iterator BEFORE raising KV limits!
                         (local.set $it (call $kv_it_create (i32.const 1) (local.get $recv) (i32.const 0) (i32.const 0)))
                         (call $sysio_assert_code (i32.eq (call $kv_it_status (local.get $it)) (i32.const 1)) (i64.const 301))
-                        ;; Apply packed params from action data (ids 18, 19, 20)
+                        ;; Apply packed params from action data (ids 16, 17, 18)
                         (local.set $len (call $read_action_data (i32.const 64) (i32.const 256)))
                         (call $set_params (i32.const 64) (local.get $len))
                         ;; Open iterator handle MUST remain alive (NOT dropped by limit update)!
@@ -1995,12 +1995,11 @@ fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bound
                         (call $kv_it_destroy (local.get $it))
                         ;; Now a 300-byte key (> 256 B default, <= 512 B updated) MUST succeed!
                         (drop (call $kv_set (i32.const 1) (local.get $recv) (i32.const 1024) (i32.const 300) (i32.const 2048) (i32.const 4)))
-                        ;; Query back ids 18, 19, 20 via get_parameters_packed:
-                        ;; Vec<VarUint32> packed at 512: varuint32(3), varuint32(18), varuint32(19), varuint32(20) = 4 bytes
+                        ;; Query back KV ids 16, 17, 18 via get_parameters_packed:
                         (i32.store8 (i32.const 512) (i32.const 3))
-                        (i32.store8 (i32.const 513) (i32.const 18))
-                        (i32.store8 (i32.const 514) (i32.const 19))
-                        (i32.store8 (i32.const 515) (i32.const 20))
+                        (i32.store8 (i32.const 513) (i32.const 16))
+                        (i32.store8 (i32.const 514) (i32.const 17))
+                        (i32.store8 (i32.const 515) (i32.const 18))
                         (local.set $len (call $get_params (i32.const 512) (i32.const 4) (i32.const 600) (i32.const 128)))
                         (call $set_return (i32.const 600) (local.get $len))
                         (return)
@@ -2037,16 +2036,8 @@ fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bound
         b.rejected_transactions
     );
 
-    // Pack Wire params: count=3, (18, 512), (19, 524288), (20, 512)
-    let mut packed_18_20 = FcWriter::new();
-    packed_18_20.write_varuint32(3);
-    packed_18_20.write_varuint32(18);
-    512u32.fc_encode(&mut packed_18_20).unwrap();
-    packed_18_20.write_varuint32(19);
-    (512u32 * 1024).fc_encode(&mut packed_18_20).unwrap();
-    packed_18_20.write_varuint32(20);
-    512u32.fc_encode(&mut packed_18_20).unwrap();
-    let packed_18_20_bytes = packed_18_20.into_bytes();
+    // Three Wire KV limits, packed as (varuint32 id, u32 value).
+    let packed_kv = [3, 16, 0, 2, 0, 0, 17, 0, 0, 8, 0, 18, 0, 2, 0, 0];
 
     let trx_ok = wire.sign_trx(
         vec![Action {
@@ -2056,7 +2047,7 @@ fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bound
                 actor: n("sysio"),
                 permission: n("active"),
             }],
-            data: packed_18_20_bytes.clone(),
+            data: packed_kv.to_vec(),
         }],
         vec![],
         &[wire.producer_sk],
@@ -2064,18 +2055,13 @@ fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bound
     let trace = wire
         .controller
         .push_transaction_speculative(&trx_ok, false)
-        .expect("Wire params 18..=20 must succeed and preserve open iterators");
+        .expect("Wire KV limits must update without invalidating open iterators");
     assert_eq!(
-        trace.action_traces[0].return_value, packed_18_20_bytes,
-        "get_parameters_packed must round-trip Wire params 18..=20"
+        trace.action_traces[0].return_value, packed_kv,
+        "get_parameters_packed must round-trip Wire params 16..=18"
     );
 
-    // Parameter id 21 MUST be rejected on Wire!
-    let mut packed_21 = FcWriter::new();
-    packed_21.write_varuint32(1);
-    packed_21.write_varuint32(21);
-    512u32.fc_encode(&mut packed_21).unwrap();
-    let trx_21 = wire.sign_trx(
+    let trx_19 = wire.sign_trx(
         vec![Action {
             account: n("sysio"),
             name: n("rawparams"),
@@ -2083,16 +2069,16 @@ fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bound
                 actor: n("sysio"),
                 permission: n("active"),
             }],
-            data: packed_21.into_bytes(),
+            data: vec![1, 19, 0, 2, 0, 0],
         }],
         vec![],
         &[wire.producer_sk],
     );
     assert!(
         wire.controller
-            .push_transaction_speculative(&trx_21, false)
+            .push_transaction_speculative(&trx_19, false)
             .is_err(),
-        "Wire MUST reject parameter id 21"
+        "Wire MUST reject parameter id 19"
     );
 
     // Parameter id 18 MUST be rejected on Spring even when `BlockchainParameters` is activated!
