@@ -335,6 +335,10 @@ impl ContractCompiler {
         // `RUSTC_BOOTSTRAP` would let `#![feature(...)]` (e.g. inline asm on wasm32) bypass the
         // stable-toolchain assumptions of the source policy.
         cmd.env_remove("RUSTC_BOOTSTRAP");
+        // rustc writes its intermediate object files to the working directory. Running it inside
+        // the private workspace keeps them out of the caller's directory and keeps two builds
+        // of contracts with the same name from overwriting each other's files.
+        cmd.current_dir(temp_dir.path());
         cmd.arg("--edition=2021")
             .arg("--target=wasm32-unknown-unknown")
             .arg("--crate-type=cdylib")
