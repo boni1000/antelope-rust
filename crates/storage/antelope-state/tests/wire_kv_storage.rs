@@ -687,8 +687,11 @@ fn iterator_invalidation_on_erase_reinsert_update_and_offset_reads() {
     assert_eq!(r_end.actual_size, 9);
     assert_eq!(r_end.copied, 0);
 
-    // Erase k2 while iterator points at it -> kv_it_key / kv_it_value report Erased + actual_size = 0.
+    // Erase k2 while iterator points at it:
+    // Upstream S3 (`apply_context.cpp:1469-1477`): `kv_it_status` returns cached status (`Ok`)
+    // until a data read (`kv_it_key` / `kv_it_value`) observes the erase and transitions to `Erased`.
     ctx.kv_erase(&mut state, 1, b"k2").unwrap();
+    assert_eq!(ctx.kv_it_status(h).unwrap(), KvIteratorStatus::Ok);
     let rk = ctx.kv_it_key(&state, h, 0, &mut sub).unwrap();
     assert_eq!(rk.status, KvIteratorStatus::Erased);
     assert_eq!(rk.actual_size, 0);
@@ -1040,4 +1043,293 @@ fn undo_savepoint_abort_fork_rollback_and_redb_mdbx_persistence() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn mdbx_and_redb_ceiling_3084b_index_keys_and_merged_overlay_iteration() {
+    let dir = tempdir().unwrap();
+    let b1_id = Checksum256([0x33; 32]);
+    let b2_id = Checksum256([0x44; 32]);
+
+    // Worst-case Wire KV hard ceilings:
+    // - 1,024-byte all-zero sec_key + 1,024-byte pri_key -> 3,084-byte escaped B+tree key!
+    // - 1,024-byte primary key + 1 MiB value.
+    let sec_zeros_1024 = vec![0x00u8; KV_HARD_MAX_KEY_SIZE as usize];
+    let pri_1024 = vec![0xABu8; KV_HARD_MAX_KEY_SIZE as usize];
+    let val_1m = vec![0x5Cu8; KV_HARD_MAX_VALUE_SIZE as usize];
+    let sec_after_1024 = {
+        let mut v = vec![0x00u8; KV_HARD_MAX_KEY_SIZE as usize];
+        v[1023] = 0x01;
+        v
+    };
+
+    // --- 1. MDBX: store & commit 3,084B escaped WireKvIndex key + 1 MiB WireKv row, reopen, iterate ---
+    let mdbx_dir = dir.path().join("wire_kv_mdbx_ceilings");
+    {
+        let mut s = ChainState::open_mdbx(
+            &mdbx_dir,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        let mut blk = s.open_block_session().unwrap();
+        let mut c = KvIteratorContext::new(CONTRACT_A, false, KvLimits::hard_ceilings()).unwrap();
+
+        c.kv_set(&mut blk, 1, PAYER_ALICE, &pri_1024, &val_1m)
+            .unwrap();
+        c.kv_idx_store(&mut blk, PAYER_ALICE, 2, &pri_1024, &sec_zeros_1024)
+            .unwrap();
+        c.kv_idx_store(&mut blk, PAYER_ALICE, 2, b"p_after", &sec_after_1024)
+            .unwrap();
+
+        // Seed additional finalized rows for merged overlay+backend iteration test.
+        c.kv_set(&mut blk, 10, PAYER_ALICE, b"a", b"va_fin")
+            .unwrap();
+        c.kv_set(&mut blk, 10, PAYER_ALICE, b"c", b"vc_fin")
+            .unwrap();
+        c.kv_set(&mut blk, 10, PAYER_ALICE, b"e", b"ve_fin")
+            .unwrap();
+        c.kv_idx_store(&mut blk, PAYER_ALICE, 11, b"pa", b"sa")
+            .unwrap();
+        c.kv_idx_store(&mut blk, PAYER_ALICE, 11, b"pc", b"sc")
+            .unwrap();
+        c.kv_idx_store(&mut blk, PAYER_ALICE, 11, b"pe", b"se")
+            .unwrap();
+
+        blk.commit_block(1, b1_id).unwrap();
+        s.commit_irreversible(1).unwrap();
+    }
+    {
+        let mut s = ChainState::open_mdbx(
+            &mdbx_dir,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        let mut c = KvIteratorContext::new(CONTRACT_A, false, KvLimits::hard_ceilings()).unwrap();
+
+        // Verify 1,024B primary key + 1 MiB value survived MDBX round-trip.
+        let mut val_out = vec![0u8; KV_HARD_MAX_VALUE_SIZE as usize];
+        assert_eq!(
+            c.kv_get(&s, 1, CONTRACT_A, &pri_1024, &mut val_out)
+                .unwrap(),
+            KV_HARD_MAX_VALUE_SIZE as i32
+        );
+        assert_eq!(val_out, val_1m);
+
+        // Verify 3,084B escaped secondary index key lookup & forward/reverse iteration on MDBX.
+        let sh = c
+            .kv_idx_find_secondary(&s, CONTRACT_A, 2, &sec_zeros_1024)
+            .unwrap();
+        assert!(sh >= 0);
+        let sh = sh as u32;
+        let mut sk_buf = vec![0u8; 1024];
+        let mut pk_buf = vec![0u8; 1024];
+        let r_sk = c.kv_idx_key(&s, sh, 0, &mut sk_buf).unwrap();
+        let r_pk = c.kv_idx_primary_key(&s, sh, 0, &mut pk_buf).unwrap();
+        assert_eq!(r_sk.status, KvIteratorStatus::Ok);
+        assert_eq!(r_sk.actual_size, 1024);
+        assert_eq!(sk_buf, sec_zeros_1024);
+        assert_eq!(r_pk.actual_size, 1024);
+        assert_eq!(pk_buf, pri_1024);
+
+        assert_eq!(c.kv_idx_next(&s, sh).unwrap(), KvIteratorStatus::Ok);
+        let r_sk2 = c.kv_idx_key(&s, sh, 0, &mut sk_buf).unwrap();
+        assert_eq!(sk_buf[..r_sk2.copied], sec_after_1024[..]);
+        assert_eq!(c.kv_idx_next(&s, sh).unwrap(), KvIteratorStatus::End);
+        assert_eq!(c.kv_idx_prev(&s, sh).unwrap(), KvIteratorStatus::Ok);
+        assert_eq!(c.kv_idx_prev(&s, sh).unwrap(), KvIteratorStatus::Ok);
+        let r_back = c.kv_idx_key(&s, sh, 0, &mut sk_buf).unwrap();
+        assert_eq!(sk_buf[..r_back.copied], sec_zeros_1024[..]);
+        c.kv_idx_destroy(sh).unwrap();
+
+        // Merged overlay + finalized MDBX iteration: insert "b", update "c", erase "e", insert "d".
+        let mut blk2 = s.open_block_session().unwrap();
+        c.kv_set(&mut blk2, 10, PAYER_BOB, b"b", b"vb_ov").unwrap();
+        c.kv_set(&mut blk2, 10, PAYER_BOB, b"c", b"vc_ov").unwrap();
+        c.kv_erase(&mut blk2, 10, b"e").unwrap();
+        c.kv_set(&mut blk2, 10, PAYER_BOB, b"d", b"vd_ov").unwrap();
+        c.kv_idx_store(&mut blk2, PAYER_BOB, 11, b"pb", b"sb")
+            .unwrap();
+        c.kv_idx_remove(&mut blk2, 11, b"pe", b"se").unwrap();
+        c.kv_idx_store(&mut blk2, PAYER_BOB, 11, b"pd", b"sd")
+            .unwrap();
+        blk2.commit_block(2, b2_id).unwrap();
+
+        // Forward + reverse primary scan across merged overlay + MDBX.
+        let hp = c.kv_it_create(&s, 10, CONTRACT_A, b"").unwrap();
+        let mut fwd = Vec::new();
+        let mut kb = [0u8; 16];
+        let mut vb = [0u8; 16];
+        while c.kv_it_status(hp).unwrap() == KvIteratorStatus::Ok {
+            let rk = c.kv_it_key(&s, hp, 0, &mut kb).unwrap();
+            let rv = c.kv_it_value(&s, hp, 0, &mut vb).unwrap();
+            fwd.push((kb[..rk.copied].to_vec(), vb[..rv.copied].to_vec()));
+            c.kv_it_next(&s, hp).unwrap();
+        }
+        assert_eq!(
+            fwd,
+            vec![
+                (b"a".to_vec(), b"va_fin".to_vec()),
+                (b"b".to_vec(), b"vb_ov".to_vec()),
+                (b"c".to_vec(), b"vc_ov".to_vec()),
+                (b"d".to_vec(), b"vd_ov".to_vec()),
+            ]
+        );
+        let mut rev = Vec::new();
+        while c.kv_it_prev(&s, hp).unwrap() == KvIteratorStatus::Ok {
+            let rk = c.kv_it_key(&s, hp, 0, &mut kb).unwrap();
+            rev.push(kb[..rk.copied].to_vec());
+        }
+        rev.reverse();
+        assert_eq!(rev, vec![b"a", b"b", b"c", b"d"]);
+        c.kv_it_destroy(hp).unwrap();
+
+        // Forward + reverse secondary scan across merged overlay + MDBX.
+        let hs = c.kv_idx_lower_bound(&s, CONTRACT_A, 11, b"").unwrap() as u32;
+        let mut sfwd = Vec::new();
+        loop {
+            let rk = c.kv_idx_key(&s, hs, 0, &mut kb).unwrap();
+            if rk.status != KvIteratorStatus::Ok {
+                break;
+            }
+            sfwd.push(kb[..rk.copied].to_vec());
+            if c.kv_idx_next(&s, hs).unwrap() != KvIteratorStatus::Ok {
+                break;
+            }
+        }
+        assert_eq!(sfwd, vec![b"sa", b"sb", b"sc", b"sd"]);
+        let mut srev = Vec::new();
+        while c.kv_idx_prev(&s, hs).unwrap() == KvIteratorStatus::Ok {
+            let rk = c.kv_idx_key(&s, hs, 0, &mut kb).unwrap();
+            srev.push(kb[..rk.copied].to_vec());
+        }
+        srev.reverse();
+        assert_eq!(srev, vec![b"sa", b"sb", b"sc", b"sd"]);
+        c.kv_idx_destroy(hs).unwrap();
+    }
+
+    // --- 2. Redb: verify exact same 3,084B escaped WireKvIndex key + 1 MiB WireKv row ---
+    let redb_path = dir.path().join("wire_kv_redb_ceilings.redb");
+    {
+        let mut s = ChainState::open_redb(
+            &redb_path,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        let mut blk = s.open_block_session().unwrap();
+        let mut c = KvIteratorContext::new(CONTRACT_A, false, KvLimits::hard_ceilings()).unwrap();
+        c.kv_set(&mut blk, 1, PAYER_ALICE, &pri_1024, &val_1m)
+            .unwrap();
+        c.kv_idx_store(&mut blk, PAYER_ALICE, 2, &pri_1024, &sec_zeros_1024)
+            .unwrap();
+        blk.commit_block(1, b1_id).unwrap();
+        s.commit_irreversible(1).unwrap();
+    }
+    {
+        let s = ChainState::open_redb(
+            &redb_path,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        let row = s
+            .get_wire_kv_row(CONTRACT_A, 1, &pri_1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.value.len(), KV_HARD_MAX_VALUE_SIZE as usize);
+        assert_eq!(
+            s.get_wire_kv_index_payer(CONTRACT_A, 2, &sec_zeros_1024, &pri_1024)
+                .unwrap(),
+            Some(PAYER_ALICE)
+        );
+    }
+}
+
+#[test]
+fn oversized_keys_on_read_erase_and_lower_bound_paths_are_bounded_and_exact() {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let mut ctx = KvIteratorContext::new(CONTRACT_A, false, KvLimits::hard_ceilings()).unwrap();
+
+    let key_a_1024 = vec![b'a'; KV_HARD_MAX_KEY_SIZE as usize];
+    ctx.kv_set(&mut state, 1, PAYER_ALICE, &key_a_1024, b"v_a")
+        .unwrap();
+    ctx.kv_set(&mut state, 1, PAYER_ALICE, b"b", b"v_b")
+        .unwrap();
+    ctx.kv_idx_store(&mut state, PAYER_ALICE, 2, b"p_a", &key_a_1024)
+        .unwrap();
+    ctx.kv_idx_store(&mut state, PAYER_ALICE, 2, b"p_b", b"b")
+        .unwrap();
+
+    let huge_a = vec![b'a'; 4096];
+    let huge_z = vec![b'z'; 4096];
+    let mut dst = [0u8; 16];
+
+    // Exact lookups/erases on keys > 1024B short-circuit with miss / KeyNotFound.
+    assert_eq!(
+        ctx.kv_get(&state, 1, CONTRACT_A, &huge_a, &mut dst)
+            .unwrap(),
+        -1
+    );
+    assert_eq!(ctx.kv_contains(&state, 1, CONTRACT_A, &huge_a).unwrap(), 0);
+    assert_eq!(
+        ctx.kv_erase(&mut state, 1, &huge_a),
+        Err(KvError::KeyNotFound { op: "kv_erase" })
+    );
+    assert_eq!(
+        ctx.kv_idx_find_secondary(&state, CONTRACT_A, 2, &huge_a)
+            .unwrap(),
+        -1
+    );
+    assert_eq!(
+        ctx.kv_idx_remove(&mut state, 2, &huge_a, b"b"),
+        Err(KvError::KeyNotFound {
+            op: "kv_idx_remove"
+        })
+    );
+    assert_eq!(
+        ctx.kv_idx_remove(&mut state, 2, b"p_b", &huge_a),
+        Err(KvError::KeyNotFound {
+            op: "kv_idx_remove"
+        })
+    );
+    assert_eq!(
+        ctx.kv_idx_update(&mut state, PAYER_ALICE, 2, b"p_b", &huge_a, b"new"),
+        Err(KvError::KeyNotFound {
+            op: "kv_idx_update"
+        })
+    );
+
+    // Ordered lower_bound with > 1024B key skips key_a_1024 (since [a;1024] < [a;4096]) and lands on "b"!
+    let hp = ctx.kv_it_create(&state, 1, CONTRACT_A, b"").unwrap();
+    assert_eq!(
+        ctx.kv_it_lower_bound(&state, hp, &huge_a).unwrap(),
+        KvIteratorStatus::Ok
+    );
+    let rk = ctx.kv_it_key(&state, hp, 0, &mut dst).unwrap();
+    assert_eq!(&dst[..rk.copied], b"b");
+    assert_eq!(
+        ctx.kv_it_lower_bound(&state, hp, &huge_z).unwrap(),
+        KvIteratorStatus::End
+    );
+    ctx.kv_it_destroy(hp).unwrap();
+
+    // Secondary lower_bound with > 1024B sec_key skips [a;1024] and lands on "b"; huge_z lands on End handle!
+    let hs = ctx
+        .kv_idx_lower_bound(&state, CONTRACT_A, 2, &huge_a)
+        .unwrap();
+    assert!(hs >= 0);
+    let rsk = ctx.kv_idx_key(&state, hs as u32, 0, &mut dst).unwrap();
+    assert_eq!(rsk.status, KvIteratorStatus::Ok);
+    assert_eq!(&dst[..rsk.copied], b"b");
+    ctx.kv_idx_destroy(hs as u32).unwrap();
+
+    let hs_end = ctx
+        .kv_idx_lower_bound(&state, CONTRACT_A, 2, &huge_z)
+        .unwrap();
+    assert!(hs_end >= 0);
+    let r_end = ctx.kv_idx_key(&state, hs_end as u32, 0, &mut dst).unwrap();
+    assert_eq!(r_end.status, KvIteratorStatus::End);
+    ctx.kv_idx_destroy(hs_end as u32).unwrap();
 }

@@ -476,6 +476,31 @@ pub fn encode_wire_kv_index_sec_prefix(code: u64, table_id: u16, sec_key: &[u8])
     out
 }
 
+/// Encodes a bounded seek key strictly greater than every stored entry with `sec_key <= prefix`
+/// and strictly less than every stored entry with `sec_key > prefix` (assuming all stored
+/// `sec_key.len() <= prefix.len()`).
+///
+/// Used by `kv_idx_lower_bound` when the caller supplies a seek `sec_key` longer than
+/// `KV_HARD_MAX_SECONDARY_KEY_SIZE` (`1024`), preserving exact lexicographical semantics
+/// while bounding host memory allocation to `O(1024)`.
+fn encode_wire_kv_index_sec_strict_after(code: u64, table_id: u16, prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(KV_TABLE_PREFIX_LEN + prefix.len() + 2);
+    out.extend_from_slice(&encode_table_prefix(code, table_id));
+    for &b in prefix {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0x01);
+        } else {
+            out.push(b);
+        }
+    }
+    // Stored entries with sec_key == prefix emit [0x00, 0x00] here; stored entries with
+    // sec_key > prefix must differ strictly earlier (since stored len <= prefix.len()).
+    out.push(0x00);
+    out.push(0x01);
+    out
+}
+
 /// Encodes a full `kv_index_object` B+tree key `(code, table_id, sec_key, pri_key)` in
 /// exact Wire tuple lexicographical order.
 #[must_use]
@@ -1171,6 +1196,9 @@ impl KvIteratorContext {
         dest: &mut [u8],
     ) -> Result<i32, KvError> {
         let tid = checked_table_id(table_id)?;
+        if key.is_empty() || key.len() > KV_HARD_MAX_KEY_SIZE as usize {
+            return Ok(-1);
+        }
         let encoded_key = encode_wire_kv_key(code, tid, key);
         let res = state.with_slot_bytes(StorageSlot::WireKv, &encoded_key, |raw| {
             let (_payer, val) = decode_wire_kv_value(raw).ok_or_else(|| {
@@ -1201,6 +1229,9 @@ impl KvIteratorContext {
         }
         if key.is_empty() {
             return Err(KvError::EmptyKey);
+        }
+        if key.len() > KV_HARD_MAX_KEY_SIZE as usize {
+            return Err(KvError::KeyNotFound { op: "kv_erase" });
         }
 
         let encoded_key = encode_wire_kv_key(self.receiver, tid, key);
@@ -1239,6 +1270,9 @@ impl KvIteratorContext {
         key: &[u8],
     ) -> Result<i32, KvError> {
         let tid = checked_table_id(table_id)?;
+        if key.is_empty() || key.len() > KV_HARD_MAX_KEY_SIZE as usize {
+            return Ok(0);
+        }
         let encoded_key = encode_wire_kv_key(code, tid, key);
         Ok(i32::from(
             state.slot_exists(StorageSlot::WireKv, &encoded_key)?,
@@ -1427,20 +1461,40 @@ impl KvIteratorContext {
         } else {
             prefix.as_slice()
         };
-        let seek_key = encode_wire_kv_key(code, tid, seek_slice);
 
-        let found: Option<Vec<u8>> = state
-            .with_lower_bound_slot(StorageSlot::WireKv, &seek_key, |k, _v| {
-                let (c, t, row_key) = decode_wire_kv_key(k).ok_or_else(|| {
-                    StateError::InvalidOperation("corrupt wire_kv key encoding".to_owned())
-                })?;
-                if c == code && t == tid && row_key.starts_with(&prefix) {
-                    Ok(Some(row_key.to_vec()))
-                } else {
-                    Ok(None)
-                }
-            })?
-            .flatten();
+        // Bound host-side allocation to <= KV_HARD_MAX_KEY_SIZE: since every stored key
+        // has length <= 1024, `k >= seek_slice` for `seek_slice.len() > 1024` is
+        // mathematically equivalent to `k > seek_slice[..1024]`.
+        let found: Option<Vec<u8>> = if seek_slice.len() > KV_HARD_MAX_KEY_SIZE as usize {
+            let clamped =
+                encode_wire_kv_key(code, tid, &seek_slice[..KV_HARD_MAX_KEY_SIZE as usize]);
+            state
+                .with_upper_bound_slot(StorageSlot::WireKv, &clamped, |k, _v| {
+                    let (c, t, row_key) = decode_wire_kv_key(k).ok_or_else(|| {
+                        StateError::InvalidOperation("corrupt wire_kv key encoding".to_owned())
+                    })?;
+                    if c == code && t == tid && row_key.starts_with(&prefix) {
+                        Ok(Some(row_key.to_vec()))
+                    } else {
+                        Ok(None)
+                    }
+                })?
+                .flatten()
+        } else {
+            let seek_key = encode_wire_kv_key(code, tid, seek_slice);
+            state
+                .with_lower_bound_slot(StorageSlot::WireKv, &seek_key, |k, _v| {
+                    let (c, t, row_key) = decode_wire_kv_key(k).ok_or_else(|| {
+                        StateError::InvalidOperation("corrupt wire_kv key encoding".to_owned())
+                    })?;
+                    if c == code && t == tid && row_key.starts_with(&prefix) {
+                        Ok(Some(row_key.to_vec()))
+                    } else {
+                        Ok(None)
+                    }
+                })?
+                .flatten()
+        };
 
         let slot = self.primary_pool.get_mut(slot_index)?;
         if let Some(row_key) = found {
@@ -1590,6 +1644,13 @@ impl KvIteratorContext {
                 op: "kv_idx_remove",
             });
         }
+        if pri_key.len() > KV_HARD_MAX_KEY_SIZE as usize
+            || sec_key.len() > KV_HARD_MAX_SECONDARY_KEY_SIZE as usize
+        {
+            return Err(KvError::KeyNotFound {
+                op: "kv_idx_remove",
+            });
+        }
 
         let encoded_key = encode_wire_kv_index_key(self.receiver, tid, sec_key, pri_key);
         let payer: Option<u64> =
@@ -1635,6 +1696,13 @@ impl KvIteratorContext {
             return Err(KvError::SecondaryKeyTooLarge {
                 actual: new_sec_key.len(),
                 limit: max_sec,
+            });
+        }
+        if pri_key.len() > KV_HARD_MAX_KEY_SIZE as usize
+            || old_sec_key.len() > KV_HARD_MAX_SECONDARY_KEY_SIZE as usize
+        {
+            return Err(KvError::KeyNotFound {
+                op: "kv_idx_update",
             });
         }
 
@@ -1698,6 +1766,9 @@ impl KvIteratorContext {
         sec_key: &[u8],
     ) -> Result<i32, KvError> {
         let tid = checked_table_id(table_id)?;
+        if sec_key.len() > KV_HARD_MAX_SECONDARY_KEY_SIZE as usize {
+            return Ok(-1);
+        }
         let seek_prefix = encode_wire_kv_index_sec_prefix(code, tid, sec_key);
         let found: Option<(Vec<u8>, Vec<u8>)> = state
             .with_lower_bound_slot(StorageSlot::WireKvIndex, &seek_prefix, |k, _v| {
@@ -1741,7 +1812,15 @@ impl KvIteratorContext {
         sec_key: &[u8],
     ) -> Result<i32, KvError> {
         let tid = checked_table_id(table_id)?;
-        let seek_prefix = encode_wire_kv_index_sec_prefix(code, tid, sec_key);
+        let seek_prefix = if sec_key.len() > KV_HARD_MAX_SECONDARY_KEY_SIZE as usize {
+            encode_wire_kv_index_sec_strict_after(
+                code,
+                tid,
+                &sec_key[..KV_HARD_MAX_SECONDARY_KEY_SIZE as usize],
+            )
+        } else {
+            encode_wire_kv_index_sec_prefix(code, tid, sec_key)
+        };
         let found: Option<(Vec<u8>, Vec<u8>)> = state
             .with_lower_bound_slot(StorageSlot::WireKvIndex, &seek_prefix, |k, _v| {
                 let (c, t, sk, pk) = decode_wire_kv_index_key(k).ok_or_else(|| {

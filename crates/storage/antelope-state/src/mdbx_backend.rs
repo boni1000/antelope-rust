@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use libmdbx::{DatabaseOptions, Mode, ReadWriteOptions, SyncMode, WriteFlags};
+use libmdbx::{DatabaseOptions, Mode, PageSize, ReadWriteOptions, SyncMode, WriteFlags};
 
 use crate::backend::{
     DurabilityMode, FinalizedBackend, MvccScanPage, MvccWatermark, SCAN_PAGE_INITIAL_CAP_MAX,
@@ -47,8 +47,14 @@ const DEFAULT_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024;
 /// Default maximum simultaneous MVCC readers (`126` standard MDBX reader-table slots).
 const DEFAULT_MAX_READERS: u32 = 126;
 
-/// Default maximum named tables (`64 >= NUM_STORAGE_SLOTS (34)`).
+/// Default maximum named tables (`64 >= NUM_STORAGE_SLOTS (36)`).
 const DEFAULT_MAX_TABLES: u64 = 64;
+
+/// Creation page size for new MDBX environments (`16 KiB`, `BRANCH_NODE_MAX ≈ 8,172 B`),
+/// ensuring worst-case Wire `kv_index_object` keys (1,024 B all-zero `sec_key` + 1,024 B
+/// `pri_key` = `3,084 B` escaped) fit comfortably within MDBX B+tree branch nodes on both
+/// Linux and Windows. Existing on-disk databases keep their existing page size automatically.
+const DEFAULT_CREATE_PAGE_SIZE: usize = 16 * 1024;
 
 /// Configuration options for opening an [`MdbxBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -569,10 +575,16 @@ impl MdbxBackend {
 
         let max_tables = options.max_tables.max(NUM_STORAGE_SLOTS as u64);
         let max_readers = options.max_readers.max(RO_POOL_SHARDS as u32);
+        let page_size = if dir_path.join("mdbx.dat").exists() {
+            None
+        } else {
+            Some(PageSize::Set(DEFAULT_CREATE_PAGE_SIZE))
+        };
 
         let db_opts = DatabaseOptions {
             max_tables: Some(max_tables),
             max_readers: Some(max_readers),
+            page_size,
             mode: Mode::ReadWrite(ReadWriteOptions {
                 sync_mode,
                 min_size: Some(min_size),

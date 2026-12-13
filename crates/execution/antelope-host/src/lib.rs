@@ -49,7 +49,7 @@ pub use wire_abi::{
     lookup_profile_signature, lookup_wire_genesis_intrinsic, lookup_wire_only_intrinsic,
     validate_env_import_signature, validate_wasm_setcode_imports, validate_wire_byte_span,
     validate_wire_kv_read_buffers, validate_wire_non_aliasing, validate_wire_table_id,
-    validate_wire_u32_out_ptr, write_wire_u32_le,
+    validate_wire_u32_out_ptr, validate_wire_wasm_setcode_imports, write_wire_u32_le,
 };
 
 /// Legacy Phase 0 bridge exposing chain state and cryptography services to `env.*` host functions.

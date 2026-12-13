@@ -1882,13 +1882,17 @@ pub fn lookup_profile_signature(profile: HostAbiProfile, name: &str) -> Option<&
     }
 }
 
-/// Returns `true` iff `name` is allowed as an `"env"` import under `profile`
-/// (respecting `active_spring_gates` when `profile == HostAbiProfile::Spring` and `Some`).
+/// Returns `true` iff `name` is allowed as an `"env"` import under `profile`.
+///
+/// Under [`HostAbiProfile::Spring`], only genesis intrinsics and intrinsics whose
+/// [`ActivationGate`] is explicitly listed in `active_spring_gates` are allowed (never
+/// defaulting to all 197 gates). Wire-only intrinsics are always rejected under Spring,
+/// and Spring-only intrinsics are always rejected under Wire.
 #[must_use]
 pub fn is_profile_intrinsic_allowed(
     profile: HostAbiProfile,
     name: &str,
-    active_spring_gates: Option<&[ActivationGate]>,
+    active_spring_gates: &[ActivationGate],
 ) -> bool {
     match profile {
         HostAbiProfile::WireSysioV1 => lookup_wire_genesis_intrinsic(name).is_some(),
@@ -1896,10 +1900,7 @@ pub fn is_profile_intrinsic_allowed(
             let Some(meta) = HOST_INTRINSICS.iter().find(|h| h.name == name) else {
                 return false;
             };
-            match active_spring_gates {
-                None => true,
-                Some(gates) => meta.gate == ActivationGate::Genesis || gates.contains(&meta.gate),
-            }
+            meta.gate == ActivationGate::Genesis || active_spring_gates.contains(&meta.gate)
         }
     }
 }
@@ -1910,6 +1911,11 @@ pub enum AbiImportError {
     /// Malformed or truncated WebAssembly binary header/section.
     #[error("invalid WebAssembly binary: {0}")]
     InvalidWasm(String),
+    /// Attempted to invoke the Wire-only WASM binary import validator with `HostAbiProfile::Spring`.
+    #[error(
+        "Spring WASM setcode validation must use antelope-wasm-frontend (supports custom_intrinsics and Spring feature gates)"
+    )]
+    SpringValidatorRequired,
     /// Import declared a module other than `"env"` (e.g., `"sysio_injection"` or `"eosio_injection"`).
     #[error("forbidden import module `{module}.{name}` (only `env` imports are allowed)")]
     NonEnvImportModule { module: String, name: String },
@@ -1941,16 +1947,16 @@ pub enum AbiImportError {
 /// - Enforces `module == "env"` (`sys-vm.cpp:83-90`).
 /// - Under [`HostAbiProfile::WireSysioV1`], allows ONLY the exact 115 Wire genesis intrinsics
 ///   with exact WASM parameter and return types; rejects all 111 Spring-only imports.
-/// - Under [`HostAbiProfile::Spring`], allows ONLY Spring's 197 intrinsics (gated by
-///   `active_spring_gates` when provided) with exact WASM parameter and return types;
-///   rejects all 29 Wire-only imports.
+/// - Under [`HostAbiProfile::Spring`], allows ONLY Spring's 197 intrinsics whose gate is
+///   `Genesis` or explicitly present in `active_spring_gates` with exact WASM parameter and
+///   return types; rejects all 29 Wire-only imports.
 pub fn validate_env_import_signature(
     profile: HostAbiProfile,
     module: &str,
     name: &str,
     params: &[WasmValType],
     results: &[WasmValType],
-    active_spring_gates: Option<&[ActivationGate]>,
+    active_spring_gates: &[ActivationGate],
 ) -> Result<(), AbiImportError> {
     if module != "env" {
         return Err(AbiImportError::NonEnvImportModule {
@@ -2054,15 +2060,19 @@ impl<'a> WasmCursor<'a> {
     }
 }
 
-/// Validates all function imports in raw WebAssembly `wasm` bytecode against `profile`'s
-/// exact allowlist and function signature table (`sys-vm.cpp:67-108`).
+/// Fail-closed WebAssembly 1.0 MVP `setcode` import & signature validator for
+/// [`HostAbiProfile::WireSysioV1`] (`sys-vm.cpp:67-108`).
+///
+/// Scans **every** section in `wasm` to EOF:
+/// - Rejects invalid magic/version, unknown section IDs `> 11`, duplicate/out-of-order
+///   non-custom sections (e.g., an Import section after a Function section), truncated
+///   section payloads, and non-MVP function-type result counts (`> 1`, read as a single byte
+///   matching `eos-vm` / `PRR-032`).
+/// - Enforces that every import is a function in module `"env"` matching one of the exact
+///   115 Wire genesis intrinsics and its exact WebAssembly signature.
 ///
 /// Returns the ordered list of validated `"env"` imported symbol names.
-pub fn validate_wasm_setcode_imports(
-    profile: HostAbiProfile,
-    wasm: &[u8],
-    active_spring_gates: Option<&[ActivationGate]>,
-) -> Result<Vec<String>, AbiImportError> {
+pub fn validate_wire_wasm_setcode_imports(wasm: &[u8]) -> Result<Vec<String>, AbiImportError> {
     if wasm.len() < 8 || &wasm[0..4] != b"\0asm" || wasm[4..8] != [1, 0, 0, 0] {
         return Err(AbiImportError::InvalidWasm(
             "invalid WebAssembly magic or version".to_owned(),
@@ -2076,6 +2086,11 @@ pub fn validate_wasm_setcode_imports(
 
     while cursor.remaining() > 0 {
         let section_id = cursor.read_u8()?;
+        if section_id > 11 {
+            return Err(AbiImportError::InvalidWasm(format!(
+                "unknown non-MVP WASM section id {section_id}"
+            )));
+        }
         let section_len = cursor.read_varuint32()? as usize;
         let payload = cursor.read_bytes(section_len)?;
 
@@ -2120,7 +2135,8 @@ pub fn validate_wasm_setcode_imports(
                         })?;
                         params.push(vt);
                     }
-                    let result_count = sc.read_varuint32()? as usize;
+                    // WebAssembly 1.0 MVP (`eos-vm` / PRR-032): result_count is a single byte (0 or 1).
+                    let result_count = sc.read_u8()? as usize;
                     if result_count > 1 {
                         return Err(AbiImportError::InvalidWasm(format!(
                             "multi-value return count {result_count} not permitted in MVP"
@@ -2169,12 +2185,12 @@ pub fn validate_wasm_setcode_imports(
                         )));
                     };
                     validate_env_import_signature(
-                        profile,
+                        HostAbiProfile::WireSysioV1,
                         module,
                         name,
                         params,
                         results,
-                        active_spring_gates,
+                        &[],
                     )?;
                     imported_names.push(name.to_owned());
                 }
@@ -2184,13 +2200,28 @@ pub fn validate_wasm_setcode_imports(
                     ));
                 }
             }
-            // No more imports can appear after section 2 in valid WASM.
-            3.. => break,
-            0 => {}
+            // Custom (0) and remaining MVP sections (3..=11): framing and order already validated above.
+            0 | 3..=11 => {}
+            12.. => unreachable!("section_id > 11 rejected above"),
         }
     }
 
     Ok(imported_names)
+}
+
+/// Profile-gated entry point for Wire WASM binary import validation.
+///
+/// Explicitly rejects [`HostAbiProfile::Spring`] with [`AbiImportError::SpringValidatorRequired`]
+/// so Spring contracts can never accidentally bypass `antelope-wasm-frontend`'s full validator
+/// (which also enforces `custom_intrinsics` and dynamic Spring protocol feature gates).
+pub fn validate_wasm_setcode_imports(
+    profile: HostAbiProfile,
+    wasm: &[u8],
+) -> Result<Vec<String>, AbiImportError> {
+    match profile {
+        HostAbiProfile::WireSysioV1 => validate_wire_wasm_setcode_imports(wasm),
+        HostAbiProfile::Spring => Err(AbiImportError::SpringValidatorRequired),
+    }
 }
 
 // ============================================================================
@@ -2328,15 +2359,20 @@ pub fn blake2b_256_checked<B: HostBackend>(
 
 /// Guest-memory dispatcher for Wire `env.blake2b_256(data_ptr, data_len, result_ptr, result_len) -> i32`.
 ///
-/// Validates both spans via [`GuardPageSemantics::validate_span`], enforces non-aliasing
-/// (`REGISTER_CF_HOST_FUNCTION` -> `core_precondition`), and rejects any `result_len != 32`
-/// by returning `Ok(-1)` without mutating guest memory.
+/// Validates argument arity and both spans via [`GuardPageSemantics::validate_span`], enforces
+/// non-aliasing (`REGISTER_CF_HOST_FUNCTION` -> `core_precondition`), and rejects any
+/// `result_len != 32` by returning `Ok(-1)` without mutating guest memory.
 pub fn dispatch_wire_blake2b_256<B: HostBackend>(
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
     backend: &B,
 ) -> Result<i32, HostError> {
+    if args.len() < 4 {
+        return Err(HostError::Execution {
+            reason: format!("blake2b_256 expects 4 arguments, got {}", args.len()),
+        });
+    }
     let data_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     check_no_aliasing(&[&data_r, &out_r])?;
@@ -2345,10 +2381,18 @@ pub fn dispatch_wire_blake2b_256<B: HostBackend>(
         return Ok(-1);
     }
 
+    let data_slice = mem
+        .get(data_r.clone())
+        .ok_or_else(|| HostError::Execution {
+            reason: "blake2b_256 data span exceeds linear memory buffer".to_owned(),
+        })?;
     let mut digest = [0u8; WIRE_BLAKE2B_256_DIGEST_LEN];
-    let rc = blake2b_256_checked(&mem[data_r], &mut digest, backend)?;
+    let rc = blake2b_256_checked(data_slice, &mut digest, backend)?;
     if rc == 0 {
-        mem[out_r].copy_from_slice(&digest);
+        let out_slice = mem.get_mut(out_r).ok_or_else(|| HostError::Execution {
+            reason: "blake2b_256 result span exceeds linear memory buffer".to_owned(),
+        })?;
+        out_slice.copy_from_slice(&digest);
     }
     Ok(rc)
 }
@@ -2380,8 +2424,12 @@ pub fn validate_wire_byte_span(
 }
 
 /// Validates an `aligned_ptr<uint32_t>` guest out-pointer (e.g. `actual_size` in `kv_it_key`,
-/// `kv_it_value`, `kv_idx_key`, `kv_idx_primary_key`): rejects null (`ptr == 0`) and checks
-/// 4-byte bounds before any write.
+/// `kv_it_value`, `kv_idx_key`, `kv_idx_primary_key`).
+///
+/// Upstream provenance (`common.hpp:29-33,130-141`, `argument_proxy.hpp`):
+/// `aligned_ptr<uint32_t>` is `argument_proxy<uint32_t*, alignof(uint32_t)>` (`LegacyAlign = 4`),
+/// so `is_legacy()` is `true` and `ptr == 0` is explicitly rejected (`NullLegacyPointer`)
+/// before validating the 4-byte `[ptr, ptr + 4)` range.
 #[inline]
 pub fn validate_wire_u32_out_ptr(
     view: LinearMemoryView,
@@ -2392,6 +2440,11 @@ pub fn validate_wire_u32_out_ptr(
 
 /// Validates both guest output buffers `(dest_ptr, dest_len)` and `actual_size_ptr` before
 /// executing a Wire KV iterator read (`kv_it_key`, `kv_it_value`, `kv_idx_key`, `kv_idx_primary_key`).
+///
+/// Upstream provenance (`sys-vm.cpp:1091-1112`): these intrinsics use
+/// `REGISTER_ALIGNED_HOST_FUNCTION` (no `core_precondition` aliasing guard), so `dest` and
+/// `actual_size` are validated independently without rejecting overlap; callers write `dest`
+/// first and then `actual_size`, matching `kv_database.cpp:58-63,108-119`.
 #[inline]
 pub fn validate_wire_kv_read_buffers(
     view: LinearMemoryView,
@@ -2428,9 +2481,18 @@ pub fn compute_wire_slice_copy_range(
     off..(off + copy_len)
 }
 
-/// Writes a little-endian `u32` into a pre-validated 4-byte guest range (`actual_size`).
+/// Writes a little-endian `u32` into a pre-validated 4-byte guest range (`actual_size`),
+/// returning an explicit [`HostError`] instead of panicking if `range` is malformed or out of bounds.
 #[inline]
-pub fn write_wire_u32_le(mem: &mut [u8], range: Range<usize>, value: u32) {
-    debug_assert_eq!(range.len(), 4);
-    mem[range].copy_from_slice(&value.to_le_bytes());
+pub fn write_wire_u32_le(mem: &mut [u8], range: Range<usize>, value: u32) -> Result<(), HostError> {
+    if range.len() != 4 {
+        return Err(HostError::Execution {
+            reason: format!("expected 4-byte u32 out-pointer range, got {}", range.len()),
+        });
+    }
+    let dst = mem.get_mut(range).ok_or_else(|| HostError::Execution {
+        reason: "u32 out-pointer range exceeds linear memory buffer".to_owned(),
+    })?;
+    dst.copy_from_slice(&value.to_le_bytes());
+    Ok(())
 }
