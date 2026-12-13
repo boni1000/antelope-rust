@@ -311,13 +311,19 @@ pub enum StorageSlot {
     TransactionByExpiration = 32,
     /// `(sender: u64 BE, sender_id: u128 BE)` -> `trx_id: [u8; 32]`.
     GeneratedTransactionBySenderId = 33,
+
+    // --- Wire sysio KV table storage slots (34..=35; unused on Spring chains) ---
+    /// Wire `kv_object`: `(code: u64 BE, table_id: u16 BE, key: bytes)` -> `(payer: u64 LE, value: bytes)`.
+    WireKv = 34,
+    /// Wire `kv_index_object`: `(code: u64 BE, table_id: u16 BE, escaped(sec_key), pri_key)` -> `payer: u64 LE`.
+    WireKvIndex = 35,
 }
 
 /// Total number of physical [`StorageSlot`]s.
-pub const NUM_STORAGE_SLOTS: usize = 34;
+pub const NUM_STORAGE_SLOTS: usize = 36;
 
 impl StorageSlot {
-    /// All 34 physical storage slots in index order.
+    /// All 36 physical storage slots in index order.
     pub const ALL: [Self; NUM_STORAGE_SLOTS] = [
         Self::Account,
         Self::AccountMetadata,
@@ -353,6 +359,8 @@ impl StorageSlot {
         Self::IndexLongDoubleBySecondary,
         Self::TransactionByExpiration,
         Self::GeneratedTransactionBySenderId,
+        Self::WireKv,
+        Self::WireKvIndex,
     ];
 
     /// Maps a [`ChainbaseTable`] to its corresponding [`StorageSlot`].
@@ -426,7 +434,9 @@ impl StorageSlot {
             | Self::IndexDoubleBySecondary
             | Self::IndexLongDoubleBySecondary
             | Self::TransactionByExpiration
-            | Self::GeneratedTransactionBySenderId => None,
+            | Self::GeneratedTransactionBySenderId
+            | Self::WireKv
+            | Self::WireKvIndex => None,
         }
     }
 
@@ -479,6 +489,8 @@ impl StorageSlot {
             Self::IndexLongDoubleBySecondary => "idx_long_double_by_secondary",
             Self::TransactionByExpiration => "tx_by_expiration",
             Self::GeneratedTransactionBySenderId => "gen_tx_by_sender_id",
+            Self::WireKv => "wire_kv",
+            Self::WireKvIndex => "wire_kv_index",
         }
     }
 }

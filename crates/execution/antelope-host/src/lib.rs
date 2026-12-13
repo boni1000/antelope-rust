@@ -17,6 +17,7 @@ pub mod memory;
 mod modern_crypto_v2;
 pub mod registry;
 mod rsa_sha256;
+pub mod wire_abi;
 
 use antelope_crypto::CryptoBackend;
 use antelope_primitives::Name;
@@ -38,6 +39,17 @@ pub use registry::{
     UNKNOWN_INTRINSIC_ID, feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate,
     lookup_intrinsic, lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
     lookup_modern_crypto_v2_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
+};
+pub use wire_abi::{
+    AbiImportError, HostAbiProfile, HostFnSig, SPRING_HOST_SIGNATURES, WIRE_BLAKE2B_256_DIGEST_LEN,
+    WIRE_GENESIS_INTRINSIC_COUNT, WIRE_GENESIS_INTRINSICS, WIRE_KV_MAX_TABLE_ID,
+    WIRE_ONLY_HOST_INTRINSICS, WIRE_ONLY_INTRINSIC_COUNT, WIRE_ONLY_SIGNATURES,
+    WIRE_SHARED_INTRINSIC_COUNT, WasmValType, WireIntrinsicSpec, blake2b_256, blake2b_256_checked,
+    compute_wire_slice_copy_range, dispatch_wire_blake2b_256, is_profile_intrinsic_allowed,
+    lookup_profile_signature, lookup_wire_genesis_intrinsic, lookup_wire_only_intrinsic,
+    validate_env_import_signature, validate_wasm_setcode_imports, validate_wire_byte_span,
+    validate_wire_kv_read_buffers, validate_wire_non_aliasing, validate_wire_table_id,
+    validate_wire_u32_out_ptr, validate_wire_wasm_setcode_imports, write_wire_u32_le,
 };
 
 /// Legacy Phase 0 bridge exposing chain state and cryptography services to `env.*` host functions.
