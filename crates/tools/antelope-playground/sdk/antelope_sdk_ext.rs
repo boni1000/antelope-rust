@@ -1783,3 +1783,626 @@ impl<T: Pack + Unpack> Singleton<T> {
         }
     }
 }
+
+// ============================================================================
+// Floating point
+// ============================================================================
+
+impl Pack for f32 {
+    fn pack(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bits().to_le_bytes());
+    }
+}
+impl Unpack for f32 {
+    fn unpack(input: &mut Reader<'_>) -> Option<Self> {
+        input.read_u32().map(f32::from_bits)
+    }
+}
+
+impl Pack for f64 {
+    fn pack(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bits().to_le_bytes());
+    }
+}
+impl Unpack for f64 {
+    fn unpack(input: &mut Reader<'_>) -> Option<Self> {
+        input.read_u64().map(f64::from_bits)
+    }
+}
+
+/// Largest integer whose square does not exceed `n`.
+pub fn isqrt_u128(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let mut rest = n;
+    let mut root = 0u128;
+    let mut bit = 1u128 << ((127 - n.leading_zeros()) & !1);
+    while bit != 0 {
+        if rest >= root + bit {
+            rest -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root
+}
+
+/// Square root of `x`, rounded to the nearest representable value (ties to even) as IEEE 754
+/// requires, so the result is the same bit pattern on every machine and in every toolchain.
+///
+/// `core` has no square root, so this one works on the bit pattern with integer arithmetic.
+/// Negative input (other than `-0.0`) gives a quiet NaN.
+pub fn sqrt_f64(x: f64) -> f64 {
+    const FRACTION: u64 = (1u64 << 52) - 1;
+    let bits = x.to_bits();
+    let negative = bits >> 63 != 0;
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & FRACTION;
+    if exponent == 0x7ff {
+        if fraction != 0 {
+            return f64::from_bits(bits | (1u64 << 51));
+        }
+        return if negative { f64::NAN } else { x };
+    }
+    if exponent == 0 && fraction == 0 {
+        return x;
+    }
+    if negative {
+        return f64::NAN;
+    }
+    // x = mantissa * 2^(power - 52), with mantissa in [2^52, 2^53).
+    let (mut mantissa, mut power) = if exponent == 0 {
+        let shift = fraction.leading_zeros() - 11;
+        (fraction << shift, -1022 - shift as i32)
+    } else {
+        (fraction | (1u64 << 52), exponent - 1023)
+    };
+    if power & 1 != 0 {
+        mantissa <<= 1;
+        power -= 1;
+    }
+    // 54 bits of the root: 53 for the result and one to round on.
+    let scaled = (mantissa as u128) << 54;
+    let root = isqrt_u128(scaled) as u64;
+    let exact = (root as u128) * (root as u128) == scaled;
+    let mut result = root >> 1;
+    if root & 1 == 1 && (!exact || result & 1 == 1) {
+        result += 1;
+    }
+    let mut result_power = power / 2;
+    if result == 1u64 << 53 {
+        result >>= 1;
+        result_power += 1;
+    }
+    f64::from_bits((((result_power + 1023) as u64) << 52) | (result & FRACTION))
+}
+
+// ============================================================================
+// 256-bit integers
+// ============================================================================
+
+/// Unsigned 256-bit integer: wide enough for the product of two 128-bit values, which is what
+/// fixed-point arithmetic on 128-bit numbers needs.
+///
+/// Methods named `wrapping_*` work modulo 2^256, so the same type serves as a two's complement
+/// signed integer (see [`U256::sar`] and [`U256::is_negative`]); `checked_*` return `None` instead
+/// of wrapping.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+const LIMB_MASK: u128 = u64::MAX as u128;
+
+impl U256 {
+    pub const ZERO: Self = Self { hi: 0, lo: 0 };
+    pub const ONE: Self = Self { hi: 0, lo: 1 };
+    pub const MAX: Self = Self {
+        hi: u128::MAX,
+        lo: u128::MAX,
+    };
+
+    /// Builds a value from its high and low 128-bit halves.
+    #[inline]
+    pub const fn new(hi: u128, lo: u128) -> Self {
+        Self { hi, lo }
+    }
+
+    #[inline]
+    pub const fn from_u128(value: u128) -> Self {
+        Self { hi: 0, lo: value }
+    }
+
+    /// Sign-extends a 128-bit signed value.
+    #[inline]
+    pub const fn from_i128(value: i128) -> Self {
+        Self {
+            hi: if value < 0 { u128::MAX } else { 0 },
+            lo: value as u128,
+        }
+    }
+
+    /// High 128 bits.
+    #[inline]
+    pub const fn hi(self) -> u128 {
+        self.hi
+    }
+
+    /// Low 128 bits, discarding the rest.
+    #[inline]
+    pub const fn lo(self) -> u128 {
+        self.lo
+    }
+
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// `true` when the top bit is set, which is a negative number in two's complement.
+    #[inline]
+    pub const fn is_negative(self) -> bool {
+        self.hi >> 127 != 0
+    }
+
+    /// The value as 128 bits, or `None` when it does not fit.
+    #[inline]
+    pub const fn to_u128(self) -> Option<u128> {
+        if self.hi == 0 {
+            Some(self.lo)
+        } else {
+            None
+        }
+    }
+
+    /// Number of leading zero bits (256 for zero).
+    #[inline]
+    pub const fn leading_zeros(self) -> u32 {
+        if self.hi != 0 {
+            self.hi.leading_zeros()
+        } else {
+            128 + self.lo.leading_zeros()
+        }
+    }
+
+    /// Bits needed to write the value (0 for zero).
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        256 - self.leading_zeros()
+    }
+
+    /// Big-endian bytes, the order a 256-bit digest is written in.
+    pub fn to_be_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        copy_bytes(&mut out[..16], &self.hi.to_be_bytes());
+        copy_bytes(&mut out[16..], &self.lo.to_be_bytes());
+        out
+    }
+
+    pub fn from_be_bytes(bytes: &[u8; 32]) -> Self {
+        let mut hi = [0u8; 16];
+        let mut lo = [0u8; 16];
+        copy_bytes(&mut hi, &bytes[..16]);
+        copy_bytes(&mut lo, &bytes[16..]);
+        Self {
+            hi: u128::from_be_bytes(hi),
+            lo: u128::from_be_bytes(lo),
+        }
+    }
+
+    /// The full 256-bit product of two 128-bit values.
+    pub const fn mul_u128(a: u128, b: u128) -> Self {
+        let (a0, a1) = (a & LIMB_MASK, a >> 64);
+        let (b0, b1) = (b & LIMB_MASK, b >> 64);
+        let p00 = a0 * b0;
+        let p01 = a0 * b1;
+        let p10 = a1 * b0;
+        let p11 = a1 * b1;
+        let mid = (p00 >> 64) + (p01 & LIMB_MASK) + (p10 & LIMB_MASK);
+        Self {
+            hi: p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64),
+            lo: (p00 & LIMB_MASK) | (mid << 64),
+        }
+    }
+
+    pub const fn overflowing_add(self, other: Self) -> (Self, bool) {
+        let (lo, carry) = self.lo.overflowing_add(other.lo);
+        let (hi, over1) = self.hi.overflowing_add(other.hi);
+        let (hi, over2) = hi.overflowing_add(carry as u128);
+        (Self { hi, lo }, over1 || over2)
+    }
+
+    pub const fn overflowing_sub(self, other: Self) -> (Self, bool) {
+        let (lo, borrow) = self.lo.overflowing_sub(other.lo);
+        let (hi, under1) = self.hi.overflowing_sub(other.hi);
+        let (hi, under2) = hi.overflowing_sub(borrow as u128);
+        (Self { hi, lo }, under1 || under2)
+    }
+
+    #[inline]
+    pub const fn wrapping_add(self, other: Self) -> Self {
+        self.overflowing_add(other).0
+    }
+
+    #[inline]
+    pub const fn wrapping_sub(self, other: Self) -> Self {
+        self.overflowing_sub(other).0
+    }
+
+    /// Two's complement negation.
+    #[inline]
+    pub const fn wrapping_neg(self) -> Self {
+        Self::ZERO.wrapping_sub(self)
+    }
+
+    pub const fn checked_add(self, other: Self) -> Option<Self> {
+        match self.overflowing_add(other) {
+            (sum, false) => Some(sum),
+            _ => None,
+        }
+    }
+
+    pub const fn checked_sub(self, other: Self) -> Option<Self> {
+        match self.overflowing_sub(other) {
+            (diff, false) => Some(diff),
+            _ => None,
+        }
+    }
+
+    /// Product modulo 2^256.
+    pub const fn wrapping_mul(self, other: Self) -> Self {
+        let low = Self::mul_u128(self.lo, other.lo);
+        Self {
+            hi: low
+                .hi
+                .wrapping_add(self.hi.wrapping_mul(other.lo))
+                .wrapping_add(self.lo.wrapping_mul(other.hi)),
+            lo: low.lo,
+        }
+    }
+
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        if self.hi != 0 && other.hi != 0 {
+            return None;
+        }
+        let low = Self::mul_u128(self.lo, other.lo);
+        let cross = if self.hi != 0 {
+            Self::mul_u128(self.hi, other.lo)
+        } else {
+            Self::mul_u128(self.lo, other.hi)
+        };
+        if cross.hi != 0 {
+            return None;
+        }
+        match low.hi.checked_add(cross.lo) {
+            Some(hi) => Some(Self { hi, lo: low.lo }),
+            None => None,
+        }
+    }
+
+    /// Shift left; bits pushed past the top are lost and a shift of 256 or more gives zero.
+    pub const fn shl(self, bits: u32) -> Self {
+        if bits == 0 {
+            self
+        } else if bits < 128 {
+            Self {
+                hi: (self.hi << bits) | (self.lo >> (128 - bits)),
+                lo: self.lo << bits,
+            }
+        } else if bits < 256 {
+            Self {
+                hi: self.lo << (bits - 128),
+                lo: 0,
+            }
+        } else {
+            Self::ZERO
+        }
+    }
+
+    /// Logical shift right: zeros come in at the top.
+    pub const fn shr(self, bits: u32) -> Self {
+        if bits == 0 {
+            self
+        } else if bits < 128 {
+            Self {
+                hi: self.hi >> bits,
+                lo: (self.lo >> bits) | (self.hi << (128 - bits)),
+            }
+        } else if bits < 256 {
+            Self {
+                hi: 0,
+                lo: self.hi >> (bits - 128),
+            }
+        } else {
+            Self::ZERO
+        }
+    }
+
+    /// Arithmetic shift right: copies of the sign bit come in at the top.
+    pub const fn sar(self, bits: u32) -> Self {
+        if !self.is_negative() {
+            return self.shr(bits);
+        }
+        if bits >= 256 {
+            return Self::MAX;
+        }
+        if bits == 0 {
+            return self;
+        }
+        let shifted = self.shr(bits);
+        let fill = Self::MAX.shl(256 - bits);
+        Self {
+            hi: shifted.hi | fill.hi,
+            lo: shifted.lo | fill.lo,
+        }
+    }
+
+    const fn limbs(self) -> [u64; 4] {
+        [
+            self.lo as u64,
+            (self.lo >> 64) as u64,
+            self.hi as u64,
+            (self.hi >> 64) as u64,
+        ]
+    }
+
+    const fn from_limbs(limbs: [u64; 4]) -> Self {
+        Self {
+            hi: (limbs[2] as u128) | ((limbs[3] as u128) << 64),
+            lo: (limbs[0] as u128) | ((limbs[1] as u128) << 64),
+        }
+    }
+
+    /// Quotient and remainder, or `None` when `divisor` is zero.
+    pub fn div_rem(self, divisor: Self) -> Option<(Self, Self)> {
+        if divisor.is_zero() {
+            return None;
+        }
+        if self < divisor {
+            return Some((Self::ZERO, self));
+        }
+        if self.hi == 0 {
+            // Both fit in 128 bits, because the divisor is not larger than the dividend.
+            return Some((
+                Self::from_u128(self.lo / divisor.lo),
+                Self::from_u128(self.lo % divisor.lo),
+            ));
+        }
+        let u = self.limbs();
+        let v = divisor.limbs();
+        let mut n = 4usize;
+        while v[n - 1] == 0 {
+            n -= 1;
+        }
+        let mut q = [0u64; 4];
+        if n == 1 {
+            let d = v[0] as u128;
+            let mut rem = 0u128;
+            let mut i = 4usize;
+            while i > 0 {
+                i -= 1;
+                let cur = (rem << 64) | u[i] as u128;
+                q[i] = (cur / d) as u64;
+                rem = cur % d;
+            }
+            return Some((Self::from_limbs(q), Self::from_u128(rem)));
+        }
+        // Long division by a divisor of two to four limbs (Knuth, algorithm D).
+        let shift = v[n - 1].leading_zeros();
+        let mut vn = [0u64; 4];
+        let mut un = [0u64; 5];
+        if shift == 0 {
+            vn = v;
+            un[0] = u[0];
+            un[1] = u[1];
+            un[2] = u[2];
+            un[3] = u[3];
+        } else {
+            let back = 64 - shift;
+            let mut i = n - 1;
+            while i > 0 {
+                vn[i] = (v[i] << shift) | (v[i - 1] >> back);
+                i -= 1;
+            }
+            vn[0] = v[0] << shift;
+            un[4] = u[3] >> back;
+            un[3] = (u[3] << shift) | (u[2] >> back);
+            un[2] = (u[2] << shift) | (u[1] >> back);
+            un[1] = (u[1] << shift) | (u[0] >> back);
+            un[0] = u[0] << shift;
+        }
+        let top = vn[n - 1] as u128;
+        let next = vn[n - 2] as u128;
+        let mut j = 4 - n + 1;
+        while j > 0 {
+            j -= 1;
+            let num = ((un[j + n] as u128) << 64) | un[j + n - 1] as u128;
+            let mut qhat = num / top;
+            let mut rhat = num % top;
+            while qhat > LIMB_MASK || qhat * next > ((rhat << 64) | un[j + n - 2] as u128) {
+                qhat -= 1;
+                rhat += top;
+                if rhat > LIMB_MASK {
+                    break;
+                }
+            }
+            // un[j..=j+n] -= qhat * vn
+            let mut carry = 0u128;
+            let mut borrow = false;
+            let mut i = 0usize;
+            while i < n {
+                let p = qhat * (vn[i] as u128) + carry;
+                carry = p >> 64;
+                let (d, b1) = un[i + j].overflowing_sub(p as u64);
+                let (d, b2) = d.overflowing_sub(borrow as u64);
+                un[i + j] = d;
+                borrow = b1 || b2;
+                i += 1;
+            }
+            let (d, b1) = un[j + n].overflowing_sub(carry as u64);
+            let (d, b2) = d.overflowing_sub(borrow as u64);
+            un[j + n] = d;
+            if b1 || b2 {
+                // The estimate was one too large: add the divisor back.
+                qhat -= 1;
+                let mut carry = false;
+                let mut i = 0usize;
+                while i < n {
+                    let (s, c1) = un[i + j].overflowing_add(vn[i]);
+                    let (s, c2) = s.overflowing_add(carry as u64);
+                    un[i + j] = s;
+                    carry = c1 || c2;
+                    i += 1;
+                }
+                un[j + n] = un[j + n].wrapping_add(carry as u64);
+            }
+            q[j] = qhat as u64;
+        }
+        let mut r = [0u64; 4];
+        if shift == 0 {
+            let mut i = 0usize;
+            while i < n {
+                r[i] = un[i];
+                i += 1;
+            }
+        } else {
+            let back = 64 - shift;
+            let mut i = 0usize;
+            while i < n {
+                r[i] = (un[i] >> shift) | (un[i + 1] << back);
+                i += 1;
+            }
+        }
+        Some((Self::from_limbs(q), Self::from_limbs(r)))
+    }
+
+    /// Quotient, or `None` when `divisor` is zero.
+    #[inline]
+    pub fn checked_div(self, divisor: Self) -> Option<Self> {
+        self.div_rem(divisor).map(|(q, _)| q)
+    }
+
+    /// Remainder, or `None` when `divisor` is zero.
+    #[inline]
+    pub fn checked_rem(self, divisor: Self) -> Option<Self> {
+        self.div_rem(divisor).map(|(_, r)| r)
+    }
+}
+
+impl From<u128> for U256 {
+    #[inline]
+    fn from(value: u128) -> Self {
+        Self::from_u128(value)
+    }
+}
+
+impl From<u64> for U256 {
+    #[inline]
+    fn from(value: u64) -> Self {
+        Self::from_u128(value as u128)
+    }
+}
+
+impl From<U256> for Key {
+    /// A 256-bit secondary key with the same ordering as the number.
+    #[inline]
+    fn from(value: U256) -> Key {
+        Key::U256([value.hi, value.lo])
+    }
+}
+
+impl core::ops::BitAnd for U256 {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, other: Self) -> Self {
+        Self {
+            hi: self.hi & other.hi,
+            lo: self.lo & other.lo,
+        }
+    }
+}
+
+impl core::ops::BitOr for U256 {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            hi: self.hi | other.hi,
+            lo: self.lo | other.lo,
+        }
+    }
+}
+
+impl core::ops::BitXor for U256 {
+    type Output = Self;
+    #[inline]
+    fn bitxor(self, other: Self) -> Self {
+        Self {
+            hi: self.hi ^ other.hi,
+            lo: self.lo ^ other.lo,
+        }
+    }
+}
+
+impl core::ops::Not for U256 {
+    type Output = Self;
+    #[inline]
+    fn not(self) -> Self {
+        Self {
+            hi: !self.hi,
+            lo: !self.lo,
+        }
+    }
+}
+
+impl core::fmt::Display for U256 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // 2^256 has 78 decimal digits; peel them off 19 at a time.
+        const CHUNK: U256 = U256::from_u128(10_000_000_000_000_000_000);
+        let mut parts = [0u64; 5];
+        let mut count = 0usize;
+        let mut rest = *self;
+        loop {
+            let (q, r) = match rest.div_rem(CHUNK) {
+                Some(qr) => qr,
+                None => return Err(core::fmt::Error),
+            };
+            parts[count] = r.lo as u64;
+            count += 1;
+            rest = q;
+            if rest.is_zero() {
+                break;
+            }
+        }
+        write!(f, "{}", parts[count - 1])?;
+        let mut i = count - 1;
+        while i > 0 {
+            i -= 1;
+            write!(f, "{:019}", parts[i])?;
+        }
+        Ok(())
+    }
+}
+
+/// `a * b / divisor` rounded down, with the product kept at full width. `None` when `divisor` is
+/// zero or the result does not fit in 128 bits.
+pub fn mul_div(a: u128, b: u128, divisor: u128) -> Option<u128> {
+    let (q, _) = U256::mul_u128(a, b).div_rem(U256::from_u128(divisor))?;
+    q.to_u128()
+}
+
+/// `a * b / divisor` rounded up, with the product kept at full width. `None` when `divisor` is
+/// zero or the result does not fit in 128 bits.
+pub fn mul_div_ceil(a: u128, b: u128, divisor: u128) -> Option<u128> {
+    let (q, r) = U256::mul_u128(a, b).div_rem(U256::from_u128(divisor))?;
+    let q = q.to_u128()?;
+    if r.is_zero() {
+        Some(q)
+    } else {
+        q.checked_add(1)
+    }
+}

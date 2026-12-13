@@ -612,3 +612,556 @@ async fn mcp_tools_cover_the_whole_flow_of_a_contract_that_holds_funds() {
     .await;
     assert_eq!(balance["rows"][0]["json"]["balance"], "50.0000 TOK");
 }
+
+// ---------------------------------------------------------------------------
+// 256-bit integers, full-width multiply-divide, square root, long abort messages
+// ---------------------------------------------------------------------------
+
+const MATH_SOURCE: &str = r#"
+//@abi action muldiv(values:uint128[], up:bool) -> uint128[]
+//@abi action divrem(values:uint128[]) -> uint128[]
+//@abi action mulwide(values:uint128[]) -> uint128[]
+//@abi action shifts(hi:uint128, lo:uint128, bits:uint32) -> uint128[]
+//@abi action sqrt(values:uint64[]) -> uint64[]
+//@abi action isqrt(values:uint128[]) -> uint128[]
+//@abi action echo(value:float64) -> float64
+//@abi action decimal(hi:uint128, lo:uint128) -> string
+//@abi action bebytes(hi:uint128, lo:uint128) -> checksum256
+//@abi action longmsg(len:uint32)
+//@abi action giveup()
+use antelope_sdk::*;
+
+fn word(v: U256, out: &mut Vec<u128>) {
+    out.push(v.hi());
+    out.push(v.lo());
+}
+
+#[no_mangle]
+pub extern "C" fn apply(receiver: u64, code: u64, action: u64) {
+    if code != receiver {
+        return;
+    }
+    let mut a = ActionArgs::read();
+    let mut out: Vec<u128> = Vec::new();
+    if action == name("muldiv") {
+        let v: Vec<u128> = a.next_arg();
+        let up: bool = a.next_arg();
+        for c in v.chunks(3) {
+            let r = if up { mul_div_ceil(c[0], c[1], c[2]) } else { mul_div(c[0], c[1], c[2]) };
+            out.push(r.is_some() as u128);
+            out.push(r.unwrap_or(0));
+        }
+        set_return(&out);
+    } else if action == name("divrem") {
+        let v: Vec<u128> = a.next_arg();
+        for c in v.chunks(4) {
+            match U256::new(c[0], c[1]).div_rem(U256::new(c[2], c[3])) {
+                Some((q, r)) => {
+                    word(q, &mut out);
+                    word(r, &mut out);
+                }
+                None => out.extend_from_slice(&[u128::MAX; 4]),
+            }
+        }
+        set_return(&out);
+    } else if action == name("mulwide") {
+        let v: Vec<u128> = a.next_arg();
+        for c in v.chunks(4) {
+            let (x, y) = (U256::new(c[0], c[1]), U256::new(c[2], c[3]));
+            word(x.wrapping_mul(y), &mut out);
+            out.push(x.checked_mul(y).is_some() as u128);
+            word(x.wrapping_add(y), &mut out);
+            out.push(x.checked_add(y).is_some() as u128);
+            word(x.wrapping_sub(y), &mut out);
+            out.push(x.checked_sub(y).is_some() as u128);
+            word(U256::mul_u128(c[1], c[3]), &mut out);
+        }
+        set_return(&out);
+    } else if action == name("shifts") {
+        let x = U256::new(a.next_arg(), a.next_arg());
+        let bits: u32 = a.next_arg();
+        word(x.shl(bits), &mut out);
+        word(x.shr(bits), &mut out);
+        word(x.sar(bits), &mut out);
+        out.push(x.leading_zeros() as u128);
+        out.push(x.bits() as u128);
+        set_return(&out);
+    } else if action == name("sqrt") {
+        let v: Vec<u64> = a.next_arg();
+        let r: Vec<u64> = v.iter().map(|b| sqrt_f64(f64::from_bits(*b)).to_bits()).collect();
+        set_return(&r);
+    } else if action == name("isqrt") {
+        let v: Vec<u128> = a.next_arg();
+        let r: Vec<u128> = v.iter().map(|x| isqrt_u128(*x)).collect();
+        set_return(&r);
+    } else if action == name("echo") {
+        let x: f64 = a.next_arg();
+        set_return(&x);
+    } else if action == name("decimal") {
+        let x = U256::new(a.next_arg(), a.next_arg());
+        set_return(&format!("{}", x));
+    } else if action == name("bebytes") {
+        let x = U256::new(a.next_arg(), a.next_arg());
+        let bytes = x.to_be_bytes();
+        check(U256::from_be_bytes(&bytes) == x, "bytes do not round trip");
+        set_return(&bytes);
+    } else if action == name("longmsg") {
+        let len: u32 = a.next_arg();
+        let mut msg = String::new();
+        let mut i = 0u32;
+        while i < len {
+            msg.push((b'a' + (i % 26) as u8) as char);
+            i += 1;
+        }
+        check(false, &msg);
+    } else if action == name("giveup") {
+        abort();
+    }
+}
+"#;
+
+/// Small deterministic generator, so the cases are the same on every run.
+struct TestRng(u64);
+
+impl TestRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A 128-bit value of a random width, biased towards the edges of that width.
+    fn next_u128(&mut self) -> u128 {
+        let raw = (u128::from(self.next_u64()) << 64) | u128::from(self.next_u64());
+        let width = (self.next_u64() % 129) as u32;
+        let value = if width == 0 { 0 } else { raw >> (128 - width) };
+        match self.next_u64() % 8 {
+            0 if width > 0 => u128::MAX >> (128 - width),
+            1 if width > 0 => 1u128 << (width - 1),
+            2 => value | 1,
+            _ => value,
+        }
+    }
+}
+
+type Wide = (u128, u128); // (high, low)
+
+fn wide_add(a: Wide, b: Wide) -> (Wide, bool) {
+    let (lo, c) = a.1.overflowing_add(b.1);
+    let (hi, o1) = a.0.overflowing_add(b.0);
+    let (hi, o2) = hi.overflowing_add(u128::from(c));
+    ((hi, lo), o1 || o2)
+}
+
+fn wide_sub(a: Wide, b: Wide) -> (Wide, bool) {
+    let (lo, c) = a.1.overflowing_sub(b.1);
+    let (hi, o1) = a.0.overflowing_sub(b.0);
+    let (hi, o2) = hi.overflowing_sub(u128::from(c));
+    ((hi, lo), o1 || o2)
+}
+
+fn wide_shl1(a: Wide) -> (Wide, bool) {
+    (((a.0 << 1) | (a.1 >> 127), a.1 << 1), a.0 >> 127 != 0)
+}
+
+/// Shift-and-add product modulo 2^256, with a flag for a lost carry.
+fn wide_mul(a: Wide, b: Wide) -> (Wide, bool) {
+    let mut acc = (0u128, 0u128);
+    let mut overflow = false;
+    let mut shifted = a;
+    let mut shifted_lost = false;
+    for bit in 0..256u32 {
+        let set = if bit < 128 {
+            (b.1 >> bit) & 1
+        } else {
+            (b.0 >> (bit - 128)) & 1
+        };
+        if set == 1 {
+            let (sum, carry) = wide_add(acc, shifted);
+            acc = sum;
+            overflow |= carry || shifted_lost;
+        }
+        let (next, lost) = wide_shl1(shifted);
+        shifted = next;
+        shifted_lost |= lost;
+    }
+    (acc, overflow)
+}
+
+/// Restoring division, one bit at a time.
+fn wide_div_rem(a: Wide, d: Wide) -> (Wide, Wide) {
+    let mut q = (0u128, 0u128);
+    let mut r = (0u128, 0u128);
+    for bit in (0..256u32).rev() {
+        let (shifted, lost) = wide_shl1(r);
+        r = shifted;
+        let set = if bit < 128 {
+            (a.1 >> bit) & 1
+        } else {
+            (a.0 >> (bit - 128)) & 1
+        };
+        r.1 |= set;
+        if lost || r >= d {
+            r = wide_sub(r, d).0;
+            if bit < 128 {
+                q.1 |= 1u128 << bit;
+            } else {
+                q.0 |= 1u128 << (bit - 128);
+            }
+        }
+    }
+    (q, r)
+}
+
+fn u128s(value: &Value) -> Vec<u128> {
+    value
+        .as_array()
+        .expect("array of numbers")
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => s.parse::<u128>().expect("decimal string"),
+            other => u128::from(other.as_u64().expect("number")),
+        })
+        .collect()
+}
+
+fn strs(values: &[u128]) -> Vec<String> {
+    values.iter().map(u128::to_string).collect()
+}
+
+fn call_math(sb: &mut PlaygroundSandbox, action: &str, args: Value) -> Value {
+    let report = sb
+        .execute_action(ActionRequest::json("math", action, "dev", args))
+        .expect("call");
+    assert_executed(&report, action);
+    report.action_traces[0]
+        .return_value_json
+        .clone()
+        .expect("decoded return value")
+}
+
+#[test]
+fn wide_integers_square_root_and_long_messages_match_a_reference() {
+    if !rust_ready() {
+        return;
+    }
+    let mut sb = PlaygroundSandbox::new(SandboxConfig::default()).expect("boot sandbox");
+    sb.create_account("math", -1).expect("create math");
+    deploy(&mut sb, "math", &compile("math", MATH_SOURCE));
+    let mut rng = TestRng(0x9E37_79B9_7F4A_7C15);
+
+    // Division of 256 by 256 bits, including every divisor length the long division handles.
+    let mut checked = 0usize;
+    for round in 0..40 {
+        let mut cases: Vec<[u128; 4]> = (0..15)
+            .map(|_| {
+                let mut c = [
+                    rng.next_u128(),
+                    rng.next_u128(),
+                    rng.next_u128(),
+                    rng.next_u128(),
+                ];
+                match rng.next_u64() % 4 {
+                    0 => c[2] = 0,
+                    1 => {
+                        c[2] = 0;
+                        c[3] &= u128::from(u64::MAX);
+                    }
+                    _ => {}
+                }
+                c
+            })
+            .collect();
+        if round == 0 {
+            cases[0] = [u128::MAX, u128::MAX, 0, 1];
+            cases[1] = [u128::MAX, u128::MAX, u128::MAX, u128::MAX];
+            cases[2] = [u128::MAX, u128::MAX, 0, 0];
+            cases[3] = [1u128 << 127, 0, 1u128 << 63, u128::MAX];
+            // The textbook case where the quotient digit estimate is one too large and the
+            // divisor has to be added back.
+            cases[4] = [
+                0x7fff_ffff_ffff_ffff_8000_0000_0000_0000,
+                0,
+                0x8000_0000_0000_0000,
+                1,
+            ];
+            cases[5] = [0, 7, 1, 0];
+        }
+        let flat: Vec<u128> = cases.iter().flatten().copied().collect();
+        let got = u128s(&call_math(
+            &mut sb,
+            "divrem",
+            json!({ "values": strs(&flat) }),
+        ));
+        for (i, c) in cases.iter().enumerate() {
+            let want = if c[2] == 0 && c[3] == 0 {
+                [u128::MAX; 4]
+            } else {
+                let (q, r) = wide_div_rem((c[0], c[1]), (c[2], c[3]));
+                [q.0, q.1, r.0, r.1]
+            };
+            assert_eq!(&got[i * 4..i * 4 + 4], &want, "div_rem of {c:x?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 600);
+
+    // Multiplication, addition and subtraction, wrapping and checked.
+    for _ in 0..48 {
+        let cases: Vec<[u128; 4]> = (0..5)
+            .map(|_| {
+                let mut c = [
+                    rng.next_u128(),
+                    rng.next_u128(),
+                    rng.next_u128(),
+                    rng.next_u128(),
+                ];
+                if rng.next_u64().is_multiple_of(3) {
+                    c[0] = 0;
+                }
+                if rng.next_u64().is_multiple_of(3) {
+                    c[2] = 0;
+                }
+                c
+            })
+            .collect();
+        let flat: Vec<u128> = cases.iter().flatten().copied().collect();
+        let got = u128s(&call_math(
+            &mut sb,
+            "mulwide",
+            json!({ "values": strs(&flat) }),
+        ));
+        for (i, c) in cases.iter().enumerate() {
+            let (x, y) = ((c[0], c[1]), (c[2], c[3]));
+            let (product, lost) = wide_mul(x, y);
+            let (sum, carried) = wide_add(x, y);
+            let (diff, borrowed) = wide_sub(x, y);
+            let (full, _) = wide_mul((0, c[1]), (0, c[3]));
+            let want = [
+                product.0,
+                product.1,
+                u128::from(!lost),
+                sum.0,
+                sum.1,
+                u128::from(!carried),
+                diff.0,
+                diff.1,
+                u128::from(!borrowed),
+                full.0,
+                full.1,
+            ];
+            assert_eq!(&got[i * 11..i * 11 + 11], &want, "arithmetic on {c:x?}");
+        }
+    }
+
+    // a * b / d with the product at full width, rounded down and up.
+    for round in 0..40 {
+        let up = round % 2 == 1;
+        let mut cases: Vec<[u128; 3]> = (0..30)
+            .map(|_| [rng.next_u128(), rng.next_u128(), rng.next_u128()])
+            .collect();
+        cases[0] = [u128::MAX, u128::MAX, u128::MAX];
+        cases[1] = [u128::MAX, u128::MAX, u128::MAX - 1];
+        cases[2] = [5, 7, 0];
+        cases[3] = [1u128 << 64, 1u128 << 64, 1];
+        cases[4] = [u128::MAX, 3, 3];
+        let flat: Vec<u128> = cases.iter().flatten().copied().collect();
+        let got = u128s(&call_math(
+            &mut sb,
+            "muldiv",
+            json!({ "values": strs(&flat), "up": up }),
+        ));
+        for (i, c) in cases.iter().enumerate() {
+            let want = if c[2] == 0 {
+                None
+            } else {
+                let (product, _) = wide_mul((0, c[0]), (0, c[1]));
+                let (q, r) = wide_div_rem(product, (0, c[2]));
+                let (q, over) = if up && r != (0, 0) {
+                    wide_add(q, (0, 1))
+                } else {
+                    (q, false)
+                };
+                (q.0 == 0 && !over).then_some(q.1)
+            };
+            let have = (got[i * 2] == 1).then_some(got[i * 2 + 1]);
+            assert_eq!(have, want, "mul_div (up: {up}) of {c:x?}");
+        }
+    }
+
+    // Shifts and bit counts.
+    for bits in [0u32, 1, 63, 64, 65, 127, 128, 129, 191, 255, 256, 300] {
+        for (hi, lo) in [
+            (u128::MAX, u128::MAX),
+            (1u128 << 127, 1),
+            (0x0123_4567_89ab_cdef_0011_2233_4455_6677, u128::MAX / 3),
+            (0, 1u128 << 100),
+            (0, 0),
+        ] {
+            let got = u128s(&call_math(
+                &mut sb,
+                "shifts",
+                json!({ "hi": hi.to_string(), "lo": lo.to_string(), "bits": bits }),
+            ));
+            let mut shl = (hi, lo);
+            let mut shr = (hi, lo);
+            let mut sar = (hi, lo);
+            let negative = hi >> 127 != 0;
+            for _ in 0..bits.min(256) {
+                shl = wide_shl1(shl).0;
+                shr = ((shr.0 >> 1), (shr.1 >> 1) | (shr.0 << 127));
+                sar = (
+                    (sar.0 >> 1) | (u128::from(negative) << 127),
+                    (sar.1 >> 1) | (sar.0 << 127),
+                );
+            }
+            let leading = if hi != 0 {
+                hi.leading_zeros()
+            } else {
+                128 + lo.leading_zeros()
+            };
+            let want = [
+                shl.0,
+                shl.1,
+                shr.0,
+                shr.1,
+                sar.0,
+                sar.1,
+                u128::from(leading),
+                u128::from(256 - leading),
+            ];
+            assert_eq!(got, want, "shift of ({hi:x}, {lo:x}) by {bits}");
+        }
+    }
+
+    // Decimal text and big-endian bytes.
+    assert_eq!(
+        call_math(
+            &mut sb,
+            "decimal",
+            json!({ "hi": u128::MAX.to_string(), "lo": u128::MAX.to_string() })
+        ),
+        json!("115792089237316195423570985008687907853269984665640564039457584007913129639935")
+    );
+    assert_eq!(
+        call_math(&mut sb, "decimal", json!({ "hi": "0", "lo": "0" })),
+        json!("0")
+    );
+    assert_eq!(
+        call_math(&mut sb, "decimal", json!({ "hi": "1", "lo": "0" })),
+        json!("340282366920938463463374607431768211456")
+    );
+    assert_eq!(
+        call_math(&mut sb, "bebytes", json!({ "hi": "1", "lo": "258" })),
+        json!("0000000000000000000000000000000100000000000000000000000000000102")
+    );
+
+    // Square root: the host's own IEEE result is the reference.
+    let mut specials: Vec<u64> = vec![
+        0.0f64.to_bits(),
+        (-0.0f64).to_bits(),
+        1.0f64.to_bits(),
+        2.0f64.to_bits(),
+        4.0f64.to_bits(),
+        f64::MAX.to_bits(),
+        f64::MIN_POSITIVE.to_bits(),
+        1,                     // smallest subnormal
+        0x000f_ffff_ffff_ffff, // largest subnormal
+        f64::INFINITY.to_bits(),
+        (1u64 << 53) as f64 as u64,
+        ((1u128 << 127) as f64).to_bits(),
+        (u128::MAX as f64).to_bits(),
+    ];
+    specials.extend((0..40u64).map(|i| ((i * i) as f64).to_bits()));
+    let mut sqrt_cases = 0usize;
+    for round in 0..30 {
+        let values: Vec<u64> = if round == 0 {
+            specials.clone()
+        } else {
+            (0..100)
+                .map(|_| match rng.next_u64() % 4 {
+                    // Any non-negative finite pattern.
+                    0 => rng.next_u64() % 0x7ff0_0000_0000_0000,
+                    // Products of two token amounts, the case contracts meet.
+                    1 => (rng.next_u128() as f64).to_bits(),
+                    // Perfect squares and their neighbours, where rounding is decided.
+                    2 => {
+                        let root = (rng.next_u64() >> (rng.next_u64() % 40)) as f64;
+                        (root * root).to_bits() + rng.next_u64() % 3 - 1
+                    }
+                    _ => ((rng.next_u64() >> (rng.next_u64() % 64)) as f64).to_bits(),
+                })
+                .collect()
+        };
+        let got = call_math(&mut sb, "sqrt", json!({ "values": values }));
+        let got: Vec<u64> = got.as_array().expect("array").iter().map(as_u64).collect();
+        for (bits, have) in values.iter().zip(&got) {
+            let want = f64::from_bits(*bits).sqrt().to_bits();
+            assert_eq!(*have, want, "sqrt of bit pattern {bits:#x}");
+            sqrt_cases += 1;
+        }
+    }
+    assert!(sqrt_cases > 2_900);
+    let got = call_math(
+        &mut sb,
+        "sqrt",
+        json!({ "values": [(-1.0f64).to_bits(), f64::NEG_INFINITY.to_bits(), f64::NAN.to_bits()] }),
+    );
+    for v in got.as_array().expect("array") {
+        assert!(f64::from_bits(as_u64(v)).is_nan(), "expected NaN, got {v}");
+    }
+
+    // Integer square root.
+    let values: Vec<u128> = (0..60)
+        .map(|i| match i {
+            0 => 0,
+            1 => 1,
+            2 => u128::MAX,
+            3 => (1u128 << 64) * (1u128 << 63),
+            _ => rng.next_u128(),
+        })
+        .collect();
+    let got = u128s(&call_math(
+        &mut sb,
+        "isqrt",
+        json!({ "values": strs(&values) }),
+    ));
+    for (n, root) in values.iter().zip(&got) {
+        assert!(root * root <= *n, "isqrt({n}) = {root} is too large");
+        let next = root + 1;
+        assert!(
+            next.checked_mul(next).is_none_or(|sq| sq > *n),
+            "isqrt({n}) = {root} is too small"
+        );
+    }
+
+    // A 64-bit float survives the codec bit for bit.
+    assert_eq!(
+        call_math(&mut sb, "echo", json!({ "value": 0.1 })),
+        json!(0.1)
+    );
+
+    // An abort message longer than 255 bytes arrives whole.
+    let long: String = (0..600u32)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let report = sb
+        .execute_action(ActionRequest::json(
+            "math",
+            "longmsg",
+            "dev",
+            json!({ "len": 600 }),
+        ))
+        .expect("call");
+    assert_rejected(&report, &long);
+
+    // `abort()` ends the action with a trap, not an assertion message, the way a C++ contract's
+    // uncaught library error does.
+    let report = sb
+        .execute_action(ActionRequest::json("math", "giveup", "dev", json!({})))
+        .expect("call");
+    assert_eq!(report.status, ExecutionStatus::Trapped, "{report:?}");
+    let error = report.error.clone().unwrap_or_default();
+    assert!(error.contains("abort() called"), "{error}");
+}
