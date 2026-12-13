@@ -324,10 +324,11 @@ impl Drop for HostSlot {
 /// time it ran out of it; one that is queued, and a duplicate, take nothing. While a host's
 /// bucket is empty its transactions are dropped before signature recovery and execution. A
 /// transaction that is admitted gets what its sender has left as its hard deadline. That
-/// deadline is checked before each action and enforced inside contract execution, but a
-/// contract compilation that is under way is not interrupted, so a sender can overdraw by
-/// one compilation. What it overdraws stays as debt in its bucket. The buckets refill at a
-/// fixed rate.
+/// deadline is checked before each action and before a contract is compiled, and enforced
+/// inside contract execution. Waiting for the out-of-process compiler stops at it too. A
+/// compilation on the writer thread itself (every engine but `cranelift`) is not
+/// interrupted once started, so a sender can overdraw by one of those. What it overdraws
+/// stays as debt in its bucket. The buckets refill at a fixed rate.
 ///
 /// The charge is the time spent, not a count, because an honest peer does relay
 /// transactions that fail here: one that depends on a transaction this node has not seen

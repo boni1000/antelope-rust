@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -415,6 +415,104 @@ impl OopCacheInner {
 /// (PRR-038, PRR-076).
 pub(crate) struct OopCraneliftCache {
     inner: Mutex<OopCacheInner>,
+    /// Compiles running on their own thread because a caller with a wait limit started
+    /// them. See [`compile_out_of_process_until`].
+    background: Mutex<HashMap<CwasmCacheKey, Arc<BackgroundCompile>>>,
+    /// Signalled when a background compile ends and leaves room for another.
+    background_freed: Condvar,
+}
+
+/// Most compiles that may run in the background at one time. Each is a compiler process.
+const MAX_BACKGROUND_COMPILES: usize = 2;
+
+/// A compile that goes on whether or not its callers are still waiting for it.
+struct BackgroundCompile {
+    result: Mutex<Option<Result<Arc<Module>, String>>>,
+    finished: Condvar,
+}
+
+impl BackgroundCompile {
+    /// Waits for the compile to finish, until `wait_until` at the latest.
+    fn wait(&self, wait_until: Option<Instant>) -> Result<Arc<Module>, OopCompileError> {
+        let mut result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(result) = result.as_ref() {
+                return result.clone().map_err(OopCompileError::Failed);
+            }
+            result = match wait_until {
+                None => self
+                    .finished
+                    .wait(result)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(wait_until) => {
+                    let left = wait_until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(OopCompileError::WaitLimit);
+                    }
+                    self.finished
+                        .wait_timeout(result, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
+}
+
+/// Why [`compile_out_of_process_until`] returned no module.
+#[derive(Debug)]
+pub(crate) enum OopCompileError {
+    /// The compile failed or ran into its own timeout, and its key is in the negative cache.
+    Failed(String),
+    /// The caller's wait limit passed first. Nothing is recorded against the module: its
+    /// compile goes on in the background, or never started because as many as may run at
+    /// one time were running until the limit.
+    WaitLimit,
+}
+
+/// What [`OopCraneliftCache::join_or_start_background_compile`] found or did.
+enum BackgroundSlot {
+    /// A compile of the module is running.
+    Running(Arc<BackgroundCompile>),
+    /// None was running, and the caller now owns this one and must run it.
+    Started(Arc<BackgroundCompile>),
+    /// None of the module is running, and there was no room for one until the limit.
+    Full,
+}
+
+/// Publishes the result of a background compile when dropped, so that its waiters are
+/// released even if the compile thread panics.
+struct BackgroundCompileGuard {
+    cache: Arc<OopCraneliftCache>,
+    key: CwasmCacheKey,
+    compile: Arc<BackgroundCompile>,
+}
+
+impl BackgroundCompileGuard {
+    fn publish(&self, result: Result<Arc<Module>, String>) {
+        *self
+            .compile
+            .result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(result);
+    }
+}
+
+impl Drop for BackgroundCompileGuard {
+    fn drop(&mut self) {
+        self.compile
+            .result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| Err("OOP Cranelift compile did not finish".to_owned()));
+        self.compile.finished.notify_all();
+        self.cache
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        self.cache.background_freed.notify_all();
+    }
 }
 
 impl Default for OopCraneliftCache {
@@ -435,7 +533,62 @@ impl OopCraneliftCache {
                 max_bytes,
                 max_negative_entries,
             )),
+            background: Mutex::new(HashMap::new()),
+            background_freed: Condvar::new(),
         }
+    }
+
+    /// Finds the background compile of `key`.
+    fn running_background_compile(&self, key: &CwasmCacheKey) -> Option<Arc<BackgroundCompile>> {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    }
+
+    /// Finds the background compile of `key`, or registers one. While as many as
+    /// [`MAX_BACKGROUND_COMPILES`] are running, all of other modules, waits for one of them
+    /// to end, until `wait_until`.
+    fn join_or_start_background_compile(
+        &self,
+        key: CwasmCacheKey,
+        wait_until: Instant,
+    ) -> BackgroundSlot {
+        let mut running = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(compile) = running.get(&key) {
+                return BackgroundSlot::Running(Arc::clone(compile));
+            }
+            if running.len() < MAX_BACKGROUND_COMPILES {
+                let compile = Arc::new(BackgroundCompile {
+                    result: Mutex::new(None),
+                    finished: Condvar::new(),
+                });
+                running.insert(key, Arc::clone(&compile));
+                return BackgroundSlot::Started(compile);
+            }
+            let left = wait_until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return BackgroundSlot::Full;
+            }
+            running = self
+                .background_freed
+                .wait_timeout(running, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_compiles(&self) -> usize {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     pub(crate) fn reconfigure_limits(
@@ -663,6 +816,116 @@ pub(crate) fn compile_out_of_process(
         cache_dir,
         None,
     )
+}
+
+/// [`compile_out_of_process`] for a caller that cannot wait past `wait_until`, such as a
+/// transaction with a hard deadline on the thread that also applies blocks.
+///
+/// The compile then runs on its own thread, with its usual timeout, and the caller waits
+/// for it only until `wait_until`. If that passes first the caller gets
+/// [`OopCompileError::WaitLimit`] and the compile goes on: its result lands in the cache,
+/// where the next call finds it, and a call made while it is still running waits for it
+/// instead of starting another. Stopping the compile instead would throw its work away, and
+/// a module that takes longer to compile than such callers can wait would never get
+/// compiled by them.
+///
+/// At most [`MAX_BACKGROUND_COMPILES`] run at one time. A caller with a wait limit that
+/// finds them all busy with other modules waits for one of those to end before it starts
+/// its own, and that wait counts towards its limit.
+///
+/// A caller with no wait limit compiles on its own thread as before, unless a compile of
+/// the same module is already running, which it then waits for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_out_of_process_until(
+    cranelift_engine: &Engine,
+    cache: &Arc<OopCraneliftCache>,
+    settings: SharedCompilerSettings,
+    expected_config_fingerprint: [u8; 32],
+    code_hash: Checksum256,
+    rewritten_wasm: &[u8],
+    compile_timeout_ms: u64,
+    compiler_bin: Option<&Path>,
+    cache_dir: Option<&Path>,
+    wait_until: Option<Instant>,
+) -> Result<Arc<Module>, OopCompileError> {
+    let compile_here = || {
+        compile_out_of_process(
+            cranelift_engine,
+            cache,
+            settings,
+            expected_config_fingerprint,
+            code_hash,
+            rewritten_wasm,
+            compile_timeout_ms,
+            compiler_bin,
+            cache_dir,
+        )
+        .map_err(OopCompileError::Failed)
+    };
+    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
+    let Some(limit) = wait_until else {
+        return match cache.running_background_compile(&key) {
+            Some(compile) => compile.wait(None),
+            None => compile_here(),
+        };
+    };
+    let compile = match cache.running_background_compile(&key) {
+        Some(compile) => compile,
+        None => {
+            // Looked up only once no compile of the module is running: one that just ended
+            // has left its result in one of the two caches.
+            if let Some(module) = lookup_cached_cwasm(
+                cranelift_engine,
+                cache,
+                expected_config_fingerprint,
+                code_hash,
+                rewritten_wasm,
+                cache_dir,
+            ) {
+                return Ok(module);
+            }
+            if let Some(failed) = cache.get_negative(&key) {
+                return Err(OopCompileError::Failed(failed.to_string()));
+            }
+            match cache.join_or_start_background_compile(key, limit) {
+                BackgroundSlot::Running(compile) => compile,
+                BackgroundSlot::Full => return Err(OopCompileError::WaitLimit),
+                BackgroundSlot::Started(compile) => {
+                    let guard = BackgroundCompileGuard {
+                        cache: Arc::clone(cache),
+                        key,
+                        compile: Arc::clone(&compile),
+                    };
+                    let engine = cranelift_engine.clone();
+                    let wasm = rewritten_wasm.to_vec();
+                    let compiler_bin = compiler_bin.map(Path::to_path_buf);
+                    let cache_dir = cache_dir.map(Path::to_path_buf);
+                    let spawned = thread::Builder::new()
+                        .name("antelope-oop-compile".to_owned())
+                        .spawn(move || {
+                            guard.publish(compile_out_of_process(
+                                &engine,
+                                &guard.cache,
+                                settings,
+                                expected_config_fingerprint,
+                                code_hash,
+                                &wasm,
+                                compile_timeout_ms,
+                                compiler_bin.as_deref(),
+                                cache_dir.as_deref(),
+                            ));
+                        });
+                    if spawned.is_err() {
+                        // No thread to run it on. The closure, and the guard in it, were
+                        // dropped, which released the slot. Compile here instead.
+                        return compile_here();
+                    }
+                    compile
+                }
+            }
+        }
+    };
+    compile.wait(wait_until)
 }
 
 /// Cancellable variant of [`compile_out_of_process`] used by background tiering workers so
@@ -937,6 +1200,107 @@ mod tests {
 
     fn key_for(tag: u8) -> CwasmCacheKey {
         CwasmCacheKey::new(Checksum256::from_bytes([tag; 32]), &[tag], [tag; 32])
+    }
+
+    fn started(slot: BackgroundSlot) -> Arc<BackgroundCompile> {
+        match slot {
+            BackgroundSlot::Started(compile) => compile,
+            BackgroundSlot::Running(_) => panic!("a compile was already running"),
+            BackgroundSlot::Full => panic!("no room for a compile"),
+        }
+    }
+
+    fn guard_for(
+        cache: &Arc<OopCraneliftCache>,
+        key: CwasmCacheKey,
+        compile: &Arc<BackgroundCompile>,
+    ) -> BackgroundCompileGuard {
+        BackgroundCompileGuard {
+            cache: Arc::clone(cache),
+            key,
+            compile: Arc::clone(compile),
+        }
+    }
+
+    #[test]
+    fn background_compile_is_joined_not_restarted_and_outlives_a_waiter_that_gave_up() {
+        let cache = Arc::new(OopCraneliftCache::default());
+        let engine = Engine::default();
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let compile = started(cache.join_or_start_background_compile(key_for(1), soon()));
+
+        // A second caller for the same module gets the running compile.
+        match cache.join_or_start_background_compile(key_for(1), soon()) {
+            BackgroundSlot::Running(joined) => assert!(Arc::ptr_eq(&joined, &compile)),
+            _ => panic!("the running compile must be joined"),
+        }
+        assert_eq!(cache.background_compiles(), 1);
+
+        // A waiter whose limit passes gets the wait limit, and the compile is still there.
+        let t0 = Instant::now();
+        let gave_up = compile.wait(Some(Instant::now() + Duration::from_millis(20)));
+        assert!(matches!(gave_up, Err(OopCompileError::WaitLimit)));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(cache.running_background_compile(&key_for(1)).is_some());
+        assert!(cache.get_negative(&key_for(1)).is_none());
+
+        // Its result reaches a waiter with no limit, and the slot is released.
+        let guard = guard_for(&cache, key_for(1), &compile);
+        let waiter = {
+            let compile = Arc::clone(&compile);
+            thread::spawn(move || compile.wait(None))
+        };
+        guard.publish(Ok(minimal_module(&engine)));
+        drop(guard);
+        assert!(waiter.join().expect("waiter").is_ok());
+        assert_eq!(cache.background_compiles(), 0);
+    }
+
+    #[test]
+    fn background_compiles_are_capped_and_a_capped_caller_waits_for_room_until_its_limit() {
+        let cache = Arc::new(OopCraneliftCache::default());
+        let far = Instant::now() + Duration::from_secs(30);
+        let compiles: Vec<_> = (0..MAX_BACKGROUND_COMPILES)
+            .map(|i| {
+                let key = key_for(u8::try_from(i).expect("small"));
+                (
+                    key,
+                    started(cache.join_or_start_background_compile(key, far)),
+                )
+            })
+            .collect();
+        assert_eq!(cache.background_compiles(), MAX_BACKGROUND_COMPILES);
+
+        // No room, and the limit passes: nothing is started.
+        let t0 = Instant::now();
+        let full = cache.join_or_start_background_compile(
+            key_for(200),
+            Instant::now() + Duration::from_millis(20),
+        );
+        assert!(matches!(full, BackgroundSlot::Full));
+        assert!(t0.elapsed() >= Duration::from_millis(20));
+        assert_eq!(cache.background_compiles(), MAX_BACKGROUND_COMPILES);
+
+        // Room appears before the limit: the caller's compile starts then.
+        let waiting = {
+            let cache = Arc::clone(&cache);
+            thread::spawn(move || {
+                matches!(
+                    cache.join_or_start_background_compile(key_for(201), far),
+                    BackgroundSlot::Started(_)
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(30));
+        let (key, compile) = &compiles[0];
+        drop(guard_for(&cache, *key, compile));
+        assert!(waiting.join().expect("waiting caller"));
+
+        // A compile that ends without a result still releases its waiters, with an error.
+        assert!(matches!(
+            compile.wait(None),
+            Err(OopCompileError::Failed(_))
+        ));
     }
 
     #[test]

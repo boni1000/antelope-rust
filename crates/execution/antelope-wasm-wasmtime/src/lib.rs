@@ -60,7 +60,8 @@ use crate::host_bridge::{
     instantiate_fresh,
 };
 use crate::oop_compiler::{
-    CwasmCacheKey, OopCraneliftCache, compile_out_of_process, lookup_cached_cwasm,
+    CwasmCacheKey, OopCompileError, OopCraneliftCache, compile_out_of_process_until,
+    lookup_cached_cwasm,
 };
 use crate::tiered::{PromotionOutcome, TieredCompileJob, TieredCompilerWorker};
 
@@ -1527,6 +1528,16 @@ impl WasmEngine for WasmtimeEngine {
     }
 
     fn prepare(&self, module: &RewrittenModule) -> Result<Self::Module, EngineError> {
+        self.prepare_until(module, None)
+    }
+
+    /// Only the `CraneliftOptimizing` tier waits for a compile that runs elsewhere, in the
+    /// compiler process. The other tiers compile on the calling thread and ignore the limit.
+    fn prepare_until(
+        &self,
+        module: &RewrittenModule,
+        wait_until: Option<std::time::Instant>,
+    ) -> Result<Self::Module, EngineError> {
         if module.wasm_bytes.is_empty() {
             return Err(EngineError::CompilationFailed {
                 reason: "rewritten module bytes cannot be empty".to_owned(),
@@ -1633,7 +1644,7 @@ impl WasmEngine for WasmtimeEngine {
                     compiled_tier,
                     fell_back_to_winch,
                     fallback_reason,
-                ) = match compile_out_of_process(
+                ) = match compile_out_of_process_until(
                     cl_engine,
                     &self.oop_cache,
                     self.config.shared_settings(),
@@ -1643,6 +1654,7 @@ impl WasmEngine for WasmtimeEngine {
                     self.config.cranelift.compile_timeout_ms,
                     self.compiler_bin.as_deref(),
                     self.cache_dir.as_deref(),
+                    wait_until,
                 ) {
                     Ok(compiled) => (
                         cl_engine,
@@ -1652,7 +1664,12 @@ impl WasmEngine for WasmtimeEngine {
                         false,
                         None,
                     ),
-                    Err(reason) => {
+                    // Not a failure of the module: falling back to Winch here would cache
+                    // the slower tier for it because of one caller's deadline.
+                    Err(OopCompileError::WaitLimit) => {
+                        return Err(EngineError::PrepareLimitExceeded);
+                    }
+                    Err(OopCompileError::Failed(reason)) => {
                         let fallback_mod = Module::new(&self.winch_engine, &module.wasm_bytes)
                             .map_err(|err| EngineError::CompilationFailed {
                                 reason: format!(
@@ -3077,6 +3094,72 @@ mod tests {
         assert!(
             elapsed.as_secs() < 5,
             "10k __udivti3 lockstep calls must complete fast without timeout, took {elapsed:?}"
+        );
+    }
+
+    /// Needs the compiler binary, like the test below, and does nothing without it.
+    #[test]
+    fn cranelift_prepare_until_stops_waiting_at_its_limit_and_keeps_the_compile() {
+        let Ok(bin) = crate::oop_compiler::resolve_compiler_binary(None) else {
+            return;
+        };
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []);
+        m.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        m.section(&funcs);
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 0);
+        m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        // Not the module of any other test, so that nothing has compiled it before.
+        body.instruction(&Instruction::I64Const(0x5741_4954));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+        let cfg = WasmConfig::default();
+        let rewritten = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+        let cl = WasmtimeEngine::cranelift(&cfg)
+            .expect("cranelift engine")
+            .with_compiler_bin(bin);
+
+        // A limit that has already passed: the compile is started and not waited for, and
+        // the module is not handed to Winch.
+        let t0 = Instant::now();
+        let limited = cl.prepare_until(&rewritten, Some(Instant::now()));
+        assert!(
+            matches!(limited, Err(EngineError::PrepareLimitExceeded)),
+            "expected the prepare limit, got {:?}",
+            limited.map(|prepared| prepared.compiled_tier())
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "a passed limit must return at once, took {:?}",
+            t0.elapsed()
+        );
+
+        // With no limit the caller gets that compile's result, from Cranelift.
+        let prepared = cl.prepare(&rewritten).expect("prepare with no limit");
+        assert_eq!(prepared.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
+        assert!(!prepared.fell_back_to_winch());
+
+        // Once it is compiled, a passed limit is no obstacle.
+        let cached = cl
+            .prepare_until(&rewritten, Some(Instant::now()))
+            .expect("a compiled module needs no waiting");
+        assert_eq!(cached.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
+
+        let inv = test_invocation("alice", "noop", &cfg);
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        assert_eq!(
+            cl.execute(&cached, &inv, &mut rt).unwrap(),
+            ExecutionOutcome::Completed
         );
     }
 

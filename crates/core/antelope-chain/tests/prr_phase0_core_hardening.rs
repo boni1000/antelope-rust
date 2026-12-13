@@ -3649,6 +3649,99 @@ fn prr012_speculative_options_dry_run_cancel_and_hard_deadline() {
     );
 }
 
+/// A transaction with a hard deadline must not wait past it for a contract to be compiled,
+/// and giving up must not cost the contract its compile.
+///
+/// Needs the compiler binary: build it with
+/// `cargo build -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler`.
+#[test]
+fn cold_contract_compile_does_not_hold_a_transaction_past_its_hard_deadline() {
+    use antelope_chain::SpeculativeTrxOptions;
+    use std::time::{Duration, Instant};
+
+    let mut env = build_e2e_env(ExecutionTier::Cranelift);
+    let alice = n("alice");
+    let write_tx = |env: &E2eEnv| {
+        sign_pack_trx(
+            env,
+            vec![Action {
+                account: alice,
+                name: n("write"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: n("active"),
+                }],
+                data: vec![],
+            }],
+            &[env.alice_sk],
+        )
+    };
+
+    // The deadline has to pass while the compiler process is running, and how long that
+    // takes depends on the machine. Each attempt deploys a contract nothing has compiled
+    // yet and moves the deadline towards that window.
+    let mut wait = Duration::from_millis(8);
+    let mut interrupted = None;
+    for attempt in 0..40u32 {
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_db_store_marker_contract(n("write"), n("coldtbl"), 0xC01D_0000 + attempt),
+        );
+        let tx = write_tx(&env);
+        let t0 = Instant::now();
+        let result = env.ctrl.push_transaction_speculative_with_options(
+            &tx,
+            None,
+            &SpeculativeTrxOptions {
+                dry_run: true,
+                hard_deadline: Some(t0 + wait),
+                ..SpeculativeTrxOptions::default()
+            },
+        );
+        match result {
+            // Compiled before the deadline.
+            Ok(_) => wait /= 2,
+            Err(e) if e.to_string().contains("was being compiled") => {
+                interrupted = Some((t0.elapsed(), wait, tx));
+                break;
+            }
+            // The deadline passed before the compile started.
+            Err(e) => {
+                let reason = e.to_string();
+                assert!(
+                    reason.contains("deadline"),
+                    "a transaction out of time must fail on its deadline: {reason}"
+                );
+                wait = wait * 3 / 2 + Duration::from_millis(1);
+            }
+        }
+    }
+    let (took, wait, tx) = interrupted.expect(
+        "no attempt ran out of time while its contract was being compiled; is the compiler \
+         built? (cargo build -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler)",
+    );
+    assert!(
+        took < wait + Duration::from_millis(500),
+        "the transaction was held for {took:?} with a hard deadline {wait:?} away"
+    );
+
+    // The compile went on. The same transaction with time to wait runs on the compiled
+    // contract, which was not handed to Winch on the way.
+    env.ctrl
+        .push_transaction_speculative_with_options(
+            &tx,
+            None,
+            &SpeculativeTrxOptions {
+                dry_run: true,
+                ..SpeculativeTrxOptions::default()
+            },
+        )
+        .expect("the transaction runs once its contract is compiled");
+    let (fallbacks, reason) = env.ctrl.winch_fallbacks();
+    assert_eq!(fallbacks, 0, "contracts ran on Winch instead: {reason:?}");
+}
+
 #[test]
 fn prr067_and_prr044_signer_refused_atomic_and_hook_exact_once_with_checkpoint_v2() {
     use antelope_crypto::{BlockSigner, CryptoError, bls_sign};

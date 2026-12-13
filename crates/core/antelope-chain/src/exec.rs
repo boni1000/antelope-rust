@@ -832,9 +832,8 @@ impl PreparedCache {
         }
     }
 
-    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution),
-    /// evicting the least-recently-used module if at capacity, and returns
-    /// `(lru_slot, needs_negative_grow_savepoint)`.
+    /// [`Self::prepare_on_miss_until`] with no wait limit.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn prepare_on_miss(
         &mut self,
@@ -848,13 +847,55 @@ impl PreparedCache {
         allow_modern_profile: bool,
         block_num: u32,
     ) -> Result<(usize, bool), ChainError> {
+        match self.prepare_on_miss_until(
+            code_hash,
+            vm_type,
+            vm_version,
+            raw_wasm,
+            wasm_cfg,
+            whitelisted,
+            custom_intrinsics,
+            allow_modern_profile,
+            block_num,
+            None,
+        ) {
+            Ok(prepared) => Ok(prepared),
+            Err(PrepareMissError::Chain(error)) => Err(error),
+            Err(PrepareMissError::WaitLimit) => Err(ChainError::ValidationFailed {
+                block_num,
+                reason: "module preparation stopped at a wait limit that was not set".into(),
+            }),
+        }
+    }
+
+    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution),
+    /// evicting the least-recently-used module if at capacity, and returns
+    /// `(lru_slot, needs_negative_grow_savepoint)`.
+    ///
+    /// With `wait_until`, an engine that waits for a compilation running elsewhere stops
+    /// waiting then, and this returns [`PrepareMissError::WaitLimit`] with nothing cached.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_on_miss_until(
+        &mut self,
+        code_hash: Checksum256,
+        vm_type: u8,
+        vm_version: u8,
+        raw_wasm: &[u8],
+        wasm_cfg: &WasmConfig,
+        whitelisted: &[&str],
+        custom_intrinsics: &[&str],
+        allow_modern_profile: bool,
+        block_num: u32,
+        wait_until: Option<Instant>,
+    ) -> Result<(usize, bool), PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
         if !valid_profile {
             return Err(ChainError::ValidationFailed {
                 block_num,
                 reason: format!("unsupported contract VM profile ({vm_type}, {vm_version})"),
-            });
+            }
+            .into());
         }
         self.ensure_wasm_config(wasm_cfg)?;
         let key = (code_hash, vm_type, vm_version);
@@ -925,16 +966,22 @@ impl PreparedCache {
                     })?;
                 let needs_savepoint = rewritten.may_shrink_memory
                     && rewritten.internal_exports.mem_bytes_global.is_none();
-                let prepared =
-                    engine
-                        .prepare(&rewritten)
-                        .map_err(|e| ChainError::ValidationFailed {
+                let prepared = match engine.prepare_until(&rewritten, wait_until) {
+                    Ok(prepared) => prepared,
+                    Err(antelope_wasm_engine::EngineError::PrepareLimitExceeded) => {
+                        return Err(PrepareMissError::WaitLimit);
+                    }
+                    Err(e) => {
+                        return Err(ChainError::ValidationFailed {
                             block_num,
                             reason: format!(
                                 "wasmtime ({}) module preparation failed for {code_hash}: {e}",
                                 self.tier.as_str()
                             ),
-                        })?;
+                        }
+                        .into());
+                    }
+                };
                 if prepared.fell_back_to_winch() {
                     self.winch_fallbacks = self.winch_fallbacks.saturating_add(1);
                     self.last_winch_fallback = prepared.fallback_reason().map(str::to_owned);
@@ -5669,6 +5716,20 @@ impl TxDeadline {
     }
 }
 
+/// Why [`WasmCache::prepare_on_miss_until`] returned no module.
+enum PrepareMissError {
+    Chain(ChainError),
+    /// The engine did not finish before the caller's wait limit. Nothing is wrong with the
+    /// contract: its compilation goes on and a later transaction finds it done.
+    WaitLimit,
+}
+
+impl From<ChainError> for PrepareMissError {
+    fn from(error: ChainError) -> Self {
+        Self::Chain(error)
+    }
+}
+
 fn classify_deadline_err(
     billing_mode: &TxCpuBillingMode<'_>,
     tx_deadline: &TxDeadline,
@@ -7361,10 +7422,26 @@ fn execute_action_tree<B: FinalizedBackend>(
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
                 let custom_refs = env.effective_custom_intrinsics();
+                // Not worth starting a compilation for: the check after it would fail the
+                // transaction in the same way.
+                if tx_deadline.is_expired() {
+                    return Err(classify_deadline_err(
+                        billing_mode,
+                        tx_deadline,
+                        env.block_num,
+                        format!(
+                            "transaction deadline exceeded before compiling {cur_receiver} <= {}::{}",
+                            act.account, act.name
+                        ),
+                    ));
+                }
                 let compile_t0 = Instant::now();
-                let (slot, savepoint) = env
+                // A transaction with a hard cap does not wait for a compilation past it.
+                // Only a speculative transaction has one, so applying a block is unchanged.
+                let wait_until = tx_deadline.hard_cap;
+                let prepared = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {
-                        wasm_cache.prepare_on_miss(
+                        match wasm_cache.prepare_on_miss_until(
                             code_hash,
                             receiver_meta_post_native.vm_type,
                             receiver_meta_post_native.vm_version,
@@ -7374,10 +7451,26 @@ fn execute_action_tree<B: FinalizedBackend>(
                             &custom_refs,
                             allow_modern_profile,
                             env.block_num,
-                        )
+                            wait_until,
+                        ) {
+                            Ok(prepared) => Ok(Some(prepared)),
+                            Err(PrepareMissError::WaitLimit) => Ok(None),
+                            Err(PrepareMissError::Chain(error)) => Err(error),
+                        }
                     })
                     .map_err(TxExecError::NonDeterministic)?;
                 tx_deadline.pause_for(compile_t0.elapsed());
+                let Some((slot, savepoint)) = prepared else {
+                    return Err(classify_deadline_err(
+                        billing_mode,
+                        tx_deadline,
+                        env.block_num,
+                        format!(
+                            "transaction deadline exceeded while {cur_receiver} was being compiled <= {}::{}",
+                            act.account, act.name
+                        ),
+                    ));
+                };
                 (slot, savepoint, false)
             };
 
