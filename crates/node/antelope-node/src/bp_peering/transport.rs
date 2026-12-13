@@ -208,6 +208,24 @@ async fn blocking_auth<T: Send + 'static>(
     .await?
 }
 
+/// Signs this node's proof for the session and writes it.
+async fn send_proof<I: PreludeIo>(
+    io: &mut I,
+    service: &Arc<dyn BpTransport>,
+    transcript: AuthTranscript,
+    allow_stale: bool,
+    timeout: Duration,
+    unsafe_fallback: &mut bool,
+) -> Result<()> {
+    let signer = Arc::clone(service);
+    let proof = blocking_auth(move || signer.prove(&transcript, now_ms(), allow_stale)).await?;
+    // A proof written in part cannot be followed by an ordinary session.
+    *unsafe_fallback = true;
+    io.write(payload(1, &proof)?, timeout).await?;
+    *unsafe_fallback = false;
+    Ok(())
+}
+
 // If the async caller timed out before taking ownership, undo the registration.
 // Tokio drops an unclaimed spawn_blocking result after the worker finishes.
 struct AdmissionTicket {
@@ -305,12 +323,24 @@ impl Link {
                 verifier_challenge_nonce: theirs.challenge_nonce,
                 signer_challenge_nonce: ours.challenge_nonce,
             };
-            let signer = Arc::clone(&service);
-            let proof =
-                blocking_auth(move || signer.prove(&sending, now_ms(), allow_stale)).await?;
-            unsafe_fallback = true;
-            io.write(payload(1, &proof)?, timeout).await?;
-            unsafe_fallback = false;
+            // The dialer proves first, and a listener proves only to a dialer whose proof it
+            // has verified. A proof names its producer and carries its certificate; a party
+            // that merely completes a handshake and sends a challenge has no claim to
+            // either, and an answer to it would tell anyone scanning for listeners which
+            // producer each one belongs to. The dialer never waits for the listener's proof
+            // before sending its own, so a peer that still proves in the old order (both
+            // sides before reading) completes the exchange with this one in either role.
+            if role == AuthRole::Dialer {
+                send_proof(
+                    io,
+                    &service,
+                    sending.clone(),
+                    allow_stale,
+                    timeout,
+                    &mut unsafe_fallback,
+                )
+                .await?;
+            }
             let raw = io
                 .read(timeout + Duration::from_secs(1))
                 .await
@@ -333,11 +363,36 @@ impl Link {
                 "BP producer does not match expected peer"
             );
             let verifier = Arc::clone(&service);
+            let received = blocking_auth(move || {
+                verifier.verify(&receiving, &received, now_ms(), allow_stale)?;
+                Ok(received)
+            })
+            .await?;
+            if role == AuthRole::Listener {
+                // The dialer's proof holds, and nothing is registered for this session yet.
+                // If this node cannot prove right now, a `prefer` session falls back to an
+                // ordinary one with nothing to undo, as it did when the listener proved
+                // first.
+                send_proof(
+                    io,
+                    &service,
+                    sending,
+                    allow_stale,
+                    timeout,
+                    &mut unsafe_fallback,
+                )
+                .await?;
+            }
+            // Both proofs are on the wire and the peer's holds, so the peer may already count
+            // this session as authenticated and send private frames. If registering it fails
+            // from here on, the session ends; continued as an ordinary one it would read
+            // those frames as misbehaviour by a peer that did nothing wrong.
+            unsafe_fallback = true;
+            let verifier = Arc::clone(&service);
             let outbound = self.outbound.clone();
             let endpoint = endpoint.map(str::to_owned);
             let producer = received.producer;
             let mut ticket = blocking_auth(move || {
-                verifier.verify(&receiving, &received, now_ms(), allow_stale)?;
                 let authorization =
                     verifier.verified(id, &received, outbound, endpoint.as_deref(), allow_stale)?;
                 Ok(AdmissionTicket {
@@ -841,6 +896,10 @@ mod tests {
         held: std::sync::atomic::AtomicBool,
         stale: std::sync::atomic::AtomicBool,
         allow_stale: std::sync::atomic::AtomicBool,
+        /// Makes signing fail while verification still works.
+        cannot_prove: std::sync::atomic::AtomicBool,
+        /// Makes registering a verified session fail.
+        cannot_register: std::sync::atomic::AtomicBool,
     }
 
     impl Fixture {
@@ -896,6 +955,8 @@ mod tests {
                 held: false.into(),
                 stale: false.into(),
                 allow_stale: false.into(),
+                cannot_prove: false.into(),
+                cannot_register: false.into(),
             })
         }
         fn key_packet(&self) -> SignedBpPeeringKey {
@@ -927,6 +988,7 @@ mod tests {
         }
         fn prove(&self, t: &AuthTranscript, now: u64, allow_stale: bool) -> Result<AuthProof> {
             ensure!(self.admits(allow_stale), "authority suspended");
+            ensure!(!self.cannot_prove.load(Ordering::Acquire), "cannot sign");
             self.identity.prove(t, 4, [9; 32], now)
         }
         fn verify(
@@ -948,6 +1010,10 @@ mod tests {
             allow_stale: bool,
         ) -> Result<watch::Receiver<bool>> {
             ensure!(self.admits(allow_stale), "authority suspended");
+            ensure!(
+                !self.cannot_register.load(Ordering::Acquire),
+                "no room for another session"
+            );
             self.registered.store(id, Ordering::Release);
             self.admitted.fetch_add(1, Ordering::AcqRel);
             self.allow_stale.store(allow_stale, Ordering::Release);
@@ -1001,23 +1067,62 @@ mod tests {
             .unwrap()
     }
 
-    /// A party with no credential dials two listeners, claims each one's node ID to the
-    /// other, and passes each listener's challenge and proof to the other. The proofs are
-    /// genuine, so only the signer's role tells a listener that its peer did not make one.
-    #[tokio::test]
-    async fn proofs_relayed_between_two_listeners_admit_neither_session() {
-        let (producer_a, producer_b) = (Fixture::new(1), Fixture::new(2));
-        let (node_a, node_b) = (Checksum256([0xA1; 32]), Checksum256([0xB2; 32]));
-        let listener_a =
-            server_with_node_id(Mode::Required, producer_a.clone(), Some(node_a)).await;
-        let listener_b =
-            server_with_node_id(Mode::Required, producer_b.clone(), Some(node_b)).await;
+    /// The proof a listener that still proves before it verifies would send to a dialer.
+    fn proof_from_a_listener_that_proves_first(
+        listener: &Fixture,
+        listener_node: Checksum256,
+        dialer_node: Checksum256,
+        dialer_nonce: [u8; 32],
+        listener_nonce: [u8; 32],
+    ) -> AuthProof {
+        let transcript = AuthTranscript {
+            signer_role: AuthRole::Listener,
+            chain_id: CHAIN,
+            signer_node_id: listener_node,
+            verifier_node_id: dialer_node,
+            verifier_challenge_nonce: dialer_nonce,
+            signer_challenge_nonce: listener_nonce,
+        };
+        listener.prove(&transcript, now_ms(), false).unwrap()
+    }
 
-        let mut halves = Vec::new();
-        for (listener, claimed) in [(&listener_a, node_b), (&listener_b, node_a)] {
-            let mut relay = client(listener.local_addr(), claimed).await;
-            relay.enable_bp_auth();
-            relay
+    /// Reads what a listener sends until it closes the connection or `wait` passes, and
+    /// fails if any of it is a proof. Returns whether its authentication go-away was seen.
+    async fn read_no_proof(reader: &mut crate::p2p::P2pReadHalf, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
+        let mut refused = false;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return refused;
+            }
+            let Ok(frame) = reader.recv_frame_payload(left).await else {
+                return refused;
+            };
+            assert!(
+                !frame.starts_with(&[16, 1]),
+                "the listener sent its proof to a peer it had not verified"
+            );
+            refused |= matches!(
+                NetMessage::decode_payload(&frame),
+                Ok(NetMessage::GoAway(go)) if go.reason == GoAwayReason::Authentication
+            );
+        }
+    }
+
+    /// A peer completes the handshake, answers the listener's challenge with one of its own
+    /// and then proves nothing. The listener's proof names its producer and carries its
+    /// certificate, so it must not be the answer: scanning for listeners would otherwise
+    /// tell which producer each one belongs to. A `prefer` listener carries on as an
+    /// ordinary session and still sends none.
+    #[tokio::test]
+    async fn a_listener_gives_no_proof_to_a_peer_that_has_not_proven() {
+        for mode in [Mode::Required, Mode::Prefer] {
+            let producer = Fixture::new(1);
+            let server = server(mode, producer.clone()).await;
+            let mut scanner = client(server.local_addr(), Checksum256([0xD4; 32])).await;
+            scanner.enable_bp_auth();
+            scanner
                 .handshake(
                     CHAIN,
                     0,
@@ -1028,52 +1133,362 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            halves.push(relay.into_split());
+            let (mut from, mut to) = scanner.into_split();
+            let challenge = from.recv_frame_payload(T).await.unwrap();
+            assert!(challenge.starts_with(&[16, 0]), "{mode:?}");
+            let ours = AuthChallenge::fresh(now_ms()).unwrap();
+            to.send_raw_frame(&payload(0, &ours).unwrap(), T)
+                .await
+                .unwrap();
+            // Past the listener's authentication deadline.
+            let refused = read_no_proof(&mut from, T + Duration::from_millis(1500)).await;
+            assert_eq!(refused, mode == Mode::Required, "{mode:?}");
+            assert_eq!(producer.admitted.load(Ordering::Acquire), 0, "{mode:?}");
         }
-        let (mut from_b, mut to_b) = halves.pop().unwrap();
-        let (mut from_a, mut to_a) = halves.pop().unwrap();
-        let frame = |payload: &[u8]| {
-            let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
-            frame.extend_from_slice(payload);
-            frame
-        };
+    }
+
+    /// A party with no credential dials two listeners, claims each one's node ID to the
+    /// other, and passes challenges and a proof between them. A listener no longer proves
+    /// to a peer that has not, but one that still proves first does, and its proof is
+    /// genuine: only the signer's role tells the other listener that its peer did not make
+    /// it. Listener B is such a peer here.
+    #[tokio::test]
+    async fn a_proof_relayed_from_a_listener_that_proves_first_is_refused() {
+        let (producer_a, producer_b) = (Fixture::new(1), Fixture::new(2));
+        let (node_a, node_b) = (Checksum256([0xA1; 32]), Checksum256([0xB2; 32]));
+        let listener_a =
+            server_with_node_id(Mode::Required, producer_a.clone(), Some(node_a)).await;
+        let mut relay = client(listener_a.local_addr(), node_b).await;
+        relay.enable_bp_auth();
+        relay
+            .handshake(
+                CHAIN,
+                0,
+                Checksum256::default(),
+                0,
+                Checksum256::default(),
+                T,
+            )
+            .await
+            .unwrap();
+        let (mut from_a, mut to_a) = relay.into_split();
         // Tag 0 is the challenge, tag 1 the proof.
-        for tag in [0u8, 1] {
-            let a = from_a.recv_frame_payload(T).await.unwrap();
-            let b = from_b.recv_frame_payload(T).await.unwrap();
-            assert!(a.starts_with(&[16, tag]) && b.starts_with(&[16, tag]));
-            to_a.send_raw_frame(&frame(&b), T).await.unwrap();
-            to_b.send_raw_frame(&frame(&a), T).await.unwrap();
-        }
-        for reader in [&mut from_a, &mut from_b] {
-            // The listener must refuse: either its authentication go-away arrives, or it
-            // has already closed the socket. A timeout or any other frame is not a refusal.
-            match reader.recv_frame_payload(T).await {
-                Ok(bye) => assert!(matches!(
-                    NetMessage::decode_payload(&bye).unwrap(),
-                    NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
-                )),
-                Err(crate::p2p::P2pError::Closed) => {}
+        let challenge_a: AuthChallenge =
+            decode(&from_a.recv_frame_payload(T).await.unwrap(), 0).unwrap();
+        // B's half of the relayed exchange: its challenge, and its proof over A's challenge
+        // for the node ID the relay claimed to it.
+        let challenge_b = AuthChallenge::fresh(now_ms()).unwrap();
+        to_a.send_raw_frame(&payload(0, &challenge_b).unwrap(), T)
+            .await
+            .unwrap();
+        let proof_b = proof_from_a_listener_that_proves_first(
+            &producer_b,
+            node_b,
+            node_a,
+            challenge_a.challenge_nonce,
+            challenge_b.challenge_nonce,
+        );
+        to_a.send_raw_frame(&payload(1, &proof_b).unwrap(), T)
+            .await
+            .unwrap();
+        // The listener refuses and gives no proof of its own: its authentication go-away
+        // arrives, or it has already closed the socket. A timeout is not a refusal.
+        loop {
+            match from_a.recv_frame_payload(T).await {
+                Ok(frame) => {
+                    assert!(
+                        !frame.starts_with(&[16, 1]),
+                        "the listener sent its proof to a peer it had not verified"
+                    );
+                    if matches!(
+                        NetMessage::decode_payload(&frame),
+                        Ok(NetMessage::GoAway(go)) if go.reason == GoAwayReason::Authentication
+                    ) {
+                        break;
+                    }
+                }
+                Err(crate::p2p::P2pError::Closed) => break,
                 Err(crate::p2p::P2pError::Io(e))
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                    ) => {}
-                Err(other) => panic!("listener did not refuse the relayed proof: {other:?}"),
+                    ) =>
+                {
+                    break;
+                }
+                Err(other) => panic!("the listener did not refuse the relayed proof: {other:?}"),
             }
         }
-        for (producer, listener) in [(&producer_a, &listener_a), (&producer_b, &listener_b)] {
-            assert_eq!(producer.admitted.load(Ordering::Acquire), 0);
-            assert_eq!(producer.registered.load(Ordering::Acquire), 0);
-            assert!(producer.received.lock().unwrap().is_empty());
-            assert_eq!(listener.peer_count(), 0);
+        assert_eq!(producer_a.admitted.load(Ordering::Acquire), 0);
+        assert_eq!(producer_a.registered.load(Ordering::Acquire), 0);
+        assert!(producer_a.received.lock().unwrap().is_empty());
+        assert_eq!(listener_a.peer_count(), 0);
+    }
+
+    /// One end of an in-memory prelude: a frame written here is read at the other end.
+    struct Pipe {
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+    fn pipe() -> (Pipe, Pipe) {
+        let (a_tx, a_rx) = mpsc::channel(8);
+        let (b_tx, b_rx) = mpsc::channel(8);
+        (Pipe { rx: a_rx, tx: b_tx }, Pipe { rx: b_rx, tx: a_tx })
+    }
+    impl PreludeIo for Pipe {
+        async fn read(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+            tokio::time::timeout(timeout, self.rx.recv())
+                .await?
+                .context("prelude peer went away")
+        }
+        async fn write(&mut self, frame: Vec<u8>, _: Duration) -> Result<()> {
+            // Without the length prefix, as the socket reader hands a frame on.
+            self.tx
+                .send(frame[4..].to_vec())
+                .await
+                .ok()
+                .context("prelude peer went away")
+        }
+    }
+    fn bp_handshake(node_id: Checksum256) -> HandshakeMessage {
+        let mut hs = HandshakeMessage::new_full_node(
+            CHAIN,
+            node_id,
+            0,
+            Checksum256::default(),
+            0,
+            Checksum256::default(),
+            1,
+        );
+        hs.agent = "node (+bpauth2)".to_owned();
+        hs
+    }
+    fn transcript(
+        signer_role: AuthRole,
+        signer: Checksum256,
+        verifier: Checksum256,
+        verifier_nonce: [u8; 32],
+        signer_nonce: [u8; 32],
+    ) -> AuthTranscript {
+        AuthTranscript {
+            signer_role,
+            chain_id: CHAIN,
+            signer_node_id: signer,
+            verifier_node_id: verifier,
+            verifier_challenge_nonce: verifier_nonce,
+            signer_challenge_nonce: signer_nonce,
         }
     }
 
-    /// A listener is handed its own proof back. The proof cannot verify, and the dialer's
-    /// host must then be refused at accept time: without that, each attempt costs the
-    /// listener a signature and a verification and costs the dialer one reconnect. This holds
-    /// in `prefer` mode too, where the connection must not carry on as an ordinary session.
+    /// The exchange as run by a peer that proves before it has read the other side's proof,
+    /// in either role. Returns the producer it verified.
+    async fn proves_first(
+        io: &mut Pipe,
+        me: &Fixture,
+        role: AuthRole,
+        local: Checksum256,
+        peer: Checksum256,
+    ) -> Result<Name> {
+        let ours = AuthChallenge::fresh(now_ms())?;
+        io.write(payload(0, &ours)?, T).await?;
+        let theirs: AuthChallenge = decode(&io.read(T).await?, 0)?;
+        let proving = transcript(
+            role,
+            local,
+            peer,
+            theirs.challenge_nonce,
+            ours.challenge_nonce,
+        );
+        io.write(payload(1, &me.prove(&proving, now_ms(), false)?)?, T)
+            .await?;
+        let received: AuthProof = decode(&io.read(T).await?, 1)?;
+        let verifying = transcript(
+            role.opposite(),
+            peer,
+            local,
+            ours.challenge_nonce,
+            theirs.challenge_nonce,
+        );
+        me.verify(&verifying, &received, now_ms(), false)?;
+        Ok(received.producer)
+    }
+
+    /// A node that proves in the new order and a peer that proves first authenticate each
+    /// other, whichever of them dialed.
+    #[tokio::test]
+    async fn a_peer_that_proves_first_completes_the_exchange_in_either_role() {
+        for role in [AuthRole::Listener, AuthRole::Dialer] {
+            let (ours, theirs) = (Fixture::new(1), Fixture::new(2));
+            let (node, peer_node) = (Checksum256([0x11; 32]), Checksum256([0x22; 32]));
+            let (mut near, mut far) = pipe();
+            let hs = bp_handshake(peer_node);
+            let (mut link, _out) = Link::new(Some(ours.clone()));
+            let (new, old) = tokio::join!(
+                link.authenticate(
+                    &mut near,
+                    Mode::Required,
+                    role,
+                    CHAIN,
+                    node,
+                    &hs,
+                    7,
+                    None,
+                    None,
+                ),
+                proves_first(&mut far, &theirs, role.opposite(), peer_node, node),
+            );
+            new.unwrap_or_else(|e| panic!("{role:?}: {e:#}"));
+            assert_eq!(old.unwrap(), Name(1), "{role:?}");
+            assert_eq!(link.producer(), Some(Name(2)), "{role:?}");
+            assert_eq!(ours.admitted.load(Ordering::Acquire), 1, "{role:?}");
+        }
+    }
+
+    /// A listener that verified the dialer and then cannot sign its own proof has registered
+    /// nothing for the session. In `prefer` mode it carries on as an ordinary session, as it
+    /// did when it proved first; in `required` mode it fails.
+    #[tokio::test]
+    async fn a_listener_that_cannot_prove_registers_nothing() {
+        for mode in [Mode::Prefer, Mode::Required] {
+            let (ours, theirs) = (Fixture::new(1), Fixture::new(2));
+            ours.cannot_prove.store(true, Ordering::Release);
+            let (node, dialer_node) = (Checksum256([0x11; 32]), Checksum256([0x22; 32]));
+            let (mut near, mut far) = pipe();
+            let hs = bp_handshake(dialer_node);
+            let (mut link, _out) = Link::new(Some(ours.clone()));
+            let dialer = async {
+                let mine = AuthChallenge::fresh(now_ms()).unwrap();
+                far.write(payload(0, &mine).unwrap(), T).await.unwrap();
+                let listeners: AuthChallenge = decode(&far.read(T).await.unwrap(), 0).unwrap();
+                let proving = transcript(
+                    AuthRole::Dialer,
+                    dialer_node,
+                    node,
+                    listeners.challenge_nonce,
+                    mine.challenge_nonce,
+                );
+                let proof = theirs.prove(&proving, now_ms(), false).unwrap();
+                far.write(payload(1, &proof).unwrap(), T).await.unwrap();
+            };
+            let (listener, ()) = tokio::join!(
+                link.authenticate(
+                    &mut near,
+                    mode,
+                    AuthRole::Listener,
+                    CHAIN,
+                    node,
+                    &hs,
+                    7,
+                    None,
+                    None,
+                ),
+                dialer,
+            );
+            match mode {
+                Mode::Prefer => assert!(listener.unwrap().is_none()),
+                _ => assert!(listener.is_err()),
+            }
+            assert_eq!(ours.admitted.load(Ordering::Acquire), 0, "{mode:?}");
+            assert_eq!(link.producer(), None, "{mode:?}");
+        }
+    }
+
+    /// Once both proofs are on the wire the peer may already count the session as
+    /// authenticated and send private frames. If this node then cannot register the session
+    /// it ends it, in `prefer` as in `required`: continued as an ordinary session it would
+    /// take those frames for misbehaviour by a peer that did nothing wrong.
+    #[tokio::test]
+    async fn a_failure_after_both_proofs_ends_the_session_in_every_mode() {
+        for role in [AuthRole::Listener, AuthRole::Dialer] {
+            for mode in [Mode::Prefer, Mode::Required] {
+                let listening = role == AuthRole::Listener;
+                let (ours, theirs) = (Fixture::new(1), Fixture::new(2));
+                ours.cannot_register.store(true, Ordering::Release);
+                let (node, peer_node) = (Checksum256([0x11; 32]), Checksum256([0x22; 32]));
+                let (mut near, mut far) = pipe();
+                let hs = bp_handshake(peer_node);
+                let (mut link, _out) = Link::new(Some(ours.clone()));
+                let peer = async {
+                    let mine = AuthChallenge::fresh(now_ms()).unwrap();
+                    far.write(payload(0, &mine).unwrap(), T).await.unwrap();
+                    let other: AuthChallenge = decode(&far.read(T).await.unwrap(), 0).unwrap();
+                    let proving = transcript(
+                        role.opposite(),
+                        peer_node,
+                        node,
+                        other.challenge_nonce,
+                        mine.challenge_nonce,
+                    );
+                    let proof = theirs.prove(&proving, now_ms(), false).unwrap();
+                    far.write(payload(1, &proof).unwrap(), T).await.unwrap();
+                    // This node's proof arrives too: the peer now holds both.
+                    assert_eq!(far.read(T).await.unwrap().first(), Some(&16));
+                };
+                let (result, ()) = tokio::join!(
+                    link.authenticate(&mut near, mode, role, CHAIN, node, &hs, 7, None, None),
+                    peer,
+                );
+                assert!(result.is_err(), "listening={listening} {mode:?}");
+                assert_eq!(ours.admitted.load(Ordering::Acquire), 0, "{mode:?}");
+                assert_eq!(link.producer(), None, "{mode:?}");
+            }
+        }
+    }
+
+    /// The order itself, frame by frame: a listener writes its challenge and then nothing
+    /// until it holds a proof that verifies.
+    #[tokio::test]
+    async fn a_listener_writes_its_proof_only_after_the_dialers_verified() {
+        let (ours, theirs) = (Fixture::new(1), Fixture::new(2));
+        let (node, dialer_node) = (Checksum256([0x11; 32]), Checksum256([0x22; 32]));
+        let (mut near, mut far) = pipe();
+        let hs = bp_handshake(dialer_node);
+        let (mut link, _out) = Link::new(Some(ours.clone()));
+        let dialer = async {
+            let mine = AuthChallenge::fresh(now_ms()).unwrap();
+            far.write(payload(0, &mine).unwrap(), T).await.unwrap();
+            let listeners: AuthChallenge = decode(&far.read(T).await.unwrap(), 0).unwrap();
+            // Both challenges are out. A listener that proved first would write now.
+            assert!(
+                far.read(Duration::from_millis(300)).await.is_err(),
+                "the listener wrote before it had the dialer's proof"
+            );
+            assert_eq!(ours.admitted.load(Ordering::Acquire), 0);
+            let proving = transcript(
+                AuthRole::Dialer,
+                dialer_node,
+                node,
+                listeners.challenge_nonce,
+                mine.challenge_nonce,
+            );
+            let proof = theirs.prove(&proving, now_ms(), false).unwrap();
+            far.write(payload(1, &proof).unwrap(), T).await.unwrap();
+            let answer = far.read(T).await.unwrap();
+            assert!(answer.starts_with(&[16, 1]));
+        };
+        let (listener, ()) = tokio::join!(
+            link.authenticate(
+                &mut near,
+                Mode::Required,
+                AuthRole::Listener,
+                CHAIN,
+                node,
+                &hs,
+                7,
+                None,
+                None,
+            ),
+            dialer,
+        );
+        listener.unwrap();
+        assert_eq!(link.producer(), Some(Name(2)));
+    }
+
+    /// A listener is handed back the proof it would give if it proved first: genuine, and
+    /// signed for the listener role, so it cannot verify as a dialer's. The dialer's host
+    /// must then be refused at accept time: without that, each attempt costs the listener a
+    /// verification and costs the dialer one reconnect. This holds in `prefer` mode too,
+    /// where the connection must not carry on as an ordinary session.
     #[tokio::test]
     async fn a_proof_that_does_not_verify_starts_the_hosts_cooldown() {
         for mode in [Mode::Required, Mode::Prefer] {
@@ -1120,9 +1535,10 @@ mod tests {
             "{mode:?}: a host with no strike is admitted"
         );
 
-        let mut dialer = client(addr, Checksum256([0xC3; 32])).await;
+        let dialer_node = Checksum256([0xC3; 32]);
+        let mut dialer = client(addr, dialer_node).await;
         dialer.enable_bp_auth();
-        dialer
+        let hs = dialer
             .handshake(
                 CHAIN,
                 0,
@@ -1134,24 +1550,24 @@ mod tests {
             .await
             .unwrap();
         let (mut from, mut to) = dialer.into_split();
-        let frame = |payload: &[u8]| {
-            let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
-            frame.extend_from_slice(payload);
-            frame
-        };
-        // Answer the listener's challenge with a fresh one of our own, so that it signs.
-        let challenge = from.recv_frame_payload(T).await.unwrap();
-        assert!(challenge.starts_with(&[16, 0]));
+        // Answer the listener's challenge with a fresh one of our own.
+        let theirs: AuthChallenge = decode(&from.recv_frame_payload(T).await.unwrap(), 0).unwrap();
         let ours = AuthChallenge::fresh(now_ms()).unwrap();
         to.send_raw_frame(&payload(0, &ours).unwrap(), T)
             .await
             .unwrap();
-        // Hand the listener's own proof back to it. It is a genuine proof, signed for the
-        // listener role, so it cannot verify as a dialer's.
-        let proof = from.recv_frame_payload(T).await.unwrap();
-        assert!(proof.starts_with(&[16, 1]));
-        to.send_raw_frame(&frame(&proof), T).await.unwrap();
-        // Wait for the listener to finish with the connection.
+        let proof = proof_from_a_listener_that_proves_first(
+            &producer,
+            hs.node_id,
+            dialer_node,
+            ours.challenge_nonce,
+            theirs.challenge_nonce,
+        );
+        to.send_raw_frame(&payload(1, &proof).unwrap(), T)
+            .await
+            .unwrap();
+        // Wait for the listener to finish with the connection. It answers with no proof.
+        read_no_proof(&mut from, T).await;
         while from.recv_frame_payload(T).await.is_ok() {}
         assert_eq!(producer.admitted.load(Ordering::Acquire), 0);
         assert!(
