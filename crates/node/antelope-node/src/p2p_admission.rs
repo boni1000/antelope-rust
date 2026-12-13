@@ -90,11 +90,11 @@ pub(crate) enum Refusal {
 }
 
 /// The unit the limits are keyed on: an IPv4 address or an IPv6 `/64`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct HostKey(IpAddr);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct HostKey(IpAddr);
 
 impl HostKey {
-    fn new(ip: IpAddr) -> Self {
+    pub(crate) fn new(ip: IpAddr) -> Self {
         match ip.to_canonical() {
             IpAddr::V6(v6) => {
                 let s = v6.segments();
