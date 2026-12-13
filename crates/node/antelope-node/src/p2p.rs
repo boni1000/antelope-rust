@@ -924,8 +924,10 @@ impl FcDecode for VoteMessage {
     }
 }
 
-/// Post-quantum Savanna finalizer vote gossip message (variant `14`, gated strictly on
-/// `PQ_SAVANNA_FINALITY`; never emitted or accepted on classical Spring chains).
+/// Post-quantum Savanna finalizer vote gossip message (variant `14`, meant for chains with
+/// `PQ_SAVANNA_FINALITY`; never emitted on classical Spring chains). The node runtime does not
+/// aggregate peer PQ votes yet: it drops one received from a peer without sending it to the
+/// chain writer (PRR-046).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePqVoteMessage {
     /// Voted block ID.
