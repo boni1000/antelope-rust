@@ -20,16 +20,17 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::backend::BulkLoadWriter;
 use crate::keys::{
     Float64Key, Float128Key, Key256, encode_idx_double_secondary_key,
     encode_idx_long_double_secondary_key, encode_idx64_secondary_key, encode_idx128_secondary_key,
-    encode_idx256_secondary_key, encode_primary_row_key,
+    encode_idx256_secondary_key, encode_primary_row_key, encode_primary_row_key_with_prefix,
+    encode_table_key,
 };
 use crate::store::StateError;
 use crate::tables::StorageSlot;
@@ -42,6 +43,16 @@ const PARALLEL_SORT_MIN_RECORDS: usize = 16_384;
 
 /// Maximum worker threads used for parallel sorting of a single arena.
 const MAX_SORT_THREADS: usize = 16;
+
+/// Maximum worker threads used for sorting 256-way MSB radix secondary buckets.
+const MAX_RADIX_SORT_THREADS: usize = 32;
+
+/// Minimum rows in a single `tid_rank` group before engaging 256-way MSB radix secondary sort
+/// (below this threshold, direct L2/L3-resident in-place sort on the `tid_rank` slice is faster).
+const IDX_RADIX_SORT_MIN_ROWS: usize = 65_536;
+
+/// Progress callback batch mask inside hot append loops (invoke `on_row` once every 4,096 rows).
+const PROGRESS_BATCH_MASK: u64 = 4_095;
 
 /// Maximum open run files merged in one k-way heap pass (multi-pass kicks in above this).
 const MAX_MERGE_FANIN: usize = 128;
@@ -1671,8 +1682,10 @@ where
 {
     match prepared {
         PreparedKvBucket::ChunkOrdered { data, chunks, path } => {
+            let mut key = [0u8; 32];
             for c in chunks {
                 let (code, scope, table) = table_id_map[c.tid as usize];
+                key[..24].copy_from_slice(&encode_table_key(code, scope, table));
                 let mut off = c.data_off as usize;
                 for _ in 0..c.row_count {
                     let pk = u64::from_le_bytes(data[off..off + 8].try_into().expect("8 bytes"));
@@ -1681,11 +1694,13 @@ where
                             as usize;
                     let val_start = off + 12;
                     let val_end = val_start + val_len;
-                    let key = encode_primary_row_key(code, scope, table, pk);
+                    key[24..32].copy_from_slice(&pk.to_be_bytes());
                     bulk.append_sorted(StorageSlot::KeyValue, &key, &data[val_start..val_end])?;
                     off = val_end;
                     *merged += 1;
-                    on_row(*merged);
+                    if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                        on_row(*merged);
+                    }
                 }
             }
             if let Some(p) = path {
@@ -1695,18 +1710,26 @@ where
         }
         PreparedKvBucket::RowSorted { data, rows, path } => {
             let mut prev: Option<(u32, u64)> = None;
+            let mut cur_tid = u32::MAX;
+            let mut key = [0u8; 32];
             for r in rows {
                 if prev == Some((r.tid_rank, r.pk)) {
                     continue;
                 }
                 prev = Some((r.tid_rank, r.pk));
-                let (code, scope, table) = table_id_map[r.tid as usize];
-                let key = encode_primary_row_key(code, scope, table, r.pk);
+                if r.tid != cur_tid {
+                    let (code, scope, table) = table_id_map[r.tid as usize];
+                    key[..24].copy_from_slice(&encode_table_key(code, scope, table));
+                    cur_tid = r.tid;
+                }
+                key[24..32].copy_from_slice(&r.pk.to_be_bytes());
                 let start = r.val_off as usize;
                 let end = start + r.val_len as usize;
                 bulk.append_sorted(StorageSlot::KeyValue, &key, &data[start..end])?;
                 *merged += 1;
-                on_row(*merged);
+                if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                    on_row(*merged);
+                }
             }
             if let Some(p) = path {
                 let _ = fs::remove_file(p);
@@ -1720,12 +1743,14 @@ where
             let mut reader = open_zstd_bucket_reader(&path)?;
             let mut hdr = [0u8; 29];
             let mut payload: Vec<u8> = Vec::new();
+            let mut key = [0u8; 32];
             while read_exact_or_eof(&mut reader, &mut hdr, &path)? {
                 let tid = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
                 let row_count = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
                 let payload_len =
                     u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
                 let (code, scope, table) = table_id_map[tid as usize];
+                key[..24].copy_from_slice(&encode_table_key(code, scope, table));
                 payload.resize(payload_len, 0);
                 reader.read_exact(&mut payload).map_err(|e| {
                     StateError::Snapshot(format!("read skewed kv bucket '{}': {e}", path.display()))
@@ -1738,7 +1763,7 @@ where
                             as usize;
                     let val_start = off + 12;
                     let val_end = val_start + val_len;
-                    let key = encode_primary_row_key(code, scope, table, pk);
+                    key[24..32].copy_from_slice(&pk.to_be_bytes());
                     sorter.push(&key, &payload[val_start..val_end])?;
                     off = val_end;
                 }
@@ -1748,7 +1773,9 @@ where
             sorter.drain_into(|k, v| {
                 bulk.append_sorted(StorageSlot::KeyValue, k, v)?;
                 *merged += 1;
-                on_row(*merged);
+                if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                    on_row(*merged);
+                }
                 Ok(())
             })?;
             Ok(())
@@ -1766,28 +1793,40 @@ pub(crate) trait CompactIndexEntry: Copy + Send + Sync + 'static {
     const SECONDARY_SLOT: StorageSlot;
     /// Fixed compact wire size per row inside a bucket chunk (excludes `tid`, stored once per chunk).
     const WIRE_BYTES: usize;
+    /// Whether equal `(sec, pk)` secondary duplicates can carry distinct values (`IdxDouble` /
+    /// `IdxLongDouble` `-0.0` vs `+0.0` raw bits) and thus require stable last-write-wins sorting.
+    /// For `Idx64`/`Idx128`/`Idx256`, the secondary value is always `&[]`, so unstable sort is exact.
+    const NEEDS_STABLE_SECONDARY_DEDUP: bool;
+    /// Compact secondary-only representation (drops `tid` and `payer`, 8-byte aligned) used during
+    /// per-`tid_rank` 256-way MSB radix secondary sorting.
+    type SecItem: Copy + Send + Sync + 'static;
 
     fn write_wire(&self, out: &mut [u8]);
     fn read_wire(tid: u32, buf: &[u8]) -> Self;
     fn tid(&self) -> u32;
     fn pk(&self) -> u64;
-    /// Top byte (`0..=255`) of the big-endian sortable secondary key, used for 64-way radix
-    /// sub-bucketing on extreme single-`tid` skew (e.g. Vaulta's 166M-row `index256_object` tids!).
+    /// Top byte (`0..=255`) of the big-endian sortable secondary key, used for 256-way / 64-way
+    /// MSB radix partitioning on large tables (e.g. Vaulta's 166M-row `index256_object` tids!).
     fn sec_top_byte(&self) -> u8;
     fn cmp_secondary(&self, other: &Self) -> Ordering;
     fn eq_secondary(&self, other: &Self) -> bool;
-    fn emit_primary(
+    fn to_sec_item(&self) -> Self::SecItem;
+    fn sec_item_top_byte(item: &Self::SecItem) -> u8;
+    fn cmp_sec_item(a: &Self::SecItem, b: &Self::SecItem) -> Ordering;
+    fn eq_sec_item_key(a: &Self::SecItem, b: &Self::SecItem) -> bool;
+    fn emit_primary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError>;
-    fn emit_secondary(
+    fn emit_secondary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
+        bulk: &mut dyn BulkLoadWriter,
+    ) -> Result<(), StateError>;
+    fn emit_sec_item_with_prefix(
+        item: &Self::SecItem,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError>;
     fn push_primary_to_sorter(
@@ -1807,6 +1846,12 @@ pub(crate) trait CompactIndexEntry: Copy + Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct Sec64Item {
+    sec: u64,
+    pk: u64,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Idx64Entry {
     pub(crate) tid: u32,
     pub(crate) pk: u64,
@@ -1818,6 +1863,8 @@ impl CompactIndexEntry for Idx64Entry {
     const PRIMARY_SLOT: StorageSlot = StorageSlot::Index64;
     const SECONDARY_SLOT: StorageSlot = StorageSlot::Index64BySecondary;
     const WIRE_BYTES: usize = 24;
+    const NEEDS_STABLE_SECONDARY_DEDUP: bool = false;
+    type SecItem = Sec64Item;
 
     #[inline]
     fn write_wire(&self, out: &mut [u8]) {
@@ -1855,28 +1902,58 @@ impl CompactIndexEntry for Idx64Entry {
         self.secondary == other.secondary
     }
     #[inline]
-    fn emit_primary(
+    fn to_sec_item(&self) -> Self::SecItem {
+        Sec64Item {
+            sec: self.secondary,
+            pk: self.pk,
+        }
+    }
+    #[inline]
+    fn sec_item_top_byte(item: &Self::SecItem) -> u8 {
+        (item.sec >> 56) as u8
+    }
+    #[inline]
+    fn cmp_sec_item(a: &Self::SecItem, b: &Self::SecItem) -> Ordering {
+        a.sec.cmp(&b.sec).then_with(|| a.pk.cmp(&b.pk))
+    }
+    #[inline]
+    fn eq_sec_item_key(a: &Self::SecItem, b: &Self::SecItem) -> bool {
+        a.sec == b.sec && a.pk == b.pk
+    }
+    #[inline]
+    fn emit_primary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_primary_row_key(code, scope, table, self.pk);
+        let key = encode_primary_row_key_with_prefix(prefix, self.pk);
         let mut val = [0u8; 16];
         val[..8].copy_from_slice(&self.payer.to_le_bytes());
         val[8..16].copy_from_slice(&self.secondary.to_le_bytes());
         bulk.append_sorted(Self::PRIMARY_SLOT, &key, &val)
     }
     #[inline]
-    fn emit_secondary(
+    fn emit_secondary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_idx64_secondary_key(code, scope, table, self.secondary, self.pk);
+        let mut key = [0u8; 40];
+        key[..24].copy_from_slice(prefix);
+        key[24..32].copy_from_slice(&self.secondary.to_be_bytes());
+        key[32..40].copy_from_slice(&self.pk.to_be_bytes());
+        bulk.append_sorted(Self::SECONDARY_SLOT, &key, &[])
+    }
+    #[inline]
+    fn emit_sec_item_with_prefix(
+        item: &Self::SecItem,
+        prefix: &[u8; 24],
+        bulk: &mut dyn BulkLoadWriter,
+    ) -> Result<(), StateError> {
+        let mut key = [0u8; 40];
+        key[..24].copy_from_slice(prefix);
+        key[24..32].copy_from_slice(&item.sec.to_be_bytes());
+        key[32..40].copy_from_slice(&item.pk.to_be_bytes());
         bulk.append_sorted(Self::SECONDARY_SLOT, &key, &[])
     }
     fn push_primary_to_sorter(
@@ -1905,6 +1982,13 @@ impl CompactIndexEntry for Idx64Entry {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct Sec128Item {
+    sec_hi: u64,
+    sec_lo: u64,
+    pk: u64,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Idx128Entry {
     pub(crate) tid: u32,
     pub(crate) pk: u64,
@@ -1916,6 +2000,8 @@ impl CompactIndexEntry for Idx128Entry {
     const PRIMARY_SLOT: StorageSlot = StorageSlot::Index128;
     const SECONDARY_SLOT: StorageSlot = StorageSlot::Index128BySecondary;
     const WIRE_BYTES: usize = 32;
+    const NEEDS_STABLE_SECONDARY_DEDUP: bool = false;
+    type SecItem = Sec128Item;
 
     #[inline]
     fn write_wire(&self, out: &mut [u8]) {
@@ -1953,28 +2039,63 @@ impl CompactIndexEntry for Idx128Entry {
         self.secondary == other.secondary
     }
     #[inline]
-    fn emit_primary(
+    fn to_sec_item(&self) -> Self::SecItem {
+        Sec128Item {
+            sec_hi: (self.secondary >> 64) as u64,
+            sec_lo: self.secondary as u64,
+            pk: self.pk,
+        }
+    }
+    #[inline]
+    fn sec_item_top_byte(item: &Self::SecItem) -> u8 {
+        (item.sec_hi >> 56) as u8
+    }
+    #[inline]
+    fn cmp_sec_item(a: &Self::SecItem, b: &Self::SecItem) -> Ordering {
+        a.sec_hi
+            .cmp(&b.sec_hi)
+            .then_with(|| a.sec_lo.cmp(&b.sec_lo))
+            .then_with(|| a.pk.cmp(&b.pk))
+    }
+    #[inline]
+    fn eq_sec_item_key(a: &Self::SecItem, b: &Self::SecItem) -> bool {
+        a.sec_hi == b.sec_hi && a.sec_lo == b.sec_lo && a.pk == b.pk
+    }
+    #[inline]
+    fn emit_primary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_primary_row_key(code, scope, table, self.pk);
+        let key = encode_primary_row_key_with_prefix(prefix, self.pk);
         let mut val = [0u8; 24];
         val[..8].copy_from_slice(&self.payer.to_le_bytes());
         val[8..24].copy_from_slice(&self.secondary.to_le_bytes());
         bulk.append_sorted(Self::PRIMARY_SLOT, &key, &val)
     }
     #[inline]
-    fn emit_secondary(
+    fn emit_secondary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_idx128_secondary_key(code, scope, table, self.secondary, self.pk);
+        let mut key = [0u8; 48];
+        key[..24].copy_from_slice(prefix);
+        key[24..40].copy_from_slice(&self.secondary.to_be_bytes());
+        key[40..48].copy_from_slice(&self.pk.to_be_bytes());
+        bulk.append_sorted(Self::SECONDARY_SLOT, &key, &[])
+    }
+    #[inline]
+    fn emit_sec_item_with_prefix(
+        item: &Self::SecItem,
+        prefix: &[u8; 24],
+        bulk: &mut dyn BulkLoadWriter,
+    ) -> Result<(), StateError> {
+        let mut key = [0u8; 48];
+        key[..24].copy_from_slice(prefix);
+        key[24..32].copy_from_slice(&item.sec_hi.to_be_bytes());
+        key[32..40].copy_from_slice(&item.sec_lo.to_be_bytes());
+        key[40..48].copy_from_slice(&item.pk.to_be_bytes());
         bulk.append_sorted(Self::SECONDARY_SLOT, &key, &[])
     }
     fn push_primary_to_sorter(
@@ -2002,6 +2123,16 @@ impl CompactIndexEntry for Idx128Entry {
     }
 }
 
+/// Compact 40-byte secondary-only `index256` item (8-byte aligned, dropping `tid` & `payer`).
+#[derive(Clone, Copy)]
+pub(crate) struct Sec256Item {
+    lo_hi: u64,
+    lo_lo: u64,
+    hi_hi: u64,
+    hi_lo: u64,
+    pk: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Idx256Entry {
     pub(crate) tid: u32,
@@ -2015,6 +2146,8 @@ impl CompactIndexEntry for Idx256Entry {
     const PRIMARY_SLOT: StorageSlot = StorageSlot::Index256;
     const SECONDARY_SLOT: StorageSlot = StorageSlot::Index256BySecondary;
     const WIRE_BYTES: usize = 48;
+    const NEEDS_STABLE_SECONDARY_DEDUP: bool = false;
+    type SecItem = Sec256Item;
 
     #[inline]
     fn write_wire(&self, out: &mut [u8]) {
@@ -2055,30 +2188,75 @@ impl CompactIndexEntry for Idx256Entry {
         self.lo == other.lo && self.hi == other.hi
     }
     #[inline]
-    fn emit_primary(
+    fn to_sec_item(&self) -> Self::SecItem {
+        Sec256Item {
+            lo_hi: (self.lo >> 64) as u64,
+            lo_lo: self.lo as u64,
+            hi_hi: (self.hi >> 64) as u64,
+            hi_lo: self.hi as u64,
+            pk: self.pk,
+        }
+    }
+    #[inline]
+    fn sec_item_top_byte(item: &Self::SecItem) -> u8 {
+        (item.lo_hi >> 56) as u8
+    }
+    #[inline]
+    fn cmp_sec_item(a: &Self::SecItem, b: &Self::SecItem) -> Ordering {
+        a.lo_hi
+            .cmp(&b.lo_hi)
+            .then_with(|| a.lo_lo.cmp(&b.lo_lo))
+            .then_with(|| a.hi_hi.cmp(&b.hi_hi))
+            .then_with(|| a.hi_lo.cmp(&b.hi_lo))
+            .then_with(|| a.pk.cmp(&b.pk))
+    }
+    #[inline]
+    fn eq_sec_item_key(a: &Self::SecItem, b: &Self::SecItem) -> bool {
+        a.lo_hi == b.lo_hi
+            && a.lo_lo == b.lo_lo
+            && a.hi_hi == b.hi_hi
+            && a.hi_lo == b.hi_lo
+            && a.pk == b.pk
+    }
+    #[inline]
+    fn emit_primary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_primary_row_key(code, scope, table, self.pk);
-        let secondary = Key256([self.lo, self.hi]);
+        let key = encode_primary_row_key_with_prefix(prefix, self.pk);
         let mut val = [0u8; 40];
         val[..8].copy_from_slice(&self.payer.to_le_bytes());
-        val[8..40].copy_from_slice(&secondary.to_le_bytes());
+        val[8..24].copy_from_slice(&self.lo.to_le_bytes());
+        val[24..40].copy_from_slice(&self.hi.to_le_bytes());
         bulk.append_sorted(Self::PRIMARY_SLOT, &key, &val)
     }
     #[inline]
-    fn emit_secondary(
+    fn emit_secondary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let secondary = Key256([self.lo, self.hi]);
-        let key = encode_idx256_secondary_key(code, scope, table, secondary, self.pk);
+        let mut key = [0u8; 64];
+        key[..24].copy_from_slice(prefix);
+        key[24..40].copy_from_slice(&self.lo.to_be_bytes());
+        key[40..56].copy_from_slice(&self.hi.to_be_bytes());
+        key[56..64].copy_from_slice(&self.pk.to_be_bytes());
+        bulk.append_sorted(Self::SECONDARY_SLOT, &key, &[])
+    }
+    #[inline]
+    fn emit_sec_item_with_prefix(
+        item: &Self::SecItem,
+        prefix: &[u8; 24],
+        bulk: &mut dyn BulkLoadWriter,
+    ) -> Result<(), StateError> {
+        let mut key = [0u8; 64];
+        key[..24].copy_from_slice(prefix);
+        key[24..32].copy_from_slice(&item.lo_hi.to_be_bytes());
+        key[32..40].copy_from_slice(&item.lo_lo.to_be_bytes());
+        key[40..48].copy_from_slice(&item.hi_hi.to_be_bytes());
+        key[48..56].copy_from_slice(&item.hi_lo.to_be_bytes());
+        key[56..64].copy_from_slice(&item.pk.to_be_bytes());
         bulk.append_sorted(Self::SECONDARY_SLOT, &key, &[])
     }
     fn push_primary_to_sorter(
@@ -2109,6 +2287,13 @@ impl CompactIndexEntry for Idx256Entry {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct SecDoubleItem {
+    sortable: u64,
+    pk: u64,
+    bits: u64,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct IdxDoubleEntry {
     pub(crate) tid: u32,
     pub(crate) pk: u64,
@@ -2136,6 +2321,8 @@ impl CompactIndexEntry for IdxDoubleEntry {
     const PRIMARY_SLOT: StorageSlot = StorageSlot::IndexDouble;
     const SECONDARY_SLOT: StorageSlot = StorageSlot::IndexDoubleBySecondary;
     const WIRE_BYTES: usize = 32;
+    const NEEDS_STABLE_SECONDARY_DEDUP: bool = true;
+    type SecItem = SecDoubleItem;
 
     #[inline]
     fn write_wire(&self, out: &mut [u8]) {
@@ -2175,30 +2362,60 @@ impl CompactIndexEntry for IdxDoubleEntry {
         self.sortable == other.sortable
     }
     #[inline]
-    fn emit_primary(
+    fn to_sec_item(&self) -> Self::SecItem {
+        SecDoubleItem {
+            sortable: self.sortable,
+            pk: self.pk,
+            bits: self.bits,
+        }
+    }
+    #[inline]
+    fn sec_item_top_byte(item: &Self::SecItem) -> u8 {
+        (item.sortable >> 56) as u8
+    }
+    #[inline]
+    fn cmp_sec_item(a: &Self::SecItem, b: &Self::SecItem) -> Ordering {
+        a.sortable.cmp(&b.sortable).then_with(|| a.pk.cmp(&b.pk))
+    }
+    #[inline]
+    fn eq_sec_item_key(a: &Self::SecItem, b: &Self::SecItem) -> bool {
+        a.sortable == b.sortable && a.pk == b.pk
+    }
+    #[inline]
+    fn emit_primary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_primary_row_key(code, scope, table, self.pk);
+        let key = encode_primary_row_key_with_prefix(prefix, self.pk);
         let mut val = [0u8; 16];
         val[..8].copy_from_slice(&self.payer.to_le_bytes());
         val[8..16].copy_from_slice(&self.bits.to_le_bytes());
         bulk.append_sorted(Self::PRIMARY_SLOT, &key, &val)
     }
     #[inline]
-    fn emit_secondary(
+    fn emit_secondary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let sec_key = Float64Key::from_bits(self.bits)?;
-        let key = encode_idx_double_secondary_key(code, scope, table, sec_key, self.pk);
+        let mut key = [0u8; 40];
+        key[..24].copy_from_slice(prefix);
+        key[24..32].copy_from_slice(&self.sortable.to_be_bytes());
+        key[32..40].copy_from_slice(&self.pk.to_be_bytes());
         bulk.append_sorted(Self::SECONDARY_SLOT, &key, &self.bits.to_le_bytes())
+    }
+    #[inline]
+    fn emit_sec_item_with_prefix(
+        item: &Self::SecItem,
+        prefix: &[u8; 24],
+        bulk: &mut dyn BulkLoadWriter,
+    ) -> Result<(), StateError> {
+        let mut key = [0u8; 40];
+        key[..24].copy_from_slice(prefix);
+        key[24..32].copy_from_slice(&item.sortable.to_be_bytes());
+        key[32..40].copy_from_slice(&item.pk.to_be_bytes());
+        bulk.append_sorted(Self::SECONDARY_SLOT, &key, &item.bits.to_le_bytes())
     }
     fn push_primary_to_sorter(
         &self,
@@ -2224,6 +2441,13 @@ impl CompactIndexEntry for IdxDoubleEntry {
         let key = encode_idx_double_secondary_key(code, scope, table, sec_key, self.pk);
         sorter.push(&key, &self.bits.to_le_bytes())
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SecLongDoubleItem {
+    sortable: [u8; 16],
+    pk: u64,
+    bits: [u8; 16],
 }
 
 #[derive(Clone, Copy)]
@@ -2253,6 +2477,8 @@ impl CompactIndexEntry for IdxLongDoubleEntry {
     const PRIMARY_SLOT: StorageSlot = StorageSlot::IndexLongDouble;
     const SECONDARY_SLOT: StorageSlot = StorageSlot::IndexLongDoubleBySecondary;
     const WIRE_BYTES: usize = 48;
+    const NEEDS_STABLE_SECONDARY_DEDUP: bool = true;
+    type SecItem = SecLongDoubleItem;
 
     #[inline]
     fn write_wire(&self, out: &mut [u8]) {
@@ -2292,30 +2518,60 @@ impl CompactIndexEntry for IdxLongDoubleEntry {
         self.sortable == other.sortable
     }
     #[inline]
-    fn emit_primary(
+    fn to_sec_item(&self) -> Self::SecItem {
+        SecLongDoubleItem {
+            sortable: self.sortable,
+            pk: self.pk,
+            bits: self.bits,
+        }
+    }
+    #[inline]
+    fn sec_item_top_byte(item: &Self::SecItem) -> u8 {
+        item.sortable[0]
+    }
+    #[inline]
+    fn cmp_sec_item(a: &Self::SecItem, b: &Self::SecItem) -> Ordering {
+        a.sortable.cmp(&b.sortable).then_with(|| a.pk.cmp(&b.pk))
+    }
+    #[inline]
+    fn eq_sec_item_key(a: &Self::SecItem, b: &Self::SecItem) -> bool {
+        a.sortable == b.sortable && a.pk == b.pk
+    }
+    #[inline]
+    fn emit_primary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let key = encode_primary_row_key(code, scope, table, self.pk);
+        let key = encode_primary_row_key_with_prefix(prefix, self.pk);
         let mut val = [0u8; 24];
         val[..8].copy_from_slice(&self.payer.to_le_bytes());
         val[8..24].copy_from_slice(&self.bits);
         bulk.append_sorted(Self::PRIMARY_SLOT, &key, &val)
     }
     #[inline]
-    fn emit_secondary(
+    fn emit_secondary_with_prefix(
         &self,
-        code: u64,
-        scope: u64,
-        table: u64,
+        prefix: &[u8; 24],
         bulk: &mut dyn BulkLoadWriter,
     ) -> Result<(), StateError> {
-        let sec_key = Float128Key::from_bytes(self.bits)?;
-        let key = encode_idx_long_double_secondary_key(code, scope, table, sec_key, self.pk);
+        let mut key = [0u8; 48];
+        key[..24].copy_from_slice(prefix);
+        key[24..40].copy_from_slice(&self.sortable);
+        key[40..48].copy_from_slice(&self.pk.to_be_bytes());
         bulk.append_sorted(Self::SECONDARY_SLOT, &key, &self.bits)
+    }
+    #[inline]
+    fn emit_sec_item_with_prefix(
+        item: &Self::SecItem,
+        prefix: &[u8; 24],
+        bulk: &mut dyn BulkLoadWriter,
+    ) -> Result<(), StateError> {
+        let mut key = [0u8; 48];
+        key[..24].copy_from_slice(prefix);
+        key[24..40].copy_from_slice(&item.sortable);
+        key[40..48].copy_from_slice(&item.pk.to_be_bytes());
+        bulk.append_sorted(Self::SECONDARY_SLOT, &key, &item.bits)
     }
     fn push_primary_to_sorter(
         &self,
@@ -2355,14 +2611,16 @@ struct IdxChunkDesc {
 
 enum PrimaryPlan {
     Chunks(Vec<IdxChunkDesc>),
-    Indices(Vec<u32>),
+    Indices {
+        order: Vec<u32>,
+        chunks: Vec<IdxChunkDesc>,
+    },
 }
 
 enum PreparedIdxBucket<E> {
     InRam {
         entries: Vec<E>,
         primary: PrimaryPlan,
-        secondary: Vec<u32>,
         path: Option<PathBuf>,
     },
     Skewed {
@@ -2657,14 +2915,12 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
                 Ok(PreparedIdxBucket::InRam {
                     entries,
                     primary,
-                    secondary,
                     path,
                 }) => {
                     let res = emit_prepared_idx_in_ram(
                         PreparedIdxBucket::InRam {
                             entries,
                             primary,
-                            secondary,
                             path,
                         },
                         table_id_map,
@@ -2810,7 +3066,11 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
     tid_ranks: &[u32],
     path: Option<PathBuf>,
 ) -> PreparedIdxBucket<E> {
-    // 1. Primary plan: zero-row-sort chunk fast path when all chunks are strictly ascending & disjoint.
+    // Primary plan: zero-row-sort chunk fast path when all chunks are strictly ascending & disjoint.
+    // Secondary sorting is intentionally deferred to `emit_prepared_idx_in_ram` AFTER Primary is
+    // emitted, where each `tid_rank` group is sorted in-place (small) or via L3-resident 256-way
+    // MSB parallel radix sort (large, e.g. Vaulta's 166M-row `index256_object` tables) with zero
+    // indirect `Vec<u32>` DRAM thrashing!
     let all_asc = chunks.iter().all(|c| c.is_strictly_asc);
     let primary = if all_asc && !chunks.is_empty() {
         let mut sorted_chunks = chunks;
@@ -2834,7 +3094,10 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
                     .then_with(|| a.pk().cmp(&b.pk()))
                     .then_with(|| ib.cmp(&ia))
             });
-            PrimaryPlan::Indices(order)
+            PrimaryPlan::Indices {
+                order,
+                chunks: sorted_chunks,
+            }
         }
     } else {
         let mut order: Vec<u32> = (0..entries.len() as u32).collect();
@@ -2846,25 +3109,12 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
                 .then_with(|| a.pk().cmp(&b.pk()))
                 .then_with(|| ib.cmp(&ia))
         });
-        PrimaryPlan::Indices(order)
+        PrimaryPlan::Indices { order, chunks }
     };
-
-    // 2. Secondary plan: parallel sort permutation of the EXACT SAME `entries` vec!
-    let mut secondary: Vec<u32> = (0..entries.len() as u32).collect();
-    parallel_sort_by(&mut secondary, |&ia, &ib| {
-        let a = &entries[ia as usize];
-        let b = &entries[ib as usize];
-        tid_ranks[a.tid() as usize]
-            .cmp(&tid_ranks[b.tid() as usize])
-            .then_with(|| a.cmp_secondary(b))
-            .then_with(|| a.pk().cmp(&b.pk()))
-            .then_with(|| ib.cmp(&ia))
-    });
 
     PreparedIdxBucket::InRam {
         entries,
         primary,
-        secondary,
         path,
     }
 }
@@ -2878,29 +3128,39 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
     on_row: &mut F,
 ) -> Result<(), StateError> {
     let PreparedIdxBucket::InRam {
-        entries,
+        mut entries,
         primary,
-        secondary,
         path,
     } = prepared
     else {
         unreachable!("emit_prepared_idx_in_ram called on Skewed bucket");
     };
 
-    // Emit Primary slot strictly ascending.
-    match primary {
+    // Step A: Emit Primary slot strictly ascending (zero sort when chunks are ascending & disjoint;
+    // hoist the 24-byte `(code, scope, table)` prefix ONCE per chunk!).
+    let mut chunks = match primary {
         PrimaryPlan::Chunks(chunks) => {
-            for c in chunks {
-                for e in &entries[c.start_idx..c.start_idx + c.row_count] {
-                    let (code, scope, table) = table_id_map[e.tid() as usize];
-                    e.emit_primary(code, scope, table, bulk)?;
+            for c in &chunks {
+                if c.row_count == 0 {
+                    continue;
+                }
+                let slice = &entries[c.start_idx..c.start_idx + c.row_count];
+                let (code, scope, table) = table_id_map[slice[0].tid() as usize];
+                let prefix = encode_table_key(code, scope, table);
+                for e in slice {
+                    e.emit_primary_with_prefix(&prefix, bulk)?;
                     *merged += 1;
-                    on_row(*merged);
+                    if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                        on_row(*merged);
+                    }
                 }
             }
+            chunks
         }
-        PrimaryPlan::Indices(order) => {
+        PrimaryPlan::Indices { order, chunks } => {
             let mut prev: Option<(u32, u64)> = None;
+            let mut cur_tid = u32::MAX;
+            let mut prefix = [0u8; 24];
             for idx in order {
                 let e = &entries[idx as usize];
                 let r = tid_ranks[e.tid() as usize];
@@ -2908,32 +3168,302 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
                     continue;
                 }
                 prev = Some((r, e.pk()));
-                let (code, scope, table) = table_id_map[e.tid() as usize];
-                e.emit_primary(code, scope, table, bulk)?;
+                let tid = e.tid();
+                if tid != cur_tid {
+                    let (code, scope, table) = table_id_map[tid as usize];
+                    prefix = encode_table_key(code, scope, table);
+                    cur_tid = tid;
+                }
+                e.emit_primary_with_prefix(&prefix, bulk)?;
                 *merged += 1;
-                on_row(*merged);
+                if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                    on_row(*merged);
+                }
             }
+            chunks
         }
-    }
+    };
 
-    // Emit Secondary slot strictly ascending (exact last-write-wins dedup on `(tid_rank, sec, pk)`).
-    let mut prev_sec: Option<(u32, usize)> = None;
-    for idx in secondary {
-        let e = &entries[idx as usize];
-        let r = tid_ranks[e.tid() as usize];
-        if let Some((pr, prev_idx)) = prev_sec {
-            let pe = &entries[prev_idx];
-            if pr == r && pe.pk() == e.pk() && pe.eq_secondary(e) {
-                continue;
-            }
+    // Step B & C: Emit Secondary slot per `tid_rank` group in strictly ascending `tid_rank` order.
+    // Every chunk in `chunks` belongs to exactly one `tid_rank`, and ordering chunks by
+    // `(tid_rank, start_idx)` preserves exact arrival order across multi-chunk / duplicate-triple
+    // tables in <1ms without any `Vec<u32>` indirection or `tid_ranks` lookup during sorting!
+    chunks.sort_unstable_by(|a, b| {
+        a.tid_rank
+            .cmp(&b.tid_rank)
+            .then_with(|| a.start_idx.cmp(&b.start_idx))
+    });
+
+    let mut sec_emitted = 0u64;
+    let mut g_start = 0usize;
+    while g_start < chunks.len() {
+        let rank = chunks[g_start].tid_rank;
+        let mut g_end = g_start + 1;
+        let mut group_rows = chunks[g_start].row_count;
+        while g_end < chunks.len() && chunks[g_end].tid_rank == rank {
+            group_rows = group_rows.saturating_add(chunks[g_end].row_count);
+            g_end += 1;
         }
-        prev_sec = Some((r, idx as usize));
-        let (code, scope, table) = table_id_map[e.tid() as usize];
-        e.emit_secondary(code, scope, table, bulk)?;
+        let group = &chunks[g_start..g_end];
+        g_start = g_end;
+
+        if group_rows == 0 {
+            continue;
+        }
+        let first_tid = entries[group[0].start_idx].tid();
+        let (code, scope, table) = table_id_map[first_tid as usize];
+        let prefix = encode_table_key(code, scope, table);
+
+        if group_rows < IDX_RADIX_SORT_MIN_ROWS {
+            if group.len() == 1 {
+                // Single-chunk small/medium table: sort directly IN-PLACE in L2/L3 cache with
+                // ZERO extra allocation!
+                let c = group[0];
+                let slice = &mut entries[c.start_idx..c.start_idx + c.row_count];
+                if E::NEEDS_STABLE_SECONDARY_DEDUP {
+                    slice.sort_by(|a, b| a.cmp_secondary(b).then_with(|| a.pk().cmp(&b.pk())));
+                } else {
+                    slice.sort_unstable_by(|a, b| {
+                        a.cmp_secondary(b).then_with(|| a.pk().cmp(&b.pk()))
+                    });
+                }
+                let len = slice.len();
+                for i in 0..len {
+                    // Keep the LAST entry of any equal `(sec, pk)` run (exact last-write-wins).
+                    if i + 1 < len
+                        && slice[i].pk() == slice[i + 1].pk()
+                        && slice[i].eq_secondary(&slice[i + 1])
+                    {
+                        continue;
+                    }
+                    slice[i].emit_secondary_with_prefix(&prefix, bulk)?;
+                    sec_emitted += 1;
+                    if (sec_emitted & PROGRESS_BATCH_MASK) == 0 {
+                        on_row(*merged);
+                    }
+                }
+            } else {
+                // Multi-chunk small/medium table: gather compact `SecItem`s, sort in-place, emit.
+                let mut items: Vec<E::SecItem> = Vec::with_capacity(group_rows);
+                for c in group {
+                    for e in &entries[c.start_idx..c.start_idx + c.row_count] {
+                        items.push(e.to_sec_item());
+                    }
+                }
+                if E::NEEDS_STABLE_SECONDARY_DEDUP {
+                    items.sort_by(E::cmp_sec_item);
+                } else {
+                    items.sort_unstable_by(E::cmp_sec_item);
+                }
+                emit_sorted_sec_items::<E, _>(
+                    &items,
+                    &prefix,
+                    bulk,
+                    *merged,
+                    &mut sec_emitted,
+                    on_row,
+                )?;
+            }
+        } else {
+            // Large table (>= 65,536 rows, e.g. Vaulta's two 166M-row `index256_object` tables!):
+            // 256-way MSB radix partition into compact `E::SecItem` buckets (~25 MiB each = 100%
+            // L3-resident!), sort all 256 buckets in parallel across CPU cores, and stream
+            // buckets `0..256` sequentially straight into `MDBX_APPEND`!
+            emit_large_tid_secondary_radix::<E, _>(
+                &entries,
+                group,
+                group_rows,
+                &prefix,
+                bulk,
+                *merged,
+                &mut sec_emitted,
+                on_row,
+            )?;
+        }
     }
 
     if let Some(p) = path {
         let _ = fs::remove_file(p);
+    }
+    Ok(())
+}
+
+#[inline]
+fn emit_sorted_sec_items<E: CompactIndexEntry, F: FnMut(u64)>(
+    items: &[E::SecItem],
+    prefix: &[u8; 24],
+    bulk: &mut dyn BulkLoadWriter,
+    merged: u64,
+    sec_emitted: &mut u64,
+    on_row: &mut F,
+) -> Result<(), StateError> {
+    let len = items.len();
+    for i in 0..len {
+        if i + 1 < len && E::eq_sec_item_key(&items[i], &items[i + 1]) {
+            continue;
+        }
+        E::emit_sec_item_with_prefix(&items[i], prefix, bulk)?;
+        *sec_emitted += 1;
+        if (*sec_emitted & PROGRESS_BATCH_MASK) == 0 {
+            on_row(merged);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_large_tid_secondary_radix<E: CompactIndexEntry, F: FnMut(u64)>(
+    entries: &[E],
+    group: &[IdxChunkDesc],
+    group_rows: usize,
+    prefix: &[u8; 24],
+    bulk: &mut dyn BulkLoadWriter,
+    merged: u64,
+    sec_emitted: &mut u64,
+    on_row: &mut F,
+) -> Result<(), StateError> {
+    let num_threads = thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, MAX_RADIX_SORT_THREADS);
+
+    // Pass 1: 256-bin histogram of `sec_top_byte` (parallelized when `group_rows >= 1_000_000`).
+    let mut counts = [0usize; 256];
+    if group_rows >= 1_000_000 && num_threads > 1 {
+        if group.len() == 1 {
+            let slice = &entries[group[0].start_idx..group[0].start_idx + group[0].row_count];
+            let chunk_size = slice.len().div_ceil(num_threads).max(1);
+            let partials: Vec<[usize; 256]> = thread::scope(|s| {
+                let handles: Vec<_> = slice
+                    .chunks(chunk_size)
+                    .map(|sub| {
+                        s.spawn(move || {
+                            let mut local = [0usize; 256];
+                            for e in sub {
+                                local[e.sec_top_byte() as usize] += 1;
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("radix count worker panicked"))
+                    .collect()
+            });
+            for local in partials {
+                for b in 0..256 {
+                    counts[b] += local[b];
+                }
+            }
+        } else {
+            let chunk_step = group.len().div_ceil(num_threads).max(1);
+            let partials: Vec<[usize; 256]> = thread::scope(|s| {
+                let handles: Vec<_> = group
+                    .chunks(chunk_step)
+                    .map(|sub_chunks| {
+                        s.spawn(move || {
+                            let mut local = [0usize; 256];
+                            for c in sub_chunks {
+                                for e in &entries[c.start_idx..c.start_idx + c.row_count] {
+                                    local[e.sec_top_byte() as usize] += 1;
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("radix count worker panicked"))
+                    .collect()
+            });
+            for local in partials {
+                for b in 0..256 {
+                    counts[b] += local[b];
+                }
+            }
+        }
+    } else {
+        for c in group {
+            for e in &entries[c.start_idx..c.start_idx + c.row_count] {
+                counts[e.sec_top_byte() as usize] += 1;
+            }
+        }
+    }
+
+    // Pass 2: Sequential scatter in exact arrival order into 256 exact-capacity compact `SecItem`
+    // buckets (256 write cursors = 16 KiB frontier = L1-cache-resident; preserves arrival order
+    // for exact last-write-wins stability).
+    let mut buckets: Vec<Vec<E::SecItem>> = counts.iter().map(|&n| Vec::with_capacity(n)).collect();
+    for c in group {
+        for e in &entries[c.start_idx..c.start_idx + c.row_count] {
+            let item = e.to_sec_item();
+            let b = E::sec_item_top_byte(&item) as usize;
+            buckets[b].push(item);
+        }
+    }
+
+    // Pass 3: Sort all 256 buckets in parallel across CPU cores!
+    // Any single bucket >= 2M items (extreme top-byte skew) uses multi-core `parallel_sort_by`
+    // directly when `!NEEDS_STABLE_SECONDARY_DEDUP`, while all normal buckets are scheduled
+    // largest-first (LPT) across worker threads in `std::thread::scope`.
+    let mut sorted_slots: Vec<Option<Vec<E::SecItem>>> = (0..256).map(|_| None).collect();
+    let mut work: Vec<(usize, Vec<E::SecItem>)> = Vec::with_capacity(256);
+    for (b, mut bucket) in buckets.into_iter().enumerate() {
+        if bucket.is_empty() {
+            continue;
+        }
+        if bucket.len() >= 2_000_000 && !E::NEEDS_STABLE_SECONDARY_DEDUP {
+            parallel_sort_by(&mut bucket, E::cmp_sec_item);
+            sorted_slots[b] = Some(bucket);
+        } else {
+            work.push((b, bucket));
+        }
+    }
+
+    if !work.is_empty() {
+        if num_threads <= 1 || work.len() == 1 {
+            for (b, mut bucket) in work {
+                if E::NEEDS_STABLE_SECONDARY_DEDUP {
+                    bucket.sort_by(E::cmp_sec_item);
+                } else {
+                    bucket.sort_unstable_by(E::cmp_sec_item);
+                }
+                sorted_slots[b] = Some(bucket);
+            }
+        } else {
+            // Sort ascending by len so `.pop()` dispatches the LARGEST buckets first (LPT).
+            work.sort_unstable_by_key(|(_, v)| v.len());
+            let worker_count = num_threads.min(work.len());
+            let queue = Mutex::new(work);
+            let done = Mutex::new(sorted_slots);
+            thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| {
+                        loop {
+                            let next = queue.lock().expect("radix work queue poisoned").pop();
+                            let Some((b, mut bucket)) = next else {
+                                break;
+                            };
+                            if E::NEEDS_STABLE_SECONDARY_DEDUP {
+                                bucket.sort_by(E::cmp_sec_item);
+                            } else {
+                                bucket.sort_unstable_by(E::cmp_sec_item);
+                            }
+                            done.lock().expect("radix done slots poisoned")[b] = Some(bucket);
+                        }
+                    });
+                }
+            });
+            sorted_slots = done.into_inner().expect("radix done slots poisoned");
+        }
+    }
+
+    // Pass 4: Emit buckets `0..256` sequentially straight into `MDBX_APPEND`, freeing each
+    // bucket immediately after emitting!
+    for bucket in sorted_slots.into_iter().flatten() {
+        emit_sorted_sec_items::<E, _>(&bucket, prefix, bulk, merged, sec_emitted, on_row)?;
     }
     Ok(())
 }
@@ -3150,6 +3680,7 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         let row_count = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes")) as usize;
         giant_tid = Some(tid);
         let (code, scope, table) = table_id_map[tid as usize];
+        let prefix = encode_table_key(code, scope, table);
         raw_buf.resize(row_count * E::WIRE_BYTES, 0);
         reader.read_exact(&mut raw_buf).map_err(|e| {
             StateError::Snapshot(format!("read giant tid idx '{}': {e}", sub_path.display()))
@@ -3162,9 +3693,11 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
                 entry.push_primary_to_sorter(code, scope, table, ps)?;
             } else {
                 // Fast path: primary keys are ALREADY strictly ascending -> stream straight to MDBX_APPEND!
-                entry.emit_primary(code, scope, table, bulk)?;
+                entry.emit_primary_with_prefix(&prefix, bulk)?;
                 *merged += 1;
-                on_row(*merged);
+                if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                    on_row(*merged);
+                }
             }
             let sb = ((entry.sec_top_byte() as usize) * SEC_RADIX_SUBBUCKETS) / 256;
             sec_stage[sb].extend_from_slice(slice);
@@ -3189,7 +3722,9 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         ps.drain_into(|k, v| {
             bulk.append_sorted(E::PRIMARY_SLOT, k, v)?;
             *merged += 1;
-            on_row(*merged);
+            if (*merged & PROGRESS_BATCH_MASK) == 0 {
+                on_row(*merged);
+            }
             Ok(())
         })?;
     }
@@ -3198,6 +3733,7 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         return Ok(());
     };
     let (code, scope, table) = table_id_map[tid as usize];
+    let prefix = encode_table_key(code, scope, table);
 
     // Flush remaining staged bytes and close all secondary sub-bucket writers.
     let mut sub_jobs: Vec<(PathBuf, u64)> = Vec::new();
@@ -3221,20 +3757,14 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         }
     }
 
-    // Pipelined drain of the 64 secondary sub-buckets in ascending `sec_top_byte` order!
-    enum PreparedSecSub<E> {
-        InRam {
-            entries: Vec<E>,
-            order: Vec<u32>,
-            path: PathBuf,
-        },
-        Skewed {
-            path: PathBuf,
-            count: u64,
-        },
+    // Pipelined drain of the 64 secondary sub-buckets in ascending `sec_top_byte` order using
+    // compact `E::SecItem`s sorted directly IN-PLACE (zero `Vec<u32>` indirection!).
+    enum PreparedSecSub<S> {
+        InRam { items: Vec<S>, path: PathBuf },
+        Skewed { path: PathBuf, count: u64 },
     }
 
-    let (tx, rx) = mpsc::sync_channel::<Result<PreparedSecSub<E>, StateError>>(1);
+    let (tx, rx) = mpsc::sync_channel::<Result<PreparedSecSub<E::SecItem>, StateError>>(1);
     let prep_handle = thread::Builder::new()
         .name("antelope-sec-sub-prep".to_owned())
         .spawn(move || {
@@ -3242,7 +3772,7 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
                 let res = if count as usize > max_in_ram_rows {
                     Ok(PreparedSecSub::Skewed { path, count })
                 } else {
-                    (|| -> Result<PreparedSecSub<E>, StateError> {
+                    (|| -> Result<PreparedSecSub<E::SecItem>, StateError> {
                         let mut r = open_zstd_bucket_reader(&path)?;
                         let total_bytes = (count as usize) * E::WIRE_BYTES;
                         let mut buf = vec![0u8; total_bytes];
@@ -3253,25 +3783,20 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
                             ))
                         })?;
                         drop(r);
-                        let mut entries = Vec::with_capacity(count as usize);
+                        let mut items = Vec::with_capacity(count as usize);
                         for i in 0..count as usize {
                             let off = i * E::WIRE_BYTES;
-                            entries.push(E::read_wire(tid, &buf[off..off + E::WIRE_BYTES]));
+                            items.push(
+                                E::read_wire(tid, &buf[off..off + E::WIRE_BYTES]).to_sec_item(),
+                            );
                         }
                         drop(buf);
-                        let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-                        parallel_sort_by(&mut order, |&ia, &ib| {
-                            let a = &entries[ia as usize];
-                            let b = &entries[ib as usize];
-                            a.cmp_secondary(b)
-                                .then_with(|| a.pk().cmp(&b.pk()))
-                                .then_with(|| ib.cmp(&ia))
-                        });
-                        Ok(PreparedSecSub::InRam {
-                            entries,
-                            order,
-                            path,
-                        })
+                        if E::NEEDS_STABLE_SECONDARY_DEDUP {
+                            items.sort_by(E::cmp_sec_item);
+                        } else {
+                            parallel_sort_by(&mut items, E::cmp_sec_item);
+                        }
+                        Ok(PreparedSecSub::InRam { items, path })
                     })()
                 };
                 if tx.send(res).is_err() {
@@ -3282,27 +3807,19 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         .map_err(|e| StateError::Snapshot(format!("spawn sec sub-bucket prep thread: {e}")))?;
 
     let mut drain_err: Option<StateError> = None;
+    let mut sec_emitted = 0u64;
     for item in rx {
         match item {
-            Ok(PreparedSecSub::InRam {
-                entries,
-                order,
-                path,
-            }) => {
-                let mut prev_idx: Option<usize> = None;
-                for idx in order {
-                    let e = &entries[idx as usize];
-                    if let Some(p) = prev_idx {
-                        let pe = &entries[p];
-                        if pe.pk() == e.pk() && pe.eq_secondary(e) {
-                            continue;
-                        }
-                    }
-                    prev_idx = Some(idx as usize);
-                    if let Err(err) = e.emit_secondary(code, scope, table, bulk) {
-                        drain_err = Some(err);
-                        break;
-                    }
+            Ok(PreparedSecSub::InRam { items, path }) => {
+                if let Err(err) = emit_sorted_sec_items::<E, _>(
+                    &items,
+                    &prefix,
+                    bulk,
+                    *merged,
+                    &mut sec_emitted,
+                    on_row,
+                ) {
+                    drain_err = Some(err);
                 }
                 let _ = fs::remove_file(path);
                 if drain_err.is_some() {
@@ -3465,6 +3982,295 @@ mod tests {
         assert!(
             remaining.is_empty(),
             "temp dir leaked after early SlotSorter drop: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn index_bucketer_256_way_msb_radix_secondary_sort_handles_duplicates_and_matches_mem() {
+        use crate::DurabilityMode;
+        use crate::backend::{FinalizedBackend, MemBackend, StorageWriteOp};
+        use crate::mdbx_backend::MdbxBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mdbx_dir = tmp.path().join("mdbx_radix");
+        let sort_tmp = tmp.path().join("sort_tmp");
+        let mdbx = MdbxBackend::open_or_create(&mdbx_dir, DurabilityMode::NoMetaSync).unwrap();
+        let mem = MemBackend::new();
+
+        // 3 tables: tid 0 (out-of-order natural key), tid 1 (giant > 65,536 rows -> 256-way MSB
+        // radix sort!), tid 2 (small single-chunk table -> in-place L2/L3 sort).
+        let table_id_map: Vec<(u64, u64, u64)> = vec![
+            (300, 10, 1), // rank 2
+            (100, 20, 2), // rank 0 (giant table!)
+            (200, 30, 3), // rank 1 (small table)
+        ];
+        let (tid_ranks_vec, num_ranks) = compute_tid_ranks(&table_id_map);
+        let tid_ranks = Arc::new(tid_ranks_vec);
+
+        // --- Part 1: Index256 (70,000 rows in giant tid 1 split across 2 chunks + duplicates!) ---
+        let mut idx256_bucketer = IndexBucketer::<Idx256Entry>::new(
+            Arc::clone(&tid_ranks),
+            num_ranks,
+            512 * 1024 * 1024, // stays in RAM -> exercises 256-way MSB radix secondary path!
+            sort_tmp.clone(),
+        );
+        let mut mem_ops: Vec<StorageWriteOp> = Vec::new();
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+
+        let push_256 = |bucketer: &mut IndexBucketer<Idx256Entry>,
+                        ops: &mut Vec<StorageWriteOp>,
+                        tid: u32,
+                        pk: u64,
+                        payer: u64,
+                        lo: u128,
+                        hi: u128| {
+            let entry = Idx256Entry {
+                tid,
+                pk,
+                payer,
+                lo,
+                hi,
+            };
+            bucketer.push_entry(entry).unwrap();
+            let (code, scope, table) = table_id_map[tid as usize];
+            let pkey = encode_primary_row_key(code, scope, table, pk).to_vec();
+            let mut pval = [0u8; 40];
+            pval[..8].copy_from_slice(&payer.to_le_bytes());
+            pval[8..24].copy_from_slice(&lo.to_le_bytes());
+            pval[24..40].copy_from_slice(&hi.to_le_bytes());
+            ops.push(StorageWriteOp::Put {
+                slot: StorageSlot::Index256,
+                key: pkey,
+                value: pval.to_vec(),
+            });
+            let skey =
+                encode_idx256_secondary_key(code, scope, table, Key256([lo, hi]), pk).to_vec();
+            ops.push(StorageWriteOp::Put {
+                slot: StorageSlot::Index256BySecondary,
+                key: skey,
+                value: Vec::new(),
+            });
+        };
+
+        // Giant tid 1: Chunk A (35,000 rows, ascending pk 0..35,000, covering all 256 top bytes).
+        idx256_bucketer.begin_chunk(1);
+        for i in 0..35_000u64 {
+            let top = (i % 256) as u128;
+            let lo = (top << 120) | (u128::from(next_u64(&mut rng)) << 56) | u128::from(i);
+            let hi = (u128::from(next_u64(&mut rng)) << 64) | u128::from(next_u64(&mut rng));
+            push_256(&mut idx256_bucketer, &mut mem_ops, 1, i, 1000 + i, lo, hi);
+        }
+        idx256_bucketer.end_chunk().unwrap();
+
+        // Interleaved small tid 2 (single chunk, 200 rows with unsorted secondary keys).
+        idx256_bucketer.begin_chunk(2);
+        for i in 0..200u64 {
+            let lo = u128::from(next_u64(&mut rng));
+            let hi = u128::from(next_u64(&mut rng));
+            push_256(
+                &mut idx256_bucketer,
+                &mut mem_ops,
+                2,
+                i * 3,
+                2000 + i,
+                lo,
+                hi,
+            );
+        }
+        idx256_bucketer.end_chunk().unwrap();
+
+        // Giant tid 1: Chunk B (35,000 rows, ascending pk 35,000..70,000 + explicit duplicates
+        // overlapping Chunk A's pk=42 and identical secondary keys!).
+        idx256_bucketer.begin_chunk(1);
+        // Overlapping duplicate of pk=42 with a NEW payer to test last-write-wins!
+        push_256(
+            &mut idx256_bucketer,
+            &mut mem_ops,
+            1,
+            42,
+            999_999,
+            0xABu128 << 120,
+            0x1234,
+        );
+        // Exact duplicate `(sec, pk)` pushed twice in same chunk!
+        push_256(
+            &mut idx256_bucketer,
+            &mut mem_ops,
+            1,
+            42,
+            888_888,
+            0xABu128 << 120,
+            0x1234,
+        );
+        for i in 35_000..70_000u64 {
+            let top = (i % 256) as u128;
+            let lo = (top << 120) | (u128::from(next_u64(&mut rng)) << 56) | u128::from(i);
+            let hi = (u128::from(next_u64(&mut rng)) << 64) | u128::from(next_u64(&mut rng));
+            push_256(&mut idx256_bucketer, &mut mem_ops, 1, i, 3000 + i, lo, hi);
+        }
+        idx256_bucketer.end_chunk().unwrap();
+
+        // --- Part 2: IndexDouble (66,000 rows in tid 1 crossing 65,536 threshold, including
+        //     `-0.0` followed by `+0.0` and `+0.0` followed by `-0.0` at same `(sortable, pk)`
+        //     to prove exact stable last-write-wins raw float bit preservation!) ---
+        let mut idx_dbl_bucketer = IndexBucketer::<IdxDoubleEntry>::new(
+            Arc::clone(&tid_ranks),
+            num_ranks,
+            512 * 1024 * 1024,
+            sort_tmp,
+        );
+        let push_dbl = |bucketer: &mut IndexBucketer<IdxDoubleEntry>,
+                        ops: &mut Vec<StorageWriteOp>,
+                        tid: u32,
+                        pk: u64,
+                        payer: u64,
+                        bits: u64| {
+            let entry = IdxDoubleEntry::new(tid, pk, payer, bits).unwrap();
+            bucketer.push_entry(entry).unwrap();
+            let (code, scope, table) = table_id_map[tid as usize];
+            let pkey = encode_primary_row_key(code, scope, table, pk).to_vec();
+            let mut pval = [0u8; 16];
+            pval[..8].copy_from_slice(&payer.to_le_bytes());
+            pval[8..16].copy_from_slice(&bits.to_le_bytes());
+            ops.push(StorageWriteOp::Put {
+                slot: StorageSlot::IndexDouble,
+                key: pkey,
+                value: pval.to_vec(),
+            });
+            let skey = encode_idx_double_secondary_key(
+                code,
+                scope,
+                table,
+                Float64Key::from_bits(bits).unwrap(),
+                pk,
+            )
+            .to_vec();
+            ops.push(StorageWriteOp::Put {
+                slot: StorageSlot::IndexDoubleBySecondary,
+                key: skey,
+                value: bits.to_le_bytes().to_vec(),
+            });
+        };
+
+        idx_dbl_bucketer.begin_chunk(1);
+        // pk=1: `-0.0` first, then `+0.0` later -> `+0.0` MUST win!
+        push_dbl(
+            &mut idx_dbl_bucketer,
+            &mut mem_ops,
+            1,
+            1,
+            10,
+            Float64Key::NEG_ZERO_BITS,
+        );
+        push_dbl(
+            &mut idx_dbl_bucketer,
+            &mut mem_ops,
+            1,
+            1,
+            11,
+            Float64Key::POS_ZERO_BITS,
+        );
+        // pk=2: `+0.0` first, then `-0.0` later -> `-0.0` MUST win!
+        push_dbl(
+            &mut idx_dbl_bucketer,
+            &mut mem_ops,
+            1,
+            2,
+            20,
+            Float64Key::POS_ZERO_BITS,
+        );
+        push_dbl(
+            &mut idx_dbl_bucketer,
+            &mut mem_ops,
+            1,
+            2,
+            21,
+            Float64Key::NEG_ZERO_BITS,
+        );
+        for i in 3..66_003u64 {
+            let val = ((i as f64) - 33_000.0) * 0.125;
+            push_dbl(
+                &mut idx_dbl_bucketer,
+                &mut mem_ops,
+                1,
+                i,
+                500 + i,
+                val.to_bits(),
+            );
+        }
+        idx_dbl_bucketer.end_chunk().unwrap();
+
+        // Drain both bucketers through native MDBX_APPEND bulk loader!
+        assert!(idx256_bucketer.buckets.is_none());
+        assert!(idx_dbl_bucketer.buckets.is_none());
+        {
+            let mut bulk = mdbx.begin_bulk_load().unwrap();
+            idx256_bucketer
+                .drain_into(&table_id_map, &mut *bulk, |_| {})
+                .unwrap();
+            idx_dbl_bucketer
+                .drain_into(&table_id_map, &mut *bulk, |_| {})
+                .unwrap();
+            bulk.finish().unwrap();
+        }
+        mem.apply_batch(&mem_ops, None).unwrap();
+
+        // Assert exact bit-for-bit parity across all 4 slots!
+        for slot in [
+            StorageSlot::Index256,
+            StorageSlot::Index256BySecondary,
+            StorageSlot::IndexDouble,
+            StorageSlot::IndexDoubleBySecondary,
+        ] {
+            let mut mdbx_rows = Vec::new();
+            let mut mem_rows = Vec::new();
+            mdbx.for_each_in_slot(slot, &mut |k, v| {
+                mdbx_rows.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            mem.for_each_in_slot(slot, &mut |k, v| {
+                mem_rows.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                mdbx_rows.len(),
+                mem_rows.len(),
+                "row count mismatch in slot {slot:?}"
+            );
+            assert_eq!(mdbx_rows, mem_rows, "bit-for-bit mismatch in slot {slot:?}");
+        }
+
+        // Explicitly verify `-0.0` vs `+0.0` last-write-wins raw bits on pk=1 and pk=2!
+        let (code, scope, table) = table_id_map[1];
+        let k1 = encode_idx_double_secondary_key(
+            code,
+            scope,
+            table,
+            Float64Key::from_bits(Float64Key::POS_ZERO_BITS).unwrap(),
+            1,
+        );
+        let k2 = encode_idx_double_secondary_key(
+            code,
+            scope,
+            table,
+            Float64Key::from_bits(Float64Key::NEG_ZERO_BITS).unwrap(),
+            2,
+        );
+        assert_eq!(
+            mdbx.get(StorageSlot::IndexDoubleBySecondary, &k1).unwrap(),
+            Some(Float64Key::POS_ZERO_BITS.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            mdbx.get(StorageSlot::IndexDoubleBySecondary, &k2).unwrap(),
+            Some(Float64Key::NEG_ZERO_BITS.to_le_bytes().to_vec())
         );
     }
 }

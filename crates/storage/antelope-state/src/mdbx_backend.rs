@@ -176,18 +176,31 @@ mod ffi_bridge {
     /// Target dirty-page-list threshold during bulk snapshot load (`131_072` pages ≈ 512 MiB at 4 KiB).
     const BULK_TXN_DP_LIMIT: u64 = 131_072;
 
-    /// Progressive temporary MDBX growth step tiers during bulk snapshot load, avoiding 512 MiB
-    /// file bloat on small DBs/testnets while eliminating thousands of `mremap`/`mprotect` calls
-    /// on Vaulta-scale (~150+ GiB) imports.
+    /// Progressive temporary MDBX growth step tiers during bulk snapshot load, avoiding large
+    /// file bloat on small DBs/testnets while eliminating hundreds of `mremap`/`ftruncate` cycles
+    /// on Vaulta-scale (~90–150+ GiB) imports.
     const BULK_GROW_STAGE1_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
     const BULK_GROW_STAGE1_STEP_BYTES: u64 = 128 * 1024 * 1024;
     const BULK_GROW_STAGE2_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
     const BULK_GROW_STAGE2_STEP_BYTES: u64 = 512 * 1024 * 1024;
+    const BULK_GROW_STAGE3_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    #[cfg(target_pointer_width = "64")]
+    const BULK_GROW_STAGE3_STEP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    #[cfg(not(target_pointer_width = "64"))]
+    const BULK_GROW_STAGE3_STEP_BYTES: u64 = 512 * 1024 * 1024;
 
-    /// Chunked RW transaction commit threshold during bulk snapshot load (`128 MiB`).
+    /// Chunked RW transaction commit threshold for `NoWriteMap` bulk snapshot load (`128 MiB`).
     /// Keeps libmdbx's dirty-page-list compact and cache-hot while touching only ~5 rightmost
     /// branch pages per commit under `MDBX_APPEND`.
     const BULK_COMMIT_THRESHOLD_BYTES: usize = 128 * 1024 * 1024;
+
+    /// Chunked RW transaction commit threshold for exclusive bulk import (`4 GiB` on 64-bit Unix
+    /// `WriteMap` where dirty pages live directly in the mmap with zero heap `dpl`/`txn_dp_limit`
+    /// overhead — ~22 commits total for 90 GiB Vaulta instead of 444; `256 MiB` elsewhere).
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    const WRITEMAP_BULK_COMMIT_THRESHOLD_BYTES: usize = 4 * 1024 * 1024 * 1024;
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
+    const WRITEMAP_BULK_COMMIT_THRESHOLD_BYTES: usize = 256 * 1024 * 1024;
 
     use libmdbx::{
         Database as MdbxDatabase, DatabaseOptions, Error as MdbxError, RO, RW, Table, TableFlags,
@@ -561,6 +574,88 @@ mod ffi_bridge {
             }
         }
 
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn get_sync_bytes(&self) -> Result<u64, StateError> {
+            let mut val: u64 = 0;
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*` and `val` is valid writable memory.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_get_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_bytes as _,
+                    &mut val,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(val)
+            } else {
+                Err(map_mdbx_err(
+                    "env_get_option(sync_bytes)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn set_sync_bytes(&self, bytes: u64) -> Result<(), StateError> {
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*`.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_set_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_bytes as _,
+                    bytes,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(())
+            } else {
+                Err(map_mdbx_err(
+                    "env_set_option(sync_bytes)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn get_sync_period(&self) -> Result<u64, StateError> {
+            let mut val: u64 = 0;
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*` and `val` is valid writable memory.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_get_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_period as _,
+                    &mut val,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(val)
+            } else {
+                Err(map_mdbx_err(
+                    "env_get_option(sync_period)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn set_sync_period(&self, period: u64) -> Result<(), StateError> {
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*`.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_set_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_period as _,
+                    period,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(())
+            } else {
+                Err(map_mdbx_err(
+                    "env_set_option(sync_period)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
         /// Returns `(lower, current, upper, grow)` geometry bytes from `mdbx_env_info_ex`.
         pub(super) fn env_geo_bytes(&self) -> Result<(u64, u64, u64, u64), StateError> {
             // SAFETY: `MDBX_envinfo` is a plain C POD struct valid to zero-initialize; `self.db.ptr().0`
@@ -611,6 +706,8 @@ mod ffi_bridge {
             let env_guard = BulkEnvGuard::enter(self)?;
             Ok(MdbxBulkLoadWriter {
                 cursors: [None; NUM_STORAGE_SLOTS],
+                last_slot: usize::MAX,
+                last_cursor: std::ptr::null_mut(),
                 txn: None,
                 pending_bytes: 0,
                 total_appended_bytes: 0,
@@ -684,6 +781,10 @@ mod ffi_bridge {
         safe_nosync_enabled: bool,
         orig_dp_limit: u64,
         dp_limit_changed: bool,
+        orig_sync_bytes: u64,
+        sync_bytes_changed: bool,
+        orig_sync_period: u64,
+        sync_period_changed: bool,
         orig_grow: u64,
         active_grow: u64,
         upper: u64,
@@ -695,6 +796,8 @@ mod ffi_bridge {
         fn enter(owner: &'a MdbxEnvOwner) -> Result<Self, StateError> {
             let orig_flags = owner.env_flags()?;
             let orig_dp_limit = owner.get_txn_dp_limit()?;
+            let orig_sync_bytes = owner.get_sync_bytes()?;
+            let orig_sync_period = owner.get_sync_period()?;
             let (_lower, _current, upper, orig_grow) = owner.env_geo_bytes()?;
 
             let mut guard = Self {
@@ -703,6 +806,10 @@ mod ffi_bridge {
                 safe_nosync_enabled: false,
                 orig_dp_limit,
                 dp_limit_changed: false,
+                orig_sync_bytes,
+                sync_bytes_changed: false,
+                orig_sync_period,
+                sync_period_changed: false,
                 orig_grow,
                 active_grow: orig_grow,
                 upper,
@@ -734,13 +841,29 @@ mod ffi_bridge {
                 guard.dp_limit_changed = true;
             }
 
+            // Disable libmdbx's periodic auto-sync (`MDBX_opt_sync_bytes` defaults to 64 MiB even
+            // under `MDBX_SAFE_NOSYNC`, causing `dxb_sync_locked` + `fdatasync` stalls on every
+            // bulk chunk commit!). `PRR-058` already durably synced `META_SNAPSHOT_LOADING_KEY`
+            // prior to entering bulk mode, and an explicit durable commit + `sync(true)` barrier
+            // runs immediately after `finish()`.
+            if orig_sync_bytes != 0 {
+                owner.set_sync_bytes(0)?;
+                guard.sync_bytes_changed = true;
+            }
+            if orig_sync_period != 0 {
+                owner.set_sync_period(0)?;
+                guard.sync_period_changed = true;
+            }
+
             Ok(guard)
         }
 
-        /// Progressively bumps `growth_step` between chunk commits (when no RW txn is active)
-        /// once cumulative appended volume crosses 64 MiB -> 128 MiB step and 512 MiB -> 512 MiB step.
+        /// Progressively bumps `growth_step` between chunk commits (when no RW txn is active):
+        /// 64 MiB -> 128 MiB step, 512 MiB -> 512 MiB step, 4 GiB -> 2 GiB step (64-bit).
         fn maybe_ramp_growth_step(&mut self, total_appended_bytes: u64) {
-            let desired = if total_appended_bytes >= BULK_GROW_STAGE2_THRESHOLD_BYTES {
+            let desired = if total_appended_bytes >= BULK_GROW_STAGE3_THRESHOLD_BYTES {
+                BULK_GROW_STAGE3_STEP_BYTES
+            } else if total_appended_bytes >= BULK_GROW_STAGE2_THRESHOLD_BYTES {
                 BULK_GROW_STAGE2_STEP_BYTES
             } else if total_appended_bytes >= BULK_GROW_STAGE1_THRESHOLD_BYTES {
                 BULK_GROW_STAGE1_STEP_BYTES
@@ -776,6 +899,12 @@ mod ffi_bridge {
             if self.dp_limit_changed {
                 let _ = self.owner.set_txn_dp_limit(self.orig_dp_limit);
             }
+            if self.sync_bytes_changed {
+                let _ = self.owner.set_sync_bytes(self.orig_sync_bytes);
+            }
+            if self.sync_period_changed {
+                let _ = self.owner.set_sync_period(self.orig_sync_period);
+            }
             if self.safe_nosync_enabled {
                 // SAFETY: `self.owner.db.ptr().0` is a valid open `MDBX_env*` with no active RW
                 // transaction (field drop order guarantees `MdbxBulkLoadWriter::txn` dropped first).
@@ -807,6 +936,8 @@ mod ffi_bridge {
     /// 2. `txn` drops/aborts strictly BEFORE `env_guard` restores MDBX geometry and sync flags.
     pub(super) struct MdbxBulkLoadWriter<'a> {
         cursors: [Option<NonNull<mdbx_sys::MDBX_cursor>>; NUM_STORAGE_SLOTS],
+        last_slot: usize,
+        last_cursor: *mut mdbx_sys::MDBX_cursor,
         txn: Option<MdbxTransaction<'a, RW, MdbxWriteKind>>,
         pending_bytes: usize,
         total_appended_bytes: u64,
@@ -816,6 +947,8 @@ mod ffi_bridge {
 
     impl<'a> MdbxBulkLoadWriter<'a> {
         fn close_cursors(&mut self) {
+            self.last_slot = usize::MAX;
+            self.last_cursor = std::ptr::null_mut();
             for slot_cursor in &mut self.cursors {
                 if let Some(ptr) = slot_cursor.take() {
                     // SAFETY: `ptr` was created by `mdbx_cursor_open` against `self.txn` and has
@@ -876,6 +1009,7 @@ mod ffi_bridge {
             Ok(())
         }
 
+        #[inline]
         #[allow(clippy::unnecessary_cast)]
         fn put_with_flag(
             &mut self,
@@ -885,7 +1019,15 @@ mod ffi_bridge {
             flag: mdbx_sys::MDBX_put_flags_t,
             ctx: &'static str,
         ) -> Result<(), StateError> {
-            let cursor = self.ensure_txn_and_cursor(slot)?;
+            let idx = slot as usize;
+            let cursor = if idx == self.last_slot {
+                self.last_cursor
+            } else {
+                let c = self.ensure_txn_and_cursor(slot)?;
+                self.last_slot = idx;
+                self.last_cursor = c;
+                c
+            };
             let k_val = mdbx_sys::MDBX_val {
                 iov_len: key.len(),
                 iov_base: key.as_ptr() as *mut std::ffi::c_void,
@@ -1103,10 +1245,96 @@ mod ffi_bridge {
             }
         }
 
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn get_sync_bytes(&self) -> Result<u64, StateError> {
+            let mut val: u64 = 0;
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*` and `val` is valid writable memory.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_get_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_bytes as _,
+                    &mut val,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(val)
+            } else {
+                Err(map_mdbx_err(
+                    "writemap env_get_option(sync_bytes)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        fn set_sync_bytes(&self, bytes: u64) -> Result<(), StateError> {
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*`.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_set_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_bytes as _,
+                    bytes,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(())
+            } else {
+                Err(map_mdbx_err(
+                    "writemap env_set_option(sync_bytes)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn get_sync_period(&self) -> Result<u64, StateError> {
+            let mut val: u64 = 0;
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*` and `val` is valid writable memory.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_get_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_period as _,
+                    &mut val,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(val)
+            } else {
+                Err(map_mdbx_err(
+                    "writemap env_get_option(sync_period)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        fn set_sync_period(&self, period: u64) -> Result<(), StateError> {
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*`.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_set_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_sync_period as _,
+                    period,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(())
+            } else {
+                Err(map_mdbx_err(
+                    "writemap env_set_option(sync_period)",
+                    MdbxError::from_err_code(rc),
+                ))
+            }
+        }
+
         pub(super) fn begin_bulk_load(&self) -> Result<WriteMapBulkWriter<'_>, StateError> {
             let (_lower, _cur, upper, orig_grow) = self.env_geo_bytes()?;
-            Ok(WriteMapBulkWriter {
+            let orig_sync_bytes = self.get_sync_bytes()?;
+            let orig_sync_period = self.get_sync_period()?;
+            let mut writer = WriteMapBulkWriter {
                 cursors: [None; NUM_STORAGE_SLOTS],
+                last_slot: usize::MAX,
+                last_cursor: std::ptr::null_mut(),
                 txn: None,
                 pending_bytes: 0,
                 total_appended_bytes: 0,
@@ -1114,13 +1342,32 @@ mod ffi_bridge {
                 active_grow: orig_grow,
                 upper,
                 grow_changed: false,
+                orig_sync_bytes,
+                sync_bytes_changed: false,
+                orig_sync_period,
+                sync_period_changed: false,
                 owner: self,
-            })
+            };
+            // Disable libmdbx's periodic auto-sync (`MDBX_opt_sync_bytes` defaults to 64 MiB even
+            // under `SyncMode::SafeNoSync`, triggering `dxb_sync_locked` + `fdatasync` +
+            // `shrink-MADV_DONTNEED` stalls on every bulk commit!). `PRR-058` already durably
+            // committed & synced `META_SNAPSHOT_LOADING_KEY` prior to `begin_bulk_load()`.
+            if orig_sync_bytes != 0 {
+                self.set_sync_bytes(0)?;
+                writer.sync_bytes_changed = true;
+            }
+            if orig_sync_period != 0 {
+                self.set_sync_period(0)?;
+                writer.sync_period_changed = true;
+            }
+            Ok(writer)
         }
     }
 
     pub(super) struct WriteMapBulkWriter<'a> {
         cursors: [Option<NonNull<mdbx_sys::MDBX_cursor>>; NUM_STORAGE_SLOTS],
+        last_slot: usize,
+        last_cursor: *mut mdbx_sys::MDBX_cursor,
         txn: Option<MdbxTransaction<'a, RW, BulkWriteKind>>,
         pending_bytes: usize,
         total_appended_bytes: u64,
@@ -1128,11 +1375,17 @@ mod ffi_bridge {
         active_grow: u64,
         upper: u64,
         grow_changed: bool,
+        orig_sync_bytes: u64,
+        sync_bytes_changed: bool,
+        orig_sync_period: u64,
+        sync_period_changed: bool,
         owner: &'a WriteMapBulkEnv,
     }
 
     impl<'a> WriteMapBulkWriter<'a> {
         fn close_cursors(&mut self) {
+            self.last_slot = usize::MAX;
+            self.last_cursor = std::ptr::null_mut();
             for slot_cursor in &mut self.cursors {
                 if let Some(ptr) = slot_cursor.take() {
                     // SAFETY: `ptr` was opened against `self.txn` and closed before commit/abort.
@@ -1183,7 +1436,9 @@ mod ffi_bridge {
         }
 
         fn maybe_ramp_growth_step(&mut self) {
-            let desired = if self.total_appended_bytes >= BULK_GROW_STAGE2_THRESHOLD_BYTES {
+            let desired = if self.total_appended_bytes >= BULK_GROW_STAGE3_THRESHOLD_BYTES {
+                BULK_GROW_STAGE3_STEP_BYTES
+            } else if self.total_appended_bytes >= BULK_GROW_STAGE2_THRESHOLD_BYTES {
                 BULK_GROW_STAGE2_STEP_BYTES
             } else if self.total_appended_bytes >= BULK_GROW_STAGE1_THRESHOLD_BYTES {
                 BULK_GROW_STAGE1_STEP_BYTES
@@ -1220,6 +1475,7 @@ mod ffi_bridge {
             Ok(())
         }
 
+        #[inline]
         #[allow(clippy::unnecessary_cast)]
         fn put_with_flag(
             &mut self,
@@ -1229,7 +1485,15 @@ mod ffi_bridge {
             flag: mdbx_sys::MDBX_put_flags_t,
             ctx: &'static str,
         ) -> Result<(), StateError> {
-            let cursor = self.ensure_txn_and_cursor(slot)?;
+            let idx = slot as usize;
+            let cursor = if idx == self.last_slot {
+                self.last_cursor
+            } else {
+                let c = self.ensure_txn_and_cursor(slot)?;
+                self.last_slot = idx;
+                self.last_cursor = c;
+                c
+            };
             let k_val = mdbx_sys::MDBX_val {
                 iov_len: key.len(),
                 iov_base: key.as_ptr() as *mut std::ffi::c_void,
@@ -1247,9 +1511,10 @@ mod ffi_bridge {
             self.pending_bytes = self.pending_bytes.saturating_add(entry_bytes);
             self.total_appended_bytes =
                 self.total_appended_bytes.saturating_add(entry_bytes as u64);
-            // Under WriteMap, dirty pages live directly in the mmap (zero malloc/dpl overhead),
-            // so committing every 256 MiB keeps OS writeback smooth while minimizing commit count.
-            if self.pending_bytes >= BULK_COMMIT_THRESHOLD_BYTES * 2 {
+            // Under 64-bit Unix WriteMap, dirty pages live directly in the mmap (zero malloc/dpl
+            // overhead), so committing every 4 GiB (~22 commits total for Vaulta) eliminates
+            // hundreds of intermediate commit cycles before the final durable `db.sync(true)`.
+            if self.pending_bytes >= WRITEMAP_BULK_COMMIT_THRESHOLD_BYTES {
                 self.commit_chunk(true)?;
             }
             Ok(())
@@ -1264,6 +1529,12 @@ mod ffi_bridge {
                 && let Ok(orig_isize) = isize::try_from(self.orig_grow)
             {
                 let _ = self.owner.set_growth_step_bytes(orig_isize);
+            }
+            if self.sync_bytes_changed {
+                let _ = self.owner.set_sync_bytes(self.orig_sync_bytes);
+            }
+            if self.sync_period_changed {
+                let _ = self.owner.set_sync_period(self.orig_sync_period);
             }
         }
     }
@@ -1728,7 +1999,7 @@ impl MdbxBackend {
                 min_size: Some(min_size),
                 max_size: Some(max_size),
                 growth_step: Some(growth_step),
-                shrink_threshold: None,
+                shrink_threshold: Some(0),
             }),
             no_rdahead: true,
             no_meminit: true,
@@ -1793,6 +2064,16 @@ impl MdbxBackend {
     #[cfg(test)]
     pub(crate) fn txn_dp_limit_raw(&self) -> Result<u64, StateError> {
         self.env.get_txn_dp_limit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_bytes_raw(&self) -> Result<u64, StateError> {
+        self.env.get_sync_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_period_raw(&self) -> Result<u64, StateError> {
+        self.env.get_sync_period()
     }
 
     #[cfg(test)]
@@ -3060,11 +3341,25 @@ mod tests {
         );
         assert!(wire_db.max_key_size().unwrap() >= WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES);
 
-        // 3. `MDBX_APPEND` genuinely enforces strictly ascending keys and restores flags on drop!
+        // 3. `MDBX_APPEND` genuinely enforces strictly ascending keys, zeroes
+        //    `MDBX_opt_sync_bytes` / `MDBX_opt_sync_period` during bulk load, and restores
+        //    exact flags, geometry, `txn_dp_limit`, and sync thresholds on Drop!
         let orig_flags = db.env_flags_raw().unwrap();
         let orig_grow = db.env_geo_bytes_raw().unwrap().3;
+        let orig_sync_bytes = db.sync_bytes_raw().unwrap();
+        let orig_sync_period = db.sync_period_raw().unwrap();
         {
             let mut bulk = db.begin_bulk_load().unwrap();
+            assert_eq!(
+                db.sync_bytes_raw().unwrap(),
+                0,
+                "MDBX_opt_sync_bytes must be zeroed during bulk load"
+            );
+            assert_eq!(
+                db.sync_period_raw().unwrap(),
+                0,
+                "MDBX_opt_sync_period must be zeroed during bulk load"
+            );
             bulk.append_sorted(StorageSlot::KeyValue, b"k_002", b"v2")
                 .unwrap();
             let err = bulk
@@ -3074,12 +3369,56 @@ mod tests {
                 err.to_string().contains("bulk append"),
                 "unexpected error: {err}"
             );
-            // Drop without finish() -> aborts txn and restores env flags/geometry.
+            // Drop without finish() -> aborts txn and restores env flags/geometry/sync options.
         }
         assert_eq!(db.env_flags_raw().unwrap(), orig_flags);
         assert_eq!(db.txn_dp_limit_raw().unwrap(), 65_536);
         assert_eq!(db.env_geo_bytes_raw().unwrap().3, orig_grow);
+        assert_eq!(db.sync_bytes_raw().unwrap(), orig_sync_bytes);
+        assert_eq!(db.sync_period_raw().unwrap(), orig_sync_period);
         assert_eq!(db.slot_len(StorageSlot::KeyValue).unwrap(), 0);
+
+        // 4. `WriteMapBulkEnv::begin_bulk_load` ALSO zeroes `MDBX_opt_sync_bytes` and
+        //    `MDBX_opt_sync_period` during bulk load and restores them on Drop!
+        let tmp_wm = TempDir::new().unwrap();
+        let wm_opts = DatabaseOptions {
+            max_tables: Some(DEFAULT_MAX_TABLES),
+            max_readers: Some(DEFAULT_MAX_READERS),
+            page_size: None,
+            mode: Mode::ReadWrite(ReadWriteOptions {
+                sync_mode: SyncMode::SafeNoSync,
+                min_size: Some(DEFAULT_MIN_SIZE_BYTES as isize),
+                max_size: Some(DEFAULT_MAX_SIZE_BYTES as isize),
+                growth_step: Some(DEFAULT_GROWTH_STEP_BYTES as isize),
+                shrink_threshold: Some(0),
+            }),
+            no_rdahead: true,
+            no_meminit: true,
+            liforeclaim: false,
+            ..DatabaseOptions::default()
+        };
+        let wm_env = WriteMapBulkEnv::open(tmp_wm.path(), wm_opts).unwrap();
+        let wm_orig_sync_bytes = wm_env.get_sync_bytes().unwrap();
+        let wm_orig_sync_period = wm_env.get_sync_period().unwrap();
+        {
+            let mut wm_bulk = wm_env.begin_bulk_load().unwrap();
+            assert_eq!(
+                wm_env.get_sync_bytes().unwrap(),
+                0,
+                "WriteMapBulkEnv must zero MDBX_opt_sync_bytes during bulk load"
+            );
+            assert_eq!(
+                wm_env.get_sync_period().unwrap(),
+                0,
+                "WriteMapBulkEnv must zero MDBX_opt_sync_period during bulk load"
+            );
+            wm_bulk
+                .append_sorted(StorageSlot::KeyValue, b"a", b"1")
+                .unwrap();
+            // Drop without finish -> aborts txn & restores sync thresholds.
+        }
+        assert_eq!(wm_env.get_sync_bytes().unwrap(), wm_orig_sync_bytes);
+        assert_eq!(wm_env.get_sync_period().unwrap(), wm_orig_sync_period);
     }
 
     #[test]

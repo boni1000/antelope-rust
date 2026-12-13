@@ -42,7 +42,7 @@ use crate::bulk_sort::{
 use crate::keys::{
     SINGLETON_KEY, decode_primary_row_key, decode_table_key, encode_block_summary_key,
     encode_code_key, encode_gen_tx_sender_key, encode_permission_key, encode_permission_link_key,
-    encode_primary_row_key, encode_table_key, encode_tx_expiration_key, encode_u64_key,
+    encode_table_key, encode_tx_expiration_key, encode_u64_key,
 };
 use crate::state::{
     ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, META_SNAPSHOT_LOADING_KEY,
@@ -840,7 +840,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
                         if (merged & PROGRESS_ROW_MASK) == 0 {
-                            progress.maybe_log(SEC_INDEX64, "merging", total_rows_loaded);
+                            progress.maybe_log_unmasked(SEC_INDEX64, "merging", total_rows_loaded);
                         }
                     })?;
                     standard_sections_loaded += 1;
@@ -897,7 +897,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
                         if (merged & PROGRESS_ROW_MASK) == 0 {
-                            progress.maybe_log(SEC_INDEX128, "merging", total_rows_loaded);
+                            progress.maybe_log_unmasked(SEC_INDEX128, "merging", total_rows_loaded);
                         }
                     })?;
                     standard_sections_loaded += 1;
@@ -956,7 +956,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
                         if (merged & PROGRESS_ROW_MASK) == 0 {
-                            progress.maybe_log(SEC_INDEX256, "merging", total_rows_loaded);
+                            progress.maybe_log_unmasked(SEC_INDEX256, "merging", total_rows_loaded);
                         }
                     })?;
                     standard_sections_loaded += 1;
@@ -1008,7 +1008,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
                         if (merged & PROGRESS_ROW_MASK) == 0 {
-                            progress.maybe_log(SEC_INDEX_DOUBLE, "merging", total_rows_loaded);
+                            progress.maybe_log_unmasked(
+                                SEC_INDEX_DOUBLE,
+                                "merging",
+                                total_rows_loaded,
+                            );
                         }
                     })?;
                     standard_sections_loaded += 1;
@@ -1061,7 +1065,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     bucketer.drain_into(&table_id_map, &mut *bulk, |merged| {
                         if (merged & PROGRESS_ROW_MASK) == 0 {
-                            progress.maybe_log(SEC_INDEX_LONG_DOUBLE, "merging", total_rows_loaded);
+                            progress.maybe_log_unmasked(
+                                SEC_INDEX_LONG_DOUBLE,
+                                "merging",
+                                total_rows_loaded,
+                            );
                         }
                     })?;
                     standard_sections_loaded += 1;
@@ -1097,7 +1105,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                             bulk.append_sorted(StorageSlot::PermissionUsage, k, &v[32..40])?;
                             merged += 1;
                             if (merged & PROGRESS_ROW_MASK) == 0 {
-                                progress.maybe_log(SEC_PERMISSION, "merging", total_rows_loaded);
+                                progress.maybe_log_unmasked(
+                                    SEC_PERMISSION,
+                                    "merging",
+                                    total_rows_loaded,
+                                );
                             }
                             Ok(())
                         })?;
@@ -2344,7 +2356,7 @@ fn load_kv_section_radix(
     }
     bucketer.drain_into(table_id_map, bulk, |merged| {
         if (merged & PROGRESS_ROW_MASK) == 0 {
-            progress.maybe_log(SEC_KEY_VALUE, "merging", total_rows_loaded);
+            progress.maybe_log_unmasked(SEC_KEY_VALUE, "merging", total_rows_loaded);
         }
     })?;
     Ok(total_rows_loaded)
@@ -2476,6 +2488,7 @@ fn try_load_kv_seekable_bin(
     let mut val_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut loaded = 0u64;
     let mut cur_file_pos = u64::MAX;
+    let mut key = [0u8; 32];
 
     for chunk in chunks {
         if cur_file_pos != chunk.rows_file_offset {
@@ -2485,6 +2498,7 @@ fn try_load_kv_seekable_bin(
                 })?;
         }
         let (code, scope, table) = table_id_map[chunk.tid as usize];
+        key[..24].copy_from_slice(&encode_table_key(code, scope, table));
         let mut chunk_bytes = 0u64;
         for _ in 0..chunk.chunk_len {
             let mut pk_payer = [0u8; 16];
@@ -2499,10 +2513,12 @@ fn try_load_kv_seekable_bin(
             val_buf.resize(start + val_len as usize, 0);
             br.read_exact(&mut val_buf[start..])
                 .map_err(|e| StateError::Snapshot(format!("read seekable kv row value: {e}")))?;
-            let key = encode_primary_row_key(code, scope, table, pk);
+            key[24..32].copy_from_slice(&pk.to_be_bytes());
             bulk.append_sorted(StorageSlot::KeyValue, &key, &val_buf)?;
             loaded += 1;
-            progress.maybe_log(SEC_KEY_VALUE, "merging", base_rows_loaded + loaded);
+            if (loaded & PROGRESS_ROW_MASK) == 0 {
+                progress.maybe_log_unmasked(SEC_KEY_VALUE, "merging", base_rows_loaded + loaded);
+            }
         }
         cur_file_pos = chunk.rows_file_offset + chunk_bytes;
     }
@@ -2563,6 +2579,11 @@ impl ProgressTracker {
         if (rows_loaded & PROGRESS_ROW_MASK) != 0 {
             return;
         }
+        self.maybe_log_unmasked(section, phase, rows_loaded);
+    }
+
+    #[inline]
+    fn maybe_log_unmasked(&mut self, section: &str, phase: &'static str, rows_loaded: u64) {
         let now = Instant::now();
         if now.duration_since(self.last_log) < PROGRESS_LOG_INTERVAL {
             return;
@@ -2677,7 +2698,7 @@ fn drain_slot_to_bulk(
         bulk.append_sorted(slot, k, v)?;
         merged += 1;
         if (merged & PROGRESS_ROW_MASK) == 0 {
-            progress.maybe_log(section, "merging", total_rows_loaded);
+            progress.maybe_log_unmasked(section, "merging", total_rows_loaded);
         }
         Ok(())
     })?;
