@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antelope_chain::authority::{Authority, PermissionLevelWeight, WaitWeight};
@@ -54,7 +54,15 @@ use antelope_state::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::snapshot_import_marker::{SnapshotImportMarker, ensure_no_interrupted_snapshot_import};
+use crate::snapshot_import_marker::{
+    SNAPSHOT_IMPORT_MARKER_SUFFIX, SnapshotImportMarker, ensure_no_interrupted_snapshot_import,
+};
+
+/// Default per-chunk row threshold before flushing uncommitted snapshot writes to MDBX.
+const DEFAULT_WIRE_IMPORT_CHUNK_OPS: usize = 8_192;
+
+/// Default per-chunk resident byte threshold (`16 MiB`) before flushing uncommitted writes to MDBX.
+const DEFAULT_WIRE_IMPORT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Snapshot metadata key storing the raw FC-encoded `sysio::chain::block_state` singleton.
 pub const META_WIRE_BLOCK_STATE_KEY: &[u8] = b"wire_block_state:v1";
@@ -156,13 +164,101 @@ pub fn mdbx_options_for_profile(profile: ProtocolProfile) -> MdbxOptions {
     }
 }
 
+/// Validates that `dir` is safe to reset under `--reset-from-snapshot`:
+/// it must either not exist, be empty, or contain ONLY regular MDBX state files
+/// (`mdbx.dat`, `mdbx.lck`) and/or snapshot-import marker files.
+///
+/// Refuses symlinks, non-directories, subdirectories (`blocks/`, `ship/`, etc.), and any
+/// unrecognized files so `--reset-from-snapshot --mdbx-path <DIR>` can NEVER wipe user or
+/// node data outside an MDBX state directory.
+fn ensure_safe_mdbx_reset_dir(dir: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed inspecting target directory {} before --reset-from-snapshot",
+                    dir.display()
+                )
+            });
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!(
+            "refusing --reset-from-snapshot on '{}': target is not a regular directory",
+            dir.display()
+        );
+    }
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("failed reading directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_allowed_file = file_type.is_file()
+            && (name_str == "mdbx.dat"
+                || name_str == "mdbx.lck"
+                || name_str.ends_with(SNAPSHOT_IMPORT_MARKER_SUFFIX));
+        if !is_allowed_file {
+            bail!(
+                "refusing --reset-from-snapshot on '{}': directory contains non-MDBX entry '{}'; \
+                 only empty directories or MDBX state directories (mdbx.dat/mdbx.lck) may be reset",
+                dir.display(),
+                name_str
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Removes only verified MDBX database files (`mdbx.dat`, `mdbx.lck`) from a directory already
+/// validated by [`ensure_safe_mdbx_reset_dir`]. Never calls `remove_dir_all`.
+fn clear_verified_mdbx_files(dir: &Path) -> Result<()> {
+    ensure_safe_mdbx_reset_dir(dir)?;
+    for filename in ["mdbx.dat", "mdbx.lck"] {
+        let p = dir.join(filename);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed removing {} during --reset-from-snapshot",
+                        p.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates and imports a trust-anchored WIRE v1 / BLAKE3 snapshot into a 16 KiB Wire MDBX store.
 ///
 /// All cryptographic, structural, chain-ID, schema, and semantic validations run BEFORE any
-/// target directory or MDBX environment is created or mutated.
+/// target directory or MDBX environment is created or mutated. Rows are streamed directly to
+/// MDBX in bounded chunks without entering the reversible block ring, so arbitrarily large
+/// Wire snapshots never hit `ReversibleLimitExceeded`.
 pub fn import_wire_v1_snapshot(
     req: &WireSnapshotImportRequest,
 ) -> Result<WireSnapshotImportReport> {
+    let (report, _chunks_flushed) = import_wire_v1_snapshot_with_chunk_budget(
+        req,
+        DEFAULT_WIRE_IMPORT_CHUNK_OPS,
+        DEFAULT_WIRE_IMPORT_CHUNK_BYTES,
+        ReversibleLimits::default(),
+    )?;
+    Ok(report)
+}
+
+fn import_wire_v1_snapshot_with_chunk_budget(
+    req: &WireSnapshotImportRequest,
+    max_chunk_ops: usize,
+    max_chunk_bytes: usize,
+    reversible_limits: ReversibleLimits,
+) -> Result<(WireSnapshotImportReport, usize)> {
     // 1. Strict ChainSpec profile gate (never infer Wire from filenames or fallback).
     req.spec.validate().context("invalid ChainSpec")?;
     if req.spec.extensions.profile != ProtocolProfile::WireSysioV1 {
@@ -175,10 +271,13 @@ pub fn import_wire_v1_snapshot(
     // 2. Mandatory independent operator-supplied BLAKE3 trust anchor.
     let expected_root = parse_expected_snapshot_root(req.expected_snapshot_root.as_deref())?;
 
-    // 3. Guard target state store BEFORE reading/decoding if an interrupted import exists
-    //    or if a populated store already exists without `--reset-from-snapshot`.
+    // 3. Guard target state store BEFORE reading/decoding if an interrupted import exists,
+    //    if a populated store already exists without `--reset-from-snapshot`, or if
+    //    `--reset-from-snapshot` targets a directory containing non-MDBX files/subdirs.
     ensure_no_interrupted_snapshot_import(&req.state_path, req.reset_from_snapshot)?;
-    if !req.reset_from_snapshot && req.state_path.join("mdbx.dat").exists() {
+    if req.reset_from_snapshot {
+        ensure_safe_mdbx_reset_dir(&req.state_path)?;
+    } else if req.state_path.join("mdbx.dat").exists() {
         bail!(
             "target MDBX state store {} already exists; pass --reset-from-snapshot to wipe and re-import",
             req.state_path.display()
@@ -278,12 +377,7 @@ pub fn import_wire_v1_snapshot(
     })?;
 
     if req.reset_from_snapshot && req.state_path.exists() {
-        fs::remove_dir_all(&req.state_path).with_context(|| {
-            format!(
-                "failed wiping existing MDBX directory {} for --reset-from-snapshot",
-                req.state_path.display()
-            )
-        })?;
+        clear_verified_mdbx_files(&req.state_path)?;
     }
 
     let mdbx_opts = mdbx_options_for_profile(req.spec.extensions.profile);
@@ -319,12 +413,31 @@ pub fn import_wire_v1_snapshot(
         )
         .context("failed persisting in-DB snapshot loading sentinel")?;
 
-    let mut state = ChainState::with_backend(Arc::clone(&backend), ReversibleLimits::default());
-    let mut blk = state
-        .open_block_session()
-        .context("failed opening block session for wire snapshot import")?;
+    let mut state = ChainState::with_backend(Arc::clone(&backend), reversible_limits);
+    let max_chunk_ops = max_chunk_ops.max(1);
+    let max_chunk_bytes = max_chunk_bytes.max(1);
+    let mut pending_ops = 0usize;
+    let mut chunks_flushed = 0usize;
+    let maybe_flush = |state: &mut ChainState<Arc<MdbxBackend>>,
+                       pending_ops: &mut usize,
+                       chunks_flushed: &mut usize,
+                       section: WireSnapshotSection|
+     -> Result<(), antelope_snapshot::SnapshotError> {
+        *pending_ops += 1;
+        if *pending_ops >= max_chunk_ops || state.live_overlay_bytes() >= max_chunk_bytes {
+            state.flush_uncommitted_to_finalized().map_err(|e| {
+                antelope_snapshot::SnapshotError::MalformedSection {
+                    section: section.section_name().to_owned(),
+                    detail: format!("chunk flush failed: {e}"),
+                }
+            })?;
+            *pending_ops = 0;
+            *chunks_flushed += 1;
+        }
+        Ok(())
+    };
 
-    // 6. Populate all Wire state tables from verified snapshot sections.
+    // 6. Populate all Wire state tables in bounded finalized chunks (zero reversible overlay).
     // Accounts & account metadata (join `account_object` seqs with `account_metadata_object`).
     let mut account_seqs: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     reader
@@ -341,36 +454,43 @@ pub fn import_wire_v1_snapshot(
             let (recv_sequence, auth_sequence) =
                 account_seqs.get(&name_raw).copied().unwrap_or((0, 0));
             seen_meta_accounts.insert(name_raw);
-            blk.put_account(&AccountRow {
-                name: name_raw,
-                creation_date: 0,
-                abi: row.abi,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::AccountMetadata
-                    .section_name()
-                    .to_owned(),
-                detail: e.to_string(),
-            })?;
-            blk.put_account_metadata(&AccountMetadataRow {
-                name: name_raw,
-                recv_sequence,
-                auth_sequence,
-                code_sequence: row.code_sequence,
-                abi_sequence: row.abi_sequence,
-                code_hash: row.code_hash.0,
-                last_code_update: row.last_code_update,
-                flags: row.flags,
-                vm_type: row.vm_type,
-                vm_version: row.vm_version,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::AccountMetadata
-                    .section_name()
-                    .to_owned(),
-                detail: e.to_string(),
-            })?;
-            Ok(())
+            state
+                .put_account(&AccountRow {
+                    name: name_raw,
+                    creation_date: 0,
+                    abi: row.abi,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::AccountMetadata
+                        .section_name()
+                        .to_owned(),
+                    detail: e.to_string(),
+                })?;
+            state
+                .put_account_metadata(&AccountMetadataRow {
+                    name: name_raw,
+                    recv_sequence,
+                    auth_sequence,
+                    code_sequence: row.code_sequence,
+                    abi_sequence: row.abi_sequence,
+                    code_hash: row.code_hash.0,
+                    last_code_update: row.last_code_update,
+                    flags: row.flags,
+                    vm_type: row.vm_type,
+                    vm_version: row.vm_version,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::AccountMetadata
+                        .section_name()
+                        .to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::AccountMetadata,
+            )
         })
         .context("failed importing wire account_metadata_object")?;
 
@@ -378,184 +498,245 @@ pub fn import_wire_v1_snapshot(
         if seen_meta_accounts.contains(&name_raw) {
             continue;
         }
-        blk.put_account(&AccountRow {
-            name: name_raw,
-            creation_date: 0,
-            abi: Vec::new(),
-        })
-        .context("failed importing account without metadata row")?;
-        blk.put_account_metadata(&AccountMetadataRow {
-            name: name_raw,
-            recv_sequence,
-            auth_sequence,
-            code_sequence: 0,
-            abi_sequence: 0,
-            code_hash: [0u8; 32],
-            last_code_update: 0,
-            flags: 0,
-            vm_type: 0,
-            vm_version: 0,
-        })
-        .context("failed importing default metadata row for account")?;
+        state
+            .put_account(&AccountRow {
+                name: name_raw,
+                creation_date: 0,
+                abi: Vec::new(),
+            })
+            .context("failed importing account without metadata row")?;
+        state
+            .put_account_metadata(&AccountMetadataRow {
+                name: name_raw,
+                recv_sequence,
+                auth_sequence,
+                code_sequence: 0,
+                abi_sequence: 0,
+                code_hash: [0u8; 32],
+                last_code_update: 0,
+                flags: 0,
+                vm_type: 0,
+                vm_version: 0,
+            })
+            .context("failed importing default metadata row for account")?;
+        maybe_flush(
+            &mut state,
+            &mut pending_ops,
+            &mut chunks_flushed,
+            WireSnapshotSection::Account,
+        )
+        .context("failed flushing account chunk")?;
     }
 
     // Global properties + Wire KV limits.
-    blk.put_global_property(&GlobalPropertyRow {
-        proposed_schedule_block_num: None,
-        proposed_schedule: StateProducerAuthoritySchedule {
-            version: 0,
-            producers: Vec::new(),
-        },
-        configuration: wire_chain_config_to_state(&global_prop.configuration),
-        chain_id: global_prop.chain_id.0,
-        wasm_configuration: StateWasmConfig {
-            max_mutable_global_bytes: global_prop.wasm_configuration.max_mutable_global_bytes,
-            max_table_elements: global_prop.wasm_configuration.max_table_elements,
-            max_section_elements: global_prop.wasm_configuration.max_section_elements,
-            max_linear_memory_init: global_prop.wasm_configuration.max_linear_memory_init,
-            max_func_local_bytes: global_prop.wasm_configuration.max_func_local_bytes,
-            max_nested_structures: global_prop.wasm_configuration.max_nested_structures,
-            max_symbol_bytes: global_prop.wasm_configuration.max_symbol_bytes,
-            max_module_bytes: global_prop.wasm_configuration.max_module_bytes,
-            max_code_bytes: global_prop.wasm_configuration.max_code_bytes,
-            max_pages: global_prop.wasm_configuration.max_pages,
-            max_call_depth: global_prop.wasm_configuration.max_call_depth,
-        },
-    })
-    .context("failed storing global_property_object")?;
-    blk.put_wire_kv_limits(&kv_limits)
+    state
+        .put_global_property(&GlobalPropertyRow {
+            proposed_schedule_block_num: None,
+            proposed_schedule: StateProducerAuthoritySchedule {
+                version: 0,
+                producers: Vec::new(),
+            },
+            configuration: wire_chain_config_to_state(&global_prop.configuration),
+            chain_id: global_prop.chain_id.0,
+            wasm_configuration: StateWasmConfig {
+                max_mutable_global_bytes: global_prop.wasm_configuration.max_mutable_global_bytes,
+                max_table_elements: global_prop.wasm_configuration.max_table_elements,
+                max_section_elements: global_prop.wasm_configuration.max_section_elements,
+                max_linear_memory_init: global_prop.wasm_configuration.max_linear_memory_init,
+                max_func_local_bytes: global_prop.wasm_configuration.max_func_local_bytes,
+                max_nested_structures: global_prop.wasm_configuration.max_nested_structures,
+                max_symbol_bytes: global_prop.wasm_configuration.max_symbol_bytes,
+                max_module_bytes: global_prop.wasm_configuration.max_module_bytes,
+                max_code_bytes: global_prop.wasm_configuration.max_code_bytes,
+                max_pages: global_prop.wasm_configuration.max_pages,
+                max_call_depth: global_prop.wasm_configuration.max_call_depth,
+            },
+        })
+        .context("failed storing global_property_object")?;
+    state
+        .put_wire_kv_limits(&kv_limits)
         .context("failed storing wire_kv_limits")?;
 
     // Protocol state.
-    blk.put_protocol_state(&ProtocolStateRow {
-        activated_protocol_features: protocol_state
-            .activated_protocol_features
-            .iter()
-            .map(|f| ActivatedProtocolFeature {
-                feature_digest: f.feature_digest.0,
-                activation_block_num: f.activation_block_num,
-            })
-            .collect(),
-        preactivated_protocol_features: Vec::new(),
-        whitelisted_intrinsics: protocol_state.whitelisted_intrinsics,
-        // Wire supports K1, R1, WA, EM, ED (and BLS shim tag 5) natively at genesis.
-        num_supported_key_types: 6,
-    })
-    .context("failed storing protocol_state_object")?;
+    state
+        .put_protocol_state(&ProtocolStateRow {
+            activated_protocol_features: protocol_state
+                .activated_protocol_features
+                .iter()
+                .map(|f| ActivatedProtocolFeature {
+                    feature_digest: f.feature_digest.0,
+                    activation_block_num: f.activation_block_num,
+                })
+                .collect(),
+            preactivated_protocol_features: Vec::new(),
+            whitelisted_intrinsics: protocol_state.whitelisted_intrinsics,
+            // Wire supports K1, R1, WA, EM, ED (and BLS shim tag 5) natively at genesis.
+            num_supported_key_types: 6,
+        })
+        .context("failed storing protocol_state_object")?;
 
     // Dynamic global property.
-    blk.put_dynamic_global_property(&DynamicGlobalPropertyRow {
-        global_action_sequence: dyn_global_prop.global_action_sequence,
-    })
-    .context("failed storing dynamic_global_property_object")?;
+    state
+        .put_dynamic_global_property(&DynamicGlobalPropertyRow {
+            global_action_sequence: dyn_global_prop.global_action_sequence,
+        })
+        .context("failed storing dynamic_global_property_object")?;
 
     // Block summaries (0..summary_count).
     let mut summary_idx: u16 = 0;
     reader
         .for_each_row::<WireBlockSummaryRow>(WireSnapshotSection::BlockSummary, |row| {
-            blk.put_block_summary(
-                summary_idx,
-                &BlockSummaryRow {
-                    block_id: row.block_id.0,
-                },
-            )
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::BlockSummary.section_name().to_owned(),
-                detail: e.to_string(),
-            })?;
+            state
+                .put_block_summary(
+                    summary_idx,
+                    &BlockSummaryRow {
+                        block_id: row.block_id.0,
+                    },
+                )
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::BlockSummary.section_name().to_owned(),
+                    detail: e.to_string(),
+                })?;
             summary_idx = summary_idx.wrapping_add(1);
-            Ok(())
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::BlockSummary,
+            )
         })
         .context("failed importing wire block_summary_object")?;
 
     // Code objects.
     reader
         .for_each_row::<WireCodeRow>(WireSnapshotSection::Code, |row| {
-            blk.put_code(&CodeRow {
-                code_hash: row.code_hash.0,
-                code: row.code,
-                code_ref_count: row.code_ref_count,
-                first_block_used: row.first_block_used,
-                vm_type: row.vm_type,
-                vm_version: row.vm_version,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::Code.section_name().to_owned(),
-                detail: e.to_string(),
-            })
+            state
+                .put_code(&CodeRow {
+                    code_hash: row.code_hash.0,
+                    code: row.code,
+                    code_ref_count: row.code_ref_count,
+                    first_block_used: row.first_block_used,
+                    vm_type: row.vm_type,
+                    vm_version: row.vm_version,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::Code.section_name().to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::Code,
+            )
         })
         .context("failed importing wire code_object")?;
 
     // Transaction dedup.
     reader
         .for_each_row::<WireTransactionDedupRow>(WireSnapshotSection::TransactionDedup, |row| {
-            blk.put_transaction(&TransactionRow {
-                expiration: row.expiration,
-                trx_id: row.trx_id.0,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::TransactionDedup
-                    .section_name()
-                    .to_owned(),
-                detail: e.to_string(),
-            })
+            state
+                .put_transaction(&TransactionRow {
+                    expiration: row.expiration,
+                    trx_id: row.trx_id.0,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::TransactionDedup
+                        .section_name()
+                        .to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::TransactionDedup,
+            )
         })
         .context("failed importing wire transaction_dedup")?;
 
     // Wire KV primary rows.
     reader
         .for_each_row::<SnapshotWireKvRow>(WireSnapshotSection::KvObject, |row| {
-            blk.put_wire_kv_row(&WireKvRow {
-                code: row.code.as_u64(),
-                table_id: row.table_id,
-                payer: row.payer.as_u64(),
-                key: row.key,
-                value: row.value,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::KvObject.section_name().to_owned(),
-                detail: e.to_string(),
-            })
+            state
+                .put_wire_kv_row(&WireKvRow {
+                    code: row.code.as_u64(),
+                    table_id: row.table_id,
+                    payer: row.payer.as_u64(),
+                    key: row.key,
+                    value: row.value,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::KvObject.section_name().to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::KvObject,
+            )
         })
         .context("failed importing wire kv_object")?;
 
     // Wire KV secondary index rows.
     reader
         .for_each_row::<SnapshotWireKvIndexRow>(WireSnapshotSection::KvIndexObject, |row| {
-            blk.put_wire_kv_index_row(&WireKvIndexRow {
-                code: row.code.as_u64(),
-                table_id: row.table_id,
-                payer: row.payer.as_u64(),
-                sec_key: row.sec_key,
-                pri_key: row.pri_key,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::KvIndexObject.section_name().to_owned(),
-                detail: e.to_string(),
-            })
+            state
+                .put_wire_kv_index_row(&WireKvIndexRow {
+                    code: row.code.as_u64(),
+                    table_id: row.table_id,
+                    payer: row.payer.as_u64(),
+                    sec_key: row.sec_key,
+                    pri_key: row.pri_key,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::KvIndexObject.section_name().to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::KvIndexObject,
+            )
         })
         .context("failed importing wire kv_index_object")?;
 
     // Permissions (already validated parent-before-child & key types).
     for perm in &converted_permissions {
-        put_chain_permission(&mut blk, perm).context("failed storing wire permission_object")?;
+        put_chain_permission(&mut state, perm).context("failed storing wire permission_object")?;
+        maybe_flush(
+            &mut state,
+            &mut pending_ops,
+            &mut chunks_flushed,
+            WireSnapshotSection::Permission,
+        )
+        .context("failed flushing permission chunk")?;
     }
 
     // Permission links.
     reader
         .for_each_row::<WirePermissionLinkRow>(WireSnapshotSection::PermissionLink, |row| {
-            blk.put_permission_link(&PermissionLinkRow {
-                account: row.account.as_u64(),
-                code: row.code.as_u64(),
-                message_type: row.message_type.as_u64(),
-                required_permission: row.required_permission.as_u64(),
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::PermissionLink
-                    .section_name()
-                    .to_owned(),
-                detail: e.to_string(),
-            })
+            state
+                .put_permission_link(&PermissionLinkRow {
+                    account: row.account.as_u64(),
+                    code: row.code.as_u64(),
+                    message_type: row.message_type.as_u64(),
+                    required_permission: row.required_permission.as_u64(),
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::PermissionLink
+                        .section_name()
+                        .to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::PermissionLink,
+            )
         })
         .context("failed importing wire permission_link_object")?;
 
@@ -563,34 +744,42 @@ pub fn import_wire_v1_snapshot(
     reader
         .for_each_row::<WireResourceRow>(WireSnapshotSection::Resource, |row| {
             let owner = row.owner.as_u64();
-            blk.put_resource_limits(&ResourceLimitsRow {
-                owner,
-                net_weight: row.net_weight,
-                cpu_weight: row.cpu_weight,
-                ram_bytes: row.ram_bytes,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::Resource.section_name().to_owned(),
-                detail: e.to_string(),
-            })?;
-            blk.put_resource_usage(&ResourceUsageRow {
-                owner,
-                net_usage: UsageAccumulator {
-                    last_ordinal: row.net_usage.last_ordinal,
-                    value_ex: row.net_usage.value_ex,
-                    consumed: row.net_usage.consumed,
-                },
-                cpu_usage: UsageAccumulator {
-                    last_ordinal: row.cpu_usage.last_ordinal,
-                    value_ex: row.cpu_usage.value_ex,
-                    consumed: row.cpu_usage.consumed,
-                },
-                ram_usage: row.ram_usage,
-            })
-            .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
-                section: WireSnapshotSection::Resource.section_name().to_owned(),
-                detail: e.to_string(),
-            })
+            state
+                .put_resource_limits(&ResourceLimitsRow {
+                    owner,
+                    net_weight: row.net_weight,
+                    cpu_weight: row.cpu_weight,
+                    ram_bytes: row.ram_bytes,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::Resource.section_name().to_owned(),
+                    detail: e.to_string(),
+                })?;
+            state
+                .put_resource_usage(&ResourceUsageRow {
+                    owner,
+                    net_usage: UsageAccumulator {
+                        last_ordinal: row.net_usage.last_ordinal,
+                        value_ex: row.net_usage.value_ex,
+                        consumed: row.net_usage.consumed,
+                    },
+                    cpu_usage: UsageAccumulator {
+                        last_ordinal: row.cpu_usage.last_ordinal,
+                        value_ex: row.cpu_usage.value_ex,
+                        consumed: row.cpu_usage.consumed,
+                    },
+                    ram_usage: row.ram_usage,
+                })
+                .map_err(|e| antelope_snapshot::SnapshotError::MalformedSection {
+                    section: WireSnapshotSection::Resource.section_name().to_owned(),
+                    detail: e.to_string(),
+                })?;
+            maybe_flush(
+                &mut state,
+                &mut pending_ops,
+                &mut chunks_flushed,
+                WireSnapshotSection::Resource,
+            )
         })
         .context("failed importing wire resource_object")?;
 
@@ -607,69 +796,72 @@ pub fn import_wire_v1_snapshot(
         pending_resources
             .fc_encode(&mut w)
             .context("failed encoding wire resource_pending_object")?;
-        blk.put_slot(
-            StorageSlot::SnapshotMeta,
-            META_WIRE_RESOURCE_PENDING_KEY.to_vec(),
-            w.into_bytes(),
-        )
-        .context("failed storing wire resource_pending_object metadata")?;
+        state
+            .put_slot(
+                StorageSlot::SnapshotMeta,
+                META_WIRE_RESOURCE_PENDING_KEY.to_vec(),
+                w.into_bytes(),
+            )
+            .context("failed storing wire resource_pending_object metadata")?;
     }
 
     // Resource limits state & config.
-    blk.put_resource_limits_state(&ResourceLimitsStateRow {
-        average_block_net_usage: UsageAccumulator {
-            last_ordinal: rl_state.average_block_net_usage.last_ordinal,
-            value_ex: rl_state.average_block_net_usage.value_ex,
-            consumed: rl_state.average_block_net_usage.consumed,
-        },
-        average_block_cpu_usage: UsageAccumulator {
-            last_ordinal: rl_state.average_block_cpu_usage.last_ordinal,
-            value_ex: rl_state.average_block_cpu_usage.value_ex,
-            consumed: rl_state.average_block_cpu_usage.consumed,
-        },
-        pending_net_usage: rl_state.pending_net_usage,
-        pending_cpu_usage: rl_state.pending_cpu_usage,
-        total_net_weight: rl_state.total_net_weight,
-        total_cpu_weight: rl_state.total_cpu_weight,
-        total_ram_bytes: rl_state.total_ram_bytes,
-        virtual_net_limit: rl_state.virtual_net_limit,
-        virtual_cpu_limit: rl_state.virtual_cpu_limit,
-    })
-    .context("failed storing resource_limits_state_object")?;
+    state
+        .put_resource_limits_state(&ResourceLimitsStateRow {
+            average_block_net_usage: UsageAccumulator {
+                last_ordinal: rl_state.average_block_net_usage.last_ordinal,
+                value_ex: rl_state.average_block_net_usage.value_ex,
+                consumed: rl_state.average_block_net_usage.consumed,
+            },
+            average_block_cpu_usage: UsageAccumulator {
+                last_ordinal: rl_state.average_block_cpu_usage.last_ordinal,
+                value_ex: rl_state.average_block_cpu_usage.value_ex,
+                consumed: rl_state.average_block_cpu_usage.consumed,
+            },
+            pending_net_usage: rl_state.pending_net_usage,
+            pending_cpu_usage: rl_state.pending_cpu_usage,
+            total_net_weight: rl_state.total_net_weight,
+            total_cpu_weight: rl_state.total_cpu_weight,
+            total_ram_bytes: rl_state.total_ram_bytes,
+            virtual_net_limit: rl_state.virtual_net_limit,
+            virtual_cpu_limit: rl_state.virtual_cpu_limit,
+        })
+        .context("failed storing resource_limits_state_object")?;
 
-    blk.put_resource_limits_config(&ResourceLimitsConfigRow {
-        cpu_limit_parameters: ElasticLimitParameters {
-            target: rl_config.cpu_limit_parameters.target,
-            max: rl_config.cpu_limit_parameters.max,
-            periods: rl_config.cpu_limit_parameters.periods,
-            max_multiplier: rl_config.cpu_limit_parameters.max_multiplier,
-            contract_rate: Ratio {
-                numerator: rl_config.cpu_limit_parameters.contract_rate.numerator,
-                denominator: rl_config.cpu_limit_parameters.contract_rate.denominator,
+    state
+        .put_resource_limits_config(&ResourceLimitsConfigRow {
+            cpu_limit_parameters: ElasticLimitParameters {
+                target: rl_config.cpu_limit_parameters.target,
+                max: rl_config.cpu_limit_parameters.max,
+                periods: rl_config.cpu_limit_parameters.periods,
+                max_multiplier: rl_config.cpu_limit_parameters.max_multiplier,
+                contract_rate: Ratio {
+                    numerator: rl_config.cpu_limit_parameters.contract_rate.numerator,
+                    denominator: rl_config.cpu_limit_parameters.contract_rate.denominator,
+                },
+                expand_rate: Ratio {
+                    numerator: rl_config.cpu_limit_parameters.expand_rate.numerator,
+                    denominator: rl_config.cpu_limit_parameters.expand_rate.denominator,
+                },
             },
-            expand_rate: Ratio {
-                numerator: rl_config.cpu_limit_parameters.expand_rate.numerator,
-                denominator: rl_config.cpu_limit_parameters.expand_rate.denominator,
+            net_limit_parameters: ElasticLimitParameters {
+                target: rl_config.net_limit_parameters.target,
+                max: rl_config.net_limit_parameters.max,
+                periods: rl_config.net_limit_parameters.periods,
+                max_multiplier: rl_config.net_limit_parameters.max_multiplier,
+                contract_rate: Ratio {
+                    numerator: rl_config.net_limit_parameters.contract_rate.numerator,
+                    denominator: rl_config.net_limit_parameters.contract_rate.denominator,
+                },
+                expand_rate: Ratio {
+                    numerator: rl_config.net_limit_parameters.expand_rate.numerator,
+                    denominator: rl_config.net_limit_parameters.expand_rate.denominator,
+                },
             },
-        },
-        net_limit_parameters: ElasticLimitParameters {
-            target: rl_config.net_limit_parameters.target,
-            max: rl_config.net_limit_parameters.max,
-            periods: rl_config.net_limit_parameters.periods,
-            max_multiplier: rl_config.net_limit_parameters.max_multiplier,
-            contract_rate: Ratio {
-                numerator: rl_config.net_limit_parameters.contract_rate.numerator,
-                denominator: rl_config.net_limit_parameters.contract_rate.denominator,
-            },
-            expand_rate: Ratio {
-                numerator: rl_config.net_limit_parameters.expand_rate.numerator,
-                denominator: rl_config.net_limit_parameters.expand_rate.denominator,
-            },
-        },
-        account_cpu_usage_average_window: rl_config.account_cpu_usage_average_window,
-        account_net_usage_average_window: rl_config.account_net_usage_average_window,
-    })
-    .context("failed storing resource_limits_config_object")?;
+            account_cpu_usage_average_window: rl_config.account_cpu_usage_average_window,
+            account_net_usage_average_window: rl_config.account_net_usage_average_window,
+        })
+        .context("failed storing resource_limits_config_object")?;
 
     // Optional contract roots (preserved in SnapshotMeta when enabled).
     if req.expect_contract_roots {
@@ -684,33 +876,39 @@ pub fn import_wire_v1_snapshot(
         roots
             .fc_encode(&mut w)
             .context("failed encoding wire contract_root_object")?;
-        blk.put_slot(
-            StorageSlot::SnapshotMeta,
-            META_WIRE_CONTRACT_ROOTS_KEY.to_vec(),
-            w.into_bytes(),
-        )
-        .context("failed storing wire contract_root_object metadata")?;
+        state
+            .put_slot(
+                StorageSlot::SnapshotMeta,
+                META_WIRE_CONTRACT_ROOTS_KEY.to_vec(),
+                w.into_bytes(),
+            )
+            .context("failed storing wire contract_root_object metadata")?;
     }
 
     // Store raw Wire block_state & verified BLAKE3 root in SnapshotMeta.
-    blk.put_slot(
-        StorageSlot::SnapshotMeta,
-        META_WIRE_BLOCK_STATE_KEY.to_vec(),
-        block_state_bytes,
-    )
-    .context("failed storing wire block_state metadata")?;
-    blk.put_slot(
-        StorageSlot::SnapshotMeta,
-        META_WIRE_SNAPSHOT_ROOT_KEY.to_vec(),
-        summary.root_hash.to_vec(),
-    )
-    .context("failed storing wire snapshot root metadata")?;
-
-    blk.commit_block(summary.head_block_num, summary.head_block_id)
-        .context("failed committing wire import block")?;
     state
-        .commit_irreversible_with_sync(summary.head_block_num, true)
-        .context("failed finalizing imported wire snapshot state")?;
+        .put_slot(
+            StorageSlot::SnapshotMeta,
+            META_WIRE_BLOCK_STATE_KEY.to_vec(),
+            block_state_bytes,
+        )
+        .context("failed storing wire block_state metadata")?;
+    state
+        .put_slot(
+            StorageSlot::SnapshotMeta,
+            META_WIRE_SNAPSHOT_ROOT_KEY.to_vec(),
+            summary.root_hash.to_vec(),
+        )
+        .context("failed storing wire snapshot root metadata")?;
+
+    if state
+        .flush_uncommitted_to_finalized()
+        .context("failed flushing final wire import chunk")?
+        > 0
+    {
+        chunks_flushed += 1;
+    }
+    state.set_committed_lib_block_num(summary.head_block_num);
 
     // 7. Atomically clear in-DB sentinel and publish v1 + v2 checkpoints in one durable batch.
     let ckpt_v1 = FinalizedCheckpoint {
@@ -754,19 +952,22 @@ pub fn import_wire_v1_snapshot(
         .map(|(sec, count)| (sec.section_name().to_owned(), count))
         .collect();
 
-    Ok(WireSnapshotImportReport {
-        schema_version: summary.schema_version,
-        root_hash: hex::encode(summary.root_hash),
-        chain_id: hex::encode(summary.chain_id.0),
-        head_block_num: summary.head_block_num,
-        head_block_id: hex::encode(summary.head_block_id.0),
-        section_count: summary.section_count,
-        total_rows: summary.total_rows,
-        section_rows,
-        state_path: req.state_path.display().to_string(),
-        mdbx_page_size_bytes,
-        mdbx_max_key_size_bytes,
-    })
+    Ok((
+        WireSnapshotImportReport {
+            schema_version: summary.schema_version,
+            root_hash: hex::encode(summary.root_hash),
+            chain_id: hex::encode(summary.chain_id.0),
+            head_block_num: summary.head_block_num,
+            head_block_id: hex::encode(summary.head_block_id.0),
+            section_count: summary.section_count,
+            total_rows: summary.total_rows,
+            section_rows,
+            state_path: req.state_path.display().to_string(),
+            mdbx_page_size_bytes,
+            mdbx_max_key_size_bytes,
+        },
+        chunks_flushed,
+    ))
 }
 
 fn wire_chain_config_to_state(cfg: &antelope_snapshot::wire_v1::WireChainConfig) -> ChainConfig {
@@ -1513,6 +1714,243 @@ default_key_prefix = "EOS"
         assert!(
             err.to_string().contains("max_key_size") && err.to_string().contains("3084"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wire_v1_import_reset_from_snapshot_resets_valid_state_dir_and_refuses_non_mdbx_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_id = Checksum256([0x55; 32]);
+        let spec = test_wire_spec(chain_id);
+        let (snap_bytes, root_hash) =
+            build_wire_snapshot_fixture(chain_id, FixtureOverrides::default());
+        let snap_path = tmp.path().join("wire.bin");
+        fs::write(&snap_path, &snap_bytes).unwrap();
+        let state_path = tmp.path().join("state-mdbx");
+
+        // 1. Initial import succeeds; second import without --reset-from-snapshot fails closed.
+        import_wire_v1_snapshot(&WireSnapshotImportRequest {
+            spec: spec.clone(),
+            snapshot_path: snap_path.clone(),
+            state_path: state_path.clone(),
+            expected_snapshot_root: Some(hex::encode(root_hash)),
+            expect_contract_roots: false,
+            require_full_block_summaries: false,
+            reset_from_snapshot: false,
+        })
+        .expect("initial import");
+
+        assert!(
+            import_wire_v1_snapshot(&WireSnapshotImportRequest {
+                spec: spec.clone(),
+                snapshot_path: snap_path.clone(),
+                state_path: state_path.clone(),
+                expected_snapshot_root: Some(hex::encode(root_hash)),
+                expect_contract_roots: false,
+                require_full_block_summaries: false,
+                reset_from_snapshot: false,
+            })
+            .is_err(),
+            "existing state dir without --reset-from-snapshot must fail"
+        );
+
+        // 2. Valid MDBX state dir with --reset-from-snapshot succeeds cleanly!
+        let report = import_wire_v1_snapshot(&WireSnapshotImportRequest {
+            spec: spec.clone(),
+            snapshot_path: snap_path.clone(),
+            state_path: state_path.clone(),
+            expected_snapshot_root: Some(hex::encode(root_hash)),
+            expect_contract_roots: false,
+            require_full_block_summaries: false,
+            reset_from_snapshot: true,
+        })
+        .expect("--reset-from-snapshot on valid MDBX state dir must succeed");
+        assert_eq!(report.head_block_num, 42);
+
+        // 3. Refusal on directory containing unrelated files or subdirs (e.g. blocks/ + fork_db.dat):
+        //    MUST fail closed and delete NOTHING!
+        let unsafe_dir = tmp.path().join("node-data-root");
+        let blocks_subdir = unsafe_dir.join("blocks");
+        let fork_db_file = unsafe_dir.join("fork_db.dat");
+        fs::create_dir_all(&blocks_subdir).unwrap();
+        fs::write(blocks_subdir.join("blocks.log"), b"precious-blocks").unwrap();
+        fs::write(&fork_db_file, b"precious-fork-db").unwrap();
+
+        let err = import_wire_v1_snapshot(&WireSnapshotImportRequest {
+            spec,
+            snapshot_path: snap_path,
+            state_path: unsafe_dir.clone(),
+            expected_snapshot_root: Some(hex::encode(root_hash)),
+            expect_contract_roots: false,
+            require_full_block_summaries: false,
+            reset_from_snapshot: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("non-MDBX entry"),
+            "unexpected error: {err}"
+        );
+        // Verify nothing was deleted or modified!
+        assert_eq!(
+            fs::read(blocks_subdir.join("blocks.log")).unwrap(),
+            b"precious-blocks"
+        );
+        assert_eq!(fs::read(&fork_db_file).unwrap(), b"precious-fork-db");
+    }
+
+    #[test]
+    fn wire_v1_import_recovers_after_interrupted_import_marker_and_sentinel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_id = Checksum256([0x55; 32]);
+        let spec = test_wire_spec(chain_id);
+        let (snap_bytes, root_hash) =
+            build_wire_snapshot_fixture(chain_id, FixtureOverrides::default());
+        let snap_path = tmp.path().join("wire.bin");
+        fs::write(&snap_path, &snap_bytes).unwrap();
+        let state_path = tmp.path().join("state-mdbx");
+
+        // Simulate a crashed mid-import store: both a stale marker file AND an in-DB
+        // META_SNAPSHOT_LOADING_KEY sentinel left behind on disk.
+        let marker = SnapshotImportMarker::begin(&state_path).unwrap();
+        let marker_path = marker.path().to_path_buf();
+        drop(marker); // deliberately NOT completed!
+        {
+            let db = MdbxBackend::open_or_create_with_options(
+                &state_path,
+                DurabilityMode::NoMetaSync,
+                MdbxOptions::for_wire_profile(),
+            )
+            .unwrap();
+            db.apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::SnapshotMeta,
+                    key: META_SNAPSHOT_LOADING_KEY.to_vec(),
+                    value: b"in_progress".to_vec(),
+                }],
+                Some(DurabilityMode::Durable),
+            )
+            .unwrap();
+        }
+        assert!(marker_path.exists());
+
+        // Without --reset-from-snapshot, re-import refuses!
+        assert!(
+            import_wire_v1_snapshot(&WireSnapshotImportRequest {
+                spec: spec.clone(),
+                snapshot_path: snap_path.clone(),
+                state_path: state_path.clone(),
+                expected_snapshot_root: Some(hex::encode(root_hash)),
+                expect_contract_roots: false,
+                require_full_block_summaries: false,
+                reset_from_snapshot: false,
+            })
+            .is_err()
+        );
+
+        // With --reset-from-snapshot, recovery succeeds, clears marker & sentinel, and publishes state!
+        let report = import_wire_v1_snapshot(&WireSnapshotImportRequest {
+            spec,
+            snapshot_path: snap_path,
+            state_path: state_path.clone(),
+            expected_snapshot_root: Some(hex::encode(root_hash)),
+            expect_contract_roots: false,
+            require_full_block_summaries: false,
+            reset_from_snapshot: true,
+        })
+        .expect("recovery with --reset-from-snapshot must succeed");
+        assert_eq!(report.head_block_num, 42);
+        assert!(!marker_path.exists(), "marker must be cleared on recovery");
+
+        let db = Arc::new(
+            MdbxBackend::open_or_create_with_options(
+                &state_path,
+                DurabilityMode::NoMetaSync,
+                MdbxOptions::for_wire_profile(),
+            )
+            .unwrap(),
+        );
+        let state = ChainState::with_backend(db, ReversibleLimits::default());
+        assert!(!state.has_incomplete_snapshot_load().unwrap());
+        assert_eq!(
+            state
+                .get_finalized_checkpoint_v2()
+                .unwrap()
+                .unwrap()
+                .block_num,
+            42
+        );
+    }
+
+    #[test]
+    fn wire_v1_import_streams_in_bounded_chunks_beyond_tiny_reversible_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_id = Checksum256([0x55; 32]);
+        let spec = test_wire_spec(chain_id);
+        let (snap_bytes, root_hash) = build_wire_snapshot_fixture(
+            chain_id,
+            FixtureOverrides {
+                include_max_kv_index: true,
+                ..FixtureOverrides::default()
+            },
+        );
+        let snap_path = tmp.path().join("wire.bin");
+        fs::write(&snap_path, &snap_bytes).unwrap();
+        let state_path = tmp.path().join("state-mdbx");
+
+        // Enforce a tiny 256-byte reversible cap (smaller than a single 3,084-byte KV index key!)
+        // and tiny chunk thresholds (`max_chunk_ops = 2`, `max_chunk_bytes = 256`) to prove
+        // arbitrarily large Wire snapshots stream directly to finalized MDBX without ever
+        // hitting `ReversibleLimitExceeded`.
+        let tiny_limits = ReversibleLimits {
+            max_in_memory_blocks: 1,
+            max_resident_bytes: 256,
+            ..ReversibleLimits::default()
+        };
+        let (report, chunks_flushed) = import_wire_v1_snapshot_with_chunk_budget(
+            &WireSnapshotImportRequest {
+                spec,
+                snapshot_path: snap_path,
+                state_path: state_path.clone(),
+                expected_snapshot_root: Some(hex::encode(root_hash)),
+                expect_contract_roots: false,
+                require_full_block_summaries: false,
+                reset_from_snapshot: false,
+            },
+            2,
+            256,
+            tiny_limits,
+        )
+        .expect("chunked finalized import must never hit ReversibleLimitExceeded");
+
+        assert!(
+            chunks_flushed >= 4,
+            "expected multiple chunk flushes, got {chunks_flushed}"
+        );
+        assert_eq!(report.head_block_num, 42);
+
+        let backend = Arc::new(
+            MdbxBackend::open_or_create_with_options(
+                &state_path,
+                DurabilityMode::NoMetaSync,
+                MdbxOptions::for_wire_profile(),
+            )
+            .unwrap(),
+        );
+        let state = ChainState::with_backend(backend, ReversibleLimits::default());
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        assert_eq!(
+            state
+                .get_wire_kv_row(alice, 7, b"hello")
+                .unwrap()
+                .unwrap()
+                .value,
+            b"world"
+        );
+        assert_eq!(
+            state
+                .get_wire_kv_index_payer(alice, 65_535, &vec![0x00; 1_024], &vec![0xAB; 1_024])
+                .unwrap(),
+            Some(alice)
         );
     }
 }

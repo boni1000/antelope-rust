@@ -2692,6 +2692,61 @@ impl<B: FinalizedBackend> ChainState<B> {
         Ok(())
     }
 
+    /// Flushes all uncommitted entries currently buffered in `live_overlay` directly to the
+    /// finalized backend in one `DurabilityMode::Deferred` batch and resets overlay/dirty
+    /// tracking without entering the reversible block ring.
+    ///
+    /// Intended for chunked snapshot import while an in-DB loading sentinel
+    /// (`META_SNAPSHOT_LOADING_KEY`) is durably held on disk; fails closed if any undo session
+    /// or reversible block is active.
+    pub fn flush_uncommitted_to_finalized(&mut self) -> Result<usize, StateError> {
+        if !self.undo_frames.is_empty() {
+            return Err(StateError::InvalidOperation(
+                "cannot flush_uncommitted_to_finalized while undo sessions are open".to_owned(),
+            ));
+        }
+        if self.reversible.total_blocks() > 0 {
+            return Err(StateError::InvalidOperation(
+                "cannot flush_uncommitted_to_finalized while reversible blocks are present"
+                    .to_owned(),
+            ));
+        }
+        let mut ops: Vec<StorageWriteOp> = Vec::new();
+        for (slot_idx, map) in self.live_overlay.iter().enumerate() {
+            let slot = StorageSlot::ALL[slot_idx];
+            for (key, entry) in map {
+                match &entry.value {
+                    Some(value) => ops.push(StorageWriteOp::Put {
+                        slot,
+                        key: key.as_slice().to_vec(),
+                        value: value.clone(),
+                    }),
+                    None => ops.push(StorageWriteOp::Delete {
+                        slot,
+                        key: key.as_slice().to_vec(),
+                    }),
+                }
+            }
+        }
+        let count = ops.len();
+        if count > 0 {
+            self.backend
+                .apply_batch(&ops, Some(DurabilityMode::Deferred))?;
+        }
+        for map in self.live_overlay.iter_mut() {
+            map.clear();
+        }
+        for set in self.live_overlay_live.iter_mut() {
+            set.clear();
+        }
+        self.clear_tombstone_skips();
+        self.live_overlay_tombstones = [0usize; NUM_STORAGE_SLOTS];
+        self.live_overlay_bytes = 0;
+        self.undo_journal.clear();
+        self.clear_dirty_tracking();
+        Ok(count)
+    }
+
     // ========================================================================
     // Typed 25-Table API (controller, auth, resource, & block_state tables)
     // ========================================================================

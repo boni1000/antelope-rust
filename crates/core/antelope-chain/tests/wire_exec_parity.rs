@@ -19,7 +19,8 @@ use antelope_chain::authority::Authority;
 use antelope_chain::state_adapter::wire_pubkey_to_state;
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, ChainController, ExecutionTier, FeatureSet, ProduceBlockRequest,
-    SavannaChainController, build_ship_block_deltas_ordered, well_known_name,
+    ProtocolFeature, SavannaChainController, build_ship_block_deltas_ordered, well_known_name,
+    write_ship_full_state_deltas,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
@@ -38,11 +39,11 @@ use antelope_primitives::{
     WireSignature,
 };
 use antelope_state::types::{
-    AccountMetadataRow, AccountRow, Authority as StateAuth, BlockSummaryRow, ChainConfig,
-    DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow,
-    KeyWeight as StateKeyWeight, PermissionRow, ProtocolStateRow, Ratio, ResourceLimitsConfigRow,
-    ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
-    WasmConfig as StateWasmConfig,
+    AccountMetadataRow, AccountRow, ActivatedProtocolFeature, Authority as StateAuth,
+    BlockSummaryRow, ChainConfig, DynamicGlobalPropertyRow, ElasticLimitParameters,
+    GlobalPropertyRow, KeyWeight as StateKeyWeight, PermissionRow, ProtocolStateRow, Ratio,
+    ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    UsageAccumulator, WasmConfig as StateWasmConfig,
 };
 use antelope_state::{
     ChainState, ChainbaseTable, MemBackend, ReversibleLimits, RollingSha256CommitmentHook,
@@ -243,6 +244,15 @@ struct ExecHarness {
 
 impl ExecHarness {
     fn new(profile: ProtocolProfile, tier: ExecutionTier, wasm_cfg: StateWasmConfig) -> Self {
+        Self::new_with_features(profile, tier, wasm_cfg, &[])
+    }
+
+    fn new_with_features(
+        profile: ProtocolProfile,
+        tier: ExecutionTier,
+        wasm_cfg: StateWasmConfig,
+        spring_features: &[ProtocolFeature],
+    ) -> Self {
         let chain_id = Checksum256([0x66; 32]);
         let spec = match profile {
             ProtocolProfile::WireSysioV1 => wire_test_spec(chain_id),
@@ -387,7 +397,13 @@ impl ExecHarness {
         })
         .unwrap();
         blk.put_protocol_state(&ProtocolStateRow {
-            activated_protocol_features: Vec::new(),
+            activated_protocol_features: spring_features
+                .iter()
+                .map(|f| ActivatedProtocolFeature {
+                    feature_digest: f.default_digest().0,
+                    activation_block_num: 100,
+                })
+                .collect(),
             preactivated_protocol_features: Vec::new(),
             whitelisted_intrinsics: Vec::new(),
             num_supported_key_types: if profile == ProtocolProfile::WireSysioV1 {
@@ -804,6 +820,7 @@ fn build_wire_parity_contract_wasm() -> Vec<u8> {
             ;; Action & return value helpers
             (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
             (import "env" "set_action_return_value" (func $set_return (param i32 i32)))
+            (import "env" "require_recipient" (func $require_recipient (param i64)))
 
             ;; Wire-only system / assert / crypto / state readers
             (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
@@ -1080,10 +1097,52 @@ fn build_wire_parity_contract_wasm() -> Vec<u8> {
                     )
                 )
 
-                ;; Action: "kvitxact" -> probes handle 0 created in a prior action (MUST fail!)
+                ;; Action: "kvitopen" -> creates handle 0 and intentionally leaves it open for same-tx action 2
+                (if (i64.eq (local.get $act) (i64.const {act_kvitopen}))
+                    (then
+                        (local.set $it (call $kv_it_create (i32.const 5) (local.get $recv) (i32.const 0) (i32.const 0)))
+                        (call $sysio_assert_code (i32.eq (local.get $it) (i32.const 0)) (i64.const 201))
+                        (call $sysio_assert_code (i32.eq (call $kv_it_status (local.get $it)) (i32.const 1)) (i64.const 202))
+                        (return)
+                    )
+                )
+
+                ;; Action: "kvitxact" -> probes handle 0 created in a prior action of the SAME tx (MUST fail!)
                 (if (i64.eq (local.get $act) (i64.const {act_kvitxact}))
                     (then
                         (drop (call $kv_it_status (i32.const 0)))
+                        (return)
+                    )
+                )
+
+                ;; Action: "kvgetcfa" -> calls ONLY kv_get (no set_action_return_value) for strict CFA test
+                (if (i64.eq (local.get $act) (i64.const {act_kvgetcfa}))
+                    (then
+                        (drop (call $kv_get (i32.const 7) (local.get $recv) (i32.const 96) (i32.const 2) (i32.const 512) (i32.const 32)))
+                        (return)
+                    )
+                )
+
+                ;; Action: "notifykv" -> sender notifies bob; bob's notify handler writes KV
+                ;; mode 0 => payer = recv (bob, allowed); mode 1 => payer = code (alice, rejected under RamRestrictions)
+                (if (i64.eq (local.get $act) (i64.const {act_notifykv}))
+                    (then
+                        (if (i64.eq (local.get $recv) (local.get $code))
+                            (then
+                                (call $require_recipient (i64.const {bob_raw}))
+                            )
+                            (else
+                                (drop (call $read_action_data (i32.const 400) (i32.const 4)))
+                                (if (i32.eq (i32.load (i32.const 400)) (i32.const 0))
+                                    (then
+                                        (drop (call $kv_set (i32.const 33) (local.get $recv) (i32.const 96) (i32.const 2) (i32.const 104) (i32.const 2)))
+                                    )
+                                    (else
+                                        (drop (call $kv_set (i32.const 33) (local.get $code) (i32.const 96) (i32.const 2) (i32.const 104) (i32.const 2)))
+                                    )
+                                )
+                            )
+                        )
                         (return)
                     )
                 )
@@ -1125,7 +1184,11 @@ fn build_wire_parity_contract_wasm() -> Vec<u8> {
         act_kviter = n("kviter").as_u64() as i64,
         act_kvitcap = n("kvitcap").as_u64() as i64,
         act_kvitdead = n("kvitdead").as_u64() as i64,
+        act_kvitopen = n("kvitopen").as_u64() as i64,
         act_kvitxact = n("kvitxact").as_u64() as i64,
+        act_kvgetcfa = n("kvgetcfa").as_u64() as i64,
+        act_notifykv = n("notifykv").as_u64() as i64,
+        bob_raw = n("bob").as_u64() as i64,
         act_permlb = n("permlb").as_u64() as i64,
     );
     wat::parse_str(&wat_src).expect("valid wire parity WAT")
@@ -1437,20 +1500,77 @@ fn run_wire_multi_tier_suite(tier: ExecutionTier) {
 
         // Read-only kv_set MUST fail!
         let ro_write = h.sign_trx(vec![act(n("alice"), "exitok", vec![], vec![])], vec![], &[]);
+        let ro_err = h
+            .controller
+            .push_transaction_speculative(&ro_write, true)
+            .unwrap_err();
+        let ro_msg = ro_err.to_string();
         assert!(
-            h.controller
-                .push_transaction_speculative(&ro_write, true)
-                .is_err(),
-            "{tier:?}: read-only kv_set MUST fail"
+            ro_msg.contains("read-only") && ro_msg.contains("kv_set"),
+            "{tier:?}: expected read-only kv_set rejection, got: {ro_msg}"
         );
 
-        // Context-free action calling kv_get MUST fail!
-        let cfa_read = h.sign_trx(vec![], vec![act(n("bob"), "kvget", get_data, vec![])], &[]);
+        // Context-free action calling ONLY kv_get (no set_action_return_value!) MUST fail
+        // specifically on kv_get's context-free guard (paired with a valid signed normal action
+        // so transaction authorization passes and the CFA actually executes).
+        let cfa_read = h.sign_trx(
+            vec![act(n("alice"), "blake2b", vec![], vec![n("alice")])],
+            vec![act(n("bob"), "kvgetcfa", vec![], vec![])],
+            &[h.alice_sk],
+        );
+        let cfa_err = h
+            .controller
+            .push_transaction_speculative(&cfa_read, false)
+            .unwrap_err();
+        let cfa_msg = cfa_err.to_string();
+        assert!(
+            cfa_msg.contains("kv_get") && cfa_msg.contains("context-free"),
+            "{tier:?}: expected kv_get context-free rejection, got: {cfa_msg}"
+        );
+
+        // Notify handler (`require_recipient(bob)`) writing KV:
+        // - mode 0: bob bills itself (recv) inside notify handler -> SUCCEEDS & persists in bob's table 33!
+        // - mode 1: bob tries to bill alice (code) inside notify handler -> REJECTED under RamRestrictions!
+        let notify_ok = h.sign_trx(
+            vec![act(
+                n("alice"),
+                "notifykv",
+                0i32.to_le_bytes().to_vec(),
+                vec![n("alice")],
+            )],
+            vec![],
+            &[h.alice_sk],
+        );
+        let blk_notify = h.produce_with_trxs(vec![notify_ok]);
+        assert!(
+            blk_notify.rejected_transactions.is_empty(),
+            "{tier:?}: notifykv(bob pays) rejected: {:?}",
+            blk_notify.rejected_transactions
+        );
+        assert_eq!(
+            h.controller
+                .state()
+                .get_wire_kv_row(n("bob").as_u64(), 33, b"k1")
+                .unwrap()
+                .expect("bob notify handler KV write persisted")
+                .value,
+            b"v1"
+        );
+        let notify_bad_payer = h.sign_trx(
+            vec![act(
+                n("alice"),
+                "notifykv",
+                1i32.to_le_bytes().to_vec(),
+                vec![n("alice")],
+            )],
+            vec![],
+            &[h.alice_sk],
+        );
         assert!(
             h.controller
-                .push_transaction_speculative(&cfa_read, false)
+                .push_transaction_speculative(&notify_bad_payer, false)
                 .is_err(),
-            "{tier:?}: context-free kv_get MUST fail"
+            "{tier:?}: notify handler billing non-receiver MUST fail under RamRestrictions"
         );
     }
 
@@ -1514,8 +1634,13 @@ fn run_wire_multi_tier_suite(tier: ExecutionTier) {
                 .is_err(),
             "{tier:?}: destroyed handle MUST fail"
         );
+        // Cross-action handle within the SAME transaction: action 1 (`kvitopen`) opens handle 0
+        // and leaves it open; action 2 (`kvitxact`) in the same tx MUST fail when probing handle 0!
         let t_xact = h.sign_trx(
-            vec![act(n("alice"), "kvitxact", vec![], vec![n("alice")])],
+            vec![
+                act(n("alice"), "kvitopen", vec![], vec![n("alice")]),
+                act(n("alice"), "kvitxact", vec![], vec![n("alice")]),
+            ],
             vec![],
             &[h.alice_sk],
         );
@@ -1523,7 +1648,7 @@ fn run_wire_multi_tier_suite(tier: ExecutionTier) {
             h.controller
                 .push_transaction_speculative(&t_xact, false)
                 .is_err(),
-            "{tier:?}: cross-action handle MUST fail"
+            "{tier:?}: same-transaction cross-action handle MUST fail"
         );
     }
 
@@ -1790,5 +1915,270 @@ fn wire_kv_and_kv_index_mutations_drive_state_commitment_and_ship_deltas_with_ze
             .get_wire_kv_index_payer(n("alice").as_u64(), 42, b"sk1", b"pk1")
             .unwrap()
             .is_none()
+    );
+
+    // Full-state SHiP dump (`write_ship_full_state_deltas`):
+    // - Wire finalized state with KV + KV index emits `contract_row_kv` & `contract_index_kv`.
+    // - Spring finalized state omits both Wire KV tables (byte-identical 19-table Spring dump).
+    {
+        let mut blk2 = wire_state.open_block_session().unwrap();
+        blk2.put_wire_kv_row(&kv_row).unwrap();
+        blk2.put_wire_kv_index_row(&kv_idx).unwrap();
+        blk2.commit_block(2, bid2).unwrap();
+        wire_state.commit_irreversible_with_sync(2, false).unwrap();
+
+        let mut wire_full_bytes = Vec::new();
+        let wire_summary =
+            write_ship_full_state_deltas(&wire_state, 2, &mut wire_full_bytes, &mut |_, _| {})
+                .expect("wire full-state ship dump");
+        let wire_full_tables: Vec<&str> = wire_summary.tables.iter().map(|(t, _)| *t).collect();
+        assert!(
+            wire_full_tables.contains(&"contract_row_kv"),
+            "Wire full-state SHiP dump missing contract_row_kv: {wire_full_tables:?}"
+        );
+        assert!(
+            wire_full_tables.contains(&"contract_index_kv"),
+            "Wire full-state SHiP dump missing contract_index_kv: {wire_full_tables:?}"
+        );
+
+        spring_state
+            .commit_irreversible_with_sync(2, false)
+            .unwrap();
+        let mut spring_full_bytes = Vec::new();
+        let spring_summary =
+            write_ship_full_state_deltas(&spring_state, 2, &mut spring_full_bytes, &mut |_, _| {})
+                .expect("spring full-state ship dump");
+        let spring_full_tables: Vec<&str> = spring_summary.tables.iter().map(|(t, _)| *t).collect();
+        assert!(
+            !spring_full_tables.contains(&"contract_row_kv")
+                && !spring_full_tables.contains(&"contract_index_kv"),
+            "Spring full-state SHiP dump must omit Wire KV tables: {spring_full_tables:?}"
+        );
+    }
+}
+
+// =============================================================================
+// 5. Wire Config Params 18..=20 (KV Limits), Profile Bounds, & Live Iterator Preservation
+// =============================================================================
+
+#[test]
+fn wire_config_params_18_to_20_preserve_open_iterators_and_enforce_profile_bounds() {
+    // Privileged Wire contract: opens a primary KV iterator BEFORE calling set_parameters_packed
+    // with Wire KV config params 18..=20 (512 B keys, 512 KiB values, 512 B sec keys), verifies
+    // the open iterator handle survives intact, verifies a 300-byte key now succeeds, and
+    // returns get_parameters_packed for ids 18..=20. Also tests out-of-range id 21 rejection.
+    let wire_params_wat = format!(
+        r#"(module
+            (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
+            (import "env" "set_action_return_value" (func $set_return (param i32 i32)))
+            (import "env" "set_parameters_packed" (func $set_params (param i32 i32)))
+            (import "env" "get_parameters_packed" (func $get_params (param i32 i32 i32 i32) (result i32)))
+            (import "env" "sysio_assert_code" (func $sysio_assert_code (param i32 i64)))
+            (import "env" "kv_set" (func $kv_set (param i32 i64 i32 i32 i32 i32) (result i64)))
+            (import "env" "kv_it_create" (func $kv_it_create (param i32 i64 i32 i32) (result i32)))
+            (import "env" "kv_it_status" (func $kv_it_status (param i32) (result i32)))
+            (import "env" "kv_it_destroy" (func $kv_it_destroy (param i32)))
+            (memory (export "memory") 2)
+            (func (export "apply") (param $recv i64) (param $code i64) (param $act i64)
+                (local $it i32)
+                (local $len i32)
+                (if (i64.eq (local.get $act) (i64.const {act_setkvcfg}))
+                    (then
+                        ;; Open primary KV iterator BEFORE raising KV limits!
+                        (local.set $it (call $kv_it_create (i32.const 1) (local.get $recv) (i32.const 0) (i32.const 0)))
+                        (call $sysio_assert_code (i32.eq (call $kv_it_status (local.get $it)) (i32.const 1)) (i64.const 301))
+                        ;; Apply packed params from action data (ids 18, 19, 20)
+                        (local.set $len (call $read_action_data (i32.const 64) (i32.const 256)))
+                        (call $set_params (i32.const 64) (local.get $len))
+                        ;; Open iterator handle MUST remain alive (NOT dropped by limit update)!
+                        (call $sysio_assert_code (i32.eq (call $kv_it_status (local.get $it)) (i32.const 1)) (i64.const 302))
+                        (call $kv_it_destroy (local.get $it))
+                        ;; Now a 300-byte key (> 256 B default, <= 512 B updated) MUST succeed!
+                        (drop (call $kv_set (i32.const 1) (local.get $recv) (i32.const 1024) (i32.const 300) (i32.const 2048) (i32.const 4)))
+                        ;; Query back ids 18, 19, 20 via get_parameters_packed:
+                        ;; Vec<VarUint32> packed at 512: varuint32(3), varuint32(18), varuint32(19), varuint32(20) = 4 bytes
+                        (i32.store8 (i32.const 512) (i32.const 3))
+                        (i32.store8 (i32.const 513) (i32.const 18))
+                        (i32.store8 (i32.const 514) (i32.const 19))
+                        (i32.store8 (i32.const 515) (i32.const 20))
+                        (local.set $len (call $get_params (i32.const 512) (i32.const 4) (i32.const 600) (i32.const 128)))
+                        (call $set_return (i32.const 600) (local.get $len))
+                        (return)
+                    )
+                )
+                (if (i64.eq (local.get $act) (i64.const {act_rawparams}))
+                    (then
+                        (local.set $len (call $read_action_data (i32.const 64) (i32.const 256)))
+                        (call $set_params (i32.const 64) (local.get $len))
+                        (return)
+                    )
+                )
+            )
+        )"#,
+        act_setkvcfg = n("setkvcfg").as_u64() as i64,
+        act_rawparams = n("rawparams").as_u64() as i64,
+    );
+    let wire_wasm = wat::parse_str(&wire_params_wat).expect("valid wire params WAT");
+
+    let mut wire = ExecHarness::new(
+        ProtocolProfile::WireSysioV1,
+        ExecutionTier::Wasmi,
+        default_state_wasm_config(),
+    );
+    let deploy_wire = wire.sign_trx(
+        vec![wire.setcode_action(n("sysio"), &wire_wasm)],
+        vec![],
+        &[wire.producer_sk],
+    );
+    let b = wire.produce_with_trxs(vec![deploy_wire]);
+    assert!(
+        b.rejected_transactions.is_empty(),
+        "wire sysio deploy rejected: {:?}",
+        b.rejected_transactions
+    );
+
+    // Pack Wire params: count=3, (18, 512), (19, 524288), (20, 512)
+    let mut packed_18_20 = FcWriter::new();
+    packed_18_20.write_varuint32(3);
+    packed_18_20.write_varuint32(18);
+    512u32.fc_encode(&mut packed_18_20).unwrap();
+    packed_18_20.write_varuint32(19);
+    (512u32 * 1024).fc_encode(&mut packed_18_20).unwrap();
+    packed_18_20.write_varuint32(20);
+    512u32.fc_encode(&mut packed_18_20).unwrap();
+    let packed_18_20_bytes = packed_18_20.into_bytes();
+
+    let trx_ok = wire.sign_trx(
+        vec![Action {
+            account: n("sysio"),
+            name: n("setkvcfg"),
+            authorization: vec![PermissionLevel {
+                actor: n("sysio"),
+                permission: n("active"),
+            }],
+            data: packed_18_20_bytes.clone(),
+        }],
+        vec![],
+        &[wire.producer_sk],
+    );
+    let trace = wire
+        .controller
+        .push_transaction_speculative(&trx_ok, false)
+        .expect("Wire params 18..=20 must succeed and preserve open iterators");
+    assert_eq!(
+        trace.action_traces[0].return_value, packed_18_20_bytes,
+        "get_parameters_packed must round-trip Wire params 18..=20"
+    );
+
+    // Parameter id 21 MUST be rejected on Wire!
+    let mut packed_21 = FcWriter::new();
+    packed_21.write_varuint32(1);
+    packed_21.write_varuint32(21);
+    512u32.fc_encode(&mut packed_21).unwrap();
+    let trx_21 = wire.sign_trx(
+        vec![Action {
+            account: n("sysio"),
+            name: n("rawparams"),
+            authorization: vec![PermissionLevel {
+                actor: n("sysio"),
+                permission: n("active"),
+            }],
+            data: packed_21.into_bytes(),
+        }],
+        vec![],
+        &[wire.producer_sk],
+    );
+    assert!(
+        wire.controller
+            .push_transaction_speculative(&trx_21, false)
+            .is_err(),
+        "Wire MUST reject parameter id 21"
+    );
+
+    // Parameter id 18 MUST be rejected on Spring even when `BlockchainParameters` is activated!
+    let spring_params_wat = format!(
+        r#"(module
+            (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
+            (import "env" "set_parameters_packed" (func $set_params (param i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "apply") (param $recv i64) (param $code i64) (param $act i64)
+                (local $len i32)
+                (if (i64.eq (local.get $act) (i64.const {act_rawparams}))
+                    (then
+                        (local.set $len (call $read_action_data (i32.const 64) (i32.const 256)))
+                        (call $set_params (i32.const 64) (local.get $len))
+                        (return)
+                    )
+                )
+            )
+        )"#,
+        act_rawparams = n("rawparams").as_u64() as i64,
+    );
+    let spring_wasm = wat::parse_str(&spring_params_wat).expect("valid spring params WAT");
+    let mut spring = ExecHarness::new_with_features(
+        ProtocolProfile::Spring,
+        ExecutionTier::Wasmi,
+        default_state_wasm_config(),
+        &[ProtocolFeature::BlockchainParameters],
+    );
+    let deploy_spring = spring.sign_trx(
+        vec![spring.setcode_action(n("eosio"), &spring_wasm)],
+        vec![],
+        &[spring.producer_sk],
+    );
+    let sb = spring.produce_with_trxs(vec![deploy_spring]);
+    assert!(
+        sb.rejected_transactions.is_empty(),
+        "spring eosio deploy rejected: {:?}",
+        sb.rejected_transactions
+    );
+
+    // Confirm parameter id 0 succeeds on Spring (`BlockchainParameters` active), while id 18 fails!
+    let mut packed_0 = FcWriter::new();
+    packed_0.write_varuint32(1);
+    packed_0.write_varuint32(0);
+    1_048_576u64.fc_encode(&mut packed_0).unwrap();
+    let trx_0 = spring.sign_trx(
+        vec![Action {
+            account: n("eosio"),
+            name: n("rawparams"),
+            authorization: vec![PermissionLevel {
+                actor: n("eosio"),
+                permission: n("active"),
+            }],
+            data: packed_0.into_bytes(),
+        }],
+        vec![],
+        &[spring.producer_sk],
+    );
+    spring
+        .controller
+        .push_transaction_speculative(&trx_0, false)
+        .expect("Spring parameter id 0 must succeed with BlockchainParameters active");
+
+    let mut packed_18 = FcWriter::new();
+    packed_18.write_varuint32(1);
+    packed_18.write_varuint32(18);
+    512u32.fc_encode(&mut packed_18).unwrap();
+    let trx_18 = spring.sign_trx(
+        vec![Action {
+            account: n("eosio"),
+            name: n("rawparams"),
+            authorization: vec![PermissionLevel {
+                actor: n("eosio"),
+                permission: n("active"),
+            }],
+            data: packed_18.into_bytes(),
+        }],
+        vec![],
+        &[spring.producer_sk],
+    );
+    let err_18 = spring
+        .controller
+        .push_transaction_speculative(&trx_18, false)
+        .unwrap_err();
+    assert!(
+        err_18.to_string().contains("18"),
+        "Spring MUST reject Wire KV parameter id 18 specifically, got: {err_18}"
     );
 }

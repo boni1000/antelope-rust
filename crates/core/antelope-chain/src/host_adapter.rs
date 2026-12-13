@@ -2475,7 +2475,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         if kv_limits_dirty && let Some(limits) = wire_kv_limits {
             limits.validate().map_err(kv_err)?;
             self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
-            self.frame.wire_kv_ctx = None;
+            if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
+                ctx.update_limits(limits).map_err(kv_err)?;
+            }
         }
         self.state.put_global_property(&gp).map_err(state_err)
     }

@@ -675,7 +675,7 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
     let _read_scope = state.begin_read_scope()?;
 
     let mut non_empty: Vec<(ChainbaseTable, &'static str, u32)> = Vec::new();
-    for table in SHIP_TABLE_ORDER {
+    for table in SHIP_TABLE_ORDER_ALL {
         let count = state.slot_entry_count(StorageSlot::from_chainbase_table(table))?;
         if count == 0 {
             continue;
@@ -689,7 +689,7 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
         })?;
         let name = table
             .ship_table_name()
-            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+            .expect("SHIP_TABLE_ORDER_ALL entries always have a SHiP table name");
         non_empty.push((table, name, count_u32));
     }
 
