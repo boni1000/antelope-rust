@@ -2433,3 +2433,196 @@ fn fork5_e2e_adversarial_reserved_exports_contract_executes_in_wasmi() {
         "adversarial contract must compute exact SoftFloat 1.5 + 2.5 = 4.0 and return it"
     );
 }
+
+#[test]
+fn issue84_webauthn_newaccount_updateauth_deleteauth_ram_billing_e2e() {
+    use antelope_primitives::WireWebAuthnPublicKey;
+
+    let mut h = build_harness();
+    let alice = n("alice");
+    let wily = n("wilybench");
+    let active = well_known_name("active");
+    let wa_perm = n("waauth");
+
+    // Valid compressed P-256 generator point
+    let p256_point: [u8; 33] = [
+        0x03, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+        0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8,
+        0x98, 0xc2, 0x96,
+    ];
+
+    // Exact Vaulta mainnet wilybench.gm key: rpid = "vaulta.anchorwallet.io" (22 bytes).
+    // inner_len = 33 + 1 + 1 + 22 = 57, varuint32(57) = 1 => shared_public_key = 59 => key_weight = 75.
+    let wa_22 = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+        key_data: p256_point,
+        user_verification_type: 1,
+        rpid: b"vaulta.anchorwallet.io".to_vec(),
+    });
+    let wa_22_auth = single_key_auth(wa_22);
+
+    // 1. eosio::newaccount with 1 WA key (rpid=22B) on owner and 1 on active:
+    //    2048 + 2*288 + 2*75 = 2774 bytes (previously 2772).
+    let mut newacct_data = FcWriter::new();
+    EOSIO_ACCOUNT.fc_encode(&mut newacct_data).unwrap();
+    wily.fc_encode(&mut newacct_data).unwrap();
+    wa_22_auth.fc_encode(&mut newacct_data).unwrap();
+    wa_22_auth.fc_encode(&mut newacct_data).unwrap();
+    let newacct_trx = Transaction {
+        header: h.make_trx_header(0, 0),
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("newaccount"),
+            authorization: vec![PermissionLevel {
+                actor: EOSIO_ACCOUNT,
+                permission: active,
+            }],
+            data: newacct_data.into_bytes(),
+        }],
+        transaction_extensions: vec![],
+    };
+    let detailed = h
+        .apply_single_trx(newacct_trx, &[h.producer_sk], 500)
+        .expect("newaccount with WebAuthn keys must succeed");
+    assert_eq!(
+        detailed.transaction_traces[0].action_traces[0].account_ram_deltas,
+        BTreeMap::from([(wily, 2774)]),
+        "newaccount with 1 WA(22B rpid) owner + 1 WA(22B rpid) active must bill 2774 bytes"
+    );
+    let wily_usage = h
+        .controller
+        .state()
+        .get_resource_usage(wily.as_u64())
+        .unwrap()
+        .expect("wilybench resource_usage row");
+    assert_eq!(wily_usage.ram_usage, 2774);
+
+    // 2. eosio::updateauth creating custom permission `waauth` on `alice` with WA(22B rpid):
+    //    288 + 75 = 363 bytes.
+    let alice_initial_ram = h
+        .controller
+        .state()
+        .get_resource_usage(alice.as_u64())
+        .unwrap()
+        .expect("alice resource_usage row")
+        .ram_usage;
+
+    let mut upd_create_data = FcWriter::new();
+    alice.fc_encode(&mut upd_create_data).unwrap();
+    wa_perm.fc_encode(&mut upd_create_data).unwrap();
+    active.fc_encode(&mut upd_create_data).unwrap();
+    wa_22_auth.fc_encode(&mut upd_create_data).unwrap();
+    let upd_create_trx = Transaction {
+        header: h.make_trx_header(0, 0),
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("updateauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: active,
+            }],
+            data: upd_create_data.into_bytes(),
+        }],
+        transaction_extensions: vec![],
+    };
+    let detailed = h
+        .apply_single_trx(upd_create_trx, &[h.alice_sk], 500)
+        .expect("updateauth creating WebAuthn permission must succeed");
+    assert_eq!(
+        detailed.transaction_traces[0].action_traces[0].account_ram_deltas,
+        BTreeMap::from([(alice, 363)]),
+        "updateauth creating WA(22B rpid) permission must bill 288 + 75 = 363 bytes"
+    );
+    assert_eq!(
+        h.controller
+            .state()
+            .get_resource_usage(alice.as_u64())
+            .unwrap()
+            .unwrap()
+            .ram_usage,
+        alice_initial_ram + 363
+    );
+
+    // 3. eosio::updateauth updating `alice@waauth` to WA key with rpid.len() == 93:
+    //    inner_len = 33 + 1 + 1 + 93 = 128 => varuint32(128) = 2 => shared_public_key = 131 => key_weight = 147.
+    //    delta = (288 + 147) - (288 + 75) = +72 bytes.
+    let wa_93 = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+        key_data: p256_point,
+        user_verification_type: 1,
+        rpid: vec![b'a'; 93],
+    });
+    let wa_93_auth = single_key_auth(wa_93);
+    let mut upd_modify_data = FcWriter::new();
+    alice.fc_encode(&mut upd_modify_data).unwrap();
+    wa_perm.fc_encode(&mut upd_modify_data).unwrap();
+    active.fc_encode(&mut upd_modify_data).unwrap();
+    wa_93_auth.fc_encode(&mut upd_modify_data).unwrap();
+    let upd_modify_trx = Transaction {
+        header: h.make_trx_header(0, 0),
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("updateauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: active,
+            }],
+            data: upd_modify_data.into_bytes(),
+        }],
+        transaction_extensions: vec![],
+    };
+    let detailed = h
+        .apply_single_trx(upd_modify_trx, &[h.alice_sk], 500)
+        .expect("updateauth modifying WebAuthn permission to 93B rpid must succeed");
+    assert_eq!(
+        detailed.transaction_traces[0].action_traces[0].account_ram_deltas,
+        BTreeMap::from([(alice, 72)]),
+        "updateauth from WA(22B rpid, 75B) to WA(93B rpid, 147B) must bill +72 bytes"
+    );
+    assert_eq!(
+        h.controller
+            .state()
+            .get_resource_usage(alice.as_u64())
+            .unwrap()
+            .unwrap()
+            .ram_usage,
+        alice_initial_ram + 435
+    );
+
+    // 4. eosio::deleteauth deleting `alice@waauth` must refund exact -(288 + 147) = -435 bytes.
+    let mut del_data = FcWriter::new();
+    alice.fc_encode(&mut del_data).unwrap();
+    wa_perm.fc_encode(&mut del_data).unwrap();
+    let del_trx = Transaction {
+        header: h.make_trx_header(0, 0),
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("deleteauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: active,
+            }],
+            data: del_data.into_bytes(),
+        }],
+        transaction_extensions: vec![],
+    };
+    let detailed = h
+        .apply_single_trx(del_trx, &[h.alice_sk], 500)
+        .expect("deleteauth on WebAuthn permission must succeed");
+    assert_eq!(
+        detailed.transaction_traces[0].action_traces[0].account_ram_deltas,
+        BTreeMap::from([(alice, -435)]),
+        "deleteauth on WA(93B rpid) permission must refund exactly -435 bytes"
+    );
+    assert_eq!(
+        h.controller
+            .state()
+            .get_resource_usage(alice.as_u64())
+            .unwrap()
+            .unwrap()
+            .ram_usage,
+        alice_initial_ram
+    );
+}

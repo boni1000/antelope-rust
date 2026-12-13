@@ -88,7 +88,7 @@ pub use ram::{
     kv_remove_deltas, kv_store_deltas, kv_update_deltas, newaccount_ram_delta,
     permission_billable_size, public_key_pack_size, secondary_remove_deltas,
     secondary_store_deltas, secondary_update_deltas, setabi_ram_delta, setcode_ram_delta,
-    wire_kv_index_object_ram, wire_kv_object_ram,
+    shared_public_key_billable_size, wire_kv_index_object_ram, wire_kv_object_ram,
 };
 pub use reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,

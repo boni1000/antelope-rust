@@ -3,7 +3,7 @@
 
 use antelope_primitives::{
     Checksum256, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel,
-    ProducerAuthority, Transaction, WirePublicKey, WireWebAuthnPublicKey,
+    ProducerAuthority, Transaction, WirePublicKey, WireWebAuthnPublicKey, varuint32_encoded_len,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::keys::{decode_u64_key, encode_permission_key, encode_u64_key};
@@ -107,6 +107,26 @@ pub struct ChainPermissionRow {
     pub auth: Authority,
 }
 
+/// Computes exact `fc::raw::pack_size(shared_public_key)` matching Spring's
+/// `shared_authority::get_billable_size()` (`authority.hpp:274-284`).
+///
+/// In Spring, `shared_public_key` is
+/// `std::variant<public_key_shim (K1), r1::public_key_shim, shared_string>`.
+/// WebAuthn keys are stored inside `shared_string` holding the packed `webauthn::public_key`
+/// (`inner_len = key.fc_encoded_len() - 1`), so `fc::raw::pack_size(k.key)` is
+/// `1 (variant tag) + varuint32(inner_len) + inner_len`.
+/// Fixed-size keys (`K1`, `R1`, and fork extensions) bill `key.fc_encoded_len()` unchanged.
+#[must_use]
+pub fn shared_public_key_billable_len(key: &WirePublicKey) -> u64 {
+    match key {
+        WirePublicKey::WebAuthn(_) => {
+            let inner_len = key.fc_encoded_len() - 1;
+            (1 + varuint32_encoded_len(inner_len as u32) + inner_len) as u64
+        }
+        _ => key.fc_encoded_len() as u64,
+    }
+}
+
 /// Computes exact Spring `shared_authority::get_billable_size()` (`authority.hpp:274-284`)
 /// across all [`WirePublicKey`] variants (including `EM` and `ED`).
 #[must_use]
@@ -116,7 +136,7 @@ pub fn chain_authority_billable_size(auth: &Authority) -> u64 {
     let mut keys_size = 0u64;
     for kw in &auth.keys {
         keys_size += BILLABLE_SIZE_KEY_WEIGHT;
-        keys_size += kw.key.fc_encoded_len() as u64;
+        keys_size += shared_public_key_billable_len(&kw.key);
     }
     accounts_size + waits_size + keys_size
 }
@@ -2811,5 +2831,106 @@ mod tests {
             1,
         )
         .expect("within objective CPU/NET limits must pass");
+    }
+
+    #[test]
+    fn webauthn_chain_authority_billable_size_matches_spring_shared_string() {
+        let p256_point: [u8; 33] = [
+            0x03, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
+            0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39,
+            0x45, 0xd8, 0x98, 0xc2, 0x96,
+        ];
+
+        // 1. Exact Vaulta mainnet wilybench.gm key: rpid = "vaulta.anchorwallet.io" (22 bytes).
+        let wa_key = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data: p256_point,
+            user_verification_type: 1,
+            rpid: b"vaulta.anchorwallet.io".to_vec(),
+        });
+        assert_eq!(wa_key.fc_encoded_len(), 58);
+        assert_eq!(shared_public_key_billable_len(&wa_key), 59);
+
+        let wa_auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: wa_key,
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(chain_authority_billable_size(&wa_auth), 75);
+        assert_eq!(chain_permission_billable_size(&wa_auth), 288 + 75);
+        assert_eq!(chain_newaccount_ram_delta(&wa_auth, &wa_auth), 2774);
+        assert_eq!(
+            chain_authority_billable_size(&wa_auth),
+            antelope_state::authority_billable_size(&chain_authority_to_state(&wa_auth))
+        );
+
+        // 2. Boundary: rpid.len() == 92 => inner_len = 127 => varuint32(127) = 1.
+        let wa_127 = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data: p256_point,
+            user_verification_type: 1,
+            rpid: vec![b'a'; 92],
+        });
+        assert_eq!(wa_127.fc_encoded_len(), 128);
+        assert_eq!(shared_public_key_billable_len(&wa_127), 1 + 1 + 127);
+        let auth_127 = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: wa_127,
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(chain_authority_billable_size(&auth_127), 16 + 129);
+        assert_eq!(
+            chain_authority_billable_size(&auth_127),
+            antelope_state::authority_billable_size(&chain_authority_to_state(&auth_127))
+        );
+
+        // 3. Boundary: rpid.len() == 93 => inner_len = 128 => varuint32(128) = 2.
+        let wa_128 = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data: p256_point,
+            user_verification_type: 1,
+            rpid: vec![b'a'; 93],
+        });
+        assert_eq!(wa_128.fc_encoded_len(), 129);
+        assert_eq!(shared_public_key_billable_len(&wa_128), 1 + 2 + 128);
+        let auth_128 = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: wa_128,
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(chain_authority_billable_size(&auth_128), 16 + 131);
+        assert_eq!(
+            chain_authority_billable_size(&auth_128),
+            antelope_state::authority_billable_size(&chain_authority_to_state(&auth_128))
+        );
+
+        // 4. K1 and R1 remain unchanged (34 bytes key + 16 = 50 bytes per key_weight).
+        let k1 = WirePublicKey::K1([0x02; 33]);
+        let r1 = WirePublicKey::R1(p256_point);
+        assert_eq!(shared_public_key_billable_len(&k1), 34);
+        assert_eq!(shared_public_key_billable_len(&r1), 34);
+        let k1_auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight { key: k1, weight: 1 }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        let r1_auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight { key: r1, weight: 1 }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(chain_authority_billable_size(&k1_auth), 50);
+        assert_eq!(chain_authority_billable_size(&r1_auth), 50);
     }
 }
