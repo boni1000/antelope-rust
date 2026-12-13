@@ -1465,7 +1465,7 @@ pub fn sha3_256_checked<B: HostBackend>(
 // Pure-Rust EIP-152 BLAKE2b Compression Function (`blake2_f`)
 // =============================================================================
 
-const BLAKE2B_IV: [u64; 8] = [
+pub(crate) const BLAKE2B_IV: [u64; 8] = [
     0x6a09_e667_f3bc_c908,
     0xbb67_ae85_84ca_a73b,
     0x3c6e_f372_fe94_f82b,
@@ -1476,7 +1476,7 @@ const BLAKE2B_IV: [u64; 8] = [
     0x5be0_cd19_137e_2179,
 ];
 
-const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
+pub(crate) const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
     [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
@@ -1490,7 +1490,7 @@ const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
 ];
 
 #[inline]
-fn blake2_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+pub(crate) fn blake2_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
     v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
     v[d] = (v[d] ^ v[a]).rotate_right(32);
     v[c] = v[c].wrapping_add(v[d]);
