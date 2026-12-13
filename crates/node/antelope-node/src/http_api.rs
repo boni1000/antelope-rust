@@ -1527,7 +1527,8 @@ pub trait ChainApiService: Send + Sync + 'static {
     fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError>;
 
     /// Reads header state for `/v1/chain/get_block_header_state`.
-    /// Default implementation derives header state directly from [`Self::get_signed_block`].
+    /// Default implementation derives header state directly from [`Self::get_signed_block`],
+    /// matching Spring `chain_plugin.cpp` (`read_only::get_block_header_state`).
     fn get_block_header_state(
         &self,
         lookup: BlockLookup,
@@ -1536,11 +1537,19 @@ pub trait ChainApiService: Send + Sync + 'static {
         let id = block
             .block_id()
             .map_err(|e| ApiError::Internal(format!("compute block_id failed: {e}")))?;
+        let additional_signatures = block
+            .block_extensions
+            .iter()
+            .find_map(|ext| match BlockExtension::from_extension(ext) {
+                Ok(BlockExtension::AdditionalBlockSignatures(add)) => Some(add.signatures),
+                _ => None,
+            })
+            .unwrap_or_default();
         Ok(BlockHeaderStateInfo {
             id,
             block_num: block.block_num(),
             header: block.signed_header,
-            additional_signatures: Vec::new(),
+            additional_signatures,
         })
     }
 
@@ -3731,17 +3740,56 @@ fn handle_get_block_header_state(
     let lookup = parse_block_lookup(val, "block_num_or_id")?;
     let state = service.get_block_header_state(lookup)?;
     let timing = service.timing_spec();
-    let header_obj = Value::Object(format_signed_block_header_fields(&state.header, &timing)?);
+    let mut header_map = format_signed_block_header_fields(&state.header, &timing)?;
+    // Spring `get_block_header_state` serializes `block_header_state_legacy` via `fc::to_variant`,
+    // which omits empty `std::optional` fields (`header.new_producers` when unset).
+    if state.header.header.new_producers.is_none() {
+        header_map.remove("new_producers");
+    }
+    let header_obj = Value::Object(header_map);
     let mut add_sigs = Vec::with_capacity(state.additional_signatures.len());
     for sig in &state.additional_signatures {
         add_sigs.push(Value::String(format_wire_signature(sig)?));
     }
+    // Match Spring `chain_plugin.cpp` (`read_only::get_block_header_state`) +
+    // `block_header_state_legacy.hpp`: populates `id`, `block_num`, `header`, and
+    // `additional_signatures`, emitting the exact Savanna/legacy defaults for all 10
+    // remaining `block_header_state_legacy` fields.
     Ok((
         200,
         json!({
             "id": state.id.to_string(),
             "block_num": state.block_num,
             "header": header_obj,
+            "dpos_proposed_irreversible_blocknum": 0u32,
+            "dpos_irreversible_blocknum": 0u32,
+            "blockroot_merkle": {
+                "_active_nodes": [],
+                "_node_count": 0u64,
+            },
+            "producer_to_last_produced": [],
+            "producer_to_last_implied_irb": [],
+            "valid_block_signing_authority": [
+                0u8,
+                {
+                    "threshold": 0u32,
+                    "keys": [],
+                }
+            ],
+            "confirm_count": [],
+            "active_schedule": {
+                "version": 0u32,
+                "producers": [],
+            },
+            "pending_schedule": {
+                "schedule_lib_num": 0u32,
+                "schedule_hash": Checksum256::ZERO.to_string(),
+                "schedule": {
+                    "version": 0u32,
+                    "producers": [],
+                },
+            },
+            "activated_protocol_features": Value::Null,
             "additional_signatures": add_sigs,
         }),
     ))

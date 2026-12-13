@@ -1191,3 +1191,655 @@ async fn issue9_four_new_spring_chain_endpoints_and_supported_apis() {
 
     srv.wait_stopped().await.unwrap();
 }
+
+#[tokio::test]
+async fn spring_formatting_parity_bool_float64_idle_usage_and_block_header_state() {
+    use antelope_chain::{get_account_info, get_table_rows_raw};
+    use antelope_state::Float64Key;
+    use antelope_state::types::{
+        AccountRow, ElasticLimitParameters, Ratio, ResourceLimitsConfigRow, ResourceLimitsRow,
+        ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
+    };
+
+    const SPRING_PARITY_ABI: &str = r#"{
+        "version": "eosio::abi/1.1",
+        "types": [],
+        "structs": [
+            {
+                "name": "producer_info",
+                "base": "",
+                "fields": [
+                    { "name": "owner", "type": "name" },
+                    { "name": "total_votes", "type": "float64" },
+                    { "name": "is_active", "type": "bool" }
+                ]
+            },
+            {
+                "name": "voter_info",
+                "base": "",
+                "fields": [
+                    { "name": "owner", "type": "name" },
+                    { "name": "is_proxy", "type": "bool" }
+                ]
+            },
+            {
+                "name": "setflag",
+                "base": "",
+                "fields": [
+                    { "name": "enabled", "type": "bool" },
+                    { "name": "backup", "type": "bool" }
+                ]
+            }
+        ],
+        "actions": [
+            { "name": "setflag", "type": "setflag", "ricardian_contract": "" }
+        ],
+        "tables": [
+            { "name": "producers", "index_type": "i64", "key_names": [], "key_types": [], "type": "producer_info" },
+            { "name": "voters", "index_type": "i64", "key_names": [], "key_types": [], "type": "voter_info" }
+        ],
+        "ricardian_clauses": [],
+        "error_messages": [],
+        "abi_extensions": [],
+        "variants": []
+    }"#;
+
+    struct VaultaFormattingService {
+        base: SpringParityService,
+        abi_bin: Vec<u8>,
+        state: Mutex<ChainState<MemBackend>>,
+        head_slot: BlockSlot,
+        head_time_us: i64,
+    }
+
+    impl ChainApiService for VaultaFormattingService {
+        fn timing_spec(&self) -> TimingSpec {
+            VAULTA_TIMING
+        }
+
+        fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+            self.base.get_info()
+        }
+
+        fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+            match lookup {
+                BlockLookup::Num(102) => {
+                    let mut prev = [0u8; 32];
+                    prev[0..4].copy_from_slice(&101u32.to_be_bytes());
+                    Ok(SignedBlock {
+                        signed_header: SignedBlockHeader {
+                            header: BlockHeader {
+                                timestamp: BlockSlot::new(306_065_673),
+                                producer: Name::from_str("bpa").unwrap(),
+                                confirmed: 0,
+                                previous: Checksum256::from_bytes(prev),
+                                transaction_mroot: Checksum256::ZERO,
+                                action_mroot: Checksum256::ZERO,
+                                schedule_version: 2_147_483_648,
+                                new_producers: None,
+                                header_extensions: Vec::new(),
+                            },
+                            producer_signature: WireSignature::K1([0x1fu8; 65]),
+                        },
+                        transactions: Vec::new(),
+                        block_extensions: Vec::new(),
+                    })
+                }
+                other => self.base.get_signed_block(other),
+            }
+        }
+
+        fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+            let guard = self.state.lock().unwrap();
+            get_account_info(
+                &guard,
+                account,
+                535_711_965,
+                self.head_slot,
+                self.head_time_us,
+                VAULTA_TIMING,
+            )
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
+        }
+
+        fn get_account_details(
+            &self,
+            query: &AccountDetailsQuery,
+        ) -> Result<AccountDetails, ApiError> {
+            let info = self.get_account(query.account)?;
+            let voter_row = {
+                let guard = self.state.lock().unwrap();
+                guard
+                    .kv_get(
+                        Name::from_str("eosio").unwrap().as_u64(),
+                        Name::from_str("eosio").unwrap().as_u64(),
+                        Name::from_str("voters").unwrap().as_u64(),
+                        query.account.as_u64(),
+                    )
+                    .unwrap()
+                    .map(|kv| kv.value)
+            };
+            Ok(AccountDetails {
+                info,
+                eosio_any_linked_actions: Vec::new(),
+                system: AccountSystemRows {
+                    eosio_abi: self.abi_bin.clone(),
+                    core_symbol: 0,
+                    core_token_row: None,
+                    total_resources: None,
+                    self_delegated_bandwidth: None,
+                    refund_request: None,
+                    voter_info: voter_row,
+                    rex_info: None,
+                },
+            })
+        }
+
+        fn get_abi_bytes(&self, _account: Name) -> Result<Vec<u8>, ApiError> {
+            Ok(self.abi_bin.clone())
+        }
+
+        fn get_code_hash(&self, _account: Name) -> Result<Checksum256, ApiError> {
+            Ok(Checksum256::ZERO)
+        }
+
+        fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+            Ok(RawCodeAndAbi {
+                account_name: account,
+                code_hash: Checksum256::ZERO,
+                vm_type: 0,
+                vm_version: 0,
+                wasm: Vec::new(),
+                abi: self.abi_bin.clone(),
+            })
+        }
+
+        fn get_table_rows_raw(
+            &self,
+            req: &TableRowsRequest,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            let guard = self.state.lock().unwrap();
+            get_table_rows_raw(&guard, req).map_err(ApiError::from)
+        }
+
+        fn get_currency_balance(
+            &self,
+            _code: Name,
+            _account: Name,
+            _symbol_filter: Option<&str>,
+        ) -> Result<Vec<antelope_chain::Asset>, ApiError> {
+            Ok(Vec::new())
+        }
+
+        fn get_currency_stats(
+            &self,
+            _code: Name,
+            _symbol: &str,
+        ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+            Ok(BTreeMap::new())
+        }
+
+        fn get_producers_raw(
+            &self,
+            _req: &ProducersQueryRequest,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            Ok(ProducersQueryResult::default())
+        }
+
+        fn get_required_keys(
+            &self,
+            _trx: &Transaction,
+            available_keys: &[WirePublicKey],
+        ) -> Result<Vec<WirePublicKey>, ApiError> {
+            Ok(available_keys.to_vec())
+        }
+
+        fn push_transaction(
+            &self,
+            _packed_trx: &PackedTransaction,
+            _read_only: bool,
+        ) -> Result<TransactionTrace, ApiError> {
+            Err(ApiError::BadRequest("not used".into()))
+        }
+    }
+
+    let abi_bin = Abieos::new()
+        .abi_json_to_bin(SPRING_PARITY_ABI)
+        .expect("compile ABI");
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+
+    let eosio = Name::from_str("eosio").unwrap();
+    let idle_acct = Name::from_str("wilybench.gm").unwrap();
+    let msig_acct = Name::from_str("eosio.msig").unwrap();
+    let producers_tbl = Name::from_str("producers").unwrap();
+    let voters_tbl = Name::from_str("voters").unwrap();
+
+    // Seed `eosio/producers` with two rows indexed by float64 negative votes (index_position = 2).
+    let top_votes = -555_927_869_185_103_953_920.0_f64;
+    let first_votes = -600_000_000_000_000_000_000.0_f64;
+    let mut handle = AbiHandle::from_bin(&abi_bin).unwrap();
+    let bp1 = Name::from_str("bpa").unwrap();
+    let bp2 = Name::from_str("bpb").unwrap();
+    let row1 = handle
+        .json_to_bin(
+            "producer_info",
+            &json!({ "owner": "bpa", "total_votes": -first_votes, "is_active": true }).to_string(),
+        )
+        .unwrap();
+    let row2 = handle
+        .json_to_bin(
+            "producer_info",
+            &json!({ "owner": "bpb", "total_votes": -top_votes, "is_active": false }).to_string(),
+        )
+        .unwrap();
+    for (pk, votes, data) in [
+        (bp1.as_u64(), first_votes, row1),
+        (bp2.as_u64(), top_votes, row2),
+    ] {
+        state
+            .kv_store(
+                eosio.as_u64(),
+                eosio.as_u64(),
+                producers_tbl.as_u64(),
+                eosio.as_u64(),
+                pk,
+                &data,
+            )
+            .unwrap();
+        state
+            .idx_double_store(
+                eosio.as_u64(),
+                eosio.as_u64(),
+                producers_tbl.as_u64(),
+                eosio.as_u64(),
+                pk,
+                Float64Key::new(votes).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Seed `eosio/voters` row for `wilybench.gm` with `is_proxy = false` -> must decode as `0`.
+    let voter_bin = handle
+        .json_to_bin(
+            "voter_info",
+            &json!({ "owner": "wilybench.gm", "is_proxy": false }).to_string(),
+        )
+        .unwrap();
+    state
+        .kv_store(
+            eosio.as_u64(),
+            eosio.as_u64(),
+            voters_tbl.as_u64(),
+            eosio.as_u64(),
+            idle_acct.as_u64(),
+            &voter_bin,
+        )
+        .unwrap();
+
+    // Seed resource limits state/config + accounts for `get_account` idle vs unlimited checks.
+    state
+        .put_resource_limits_state(&ResourceLimitsStateRow {
+            average_block_net_usage: UsageAccumulator::default(),
+            average_block_cpu_usage: UsageAccumulator::default(),
+            pending_net_usage: 0,
+            pending_cpu_usage: 0,
+            total_net_weight: 100,
+            total_cpu_weight: 100,
+            total_ram_bytes: 100_000,
+            virtual_net_limit: 40_000,
+            virtual_cpu_limit: 80_000,
+        })
+        .unwrap();
+    state
+        .put_resource_limits_config(&ResourceLimitsConfigRow {
+            cpu_limit_parameters: ElasticLimitParameters {
+                target: 20_000,
+                max: 200_000,
+                periods: 60,
+                max_multiplier: 1_000,
+                contract_rate: Ratio {
+                    numerator: 99,
+                    denominator: 100,
+                },
+                expand_rate: Ratio {
+                    numerator: 1_000,
+                    denominator: 999,
+                },
+            },
+            net_limit_parameters: ElasticLimitParameters {
+                target: 104_857,
+                max: 1_048_576,
+                periods: 60,
+                max_multiplier: 1_000,
+                contract_rate: Ratio {
+                    numerator: 99,
+                    denominator: 100,
+                },
+                expand_rate: Ratio {
+                    numerator: 1_000,
+                    denominator: 999,
+                },
+            },
+            account_cpu_usage_average_window: 1_000,
+            account_net_usage_average_window: 1_000,
+        })
+        .unwrap();
+
+    // `2026-12-06T15:32:49.500` -> slot 1_699_427_139 under Vaulta (2000-01-01 / 500ms)
+    let idle_created_slot = 1_699_427_139u32;
+    let head_slot = BlockSlot::new(1_700_625_792);
+    let head_time_us = VAULTA_TIMING.slot_to_timestamp_us(head_slot).unwrap();
+    let msig_used_slot = 1_314_500_000u32;
+
+    for (acct, created, weight, last_ord) in [
+        (idle_acct, idle_created_slot, 0i64, 0u32),
+        (eosio, 1_163_000_000, -1i64, head_slot.as_u32()),
+        (msig_acct, 1_163_200_000, -1i64, msig_used_slot),
+    ] {
+        state
+            .put_account(&AccountRow {
+                name: acct.as_u64(),
+                creation_date: created,
+                abi: Vec::new(),
+            })
+            .unwrap();
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: acct.as_u64(),
+                net_weight: weight,
+                cpu_weight: weight,
+                ram_bytes: if weight < 0 { -1 } else { 5_000 },
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: acct.as_u64(),
+                net_usage: UsageAccumulator {
+                    last_ordinal: last_ord,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                cpu_usage: UsageAccumulator {
+                    last_ordinal: last_ord,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                ram_usage: 3_046,
+            })
+            .unwrap();
+    }
+
+    let svc = Arc::new(VaultaFormattingService {
+        base: SpringParityService::new(VAULTA_TIMING),
+        abi_bin,
+        state: Mutex::new(state),
+        head_slot,
+        head_time_us,
+    });
+    let srv = HttpApiServer::bind(HttpApiConfig::new("127.0.0.1:0".parse().unwrap()), svc)
+        .await
+        .unwrap();
+    let base = format!("http://{}", srv.local_addr());
+    let client = reqwest::Client::new();
+
+    // Item 1 & Item 2: `get_table_rows` ABI `bool` (`is_active: 1`) + `float64` `next_key` (%.17f)
+    let page1: Value = client
+        .post(format!("{base}/v1/chain/get_table_rows"))
+        .json(&json!({
+            "code": "eosio",
+            "scope": "eosio",
+            "table": "producers",
+            "index_position": 2,
+            "key_type": "float64",
+            "limit": 1,
+            "json": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["more"], true);
+    assert_eq!(page1["rows"][0]["owner"], "bpa");
+    assert_eq!(page1["rows"][0]["is_active"], json!(1));
+    assert!(page1["rows"][0]["is_active"].is_u64());
+    assert_eq!(
+        page1["next_key"],
+        "-555927869185103953920.00000000000000000"
+    );
+
+    // Follow `next_key` to page 2 and verify `is_active: 0` + matching `total_votes` format.
+    let page2: Value = client
+        .post(format!("{base}/v1/chain/get_table_rows"))
+        .json(&json!({
+            "code": "eosio",
+            "scope": "eosio",
+            "table": "producers",
+            "index_position": 2,
+            "key_type": "float64",
+            "lower_bound": page1["next_key"],
+            "limit": 1,
+            "json": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["more"], false);
+    assert_eq!(page2["rows"][0]["owner"], "bpb");
+    assert_eq!(page2["rows"][0]["is_active"], json!(0));
+    assert!(page2["rows"][0]["is_active"].is_u64());
+    assert_eq!(
+        page2["rows"][0]["total_votes"],
+        "555927869185103953920.00000000000000000"
+    );
+
+    // Item 1: `abi_json_to_bin` accepts BOTH `true`/`false` AND `0`/`1`, and `abi_bin_to_json`
+    // always emits `0`/`1`.
+    let from_bools: Value = client
+        .post(format!("{base}/v1/chain/abi_json_to_bin"))
+        .json(&json!({
+            "code": "eosio",
+            "action": "setflag",
+            "args": { "enabled": true, "backup": false }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let from_ints: Value = client
+        .post(format!("{base}/v1/chain/abi_json_to_bin"))
+        .json(&json!({
+            "code": "eosio",
+            "action": "setflag",
+            "args": { "enabled": 1, "backup": 0 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(from_bools["binargs"], "0100");
+    assert_eq!(from_ints["binargs"], "0100");
+
+    let decoded_flag: Value = client
+        .post(format!("{base}/v1/chain/abi_bin_to_json"))
+        .json(&json!({
+            "code": "eosio",
+            "action": "setflag",
+            "binargs": "0100"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decoded_flag["args"], json!({ "enabled": 1, "backup": 0 }));
+    assert!(decoded_flag["args"]["enabled"].is_u64());
+    assert!(decoded_flag["args"]["backup"].is_u64());
+
+    // Item 1 + Item 3: `get_account` idle account -> `last_usage_update_time == created`,
+    // `voter_info.is_proxy == 0`, `subjective_cpu_bill_limit` stays at epoch.
+    let idle_resp: Value = client
+        .post(format!("{base}/v1/chain/get_account"))
+        .json(&json!({ "account_name": "wilybench.gm" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        idle_resp["net_limit"]["last_usage_update_time"],
+        idle_resp["created"]
+    );
+    assert_eq!(
+        idle_resp["cpu_limit"]["last_usage_update_time"],
+        idle_resp["created"]
+    );
+    assert_ne!(
+        idle_resp["net_limit"]["last_usage_update_time"],
+        "2000-01-01T00:00:00.000"
+    );
+    assert_eq!(
+        idle_resp["subjective_cpu_bill_limit"]["last_usage_update_time"],
+        "2000-01-01T00:00:00.000"
+    );
+    assert_eq!(idle_resp["voter_info"]["is_proxy"], json!(0));
+    assert!(idle_resp["voter_info"]["is_proxy"].is_u64());
+
+    // Item 3: `eosio` (unlimited, last updated at head via `onblock`) -> `head_block_time`,
+    // `eosio.msig` (unlimited, historical `last_ordinal`) -> preserves its historical timestamp.
+    let eosio_resp: Value = client
+        .post(format!("{base}/v1/chain/get_account"))
+        .json(&json!({ "account_name": "eosio" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eosio_resp["net_limit"]["used"], -1);
+    assert_eq!(
+        eosio_resp["net_limit"]["last_usage_update_time"],
+        eosio_resp["head_block_time"]
+    );
+    assert_eq!(
+        eosio_resp["cpu_limit"]["last_usage_update_time"],
+        eosio_resp["head_block_time"]
+    );
+
+    let msig_resp: Value = client
+        .post(format!("{base}/v1/chain/get_account"))
+        .json(&json!({ "account_name": "eosio.msig" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msig_resp["net_limit"]["used"], -1);
+    assert_ne!(
+        msig_resp["net_limit"]["last_usage_update_time"],
+        msig_resp["head_block_time"]
+    );
+    assert_ne!(
+        msig_resp["net_limit"]["last_usage_update_time"],
+        msig_resp["created"]
+    );
+
+    // Item 5: `get_block_header_state` returns all 14 Spring `block_header_state_legacy` fields
+    // and extracts `additional_signatures` from block extension ID 2 when present.
+    let bhs100: Value = client
+        .post(format!("{base}/v1/chain/get_block_header_state"))
+        .json(&json!({ "block_num_or_id": 100 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut keys: Vec<&str> = bhs100
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "activated_protocol_features",
+            "active_schedule",
+            "additional_signatures",
+            "block_num",
+            "blockroot_merkle",
+            "confirm_count",
+            "dpos_irreversible_blocknum",
+            "dpos_proposed_irreversible_blocknum",
+            "header",
+            "id",
+            "pending_schedule",
+            "producer_to_last_implied_irb",
+            "producer_to_last_produced",
+            "valid_block_signing_authority",
+        ]
+    );
+    assert_eq!(bhs100["block_num"], 100);
+    assert_eq!(bhs100["dpos_proposed_irreversible_blocknum"], 0);
+    assert_eq!(bhs100["dpos_irreversible_blocknum"], 0);
+    assert_eq!(
+        bhs100["blockroot_merkle"],
+        json!({ "_active_nodes": [], "_node_count": 0 })
+    );
+    assert_eq!(bhs100["producer_to_last_produced"], json!([]));
+    assert_eq!(bhs100["producer_to_last_implied_irb"], json!([]));
+    assert_eq!(
+        bhs100["valid_block_signing_authority"],
+        json!([0, { "threshold": 0, "keys": [] }])
+    );
+    assert_eq!(bhs100["confirm_count"], json!([]));
+    assert_eq!(
+        bhs100["active_schedule"],
+        json!({ "version": 0, "producers": [] })
+    );
+    assert_eq!(
+        bhs100["pending_schedule"],
+        json!({
+            "schedule_lib_num": 0,
+            "schedule_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "schedule": { "version": 0, "producers": [] }
+        })
+    );
+    assert!(bhs100["activated_protocol_features"].is_null());
+    // `header.new_producers` is omitted when unset (matching Spring `fc::to_variant`).
+    assert!(bhs100["header"].get("new_producers").is_none());
+    assert!(bhs100["header"]["header_extensions"].is_array());
+    // Block 100 carries an AdditionalBlockSignatures extension -> extracted into top-level array.
+    let add_sigs_100 = bhs100["additional_signatures"].as_array().unwrap();
+    assert_eq!(add_sigs_100.len(), 1);
+    assert!(add_sigs_100[0].as_str().unwrap().starts_with("SIG_K1_"));
+
+    // Block 102 has no AdditionalBlockSignatures extension -> empty array.
+    let bhs102: Value = client
+        .post(format!("{base}/v1/chain/get_block_header_state"))
+        .json(&json!({ "block_num_or_id": 102 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bhs102["block_num"], 102);
+    assert_eq!(bhs102["additional_signatures"], json!([]));
+
+    srv.wait_stopped().await.unwrap();
+}

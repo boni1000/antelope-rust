@@ -684,7 +684,7 @@ pub fn get_account_info<B: FinalizedBackend>(
         None => (0, UsageAccumulator::default(), UsageAccumulator::default()),
     };
 
-    let (net_limit, cpu_limit) = match (rls, rl_cfg) {
+    let (mut net_limit, mut cpu_limit) = match (rls, rl_cfg) {
         (Some(s), Some(c)) => (
             compute_resource_limit_detail(
                 net_weight,
@@ -722,6 +722,15 @@ pub fn get_account_info<B: FinalizedBackend>(
             },
         ),
     };
+    // Match Spring `chain_plugin.cpp` (`read_only::get_account`): an account that has never
+    // incurred resource usage keeps `last_ordinal == 0` in consensus state (`initialize_account`),
+    // and `get_account` falls back to `acct.creation_date` at query time.
+    if net_limit.last_usage_update_slot == 0 {
+        net_limit.last_usage_update_slot = acct.creation_date;
+    }
+    if cpu_limit.last_usage_update_slot == 0 {
+        cpu_limit.last_usage_update_slot = acct.creation_date;
+    }
 
     // Collect all linked actions for `account` grouped by `required_permission`.
     let mut links_by_perm: BTreeMap<u64, Vec<(Name, Name)>> = BTreeMap::new();
@@ -1328,6 +1337,22 @@ fn query_idx256_rows<B: FinalizedBackend>(
     })
 }
 
+/// Formats an `f64` using Spring's `fc::variant::as_string()` (`s_fc_to_string`:
+/// `std::setprecision(digits10 + 2) << std::fixed`, i.e., 17 fixed fractional digits,
+/// with `"NaN"`, `"Infinity"`, `"-Infinity"` for non-finite values).
+#[must_use]
+pub fn format_spring_f64(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_owned()
+    } else if v == f64::INFINITY {
+        "Infinity".to_owned()
+    } else if v == f64::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else {
+        format!("{v:.17}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn query_idx_double_rows<B: FinalizedBackend>(
     state: &ChainState<B>,
@@ -1364,7 +1389,7 @@ fn query_idx_double_rows<B: FinalizedBackend>(
             }
             if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
-                next_key = sec.to_f64().to_string();
+                next_key = format_spring_f64(sec.to_f64());
                 break;
             }
             scanned += 1;
@@ -1392,7 +1417,7 @@ fn query_idx_double_rows<B: FinalizedBackend>(
             }
             if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
-                next_key = sec.to_f64().to_string();
+                next_key = format_spring_f64(sec.to_f64());
                 break;
             }
             scanned += 1;
@@ -2078,6 +2103,16 @@ pub struct AccountsByAuthorizersResult {
 ///
 /// Seeks directly to `req.lower_bound` via `with_lower_bound_slot` and terminates immediately
 /// once `limit + 1` matches are discovered, preventing memory spikes on high-fanout authorizers.
+///
+/// # Ordering vs. Spring `account_query_db`
+///
+/// Spring's `account_query_db` stores entries in `boost::bimap<multiset_of<weighted<T>>,
+/// multiset_of<permission_info::cref>>`, iterating `account_set` then `key_set` by
+/// `(authorizer, weight)` with ties in non-deterministic insertion order (`permission_object::id`
+/// at startup, then runtime `updateauth` commit order). `antelope-rust` intentionally returns the
+/// same matching set in deterministic `(account_name, permission_name, authorizer)` order in both
+/// this core scan and `antelope_node::account_query_index::AccountQueryIndex` so PRR-044
+/// `lower_bound` cursors and streaming `QueryBudget` scans remain stable and resumable.
 pub fn get_accounts_by_authorizers<B: FinalizedBackend>(
     state: &ChainState<B>,
     req: &AccountsByAuthorizersRequest,
@@ -3109,5 +3144,333 @@ mod tests {
         );
         assert!(info.net_limit.current_used < info.net_limit.used);
         assert_eq!(info.net_limit.last_usage_update_slot, 200);
+    }
+
+    #[test]
+    fn get_account_idle_last_usage_update_slot_falls_back_to_creation_date() {
+        use antelope_state::types::{
+            ElasticLimitParameters, Ratio, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow,
+        };
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow {
+                average_block_net_usage: UsageAccumulator::default(),
+                average_block_cpu_usage: UsageAccumulator::default(),
+                pending_net_usage: 0,
+                pending_cpu_usage: 0,
+                total_net_weight: 100,
+                total_cpu_weight: 100,
+                total_ram_bytes: 8_192,
+                virtual_net_limit: 40_000,
+                virtual_cpu_limit: 80_000,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 60,
+                    max_multiplier: 1_000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 60,
+                    max_multiplier: 1_000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 1_000,
+                account_net_usage_average_window: 1_000,
+            })
+            .unwrap();
+
+        let head_slot = BlockSlot::new(1_700_000_000);
+        let head_time_us = TimingSpec::ANTELOPE_500MS
+            .slot_to_timestamp_us(head_slot)
+            .unwrap();
+
+        // 1. Idle account (e.g. `wilybench.gm` / `eosio.null`): `last_ordinal == 0` in state,
+        //    must report `creation_date` without mutating consensus state.
+        let idle = Name::from_str("wilybench.gm").unwrap();
+        let idle_creation_slot = 1_697_644_339u32; // 2026-12-06T15:32:49.500
+        state
+            .put_account(&AccountRow {
+                name: idle.as_u64(),
+                creation_date: idle_creation_slot,
+                abi: Vec::new(),
+            })
+            .unwrap();
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: idle.as_u64(),
+                net_weight: 0,
+                cpu_weight: 0,
+                ram_bytes: 5_000,
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: idle.as_u64(),
+                net_usage: UsageAccumulator::default(),
+                cpu_usage: UsageAccumulator::default(),
+                ram_usage: 3_046,
+            })
+            .unwrap();
+
+        let idle_info = get_account_info(
+            &state,
+            idle,
+            500,
+            head_slot,
+            head_time_us,
+            TimingSpec::ANTELOPE_500MS,
+        )
+        .unwrap()
+        .expect("idle info");
+        assert_eq!(idle_info.net_limit.used, 0);
+        assert_eq!(idle_info.cpu_limit.used, 0);
+        assert_eq!(
+            idle_info.net_limit.last_usage_update_slot,
+            idle_creation_slot
+        );
+        assert_eq!(
+            idle_info.cpu_limit.last_usage_update_slot,
+            idle_creation_slot
+        );
+        // Consensus state remains untouched (`last_ordinal == 0`).
+        let stored_usage = state.get_resource_usage(idle.as_u64()).unwrap().unwrap();
+        assert_eq!(stored_usage.net_usage.last_ordinal, 0);
+        assert_eq!(stored_usage.cpu_usage.last_ordinal, 0);
+
+        // 2. Unlimited account (`weight == -1`) with non-zero `last_ordinal` (like `eosio` at
+        //    `head_slot` from `onblock`, or `eosio.msig` at a historical slot): preserves exact
+        //    `usage.last_ordinal` and does NOT overwrite with `creation_date` or `head_slot`.
+        let msig = Name::from_str("eosio.msig").unwrap();
+        let msig_creation_slot = 1_163_200_970u32;
+        let msig_last_slot = 1_314_500_000u32;
+        state
+            .put_account(&AccountRow {
+                name: msig.as_u64(),
+                creation_date: msig_creation_slot,
+                abi: Vec::new(),
+            })
+            .unwrap();
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: msig.as_u64(),
+                net_weight: -1,
+                cpu_weight: -1,
+                ram_bytes: -1,
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: msig.as_u64(),
+                net_usage: UsageAccumulator {
+                    last_ordinal: msig_last_slot,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                cpu_usage: UsageAccumulator {
+                    last_ordinal: msig_last_slot,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                ram_usage: 0,
+            })
+            .unwrap();
+        let msig_info = get_account_info(
+            &state,
+            msig,
+            500,
+            head_slot,
+            head_time_us,
+            TimingSpec::ANTELOPE_500MS,
+        )
+        .unwrap()
+        .expect("msig info");
+        assert_eq!(msig_info.net_limit.used, -1);
+        assert_eq!(msig_info.net_limit.available, -1);
+        assert_eq!(msig_info.net_limit.max, -1);
+        assert_eq!(msig_info.net_limit.last_usage_update_slot, msig_last_slot);
+        assert_eq!(msig_info.cpu_limit.last_usage_update_slot, msig_last_slot);
+
+        // 3. Mixed account: one accumulator active (`net` at 900) and one idle (`cpu` at 0)
+        //    -> `net` preserves 900, `cpu` falls back to `creation_date`.
+        let mixed = Name::from_str("mixedacct").unwrap();
+        state
+            .put_account(&AccountRow {
+                name: mixed.as_u64(),
+                creation_date: 777,
+                abi: Vec::new(),
+            })
+            .unwrap();
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: mixed.as_u64(),
+                net_weight: 10,
+                cpu_weight: 10,
+                ram_bytes: 4_096,
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: mixed.as_u64(),
+                net_usage: UsageAccumulator {
+                    last_ordinal: 900,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                cpu_usage: UsageAccumulator::default(),
+                ram_usage: 0,
+            })
+            .unwrap();
+        let mixed_info = get_account_info(
+            &state,
+            mixed,
+            500,
+            head_slot,
+            head_time_us,
+            TimingSpec::ANTELOPE_500MS,
+        )
+        .unwrap()
+        .expect("mixed info");
+        assert_eq!(mixed_info.net_limit.last_usage_update_slot, 900);
+        assert_eq!(mixed_info.cpu_limit.last_usage_update_slot, 777);
+    }
+
+    #[test]
+    fn float64_next_key_matches_spring_fixed17_format() {
+        assert_eq!(
+            format_spring_f64(-555_927_869_185_103_953_920.0),
+            "-555927869185103953920.00000000000000000"
+        );
+        assert_eq!(
+            format_spring_f64(f64::from_bits(0x421e_0f6c_ad92_2e01)),
+            "32276949860.54492568969726562"
+        );
+        assert_eq!(format_spring_f64(0.0), "0.00000000000000000");
+        assert_eq!(format_spring_f64(f64::NAN), "NaN");
+        assert_eq!(format_spring_f64(f64::INFINITY), "Infinity");
+        assert_eq!(format_spring_f64(f64::NEG_INFINITY), "-Infinity");
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let code = Name::from_str("eosio").unwrap();
+        let scope = code.as_u64();
+        let table = Name::from_str("producers").unwrap();
+        let sec_table = table.as_u64(); // index_position = 2 -> base table name
+
+        let v1 = -555_927_869_185_103_953_920.0_f64;
+        let v2 = -123_456_789.5_f64;
+        let v3 = 0.0_f64;
+        for (pk, val) in [(1u64, v1), (2u64, v2), (3u64, v3)] {
+            state
+                .kv_store(
+                    code.as_u64(),
+                    scope,
+                    table.as_u64(),
+                    code.as_u64(),
+                    pk,
+                    &pk.to_le_bytes(),
+                )
+                .unwrap();
+            state
+                .idx_double_store(
+                    code.as_u64(),
+                    scope,
+                    sec_table,
+                    code.as_u64(),
+                    pk,
+                    Float64Key::new(val).unwrap(),
+                )
+                .unwrap();
+        }
+
+        // Forward pagination: page 1 returns pk=1 (v1), next_key is formatted v2 with 17 decimals.
+        let fwd1 = get_table_rows_raw(
+            &state,
+            &TableRowsRequest {
+                code,
+                scope,
+                table,
+                index_position: 2,
+                index_kind: TableIndexKind::SecondaryFloat64,
+                lower_bound: None,
+                upper_bound: None,
+                limit: 1,
+                reverse: false,
+                show_payer: false,
+            },
+        )
+        .unwrap();
+        assert!(fwd1.more);
+        assert_eq!(fwd1.rows.len(), 1);
+        assert_eq!(fwd1.rows[0].primary_key, 1);
+        assert_eq!(fwd1.next_key, "-123456789.50000000000000000");
+
+        // Feed next_key back as lower_bound -> page 2 returns pk=2, next_key is "0.00000000000000000".
+        let fwd2 = get_table_rows_raw(
+            &state,
+            &TableRowsRequest {
+                code,
+                scope,
+                table,
+                index_position: 2,
+                index_kind: TableIndexKind::SecondaryFloat64,
+                lower_bound: Some(TableBoundKey::Float64Bits(
+                    fwd1.next_key.parse::<f64>().unwrap().to_bits(),
+                )),
+                upper_bound: None,
+                limit: 1,
+                reverse: false,
+                show_payer: false,
+            },
+        )
+        .unwrap();
+        assert!(fwd2.more);
+        assert_eq!(fwd2.rows[0].primary_key, 2);
+        assert_eq!(fwd2.next_key, "0.00000000000000000");
+
+        // Reverse pagination: page 1 returns pk=3, page 2 returns pk=2 with next_key = exact v1.
+        let rev = get_table_rows_raw(
+            &state,
+            &TableRowsRequest {
+                code,
+                scope,
+                table,
+                index_position: 2,
+                index_kind: TableIndexKind::SecondaryFloat64,
+                lower_bound: None,
+                upper_bound: None,
+                limit: 2,
+                reverse: true,
+                show_payer: false,
+            },
+        )
+        .unwrap();
+        assert!(rev.more);
+        assert_eq!(
+            rev.rows.iter().map(|r| r.primary_key).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        assert_eq!(rev.next_key, "-555927869185103953920.00000000000000000");
     }
 }
