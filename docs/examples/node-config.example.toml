@@ -74,6 +74,13 @@ peers = [
 # maximum (0 = no cooldown):
 # misbehavior_cooldown_secs = 10
 # misbehavior_cooldown_max_secs = 600
+# Chain-writer time (ms) one inbound host's gossiped transactions may use in a burst without
+# being queued (they failed, or the pool did not take them), and how much of it returns per
+# second (0 budget = no limit). A host with none left has its transactions dropped unexecuted.
+# Hosts that have had no transaction queued also share four times the budget and five times
+# the refill between them:
+# failed_trx_budget_ms = 250
+# failed_trx_refill_ms_per_sec = 50
 # Optional hybrid post-quantum TLS 1.3 (X25519MLKEM768) on P2P links:
 # pq_tls = false
 # tls_cert = "certs/p2p.pem"

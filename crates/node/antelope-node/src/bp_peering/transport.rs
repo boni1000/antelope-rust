@@ -922,6 +922,7 @@ mod tests {
             cooldown: Duration::from_secs(60),
             cooldown_max: Duration::from_secs(60),
             limit_loopback: true,
+            ..Default::default()
         };
         let registry = Arc::new(PeerRegistry::new());
         registry.set_bp_transport(producer.clone()).unwrap();

@@ -280,6 +280,15 @@ pub struct P2pConfigSection {
     /// Upper bound of the doubling cooldown in seconds (default 600). A host's strikes are
     /// forgotten once it has gone twice this long without a new one.
     pub misbehavior_cooldown_max_secs: Option<u64>,
+    /// Milliseconds of chain-writer time one inbound host's gossiped transactions may use in
+    /// a burst without being queued (default 250, `0` = no limit). While a host has none
+    /// left, its transactions are dropped without being executed. Hosts that have had no
+    /// transaction queued also share four times this between them.
+    pub failed_trx_budget_ms: Option<u64>,
+    /// Milliseconds of that budget returned per second (default 50, at least 1): the share of
+    /// the chain writer one host's unqueued transactions can hold over time. The shared budget
+    /// refills at five times this rate.
+    pub failed_trx_refill_ms_per_sec: Option<u64>,
     /// Enable opt-in hybrid PQ TLS 1.3 (`X25519MLKEM768`) transport for P2P mesh links (default: `false`).
     pub pq_tls: bool,
     /// Optional PEM certificate chain path for P2P TLS listener/peer identity.
@@ -1883,8 +1892,36 @@ pub fn resolve_run_options(
             .p2p
             .misbehavior_cooldown_max_secs
             .map_or(admission_defaults.cooldown_max, Duration::from_secs),
+        failed_trx_burst: cfg
+            .p2p
+            .failed_trx_budget_ms
+            .map_or(admission_defaults.failed_trx_burst, Duration::from_millis),
+        failed_trx_refill_per_sec: cfg.p2p.failed_trx_refill_ms_per_sec.map_or(
+            admission_defaults.failed_trx_refill_per_sec,
+            Duration::from_millis,
+        ),
         ..admission_defaults
     };
+    anyhow::ensure!(
+        !p2p_inbound_admission.failed_trx_refill_per_sec.is_zero(),
+        "p2p failed_trx_refill_ms_per_sec must be at least 1; set failed_trx_budget_ms = 0 to turn the limit off"
+    );
+    for (name, value) in [
+        (
+            "failed_trx_budget_ms",
+            p2p_inbound_admission.failed_trx_burst,
+        ),
+        (
+            "failed_trx_refill_ms_per_sec",
+            p2p_inbound_admission.failed_trx_refill_per_sec,
+        ),
+    ] {
+        anyhow::ensure!(
+            value <= crate::p2p_admission::MAX_FAILED_TRX_BUDGET,
+            "p2p {name} must not exceed {} (one hour)",
+            crate::p2p_admission::MAX_FAILED_TRX_BUDGET.as_millis()
+        );
+    }
     anyhow::ensure!(
         p2p_inbound_admission.cooldown_max >= p2p_inbound_admission.cooldown,
         "p2p misbehavior_cooldown_max_secs must not be less than misbehavior_cooldown_secs"
@@ -3250,8 +3287,35 @@ finality_data_history = false
                 cooldown: Duration::from_secs(5),
                 cooldown_max: Duration::from_secs(60),
                 limit_loopback: false,
+                ..InboundAdmissionConfig::default()
             }
         );
+
+        let budget = NodeConfigFile::from_toml_str(
+            "[p2p]\nfailed_trx_budget_ms = 400\nfailed_trx_refill_ms_per_sec = 20\n",
+        )
+        .expect("valid config");
+        let budget = resolve_run_options(Some(budget), base()).expect("budget values");
+        assert_eq!(
+            budget.p2p_inbound_admission.failed_trx_burst,
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            budget.p2p_inbound_admission.failed_trx_refill_per_sec,
+            Duration::from_millis(20)
+        );
+        let budget_off = NodeConfigFile::from_toml_str("[p2p]\nfailed_trx_budget_ms = 0\n")
+            .expect("valid config");
+        let budget_off = resolve_run_options(Some(budget_off), base()).expect("limit off");
+        assert!(budget_off.p2p_inbound_admission.failed_trx_burst.is_zero());
+        for bad in [
+            "[p2p]\nfailed_trx_refill_ms_per_sec = 0\n",
+            "[p2p]\nfailed_trx_budget_ms = 3600001\n",
+            "[p2p]\nfailed_trx_refill_ms_per_sec = 3600001\n",
+        ] {
+            let file = NodeConfigFile::from_toml_str(bad).expect("valid config");
+            resolve_run_options(Some(file), base()).expect_err(bad);
+        }
 
         let off = NodeConfigFile::from_toml_str(
             "[p2p]\nmax_peers_per_host = 0\nmisbehavior_cooldown_secs = 0\n",
