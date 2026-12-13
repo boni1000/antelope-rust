@@ -624,7 +624,10 @@ fn compute_resource_limit_detail(
         (u128::from(decayed.value_ex) * window_size).div_ceil(u128::from(RATE_LIMITING_PRECISION));
     let virtual_capacity = window_size * u128::from(virtual_limit);
     let max_use = (virtual_capacity * u128::from(weight as u64)) / u128::from(total_weight);
-    let avail = max_use.saturating_sub(current_used);
+    // Match Spring `get_account_cpu_limit_ex` / `get_account_net_limit_ex`:
+    // `available` is computed against undecayed `raw_used` (clamped at 0 when over-limit),
+    // while `current_used` reflects usage decayed to `head_slot`.
+    let avail = max_use.saturating_sub(raw_used);
     Ok(AccountResourceLimit {
         used: raw_used.min(i64::MAX as u128) as i64,
         available: avail.min(i64::MAX as u128) as i64,
@@ -2867,5 +2870,210 @@ mod tests {
         assert!(AccountsByAuthorizersCursor::from_str("alice@active:bogus").is_err());
         assert!(AccountsByAuthorizersCursor::from_str("alice@active:k:zzzz").is_err());
         assert!(AccountsByAuthorizersCursor::from_str("alice@active:a:bob@").is_err());
+    }
+
+    #[test]
+    fn get_account_resource_limits_match_spring_available_and_edge_cases() {
+        use antelope_state::types::{
+            ElasticLimitParameters, Ratio, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow,
+        };
+
+        // 1. Direct `compute_resource_limit_detail` with a stale accumulator (`last_ordinal < head_slot`):
+        //    `available` must equal `max - used` (undecayed), while `current_used < used`.
+        let window: u32 = 1_000;
+        let virtual_limit: u64 = 100_000; // virtual_capacity = 100_000_000
+        let stale_usage = UsageAccumulator {
+            last_ordinal: 100,
+            value_ex: 20_000 * RATE_LIMITING_PRECISION, // raw_used = 20_000 * 1_000 = 20_000_000
+            consumed: 0,
+        };
+        let detail = compute_resource_limit_detail(
+            1,
+            2, // max_use = 50_000_000
+            virtual_limit,
+            window,
+            stale_usage,
+            600, // 500 slots elapsed -> decays by 50%
+            10,
+        )
+        .unwrap();
+        assert_eq!(detail.max, 50_000_000);
+        assert_eq!(detail.used, 20_000_000);
+        assert_eq!(detail.available, detail.max - detail.used);
+        assert_eq!(detail.available, 30_000_000);
+        assert!(
+            detail.current_used < detail.used,
+            "expected decayed current_used ({}) < raw used ({})",
+            detail.current_used,
+            detail.used
+        );
+        assert_eq!(detail.last_usage_update_slot, 100);
+
+        // 2. Over-limit account whose decayed `current_used` has fallen below `max`,
+        //    but undecayed `used` still exceeds `max`: `available` must clamp to 0.
+        let over_limit_usage = UsageAccumulator {
+            last_ordinal: 100,
+            value_ex: 60_000 * RATE_LIMITING_PRECISION, // raw_used = 60_000_000 > max (50_000_000)
+            consumed: 0,
+        };
+        let over_limit = compute_resource_limit_detail(
+            1,
+            2,
+            virtual_limit,
+            window,
+            over_limit_usage,
+            600, // current_used decays to ~30_000_000 < max
+            10,
+        )
+        .unwrap();
+        assert_eq!(over_limit.max, 50_000_000);
+        assert_eq!(over_limit.used, 60_000_000);
+        assert!(over_limit.current_used < over_limit.max);
+        assert_eq!(over_limit.available, 0);
+
+        // Exact boundary: `used == max` -> `available == 0`.
+        let exact_limit_usage = UsageAccumulator {
+            last_ordinal: 100,
+            value_ex: 50_000 * RATE_LIMITING_PRECISION,
+            consumed: 0,
+        };
+        let exact_limit =
+            compute_resource_limit_detail(1, 2, virtual_limit, window, exact_limit_usage, 600, 10)
+                .unwrap();
+        assert_eq!(exact_limit.available, 0);
+        assert!(exact_limit.current_used < exact_limit.used);
+
+        // 3. Unlimited (`weight < 0`), zero `total_weight`, and zero `window`: all report `-1`
+        //    while preserving `last_usage_update_slot`.
+        for (w, tw, win) in [(-1, 2, window), (1, 0, window), (1, 2, 0)] {
+            let unlimited =
+                compute_resource_limit_detail(w, tw, virtual_limit, win, stale_usage, 600, 10)
+                    .unwrap();
+            assert_eq!(
+                unlimited,
+                AccountResourceLimit {
+                    used: -1,
+                    available: -1,
+                    max: -1,
+                    last_usage_update_slot: 100,
+                    current_used: -1,
+                }
+            );
+        }
+
+        // 4. End-to-end `get_account_info` verifies both `cpu_limit` and `net_limit`
+        //    with stale accumulators against `ChainState`.
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let bob = Name::from_str("bob").unwrap();
+        state
+            .put_account(&AccountRow {
+                name: bob.as_u64(),
+                creation_date: 10,
+                abi: Vec::new(),
+            })
+            .unwrap();
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: bob.as_u64(),
+                net_weight: 25,
+                cpu_weight: 50,
+                ram_bytes: 8_192,
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: bob.as_u64(),
+                net_usage: UsageAccumulator {
+                    last_ordinal: 200,
+                    value_ex: 5_000 * RATE_LIMITING_PRECISION,
+                    consumed: 0,
+                },
+                cpu_usage: UsageAccumulator {
+                    last_ordinal: 150,
+                    value_ex: 10_000 * RATE_LIMITING_PRECISION,
+                    consumed: 0,
+                },
+                ram_usage: 1_024,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow {
+                average_block_net_usage: UsageAccumulator::default(),
+                average_block_cpu_usage: UsageAccumulator::default(),
+                pending_net_usage: 0,
+                pending_cpu_usage: 0,
+                total_net_weight: 100,
+                total_cpu_weight: 100,
+                total_ram_bytes: 8_192,
+                virtual_net_limit: 40_000,
+                virtual_cpu_limit: 80_000,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 60,
+                    max_multiplier: 1_000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 60,
+                    max_multiplier: 1_000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 1_000,
+                account_net_usage_average_window: 1_000,
+            })
+            .unwrap();
+
+        let info = get_account_info(
+            &state,
+            bob,
+            50,
+            BlockSlot::new(700),
+            350_000_000,
+            TimingSpec::ANTELOPE_500MS,
+        )
+        .unwrap()
+        .expect("bob info");
+
+        // CPU: max = (1_000 * 80_000 * 50) / 100 = 40_000_000; used = 10_000_000.
+        assert_eq!(info.cpu_limit.max, 40_000_000);
+        assert_eq!(info.cpu_limit.used, 10_000_000);
+        assert_eq!(
+            info.cpu_limit.available,
+            info.cpu_limit.max - info.cpu_limit.used
+        );
+        assert!(info.cpu_limit.current_used < info.cpu_limit.used);
+        assert_eq!(info.cpu_limit.last_usage_update_slot, 150);
+
+        // NET: max = (1_000 * 40_000 * 25) / 100 = 10_000_000; used = 5_000_000.
+        assert_eq!(info.net_limit.max, 10_000_000);
+        assert_eq!(info.net_limit.used, 5_000_000);
+        assert_eq!(
+            info.net_limit.available,
+            info.net_limit.max - info.net_limit.used
+        );
+        assert!(info.net_limit.current_used < info.net_limit.used);
+        assert_eq!(info.net_limit.last_usage_update_slot, 200);
     }
 }
