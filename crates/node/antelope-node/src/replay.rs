@@ -116,6 +116,9 @@ pub struct ReplayConfig {
     pub redb_path: Option<PathBuf>,
     /// Persistent `libmdbx` directory path (required when `backend == ReplayBackendKind::Mdbx`).
     pub mdbx_path: Option<PathBuf>,
+    /// Optional RAM budget in MiB for sorting snapshot sections during import (default: `2048` on
+    /// 64-bit, `256` on 32-bit; validated `>= 16`).
+    pub snapshot_sort_memory_mb: Option<u64>,
     /// WASM execution tier (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     pub engine: ExecutionTier,
     /// Block input source (optional only when zero blocks are requested).
@@ -812,11 +815,50 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
                 anyhow!("--mdbx-path <DIR> is required when --backend mdbx is selected")
             })?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
+            let load_opts = replay_snapshot_load_options(&cfg, Some(mdbx_path))?;
+            let t_load = Instant::now();
+            let load_summary = antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir(
+                mdbx_path,
+                antelope_state::MdbxOptions::default(),
+                SnapshotInput::Path(&snapshot_path),
+                load_opts,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to bulk-import Spring v8 snapshot from {}",
+                    snapshot_path.display()
+                )
+            })?;
             let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
                 .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
-            run_replay_with_state(&cfg, &snapshot_path, state).await
+            run_replay_with_loaded_state(&cfg, state, load_summary, t_load).await
         }
     }
+}
+
+fn replay_snapshot_load_options(
+    cfg: &ReplayConfig,
+    state_dir: Option<&Path>,
+) -> Result<antelope_state::SnapshotLoadOptions> {
+    let sort_mb = cfg
+        .snapshot_sort_memory_mb
+        .unwrap_or(crate::config::DEFAULT_SNAPSHOT_SORT_MEMORY_MB);
+    anyhow::ensure!(
+        sort_mb >= crate::config::MIN_SNAPSHOT_SORT_MEMORY_MB,
+        "--snapshot-sort-memory-mb must be >= {} (got {sort_mb})",
+        crate::config::MIN_SNAPSHOT_SORT_MEMORY_MB
+    );
+    let sort_memory_bytes = usize::try_from(
+        sort_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow!("--snapshot-sort-memory-mb ({sort_mb}) overflows u64"))?,
+    )
+    .map_err(|_| anyhow!("--snapshot-sort-memory-mb ({sort_mb}) exceeds platform memory"))?;
+    let temp_dir = state_dir.map(|d| d.join(".snapshot-sort-tmp"));
+    Ok(antelope_state::SnapshotLoadOptions {
+        sort_memory_bytes,
+        temp_dir,
+    })
 }
 
 struct ReplayMetrics {
@@ -870,15 +912,29 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     mut state: ChainState<B>,
 ) -> Result<ReplayReport> {
     let t_load = Instant::now();
+    let state_dir = cfg
+        .redb_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty());
+    let load_opts = replay_snapshot_load_options(cfg, state_dir)?;
     let load_summary = state
-        .load_from_v8_snapshot(SnapshotInput::Path(snapshot_path))
+        .load_from_v8_snapshot_with_options(SnapshotInput::Path(snapshot_path), load_opts)
         .with_context(|| {
             format!(
                 "failed to load Spring v8 snapshot from {}",
                 snapshot_path.display()
             )
         })?;
+    run_replay_with_loaded_state(cfg, state, load_summary, t_load).await
+}
 
+async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
+    cfg: &ReplayConfig,
+    state: ChainState<B>,
+    load_summary: antelope_state::SnapshotLoadSummary,
+    t_load: Instant,
+) -> Result<ReplayReport> {
     let snapshot_block_num = load_summary
         .head_block_num
         .ok_or_else(|| anyhow!("snapshot missing block_state head block number"))?;

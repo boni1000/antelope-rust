@@ -5425,6 +5425,7 @@ enum GenesisBootstrap {
 enum BootstrapSource {
     Resumed,
     Snapshot(PathBuf),
+    PreloadedSnapshot,
     Genesis(GenesisBootstrap),
 }
 
@@ -5494,22 +5495,45 @@ fn open_and_probe_state(
     config: &NodeRuntimeConfig,
     wal_settings: &ReversibleWalSettings,
 ) -> Result<(OpenedChainState, ResumeDecision, ReversibleWalGuard)> {
-    open_and_probe_state_with_durability(config, wal_settings, NodeDurabilityConfig::default())
+    open_and_probe_state_with_options(
+        config,
+        wal_settings,
+        MdbxOptions::default(),
+        NodeDurabilityConfig::default(),
+    )
 }
 
-fn open_and_probe_state_with_durability(
+fn open_and_probe_state_with_options(
     config: &NodeRuntimeConfig,
     wal_settings: &ReversibleWalSettings,
+    mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
 ) -> Result<(OpenedChainState, ResumeDecision, ReversibleWalGuard)> {
     let (limits, wal_guard) = open_node_reversible_wal(wal_settings)?;
-    let (opened, decision) = open_and_probe_state_with_limits(config, limits, durability)?;
+    let (opened, decision) =
+        open_and_probe_state_with_limits(config, limits, mdbx_options, durability)?;
     Ok((opened, decision, wal_guard))
+}
+
+/// Composes protocol-profile MDBX invariants (e.g. Wire's 16 KiB creation page size and
+/// `3,084 B` minimum `max_key_size`) onto operator-configured `[node]` MDBX geometry without
+/// discarding `mdbx_max_size_gb` / `mdbx_growth_step_mb`.
+fn compose_profile_mdbx_options(
+    profile: antelope_primitives::ProtocolProfile,
+    mut base: MdbxOptions,
+) -> MdbxOptions {
+    if profile == antelope_primitives::ProtocolProfile::WireSysioV1 {
+        let wire = MdbxOptions::for_wire_profile();
+        base.page_size = wire.page_size;
+        base.min_max_key_size_bytes = wire.min_max_key_size_bytes;
+    }
+    base
 }
 
 fn open_and_probe_state_with_limits(
     config: &NodeRuntimeConfig,
     limits: ReversibleLimits,
+    mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
 ) -> Result<(OpenedChainState, ResumeDecision)> {
     match config.backend {
@@ -5567,12 +5591,8 @@ fn open_and_probe_state_with_limits(
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
-            let mdbx_options = match config.spec.extensions.profile {
-                antelope_primitives::ProtocolProfile::WireSysioV1 => {
-                    MdbxOptions::for_wire_profile()
-                }
-                antelope_primitives::ProtocolProfile::Spring => MdbxOptions::default(),
-            };
+            let mdbx_options =
+                compose_profile_mdbx_options(config.spec.extensions.profile, mdbx_options);
             let backend = Arc::new(
                 MdbxBackend::open_or_create_with_options(
                     &path,
@@ -5926,16 +5946,25 @@ impl NodeRuntime {
             );
         }
 
+        let mdbx_options = compose_profile_mdbx_options(
+            config.spec.extensions.profile,
+            storage_cfg.mdbx_options()?,
+        );
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let state_durability = storage_cfg.durability;
-        let (opened_state, resume_decision, reversible_wal_guard) =
+        let (mut opened_state, resume_decision, mut reversible_wal_guard) =
             tokio::task::spawn_blocking(move || {
-                open_and_probe_state_with_durability(&probe_cfg, &wal_settings, state_durability)
+                open_and_probe_state_with_options(
+                    &probe_cfg,
+                    &wal_settings,
+                    mdbx_options,
+                    state_durability,
+                )
             })
             .await
             .map_err(|e| anyhow!("state open task panicked: {e}"))??;
-        let shared_backend = opened_state.shared_backend();
-        let writer_stack_bytes = opened_state.writer_stack_bytes();
+        let mut shared_backend = opened_state.shared_backend();
+        let mut writer_stack_bytes = opened_state.writer_stack_bytes();
 
         let mut replay_archive = match &resolved_genesis {
             Some(RunGenesis::Legacy(genesis)) => {
@@ -5963,7 +5992,7 @@ impl NodeRuntime {
             }
         };
         let mut replay_tail = None;
-        let (bootstrap_source, _tmp_snap_guard) = match resume_decision {
+        let (mut bootstrap_source, _tmp_snap_guard) = match resume_decision {
             ResumeDecision::Resumed => (BootstrapSource::Resumed, None),
             ResumeDecision::BootstrapFromSnapshot { legacy_upgrade } => {
                 if let Some(genesis) = resolved_genesis {
@@ -6051,10 +6080,126 @@ impl NodeRuntime {
             }
         };
 
+        if matches!(config.backend, ReplayBackendKind::Mdbx)
+            && let BootstrapSource::Snapshot(ref snap_path) = bootstrap_source
+        {
+            // Preserve Savanna downgrade protection BEFORE closing or clearing persisted state.
+            if let OpenedChainState::Mdbx { ref state, .. } = opened_state
+                && state
+                    .get_block_state()?
+                    .is_some_and(|bs| bs.savanna.is_some())
+            {
+                crate::bootstrap::load_snapshot_bootstrap(snap_path).context(
+                    "refusing to replace Savanna state without a valid Savanna snapshot; use a separate data directory for legacy DPoS",
+                )?;
+            }
+            let mdbx_path = config
+                .mdbx_path
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
+            let load_opts = storage_cfg.snapshot_load_options(&mdbx_path)?;
+            let import_marker = SnapshotImportMarker::begin(&mdbx_path).with_context(|| {
+                format!(
+                    "failed creating snapshot import marker for state at {}",
+                    mdbx_path.display()
+                )
+            })?;
+            // Close all MDBX handles before opening exclusive `MDBX_WRITEMAP` bulk-load env!
+            drop(shared_backend);
+            drop(opened_state);
+            drop(reversible_wal_guard);
+
+            let import_dir = mdbx_path.clone();
+            let import_snap = snap_path.clone();
+            let load_res = tokio::task::spawn_blocking(move || {
+                MdbxBackend::bulk_import_v8_snapshot_into_dir(
+                    &import_dir,
+                    mdbx_options,
+                    SnapshotInput::Path(&import_snap),
+                    load_opts,
+                )
+            })
+            .await
+            .map_err(|e| anyhow!("snapshot bulk import task panicked: {e}"))?;
+            if let Err(err) = &load_res {
+                tracing::error!(
+                    snapshot = %snap_path.display(),
+                    marker = %import_marker.path().display(),
+                    error = %err,
+                    "snapshot import failed; the partial state is marked incomplete and will not be resumed"
+                );
+            }
+            let _summary = load_res.with_context(|| {
+                format!(
+                    "failed loading Spring v8 snapshot from {} (the partial import is marked by {}; restart with --reset-from-snapshot to import again)",
+                    snap_path.display(),
+                    import_marker.path().display()
+                )
+            })?;
+            if config.reset_from_snapshot && fork_db_path.exists() {
+                let _ = fs::remove_file(&fork_db_path);
+            }
+
+            // Reopen in normal `NoWriteMap` mode with the operator's configured durability mode
+            // and `MdbxOptions`, verify `PRR-058` sentinel is clear, and retire the import marker
+            // before spawning readers/servers.
+            let wal_settings_reopen = storage_cfg.reversible_wal_settings(&config.data_dir);
+            let reopen_mdbx_durability = state_durability.state_mdbx_durability();
+            let (reopened_state, reopened_wal_guard) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (limits, wal_guard) = open_node_reversible_wal(&wal_settings_reopen)?;
+                    let backend = Arc::new(
+                        MdbxBackend::open_or_create_with_options(
+                            &mdbx_path,
+                            reopen_mdbx_durability,
+                            mdbx_options,
+                        )
+                        .with_context(|| {
+                            format!("failed reopening mdbx state at {}", mdbx_path.display())
+                        })?,
+                    );
+                    let shared: Arc<dyn FinalizedBackend> =
+                        Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+                    let state = ChainState::with_backend(backend, limits);
+                    anyhow::ensure!(
+                        !state
+                            .has_incomplete_snapshot_load()
+                            .context("failed checking snapshot load sentinel after bulk import")?,
+                        "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
+                    );
+                    state
+                        .sync_backend()
+                        .context("failed syncing state after snapshot bulk import")?;
+                    Ok((
+                        OpenedChainState::Mdbx {
+                            state: Box::new(state),
+                            shared_backend: shared,
+                        },
+                        wal_guard,
+                    ))
+                })
+                .await
+                .map_err(|e| anyhow!("state reopen task panicked: {e}"))??;
+            let marker_path = import_marker.path().to_path_buf();
+            import_marker.complete().with_context(|| {
+                format!(
+                    "failed removing snapshot import marker {}",
+                    marker_path.display()
+                )
+            })?;
+            opened_state = reopened_state;
+            shared_backend = opened_state.shared_backend();
+            writer_stack_bytes = opened_state.writer_stack_bytes();
+            reversible_wal_guard = reopened_wal_guard;
+            bootstrap_source = BootstrapSource::PreloadedSnapshot;
+        }
+
         let state_path_for_telemetry = persistent_state_path(&config);
         let boot_label_placeholder = match &bootstrap_source {
             BootstrapSource::Resumed => format!("resumed {}", config.backend.as_str()),
-            BootstrapSource::Snapshot(_) => "snapshot".to_owned(),
+            BootstrapSource::Snapshot(_) | BootstrapSource::PreloadedSnapshot => {
+                "snapshot".to_owned()
+            }
             BootstrapSource::Genesis(_) => "genesis".to_owned(),
         };
         let finalizer_keys_count = key_store.finalizer_key_count();
@@ -9292,7 +9437,23 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         })
                     })
                     .transpose()?;
-                let load_res = state.load_from_v8_snapshot(SnapshotInput::Path(&snap_path));
+                let state_dir = match config.backend {
+                    ReplayBackendKind::Mdbx => config
+                        .mdbx_path
+                        .clone()
+                        .unwrap_or_else(|| config.data_dir.join("state-mdbx")),
+                    ReplayBackendKind::Redb => config
+                        .redb_path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| config.data_dir.clone()),
+                    ReplayBackendKind::Mem => config.data_dir.clone(),
+                };
+                let load_opts = storage_cfg.snapshot_load_options(&state_dir)?;
+                let load_res = state
+                    .load_from_v8_snapshot_with_options(SnapshotInput::Path(&snap_path), load_opts);
                 if let Err(err) = &load_res
                     && let Some(marker) = &import_marker
                 {
@@ -9399,6 +9560,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                             marker_path.display()
                         )
                     })?;
+                }
+                None
+            }
+            BootstrapSource::PreloadedSnapshot => {
+                if let Some(ckpt) = state.get_finalized_checkpoint()? {
+                    state.set_committed_lib_block_num(ckpt.block_num);
                 }
                 None
             }
@@ -27865,6 +28032,7 @@ key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]
         let (opened, _decision) = open_and_probe_state_with_limits(
             &wire_cfg,
             ReversibleLimits::default(),
+            MdbxOptions::default(),
             NodeDurabilityConfig::default(),
         )
         .expect("open fresh wire MDBX");
@@ -27909,6 +28077,7 @@ key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]
         let err = match open_and_probe_state_with_limits(
             &bad_cfg,
             ReversibleLimits::default(),
+            MdbxOptions::default(),
             NodeDurabilityConfig::default(),
         ) {
             Ok(_) => panic!("Wire-profile open_and_probe_state_with_limits must reject 4 KiB MDBX"),

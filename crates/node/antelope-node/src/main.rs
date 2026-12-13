@@ -1052,6 +1052,10 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
+    /// RAM budget in MiB for parallel sorting of snapshot sections during import (default: `2048` on 64-bit; `>= 16`).
+    #[arg(long, value_name = "MB")]
+    pub snapshot_sort_memory_mb: Option<u64>,
+
     /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     #[arg(long, value_enum, default_value_t = ReplayEngineArg::Wasmi)]
     pub engine: ReplayEngineArg,
@@ -1185,6 +1189,10 @@ pub struct RunNodeArgs {
     /// Optional explicit path to `libmdbx` directory (defaults to `<data-dir>/state-mdbx`).
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
+
+    /// RAM budget in MiB for parallel sorting of snapshot sections during import (default: `2048` on 64-bit; `>= 16`).
+    #[arg(long, value_name = "MB")]
+    pub snapshot_sort_memory_mb: Option<u64>,
 
     /// Optional explicit directory for on-disk block log storage (Spring `blocks-dir`; defaults to `<data-dir>/blocks`).
     #[arg(long, value_name = "DIR")]
@@ -1596,6 +1604,7 @@ impl RunNodeArgs {
             data_dir: self.data_dir,
             redb_path: self.redb_path,
             mdbx_path: self.mdbx_path,
+            snapshot_sort_memory_mb: self.snapshot_sort_memory_mb,
             blocks_dir: self.blocks_dir,
             blocks_format: self.blocks_format.map(Into::into),
             blocks_stride: self.blocks_stride,
@@ -2151,6 +2160,7 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         backend: args.backend.into(),
         redb_path: args.redb_path,
         mdbx_path: args.mdbx_path,
+        snapshot_sort_memory_mb: args.snapshot_sort_memory_mb,
         engine: args.engine.into(),
         source: sources.into_iter().next(),
         max_blocks: args.max_blocks,

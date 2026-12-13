@@ -4,6 +4,7 @@
 //! and in-memory backends, and streaming Spring v8 portable snapshot load & export.
 
 pub mod backend;
+pub(crate) mod bulk_sort;
 pub mod deep_pipeline;
 pub mod iterators;
 pub mod keys;
@@ -36,9 +37,9 @@ pub mod types {
 }
 
 pub use backend::{
-    DurabilityMode, FinalizedBackend, MemBackend, MvccScanPage, MvccWatermark, RedbBackend,
-    SlotVisitor, StorageWriteOp, get_finalized_account_abi, scan_contract_kv_at_watermark,
-    scan_contract_kv_at_watermark_bounded,
+    BulkLoadWriter, DurabilityMode, FinalizedBackend, MemBackend, MvccScanPage, MvccWatermark,
+    RedbBackend, SlotVisitor, StorageWriteOp, get_finalized_account_abi,
+    scan_contract_kv_at_watermark, scan_contract_kv_at_watermark_bounded,
 };
 pub use deep_pipeline::{
     DeltaFilter, FanoutDeltaSink, RollingSha256CommitmentHook, STATE_COMMITMENT_DOMAIN_V1,
@@ -92,7 +93,10 @@ pub use ram::{
 pub use reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
 };
-pub use snapshot_io::{SnapshotExportSummary, SnapshotInput, SnapshotLoadSummary};
+pub use snapshot_io::{
+    DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES, SnapshotExportSummary, SnapshotInput, SnapshotLoadOptions,
+    SnapshotLoadSummary,
+};
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
     KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY,
