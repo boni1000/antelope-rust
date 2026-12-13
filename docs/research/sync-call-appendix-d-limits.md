@@ -118,7 +118,7 @@ Otherwise the values are lowered here, by amendment, before activation.
 
 ## D.8 Open points
 
-- **Chains with the Wire profile.** There, ids 18 to 20 already mean the key-value limits. This appendix assigns ids for the Antelope profile only. The feature is not offered on the Wire profile until ids are assigned for it.
+- **Chains with the Wire profile.** Upstream Wire numbers its parameters differently: its configuration has 19 parameters, ids 0 to 18, with the three key-value limits at 16, 17 and 18 (read from `chain_config.hpp` at upstream commit `6508c9e8`). Id 18 therefore already has a meaning there, and ids 3 to 15 do not mean what they mean on the Antelope profile. This appendix assigns ids for the Antelope profile only. The feature is not offered on the Wire profile until ids are assigned for it.
 - **Configuration in state history.** The four values would be visible to indexers only through a new version of the configuration row in the table deltas. Whether and how to add it is not decided; appendix E covers call traces only.
 - **A fixed minimum CPU charge per call (Q6)** stays open and is not needed if D.7 holds.
 - **Lowering a limit while transactions are in flight** needs no special rule: every check reads current state (D.4).
