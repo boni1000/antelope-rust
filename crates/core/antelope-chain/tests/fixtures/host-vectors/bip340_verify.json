@@ -1,0 +1,1615 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 1,
+ "function": "bip340_verify",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "MODERN_CRYPTO_V2",
+  "feature_digest": "612e2fcaefed30d702e8404a052ae2c11c373fecc9ac65384fdfa23f0d67ad8a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "msg",
+   "kind": "span"
+  },
+  {
+   "name": "sig",
+   "kind": "span",
+   "note": "r || s, 64 bytes"
+  },
+  {
+   "name": "pub",
+   "kind": "span",
+   "note": "x-only secp256k1 public key, 32 bytes"
+  }
+ ],
+ "memory": {
+  "pages": 3
+ },
+ "limits": {
+  "max_message_size": 65536
+ },
+ "sources": {
+  "bip340": {
+   "kind": "standard",
+   "ref": "Bitcoin BIP-340 test-vectors.csv, vectors 0..=18 (including variable-length message vectors 15..=18)"
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_bip340.mjs: independent pure-BigInt secp256k1 BIP-340 implementation cross-checked against all 19 official BIP-340 vectors"
+  },
+  "host-rule": {
+   "kind": "rule",
+   "ref": "env.bip340_verify (ModernCryptoV2): sig != 64 B, pub != 32 B, or msg > max_message_size returns -1 without trapping"
+  },
+  "observed": {
+   "kind": "observed",
+   "ref": "antelope-rust ModernCryptoV2 host boundary (read-only spans allow aliasing; OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+  }
+ },
+ "cases": [
+  {
+   "id": "bip340/vector-0",
+   "description": "BIP-340 official test vector 0",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-1",
+   "description": "BIP-340 official test vector 1",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "6896bd60eeae296db48a229ff71dfe071bde413e6d43f917dc8dcf8c78de33418906d11ac976abccb20b091292bff4ea897efcb639ea871cfa95f6de339e4b0a"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-2",
+   "description": "BIP-340 official test vector 2",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "7e2d58d8b3bcdf1abadec7829054f90dda9805aab56c77333024b9d0a508b75c"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "5831aaeed7b44bb74e5eab94ba9d4294c49bcf2a60728d8b4c200f50dd313c1bab745879a5ad954a72c45a91c3a51d3c7adea98d82f8481e0e1e03674a6f3fb7"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dd308afec5777e13121fa72b9cc1b7cc0139715309b086c960e18fd969774eb8"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-3",
+   "description": "BIP-340 official test vector 3",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "7eb0509757e246f19449885651611cb965ecc1a187dd51b64fda1edc9637d5ec97582b9cb13db3933705b32ba982af5af25fd78881ebb32771fc5922efc66ea3"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "25d1dff95105f5253c4022f628a996ad3a0d95fbf21d468a1b33f8c160d8f517"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-4",
+   "description": "BIP-340 official test vector 4",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "4df3c3f68fcc83b27e9d42c90431a72499f17875c81a599b566c9889b9696703"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "00000000000000000000003b78ce563f89a0ed9414f5aa28ad0d96d6795f9c6376afb1548af603b3eb45c9f8207dee1060cb71c04e80f593060b07d28308d7f4"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "d69c3509bb99e412e68b0fe8544e72837dfa30746d8be2aa65975f29d22dc7b9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-15",
+   "description": "BIP-340 official test vector 15",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "71535db165ecd9fbbc046e5ffaea61186bb6ad436732fccc25291a55895464cf6069ce26bf03466228f19a3a62db8a649f2d560fac652827d1af0574e427ab63"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-16",
+   "description": "BIP-340 official test vector 16",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "11"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "08a20a0afef64124649232e0693c583ab1b9934ae63b4c3511f3ae1134c6a303ea3173bfea6683bd101fa5aa5dbc1996fe7cacfc5a577d33ec14564cec2bacbf"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-17",
+   "description": "BIP-340 official test vector 17",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "0102030405060708090a0b0c0d0e0f1011"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "5130f39a4059b43bc7cac09a19ece52b5d8699d1a71e3c52da9afdb6b50ac370c4a482b77bf960f8681540e25b6771ece1e5a37fd80e5a51897c5566a97ea5a5"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-18",
+   "description": "BIP-340 official test vector 18",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "403b12b0d8555a344175ea7ec746566303321e5dbfa8be6f091635163eca79a8585ed3e3170807e7c03b720fc54c7b23897fcba0e9d0b4a06894cfd249f22367"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-5",
+   "description": "BIP-340 vector 5: public key x-coordinate not on secp256k1 curve",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "6cff5c3ba86c69ea4b7376f31a9bcb4f74c1976089b2d9963da2e5543e17776969e89b4c5564d00349106b8497785dd7d1d713a8ae82b32fa79d5f7fc407d39b"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-6",
+   "description": "BIP-340 vector 6: has_even_y(R) is false",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a14602975563cc27944640ac607cd107ae10923d9ef7a73c643e166be5ebeafa34b1ac553e2"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-7",
+   "description": "BIP-340 vector 7: negated message",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "1fa62e331edbc21c394792d2ab1100a7b432b013df3f6ff4f99fcb33e0e1515f28890b3edb6e7189b630448b515ce4f8622a954cfe545735aaea5134fccdb2bd"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-8",
+   "description": "BIP-340 vector 8: negated s value",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "6cff5c3ba86c69ea4b7376f31a9bcb4f74c1976089b2d9963da2e5543e177769961764b3aa9b2ffcb6ef947b6887a226e8d7c93e00c5ed0c1834ff0d0c2e6da6"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-9",
+   "description": "BIP-340 vector 9: r == 0 (sG - eP is infinite)",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000123dda8328af9c23a94c1feecfd123ba4fb73476f0d594dcb65c6425bd186051"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-10",
+   "description": "BIP-340 vector 10: sG - eP is infinite (r == 1)",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000017615fbaf5ae28864013c099742deadb4dba87f11ac6754f93780d5a1837cf197"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-11",
+   "description": "BIP-340 vector 11: r not an x-coordinate on secp256k1",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "4a298dacae57395a15d0795ddbfd1dcb564da82b0f269bc70a74f8220429ba1d69e89b4c5564d00349106b8497785dd7d1d713a8ae82b32fa79d5f7fc407d39b"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-12",
+   "description": "BIP-340 vector 12: r == p (field modulus)",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f69e89b4c5564d00349106b8497785dd7d1d713a8ae82b32fa79d5f7fc407d39b"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-13",
+   "description": "BIP-340 vector 13: s == n (curve order)",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "6cff5c3ba86c69ea4b7376f31a9bcb4f74c1976089b2d9963da2e5543e177769fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "bip340/vector-14",
+   "description": "BIP-340 vector 14: public key x > p",
+   "tags": [
+    "reject",
+    "standard"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "6cff5c3ba86c69ea4b7376f31a9bcb4f74c1976089b2d9963da2e5543e17776969e89b4c5564d00349106b8497785dd7d1d713a8ae82b32fa79d5f7fc407d39b"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc30"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "bip340"
+  },
+  {
+   "id": "valid/message-0-bytes",
+   "description": "valid BIP-340 signature over a 0-byte message",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "e698ec6c7894dfa7b9f08e347c6a14be54f0b283284872b363b1a3cd2c117fd15b00d2ac2fb624119ffd19caf8984450834007240cfe42e3ceaaab21182a2e9b"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/message-1-bytes",
+   "description": "valid BIP-340 signature over a 1-byte message",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "01"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "5078992db42ba3d2c7dcbf6c6d4a0e4a3b4265a51f56aa414725e191d5fc54c38c3fa03e5ba25648100724087fe61bc826677d1e9576cfcd234c210785ca2d32"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/message-32-bytes",
+   "description": "valid BIP-340 signature over a 32-byte message",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "203d5a7794b1ceeb0825425f7c99b6d3f00d2a4764819ebbd8f5122f4c6986a3"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "5383b9a480d3e302c74ba6a30d74cbd6103506a28cfb5ba8a0eb891d260f074aa3d4e4ed08f8ee7b806583b460c7c914f131b5ca162eefc2e72994b059eb8a1c"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/message-64-bytes",
+   "description": "valid BIP-340 signature over a 64-byte message",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "405d7a97b4d1ee0b2845627f9cb9d6f3102d4a6784a1bedbf815324f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "93aa55ee89cf2b62d0875ae2ca82aca264b7462cfc1943d33e893a536ac26a21a01d1f867ae39e90b183a20d4500cb3d2d820ba1d2ffb481af03d913dfd0c08c"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/message-1024-bytes",
+   "description": "valid BIP-340 signature over a 1024-byte message",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "001d3a577491aecbe805223f5c7996b3d0ed0a2744617e9bb8d5f20f2c496683a0bddaf714314e6b88a5c2dffc193653708daac7e4011e3b587592afcce90623405d7a97b4d1ee0b2845627f9cb9d6f3102d4a6784a1bedbf815324f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9e603203d5a7794b1ceeb0825425f7c99b6d3f00d2a4764819ebbd8f5122f4c6986a3c0ddfa1734516e8ba8c5e2ff1c39567390adcae704213e5b7895b2cfec092643607d9ab7d4f10e2b4865829fbcd9f613304d6a87a4c1defb1835526f8ca9c6e3001d3a577491aecbe805223f5c7996b3d0ed0a2744617e9bb8d5f20f2c496683a0bddaf714314e6b88a5c2dffc193653708daac7e4011e3b587592afcce90623405d7a97b4d1ee0b2845627f9cb9d6f3102d4a6784a1bedbf815324f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9e603203d5a7794b1ceeb0825425f7c99b6d3f00d2a4764819ebbd8f5122f4c6986a3c0ddfa1734516e8ba8c5e2ff1c39567390adcae704213e5b7895b2cfec092643607d9ab7d4f10e2b4865829fbcd9f613304d6a87a4c1defb1835526f8ca9c6e3001d3a577491aecbe805223f5c7996b3d0ed0a2744617e9bb8d5f20f2c496683a0bddaf714314e6b88a5c2dffc193653708daac7e4011e3b587592afcce90623405d7a97b4d1ee0b2845627f9cb9d6f3102d4a6784a1bedbf815324f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9e603203d5a7794b1ceeb0825425f7c99b6d3f00d2a4764819ebbd8f5122f4c6986a3c0ddfa1734516e8ba8c5e2ff1c39567390adcae704213e5b7895b2cfec092643607d9ab7d4f10e2b4865829fbcd9f613304d6a87a4c1defb1835526f8ca9c6e3001d3a577491aecbe805223f5c7996b3d0ed0a2744617e9bb8d5f20f2c496683a0bddaf714314e6b88a5c2dffc193653708daac7e4011e3b587592afcce90623405d7a97b4d1ee0b2845627f9cb9d6f3102d4a6784a1bedbf815324f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9e603203d5a7794b1ceeb0825425f7c99b6d3f00d2a4764819ebbd8f5122f4c6986a3c0ddfa1734516e8ba8c5e2ff1c39567390adcae704213e5b7895b2cfec092643607d9ab7d4f10e2b4865829fbcd9f613304d6a87a4c1defb1835526f8ca9c6e3"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "30ed39d94e3b9fa484cf7c3c3a018f8058469d33926a41ac8b15d93ab90b86dd2f81b4199a87dd72756c27783f199bfe9a3b28dee068515a785695cb82d380cf"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/message-65536-bytes",
+   "description": "valid BIP-340 signature over a 65536-byte message",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "repeat": {
+       "byte": "42",
+       "count": 65536
+      }
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "ee0442964e4889a6be465e97edcc579d0f844eba6b3f49085ef34910aae379d0db026f0eaf0d3495f6acd890feaba4665dc72448fc1c65975505c2f196737954"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/msg-first-bit",
+   "description": "valid signature with bit 0 of the first message byte flipped",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "696f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/msg-last-bit",
+   "description": "valid signature with bit 7 of the last message byte flipped",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d6573736167e5"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/sig-r-first-bit",
+   "description": "valid signature with bit 0 of r[0] flipped",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "93243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/sig-s-last-bit",
+   "description": "valid signature with bit 0 of s[31] flipped",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8ba"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/wrong-pubkey",
+   "description": "valid signature verified under a different valid x-only public key",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "4e3f6aca24867443c69404bf2d2426084723943210a416ff560066ffd77c306c"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/pubkey-equals-p",
+   "description": "x-only public key equal to field prime p",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/pubkey-all-zeros",
+   "description": "all-zero x-only public key (x = 0 is not on secp256k1)",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/pubkey-all-ff",
+   "description": "all-0xff x-only public key (2^256 - 1 > p)",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/sig-r-gt-p",
+   "description": "signature with r = p + 1",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc307ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/sig-s-zero",
+   "description": "signature with s = 0",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/sig-s-gt-n",
+   "description": "signature with s = n + 1",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130bfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364142"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/sig-all-zeros",
+   "description": "all-zero 64-byte signature (r = 0, s = 0)",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "size/msg-65537-bytes",
+   "description": "valid BIP-340 signature over 65537 bytes (one over max_message_size); host returns -1",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "repeat": {
+       "byte": "42",
+       "count": 65537
+      }
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "30891c65b4312c4551989d91c3edf916d4ef636a781c089b590e0fec9546a29af3c6852a01d07e50dd84b45abc67addebc0755ef9b8603500c5cb170a3f5dbd5"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/sig-empty",
+   "description": "empty signature",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/sig-63-bytes",
+   "description": "63-byte signature (one short)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/sig-65-bytes",
+   "description": "65-byte signature (one long)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb00"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/pub-empty",
+   "description": "empty public key",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/pub-31-bytes",
+   "description": "31-byte public key (one short)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464c"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/pub-33-bytes",
+   "description": "33-byte SEC1 compressed public key rejected (x-only 32 bytes required)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": "686f73742d766563746f7273206269703334302062617365206d657373616765"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "92243455b5ce7d358bad51f3d04b3830f55f8d59362ec5ab555e76b2c903130b7ce4e062fbd55d66b9b99be1611c9df5324aba4c1d3ca5a0f27cdd6caf91c8bb"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/all-empty",
+   "description": "every span empty",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msg": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "memory/empty-message-ptr-zero",
+   "description": "empty message at pointer 0",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/empty-message-ptr-at-end",
+   "description": "empty message whose pointer equals the memory size",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 196608,
+     "len": 0
+    },
+    "sig": {
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/empty-message-ptr-past-end",
+   "description": "empty message whose pointer is one past the memory size",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 196609,
+     "len": 0
+    },
+    "sig": {
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/key-ends-at-end",
+   "description": "public key occupying the last 32 bytes of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "ptr": 196576,
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/key-one-past-end",
+   "description": "public key span reaching one byte past the end of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "ptr": 196577,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/sig-one-past-end",
+   "description": "signature span reaching one byte past the end of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "ptr": 196545,
+     "len": 64
+    },
+    "pub": {
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/no-memory",
+   "description": "module without memory, every span (0, 0)",
+   "tags": [
+    "memory"
+   ],
+   "memory": "none",
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "ptr": 0,
+     "len": 0
+    },
+    "pub": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/msg-aliases-pub-valid",
+   "description": "read-only msg and pub spans share the exact same 32-byte address; valid signature returns 0 (no aliasing trap)",
+   "tags": [
+    "memory",
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 256,
+     "len": 32
+    },
+    "sig": {
+     "ptr": 512,
+     "data": {
+      "hex": "b7185b93e3c04d38ef76da15ffba278ef56cab5cccd0775cca7bc4e0ad65f7025c7c358f51422cd3ee54f8627b165c8b85802cd9d44916f04032140bdedbd6fe"
+     }
+    },
+    "pub": {
+     "ptr": 256,
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/sig-overlaps-pub-no-trap",
+   "description": "overlapping read-only sig and pub spans do not trap; invalid bytes return -1",
+   "tags": [
+    "memory",
+    "reject"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "ptr": 256,
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "ptr": 288,
+     "len": 32
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  }
+ ]
+}

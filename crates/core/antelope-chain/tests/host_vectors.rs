@@ -29,7 +29,7 @@ use std::str::FromStr;
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
-    ProduceBlockRequest, ProtocolFeature, SavannaChainController,
+    MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
     alcor_mldsa_verify_feature_digest, put_chain_permission, well_known_name,
 };
 use antelope_crypto::{
@@ -52,11 +52,14 @@ use antelope_state::types::{
     UsageAccumulator, WasmConfig as StateWasmConfig,
 };
 use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
-use antelope_wasm_frontend::{FEAT_ALL, FEAT_GENESIS, whitelisted_intrinsics_for_mask};
+use antelope_wasm_frontend::{
+    FEAT_ALL, FEAT_GENESIS, MODERN_CRYPTO_V2_HOST_SIGNATURES, whitelisted_intrinsics_for_mask,
+};
 use serde::Deserialize;
 
 const PROPER_SVNN_SCHEDULE_VERSION: u32 = 1u32 << 31;
 const ALCOR_TOML: &str = include_str!("../../../../specs/alcor-testnet.toml");
+const PQ_DEVNET_TOML: &str = include_str!("../../../../specs/pq-devnet.toml");
 
 // ---------------------------------------------------------------------------------------------
 // Vendored vector files
@@ -83,6 +86,34 @@ const ED25519_VERIFY: Vendored = Vendored {
     name: "ed25519_verify.json",
     text: include_str!("fixtures/host-vectors/ed25519_verify.json"),
     sha256_lf: "4cdd6d9b4f7e285ba705389eacda0f223a2258be9009cd53ff20d773f40e9400",
+};
+
+/// Draft FIPS 206 FN-DSA-512 & FN-DSA-1024 vectors (`fn-dsa 0.4.0`, zero secrets stored).
+const FNDSA_VERIFY: Vendored = Vendored {
+    name: "fndsa_verify.json",
+    text: include_str!("fixtures/host-vectors/fndsa_verify.json"),
+    sha256_lf: "7df11a796ee58352603b4181ebce99756caaf89f5bf3062bd4da0edfa5c685de",
+};
+
+/// Written by `tools/host-vectors/gen_lms.mjs`; regenerating it must give the same bytes.
+const LMS_VERIFY: Vendored = Vendored {
+    name: "lms_verify.json",
+    text: include_str!("fixtures/host-vectors/lms_verify.json"),
+    sha256_lf: "3fb02cf1f5c460ca4f4432a39c34560969c1bf55b585d65e415f98e130c7bf3e",
+};
+
+/// Written by `tools/host-vectors/gen_bip340.mjs`; regenerating it must give the same bytes.
+const BIP340_VERIFY: Vendored = Vendored {
+    name: "bip340_verify.json",
+    text: include_str!("fixtures/host-vectors/bip340_verify.json"),
+    sha256_lf: "e7caf2c098e2a2e7960d32ddbf28c126d5fe0ef61781fdcecf8165cc3792e05c",
+};
+
+/// Written by `tools/host-vectors/gen_ed25519_batch.mjs`; regenerating it must give the same bytes.
+const ED25519_VERIFY_BATCH: Vendored = Vendored {
+    name: "ed25519_verify_batch.json",
+    text: include_str!("fixtures/host-vectors/ed25519_verify_batch.json"),
+    sha256_lf: "52d7e456fbb9b260b63fad4262548aacfb86ce4f885bbc9012a13ebd6480d7b9",
 };
 
 /// The account every generated case contract is deployed to.
@@ -369,10 +400,42 @@ enum ActiveFeatures {
     /// None, and only the genesis functions whitelisted. A function that works here needs no
     /// protocol feature.
     None,
-    /// Every standard feature, without the one that activates `mldsa_verify`.
+    /// Every standard feature, without private-fork protocol features.
     Standard,
     /// Every standard feature and the one that activates `mldsa_verify`.
     StandardAndMldsa,
+    /// Every standard feature and `MODERN_CRYPTO_V2`.
+    StandardAndModernCryptoV2,
+}
+
+/// Which chain specification a test chain loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VectorChainSpec {
+    /// `specs/alcor-testnet.toml` verbatim.
+    Alcor,
+    /// `specs/alcor-testnet.toml` with `modern_crypto_v2` registered in `custom_features`.
+    AlcorWithModernCryptoV2,
+    /// `specs/pq-devnet.toml` verbatim (`fndsa_verify` and `lms_verify` at genesis).
+    PqDevnet,
+}
+
+impl VectorChainSpec {
+    fn load(self) -> ChainSpec {
+        match self {
+            Self::Alcor => ChainSpec::from_toml_str(ALCOR_TOML).expect("parse alcor-testnet.toml"),
+            Self::AlcorWithModernCryptoV2 => {
+                let mut spec =
+                    ChainSpec::from_toml_str(ALCOR_TOML).expect("parse alcor-testnet.toml");
+                spec.extensions
+                    .custom_features
+                    .push(MODERN_CRYPTO_V2_CUSTOM_FEATURE.to_owned());
+                spec
+            }
+            Self::PqDevnet => {
+                ChainSpec::from_toml_str(PQ_DEVNET_TOML).expect("parse pq-devnet.toml")
+            }
+        }
+    }
 }
 
 fn build_controller_with_tier(
@@ -452,7 +515,9 @@ fn build_controller_with_tier(
 
     let (mut activated_digests, feature_mask): (Vec<Checksum256>, u32) = match features {
         ActiveFeatures::None => (Vec::new(), FEAT_GENESIS),
-        ActiveFeatures::Standard | ActiveFeatures::StandardAndMldsa => (
+        ActiveFeatures::Standard
+        | ActiveFeatures::StandardAndMldsa
+        | ActiveFeatures::StandardAndModernCryptoV2 => (
             ProtocolFeature::ALL
                 .iter()
                 .map(|f| f.default_digest())
@@ -464,9 +529,20 @@ fn build_controller_with_tier(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    if features == ActiveFeatures::StandardAndMldsa {
-        activated_digests.push(alcor_mldsa_verify_feature_digest());
-        whitelisted.push("mldsa_verify".to_owned());
+    match features {
+        ActiveFeatures::StandardAndMldsa => {
+            activated_digests.push(alcor_mldsa_verify_feature_digest());
+            whitelisted.push("mldsa_verify".to_owned());
+        }
+        ActiveFeatures::StandardAndModernCryptoV2 => {
+            activated_digests.push(ProtocolFeature::ModernCryptoV2.default_digest());
+            whitelisted.extend(
+                MODERN_CRYPTO_V2_HOST_SIGNATURES
+                    .iter()
+                    .map(|sig| sig.name.to_owned()),
+            );
+        }
+        ActiveFeatures::None | ActiveFeatures::Standard => {}
     }
     let activated_set: BTreeSet<Checksum256> = activated_digests.iter().copied().collect();
 
@@ -676,7 +752,8 @@ const SCHEMA_VERSION: u64 = 1;
 const MAX_BYTE_STRING: usize = 1 << 24;
 
 /// Upper bound on the memory image a case may need (it travels as action data).
-const MAX_IMAGE_BYTES: usize = 256 * 1024;
+/// Sized to carry the 256 KiB `ed25519_verify_batch` cap plus framing and spans.
+const MAX_IMAGE_BYTES: usize = 384 * 1024;
 
 /// Where the runner starts placing spans whose address the case leaves open.
 const PLACE_BASE: u64 = 1024;
@@ -1461,6 +1538,8 @@ const TIERS: [ExecutionTier; 3] = [
 struct KnownFunction {
     params: Vec<u8>,
     activation: Activation,
+    spec: VectorChainSpec,
+    features: ActiveFeatures,
 }
 
 fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
@@ -1470,6 +1549,8 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
             activation: Activation::ProtocolFeature {
                 digest: alcor_mldsa_verify_feature_digest(),
             },
+            spec: VectorChainSpec::Alcor,
+            features: ActiveFeatures::StandardAndMldsa,
         }),
         // A genesis function is one the chain specification lists; no feature gates it.
         ("env", "ed25519_verify") => ChainSpec::from_toml_str(ALCOR_TOML)
@@ -1481,7 +1562,49 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
             .then(|| KnownFunction {
                 params: vec![TY_I32; 6],
                 activation: Activation::Genesis,
+                spec: VectorChainSpec::Alcor,
+                features: ActiveFeatures::None,
             }),
+        ("env", "fndsa_verify") => ChainSpec::from_toml_str(PQ_DEVNET_TOML)
+            .expect("parse pq-devnet.toml")
+            .extensions
+            .custom_intrinsics
+            .iter()
+            .any(|name| name == "fndsa_verify")
+            .then(|| KnownFunction {
+                params: vec![TY_I32; 6],
+                activation: Activation::Genesis,
+                spec: VectorChainSpec::PqDevnet,
+                features: ActiveFeatures::None,
+            }),
+        ("env", "lms_verify") => ChainSpec::from_toml_str(PQ_DEVNET_TOML)
+            .expect("parse pq-devnet.toml")
+            .extensions
+            .custom_intrinsics
+            .iter()
+            .any(|name| name == "lms_verify")
+            .then(|| KnownFunction {
+                params: vec![TY_I32; 6],
+                activation: Activation::Genesis,
+                spec: VectorChainSpec::PqDevnet,
+                features: ActiveFeatures::None,
+            }),
+        ("env", "bip340_verify") => Some(KnownFunction {
+            params: vec![TY_I32; 6],
+            activation: Activation::ProtocolFeature {
+                digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+            },
+            spec: VectorChainSpec::AlcorWithModernCryptoV2,
+            features: ActiveFeatures::StandardAndModernCryptoV2,
+        }),
+        ("env", "ed25519_verify_batch") => Some(KnownFunction {
+            params: vec![TY_I32; 8],
+            activation: Activation::ProtocolFeature {
+                digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+            },
+            spec: VectorChainSpec::AlcorWithModernCryptoV2,
+            features: ActiveFeatures::StandardAndModernCryptoV2,
+        }),
         _ => None,
     }
 }
@@ -1500,8 +1623,8 @@ struct TierChain {
 }
 
 impl TierChain {
-    fn new(tier: ExecutionTier, features: ActiveFeatures) -> Self {
-        let spec = ChainSpec::from_toml_str(ALCOR_TOML).expect("parse alcor-testnet.toml");
+    fn new(tier: ExecutionTier, chain_spec: VectorChainSpec, features: ActiveFeatures) -> Self {
+        let spec = chain_spec.load();
         let (k1_sk, k1_pk) = deterministic_k1(11);
         let mut keys = LocalKeyStore::new();
         keys.insert_block_key(PrivateKey::K1(k1_sk));
@@ -1650,13 +1773,13 @@ fn mismatches_on_this_thread(
     file: &VectorFile,
     cases: &[Case],
 ) -> Vec<String> {
+    let known = known_function(&file.module, &file.function).expect("known vector function");
     // A genesis function is run on a chain with no protocol feature at all, so that a pass
     // cannot depend on one.
-    let features = match file.activation {
-        Activation::Genesis => ActiveFeatures::None,
-        Activation::ProtocolFeature { .. } => ActiveFeatures::StandardAndMldsa,
-    };
-    let mut chain = TierChain::new(tier, features);
+    if file.activation == Activation::Genesis {
+        assert_eq!(known.features, ActiveFeatures::None);
+    }
+    let mut chain = TierChain::new(tier, known.spec, known.features);
     let mut wrong = Vec::new();
     for case in cases {
         match chain.run(file, case) {
@@ -1746,7 +1869,14 @@ fn load_vendored(vendored: &Vendored) -> VectorFile {
 #[test]
 fn vendored_vector_files_match_their_pinned_hashes() {
     // One entry per vendored file.
-    let files = [&MLDSA_VERIFY, &ED25519_VERIFY];
+    let files = [
+        &MLDSA_VERIFY,
+        &ED25519_VERIFY,
+        &FNDSA_VERIFY,
+        &LMS_VERIFY,
+        &BIP340_VERIFY,
+        &ED25519_VERIFY_BATCH,
+    ];
     for vendored in files.iter() {
         let lf_text = vendored.text.replace("\r\n", "\n");
         assert_eq!(
@@ -1759,41 +1889,225 @@ fn vendored_vector_files_match_their_pinned_hashes() {
     }
 }
 
-#[test]
-fn mldsa_verify_vectors_hold_on_every_execution_tier() {
-    let file = load_vendored(&MLDSA_VERIFY);
-    assert_eq!(file.cases.len(), 71);
-
+fn assert_vectors_hold_on_every_tier(vendored: &Vendored, expected_cases: usize) -> VectorFile {
+    let file = load_vendored(vendored);
+    assert_eq!(
+        file.cases.len(),
+        expected_cases,
+        "{}: unexpected case count",
+        vendored.name
+    );
     let mut wrong = Vec::new();
     for tier in TIERS {
         wrong.extend(mismatches_on_tier(tier, &file, &file.cases));
     }
     assert!(
         wrong.is_empty(),
-        "{} of {} runs differ from mldsa_verify.json:\n{}",
+        "{} of {} runs differ from {}:\n{}",
         wrong.len(),
         file.cases.len() * TIERS.len(),
+        vendored.name,
         wrong.join("\n")
     );
+    file
+}
+
+#[test]
+fn mldsa_verify_vectors_hold_on_every_execution_tier() {
+    assert_vectors_hold_on_every_tier(&MLDSA_VERIFY, 71);
 }
 
 #[test]
 fn ed25519_verify_vectors_hold_on_every_execution_tier() {
-    let file = load_vendored(&ED25519_VERIFY);
+    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY, 58);
     assert_eq!(file.activation, Activation::Genesis);
-    assert_eq!(file.cases.len(), 58);
+}
 
-    let mut wrong = Vec::new();
-    for tier in TIERS {
-        wrong.extend(mismatches_on_tier(tier, &file, &file.cases));
-    }
-    assert!(
-        wrong.is_empty(),
-        "{} of {} runs differ from ed25519_verify.json:\n{}",
-        wrong.len(),
-        file.cases.len() * TIERS.len(),
-        wrong.join("\n")
+#[test]
+fn fndsa_verify_vectors_hold_on_every_execution_tier() {
+    let file = assert_vectors_hold_on_every_tier(&FNDSA_VERIFY, 46);
+    assert_eq!(file.activation, Activation::Genesis);
+}
+
+#[test]
+fn lms_verify_vectors_hold_on_every_execution_tier() {
+    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 55);
+    assert_eq!(file.activation, Activation::Genesis);
+}
+
+#[test]
+fn bip340_verify_vectors_hold_on_every_execution_tier() {
+    let file = assert_vectors_hold_on_every_tier(&BIP340_VERIFY, 54);
+    assert_eq!(
+        file.activation,
+        Activation::ProtocolFeature {
+            digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+        }
     );
+}
+
+#[test]
+fn ed25519_verify_batch_vectors_hold_on_every_execution_tier() {
+    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 48);
+    assert_eq!(
+        file.activation,
+        Activation::ProtocolFeature {
+            digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+        }
+    );
+}
+
+/// Consensus invariant: for every well-framed, within-limits non-trap batch case,
+/// `env.ed25519_verify_batch` returns `0` iff `env.ed25519_verify` returns `0` for every item
+/// in the batch (logical AND of single-item verification).
+#[test]
+fn ed25519_verify_batch_matches_and_of_single_ed25519_verify() {
+    const MAX_BATCH_ITEMS: usize = 128;
+    const MAX_BATCH_BYTES: usize = 256 * 1024;
+    const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+    let batch_file = load_vendored(&ED25519_VERIFY_BATCH);
+    let single_file = load_vendored(&ED25519_VERIFY);
+
+    let read_span = |mem: &[u8], ptr_arg: WasmArg, len_arg: WasmArg| -> Vec<u8> {
+        let WasmArg::I32(ptr) = ptr_arg else {
+            panic!("expected i32 ptr");
+        };
+        let WasmArg::I32(len) = len_arg else {
+            panic!("expected i32 len");
+        };
+        let start = ptr as usize;
+        let end = start + len as usize;
+        mem[start..end].to_vec()
+    };
+
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(TIER_THREAD_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                type SingleVerifyKey = (Vec<u8>, Vec<u8>, Vec<u8>);
+                let mut chain = TierChain::new(
+                    ExecutionTier::Wasmi,
+                    VectorChainSpec::Alcor,
+                    ActiveFeatures::None,
+                );
+                let mut memo: BTreeMap<SingleVerifyKey, bool> = BTreeMap::new();
+                let mut checked_batches = 0usize;
+
+                for case in &batch_file.cases {
+                    let Outcome::Return(expected_rc) = case.expect else {
+                        continue;
+                    };
+                    let Memory::Pages(pages) = case.memory else {
+                        continue;
+                    };
+                    let mut mem = vec![0u8; pages as usize * PAGE_BYTES as usize];
+                    if !case.image.is_empty() {
+                        let base = case.image_base as usize;
+                        mem[base..base + case.image.len()].copy_from_slice(&case.image);
+                    }
+                    let msgs = read_span(&mem, case.args[0], case.args[1]);
+                    let lens = read_span(&mem, case.args[2], case.args[3]);
+                    let sigs = read_span(&mem, case.args[4], case.args[5]);
+                    let pubs = read_span(&mem, case.args[6], case.args[7]);
+
+                    // Skip framing/limit rejection cases (where the batch cannot be decomposed
+                    // into valid in-cap single items).
+                    if lens.len() % 4 != 0 {
+                        continue;
+                    }
+                    let n = lens.len() / 4;
+                    if !(1..=MAX_BATCH_ITEMS).contains(&n)
+                        || msgs.len() > MAX_BATCH_BYTES
+                        || sigs.len() != 64 * n
+                        || pubs.len() != 32 * n
+                    {
+                        continue;
+                    }
+                    let mut sizes = Vec::with_capacity(n);
+                    let mut total = 0usize;
+                    let mut within_item_cap = true;
+                    for chunk in lens.as_chunks::<4>().0 {
+                        let sz = u32::from_le_bytes(*chunk) as usize;
+                        if sz > MAX_MESSAGE_BYTES {
+                            within_item_cap = false;
+                            break;
+                        }
+                        sizes.push(sz);
+                        total += sz;
+                    }
+                    if !within_item_cap || total != msgs.len() {
+                        continue;
+                    }
+
+                    let mut offset = 0usize;
+                    let mut all_valid = true;
+                    for (i, sz) in sizes.into_iter().enumerate() {
+                        let msg = msgs[offset..offset + sz].to_vec();
+                        offset += sz;
+                        let sig = sigs[i * 64..(i + 1) * 64].to_vec();
+                        let pk = pubs[i * 32..(i + 1) * 32].to_vec();
+                        let key = (msg.clone(), sig.clone(), pk.clone());
+                        let item_ok = if let Some(&cached) = memo.get(&key) {
+                            cached
+                        } else {
+                            let msg_base = PLACE_BASE as usize;
+                            let sig_base = (msg_base + msg.len()).next_multiple_of(8) + 8;
+                            let pk_base = (sig_base + sig.len()).next_multiple_of(8) + 8;
+                            let end = pk_base + pk.len();
+                            let mut image = vec![0u8; end - msg_base];
+                            image[..msg.len()].copy_from_slice(&msg);
+                            image[sig_base - msg_base..sig_base - msg_base + sig.len()]
+                                .copy_from_slice(&sig);
+                            image[pk_base - msg_base..pk_base - msg_base + pk.len()]
+                                .copy_from_slice(&pk);
+                            let single_case = Case {
+                                id: format!("single/{}#{i}", case.id),
+                                memory: Memory::Pages(3),
+                                args: vec![
+                                    WasmArg::I32(msg_base as u32),
+                                    WasmArg::I32(msg.len() as u32),
+                                    WasmArg::I32(sig_base as u32),
+                                    WasmArg::I32(sig.len() as u32),
+                                    WasmArg::I32(pk_base as u32),
+                                    WasmArg::I32(pk.len() as u32),
+                                ],
+                                image_base: msg_base as u32,
+                                image,
+                                expect: Outcome::Return(0),
+                            };
+                            let ok = match chain.run(&single_file, &single_case) {
+                                Ok(Outcome::Return(0)) => true,
+                                Ok(Outcome::Return(-1)) => false,
+                                other => panic!(
+                                    "unexpected single ed25519_verify outcome for {}#{i}: {other:?}",
+                                    case.id
+                                ),
+                            };
+                            memo.insert(key, ok);
+                            ok
+                        };
+                        all_valid &= item_ok;
+                    }
+
+                    assert_eq!(
+                        all_valid,
+                        expected_rc == 0,
+                        "batch case `{}` violated AND invariant: batch expect={expected_rc}, AND(single ed25519_verify)={all_valid}",
+                        case.id
+                    );
+                    checked_batches += 1;
+                }
+
+                assert!(
+                    checked_batches >= 28,
+                    "expected >= 28 well-framed batch cases checked against single ed25519_verify, got {checked_batches}"
+                );
+            })
+            .expect("spawn AND-invariant thread")
+            .join()
+            .expect("AND-invariant thread panicked");
+    });
 }
 
 /// `activation.before` says a contract importing the function cannot be deployed until the
@@ -1808,7 +2122,7 @@ fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
     let wasm = build_case_wasm(&file, &file.cases[0]);
 
     for tier in TIERS {
-        let mut inactive = TierChain::new(tier, ActiveFeatures::Standard);
+        let mut inactive = TierChain::new(tier, VectorChainSpec::Alcor, ActiveFeatures::Standard);
         let refusal = inactive
             .deploy(&wasm)
             .expect_err("setcode must be rejected before activation");
@@ -1818,10 +2132,91 @@ fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
         );
 
         // The same module deploys once the feature is active, so the import is the reason.
-        let mut active = TierChain::new(tier, ActiveFeatures::StandardAndMldsa);
+        let mut active = TierChain::new(
+            tier,
+            VectorChainSpec::Alcor,
+            ActiveFeatures::StandardAndMldsa,
+        );
         active
             .deploy(&wasm)
             .unwrap_or_else(|e| panic!("{tier:?}: deploy after activation failed: {e}"));
+    }
+}
+
+/// `MODERN_CRYPTO_V2` intrinsics (`bip340_verify`, `ed25519_verify_batch`) must reject `setcode`
+/// before activation (even when the chain spec registers `"modern_crypto_v2"`) and deploy cleanly
+/// once the protocol feature is active.
+#[test]
+fn modern_crypto_v2_contracts_cannot_be_deployed_before_activation() {
+    for vendored in [&BIP340_VERIFY, &ED25519_VERIFY_BATCH] {
+        let file = load_vendored(vendored);
+        assert_eq!(
+            file.activation,
+            Activation::ProtocolFeature {
+                digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+            }
+        );
+        let wasm = build_case_wasm(&file, &file.cases[0]);
+
+        for tier in TIERS {
+            let mut inactive = TierChain::new(
+                tier,
+                VectorChainSpec::AlcorWithModernCryptoV2,
+                ActiveFeatures::Standard,
+            );
+            let refusal = inactive
+                .deploy(&wasm)
+                .expect_err("setcode must be rejected before MODERN_CRYPTO_V2 activation");
+            assert!(
+                refusal.contains(&file.function),
+                "{tier:?} {}: rejected for another reason: {refusal}",
+                file.function
+            );
+
+            let mut active = TierChain::new(
+                tier,
+                VectorChainSpec::AlcorWithModernCryptoV2,
+                ActiveFeatures::StandardAndModernCryptoV2,
+            );
+            active.deploy(&wasm).unwrap_or_else(|e| {
+                panic!(
+                    "{tier:?} {}: deploy after activation failed: {e}",
+                    file.function
+                )
+            });
+        }
+    }
+}
+
+/// `fndsa_verify` and `lms_verify` are genesis intrinsics on `specs/pq-devnet.toml` and must be
+/// rejected on chains whose specification does not list them (e.g., `specs/alcor-testnet.toml`).
+#[test]
+fn pq_genesis_intrinsics_cannot_be_deployed_on_non_pq_chain() {
+    for vendored in [&FNDSA_VERIFY, &LMS_VERIFY] {
+        let file = load_vendored(vendored);
+        assert_eq!(file.activation, Activation::Genesis);
+        let wasm = build_case_wasm(&file, &file.cases[0]);
+
+        for tier in TIERS {
+            let mut non_pq = TierChain::new(tier, VectorChainSpec::Alcor, ActiveFeatures::Standard);
+            let refusal = non_pq
+                .deploy(&wasm)
+                .expect_err("setcode must be rejected on non-PQ chain");
+            assert!(
+                refusal.contains(&file.function),
+                "{tier:?} {}: rejected for another reason: {refusal}",
+                file.function
+            );
+
+            let mut pq_genesis =
+                TierChain::new(tier, VectorChainSpec::PqDevnet, ActiveFeatures::None);
+            pq_genesis.deploy(&wasm).unwrap_or_else(|e| {
+                panic!(
+                    "{tier:?} {}: deploy at PQ genesis failed: {e}",
+                    file.function
+                )
+            });
+        }
     }
 }
 
