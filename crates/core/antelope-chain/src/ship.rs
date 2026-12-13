@@ -56,6 +56,33 @@ pub const SHIP_TABLE_ORDER: [ChainbaseTable; 19] = [
     ChainbaseTable::ResourceLimitsConfig,
 ];
 
+/// Extended SHiP delta iteration order including Wire KV tables (`contract_row_kv`,
+/// `contract_index_kv`). Spring blocks never mutate Wire KV slots, so Spring delta output
+/// remains byte-for-byte identical to [`SHIP_TABLE_ORDER`].
+const SHIP_TABLE_ORDER_ALL: [ChainbaseTable; 21] = [
+    ChainbaseTable::Account,
+    ChainbaseTable::AccountMetadata,
+    ChainbaseTable::Code,
+    ChainbaseTable::TableId,
+    ChainbaseTable::KeyValue,
+    ChainbaseTable::Index64,
+    ChainbaseTable::Index128,
+    ChainbaseTable::Index256,
+    ChainbaseTable::IndexDouble,
+    ChainbaseTable::IndexLongDouble,
+    ChainbaseTable::WireKv,
+    ChainbaseTable::WireKvIndex,
+    ChainbaseTable::GlobalProperty,
+    ChainbaseTable::GeneratedTransaction,
+    ChainbaseTable::ProtocolState,
+    ChainbaseTable::Permission,
+    ChainbaseTable::PermissionLink,
+    ChainbaseTable::ResourceLimits,
+    ChainbaseTable::ResourceUsage,
+    ChainbaseTable::ResourceLimitsState,
+    ChainbaseTable::ResourceLimitsConfig,
+];
+
 /// Single row entry in a SHiP `table_delta_v0` (`eosio::state_history::row_pair`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShipRowDelta {
@@ -321,13 +348,13 @@ pub fn build_ship_block_deltas_ordered(
     }
 
     let mut tables = Vec::new();
-    for table in SHIP_TABLE_ORDER {
+    for table in SHIP_TABLE_ORDER_ALL {
         let Some(entries) = by_table.get(&table) else {
             continue;
         };
         let table_name = table
             .ship_table_name()
-            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+            .expect("SHIP_TABLE_ORDER_ALL entries always have a SHiP table name");
 
         let mut modified: Vec<(Reverse<u64>, &[u8], ShipRowDelta)> = Vec::new();
         let mut removed: Vec<(Reverse<u64>, &[u8], ShipRowDelta)> = Vec::new();
@@ -449,13 +476,13 @@ pub fn build_ship_block_deltas(
     }
 
     let mut tables = Vec::new();
-    for table in SHIP_TABLE_ORDER {
+    for table in SHIP_TABLE_ORDER_ALL {
         let Some(entries) = by_table.get(&table) else {
             continue;
         };
         let table_name = table
             .ship_table_name()
-            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+            .expect("SHIP_TABLE_ORDER_ALL entries always have a SHiP table name");
 
         let mut modified: Vec<(&[u8], ShipRowDelta)> = Vec::new();
         let mut removed: Vec<(&[u8], ShipRowDelta)> = Vec::new();
@@ -1095,6 +1122,36 @@ fn encode_ship_row(
             net.encode_ship(&mut w).map_err(enc_err)?;
             acct_cpu_win.fc_encode(&mut w).map_err(enc_err)?;
             acct_net_win.fc_encode(&mut w).map_err(enc_err)?;
+        }
+        ChainbaseTable::WireKv => {
+            let (code, table_id, kv_key) = antelope_state::decode_wire_kv_key(key)
+                .ok_or_else(|| ship_err(block_num, table, "corrupt wire_kv key"))?;
+            let (payer, kv_val) = antelope_state::decode_wire_kv_value(raw_val)
+                .ok_or_else(|| ship_err(block_num, table, "corrupt wire_kv value"))?;
+            w.write_varuint32(0);
+            code.fc_encode(&mut w).map_err(enc_err)?;
+            payer.fc_encode(&mut w).map_err(enc_err)?;
+            table_id.fc_encode(&mut w).map_err(enc_err)?;
+            w.write_bytes(kv_key).map_err(enc_err)?;
+            w.write_bytes(kv_val).map_err(enc_err)?;
+        }
+        ChainbaseTable::WireKvIndex => {
+            let (code, table_id, sec_key, pri_key) = antelope_state::decode_wire_kv_index_key(key)
+                .ok_or_else(|| ship_err(block_num, table, "corrupt wire_kv_index key"))?;
+            if raw_val.len() != 8 {
+                return Err(ship_err(
+                    block_num,
+                    table,
+                    format!("expected 8B wire_kv_index payer, got {}", raw_val.len()),
+                ));
+            }
+            let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
+            w.write_varuint32(0);
+            code.fc_encode(&mut w).map_err(enc_err)?;
+            payer.fc_encode(&mut w).map_err(enc_err)?;
+            table_id.fc_encode(&mut w).map_err(enc_err)?;
+            w.write_bytes(&sec_key).map_err(enc_err)?;
+            w.write_bytes(pri_key).map_err(enc_err)?;
         }
         _ => {
             return Err(ship_err(

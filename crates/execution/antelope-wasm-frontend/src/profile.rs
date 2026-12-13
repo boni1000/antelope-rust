@@ -20,6 +20,7 @@ use crate::signatures::{
 };
 use crate::validator::{
     decode_mvp_module_unchecked_host, encode_mvp_module, validate_legacy_module,
+    validate_module_with_external_import_check,
 };
 
 /// Consensus execution profile identifier carried on `setcode` and `code_object`.
@@ -657,6 +658,35 @@ impl WasmFrontend {
             whitelisted_intrinsics,
             custom_intrinsics,
         )?;
+        self.rewrite(&validated)
+    }
+
+    /// Validates raw contract WASM against all W3C MVP rules, `WasmConfig` limits, and
+    /// `apply(i64, i64, i64) -> ()` export requirements, delegating `"env"` import allowlist
+    /// & signature validation to the caller (e.g. Wire `sysio` v1's 115-entry validator).
+    pub fn validate_with_external_import_check(
+        &self,
+        profile_id: ProfileId,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+    ) -> Result<ValidatedModule, FrontendError> {
+        validate_module_with_external_import_check(profile_id, code_hash, wasm, mode, config)
+    }
+
+    /// Validates (with externally verified `"env"` imports) and rewrites a raw contract WASM
+    /// binary into engine-ready MVP WebAssembly.
+    pub fn validate_and_rewrite_with_external_import_check(
+        &self,
+        profile_id: ProfileId,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+    ) -> Result<RewrittenModule, FrontendError> {
+        let validated =
+            self.validate_with_external_import_check(profile_id, code_hash, wasm, mode, config)?;
         self.rewrite(&validated)
     }
 }

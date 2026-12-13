@@ -28,12 +28,12 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{
     ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX, ChainInfoSnapshot, ProtocolFeature,
-    alcor_mldsa_verify_feature_digest, state_pubkey_to_wire,
+    WireProtocolFeature, alcor_mldsa_verify_feature_digest, state_pubkey_to_wire,
 };
 use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
     BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, KeyWeight, Name,
-    ProducerAuthority, ProducerAuthoritySchedule, TimingSpec,
+    ProducerAuthority, ProducerAuthoritySchedule, ProtocolProfile, TimingSpec,
 };
 use antelope_state::backend::SlotScanVisitor;
 use antelope_state::keys::encode_table_key;
@@ -574,6 +574,7 @@ pub struct FinalizedReadView {
     backend: Arc<dyn FinalizedBackend>,
     permits: ReadPermits,
     timing: TimingSpec,
+    protocol_profile: ProtocolProfile,
     headers: Arc<dyn HeaderSource>,
     header_cache: Mutex<Option<(Checksum256, HeaderFacts)>>,
     metrics: Arc<ReadViewMetrics>,
@@ -599,10 +600,24 @@ impl FinalizedReadView {
             backend,
             permits: ReadPermits::new(concurrency),
             timing,
+            protocol_profile: ProtocolProfile::Spring,
             headers,
             header_cache: Mutex::new(None),
             metrics: Arc::new(ReadViewMetrics::default()),
         })
+    }
+
+    /// Sets the active runtime protocol profile (`Spring` vs `WireSysioV1`).
+    #[must_use]
+    pub const fn with_protocol_profile(mut self, profile: ProtocolProfile) -> Self {
+        self.protocol_profile = profile;
+        self
+    }
+
+    /// Returns the runtime protocol profile configured on this read view.
+    #[must_use]
+    pub const fn protocol_profile(&self) -> ProtocolProfile {
+        self.protocol_profile
     }
 
     /// The view's counters.
@@ -992,11 +1007,29 @@ pub fn query_finalizer_info_from_state<B: FinalizedBackend>(
 pub fn query_consensus_parameters<B: FinalizedBackend>(
     state: &ChainState<B>,
 ) -> Result<ConsensusParameters, ApiError> {
+    query_consensus_parameters_for_profile(state, ProtocolProfile::Spring)
+}
+
+/// Profile-aware variant of [`query_consensus_parameters`].
+///
+/// Under [`ProtocolProfile::WireSysioV1`], `ACTION_RETURN_VALUE` and `CONFIGURABLE_WASM_LIMITS2`
+/// semantics are baked in from genesis even with zero activated protocol features.
+pub fn query_consensus_parameters_for_profile<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    profile: ProtocolProfile,
+) -> Result<ConsensusParameters, ApiError> {
     let state_err = |e: StateError| ApiError::from(antelope_chain::ChainError::from(e));
     let gp = state
         .get_global_property()
         .map_err(state_err)?
         .ok_or_else(|| ApiError::Internal("global_property_object is not initialized".into()))?;
+    if profile == ProtocolProfile::WireSysioV1 {
+        return Ok(ConsensusParameters {
+            chain_config: gp.configuration,
+            action_return_value_active: true,
+            wasm_config: Some(gp.wasm_configuration),
+        });
+    }
     let activated: Vec<Checksum256> = state
         .get_protocol_state()
         .map_err(state_err)?
@@ -1021,6 +1054,16 @@ pub fn query_consensus_parameters<B: FinalizedBackend>(
 pub fn query_activated_protocol_features<B: FinalizedBackend>(
     state: &ChainState<B>,
     req: &ActivatedProtocolFeaturesRequest,
+) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
+    query_activated_protocol_features_for_profile(state, req, ProtocolProfile::Spring)
+}
+
+/// Profile-aware variant of [`query_activated_protocol_features`] strictly partitioning
+/// Spring builtin metadata from Wire `sysio` v1 builtin metadata.
+pub fn query_activated_protocol_features_for_profile<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &ActivatedProtocolFeaturesRequest,
+    profile: ProtocolProfile,
 ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
     let lower = req.lower_bound.unwrap_or(0);
     let upper = req.upper_bound.unwrap_or(u32::MAX);
@@ -1053,33 +1096,55 @@ pub fn query_activated_protocol_features<B: FinalizedBackend>(
                 return None;
             }
             let digest = Checksum256::from_bytes(row.feature_digest);
-            let (description_digest, dependencies, specification) =
-                if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
-                    let deps = builtin
-                        .dependencies()
-                        .iter()
-                        .map(|d| d.default_digest())
-                        .collect();
-                    (
-                        builtin.description_digest(),
-                        deps,
-                        vec![(
-                            "builtin_feature_codename".to_owned(),
-                            builtin.codename().to_owned(),
-                        )],
-                    )
-                } else if digest == alcor_mldsa_digest {
-                    (
-                        alcor_mldsa_desc,
-                        Vec::new(),
-                        vec![(
-                            "builtin_feature_codename".to_owned(),
-                            "ALCOR_MLDSA_VERIFY".to_owned(),
-                        )],
-                    )
-                } else {
-                    (Checksum256::ZERO, Vec::new(), Vec::new())
-                };
+            let (description_digest, dependencies, specification) = match profile {
+                ProtocolProfile::WireSysioV1 => {
+                    if let Some(builtin) = WireProtocolFeature::from_default_digest(&digest) {
+                        let deps = builtin
+                            .dependencies()
+                            .iter()
+                            .map(|d| d.default_digest())
+                            .collect();
+                        (
+                            builtin.description_digest(),
+                            deps,
+                            vec![(
+                                "builtin_feature_codename".to_owned(),
+                                builtin.codename().to_owned(),
+                            )],
+                        )
+                    } else {
+                        (Checksum256::ZERO, Vec::new(), Vec::new())
+                    }
+                }
+                ProtocolProfile::Spring => {
+                    if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
+                        let deps = builtin
+                            .dependencies()
+                            .iter()
+                            .map(|d| d.default_digest())
+                            .collect();
+                        (
+                            builtin.description_digest(),
+                            deps,
+                            vec![(
+                                "builtin_feature_codename".to_owned(),
+                                builtin.codename().to_owned(),
+                            )],
+                        )
+                    } else if digest == alcor_mldsa_digest {
+                        (
+                            alcor_mldsa_desc,
+                            Vec::new(),
+                            vec![(
+                                "builtin_feature_codename".to_owned(),
+                                "ALCOR_MLDSA_VERIFY".to_owned(),
+                            )],
+                        )
+                    } else {
+                        (Checksum256::ZERO, Vec::new(), Vec::new())
+                    }
+                }
+            };
             Some(ActivatedProtocolFeatureInfo {
                 feature_digest: digest,
                 activation_ordinal: ordinal,

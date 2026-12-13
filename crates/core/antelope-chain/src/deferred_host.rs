@@ -83,11 +83,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         sender_id: u128,
         trx: &mut Transaction,
     ) -> Result<(), HostError> {
-        if !self
-            .tx
-            .features
-            .is_activated(ProtocolFeature::NoDuplicateDeferredId)
-        {
+        if !self.tx.features.no_duplicate_deferred_id_enabled() {
             let head_slot = self.tx.block_num.wrapping_sub(1) as u16;
             let head = self
                 .state
@@ -147,10 +143,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         delay_us: i64,
     ) -> Result<(), HostError> {
         if payer != self.frame.receiver {
-            let restricted = self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::RamRestrictions);
+            let restricted = self.tx.features.ram_restrictions_enabled();
             let act_account = self.action_ctx("send_deferred")?.act.account;
             if self.frame.receiver != act_account && (restricted || self.tx.is_speculative_block) {
                 return Err(execution_error(
@@ -171,10 +164,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         // Pre-RESTRICT_ACTION_TO_SELF the authority failure was subjective for
         // an all-self transaction. Historical blocks still replay under that rule.
         if !self.tx.is_speculative_block
-            && !self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::RestrictActionToSelf)
+            && !self.tx.features.restrict_action_to_self_enabled()
             && actions.iter().all(|a| a.account == self.frame.receiver)
         {
             return Ok(());
@@ -221,11 +211,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 ));
             }
             let refund = generated_trx_billable_size(old.packed_trx.len());
-            if self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::ReplaceDeferred)
-            {
+            if self.tx.features.replace_deferred_enabled() {
                 deltas.push(old.payer, -(refund as i64));
             } else {
                 if self.tx.is_speculative_block {
