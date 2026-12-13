@@ -28,7 +28,7 @@ use crate::authority::{
     Authority, SystemAccounts, validate_authority_key_types_for_spec, well_known_name,
 };
 use crate::controller::ChainError;
-use crate::features::{FeatureSet, ProtocolFeature};
+use crate::features::FeatureSet;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, chain_newaccount_ram_delta,
     chain_permission_billable_size, get_chain_permission, is_account_privileged,
@@ -244,7 +244,7 @@ fn validate_authority_keys_policy(
     if let Some(chain_spec) = spec {
         return validate_authority_key_types_for_spec(auth, chain_spec, block_num);
     }
-    let allow_em_ed = features.has_custom_feature("em_ed_keys");
+    let allow_em_ed = features.em_ed_keys_enabled();
     let allow_pq = features.is_pq_signatures_enabled();
     for kw in &auth.keys {
         match &kw.key {
@@ -357,7 +357,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
         })
     } else if action_name == well_known_name("setcode") {
         let deltas = apply_setcode(ctx, spec, act)?;
-        let forward = ctx.features.is_activated(ProtocolFeature::ForwardSetcode);
+        let forward = ctx.features.forward_setcode_enabled();
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: !forward,
@@ -962,10 +962,7 @@ fn apply_canceldelay<B: FinalizedBackend>(
     let trx_id =
         Checksum256::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "canceldelay", e))?;
     require_actor_auth(act, canceling_auth.actor, ctx.block_num)?;
-    if ctx
-        .features
-        .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
-    {
+    if ctx.features.disable_deferred_trxs_stage1_enabled() {
         return Ok(Vec::new());
     }
     // Authorization has checked the original transaction. Only delayed user
@@ -993,6 +990,7 @@ mod tests {
     use antelope_state::types::PermissionRow;
 
     use super::*;
+    use crate::features::ProtocolFeature;
     use crate::state_adapter::chain_authority_to_state;
 
     #[test]

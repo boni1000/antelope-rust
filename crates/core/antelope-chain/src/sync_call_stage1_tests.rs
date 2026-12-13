@@ -83,10 +83,14 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
 
         // Lookup / prepare / pin callee module. `pin_cached_slot` releases `&mut PreparedCache`
         // immediately so deeper frames or eviction cannot invalidate the pinned handle (A.5, B8).
-        let (slot_idx, was_hit) = if let Some((slot, _)) =
-            self.wasm_cache
-                .lookup_cached_slot(code_hash, vm_type, vm_version, &self.wasm_cfg)
-        {
+        let abi_profile = HostAbiProfile::from_chain_spec(self.env.spec);
+        let (slot_idx, was_hit) = if let Some((slot, _)) = self.wasm_cache.lookup_cached_slot(
+            code_hash,
+            vm_type,
+            vm_version,
+            abi_profile,
+            &self.wasm_cfg,
+        ) {
             (slot, true)
         } else {
             let code_row = state
@@ -104,6 +108,7 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
                         code_hash,
                         vm_type,
                         vm_version,
+                        abi_profile,
                         &code_row.code,
                         &self.wasm_cfg,
                         wl_refs,
@@ -125,6 +130,7 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
                 code_hash,
                 vm_type,
                 vm_version,
+                abi_profile,
                 false,
                 self.env.block_num,
                 was_hit,
@@ -476,12 +482,14 @@ fn run_root_with_nested_host(
         .expect("get code")
         .expect("code exists");
 
+    let abi_profile = HostAbiProfile::from_chain_spec(env.spec);
     let (slot_idx, _) = env
         .with_whitelisted_intrinsics(state, |wl_refs| {
             wasm_cache.prepare_on_miss(
                 code_hash,
                 root_meta.vm_type,
                 root_meta.vm_version,
+                abi_profile,
                 &code_row.code,
                 wasm_cfg,
                 wl_refs,
@@ -497,6 +505,7 @@ fn run_root_with_nested_host(
             code_hash,
             root_meta.vm_type,
             root_meta.vm_version,
+            abi_profile,
             false,
             env.block_num,
             false,

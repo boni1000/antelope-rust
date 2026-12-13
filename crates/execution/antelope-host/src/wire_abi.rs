@@ -21,7 +21,10 @@ use thiserror::Error;
 use crate::backend::{HostBackend, HostError};
 use crate::builtins::{BLAKE2B_IV, BLAKE2B_SIGMA, blake2_g, check_no_aliasing};
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
-use crate::registry::{ActivationGate, HOST_INTRINSICS, HostIntrinsic, IntrinsicCategory};
+use crate::registry::{
+    ALL_INTRINSIC_IDS, ActivationGate, HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT,
+    IntrinsicCategory,
+};
 
 // ============================================================================
 // Constants & Profile Selection
@@ -47,11 +50,13 @@ const WIRE_HASH_CHECKTIME_CHUNK: usize = 10 * 1024;
 /// Maximum legal Wire KV `table_id` (`u16::MAX = 65535`, `kv_database.cpp:6-12`).
 pub const WIRE_KV_MAX_TABLE_ID: u32 = u16::MAX as u32;
 
-/// Maximum WASM sections / counts bounded before allocation during setcode import inspection.
-const MAX_WASM_TYPE_COUNT: usize = 16_384;
-const MAX_WASM_IMPORT_COUNT: usize = 16_384;
+/// Maximum WASM pre-allocation cap before iterating untrusted LEB128 counts.
+const MAX_WASM_PREALLOC: usize = 4_096;
 const MAX_WASM_FUNC_PARAMS: usize = 1_024;
 const MAX_WASM_SYMBOL_BYTES: usize = 8_192;
+
+/// Default Wire `max_section_elements` (`config.hpp:92`, `default_max_wasm_section_elements`).
+pub const WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS: u32 = 8_192;
 
 /// Runtime-selected Host ABI profile driven by [`ChainSpec::extensions`] (`ProtocolProfile`).
 ///
@@ -1848,6 +1853,26 @@ const _: () = {
     assert!(wire_only == WIRE_ONLY_INTRINSIC_COUNT);
 };
 
+/// Compile-time O(1) lookup table indexed by [`crate::IntrinsicId::as_usize`], set to `true`
+/// iff that Spring `IntrinsicId` is part of the 86 shared Wire `sysio` v1 genesis intrinsics.
+pub const WIRE_ALLOWED_SPRING_IDS: [bool; INTRINSIC_ID_COUNT] = {
+    let mut table = [false; INTRINSIC_ID_COUNT];
+    let mut si = 0;
+    while si < INTRINSIC_ID_COUNT {
+        let sname = ALL_INTRINSIC_IDS[si].name();
+        let mut wi = 0;
+        while wi < WIRE_GENESIS_INTRINSICS.len() {
+            if str_eq(sname, WIRE_GENESIS_INTRINSICS[wi].sig.name) {
+                table[si] = true;
+                break;
+            }
+            wi += 1;
+        }
+        si += 1;
+    }
+    table
+};
+
 // ============================================================================
 // Profile-Driven Lookup & `setcode` Import / Signature Validation
 // ============================================================================
@@ -2072,13 +2097,20 @@ impl<'a> WasmCursor<'a> {
 ///   115 Wire genesis intrinsics and its exact WebAssembly signature.
 ///
 /// Returns the ordered list of validated `"env"` imported symbol names.
-pub fn validate_wire_wasm_setcode_imports(wasm: &[u8]) -> Result<Vec<String>, AbiImportError> {
+///
+/// Enforces the active dynamic `max_section_elements` cap (from `WasmConfig`) on the
+/// Type and Import section counts while bounding vector pre-allocation to prevent OOM.
+pub fn validate_wire_wasm_setcode_imports(
+    wasm: &[u8],
+    max_section_elements: u32,
+) -> Result<Vec<String>, AbiImportError> {
     if wasm.len() < 8 || &wasm[0..4] != b"\0asm" || wasm[4..8] != [1, 0, 0, 0] {
         return Err(AbiImportError::InvalidWasm(
             "invalid WebAssembly magic or version".to_owned(),
         ));
     }
 
+    let max_elements = max_section_elements as usize;
     let mut cursor = WasmCursor::new(&wasm[8..]);
     let mut types: Vec<(Vec<WasmValType>, Vec<WasmValType>)> = Vec::new();
     let mut imported_names: Vec<String> = Vec::new();
@@ -2108,12 +2140,12 @@ pub fn validate_wire_wasm_setcode_imports(wasm: &[u8]) -> Result<Vec<String>, Ab
             1 => {
                 let mut sc = WasmCursor::new(payload);
                 let count = sc.read_varuint32()? as usize;
-                if count > MAX_WASM_TYPE_COUNT {
+                if count > max_elements {
                     return Err(AbiImportError::InvalidWasm(format!(
-                        "type section count {count} exceeds {MAX_WASM_TYPE_COUNT}"
+                        "type section count {count} exceeds max_section_elements ({max_elements})"
                     )));
                 }
-                types.reserve(count);
+                types.reserve(count.min(MAX_WASM_PREALLOC));
                 for _ in 0..count {
                     let form = sc.read_u8()?;
                     if form != 0x60 {
@@ -2162,12 +2194,12 @@ pub fn validate_wire_wasm_setcode_imports(wasm: &[u8]) -> Result<Vec<String>, Ab
             2 => {
                 let mut sc = WasmCursor::new(payload);
                 let count = sc.read_varuint32()? as usize;
-                if count > MAX_WASM_IMPORT_COUNT {
+                if count > max_elements {
                     return Err(AbiImportError::InvalidWasm(format!(
-                        "import section count {count} exceeds {MAX_WASM_IMPORT_COUNT}"
+                        "import section count {count} exceeds max_section_elements ({max_elements})"
                     )));
                 }
-                imported_names.reserve(count);
+                imported_names.reserve(count.min(MAX_WASM_PREALLOC));
                 for _ in 0..count {
                     let module = sc.read_name()?;
                     let name = sc.read_name()?;
@@ -2221,9 +2253,12 @@ pub fn validate_wire_wasm_setcode_imports(wasm: &[u8]) -> Result<Vec<String>, Ab
 pub fn validate_wasm_setcode_imports(
     profile: HostAbiProfile,
     wasm: &[u8],
+    max_section_elements: u32,
 ) -> Result<Vec<String>, AbiImportError> {
     match profile {
-        HostAbiProfile::WireSysioV1 => validate_wire_wasm_setcode_imports(wasm),
+        HostAbiProfile::WireSysioV1 => {
+            validate_wire_wasm_setcode_imports(wasm, max_section_elements)
+        }
         HostAbiProfile::Spring => Err(AbiImportError::SpringValidatorRequired),
     }
 }

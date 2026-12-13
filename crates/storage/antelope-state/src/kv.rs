@@ -1059,6 +1059,13 @@ impl KvIteratorContext {
         }
     }
 
+    /// Updates active KV size limits in place without dropping live open iterators of the running action.
+    pub fn update_limits(&mut self, limits: KvLimits) -> Result<(), KvError> {
+        limits.validate()?;
+        self.limits = limits;
+        Ok(())
+    }
+
     /// Returns the executing contract receiver account (`code` for all mutations).
     #[inline]
     #[must_use]
