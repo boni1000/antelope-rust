@@ -25,10 +25,11 @@ use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader,
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
     HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, PqQc,
-    PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc,
-    QuorumCertificateExtension, SavannaValidState, SignedBlock, SignedBlockHeader, Transaction,
-    TransactionHeader, TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx,
-    TransactionStatus, VarUint32, WirePublicKey, WireSignature, savanna_merkle_root,
+    PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy,
+    ProtocolProfile, Qc, QuorumCertificateExtension, SavannaValidState, SignedBlock,
+    SignedBlockHeader, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey,
+    WireSignature, savanna_merkle_root,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
@@ -77,9 +78,9 @@ use crate::query::{
     get_currency_balance_budgeted as query_currency_balance_budgeted,
     get_currency_stats as query_currency_stats,
     get_currency_stats_budgeted as query_currency_stats_budgeted,
-    get_producers_raw as query_producers_raw,
-    get_producers_raw_budgeted as query_producers_raw_budgeted,
-    get_raw_code_and_abi as query_raw_code_and_abi, get_required_keys as query_required_keys,
+    get_producers_raw_budgeted_for_system as query_producers_raw_budgeted_for_system,
+    get_raw_code_and_abi as query_raw_code_and_abi,
+    get_required_keys_for_system as query_required_keys_for_system,
     get_table_rows_raw as query_table_rows_raw,
     get_table_rows_raw_budgeted as query_table_rows_raw_budgeted,
 };
@@ -2072,7 +2073,23 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .as_ref()
                 .is_some_and(|ps| !ps.activated_protocol_features.is_empty());
 
-        let mut features = if has_explicit_activations || !allow_implicit_snapshot_features {
+        let mut features = if spec.extensions.profile == ProtocolProfile::WireSysioV1 {
+            // Wire starts Savanna with zero activated protocol features and NEVER aliases Spring's
+            // builtin feature set (`specs/wire-sysio-parity.md:44, 82`).
+            let mut fs = FeatureSet::for_profile(ProtocolProfile::WireSysioV1);
+            if let Some(ps) = &ps_opt {
+                for f in &ps.activated_protocol_features {
+                    fs.activate_digest_at(
+                        Checksum256::from_bytes(f.feature_digest),
+                        f.activation_block_num,
+                    );
+                }
+            }
+            for &digest in header_state.activated_protocol_features() {
+                fs.activate_digest_at(digest, header_state.block_num());
+            }
+            fs
+        } else if has_explicit_activations || !allow_implicit_snapshot_features {
             let mut fs = FeatureSet::empty();
             if let Some(ps) = &ps_opt {
                 for f in &ps.activated_protocol_features {
@@ -2099,8 +2116,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             fs
         };
-        for custom in &spec.extensions.custom_features {
-            features.enable_custom_feature(custom.clone());
+        if spec.extensions.profile == ProtocolProfile::Spring {
+            for custom in &spec.extensions.custom_features {
+                features.enable_custom_feature(custom.clone());
+            }
         }
 
         let wasm_cache = PreparedCache::new(tier, &wasm_cfg, cranelift_cache_dir)?;
@@ -2769,12 +2788,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         query_currency_stats_budgeted(&self.state, code, symbol, budget)
     }
 
-    /// Queries raw `eosio::producers` rows ordered by secondary `float64` vote weight.
+    /// Queries raw `<system_account>::producers` rows ordered by secondary `float64` vote weight.
     pub fn get_producers_raw(
         &self,
         req: &ProducersQueryRequest,
     ) -> Result<ProducersQueryResult, ChainError> {
-        query_producers_raw(&self.state, req)
+        self.get_producers_raw_budgeted(req, &QueryBudget::default())
     }
 
     /// Budget-bounded variant of [`Self::get_producers_raw`] (`PRR-045`).
@@ -2783,7 +2802,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         req: &ProducersQueryRequest,
         budget: &QueryBudget,
     ) -> Result<ProducersQueryResult, ChainError> {
-        query_producers_raw_budgeted(&self.state, req, budget)
+        let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: 0,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?;
+        query_producers_raw_budgeted_for_system(&self.state, req, budget, sys.system_account)
     }
 
     /// Computes the required subset of `available_keys` needed to authorize `trx`.
@@ -2792,12 +2817,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         trx: &Transaction,
         available_keys: &[antelope_primitives::WirePublicKey],
     ) -> Result<Vec<antelope_primitives::WirePublicKey>, ChainError> {
-        query_required_keys(
+        let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: self.header_state.block_num(),
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?;
+        query_required_keys_for_system(
             &self.state,
             &self.features,
             trx,
             available_keys,
             self.header_state.block_num(),
+            sys,
         )
     }
 
@@ -3030,7 +3062,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 allow_unused_keys: false,
                 fix_linkauth_restriction_activated: self
                     .features
-                    .is_activated(ProtocolFeature::FixLinkauthRestriction),
+                    .fix_linkauth_restriction_enabled(),
                 block_num,
             };
             let sys = SystemAccounts::from_identity(&self.spec.identity).map_err(|e| {
@@ -6046,9 +6078,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         max_transaction_delay_sec: cfg.max_transaction_delay,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: false,
-        fix_linkauth_restriction_activated: env
-            .features
-            .is_activated(ProtocolFeature::FixLinkauthRestriction),
+        fix_linkauth_restriction_activated: env.features.fix_linkauth_restriction_enabled(),
         block_num: env.block_num,
     };
     let sys = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
@@ -6190,9 +6220,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         max_transaction_delay_sec: cfg.max_transaction_delay,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: false,
-        fix_linkauth_restriction_activated: env
-            .features
-            .is_activated(ProtocolFeature::FixLinkauthRestriction),
+        fix_linkauth_restriction_activated: env.features.fix_linkauth_restriction_enabled(),
         block_num: env.block_num,
     };
     let sys = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
@@ -6978,6 +7006,12 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         env.block_num,
         was_hit,
     )?;
+    let sys_accounts = SystemAccounts::from_identity(&env.spec.identity).map_err(|e| {
+        ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("invalid chain spec identity: {e}"),
+        }
+    })?;
     let backend = ApplyHostBackend::with_caches(
         state,
         iterator_caches,
@@ -7007,6 +7041,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             already_notified: BTreeSet::new(),
         },
     )
+    .with_system_accounts(sys_accounts)
     .with_remaining_net(remaining_net)
     .with_num_supported_key_types(num_key_types)
     .with_legacy_producer_proposals(

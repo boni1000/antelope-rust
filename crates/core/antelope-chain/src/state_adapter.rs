@@ -1569,6 +1569,15 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
     activations: &[Checksum256],
     block_num: u32,
 ) -> Result<(), ChainError> {
+    for digest in activations {
+        if !features.is_known_digest(digest) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("protocol feature with digest '{digest}' is unrecognized"),
+            });
+        }
+    }
+
     let Some(mut ps) = state.get_protocol_state()? else {
         for digest in activations {
             if features.requires_preactivation(digest) {
@@ -1637,11 +1646,13 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
 
     if !activations.is_empty() {
         use crate::features::ProtocolFeature;
+        use antelope_primitives::ProtocolProfile;
 
         ps.preactivated_protocol_features.clear();
+        let is_spring = features.profile() == ProtocolProfile::Spring;
         let alcor_mldsa_digest = crate::features::alcor_mldsa_verify_feature_digest();
-        let alcor_mldsa_enabled =
-            features.has_custom_feature(crate::features::ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
+        let alcor_mldsa_enabled = is_spring
+            && features.has_custom_feature(crate::features::ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
         let mut wasm_mask = 0;
         for digest in activations {
             ps.activated_protocol_features
@@ -1649,6 +1660,11 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
                     feature_digest: *digest.as_bytes(),
                     activation_block_num: block_num,
                 });
+            if !is_spring {
+                // Wire protocol feature activation records activation height and clears the
+                // preactivation queue without altering the host allowlist or running Spring hooks.
+                continue;
+            }
             if alcor_mldsa_enabled && *digest == alcor_mldsa_digest {
                 add_whitelisted_intrinsic_preserving_defaults(
                     &mut ps.whitelisted_intrinsics,
@@ -1680,7 +1696,7 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
         }
         // An empty list is the existing snapshot fallback; legacy genesis supplies
         // the explicit genesis whitelist. Add newly enabled imports without removing old ones.
-        if wasm_mask != 0 && !ps.whitelisted_intrinsics.is_empty() {
+        if is_spring && wasm_mask != 0 && !ps.whitelisted_intrinsics.is_empty() {
             for intrinsic in antelope_wasm_frontend::whitelisted_intrinsics_for_mask(wasm_mask) {
                 if !ps
                     .whitelisted_intrinsics

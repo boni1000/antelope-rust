@@ -22,7 +22,7 @@ use antelope_primitives::{
 use thiserror::Error;
 
 use crate::{
-    ChainError, EOSIO_ACCOUNT, FeatureError, FeatureSet, ProtocolFeature,
+    ChainError, FeatureError, FeatureSet, ProtocolFeature, SystemAccounts,
     verify_block_transaction_mroot,
 };
 pub use confirmations::ConfirmationError;
@@ -113,13 +113,31 @@ pub struct LegacyDposState {
 
 impl LegacyDposState {
     /// Construct Spring's unsigned block 1 from the chain ID and the genesis document's
-    /// timestamp and initial eosio block-signing key. The initial schedule is also pending
+    /// timestamp and initial system block-signing key. The initial schedule is also pending
     /// at height zero and its hash uses the legacy single-key FC encoding.
     pub fn from_genesis(
         chain_id: Checksum256,
         timestamp: BlockSlot,
         initial_key: WirePublicKey,
         timing: TimingSpec,
+    ) -> Result<Self, LegacyDposError> {
+        Self::from_genesis_for_system(
+            chain_id,
+            timestamp,
+            initial_key,
+            timing,
+            SystemAccounts::eosio_default(),
+        )
+    }
+
+    /// Runtime-configurable variant of [`Self::from_genesis`] using `system_accounts`
+    /// derived from `ChainSpec::identity`.
+    pub fn from_genesis_for_system(
+        chain_id: Checksum256,
+        timestamp: BlockSlot,
+        initial_key: WirePublicKey,
+        timing: TimingSpec,
+        system_accounts: SystemAccounts,
     ) -> Result<Self, LegacyDposError> {
         timing.validate()?;
         let header = BlockHeader {
@@ -130,7 +148,7 @@ impl LegacyDposState {
         let (schedule, pending_hash) = schedule::normalize_legacy(&LegacyProducerSchedule {
             version: 0,
             producers: vec![LegacyProducerKey {
-                producer_name: EOSIO_ACCOUNT,
+                producer_name: system_accounts.system_account,
                 block_signing_key: initial_key,
             }],
         })?;

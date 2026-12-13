@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, Authority, ChainPermissionRow,
     MAX_FINALIZER_DESCRIPTION_SIZE, MAX_FINALIZERS, PermissionLevelWeight, ProtocolFeature,
-    SavannaChainController, alcor_mldsa_verify_feature_digest, eos_percent, put_chain_permission,
-    validate_chain_config_v1, well_known_name,
+    SavannaChainController, SystemAccounts, alcor_mldsa_verify_feature_digest, eos_percent,
+    put_chain_permission, validate_chain_config_v1, well_known_name,
 };
 use antelope_crypto::{
     bls_public_key_from_str, format_public_key, parse_ecdsa_public_key_str, parse_public_key_str,
@@ -698,9 +698,10 @@ fn build_legacy_spring_genesis_state(
     };
     let genesis_block_id = header.block_id()?;
 
-    let system = identity.system_account;
-    let null_account = identity.null_account()?;
-    let prods_account = identity.prods_account()?;
+    let sys = SystemAccounts::from_identity(identity)?;
+    let system = sys.system_account;
+    let null_account = sys.null_account;
+    let prods_account = sys.prods_account;
     let key = &spring_genesis.initial_key;
     let initial_schedule = ProducerAuthoritySchedule {
         version: 0,
@@ -981,20 +982,16 @@ pub fn resolve_genesis(
         .map_err(|e| anyhow!("invalid Savanna initial finalizer policy: {e}"))?;
 
     // 4. Resolve initial block producers (default: `[spec.identity.system_account]` with `initial_key`).
-    let reserved_prods =
-        Name::from_str(&format!("{}prods", spec.identity.system_account_prefix)).ok();
-    let reserved_null =
-        Name::from_str(&format!("{}null", spec.identity.system_account_prefix)).ok();
+    let sys = SystemAccounts::from_identity(&spec.identity)?;
+    let reserved_prods = Some(sys.prods_account);
+    let reserved_null = Some(sys.null_account);
     let initial_producers: Vec<ProducerAuthority> = match savanna.initial_producers {
         None => {
             validate_block_signing_key(
                 &initial_key,
                 "initial_key (default initial producer block signing key)",
             )?;
-            vec![single_key_producer(
-                spec.identity.system_account,
-                initial_key.clone(),
-            )]
+            vec![single_key_producer(sys.system_account, initial_key.clone())]
         }
         Some(entries) => {
             ensure!(
@@ -1625,15 +1622,16 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
         },
     )?;
 
-    // Seed system account (`eosio`) with `ACCOUNT_FLAG_PRIVILEGED` and `initial_key`,
-    // plus Spring's standard `eosio.prods` / `eosio.null` system accounts and any distinct
+    // Seed system account with `ACCOUNT_FLAG_PRIVILEGED` and `initial_key`,
+    // plus standard `<prefix>prods` / `<prefix>null` system accounts and any distinct
     // `savanna.initial_producers` accounts.
+    let sys = SystemAccounts::from_identity(&genesis.spec.identity)?;
     let creation_slot = genesis.genesis_slot.as_u32();
     // The direct Savanna genesis format initializes permission usage at the Unix epoch.
     let permission_times = (genesis.genesis_slot_time_us, 0);
     let mut seeded = HashSet::new();
 
-    let system_account = genesis.spec.identity.system_account;
+    let system_account = sys.system_account;
     let sys_auth = single_key_authority(genesis.spring_genesis.initial_key.clone());
     seed_account(
         state,
@@ -1647,12 +1645,8 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     seeded.insert(system_account);
 
     let active_perm_name = well_known_name("active");
-    if let Ok(prods_name) = Name::from_str(&format!(
-        "{}prods",
-        genesis.spec.identity.system_account_prefix
-    )) && !prods_name.is_empty()
-        && seeded.insert(prods_name)
-    {
+    let prods_name = sys.prods_account;
+    if !prods_name.is_empty() && seeded.insert(prods_name) {
         let n = genesis.initial_producers.len() as u32;
         let threshold = (n * 2) / 3 + 1;
         let mut accounts: Vec<PermissionLevelWeight> = genesis
@@ -1684,12 +1678,8 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
         )?;
     }
 
-    if let Ok(null_name) = Name::from_str(&format!(
-        "{}null",
-        genesis.spec.identity.system_account_prefix
-    )) && !null_name.is_empty()
-        && seeded.insert(null_name)
-    {
+    let null_name = sys.null_account;
+    if !null_name.is_empty() && seeded.insert(null_name) {
         seed_account(
             state,
             null_name,
@@ -1767,9 +1757,10 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             num_supported_key_types: 2,
         },
     )?;
+    let sys = SystemAccounts::from_identity(&spec.identity)?;
     let slot = genesis.header.timestamp.as_u32();
     let updated = spec.timing.slot_to_timestamp_us(genesis.header.timestamp)?;
-    seed_reserved_permission(state, well_known_name("eosio"), updated)?;
+    seed_reserved_permission(state, sys.system_account, updated)?;
     for account in &genesis.accounts {
         let [owner, active, extra @ ..] = account.permissions.as_slice() else {
             bail!(
@@ -1787,14 +1778,14 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             account.privileged,
         )?;
         // Spring create_native_account charges the two authorities and the account
-        // overhead. The historical eosio ABI itself is installed free of RAM charges.
+        // overhead. The historical system ABI itself is installed free of RAM charges.
         antelope_chain::add_pending_ram_usage(
             state,
             account.name,
             antelope_chain::chain_newaccount_ram_delta(&owner.authority, &active.authority),
             GENESIS_BLOCK_NUM,
         )?;
-        if account.name == antelope_chain::EOSIO_ACCOUNT {
+        if account.name == sys.system_account {
             // libraries/chain/eosio_contract_abi_bin.cpp, the fixed genesis ABI
             // retained by Spring for consensus with EOSIO 1.7 and 1.8.
             state.put_account(&AccountRow {
@@ -3013,5 +3004,43 @@ mod tests {
                 "key_types={key_types:?}"
             );
         }
+    }
+
+    #[test]
+    fn spring_genesis_entrypoints_reject_wire_sysio_v1_spec() {
+        let wire_spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/wire-testnet.toml")).unwrap();
+        let (_, k1_str) = det_k1(0x55);
+        let bls_pk = det_bls(0x56);
+        let savanna_doc = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{k1_str}",
+                "savanna": {{
+                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
+                }}
+            }}"#
+        );
+
+        assert!(
+            parse_and_resolve_genesis_str(&savanna_doc, &wire_spec, &[]).is_err(),
+            "Savanna Spring genesis parser must reject wire_sysio_v1 spec"
+        );
+        assert!(
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &wire_spec, None)
+                .is_err(),
+            "legacy Spring genesis parser must reject wire_sysio_v1 spec"
+        );
+
+        let alcor_spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
+        let legacy =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &alcor_spec, None)
+                .unwrap();
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        assert!(
+            seed_legacy_genesis_chain_state(&mut state, &wire_spec, &legacy).is_err(),
+            "seed_legacy_genesis_chain_state must keep the #59 Spring-only entry guard intact"
+        );
     }
 }

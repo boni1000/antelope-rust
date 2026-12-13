@@ -23,11 +23,11 @@ pub use authority::{
     MAX_PQ_SIG_VERIFICATIONS_PER_TX, PermissionLevelWeight, PermissionLookup, PermissionRecord,
     SystemAccounts, WaitWeight, check_actions_authorization, check_actions_authorization_dry_run,
     check_actions_authorization_dry_run_for_system, check_actions_authorization_for_host,
-    check_actions_authorization_for_system, check_permission_authorization,
-    collect_candidate_pq_keys, lookup_linked_permission, lookup_minimum_permission,
-    lookup_minimum_permission_for_system, permission_satisfies, pq_key_hint,
-    recover_transaction_keys, recover_transaction_keys_for_spec, resolve_transaction_keys_for_spec,
-    validate_authority_key_types_for_spec, well_known_name,
+    check_actions_authorization_for_host_for_system, check_actions_authorization_for_system,
+    check_permission_authorization, collect_candidate_pq_keys, lookup_linked_permission,
+    lookup_minimum_permission, lookup_minimum_permission_for_system, permission_satisfies,
+    pq_key_hint, recover_transaction_keys, recover_transaction_keys_for_spec,
+    resolve_transaction_keys_for_spec, validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 pub use deep_hooks::{
@@ -46,7 +46,7 @@ pub use features::{
     ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX,
     ALCOR_MLDSA_VERIFY_FEATURE_ID, FeatureError, FeatureRecognitionStatus, FeatureSet,
     MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID,
-    alcor_mldsa_verify_feature_digest,
+    WireProtocolFeature, alcor_mldsa_verify_feature_digest,
 };
 pub use host_adapter::{
     ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, FrameOutcome, FrameOutputs,
@@ -73,7 +73,8 @@ pub use query::{
     get_account_info, get_accounts_by_authorizers, get_accounts_by_authorizers_budgeted,
     get_code_hash, get_currency_balance, get_currency_balance_budgeted, get_currency_stats,
     get_currency_stats_budgeted, get_producers_raw, get_producers_raw_budgeted,
-    get_raw_code_and_abi, get_required_keys, get_table_rows_raw, get_table_rows_raw_budgeted,
+    get_producers_raw_budgeted_for_system, get_raw_code_and_abi, get_required_keys,
+    get_required_keys_for_system, get_table_rows_raw, get_table_rows_raw_budgeted,
     parse_index_position, symbol_code_to_u64,
 };
 pub use ship::{
