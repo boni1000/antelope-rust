@@ -11,7 +11,7 @@ use antelope_primitives::{
 use antelope_state::{ChainState, FinalizedBackend, FinalizedCheckpointV2, types as storage};
 
 use crate::{
-    ChainError, FeatureSet, ProtocolFeature,
+    ChainError, FeatureSet, ProtocolFeature, SystemAccounts,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     ship::{ShipBlockDeltas, build_ship_block_deltas_ordered},
 };
@@ -65,22 +65,21 @@ impl LegacyReplayState {
         initial_key: WirePublicKey,
     ) -> Result<Self, ChainError> {
         spec.validate()?;
+        let sys = SystemAccounts::from_identity(&spec.identity).map_err(|err| invalid(1, err))?;
         let header = BlockHeader {
             timestamp,
             action_mroot: spec.network.chain_id,
             ..Default::default()
         };
-        let legacy = LegacyDposState::from_genesis(
+        let legacy = LegacyDposState::from_genesis_for_system(
             spec.network.chain_id,
             timestamp,
             initial_key,
             spec.timing,
+            sys,
         )
         .map_err(|err| invalid(1, err))?;
-        let mut features = FeatureSet::empty();
-        for name in &spec.extensions.custom_features {
-            features.enable_custom_feature(name.clone());
-        }
+        let features = FeatureSet::from_spec(&spec);
         Ok(Self {
             spec: Arc::new(spec),
             legacy: Arc::new(legacy),
@@ -141,10 +140,7 @@ impl LegacyReplayState {
         let protocol = state
             .get_protocol_state()?
             .ok_or_else(|| invalid(height, "missing protocol state"))?;
-        let mut features = FeatureSet::empty();
-        for name in &spec.extensions.custom_features {
-            features.enable_custom_feature(name.clone());
-        }
+        let mut features = FeatureSet::from_spec(&spec);
         let mut previous = 0;
         if protocol.activated_protocol_features.len() != legacy.activated.len() {
             return Err(invalid(height, "legacy protocol feature count mismatch"));

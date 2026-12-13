@@ -1,4 +1,5 @@
 use super::*;
+use crate::EOSIO_ACCOUNT;
 use antelope_crypto::{LegacyMerkle, MerkleTree, PrivateKey, sha256, sha256_pair};
 use antelope_primitives::{
     AdditionalBlockSignaturesExtension, BlockExtension, BlockSigningAuthority,

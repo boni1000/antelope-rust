@@ -437,6 +437,7 @@ fn run_root_with_nested_host(
     let features = FeatureSet::empty();
     let env = BlockExecEnv::new(
         &spec,
+        SystemAccounts::eosio_default(),
         &features,
         &[],
         &[],

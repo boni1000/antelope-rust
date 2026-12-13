@@ -219,6 +219,22 @@ impl SystemAccounts {
             roa_account: identity.roa_account()?,
         })
     }
+
+    /// Returns the reserved account/permission prefix (`"<system_account>."`, e.g. `"eosio."` or `"sysio."`).
+    #[must_use]
+    pub fn account_prefix(&self) -> String {
+        format!("{}.", self.system_account)
+    }
+
+    /// Returns `true` iff `name` begins with `<system_account>.` (e.g. `eosio.*` or `sysio.*`).
+    #[must_use]
+    pub fn has_system_prefix(&self, name: Name) -> bool {
+        let name_str = name.to_string();
+        let sys_str = self.system_account.to_string();
+        name_str
+            .strip_prefix(sys_str.as_str())
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
 }
 
 impl Default for SystemAccounts {
@@ -1109,7 +1125,7 @@ pub fn check_actions_authorization_for_host(
     satisfied_authorizations: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
 ) -> Result<bool, ChainError> {
-    match check_actions_authorization_classified(
+    check_actions_authorization_for_host_for_system(
         lookup,
         actions,
         provided_keys,
@@ -1117,6 +1133,28 @@ pub fn check_actions_authorization_for_host(
         satisfied_authorizations,
         cfg,
         SystemAccounts::eosio_default(),
+    )
+}
+
+/// Runtime-configurable variant of [`check_actions_authorization_for_host`] using `sys`
+/// (`sysio` vs `eosio`).
+pub fn check_actions_authorization_for_host_for_system(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+    sys: SystemAccounts,
+) -> Result<bool, ChainError> {
+    match check_actions_authorization_classified(
+        lookup,
+        actions,
+        provided_keys,
+        provided_permissions,
+        satisfied_authorizations,
+        cfg,
+        sys,
         false,
     ) {
         Ok(()) => Ok(true),

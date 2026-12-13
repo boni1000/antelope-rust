@@ -21,11 +21,12 @@ use antelope_state::ram::RamDeltaList;
 use antelope_state::state::{ChainState, StackRamDeltas};
 use antelope_state::types::{self as storage, ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
+#[cfg(test)]
+use crate::authority::well_known_name;
 use crate::authority::{
-    AuthCheckConfig, DeferredTxLookupRecord, PermissionLookup, PermissionRecord,
-    check_actions_authorization, check_actions_authorization_for_host,
-    check_permission_authorization, lookup_minimum_permission, permission_satisfies,
-    well_known_name,
+    AuthCheckConfig, DeferredTxLookupRecord, PermissionLookup, PermissionRecord, SystemAccounts,
+    check_actions_authorization_for_host_for_system, check_actions_authorization_for_system,
+    check_permission_authorization, lookup_minimum_permission_for_system, permission_satisfies,
 };
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::state_adapter::{
@@ -547,6 +548,7 @@ impl BlockPendingLimits<'_> {
 #[derive(Clone, Copy)]
 pub(crate) struct TransactionHostContext<'a> {
     pub(crate) features: &'a FeatureSet,
+    pub(crate) system_accounts: SystemAccounts,
     pub(crate) timing: TimingSpec,
     pub(crate) active_producers: &'a [ProducerAuthority],
     pub(crate) last_proposed_producers: &'a [ProducerAuthority],
@@ -886,6 +888,13 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         Self::from_backing(state, CacheBacking::Borrowed(caches), params)
     }
 
+    /// Configures the active chain's runtime-resolved [`SystemAccounts`] (`sysio` vs `eosio`).
+    #[must_use]
+    pub const fn with_system_accounts(mut self, system_accounts: SystemAccounts) -> Self {
+        self.tx.system_accounts = system_accounts;
+        self
+    }
+
     /// Configures whether this backend executes inside speculative block production
     /// (`controller::is_speculative_block`).
     #[must_use]
@@ -1165,6 +1174,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             tx_pending_limits: None,
             tx: TransactionHostContext {
                 features: params.features,
+                system_accounts: SystemAccounts::eosio_default(),
                 timing: params.timing,
                 active_producers: params.active_producers,
                 last_proposed_producers: params.last_proposed_producers,
@@ -1669,19 +1679,17 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
             allow_unused_keys: false,
-            fix_linkauth_restriction_activated: self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::FixLinkauthRestriction),
+            fix_linkauth_restriction_activated: self.tx.features.fix_linkauth_restriction_enabled(),
             block_num: self.tx.block_num,
         };
-        check_actions_authorization_for_host(
+        check_actions_authorization_for_host_for_system(
             &lookup,
             &trx.actions,
             &provided_keys,
             &provided_perms,
             &BTreeSet::new(),
             &cfg,
+            self.tx.system_accounts,
         )
         .map_err(|e| HostError::Execution {
             reason: e.to_string(),
@@ -1737,10 +1745,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: delay_i64,
             allow_unused_keys: false,
-            fix_linkauth_restriction_activated: self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::FixLinkauthRestriction),
+            fix_linkauth_restriction_activated: self.tx.features.fix_linkauth_restriction_enabled(),
             block_num: self.tx.block_num,
         };
         check_permission_authorization(
@@ -1838,31 +1843,37 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             }
         }
         if !self.frame.privileged && !self.frame.read_only {
+            let sys = self.tx.system_accounts;
             let prov = PermissionLevel {
                 actor: self.frame.receiver,
-                permission: well_known_name("eosio.code"),
+                permission: sys.code_permission,
             };
             // Ultra-fast zero-allocation path for 99%+ of inline actions: single auth,
-            // non-`eosio` target action, directly satisfied by `receiver@eosio.code`!
+            // non-system target action, directly satisfied by `receiver@<prefix>code`!
             let fast_ok = if a.authorization.len() == 1
-                && a.account != well_known_name("eosio")
+                && a.account != sys.system_account
                 && self.tx.max_authority_depth > 0
             {
                 let declared = a.authorization[0];
-                let min_ok =
-                    match lookup_minimum_permission(lookup, declared.actor, a.account, a.name) {
-                        Ok(None) => true,
-                        Ok(Some(min_perm_name)) => {
-                            let min_level = PermissionLevel {
-                                actor: declared.actor,
-                                permission: min_perm_name,
-                            };
-                            declared == min_level
-                                || (lookup.has_permission(min_level)
-                                    && permission_satisfies(lookup, declared, min_level))
-                        }
-                        Err(_) => false,
-                    };
+                let min_ok = match lookup_minimum_permission_for_system(
+                    lookup,
+                    declared.actor,
+                    a.account,
+                    a.name,
+                    sys,
+                ) {
+                    Ok(None) => true,
+                    Ok(Some(min_perm_name)) => {
+                        let min_level = PermissionLevel {
+                            actor: declared.actor,
+                            permission: min_perm_name,
+                        };
+                        declared == min_level
+                            || (lookup.has_permission(min_level)
+                                && permission_satisfies(lookup, declared, min_level))
+                    }
+                    Err(_) => false,
+                };
                 if min_ok {
                     if declared == prov {
                         true
@@ -1896,16 +1907,17 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     fix_linkauth_restriction_activated: self
                         .tx
                         .features
-                        .is_activated(ProtocolFeature::FixLinkauthRestriction),
+                        .fix_linkauth_restriction_enabled(),
                     block_num: self.tx.block_num,
                 };
-                check_actions_authorization(
+                check_actions_authorization_for_system(
                     lookup,
                     std::slice::from_ref(&a),
                     &BTreeSet::new(),
                     &provided_perms,
                     &BTreeSet::new(),
                     &cfg,
+                    sys,
                 )
                 .map_err(|e| HostError::Execution {
                     reason: e.to_string(),
@@ -2486,6 +2498,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn preactivate_feature(&mut self, digest: &Checksum256) -> Result<(), HostError> {
         self.require_writable("preactivate_feature")?;
+        if !self.frame.privileged {
+            return Err(HostError::PrivilegedRequired {
+                receiver: self.frame.receiver,
+                name: "preactivate_feature",
+            });
+        }
         let mut ps = self
             .state
             .get_protocol_state()

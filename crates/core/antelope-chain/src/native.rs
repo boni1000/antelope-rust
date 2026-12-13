@@ -203,7 +203,7 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, None, receiver, act)
+    dispatch_native_action_inner(ctx, None, SystemAccounts::eosio_default(), receiver, act)
 }
 
 /// Dispatches native `eosio` system contract actions while strictly enforcing
@@ -214,7 +214,25 @@ pub fn dispatch_native_action_for_spec<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, Some(spec), receiver, act)
+    let sys = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
+        ChainError::ValidationFailed {
+            block_num: ctx.block_num,
+            reason: format!("invalid chain spec identity: {e}"),
+        }
+    })?;
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act)
+}
+
+/// Hot-path variant of [`dispatch_native_action_for_spec`] reusing a pre-resolved
+/// [`SystemAccounts`] without per-action string formatting or name parsing.
+pub(crate) fn dispatch_native_action_for_spec_and_system<B: FinalizedBackend>(
+    ctx: &mut NativeActionCtx<'_, B>,
+    spec: &ChainSpec,
+    sys: SystemAccounts,
+    receiver: Name,
+    act: &Action,
+) -> Result<NativeDispatchOutcome, ChainError> {
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act)
 }
 
 fn validate_authority_keys_policy(
@@ -321,25 +339,17 @@ fn validate_authority_keys_policy(
 fn dispatch_native_action_inner<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: Option<&ChainSpec>,
+    sys: SystemAccounts,
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    let sys = match spec {
-        Some(s) => SystemAccounts::from_identity(&s.identity).map_err(|e| {
-            ChainError::ValidationFailed {
-                block_num: ctx.block_num,
-                reason: format!("invalid chain spec identity: {e}"),
-            }
-        })?,
-        None => SystemAccounts::eosio_default(),
-    };
     if receiver != sys.system_account || act.account != sys.system_account {
         return Ok(NativeDispatchOutcome::default());
     }
 
     let action_name = act.name;
     if action_name == well_known_name("newaccount") {
-        let deltas = apply_newaccount(ctx, spec, act)?;
+        let deltas = apply_newaccount(ctx, spec, sys, act)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -361,7 +371,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
             ram_deltas: deltas,
         })
     } else if action_name == well_known_name("updateauth") {
-        let deltas = apply_updateauth(ctx, spec, act)?;
+        let deltas = apply_updateauth(ctx, spec, sys, act)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -403,6 +413,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
 fn apply_newaccount<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: Option<&ChainSpec>,
+    sys: SystemAccounts,
     act: &Action,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -428,10 +439,13 @@ fn apply_newaccount<B: FinalizedBackend>(
         });
     }
     let creator_priv = is_account_privileged(ctx.state, creator)?;
-    if !creator_priv && name_str.starts_with("eosio.") {
+    if !creator_priv && sys.has_system_prefix(name) {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
-            reason: "only privileged accounts can create 'eosio.*' accounts".into(),
+            reason: format!(
+                "only privileged accounts can create '{}*' accounts",
+                sys.account_prefix()
+            ),
         });
     }
     if ctx.state.get_account(name.as_u64())?.is_some() {
@@ -459,19 +473,8 @@ fn apply_newaccount<B: FinalizedBackend>(
         vm_version: 0,
     })?;
 
-    let code_perm = match spec {
-        Some(s) => {
-            SystemAccounts::from_identity(&s.identity)
-                .map_err(|e| ChainError::ValidationFailed {
-                    block_num: ctx.block_num,
-                    reason: format!("invalid chain spec identity: {e}"),
-                })?
-                .code_permission
-        }
-        None => well_known_name("eosio.code"),
-    };
-    validate_authority_precondition(ctx.state, &owner, code_perm, ctx.block_num)?;
-    validate_authority_precondition(ctx.state, &active, code_perm, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &owner, sys.code_permission, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &active, sys.code_permission, ctx.block_num)?;
 
     let owner_perm = well_known_name("owner").as_u64();
     let active_perm = well_known_name("active").as_u64();
@@ -666,6 +669,7 @@ fn apply_setabi<B: FinalizedBackend>(
 fn apply_updateauth<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: Option<&ChainSpec>,
+    sys: SystemAccounts,
     act: &Action,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -679,7 +683,7 @@ fn apply_updateauth<B: FinalizedBackend>(
 
     require_actor_auth(act, account, ctx.block_num)?;
     let perm_str = permission.to_string();
-    if permission.is_empty() || perm_str.starts_with("eosio.") || permission == parent {
+    if permission.is_empty() || sys.has_system_prefix(permission) || permission == parent {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
             reason: format!("invalid updateauth permission '{perm_str}' / parent '{parent}'"),
@@ -727,18 +731,7 @@ fn apply_updateauth<B: FinalizedBackend>(
         });
     }
 
-    let code_perm = match spec {
-        Some(s) => {
-            SystemAccounts::from_identity(&s.identity)
-                .map_err(|e| ChainError::ValidationFailed {
-                    block_num: ctx.block_num,
-                    reason: format!("invalid chain spec identity: {e}"),
-                })?
-                .code_permission
-        }
-        None => well_known_name("eosio.code"),
-    };
-    validate_authority_precondition(ctx.state, &auth, code_perm, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &auth, sys.code_permission, ctx.block_num)?;
 
     let parent_raw = if permission == owner {
         0u64

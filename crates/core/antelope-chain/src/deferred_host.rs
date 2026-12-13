@@ -179,28 +179,27 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         {
             return Ok(());
         }
+        let sys = self.tx.system_accounts;
         let code = PermissionLevel {
             actor: self.frame.receiver,
-            permission: well_known_name("eosio.code"),
+            permission: sys.code_permission,
         };
         let cfg = AuthCheckConfig {
             max_authority_depth: self.tx.max_authority_depth,
             max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: delay_us,
             allow_unused_keys: false,
-            fix_linkauth_restriction_activated: self
-                .tx
-                .features
-                .is_activated(ProtocolFeature::FixLinkauthRestriction),
+            fix_linkauth_restriction_activated: self.tx.features.fix_linkauth_restriction_enabled(),
             block_num: self.tx.block_num,
         };
-        check_actions_authorization(
+        check_actions_authorization_for_system(
             &StatePermissionLookup(self.state),
             actions,
             &BTreeSet::new(),
             &BTreeSet::from([code]),
             &BTreeSet::new(),
             &cfg,
+            sys,
         )
         .map_err(execution_error)
     }

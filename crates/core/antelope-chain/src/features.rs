@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use antelope_primitives::{Checksum256, FcSha256Writer};
+use antelope_primitives::{ChainSpec, Checksum256, FcSha256Writer, ProtocolProfile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -442,17 +442,7 @@ impl ProtocolFeature {
         for &dep in self.dependencies() {
             dep_digests.insert(dep.default_digest());
         }
-        let mut h = FcSha256Writer::new();
-        // `protocol_feature_t::builtin = 0u32` (non-reflected enum -> 4-byte LE).
-        h.write_u32(0);
-        h.write_raw(self.description_digest().as_bytes());
-        h.write_varuint32(dep_digests.len() as u32);
-        for dep_digest in dep_digests {
-            h.write_raw(dep_digest.as_bytes());
-        }
-        // `builtin_protocol_feature_t` (non-reflected enum -> 4-byte LE).
-        h.write_u32(self.id());
-        h.finalize()
+        compute_builtin_feature_digest(&self.description_digest(), &dep_digests, self.id())
     }
 
     /// Looks up a Spring builtin or private-extension protocol feature by its default `feature_digest`.
@@ -468,6 +458,129 @@ impl ProtocolFeature {
     #[must_use]
     pub const fn preactivation_required(self) -> bool {
         !matches!(self, Self::PreactivateFeature)
+    }
+}
+
+/// Computes the canonical builtin protocol feature digest:
+/// `SHA-256(u32_le(0) || description_digest || fc::raw::pack(sorted dep_digests) || u32_le(id))`.
+#[must_use]
+fn compute_builtin_feature_digest(
+    description_digest: &Checksum256,
+    dep_digests: &BTreeSet<Checksum256>,
+    id: u32,
+) -> Checksum256 {
+    let mut h = FcSha256Writer::new();
+    // `protocol_feature_t::builtin = 0u32` (non-reflected enum -> 4-byte LE).
+    h.write_u32(0);
+    h.write_raw(description_digest.as_bytes());
+    h.write_varuint32(dep_digests.len() as u32);
+    for dep_digest in dep_digests {
+        h.write_raw(dep_digest.as_bytes());
+    }
+    // `builtin_protocol_feature_t` (non-reflected enum -> 4-byte LE).
+    h.write_u32(id);
+    h.finalize()
+}
+
+/// Exhaustive enumeration of builtin protocol features in `Wire-Network/wire-sysio`
+/// (`libraries/chain/include/sysio/chain/protocol_feature_manager.hpp` and
+/// `libraries/chain/protocol_feature_manager.cpp` at `6508c9e8`).
+///
+/// ID `500_000` (`RESERVED_PRIVATE_FORK_FEATURE_ID`) is reserved, not a third builtin;
+/// future Wire fork feature IDs start at `500_001`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum WireProtocolFeature {
+    /// `RESERVED_FIRST_PROTOCOL_FEATURE` (ID 0; prior preactivation optional).
+    ReservedFirstProtocolFeature = 0,
+    /// `RESERVED_SECOND_PROTOCOL_FEATURE` (ID 1; prior preactivation required).
+    ReservedSecondProtocolFeature = 1,
+}
+
+impl WireProtocolFeature {
+    /// All builtin Wire protocol features in ascending numeric ID order.
+    pub const ALL: [Self; 2] = [
+        Self::ReservedFirstProtocolFeature,
+        Self::ReservedSecondProtocolFeature,
+    ];
+
+    /// Returns the consensus wire numeric discriminant (`sysio::chain::builtin_protocol_feature_t`).
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        self as u32
+    }
+
+    /// Returns the exact uppercase Wire codename string (`protocol_feature_manager.cpp`).
+    #[must_use]
+    pub const fn codename(self) -> &'static str {
+        match self {
+            Self::ReservedFirstProtocolFeature => "RESERVED_FIRST_PROTOCOL_FEATURE",
+            Self::ReservedSecondProtocolFeature => "RESERVED_SECOND_PROTOCOL_FEATURE",
+        }
+    }
+
+    /// Parses a Wire protocol-feature codename into a [`WireProtocolFeature`].
+    #[must_use]
+    pub fn from_codename(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.codename() == name)
+    }
+
+    /// Looks up a Wire builtin feature by its numeric discriminant, returning `None`
+    /// for reserved ID `500_000` or any unknown ID.
+    #[must_use]
+    pub fn from_id(id: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// Returns the direct builtin dependencies enforced before activating `self`.
+    #[must_use]
+    pub const fn dependencies(self) -> &'static [Self] {
+        &[]
+    }
+
+    /// Returns the exact 32-byte Wire `description_digest` from
+    /// `Wire-Network/wire-sysio` `libraries/chain/protocol_feature_manager.cpp:14-42`.
+    #[must_use]
+    pub fn description_digest(self) -> Checksum256 {
+        let hex = match self {
+            Self::ReservedFirstProtocolFeature => {
+                "7fed1e357f6973b66ea0e582ca0c1a69b3ce08e7e5780af010935007ac89e4e3"
+            }
+            Self::ReservedSecondProtocolFeature => {
+                "0c27fcedb5c663edaf95ade037820deb8d04a1a0b828edba1de58c06f380b3d5"
+            }
+        };
+        hex.parse()
+            .expect("hardcoded Wire description_digest is valid hex")
+    }
+
+    /// Computes the exact default Wire `builtin_protocol_feature::digest()`
+    /// (`protocol_feature_manager.cpp:122-130`):
+    /// `SHA-256(u32_le(0) || description_digest || 00 || u32_le(id))`.
+    #[must_use]
+    pub fn default_digest(self) -> Checksum256 {
+        let mut dep_digests = BTreeSet::new();
+        for &dep in self.dependencies() {
+            dep_digests.insert(dep.default_digest());
+        }
+        compute_builtin_feature_digest(&self.description_digest(), &dep_digests, self.id())
+    }
+
+    /// Looks up a Wire builtin protocol feature by its default `feature_digest`.
+    #[must_use]
+    pub fn from_default_digest(digest: &Checksum256) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|f| f.default_digest() == *digest)
+    }
+
+    /// Returns `true` iff Wire requires prior `preactivate_feature` before header activation.
+    ///
+    /// `RESERVED_FIRST_PROTOCOL_FEATURE` (`id == 0`) allows header activation without prior
+    /// preactivation; `RESERVED_SECOND_PROTOCOL_FEATURE` (`id == 1`) requires preactivation.
+    #[must_use]
+    pub const fn preactivation_required(self) -> bool {
+        matches!(self, Self::ReservedSecondProtocolFeature)
     }
 }
 
@@ -488,10 +601,18 @@ const fn default_true() -> bool {
 /// Active protocol feature set for a chain state at a given block height.
 ///
 /// Code queries `FeatureSet` explicitly rather than using compile-time feature flags.
+/// Runtime profile selection (`Spring` vs `WireSysioV1`) strictly partitions recognized
+/// builtin protocol feature registries without aliasing or cross-profile fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FeatureSet {
+    #[serde(default)]
+    profile: ProtocolProfile,
     activated: BTreeMap<ProtocolFeature, u32>,
+    #[serde(default)]
+    wire_activated: BTreeMap<WireProtocolFeature, u32>,
     activated_digests: BTreeSet<Checksum256>,
+    #[serde(default)]
+    activated_digest_blocks: BTreeMap<Checksum256, u32>,
     custom_features: BTreeSet<String>,
     #[serde(default)]
     disabled_digests: BTreeSet<Checksum256>,
@@ -502,38 +623,76 @@ pub struct FeatureSet {
 }
 
 impl FeatureSet {
-    /// Creates an empty feature set (pre-activation genesis state).
+    /// Creates an empty Spring feature set (pre-activation genesis state).
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Creates a post-Savanna feature set with all 23 builtin Spring features active
+    /// Creates an empty feature set bound to `profile` (`Spring` or `WireSysioV1`).
+    #[must_use]
+    pub fn for_profile(profile: ProtocolProfile) -> Self {
+        Self {
+            profile,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an empty Wire (`wire_sysio_v1`) feature set with zero activated features.
+    #[must_use]
+    pub fn wire_empty() -> Self {
+        Self::for_profile(ProtocolProfile::WireSysioV1)
+    }
+
+    /// Creates a feature set configured from `spec.extensions.profile` and (on Spring)
+    /// `spec.extensions.custom_features`.
+    #[must_use]
+    pub fn from_spec(spec: &ChainSpec) -> Self {
+        let mut set = Self::for_profile(spec.extensions.profile);
+        if spec.extensions.profile == ProtocolProfile::Spring {
+            for custom in &spec.extensions.custom_features {
+                set.enable_custom_feature(custom.clone());
+            }
+        }
+        set
+    }
+
+    /// Returns the runtime protocol profile owning this feature registry.
+    #[must_use]
+    pub const fn profile(&self) -> ProtocolProfile {
+        self.profile
+    }
+
+    /// Creates a post-Savanna Spring feature set with all 23 builtin Spring features active
     /// as of `activation_block` (the standard baseline for v8 snapshot-forward replay).
     #[must_use]
     pub fn all_savanna_active(activation_block: u32) -> Self {
         let mut set = Self::empty();
         for feature in ProtocolFeature::ALL {
+            let digest = feature.default_digest();
             set.activated.insert(feature, activation_block);
-            set.activated_digests.insert(feature.default_digest());
+            set.activated_digests.insert(digest);
+            set.activated_digest_blocks.insert(digest, activation_block);
         }
         set
     }
 
-    /// Activates `feature` at `block_num` after verifying chain-spec gating (for PQ extensions)
-    /// and all builtin dependencies are active.
+    /// Activates a Spring `feature` at `block_num` after verifying profile ownership,
+    /// chain-spec gating (for PQ extensions), and all builtin dependencies.
     pub fn activate(
         &mut self,
         feature: ProtocolFeature,
         block_num: u32,
     ) -> Result<(), FeatureError> {
+        let digest = feature.default_digest();
+        if self.profile != ProtocolProfile::Spring {
+            return Err(FeatureError::Unrecognized(digest));
+        }
         if let Some(gate) = feature.custom_feature_gate()
             && !self.has_custom_feature(gate)
-            && !self
-                .custom_feature_specs
-                .contains_key(&feature.default_digest())
+            && !self.custom_feature_specs.contains_key(&digest)
         {
-            return Err(FeatureError::Unrecognized(feature.default_digest()));
+            return Err(FeatureError::Unrecognized(digest));
         }
         if let Some(&existing) = self.activated.get(&feature) {
             return Err(FeatureError::AlreadyActivated {
@@ -550,19 +709,47 @@ impl FeatureSet {
             }
         }
         self.activated.insert(feature, block_num);
-        self.activated_digests.insert(feature.default_digest());
+        self.activated_digests.insert(digest);
+        self.activated_digest_blocks.insert(digest, block_num);
+        Ok(())
+    }
+
+    /// Activates a Wire builtin `feature` at `block_num` under the `WireSysioV1` profile.
+    pub fn activate_wire(
+        &mut self,
+        feature: WireProtocolFeature,
+        block_num: u32,
+    ) -> Result<(), FeatureError> {
+        let digest = feature.default_digest();
+        if self.profile != ProtocolProfile::WireSysioV1 {
+            return Err(FeatureError::Unrecognized(digest));
+        }
+        if self.wire_activated.contains_key(&feature) || self.activated_digests.contains(&digest) {
+            return Err(FeatureError::DigestAlreadyActivated(digest));
+        }
+        for &dep in feature.dependencies() {
+            if !self.is_wire_activated(dep) {
+                return Err(FeatureError::MissingDigestDependency {
+                    digest,
+                    dependency: dep.default_digest(),
+                });
+            }
+        }
+        self.wire_activated.insert(feature, block_num);
+        self.activated_digests.insert(digest);
+        self.activated_digest_blocks.insert(digest, block_num);
         Ok(())
     }
 
     /// Registers a chain-specific fork feature (from `ChainSpec::extensions.custom_features`).
     ///
-    /// When [`ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE`] (`"alcor_mldsa_verify"`) is enabled, this
-    /// automatically registers Alcor's `MLDSA_VERIFY` custom protocol feature specification
-    /// ([`alcor_mldsa_verify_feature_digest`]) so `preactivate_feature` and block-header
-    /// activation recognize it with preactivation required and zero dependencies.
+    /// When [`ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE`] (`"alcor_mldsa_verify"`) is enabled on a
+    /// Spring profile, this automatically registers Alcor's `MLDSA_VERIFY` custom protocol feature
+    /// specification ([`alcor_mldsa_verify_feature_digest`]) so `preactivate_feature` and
+    /// block-header activation recognize it with preactivation required and zero dependencies.
     pub fn enable_custom_feature(&mut self, name: impl Into<String>) {
         let name = name.into();
-        if name == ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE {
+        if self.profile == ProtocolProfile::Spring && name == ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE {
             self.register_alcor_mldsa_verify_feature();
         }
         self.custom_features.insert(name);
@@ -586,7 +773,8 @@ impl FeatureSet {
     }
 
     /// Registers a custom protocol feature specification (digest + prerequisite digests +
-    /// subjective restrictions) for chains that define fork-specific protocol features.
+    /// subjective restrictions, with `preactivation_required = true`) for chains that define
+    /// fork-specific protocol features.
     pub fn register_custom_feature_spec(
         &mut self,
         digest: Checksum256,
@@ -594,33 +782,113 @@ impl FeatureSet {
         enabled: bool,
         earliest_time_us: i64,
     ) {
+        self.register_custom_feature_spec_with_preactivation(
+            digest,
+            dependencies,
+            enabled,
+            earliest_time_us,
+            true,
+        );
+    }
+
+    /// Registers a custom protocol feature specification with explicit `preactivation_required`.
+    pub fn register_custom_feature_spec_with_preactivation(
+        &mut self,
+        digest: Checksum256,
+        dependencies: Vec<Checksum256>,
+        enabled: bool,
+        earliest_time_us: i64,
+        preactivation_required: bool,
+    ) {
         self.custom_feature_specs.insert(
             digest,
             CustomFeatureSpec {
                 dependencies,
                 enabled,
                 earliest_time_us,
-                preactivation_required: true,
+                preactivation_required,
             },
         );
     }
 
+    /// Returns `true` iff `digest` is known to this profile's feature registry (ignoring
+    /// subjective `disabled` or `earliest_allowed_activation_time` restrictions).
+    #[must_use]
+    pub fn is_known_digest(&self, digest: &Checksum256) -> bool {
+        if self.custom_feature_specs.contains_key(digest) {
+            return true;
+        }
+        match self.profile {
+            ProtocolProfile::Spring => {
+                ProtocolFeature::from_default_digest(digest).is_some_and(|feature| {
+                    feature
+                        .custom_feature_gate()
+                        .is_none_or(|gate| self.has_custom_feature(gate))
+                })
+            }
+            ProtocolProfile::WireSysioV1 => {
+                WireProtocolFeature::from_default_digest(digest).is_some()
+            }
+        }
+    }
+
+    fn dependencies_for_digest(&self, digest: &Checksum256) -> Vec<Checksum256> {
+        if let Some(spec) = self.custom_feature_specs.get(digest) {
+            return spec.dependencies.clone();
+        }
+        match self.profile {
+            ProtocolProfile::Spring => ProtocolFeature::from_default_digest(digest)
+                .map(|builtin| {
+                    builtin
+                        .dependencies()
+                        .iter()
+                        .map(|dep| dep.default_digest())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
+                .map(|builtin| {
+                    builtin
+                        .dependencies()
+                        .iter()
+                        .map(|dep| dep.default_digest())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
     /// Returns `true` iff `digest` requires prior `preactivate_feature` before header activation
-    /// (`controller.cpp:3293`).
+    /// (`controller.cpp:3293`, Wire `controller.cpp:2214`).
     #[must_use]
     pub fn requires_preactivation(&self, digest: &Checksum256) -> bool {
         if let Some(spec) = self.custom_feature_specs.get(digest) {
             return spec.preactivation_required;
         }
-        ProtocolFeature::from_default_digest(digest)
-            .is_none_or(ProtocolFeature::preactivation_required)
+        match self.profile {
+            ProtocolProfile::Spring => ProtocolFeature::from_default_digest(digest)
+                .is_none_or(ProtocolFeature::preactivation_required),
+            ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
+                .is_none_or(WireProtocolFeature::preactivation_required),
+        }
+    }
+
+    /// Returns `true` iff non-system contracts are allowed to link actions named
+    /// `updateauth`/`deleteauth`/`linkauth`/`unlinkauth`/`canceldelay` (Spring's
+    /// `FIX_LINKAUTH_RESTRICTION`, baked in at genesis on `WireSysioV1`).
+    #[must_use]
+    pub fn fix_linkauth_restriction_enabled(&self) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1
+            || self.is_activated(ProtocolFeature::FixLinkauthRestriction)
     }
 
     /// Removes `feature` (and its default digest) from the active set (useful when configuring
     /// pre-activation chain snapshots).
     pub fn deactivate(&mut self, feature: ProtocolFeature) {
+        let digest = feature.default_digest();
         self.activated.remove(&feature);
-        self.activated_digests.remove(&feature.default_digest());
+        self.activated_digests.remove(&digest);
+        self.activated_digest_blocks.remove(&digest);
     }
 
     /// Mirrors Spring `controller_impl::check_protocol_features` (`controller.cpp:3692-3742`):
@@ -697,18 +965,7 @@ impl FeatureSet {
                 return Err(FeatureError::DigestAlreadyActivated(*digest));
             }
 
-            let dep_digests: Vec<Checksum256> =
-                if let Some(spec) = self.custom_feature_specs.get(digest) {
-                    spec.dependencies.clone()
-                } else if let Some(builtin) = ProtocolFeature::from_default_digest(digest) {
-                    builtin
-                        .dependencies()
-                        .iter()
-                        .map(|dep| dep.default_digest())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            let dep_digests = self.dependencies_for_digest(digest);
 
             for dep in dep_digests {
                 // Spring `controller.cpp:3728-3735`: dependency must already be activated OR
@@ -726,24 +983,38 @@ impl FeatureSet {
 
     /// Mirrors `protocol_feature_set::is_recognized(digest, now)` (`protocol_feature_manager.cpp:508-522`).
     ///
-    /// Post-quantum extension features (`PQ_SIGNATURES`, `PQ_SAVANNA_FINALITY`) are recognized
-    /// strictly when gated on via `ChainSpec::extensions.custom_features` (or explicit
-    /// `custom_feature_specs`); non-PQ mainnets treat them as [`FeatureRecognitionStatus::Unrecognized`].
+    /// Strictly profile-scoped:
+    /// - Under `ProtocolProfile::Spring`: recognizes Spring builtins (and spec-gated PQ/fork
+    ///   extensions), rejecting Wire digests as [`FeatureRecognitionStatus::Unrecognized`].
+    /// - Under `ProtocolProfile::WireSysioV1`: recognizes Wire's 2 builtins ONLY, never aliasing
+    ///   or falling back to Spring digests.
     #[must_use]
     pub fn is_recognized(&self, digest: &Checksum256, now_us: i64) -> FeatureRecognitionStatus {
         let (base_enabled, base_earliest_us) =
             if let Some(spec) = self.custom_feature_specs.get(digest) {
                 (spec.enabled, spec.earliest_time_us)
-            } else if let Some(feature) = ProtocolFeature::from_default_digest(digest) {
-                if let Some(gate) = feature.custom_feature_gate()
-                    && !self.has_custom_feature(gate)
-                {
-                    return FeatureRecognitionStatus::Unrecognized;
-                }
-                // Spring `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
-                (true, 0)
             } else {
-                return FeatureRecognitionStatus::Unrecognized;
+                match self.profile {
+                    ProtocolProfile::Spring => {
+                        let Some(feature) = ProtocolFeature::from_default_digest(digest) else {
+                            return FeatureRecognitionStatus::Unrecognized;
+                        };
+                        if let Some(gate) = feature.custom_feature_gate()
+                            && !self.has_custom_feature(gate)
+                        {
+                            return FeatureRecognitionStatus::Unrecognized;
+                        }
+                        // Spring `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
+                        (true, 0)
+                    }
+                    ProtocolProfile::WireSysioV1 => {
+                        if WireProtocolFeature::from_default_digest(digest).is_none() {
+                            return FeatureRecognitionStatus::Unrecognized;
+                        }
+                        // Wire `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
+                        (true, 0)
+                    }
+                }
             };
 
         if !base_enabled || self.disabled_digests.contains(digest) {
@@ -800,15 +1071,7 @@ impl FeatureSet {
         }
 
         let is_active = |d: &Checksum256| -> bool {
-            if self.activated_digests.contains(d) {
-                return true;
-            }
-            if let Some(builtin) = ProtocolFeature::from_default_digest(d)
-                && self.activated.contains_key(&builtin)
-            {
-                return true;
-            }
-            activated_in_state.contains(d.as_bytes())
+            self.is_digest_activated(d) || activated_in_state.contains(d.as_bytes())
         };
 
         if is_active(digest) {
@@ -819,18 +1082,7 @@ impl FeatureSet {
             return Err(FeatureError::AlreadyPreactivated(*digest));
         }
 
-        let dep_digests: Vec<Checksum256> =
-            if let Some(spec) = self.custom_feature_specs.get(digest) {
-                spec.dependencies.clone()
-            } else if let Some(builtin) = ProtocolFeature::from_default_digest(digest) {
-                builtin
-                    .dependencies()
-                    .iter()
-                    .map(|dep| dep.default_digest())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let dep_digests = self.dependencies_for_digest(digest);
 
         for dep in dep_digests {
             if !is_active(&dep) && !preactivated_in_state.contains(dep.as_bytes()) {
@@ -844,16 +1096,46 @@ impl FeatureSet {
         Ok(())
     }
 
-    /// Returns `true` if `feature` is currently activated.
+    /// Returns `true` if Spring `feature` is currently activated (always `false` under Wire).
     #[must_use]
     pub fn is_activated(&self, feature: ProtocolFeature) -> bool {
-        self.activated.contains_key(&feature)
+        self.profile == ProtocolProfile::Spring && self.activated.contains_key(&feature)
     }
 
-    /// Returns the block height at which `feature` was activated, if any.
+    /// Returns the block height at which Spring `feature` was activated, if any.
     #[must_use]
     pub fn activation_block(&self, feature: ProtocolFeature) -> Option<u32> {
-        self.activated.get(&feature).copied()
+        (self.profile == ProtocolProfile::Spring)
+            .then(|| self.activated.get(&feature).copied())
+            .flatten()
+    }
+
+    /// Returns `true` if Wire builtin `feature` is currently activated (always `false` under Spring).
+    #[must_use]
+    pub fn is_wire_activated(&self, feature: WireProtocolFeature) -> bool {
+        self.profile == ProtocolProfile::WireSysioV1 && self.wire_activated.contains_key(&feature)
+    }
+
+    /// Returns the block height at which Wire builtin `feature` was activated, if any.
+    #[must_use]
+    pub fn wire_activation_block(&self, feature: WireProtocolFeature) -> Option<u32> {
+        (self.profile == ProtocolProfile::WireSysioV1)
+            .then(|| self.wire_activated.get(&feature).copied())
+            .flatten()
+    }
+
+    /// Returns the recorded activation block height for `digest`, if known.
+    #[must_use]
+    pub fn digest_activation_block(&self, digest: &Checksum256) -> Option<u32> {
+        if let Some(&bn) = self.activated_digest_blocks.get(digest) {
+            return Some(bn);
+        }
+        match self.profile {
+            ProtocolProfile::Spring => ProtocolFeature::from_default_digest(digest)
+                .and_then(|builtin| self.activated.get(&builtin).copied()),
+            ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
+                .and_then(|builtin| self.wire_activated.get(&builtin).copied()),
+        }
     }
 
     /// Returns `true` if a fork-specific custom feature name is enabled.
@@ -866,28 +1148,33 @@ impl FeatureSet {
     /// `ChainSpec::extensions.custom_features` (`"alcor_mldsa_verify"`) AND activated on-chain.
     #[must_use]
     pub fn is_alcor_mldsa_verify_activated(&self) -> bool {
-        self.has_custom_feature(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE)
+        self.profile == ProtocolProfile::Spring
+            && self.has_custom_feature(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE)
             && self.is_digest_activated(&alcor_mldsa_verify_feature_digest())
     }
 
     /// Require both chain-spec registration and an activated digest, including on snapshot restore.
     #[must_use]
     pub fn is_modern_crypto_v2_activated(&self) -> bool {
-        self.has_custom_feature(MODERN_CRYPTO_V2_CUSTOM_FEATURE)
+        self.profile == ProtocolProfile::Spring
+            && self.has_custom_feature(MODERN_CRYPTO_V2_CUSTOM_FEATURE)
             && self.is_activated(ProtocolFeature::ModernCryptoV2)
     }
 
     /// Returns `true` iff `PQ_SIGNATURES` is activated or enabled via `custom_features`.
     #[must_use]
     pub fn is_pq_signatures_enabled(&self) -> bool {
-        self.is_activated(ProtocolFeature::PqSignatures) || self.has_custom_feature("pq_signatures")
+        self.profile == ProtocolProfile::Spring
+            && (self.is_activated(ProtocolFeature::PqSignatures)
+                || self.has_custom_feature("pq_signatures"))
     }
 
     /// Returns `true` iff `PQ_SAVANNA_FINALITY` is activated or enabled via `custom_features`.
     #[must_use]
     pub fn is_pq_savanna_finality_enabled(&self) -> bool {
-        self.is_activated(ProtocolFeature::PqSavannaFinality)
-            || self.has_custom_feature("pq_savanna_finality")
+        self.profile == ProtocolProfile::Spring
+            && (self.is_activated(ProtocolFeature::PqSavannaFinality)
+                || self.has_custom_feature("pq_savanna_finality"))
     }
 
     /// Records an activated raw 32-byte protocol feature digest (from `block_state` /
@@ -897,11 +1184,23 @@ impl FeatureSet {
     }
 
     /// Records an activated protocol feature digest at `block_num`, also marking the matching
-    /// builtin [`ProtocolFeature`] active when `digest` is a recognized Spring builtin digest.
+    /// active-profile builtin feature active (never crossing between Spring and Wire profiles).
     pub fn activate_digest_at(&mut self, digest: Checksum256, block_num: u32) {
         self.activated_digests.insert(digest);
-        if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
-            self.activated.entry(builtin).or_insert(block_num);
+        self.activated_digest_blocks
+            .entry(digest)
+            .or_insert(block_num);
+        match self.profile {
+            ProtocolProfile::Spring => {
+                if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
+                    self.activated.entry(builtin).or_insert(block_num);
+                }
+            }
+            ProtocolProfile::WireSysioV1 => {
+                if let Some(builtin) = WireProtocolFeature::from_default_digest(&digest) {
+                    self.wire_activated.entry(builtin).or_insert(block_num);
+                }
+            }
         }
     }
 
@@ -911,14 +1210,21 @@ impl FeatureSet {
         if self.activated_digests.contains(digest) {
             return true;
         }
-        ProtocolFeature::from_default_digest(digest)
-            .is_some_and(|builtin| self.activated.contains_key(&builtin))
+        match self.profile {
+            ProtocolProfile::Spring => ProtocolFeature::from_default_digest(digest)
+                .is_some_and(|builtin| self.activated.contains_key(&builtin)),
+            ProtocolProfile::WireSysioV1 => WireProtocolFeature::from_default_digest(digest)
+                .is_some_and(|builtin| self.wire_activated.contains_key(&builtin)),
+        }
     }
 
-    /// Returns the number of activated builtin protocol features.
+    /// Returns the number of activated builtin protocol features for the active profile.
     #[must_use]
     pub fn activated_count(&self) -> usize {
-        self.activated.len()
+        match self.profile {
+            ProtocolProfile::Spring => self.activated.len(),
+            ProtocolProfile::WireSysioV1 => self.wire_activated.len(),
+        }
     }
 }
 

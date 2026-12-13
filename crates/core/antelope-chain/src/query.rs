@@ -25,11 +25,11 @@ use antelope_state::types::UsageAccumulator;
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLookup,
-    lookup_minimum_permission, permission_satisfies, well_known_name,
+    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLookup, SystemAccounts,
+    lookup_minimum_permission_for_system, permission_satisfies, well_known_name,
 };
 use crate::controller::ChainError;
-use crate::features::{FeatureSet, ProtocolFeature};
+use crate::features::FeatureSet;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, RATE_LIMITING_PRECISION, StatePermissionLookup,
     decode_chain_permission_bytes, get_chain_permission, usage_accumulator_add,
@@ -1651,7 +1651,18 @@ pub fn get_producers_raw_budgeted<B: FinalizedBackend>(
     req: &ProducersQueryRequest,
     budget: &QueryBudget,
 ) -> Result<ProducersQueryResult, ChainError> {
-    let eosio = EOSIO_ACCOUNT.as_u64();
+    get_producers_raw_budgeted_for_system(state, req, budget, EOSIO_ACCOUNT)
+}
+
+/// Runtime-configurable variant of [`get_producers_raw_budgeted`] using `system_account`
+/// (`sysio` vs `eosio`).
+pub fn get_producers_raw_budgeted_for_system<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &ProducersQueryRequest,
+    budget: &QueryBudget,
+    system_account: Name,
+) -> Result<ProducersQueryResult, ChainError> {
+    let eosio = system_account.as_u64();
     let producers_tbl = Name::from_str("producers")
         .expect("valid name producers")
         .as_u64();
@@ -1720,6 +1731,25 @@ pub fn get_required_keys<B: FinalizedBackend>(
     available_keys: &[WirePublicKey],
     head_block_num: u32,
 ) -> Result<Vec<WirePublicKey>, ChainError> {
+    get_required_keys_for_system(
+        state,
+        features,
+        trx,
+        available_keys,
+        head_block_num,
+        SystemAccounts::eosio_default(),
+    )
+}
+
+/// Runtime-configurable variant of [`get_required_keys`] using `sys` (`sysio` vs `eosio`).
+pub fn get_required_keys_for_system<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    features: &FeatureSet,
+    trx: &Transaction,
+    available_keys: &[WirePublicKey],
+    head_block_num: u32,
+    sys: SystemAccounts,
+) -> Result<Vec<WirePublicKey>, ChainError> {
     let cfg_depth = state
         .get_global_property()?
         .map_or(6, |g| g.configuration.max_authority_depth);
@@ -1731,8 +1761,7 @@ pub fn get_required_keys<B: FinalizedBackend>(
         max_transaction_delay_sec: max_delay_sec,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: true,
-        fix_linkauth_restriction_activated: features
-            .is_activated(ProtocolFeature::FixLinkauthRestriction),
+        fix_linkauth_restriction_activated: features.fix_linkauth_restriction_enabled(),
         block_num: head_block_num,
     };
 
@@ -1759,8 +1788,13 @@ pub fn get_required_keys<B: FinalizedBackend>(
             });
         }
         for declared in &act.authorization {
-            let min_perm =
-                lookup_minimum_permission(&lookup, declared.actor, act.account, act.name)?;
+            let min_perm = lookup_minimum_permission_for_system(
+                &lookup,
+                declared.actor,
+                act.account,
+                act.name,
+                sys,
+            )?;
             if let Some(min_name) = min_perm {
                 let min_level = PermissionLevel {
                     actor: declared.actor,
