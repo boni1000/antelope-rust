@@ -2,6 +2,8 @@
 
 Status: locked on 2026-12-12 as the basis for implementation. Every question that needed a decision is decided (section 10). Nothing here is implemented.
 
+Amended on 2026-12-13: D7 (how state history carries calls) and A7 (privileged callees). Both amendments are listed at the end of section 10.
+
 From here the invariants in sections 2 to 6 change only by a recorded amendment, reviewed like code. The items in section 11 are still to be specified, each as an appendix reviewed before the code that depends on it. Section 12 is the build order.
 
 This states what must always hold for synchronous contract-to-contract calls in antelope-rust, as a runtime-gated protocol feature. For each area it gives what Spring does, what is kept, what is changed and why. The questions that had to be answered before implementation are collected at the end with their answers; most of them cannot be changed after activation without a second protocol feature.
@@ -48,7 +50,7 @@ Callee entry point: export `sync_call(sender: i64, receiver: i64, data_size: i32
 - A6. Context-free actions cannot call.
 
 **Change**
-- A7. **RAM must be accounted in a call exactly as in an action.** Every store, update and remove updates usage, is recorded as a RAM delta against the call, and is verified at transaction end.
+- A7. **RAM must be accounted in a call exactly as in an action.** Every store, update and remove updates usage, is recorded as a RAM delta against the call, and is verified at transaction end. This is about accounting, not about who may be charged: the payer rule in a call frame is A8, and a privileged callee has no exemption from it (appendix C.3).
 - A8. **A call frame may increase RAM usage only for the callee's own account, or for its immediate caller up to an allowance that caller granted for this call.** A callee has no authorizations, so these are the only two accounts that can have consented: the callee by running, the caller by naming a byte cap. Any other payer on a store or a growing update traps. Decreases and refunds to an existing payer are allowed, as under `RAM_RESTRICTIONS` today.
   - The allowance is set by the caller for one call (a host function called before `call`, so the `call` signature stays as CDT emits it). Default is zero.
   - It is not transitive. A callee cannot pass its caller's allowance further down; it can only grant its own.
@@ -153,7 +155,7 @@ Use cases that need R2: callbacks into the lender in a flash loan, and hooks tha
 - D4. **Our own feature digest, not Spring's.** Sections 2 to 5 change consensus behaviour, so activating under Spring's digest would claim compatibility we do not have. Use the private feature range, and require both chain-spec opt-in and on-chain activation, as for the modern crypto intrinsics.
 - D5. **Same import names and signatures as Spring**, so CDT output runs unmodified. Differences are in semantics only and are listed in the feature description.
 - D6. **Argument checks before receiver lookup:** flags, then depth, then data size, then account, code and entry point. Spring's order is depth (trap), data size (trap), account (`-1`), flags (trap), empty code (`-1`), entry point (`-2`), so invalid flags to a missing account return `-1` instead of trapping.
-- D7. **Calls are visible in state history.** The existing state-history action-trace versions stay byte-identical; calls are carried only in a new variant that clients opt into. Spring added call traces to its state history and then reverted that, leaving them in native traces only. Spring's shape is a reasonable start: a flat list of call traces per action, linked by call ordinal and sender ordinal (0 is the action), created before validation so a call that traps on depth or size still leaves an entry. An action trace variant carrying its call traces (ordinal, parent ordinal, receiver, read-only, status, data, return value, RAM deltas, console). Without it an indexer cannot explain a table change made by a callee.
+- D7. **Calls are visible in state history.** The existing state-history action-trace versions stay byte-identical; calls are carried only in a separate call-trace stream that clients opt into (appendix E). Spring added call traces to its state history and then reverted that, leaving them in native traces only. Spring's shape is a reasonable start: a flat list of call traces per action, linked by call ordinal and sender ordinal (0 is the action), created before validation so a call that traps on depth or size still leaves an entry. The stream carries, for each action that made calls, its call traces (ordinal, parent ordinal, receiver, read-only, status, data, return value, RAM deltas, console). Without it an indexer cannot explain a table change made by a callee.
 - D8. **Lockstep must cover callees.** Today the second engine replays the primary's recorded host calls, so a `call` would be one opaque result and the callee's code would run on one engine only.
 - D9. The result of a call is identical in block production, speculative execution, validation and replay. The only subjective input remains the deadline, and it can only fail the transaction (F1).
 
@@ -213,6 +215,13 @@ From a read of the execution path on current `main`. None of these is a design c
 
 Decided on 2026-12-12.
 
+Amendments, decided on 2026-12-13:
+
+| Invariant | Amendment | Main reason |
+|---|---|---|
+| D7 | calls are carried in a separate state-history stream, not in a new action-trace variant | the trace log stores one encoding per block; a new variant would need a second encoding, or re-encoding for every client that did not ask for calls |
+| A7 | a privileged callee has no exemption from the payer rule (A8) inside a call frame | a call frame carries no authorizations, so an exemption would let a privileged callee charge accounts that never consented; an action or a queued inline action remains available for that |
+
 Use cases the design is sized for, in order of value: on-chain quotes and oracle reads; try-and-fall-back routing; swap hooks; flash loans and flash swaps; deposits proven through action proofs.
 
 ## 11. Not yet specified
@@ -222,7 +231,7 @@ These are needed before code that depends on them, and are not invariants. Each 
 - The byte layout of the call-tree digest and how it enters the action digest (Q1): [appendix B](sync-call-appendix-b-call-digest.md).
 - Names and signatures of the two allowance host functions (A8) and the numeric value of the `allow_reentry` flag bit (R2): [appendix C](sync-call-appendix-c-host-interface.md).
 - Default values and hard maxima for calls per transaction and total call bytes (B4, B5), from measurements: [appendix D](sync-call-appendix-d-limits.md). Its values for these two limits are provisional until the stage 6 measurements.
-- The state-history ABI for call traces (D7): [appendix E](sync-call-appendix-e-state-history.md). It proposes a separate stream instead of the action-trace variant D7 names, which needs an amendment to D7 before it can be adopted.
+- The state-history ABI for call traces (D7): [appendix E](sync-call-appendix-e-state-history.md). Its carrier, a separate stream, is decided (section 10); the field layout is still a draft.
 
 A comparison of all published Spring branches (123 heads) found no newer sync-call interface than the commit this document was read from. Spring's feature digest for `SYNC_CALL` is not adopted (D4).
 

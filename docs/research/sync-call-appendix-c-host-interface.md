@@ -37,7 +37,7 @@ In a frame above 0, a table operation that increases an account's RAM usage is a
 1. the frame's own `receiver`; or
 2. the frame's `sender`, the receiver of the frame that made this call, within the allowance (C.4).
 
-Any other payer traps. This is A8, and it holds whether or not the callee's account is privileged (see C.8).
+Any other payer traps. This is A8, and it holds whether or not the callee's account is privileged. In an action a privileged account is exempt from the payer rule; in a call frame it is not, because the frame carries no authorizations and an exemption would let it charge accounts that never consented. A privileged contract that must bill a third party does so from an action, or queues an inline action (A9). Decided on 2026-12-13 and recorded as an amendment to A7.
 
 - The callee names the payer through the existing `payer` argument of the table functions. No new table function is needed.
 - When `sender` and `receiver` are the same account (a self-call), rule 1 applies and no allowance is involved.
@@ -98,7 +98,6 @@ Notes:
 
 ## C.8 Open points
 
-- **Privileged callees.** In an action, a privileged account is exempt from the payer rule. C.3 gives no such exemption in a call frame: a privileged callee may charge itself and its caller, like any other. This is the narrower reading of A8, and nothing in the use cases needs more. It departs from "exactly as in an action" in A7 for this one case, and needs a decision.
 - **Running net or gross.** C.4 counts the net bytes. The alternative is to count every increase and ignore decreases. That is simpler to state, and it makes a callee that rearranges caller-paid rows need an allowance for bytes it has just freed. Net is proposed because it bounds what the caller cares about, its usage.
 - **The setter in a read-only frame.** C.2 makes it a no-op. Trapping is the stricter choice and would break shared code paths.
 - **Names.** `set_call_ram_allowance` and `get_call_ram_allowance` are proposed. They must be final before any contract is compiled against them.
