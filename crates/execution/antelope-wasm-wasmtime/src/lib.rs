@@ -1669,6 +1669,14 @@ impl WasmEngine for WasmtimeEngine {
                     Err(OopCompileError::WaitLimit) => {
                         return Err(EngineError::PrepareLimitExceeded);
                     }
+                    Err(OopCompileError::Busy) => return Err(EngineError::PrepareBusy),
+                    // The fallback compiles on this thread and cannot be interrupted, so a
+                    // caller whose limit has passed does not start it.
+                    Err(OopCompileError::Failed(_))
+                        if wait_until.is_some_and(|limit| std::time::Instant::now() >= limit) =>
+                    {
+                        return Err(EngineError::PrepareLimitExceeded);
+                    }
                     Err(OopCompileError::Failed(reason)) => {
                         let fallback_mod = Module::new(&self.winch_engine, &module.wasm_bytes)
                             .map_err(|err| EngineError::CompilationFailed {
@@ -3129,10 +3137,44 @@ mod tests {
             .expect("cranelift engine")
             .with_compiler_bin(bin);
 
-        // A limit that has already passed: the compile is started and not waited for, and
-        // the module is not handed to Winch.
+        // A limit that has already passed: no compile is started for this caller, and the
+        // module is not handed to Winch.
+        let expired = cl.prepare_until(&rewritten, Some(Instant::now()));
+        assert!(
+            matches!(expired, Err(EngineError::PrepareLimitExceeded)),
+            "expected the prepare limit, got {:?}",
+            expired.map(|prepared| prepared.compiled_tier())
+        );
+        assert_eq!(cl.oop_cache.background_compiles(), 0);
+
+        // Every background slot taken by other modules: the caller is told at once,
+        // however long it could have waited, and the module is not handed to Winch.
+        let slots = cl.oop_cache.occupy_background_slots();
         let t0 = Instant::now();
-        let limited = cl.prepare_until(&rewritten, Some(Instant::now()));
+        let busy = cl.prepare_until(
+            &rewritten,
+            Some(Instant::now() + std::time::Duration::from_secs(30)),
+        );
+        assert!(
+            matches!(busy, Err(EngineError::PrepareBusy)),
+            "expected a busy compiler, got {:?}",
+            busy.map(|prepared| prepared.compiled_tier())
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "a caller must not be kept waiting for room, took {:?}",
+            t0.elapsed()
+        );
+        drop(slots);
+        assert_eq!(cl.oop_cache.background_compiles(), 0);
+
+        // A limit too short for any compile, which takes a process: the caller stops
+        // waiting there, and the module is not handed to Winch.
+        let t0 = Instant::now();
+        let limited = cl.prepare_until(
+            &rewritten,
+            Some(Instant::now() + std::time::Duration::from_millis(1)),
+        );
         assert!(
             matches!(limited, Err(EngineError::PrepareLimitExceeded)),
             "expected the prepare limit, got {:?}",
@@ -3140,7 +3182,7 @@ mod tests {
         );
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(500),
-            "a passed limit must return at once, took {:?}",
+            "a short limit must return at once, took {:?}",
             t0.elapsed()
         );
 

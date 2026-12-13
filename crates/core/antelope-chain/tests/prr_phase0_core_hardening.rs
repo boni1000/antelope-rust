@@ -3742,6 +3742,132 @@ fn cold_contract_compile_does_not_hold_a_transaction_past_its_hard_deadline() {
     assert_eq!(fallbacks, 0, "contracts ran on Winch instead: {reason:?}");
 }
 
+/// A contract whose only action shrinks its memory, which makes the node compile it a
+/// second time with software bounds checks and run the action again. `marker` makes each
+/// one a contract nothing has compiled yet.
+fn build_neggrow_marker_contract(marker: i64) -> Vec<u8> {
+    let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+    // Type 0: (i64, i64, i64) -> (), the function is `apply`, and 2 pages of memory.
+    push_wasm_sec(&mut wasm, 1, &[1, 0x60, 3, 0x7E, 0x7E, 0x7E, 0]);
+    push_wasm_sec(&mut wasm, 3, &[1, 0]);
+    push_wasm_sec(&mut wasm, 5, &[1, 0x00, 2]);
+    let mut exp = vec![2];
+    push_wasm_str(&mut exp, "apply");
+    exp.extend_from_slice(&[0x00, 0]);
+    push_wasm_str(&mut exp, "memory");
+    exp.extend_from_slice(&[0x02, 0]);
+    push_wasm_sec(&mut wasm, 7, &exp);
+
+    // drop(marker); drop(memory.grow(-1))
+    let mut body = vec![0, 0x42];
+    push_i64_leb(&mut body, marker);
+    body.extend_from_slice(&[0x1A, 0x41]);
+    push_i32_leb(&mut body, -1);
+    body.extend_from_slice(&[0x40, 0x00, 0x1A, 0x0B]);
+    let mut code = vec![1];
+    push_u32_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_wasm_sec(&mut wasm, 10, &code);
+    wasm
+}
+
+/// The second compilation of a contract that shrinks its memory is bounded by the hard
+/// deadline like the first one.
+///
+/// Needs the compiler binary: build it with
+/// `cargo build -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler`.
+#[test]
+fn fallback_recompile_does_not_hold_a_transaction_past_its_hard_deadline() {
+    use antelope_chain::SpeculativeTrxOptions;
+    use std::time::{Duration, Instant};
+
+    let mut env = build_e2e_env(ExecutionTier::Cranelift);
+    let alice = n("alice");
+    let shrink_tx = |env: &E2eEnv| {
+        sign_pack_trx(
+            env,
+            vec![Action {
+                account: alice,
+                name: n("shrink"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: n("active"),
+                }],
+                data: vec![],
+            }],
+            &[env.alice_sk],
+        )
+    };
+
+    // The deadline has to pass during the second compile, after the first one has
+    // finished and the action has run once. Each attempt deploys a contract nothing has
+    // compiled yet and moves the deadline towards that window.
+    let mut wait = Duration::from_millis(8);
+    let mut interrupted = None;
+    for attempt in 0..60i64 {
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_neggrow_marker_contract(0x5348_0000 + attempt),
+        );
+        let tx = shrink_tx(&env);
+        let t0 = Instant::now();
+        let result = env.ctrl.push_transaction_speculative_with_options(
+            &tx,
+            None,
+            &SpeculativeTrxOptions {
+                dry_run: true,
+                hard_deadline: Some(t0 + wait),
+                ..SpeculativeTrxOptions::default()
+            },
+        );
+        match result {
+            // Both compiles finished before the deadline.
+            Ok(_) => wait /= 2,
+            Err(e) if e.to_string().contains("for its fallback retry") => {
+                interrupted = Some((t0.elapsed(), wait, tx));
+                break;
+            }
+            // Compiles that earlier attempts gave up on are still running.
+            Err(e) if e.to_string().contains("compiler busy") => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // The deadline passed before or during the first compile.
+            Err(e) => {
+                let reason = e.to_string();
+                assert!(
+                    reason.contains("deadline"),
+                    "a transaction out of time must fail on its deadline: {reason}"
+                );
+                wait = wait * 3 / 2 + Duration::from_millis(1);
+            }
+        }
+    }
+    let (took, wait, tx) = interrupted.expect(
+        "no attempt ran out of time during its contract's second compile; is the compiler \
+         built? (cargo build -p antelope-wasm-wasmtime --bin antelope-cranelift-compiler)",
+    );
+    assert!(
+        took < wait + Duration::from_millis(500),
+        "the transaction was held for {took:?} with a hard deadline {wait:?} away"
+    );
+
+    // The second compile went on. The same transaction with time to wait runs, and the
+    // contract was not handed to Winch on the way.
+    env.ctrl
+        .push_transaction_speculative_with_options(
+            &tx,
+            None,
+            &SpeculativeTrxOptions {
+                dry_run: true,
+                ..SpeculativeTrxOptions::default()
+            },
+        )
+        .expect("the transaction runs once its contract is compiled");
+    let (fallbacks, reason) = env.ctrl.winch_fallbacks();
+    assert_eq!(fallbacks, 0, "contracts ran on Winch instead: {reason:?}");
+}
+
 #[test]
 fn prr067_and_prr044_signer_refused_atomic_and_hook_exact_once_with_checkpoint_v2() {
     use antelope_crypto::{BlockSigner, CryptoError, bls_sign};

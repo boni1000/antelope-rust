@@ -123,6 +123,12 @@ pub enum EngineError {
     /// may succeed.
     #[error("module preparation did not finish before the caller's limit")]
     PrepareLimitExceeded,
+    /// The engine could not start preparing the module for a caller with a limit, see
+    /// [`WasmEngine::prepare_until`]: the work it would have to wait for is not running and
+    /// cannot be started now. Nothing is wrong with the module, and a later call may
+    /// succeed.
+    #[error("module preparation could not be started: the engine's compiler is busy")]
+    PrepareBusy,
     /// Engine could not allocate runtime resources or instance state.
     #[error("module instantiation failed: {reason}")]
     InstantiationFailed { reason: String },
@@ -235,8 +241,10 @@ pub trait WasmEngine: Send + Sync {
     /// An engine that compiles on the calling thread cannot be interrupted and ignores the
     /// limit, which is the default. An engine that waits for a compile running elsewhere
     /// stops waiting at the limit and returns [`EngineError::PrepareLimitExceeded`]; the
-    /// compile goes on and a later call picks up its result. The module an engine returns
-    /// must not depend on the limit, only whether it returns one.
+    /// compile goes on and a later call picks up its result. Such an engine starts no
+    /// compile for a caller whose limit has already passed, and returns
+    /// [`EngineError::PrepareBusy`] without waiting when it cannot start one. The module an
+    /// engine returns must not depend on the limit, only whether it returns one.
     fn prepare_until(
         &self,
         module: &RewrittenModule,
