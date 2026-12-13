@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, DetailedBlockOutcome, EOSIO_ACCOUNT,
-    ExecutionTier, ProduceBlockRequest, ProducedBlockOutcome, SavannaChainController,
-    TableIndexKind, TableRowsRequest, TransactionTrace, put_chain_permission,
-    state_wasm_config_to_frontend, well_known_name, wire_pubkey_to_state,
+    ExecutionTier, PermissionLevelWeight, ProduceBlockRequest, ProducedBlockOutcome,
+    SavannaChainController, TableBoundKey, TableIndexKind, TableRowsRequest, TransactionTrace,
+    put_chain_permission, state_wasm_config_to_frontend, well_known_name, wire_pubkey_to_state,
 };
 use antelope_crypto::{LocalKeyStore, PrivateKey, sha256};
 use antelope_finality::{
@@ -392,6 +392,93 @@ pub struct TableQueryResult {
     pub rows: Vec<TableRowView>,
     pub more: bool,
     pub next_key: String,
+}
+
+/// Largest number of empty blocks one [`PlaygroundSandbox::advance_blocks`] call may produce.
+pub const MAX_ADVANCE_BLOCKS: u32 = 100_000;
+
+/// Reversible blocks the sandbox keeps before folding them into its base state.
+const MAX_REVERSIBLE_HISTORY_BLOCKS: usize = 256;
+
+/// Table query with an index, key bounds and direction, for [`PlaygroundSandbox::query_table_rows`].
+///
+/// `index_position` is 1 for the primary index and 2 or more for secondary indexes, in the order
+/// the contract declares them. `key_type` names the kind of that index: `i64` (or `name`),
+/// `i128`, or `i256` (also `sha256`). Bounds are inclusive. A 64-bit bound is a decimal number,
+/// an account name or a token symbol code; a 128-bit bound is a decimal number or `0x` hex; a
+/// 256-bit bound is 64 hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableQuery {
+    pub code: String,
+    #[serde(default)]
+    pub scope: String,
+    pub table: String,
+    #[serde(default = "default_index_position")]
+    pub index_position: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_bound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_bound: Option<String>,
+    #[serde(default)]
+    pub limit: u32,
+    #[serde(default)]
+    pub reverse: bool,
+}
+
+const fn default_index_position() -> u8 {
+    1
+}
+
+impl TableQuery {
+    /// Query over the primary index of `(code, scope, table)` with no bounds.
+    #[must_use]
+    pub fn primary(
+        code: impl Into<String>,
+        scope: impl Into<String>,
+        table: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            scope: scope.into(),
+            table: table.into(),
+            index_position: 1,
+            key_type: None,
+            lower_bound: None,
+            upper_bound: None,
+            limit: 100,
+            reverse: false,
+        }
+    }
+
+    /// Switches the query to a secondary index (`index_position` 2 is the first one declared).
+    #[must_use]
+    pub fn index(mut self, index_position: u8, key_type: impl Into<String>) -> Self {
+        self.index_position = index_position;
+        self.key_type = Some(key_type.into());
+        self
+    }
+
+    /// Sets inclusive key bounds.
+    #[must_use]
+    pub fn bounds(mut self, lower: Option<&str>, upper: Option<&str>) -> Self {
+        self.lower_bound = lower.map(str::to_owned);
+        self.upper_bound = upper.map(str::to_owned);
+        self
+    }
+
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    #[must_use]
+    pub fn reversed(mut self) -> Self {
+        self.reverse = true;
+        self
+    }
 }
 
 /// Summary metadata for a saved time-travel snapshot.
@@ -961,6 +1048,98 @@ impl PlaygroundSandbox {
         self.run_action_inner(req, false)
     }
 
+    /// Executes several actions as one transaction without mutating persistent sandbox state.
+    /// Either every action applies or none does, exactly as on chain.
+    pub fn simulate_transaction(&mut self, actions: &[ActionRequest]) -> Result<ExecutionReport> {
+        self.run_actions_inner(actions, true)
+    }
+
+    /// Executes several actions as one transaction and commits a real Savanna block. Either every
+    /// action applies or none does, exactly as on chain.
+    pub fn execute_transaction(&mut self, actions: &[ActionRequest]) -> Result<ExecutionReport> {
+        self.run_actions_inner(actions, false)
+    }
+
+    /// Lets the contract deployed on `account` send inline actions as `account@active`, by adding
+    /// `account@eosio.code` to its `active` permission through a real signed `eosio::updateauth`.
+    ///
+    /// A contract needs this before it can, for example, transfer tokens it holds. The account's
+    /// dev key stays on the permission, so the account can still sign its own transactions.
+    pub fn grant_code_permission(&mut self, account: &str) -> Result<()> {
+        let acct_name = parse_name(account)?;
+        let Some(sk) = self.keys.get(&acct_name) else {
+            bail!(
+                "no dev signing key registered for '{acct_name}' in sandbox keyring; create the account in the sandbox or call `add_dev_key` first"
+            );
+        };
+        let active = well_known_name("active");
+        let auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: sk.public_key(),
+                weight: 1,
+            }],
+            accounts: vec![PermissionLevelWeight {
+                permission: PermissionLevel {
+                    actor: acct_name,
+                    permission: well_known_name("eosio.code"),
+                },
+                weight: 1,
+            }],
+            waits: Vec::new(),
+        };
+
+        let mut payload = FcWriter::new();
+        acct_name
+            .fc_encode(&mut payload)
+            .map_err(|e| anyhow!("encode updateauth account: {e}"))?;
+        active
+            .fc_encode(&mut payload)
+            .map_err(|e| anyhow!("encode updateauth permission: {e}"))?;
+        well_known_name("owner")
+            .fc_encode(&mut payload)
+            .map_err(|e| anyhow!("encode updateauth parent: {e}"))?;
+        auth.fc_encode(&mut payload)
+            .map_err(|e| anyhow!("encode updateauth authority: {e}"))?;
+
+        let action = Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("updateauth"),
+            authorization: vec![PermissionLevel {
+                actor: acct_name,
+                permission: active,
+            }],
+            data: payload.into_bytes(),
+        };
+        let packed = self.build_signed_transaction(vec![action])?;
+        let produced = self.produce_single_tx_block(packed)?;
+        if let Some(rej) = produced.rejected_transactions.first() {
+            let _ = self.controller.pop_head_block();
+            bail!(
+                "eosio::updateauth({acct_name}@active) rejected: {}",
+                rej.reason
+            );
+        }
+        self.record_head_linear_block();
+        Ok(())
+    }
+
+    /// Produces `count` empty blocks, moving chain time forward by `count` block intervals.
+    ///
+    /// Use it to test anything that depends on time or block height: expiry, vesting, cooldowns.
+    pub fn advance_blocks(&mut self, count: u32) -> Result<SandboxStatus> {
+        if count > MAX_ADVANCE_BLOCKS {
+            bail!(
+                "cannot advance more than {MAX_ADVANCE_BLOCKS} blocks in one call (asked for {count})"
+            );
+        }
+        for _ in 0..count {
+            self.produce_block_with(Vec::new())?;
+            self.record_head_linear_block();
+        }
+        self.status()
+    }
+
     /// Queries primary-index rows of `(code, scope, table)` returning both raw hex bytes and
     /// `rs_abieos` ABI-decoded JSON objects when an ABI is deployed on `code`.
     pub fn query_table(
@@ -970,19 +1149,36 @@ impl PlaygroundSandbox {
         table: &str,
         limit: u32,
     ) -> Result<TableQueryResult> {
-        let code_name = parse_name(code)?;
-        let table_name = parse_name(table)?;
-        let scope_raw = parse_scope_u64(scope)?;
+        self.query_table_rows(&TableQuery::primary(code, scope, table).limit(limit))
+    }
+
+    /// Queries rows of a contract table through any of its indexes, with optional inclusive key
+    /// bounds and reverse order. Rows come back in the order of the chosen index.
+    pub fn query_table_rows(&self, query: &TableQuery) -> Result<TableQueryResult> {
+        let code_name = parse_name(&query.code)?;
+        let table_name = parse_name(&query.table)?;
+        let scope_raw = parse_scope_u64(&query.scope)?;
+        let index_kind = resolve_index_kind(query.index_position, query.key_type.as_deref())?;
+        let lower_bound = query
+            .lower_bound
+            .as_deref()
+            .map(|b| parse_bound_key(index_kind, b))
+            .transpose()?;
+        let upper_bound = query
+            .upper_bound
+            .as_deref()
+            .map(|b| parse_bound_key(index_kind, b))
+            .transpose()?;
         let req = TableRowsRequest {
             code: code_name,
             scope: scope_raw,
             table: table_name,
-            index_position: 1,
-            index_kind: TableIndexKind::Primary,
-            lower_bound: None,
-            upper_bound: None,
-            limit,
-            reverse: false,
+            index_position: query.index_position,
+            index_kind,
+            lower_bound,
+            upper_bound,
+            limit: query.limit,
+            reverse: query.reverse,
             show_payer: true,
         };
         let raw = self.controller.get_table_rows_raw(&req)?;
@@ -1460,25 +1656,38 @@ impl PlaygroundSandbox {
     // ========================================================================
 
     fn run_action_inner(&mut self, req: ActionRequest, simulate: bool) -> Result<ExecutionReport> {
+        self.run_actions_inner(std::slice::from_ref(&req), simulate)
+    }
+
+    fn run_actions_inner(
+        &mut self,
+        reqs: &[ActionRequest],
+        simulate: bool,
+    ) -> Result<ExecutionReport> {
         let t0 = Instant::now();
-        let code_name = parse_name(&req.account)?;
-        let action_name = parse_name(&req.action)?;
-
-        let authorizations = resolve_authorizations(&req, code_name)?;
-        let data = self.encode_action_data(code_name, action_name, &req)?;
-
-        let action = Action {
-            account: code_name,
-            name: action_name,
-            authorization: authorizations,
-            data,
-        };
-        let packed = self.build_signed_transaction(vec![action])?;
+        if reqs.is_empty() {
+            bail!("a transaction needs at least one action");
+        }
+        let mut actions = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let code_name = parse_name(&req.account)?;
+            let action_name = parse_name(&req.action)?;
+            let authorizations = resolve_authorizations(req, code_name)?;
+            let data = self.encode_action_data(code_name, action_name, req)?;
+            actions.push(Action {
+                account: code_name,
+                name: action_name,
+                authorization: authorizations,
+                data,
+            });
+        }
+        let verify_lockstep = reqs.iter().any(|r| r.verify_lockstep);
+        let packed = self.build_signed_transaction(actions)?;
 
         // Snapshot pre-block state only when shadow Lockstep verification is requested on a
         // non-Lockstep primary tier.
         let need_shadow_lockstep =
-            req.verify_lockstep && self.config.execution_tier != ExecutionTier::Lockstep;
+            verify_lockstep && self.config.execution_tier != ExecutionTier::Lockstep;
         let pre_ops_for_lockstep = if need_shadow_lockstep {
             Some(self.capture_merged_state_ops()?)
         } else {
@@ -1494,7 +1703,7 @@ impl PlaygroundSandbox {
             // Always unwind the empty block so failed transactions never advance chain height.
             let _ = self.controller.pop_head_block();
 
-            let lockstep_verified = if req.verify_lockstep {
+            let lockstep_verified = if verify_lockstep {
                 if let Some(ops) = pre_ops_for_lockstep {
                     self.verify_shadow_lockstep_failure(&ops, pre_head_bn, &packed)?;
                 }
@@ -1607,7 +1816,7 @@ impl PlaygroundSandbox {
         };
 
         // Optional shadow `ExecutionTier::Lockstep` (`wasmi == winch`) verification!
-        let lockstep_verified = if req.verify_lockstep {
+        let lockstep_verified = if verify_lockstep {
             if let Some(ops) = pre_ops_for_lockstep {
                 self.verify_shadow_lockstep_success(&ops, pre_head_bn, &produced)?;
             }
@@ -1810,6 +2019,14 @@ impl PlaygroundSandbox {
         &mut self,
         packed: PackedTransaction,
     ) -> Result<ProducedBlockOutcome> {
+        self.produce_block_with(vec![packed])
+    }
+
+    fn produce_block_with(
+        &mut self,
+        candidate_transactions: Vec<PackedTransaction>,
+    ) -> Result<ProducedBlockOutcome> {
+        self.fold_reversible_history_if_long()?;
         let next_slot = BlockSlot::new(self.controller.head().slot.as_u32().saturating_add(1));
         self.controller
             .produce_block(
@@ -1818,7 +2035,7 @@ impl PlaygroundSandbox {
                     expected_producer: Some(EOSIO_ACCOUNT),
                     qc: None,
                     qc_proof: None,
-                    candidate_transactions: vec![packed],
+                    candidate_transactions,
                     additional_protocol_feature_activations: Vec::new(),
                     max_block_cpu_budget_us: None,
                     max_transaction_time_us: None,
@@ -1828,6 +2045,21 @@ impl PlaygroundSandbox {
                 None,
             )
             .map_err(|e| anyhow!("produce_block failed: {e}"))
+    }
+
+    /// Folds the reversible block history into the base state once it is
+    /// [`MAX_REVERSIBLE_HISTORY_BLOCKS`] long.
+    ///
+    /// The sandbox produces blocks without quorum certificates, so nothing ever becomes
+    /// irreversible on its own and every block would stay in the undo history. Each block's
+    /// share of that history grows with its length, so a session would stop producing blocks
+    /// after a couple of thousand. Folding keeps the head block, its id and all state; snapshots
+    /// taken earlier still revert, through the full-restore path.
+    fn fold_reversible_history_if_long(&mut self) -> Result<()> {
+        if self.controller.reversible_history_len() >= MAX_REVERSIBLE_HISTORY_BLOCKS {
+            self.apply_direct_state_mutation(|_| Ok(()))?;
+        }
+        Ok(())
     }
 
     fn format_action_traces(
@@ -2542,7 +2774,81 @@ pub(crate) fn parse_scope_u64(scope: &str) -> Result<u64> {
     {
         return Ok(v);
     }
+    if let Some(code) = symbol_code_raw(trimmed) {
+        return Ok(code);
+    }
     Ok(parse_name(trimmed)?.as_u64())
+}
+
+/// Returns the raw value of a token symbol code (one to seven upper-case letters), which token
+/// contracts use as a table scope and primary key.
+fn symbol_code_raw(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 7 || !bytes.iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    Some(
+        bytes
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, b)| acc | (u64::from(*b) << (8 * i))),
+    )
+}
+
+/// Maps an index position and a key type name onto the chain's index kind.
+fn resolve_index_kind(index_position: u8, key_type: Option<&str>) -> Result<TableIndexKind> {
+    if index_position == 0 || index_position > 17 {
+        bail!("index_position must be between 1 (primary) and 17, got {index_position}");
+    }
+    if index_position == 1 {
+        return Ok(TableIndexKind::Primary);
+    }
+    match key_type.map(str::trim).unwrap_or("") {
+        "i64" | "name" | "uint64" => Ok(TableIndexKind::SecondaryI64),
+        "i128" | "uint128" => Ok(TableIndexKind::SecondaryI128),
+        "i256" | "sha256" | "checksum256" => Ok(TableIndexKind::SecondaryI256),
+        "" => bail!(
+            "a secondary index (index_position {index_position}) needs key_type: `i64`, `i128` or `i256`"
+        ),
+        other => bail!("unsupported key_type `{other}`; use `i64`, `i128` or `i256`"),
+    }
+}
+
+/// Parses one inclusive bound for an index of kind `kind`.
+fn parse_bound_key(kind: TableIndexKind, bound: &str) -> Result<TableBoundKey> {
+    let trimmed = bound.trim();
+    match kind {
+        TableIndexKind::Primary | TableIndexKind::SecondaryI64 => {
+            Ok(TableBoundKey::U64(parse_scope_u64(trimmed)?))
+        }
+        TableIndexKind::SecondaryI128 => {
+            let value = match trimmed.strip_prefix("0x") {
+                Some(hex_digits) => u128::from_str_radix(hex_digits, 16),
+                None => trimmed.parse::<u128>(),
+            }
+            .map_err(|e| anyhow!("invalid 128-bit bound `{trimmed}`: {e}"))?;
+            Ok(TableBoundKey::U128(value))
+        }
+        TableIndexKind::SecondaryI256 => {
+            let hex_digits = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+            let bytes = hex::decode(hex_digits)
+                .map_err(|e| anyhow!("invalid 256-bit bound `{trimmed}`: {e}"))?;
+            let bytes: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow!("a 256-bit bound needs exactly 64 hex digits"))?;
+            let mut hi = [0u8; 16];
+            let mut lo = [0u8; 16];
+            hi.copy_from_slice(&bytes[..16]);
+            lo.copy_from_slice(&bytes[16..]);
+            Ok(TableBoundKey::Key256([
+                u128::from_be_bytes(hi),
+                u128::from_be_bytes(lo),
+            ]))
+        }
+        TableIndexKind::SecondaryFloat64 | TableIndexKind::SecondaryFloat128 => {
+            bail!("floating-point index bounds are not supported by this query")
+        }
+    }
 }
 
 /// Formats a raw `u64` scope cleanly as its Antelope name string when non-zero.

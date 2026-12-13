@@ -1,9 +1,19 @@
 //! Embedded `#![no_std]` pure-Rust Antelope smart contract SDK prelude.
 //!
 //! Automatically bundled alongside user/agent Rust contract code when compiling with
-//! [`crate::types::CompilerFrontend::Rust`]. Exposes safe, zero-allocation wrappers
-//! over Spring's `env.*` WebAssembly 1.0 MVP host intrinsics without requiring C++ CDT
-//! or external crates.
+//! [`crate::types::CompilerFrontend::Rust`]. Exposes safe wrappers over Spring's `env.*`
+//! WebAssembly 1.0 MVP host intrinsics without requiring C++ CDT or external crates.
+//!
+//! The SDK has two halves that are concatenated into one `antelope_sdk` module:
+//! - [`ANTELOPE_RUST_SDK_SOURCE`]: the zero-allocation core (host calls, names, the primary
+//!   table handle and a fixed-buffer reader and writer).
+//! - [`ANTELOPE_RUST_SDK_EXT_SOURCE`]: the heap-backed half (`alloc` collections, 128-bit and
+//!   token types, the `Pack`/`Unpack` codec, typed tables with secondary indexes, singletons,
+//!   inline actions and return values).
+//!
+//! [`ANTELOPE_RUST_ALLOCATOR`] supplies the default `#[global_allocator]`; it is left out when
+//! the contract defines its own. A contract that never allocates gets none of the heap code in
+//! its WASM, because link-time optimisation removes it.
 
 /// Complete zero-dependency `#![no_std]` Rust Antelope SDK module source (`antelope_sdk.rs`).
 ///
@@ -192,32 +202,32 @@ pub fn read_action_data(buf: &mut [u8]) -> usize {
 
 /// Asserts that `account` has signed the current action.
 #[inline]
-pub fn require_auth(account: u64) {
-    unsafe { raw::require_auth(account) };
+pub fn require_auth(account: impl Into<u64>) {
+    unsafe { raw::require_auth(account.into()) };
 }
 
 /// Asserts that `account@permission` has signed the current action.
 #[inline]
-pub fn require_auth2(account: u64, permission: u64) {
-    unsafe { raw::require_auth2(account, permission) };
+pub fn require_auth2(account: impl Into<u64>, permission: impl Into<u64>) {
+    unsafe { raw::require_auth2(account.into(), permission.into()) };
 }
 
 /// Returns `true` if `account` authorized the current action.
 #[inline]
-pub fn has_auth(account: u64) -> bool {
-    unsafe { raw::has_auth(account) != 0 }
+pub fn has_auth(account: impl Into<u64>) -> bool {
+    unsafe { raw::has_auth(account.into()) != 0 }
 }
 
 /// Adds `account` to the notification recipient set for the current action.
 #[inline]
-pub fn require_recipient(account: u64) {
-    unsafe { raw::require_recipient(account) };
+pub fn require_recipient(account: impl Into<u64>) {
+    unsafe { raw::require_recipient(account.into()) };
 }
 
 /// Returns `true` if `account` exists on chain.
 #[inline]
-pub fn is_account(account: u64) -> bool {
-    unsafe { raw::is_account(account) != 0 }
+pub fn is_account(account: impl Into<u64>) -> bool {
+    unsafe { raw::is_account(account.into()) != 0 }
 }
 
 /// Returns the account currently executing this `apply` invocation.
@@ -649,6 +659,29 @@ impl<'a> Writer<'a> {
 }
 "#;
 
+/// Heap-backed half of the SDK, appended to [`ANTELOPE_RUST_SDK_SOURCE`] in the same module.
+pub const ANTELOPE_RUST_SDK_EXT_SOURCE: &str = include_str!("../sdk/antelope_sdk_ext.rs");
+
+/// Default `#[global_allocator]` bundled into `antelope_sdk.rs` unless the user defines one.
+pub const ANTELOPE_RUST_ALLOCATOR: &str = include_str!("../sdk/antelope_sdk_alloc.rs");
+
+/// Returns the complete SDK source as it is compiled next to a contract that defines neither a
+/// panic handler nor an allocator of its own.
+#[must_use]
+pub fn full_rust_sdk_source() -> String {
+    let mut out = String::with_capacity(
+        ANTELOPE_RUST_SDK_SOURCE.len()
+            + ANTELOPE_RUST_SDK_EXT_SOURCE.len()
+            + ANTELOPE_RUST_ALLOCATOR.len()
+            + ANTELOPE_RUST_PANIC_HANDLER.len(),
+    );
+    out.push_str(ANTELOPE_RUST_SDK_SOURCE);
+    out.push_str(ANTELOPE_RUST_SDK_EXT_SOURCE);
+    out.push_str(ANTELOPE_RUST_ALLOCATOR);
+    out.push_str(ANTELOPE_RUST_PANIC_HANDLER);
+    out
+}
+
 /// Default `#[panic_handler]` snippet bundled into `antelope_sdk.rs` unless the user
 /// defines a custom `#[panic_handler]` in their contract source.
 pub const ANTELOPE_RUST_PANIC_HANDLER: &str = r#"
@@ -697,6 +730,7 @@ pub fn wrap_rust_contract_source(user_source: &str) -> WrappedRustContract {
     let user_has_glob_import =
         user_source.contains("antelope_sdk::*") || user_source.contains("crate::antelope_sdk::*");
     let user_has_panic_handler = user_source.contains("#[panic_handler]");
+    let user_has_allocator = user_source.contains("#[global_allocator]");
 
     const HEADER: &str = "#![no_std]\n#![no_main]\n#![allow(dead_code, unused_imports)]\n";
     let header_lines = 3u32;
@@ -710,9 +744,17 @@ pub fn wrap_rust_contract_source(user_source: &str) -> WrappedRustContract {
     }
 
     let mut sdk_rs = String::with_capacity(
-        ANTELOPE_RUST_SDK_SOURCE.len() + ANTELOPE_RUST_PANIC_HANDLER.len() + 8,
+        ANTELOPE_RUST_SDK_SOURCE.len()
+            + ANTELOPE_RUST_SDK_EXT_SOURCE.len()
+            + ANTELOPE_RUST_ALLOCATOR.len()
+            + ANTELOPE_RUST_PANIC_HANDLER.len()
+            + 8,
     );
     sdk_rs.push_str(ANTELOPE_RUST_SDK_SOURCE);
+    sdk_rs.push_str(ANTELOPE_RUST_SDK_EXT_SOURCE);
+    if !user_has_allocator {
+        sdk_rs.push_str(ANTELOPE_RUST_ALLOCATOR);
+    }
     if !user_has_panic_handler {
         sdk_rs.push_str(ANTELOPE_RUST_PANIC_HANDLER);
     }

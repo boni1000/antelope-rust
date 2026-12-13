@@ -22,6 +22,17 @@ Start with the target chain and existing ABI. For a new local exercise use the p
 5. Specify code, scope, table, primary key and RAM payer independently. In the tally, code and scope are both the receiving account. The primary key and payer are the owner. Check the old row length before decoding it. The SDK takes `table.store(payer, primary_key, bytes)` and `table.update(iterator, payer, bytes)`.
 6. Inspect the generated ABI and `mvp_valid`. Pass the validated `wasm_base64` and `abi_json` together to `contract_deploy` in a disposable sandbox. Compare `code_hash_hex` with the deployment's `code_hash`. Compare the same artifact within one run. Rebuilding can change the hash because Rust may include a temporary source path.
 
+## Contracts that hold funds or need indexes
+
+The fixed-buffer style of the tally is enough for a single table of fixed-size rows. For anything larger, use the heap-backed half of the SDK. Read `playground://sdk/examples/token.rs` and `playground://sdk/examples/lockbox.rs` before writing: they are complete, tested contracts.
+
+- Declare each row as a struct and implement `Pack`, `Unpack` and `Row` by hand, with fields in ABI order. List secondary index kinds in `Row::SECONDARY` and return the keys from `Row::secondary`. Use `Table<R>` for rows, `Singleton<T>` for a single settings value.
+- Use `Asset`, `Symbol` and `Name` for token amounts and accounts. Check `is_valid()` and the sign of every amount that comes from outside, and use `plus` and `minus`, which reject a symbol mismatch and overflow.
+- Table and index methods return rows, never iterators. To erase while walking, fetch the next row first.
+- To react to incoming tokens, handle `code != receiver && action == "transfer"`. `code` is the token contract: decide which contracts you accept. Ignore transfers where `to` is not this contract or `from` is this contract. A notification cannot bill RAM to the sender, so the contract pays for rows it creates there.
+- To pay tokens out, send an inline `transfer` with `PermissionLevel::active(this)`. The account needs `eosio.code` on its active permission: call `account_grant_code` in the sandbox. Change your own tables before sending the action.
+- Test flows that span actions with `tx_transact`, time-dependent rules with `chain_advance`, and index contents with `table_query` using `index_position` and `key_type`.
+
 ## Demonstrate the result
 
 Simulate an allowed action with `verify_lockstep: true`. Query the same table and confirm no persistence. Execute locally and verify the expected decoded row, payer and RAM changes. Simulate a different signer with the same payload, invalid values and boundary cases. Check the rejection reason. [The tally case](assets/tally.json) captures these decisions for the example. If available, use `$antelope-contract-testing` to automate the checks.

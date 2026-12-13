@@ -43,7 +43,7 @@ use crate::fuzzer::{
 use crate::sandbox::{
     AccountSummary, ActionAuthorization, ActionRequest, DEFAULT_ACCOUNT_RAM_BYTES, DeployResult,
     ExecutionReport, ExecutionStatus, PlaygroundSandbox, Proposal, ProposalInput, ProposalStatus,
-    SandboxConfig, SandboxStatus, SnapshotSummary, TableQueryResult,
+    SandboxConfig, SandboxStatus, SnapshotSummary, TableQuery, TableQueryResult,
 };
 use crate::templates::{
     ContractTemplate, VAULT_AUDIT_ABI_JSON, all_templates, get_template, vault_audit_rs_template,
@@ -408,6 +408,9 @@ impl ActionCallInput {
 }
 
 /// Request payload for `POST /api/table` & `table_query`.
+///
+/// Without `index_position` the query walks the primary index. A secondary index is selected with
+/// `index_position` 2 or more plus its `key_type` (`i64`, `i128` or `i256`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableQueryInput {
     pub code: String,
@@ -416,6 +419,38 @@ pub struct TableQueryInput {
     pub table: String,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub index_position: Option<u8>,
+    #[serde(default)]
+    pub key_type: Option<String>,
+    #[serde(default)]
+    pub lower_bound: Option<String>,
+    #[serde(default)]
+    pub upper_bound: Option<String>,
+    #[serde(default)]
+    pub reverse: bool,
+}
+
+/// Request payload for `POST /api/transact` & `tx_transact`: several actions run as one
+/// all-or-nothing transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactInput {
+    pub actions: Vec<ActionCallInput>,
+    /// When `true` the transaction is dry-run and nothing is committed.
+    #[serde(default)]
+    pub simulate: bool,
+}
+
+/// Request payload for `POST /api/advance` & `chain_advance`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdvanceBlocksRequest {
+    pub blocks: u32,
+}
+
+/// Request payload for `POST /api/code-permission` & `account_grant_code`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantCodePermissionRequest {
+    pub account: String,
 }
 
 /// Request payload for `POST /api/snapshot`, `POST /api/revert`, `state_snapshot`, `state_revert`.
@@ -987,7 +1022,108 @@ impl PlaygroundHub {
         Ok(report)
     }
 
-    /// Queries primary-index rows of a contract table.
+    /// Runs several actions as one all-or-nothing transaction, committing a block unless
+    /// `req.simulate` is set.
+    pub async fn transact(&self, source: &str, req: TransactInput) -> Result<ExecutionReport> {
+        let simulate = req.simulate;
+        let actions: Vec<ActionRequest> = req
+            .actions
+            .into_iter()
+            .map(ActionCallInput::into_action_request)
+            .collect();
+        let label = actions
+            .iter()
+            .map(|a| format!("{}::{}", a.account, a.action))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let mut guard = self.runtime.lock().await;
+        let report = if simulate {
+            guard.sandbox.simulate_transaction(&actions)?
+        } else {
+            guard.sandbox.execute_transaction(&actions)?
+        };
+        let ok = report.status == ExecutionStatus::Executed;
+        let summary = format!(
+            "{} [{label}] -> {:?} ({} us, {} diffs)",
+            if simulate { "Simulate" } else { "Execute" },
+            report.status,
+            report.elapsed_us,
+            report.state_diffs.len(),
+        );
+        let ev = guard.record_activity(
+            source,
+            if simulate { "simulate" } else { "execute" },
+            summary,
+            ok,
+            Some(report.elapsed_us),
+            Some(report.block_num),
+            serde_json::to_value(&report).unwrap_or(Value::Null),
+        );
+        self.emit_event(ev);
+        Ok(report)
+    }
+
+    /// Produces empty blocks so that chain time and block height move forward.
+    pub async fn advance_blocks(
+        &self,
+        source: &str,
+        req: AdvanceBlocksRequest,
+    ) -> Result<SandboxStatus> {
+        let mut guard = self.runtime.lock().await;
+        let status = guard.sandbox.advance_blocks(req.blocks)?;
+        let ev = guard.record_activity(
+            source,
+            "chain_advance",
+            format!(
+                "Advanced {} blocks to #{} ({})",
+                req.blocks, status.head_block_num, status.head_block_time_iso
+            ),
+            true,
+            None,
+            Some(status.head_block_num),
+            json!({
+                "blocks": req.blocks,
+                "head_block_num": status.head_block_num,
+                "head_block_time_iso": status.head_block_time_iso,
+            }),
+        );
+        self.emit_event(ev);
+        Ok(status)
+    }
+
+    /// Adds `account@eosio.code` to the account's `active` permission so that the contract
+    /// deployed there can send inline actions.
+    pub async fn grant_code_permission(
+        &self,
+        source: &str,
+        req: GrantCodePermissionRequest,
+    ) -> Result<AccountSummary> {
+        let mut guard = self.runtime.lock().await;
+        guard.sandbox.grant_code_permission(&req.account)?;
+        let status = guard.sandbox.status()?;
+        let summary = status
+            .accounts
+            .iter()
+            .find(|a| a.name == req.account.trim())
+            .cloned()
+            .ok_or_else(|| anyhow!("account '{}' missing after permission update", req.account))?;
+        let ev = guard.record_activity(
+            source,
+            "account_grant_code",
+            format!(
+                "Granted '{}' the eosio.code permission on its active authority",
+                summary.name
+            ),
+            true,
+            None,
+            Some(status.head_block_num),
+            serde_json::to_value(&summary).unwrap_or(Value::Null),
+        );
+        self.emit_event(ev);
+        Ok(summary)
+    }
+
+    /// Queries rows of a contract table through its primary or a secondary index.
     pub async fn query_table(
         &self,
         source: &str,
@@ -1003,10 +1139,20 @@ impl PlaygroundHub {
             .to_owned();
         let limit = req.limit.unwrap_or(100).clamp(1, 1_000);
 
+        let query = TableQuery {
+            code: req.code.clone(),
+            scope,
+            table: req.table.clone(),
+            index_position: req.index_position.unwrap_or(1),
+            key_type: req.key_type.clone(),
+            lower_bound: req.lower_bound.clone(),
+            upper_bound: req.upper_bound.clone(),
+            limit,
+            reverse: req.reverse,
+        };
+
         let mut guard = self.runtime.lock().await;
-        let result = guard
-            .sandbox
-            .query_table(&req.code, &scope, &req.table, limit)?;
+        let result = guard.sandbox.query_table_rows(&query)?;
         if record_event {
             let bn = guard.sandbox.status().ok().map(|s| s.head_block_num);
             let ev = guard.record_activity(
@@ -2362,6 +2508,45 @@ async fn handle_http_connection(
             };
             match hub.execute("http", payload).await {
                 Ok(rep) => write_json_serialize(&mut stream, "200 OK", &rep, false).await?,
+                Err(e) => write_json_error(&mut stream, "400 Bad Request", &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/transact") => {
+            let payload: TransactInput = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_json_error(&mut stream, "400 Bad Request", &msg).await?;
+                    return Ok(());
+                }
+            };
+            match hub.transact("http", payload).await {
+                Ok(rep) => write_json_serialize(&mut stream, "200 OK", &rep, false).await?,
+                Err(e) => write_json_error(&mut stream, "400 Bad Request", &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/advance") => {
+            let payload: AdvanceBlocksRequest = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_json_error(&mut stream, "400 Bad Request", &msg).await?;
+                    return Ok(());
+                }
+            };
+            match hub.advance_blocks("http", payload).await {
+                Ok(st) => write_json_serialize(&mut stream, "200 OK", &st, false).await?,
+                Err(e) => write_json_error(&mut stream, "400 Bad Request", &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/code-permission") => {
+            let payload: GrantCodePermissionRequest = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_json_error(&mut stream, "400 Bad Request", &msg).await?;
+                    return Ok(());
+                }
+            };
+            match hub.grant_code_permission("http", payload).await {
+                Ok(acct) => write_json_serialize(&mut stream, "200 OK", &acct, false).await?,
                 Err(e) => write_json_error(&mut stream, "400 Bad Request", &e.to_string()).await?,
             }
         }

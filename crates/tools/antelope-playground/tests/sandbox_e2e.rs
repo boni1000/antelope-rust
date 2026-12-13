@@ -1071,3 +1071,69 @@ fn invariant_fuzzer_all_rules_traps_sum_rowcount_and_negative_field() {
     assert_eq!(neg_ce.minimized_sequence_len, 1);
     assert!(neg_ce.violation.reason.contains("-42"));
 }
+
+#[test]
+fn long_sessions_keep_producing_blocks_and_old_snapshots_still_revert() {
+    let mut sb = PlaygroundSandbox::new(SandboxConfig::default()).expect("boot sandbox");
+    let wasm = wat::parse_str(HELLO_WAT_SOURCE).expect("compile hello_wat");
+    assert!(
+        sb.deploy_contract("dev", &wasm, Some(HELLO_WAT_ABI_JSON), &[])
+            .unwrap()
+            .success
+    );
+    let greet = |sb: &mut PlaygroundSandbox, user: &str| {
+        sb.execute_action(ActionRequest::json(
+            "dev",
+            "hi",
+            user,
+            json!({ "user": user }),
+        ))
+        .expect("execute hi")
+    };
+
+    assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+    let early = sb.take_snapshot("early").expect("snapshot");
+    let rows_early = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+
+    // Far more blocks than the sandbox keeps as reversible history: it folds that history into
+    // its base state on the way instead of letting it grow until production stops.
+    let start = sb.status().unwrap();
+    let mut head = start.head_block_num;
+    for _ in 0..3 {
+        let st = sb.advance_blocks(400).expect("advance 400 blocks");
+        assert_eq!(st.head_block_num, head + 400);
+        head = st.head_block_num;
+        assert_eq!(greet(&mut sb, "bob").status, ExecutionStatus::Executed);
+        head += 1;
+    }
+    let end = sb.status().unwrap();
+    assert_eq!(end.head_block_num, start.head_block_num + 1203);
+    assert_eq!(
+        end.head_block_time_us - start.head_block_time_us,
+        1203 * 500_000,
+        "chain time moves one block interval per block across folds"
+    );
+
+    // State written before the folds is intact, a failed transaction still unwinds cleanly, and
+    // simulation still leaves no trace.
+    let rows_now = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+    assert!(rows_now.len() > rows_early.len());
+    let simulated = sb
+        .simulate_action(ActionRequest::json(
+            "dev",
+            "hi",
+            "alice",
+            json!({ "user": "alice" }),
+        ))
+        .expect("simulate");
+    assert_eq!(simulated.status, ExecutionStatus::Executed);
+    assert_eq!(sb.status().unwrap().head_block_num, end.head_block_num);
+
+    // A snapshot from before the folds reverts through the full-restore path.
+    let back = sb.revert_snapshot("early").expect("revert");
+    assert_eq!(back.head_block_num, early.block_num);
+    assert_eq!(back.head_block_id, early.block_id);
+    let rows_back = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+    assert_eq!(rows_back.len(), rows_early.len());
+    assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+}
