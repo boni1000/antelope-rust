@@ -423,6 +423,11 @@ pub(crate) struct OopCraneliftCache {
 }
 
 /// Most compiles that may run in the background at one time. Each is a compiler process.
+///
+/// A caller that gives up at its limit pays only for the time it waited, so the rest of
+/// the compile is work nobody is billed for. This cap and the compile's own timeout are
+/// what bound it. While every slot is taken, a caller with a limit may get no compile
+/// started for its module at all.
 const MAX_BACKGROUND_COMPILES: usize = 2;
 
 /// A compile that goes on whether or not its callers are still waiting for it.
