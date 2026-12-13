@@ -860,6 +860,11 @@ impl AccountQueryIndex {
     /// `limit` and `lower_bound` / `more` cursor semantics as
     /// [`antelope_chain::get_accounts_by_authorizers`].
     ///
+    /// Like [`antelope_chain::get_accounts_by_authorizers`], rows are emitted in deterministic
+    /// `(account_name, permission_name, authorizer)` order rather than Spring's `boost::bimap`
+    /// insertion order (`permission_object::id` / runtime `updateauth` tie order), keeping the
+    /// exact same matching set while preserving PRR-044 cursor pagination and core-scan parity.
+    ///
     /// # Errors
     ///
     /// [`AccountQueryUnavailable`] while the index is seeding.
@@ -2004,5 +2009,165 @@ mod tests {
         assert_eq!(index_only.on_irreversible_write_set(&ws(3)).unwrap(), None);
         assert_eq!(index.stats().block, 3);
         assert_eq!(*seen.lock().unwrap(), vec![2, 3]);
+    }
+
+    #[test]
+    fn spring_authorizers_set_parity_and_deterministic_order_match_core() {
+        let backend = Arc::new(MemBackend::new());
+        let eosio = n("eosio");
+        let prods = n("eosio.prods");
+        let msig = n("eosio.msig");
+        let token = n("eosio.token");
+        let alice = n("alice");
+        let owner = n("owner");
+        let active = n("active");
+        let k1 = key(1);
+        let k2 = key(2);
+
+        let ops = vec![
+            put_op(eosio, owner, &auth(1, &[], &[(prods, active, 1)])),
+            put_op(eosio, active, &auth(1, &[], &[(prods, active, 1)])),
+            put_op(msig, owner, &auth(1, &[], &[(eosio, active, 1)])),
+            put_op(
+                msig,
+                active,
+                &auth(2, &[(k1.clone(), 1)], &[(eosio, active, 2)]),
+            ),
+            put_op(
+                token,
+                active,
+                &auth(3, &[(k2.clone(), 3)], &[(eosio, owner, 1)]),
+            ),
+            put_op(
+                alice,
+                owner,
+                &auth(
+                    2,
+                    &[(k1.clone(), 1), (k2.clone(), 1)],
+                    &[(prods, active, 2)],
+                ),
+            ),
+            checkpoint_op(10),
+        ];
+        backend.apply_batch(&ops, None).expect("seed");
+
+        let index = AccountQueryIndex::new();
+        assert_eq!(
+            index.seed_once(backend.as_ref()).expect("seed"),
+            SeedInstall::Installed { block: 10 }
+        );
+        let state = ChainState::with_backend(Arc::clone(&backend), ReversibleLimits::default());
+
+        // Multi-account (wildcard + overlapping exact) + multi-key (with duplicate) query.
+        let full_req = request(
+            &[(prods, Some(active)), (eosio, None), (eosio, Some(active))],
+            &[k2.clone(), k1.clone(), k2.clone()],
+            100,
+            None,
+        );
+        let core_full = get_accounts_by_authorizers(&state, &full_req).unwrap();
+        let idx_full = index.query(&full_req).unwrap();
+        assert_eq!(idx_full, core_full);
+        assert!(idx_full.more.is_none());
+
+        // Exact matching set (10 deduplicated rows) in deterministic
+        // `(account_name, permission_name, authorizer)` order.
+        let summary: Vec<(Name, Name, AuthorizerKind, u16, u32)> = idx_full
+            .accounts
+            .iter()
+            .map(|e| {
+                (
+                    e.account_name,
+                    e.permission_name,
+                    e.authorizer.clone(),
+                    e.weight,
+                    e.threshold,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    alice,
+                    owner,
+                    AuthorizerKind::Account(PermissionLevel {
+                        actor: prods,
+                        permission: active,
+                    }),
+                    2,
+                    2,
+                ),
+                (alice, owner, AuthorizerKind::Key(k1.clone()), 1, 2),
+                (alice, owner, AuthorizerKind::Key(k2.clone()), 1, 2),
+                (
+                    eosio,
+                    active,
+                    AuthorizerKind::Account(PermissionLevel {
+                        actor: prods,
+                        permission: active,
+                    }),
+                    1,
+                    1,
+                ),
+                (
+                    eosio,
+                    owner,
+                    AuthorizerKind::Account(PermissionLevel {
+                        actor: prods,
+                        permission: active,
+                    }),
+                    1,
+                    1,
+                ),
+                (
+                    msig,
+                    active,
+                    AuthorizerKind::Account(PermissionLevel {
+                        actor: eosio,
+                        permission: active,
+                    }),
+                    2,
+                    2,
+                ),
+                (msig, active, AuthorizerKind::Key(k1.clone()), 1, 2),
+                (
+                    msig,
+                    owner,
+                    AuthorizerKind::Account(PermissionLevel {
+                        actor: eosio,
+                        permission: active,
+                    }),
+                    1,
+                    1,
+                ),
+                (
+                    token,
+                    active,
+                    AuthorizerKind::Account(PermissionLevel {
+                        actor: eosio,
+                        permission: owner,
+                    }),
+                    1,
+                    3,
+                ),
+                (token, active, AuthorizerKind::Key(k2.clone()), 3, 3),
+            ]
+        );
+
+        // PRR-044 cursor pagination parity across every page size (1, 2, 3, 100).
+        for limit in [1u32, 2, 3, 100] {
+            let total = assert_same_as_core(
+                &state,
+                &index,
+                &request(
+                    &[(prods, Some(active)), (eosio, None), (eosio, Some(active))],
+                    &[k2.clone(), k1.clone()],
+                    limit,
+                    None,
+                ),
+            );
+            assert_eq!(total, 10);
+        }
     }
 }

@@ -114,25 +114,46 @@ pub(crate) fn spring_u64_json(v: u64) -> Value {
 /// `std::setprecision(digits10 + 2) << std::fixed`, i.e., 17 fixed fractional digits).
 #[must_use]
 pub(crate) fn spring_f64_json(v: f64) -> Value {
-    if v.is_nan() {
-        Value::String("NaN".to_owned())
-    } else if v == f64::INFINITY {
-        Value::String("Infinity".to_owned())
-    } else if v == f64::NEG_INFINITY {
-        Value::String("-Infinity".to_owned())
-    } else {
-        Value::String(format!("{v:.17}"))
+    Value::String(antelope_chain::format_spring_f64(v))
+}
+
+/// Strips trailing ABI type modifiers (`$`, `?`, `[]`, `[N]`) to inspect the base type name.
+fn strip_abi_type_modifiers(mut ty: &str) -> &str {
+    ty = ty.trim();
+    loop {
+        if let Some(inner) = ty
+            .strip_suffix('$')
+            .or_else(|| ty.strip_suffix('?'))
+            .or_else(|| ty.strip_suffix("[]"))
+        {
+            ty = inner.trim();
+            continue;
+        }
+        if let Some(bracket) = ty.rfind('[')
+            && ty.ends_with(']')
+            && bracket + 1 < ty.len() - 1
+            && ty[bracket + 1..ty.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            ty = ty[..bracket].trim();
+            continue;
+        }
+        return ty;
     }
 }
 
 /// Lightweight ABI type schema cached alongside [`AbiHandle`] to normalize `rs_abieos` JSON
 /// output to Spring 1.2.2 parity (lowercase hex for `bytes`/`checksum*`/`float128`,
-/// `stringify_large_ints_and_doubles` for `int64`/`uint64`/`float32`/`float64`).
+/// `stringify_large_ints_and_doubles` for `int64`/`uint64`/`float32`/`float64`, and
+/// `uint8_t` `0`/`1` integers for `bool`).
 #[derive(Debug, Default)]
 pub(crate) struct AbiSchema {
     typedefs: HashMap<String, String>,
     structs: HashMap<String, AbiStructSchema>,
     variants: HashMap<String, Vec<String>>,
+    /// `true` if any typedef, struct field, or variant alternative references ABI `"bool"`.
+    has_bool: bool,
 }
 
 #[derive(Debug)]
@@ -233,8 +254,12 @@ impl AbiSchema {
         let Ok(raw) = serde_json::from_str::<RawAbiSchemaJson>(&json_str) else {
             return Self::default();
         };
+        let mut has_bool = false;
         let mut typedefs = HashMap::with_capacity(raw.types.len());
         for td in raw.types {
+            if strip_abi_type_modifiers(&td.target_type) == "bool" {
+                has_bool = true;
+            }
             typedefs.insert(td.new_type_name, td.target_type);
         }
         let mut structs = HashMap::with_capacity(raw.structs.len());
@@ -242,7 +267,12 @@ impl AbiSchema {
             let fields = st
                 .fields
                 .into_iter()
-                .map(|f| (f.name, f.field_type))
+                .map(|f| {
+                    if strip_abi_type_modifiers(&f.field_type) == "bool" {
+                        has_bool = true;
+                    }
+                    (f.name, f.field_type)
+                })
                 .collect();
             structs.insert(
                 st.name,
@@ -254,12 +284,20 @@ impl AbiSchema {
         }
         let mut variants = HashMap::with_capacity(raw.variants.len());
         for var in raw.variants {
+            if var
+                .types
+                .iter()
+                .any(|t| strip_abi_type_modifiers(t) == "bool")
+            {
+                has_bool = true;
+            }
             variants.insert(var.name, var.types);
         }
         Self {
             typedefs,
             structs,
             variants,
+            has_bool,
         }
     }
 
@@ -343,7 +381,29 @@ impl AbiSchema {
             {
                 return prepare_key(ty, value);
             }
+            // Spring `abi_serializer.cpp` registers `"bool"` via `pack_unpack<uint8_t>()`, so
+            // clients may pass integer `0`/`1` (e.g. round-tripping decoded ABI JSON) as well as
+            // JSON `false`/`true`. `rs_abieos` only accepts JSON booleans when encoding `"bool"`,
+            // so convert `0`/`1` -> `false`/`true` on the encoder path.
+            "bool" if matches!(target, JsonTarget::Encoder(_)) => {
+                if let Value::Number(n) = value {
+                    match n.as_u64() {
+                        Some(0) => *value = Value::Bool(false),
+                        Some(1) => *value = Value::Bool(true),
+                        _ => {}
+                    }
+                }
+                return Ok(());
+            }
             _ if matches!(target, JsonTarget::Encoder(_)) => {}
+            // Spring `abi_serializer.cpp` registers `"bool"` via `pack_unpack<uint8_t>()`,
+            // emitting JSON integer `0` or `1` instead of JSON `false` or `true`.
+            "bool" => {
+                if let Value::Bool(b) = value {
+                    *value = Value::Number(Number::from(u8::from(*b)));
+                }
+                return Ok(());
+            }
             // Spring `fc::to_hex` always emits lowercase hex; `rs_abieos` emits uppercase.
             "bytes" | "checksum160" | "checksum256" | "checksum512" | "float128" => {
                 if let Value::String(s) = value {
@@ -407,8 +467,7 @@ impl AbiSchema {
             }
             // Built-ins that need no post-normalization (`string`, `name`, `asset`,
             // `signature`, `block_timestamp_type`, small ints, etc.).
-            "bool"
-            | "int8"
+            "int8"
             | "uint8"
             | "int16"
             | "uint16"
@@ -579,9 +638,15 @@ pub(crate) fn json_to_bin(
 ) -> Result<Vec<u8>, AbiCodecError> {
     ensure_not_cancelled(cancel)?;
     // Avoid parsing ordinary requests twice. Escaped JSON can spell a key
-    // prefix using Unicode escapes even when its literal bytes aren't present.
+    // prefix using Unicode escapes even when its literal bytes aren't present,
+    // and ABIs containing `"bool"` may pass `0`/`1` integers matching Spring.
     let normalized;
-    let json = if json.contains("PUB_EM_") || json.contains("_ED_") || json.contains("\\u") {
+    let json = if entry.schema.has_bool
+        || strip_abi_type_modifiers(type_name) == "bool"
+        || json.contains("PUB_EM_")
+        || json.contains("_ED_")
+        || json.contains("\\u")
+    {
         let mut value =
             serde_json::from_str(json).map_err(|e| AbiCodecError::Other(e.to_string()))?;
         entry
@@ -1264,5 +1329,119 @@ mod tests {
             pk.starts_with("EOS"),
             "expected legacy EOS prefix, got {pk}"
         );
+    }
+
+    /// Spring `abi_serializer.cpp` registers `"bool"` via `pack_unpack<uint8_t>()`, emitting
+    /// JSON integer `0` / `1` on decode while accepting both `0`/`1` and `false`/`true` on encode.
+    #[test]
+    fn spring_bool_decodes_to_uint8_and_encodes_both_bool_and_int() {
+        let abi = abi_bin(
+            r#"{
+                "version": "eosio::abi/1.1",
+                "types": [
+                    { "new_type_name": "flag_t", "type": "bool" }
+                ],
+                "structs": [
+                    { "name": "base_flags", "base": "", "fields": [
+                        { "name": "base_active", "type": "bool" }
+                    ]},
+                    { "name": "bool_row", "base": "base_flags", "fields": [
+                        { "name": "is_active", "type": "bool" },
+                        { "name": "is_proxy", "type": "bool" },
+                        { "name": "aliased", "type": "flag_t" },
+                        { "name": "opt_true", "type": "bool?" },
+                        { "name": "opt_none", "type": "bool?" },
+                        { "name": "flags", "type": "bool[]" },
+                        { "name": "pair", "type": "bool[2]" },
+                        { "name": "choice", "type": "bool_or_u32" },
+                        { "name": "ext_flag", "type": "bool$" }
+                    ]}
+                ],
+                "actions": [],
+                "tables": [],
+                "ricardian_clauses": [],
+                "error_messages": [],
+                "abi_extensions": [],
+                "variants": [
+                    { "name": "bool_or_u32", "types": ["bool", "uint32"] }
+                ]
+            }"#,
+        );
+
+        let bin = vec![
+            1, // base_active = true
+            1, // is_active = true
+            0, // is_proxy = false
+            1, // aliased = true
+            1, 1, // opt_true = Some(true)
+            0, // opt_none = None
+            2, 0, 1, // flags = [false, true]
+            1, 0, // pair = [true, false]
+            0, 1, // choice = ["bool", true]
+            1, // ext_flag = true
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let mut abis = RequestAbis::new(Some(15), DEFAULT_CHAIN_TIMING, &cancel);
+        let entry = abis.handle(name("eosio"), || Some(abi)).unwrap().unwrap();
+
+        let decoded = bin_to_json_value(entry, "bool_row", &bin, &cancel).unwrap();
+        assert_eq!(decoded["base_active"], serde_json::json!(1));
+        assert_eq!(decoded["is_active"], serde_json::json!(1));
+        assert_eq!(decoded["is_proxy"], serde_json::json!(0));
+        assert_eq!(decoded["aliased"], serde_json::json!(1));
+        assert_eq!(decoded["opt_true"], serde_json::json!(1));
+        assert_eq!(decoded["opt_none"], serde_json::Value::Null);
+        assert_eq!(decoded["flags"], serde_json::json!([0, 1]));
+        assert_eq!(decoded["pair"], serde_json::json!([1, 0]));
+        assert_eq!(decoded["choice"], serde_json::json!(["bool", 1]));
+        assert_eq!(decoded["ext_flag"], serde_json::json!(1));
+        // Strictly JSON numbers (not JSON booleans).
+        assert!(decoded["is_active"].is_u64());
+        assert!(decoded["is_proxy"].is_u64());
+
+        // Round-trip `0`/`1` decoded JSON back to binary.
+        let reencoded_from_ints =
+            json_to_bin(entry, "bool_row", &decoded.to_string(), &cancel).unwrap();
+        assert_eq!(reencoded_from_ints, bin);
+
+        // Encoding with JSON `true`/`false` produces the exact same binary.
+        let json_bools = serde_json::json!({
+            "base_active": true,
+            "is_active": true,
+            "is_proxy": false,
+            "aliased": true,
+            "opt_true": true,
+            "opt_none": null,
+            "flags": [false, true],
+            "pair": [true, false],
+            "choice": ["bool", true],
+            "ext_flag": true
+        });
+        let encoded_from_bools =
+            json_to_bin(entry, "bool_row", &json_bools.to_string(), &cancel).unwrap();
+        assert_eq!(encoded_from_bools, bin);
+
+        // Top-level `"bool"` encode/decode works for both `0`/`1` and `false`/`true`.
+        assert_eq!(
+            bin_to_json_value(entry, "bool", &[0], &cancel).unwrap(),
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            bin_to_json_value(entry, "bool", &[1], &cancel).unwrap(),
+            serde_json::json!(1)
+        );
+        assert_eq!(json_to_bin(entry, "bool", "0", &cancel).unwrap(), vec![0]);
+        assert_eq!(json_to_bin(entry, "bool", "1", &cancel).unwrap(), vec![1]);
+        assert_eq!(
+            json_to_bin(entry, "bool", "false", &cancel).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            json_to_bin(entry, "bool", "true", &cancel).unwrap(),
+            vec![1]
+        );
+        // Out-of-range integer is rejected.
+        assert!(json_to_bin(entry, "bool", "2", &cancel).is_err());
     }
 }
