@@ -2,7 +2,7 @@
 
 Status: locked on 2026-12-12 as the basis for implementation. Every question that needed a decision is decided (section 10). Nothing here is implemented.
 
-Amended on 2026-12-13: D7 (how state history carries calls) and A7 (privileged callees). Both amendments are listed at the end of section 10.
+Amended on 2026-12-13: D7 (how state history carries calls) and A7 (privileged callees). Both amendments are listed at the end of section 10. Appendices B to E were adopted the same day (section 11).
 
 From here the invariants in sections 2 to 6 change only by a recorded amendment, reviewed like code. The items in section 11 are still to be specified, each as an appendix reviewed before the code that depends on it. Section 12 is the build order.
 
@@ -226,12 +226,12 @@ Use cases the design is sized for, in order of value: on-chain quotes and oracle
 
 ## 11. Not yet specified
 
-These are needed before code that depends on them, and are not invariants. Each is a short appendix reviewed on its own. All four exist as drafts; none is adopted until it has been reviewed.
+These were needed before code that depends on them, and are not invariants. Each is a short appendix reviewed on its own. All four were adopted on 2026-12-13. Appendix C may still be amended before activation if contract-side review finds a problem with how it is used from CDT.
 
 - The byte layout of the call-tree digest and how it enters the action digest (Q1): [appendix B](sync-call-appendix-b-call-digest.md).
 - Names and signatures of the two allowance host functions (A8) and the numeric value of the `allow_reentry` flag bit (R2): [appendix C](sync-call-appendix-c-host-interface.md).
-- Default values and hard maxima for calls per transaction and total call bytes (B4, B5), from measurements: [appendix D](sync-call-appendix-d-limits.md). Its values for these two limits are provisional until the stage 6 measurements.
-- The state-history ABI for call traces (D7): [appendix E](sync-call-appendix-e-state-history.md). Its carrier, a separate stream, is decided (section 10); the field layout is still a draft.
+- Default values and hard maxima for calls per transaction and total call bytes (B4, B5), from measurements: [appendix D](sync-call-appendix-d-limits.md). Its values for these two limits stay provisional until the stage 6 measurements.
+- The state-history ABI for call traces (D7): [appendix E](sync-call-appendix-e-state-history.md). Its carrier is a separate stream (section 10).
 
 A comparison of all published Spring branches (123 heads) found no newer sync-call interface than the commit this document was read from. Spring's feature digest for `SYNC_CALL` is not adopted (D4).
 

@@ -1,10 +1,10 @@
-# sync_call appendix E: call traces in state history (draft 1)
+# sync_call appendix E: call traces in state history (adopted)
 
-Status: draft for review. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies D7: how calls become visible to state-history clients. Stage 5 implements it. Nothing here is implemented.
+Status: adopted on 2026-12-13. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies D7: how calls become visible to state-history clients. Stage 5 implements it. Nothing here is implemented.
 
 The format below is not consensus. It is a wire format that indexers will depend on, so it should be settled before any client is written against it.
 
-**The carrier is decided: a separate stream.** D7 first named a new action-trace variant and was amended on 2026-12-13 (section 10 of the main document). E.2 gives the reason, and E.7 records the alternative that was not taken. The field layout in E.3 and E.4 is still a draft.
+**The carrier is a separate stream.** D7 first named a new action-trace variant and was amended on 2026-12-13 (section 10 of the main document). E.2 gives the reason, and E.7 records the alternative that was not taken.
 
 ## E.1 Requirements
 
@@ -109,7 +109,9 @@ Nothing changes in its messages. For an action that made calls it will observe, 
 
 An `action_trace_v2` with the `action_trace_v1` fields plus `call_traces`, `console_markers` and a `creator_call_ordinal`, emitted only to clients that send a `v2` request. It keeps one stream and one cursor for clients. It requires the node to store or produce two encodings of each block's traces, for as long as any `v0` or `v1` client exists.
 
-## E.8 Open points
+## E.8 Decisions
 
-- Whether `ram_allowance` belongs in the trace. It is the one input of a call that is neither in the record nor derivable, and it tells an indexer how many bytes the caller put at risk; it costs one integer per call.
-- Whether a client may ask for call traces without traces. Proposed: yes, the two fields are independent, as the existing fetch fields are.
+Decided on 2026-12-13:
+
+- `ram_allowance` stays in `call_trace_v0`. It is the one input of a call that is neither in the record nor derivable, and it tells an indexer how many bytes the caller put at risk.
+- A client may ask for call traces without traces: `fetch_call_traces` and `fetch_traces` are independent, as the existing fetch fields are.

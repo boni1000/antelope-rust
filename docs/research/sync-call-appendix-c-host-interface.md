@@ -1,6 +1,6 @@
-# sync_call appendix C: the RAM allowance functions and the re-entry flag (draft 1)
+# sync_call appendix C: the RAM allowance functions and the re-entry flag (adopted)
 
-Status: draft for review. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies the names, signatures and exact rules left open by A8 and R2. Stage 3 implements the allowance; stage 4 the flag. Nothing here is implemented.
+Status: adopted on 2026-12-13. It may still be amended before activation if contract-side review finds a problem with how it is used from CDT. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies the names, signatures and exact rules left open by A8 and R2. Stage 3 implements the allowance; stage 4 the flag. Nothing here is implemented.
 
 Names, signatures, flag values and status codes below are consensus. After activation they cannot change without another protocol feature.
 
@@ -96,8 +96,11 @@ Notes:
 - A `-4` call is a call for appendix B and appendix D: it gets a record, with `result = -4`, and it counts against the per-transaction call limit.
 - The order relative to the other statuses is fixed: a call to a missing account returns `-1` and a call to code without the entry point returns `-2`, even when the account is on the stack. `-4` is returned only when the callee would otherwise have run.
 
-## C.8 Open points
+## C.8 Decisions
 
-- **Running net or gross.** C.4 counts the net bytes. The alternative is to count every increase and ignore decreases. That is simpler to state, and it makes a callee that rearranges caller-paid rows need an allowance for bytes it has just freed. Net is proposed because it bounds what the caller cares about, its usage.
-- **The setter in a read-only frame.** C.2 makes it a no-op. Trapping is the stricter choice and would break shared code paths.
-- **Names.** `set_call_ram_allowance` and `get_call_ram_allowance` are proposed. They must be final before any contract is compiled against them.
+Decided on 2026-12-13:
+
+- **Net counting.** C.4 counts net bytes, checked after every table operation. Counting gross increases was the alternative; it would make a callee that rearranges caller-paid rows need an allowance for bytes it has just freed.
+- **The setter in a read-only frame** is a no-op (C.2); a negative value still traps. Trapping was the stricter alternative and would break shared code paths.
+- **Names.** `set_call_ram_allowance` and `get_call_ram_allowance` are final.
+- **Privileged callees** have no exemption from C.3 (amendment to A7, section 10 of the main document).

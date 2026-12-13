@@ -1,6 +1,6 @@
-# sync_call appendix D: the limits (draft 1)
+# sync_call appendix D: the limits (adopted, two values provisional)
 
-Status: draft for review. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies the four consensus limits of section 4: what each one counts, when it is checked, how it is stored and set, and its default and hard maximum. Stage 2 implements depth and data size; stage 6 confirms the two new limits by measurement. Nothing here is implemented.
+Status: adopted on 2026-12-13, except the two provisional values below. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies the four consensus limits of section 4: what each one counts, when it is checked, how it is stored and set, and its default and hard maximum. Stage 2 implements depth and data size; stage 6 confirms the two new limits by measurement. Nothing here is implemented.
 
 Two of the four defaults are **provisional**. Q5 left them to measurement and no measurement exists yet. They are marked below and must be confirmed or replaced before activation (D.7).
 
@@ -9,7 +9,7 @@ Two of the four defaults are **provisional**. Q5 left them to measurement and no
 | Parameter | Counts | Default | Hard maximum | Minimum |
 |---|---|---|---|---|
 | `max_sync_call_depth` | frames above frame 0 on the stack | 8 | 16 | 1 |
-| `max_sync_call_data_size` | bytes of one call's data, and separately of one return value | 524,288 (512 KiB) | 4,194,304 (4 MiB), proposed | 1 |
+| `max_sync_call_data_size` | bytes of one call's data, and separately of one return value | 524,288 (512 KiB) | 4,194,304 (4 MiB) | 1 |
 | `max_sync_calls_per_transaction` | `call` invocations in one transaction (B4) | 128, provisional | 1,024, provisional | 1 |
 | `max_sync_call_bytes_per_transaction` | call data bytes plus return value bytes in one transaction (B5) | 2,097,152 (2 MiB), provisional | 16,777,216 (16 MiB), provisional | 1 |
 
@@ -75,7 +75,7 @@ Each check reads the limit in chain state at that moment (F6). A privileged call
 - At activation they are created with the defaults of D.1.
 - They are read and set through the existing `get_parameters_packed` and `set_parameters_packed`, by parameter id. An id that is not available is rejected as unknown, as today.
 
-Proposed ids, on chains with the Antelope profile:
+Ids, on chains with the Antelope profile:
 
 | Id | Parameter |
 |---|---|
@@ -117,6 +117,9 @@ The provisional values stand only if:
 Otherwise the values are lowered here, by amendment, before activation.
 
 ## D.8 Open points
+
+None of these blocks the adopted parts above.
+
 
 - **Chains with the Wire profile.** Upstream Wire numbers its parameters differently: its configuration has 19 parameters, ids 0 to 18, with the three key-value limits at 16, 17 and 18 (read from `chain_config.hpp` at upstream commit `6508c9e8`). Id 18 therefore already has a meaning there, and ids 3 to 15 do not mean what they mean on the Antelope profile. This appendix assigns ids for the Antelope profile only. The feature is not offered on the Wire profile until ids are assigned for it.
 - **Configuration in state history.** The four values would be visible to indexers only through a new version of the configuration row in the table deltas. Whether and how to add it is not decided; appendix E covers call traces only.

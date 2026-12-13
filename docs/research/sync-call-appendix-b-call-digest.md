@@ -1,6 +1,6 @@
-# sync_call appendix B: the call-tree digest (draft 1)
+# sync_call appendix B: the call-tree digest (adopted)
 
-Status: draft for review. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies decision Q1: an action's receipt commits to the calls the action made. Stage 5 implements it. Nothing here is implemented.
+Status: adopted on 2026-12-13. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies decision Q1: an action's receipt commits to the calls the action made. Stage 5 implements it. Nothing here is implemented.
 
 Every byte layout below is consensus. After activation none of it can change without another protocol feature.
 
@@ -144,7 +144,7 @@ act_digest     3fa5a3704b237c51d26fbe6023df9f414c5b8d545c286bbbd59bcd700204a08d
 
 The root of vector 2 is `SHA-256( SHA-256(leaf 1 || leaf 2) || leaf 3 )`.
 
-## B.9 Open points
+## B.9 Points considered
 
 - Whether the record should also carry the RAM allowance the caller granted (appendix C). It is left out: it is an input the caller chose, visible in traces, and no proof use case needs it.
 - Queued inline actions (A9) are not in the record. Each has its own receipt. Which call queued an action is in the trace (appendix E), not in consensus data.
