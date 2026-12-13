@@ -15,8 +15,10 @@
 //!   file is deleted immediately upon section completion (and via RAII `Drop` on error/panic).
 
 use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 use crate::backend::BulkLoadWriter;
 use crate::keys::{
@@ -268,25 +273,137 @@ fn merge_two_sorted(left: &[RecordRef], right: &[RecordRef], out: &mut [RecordRe
     }
 }
 
+const TEMP_DIR_PREFIX: &str = "antelope-snap-sort-";
+const TEMP_DIR_CREATE_RETRIES: usize = 32;
+
+/// Generates a 128-bit unpredictable hex token from OS entropy (`/dev/urandom` on Unix, or
+/// OS-seeded `RandomState` + high-resolution clock + PID + monotonic counter hashed via SHA-256).
+fn random_temp_suffix_hex() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    let filled_from_os = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    #[cfg(not(unix))]
+    let filled_from_os = false;
+
+    if !filled_from_os {
+        let mut hasher = Sha256::new();
+        for _ in 0..4 {
+            let state = RandomState::new();
+            let mut h = state.build_hasher();
+            h.write_u64(NEXT_TEMP_DIR_ID.fetch_add(1, AtomicOrdering::Relaxed));
+            hasher.update(h.finish().to_le_bytes());
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        bytes.copy_from_slice(&digest[..16]);
+    }
+
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Sweeps stale `antelope-snap-sort-*` subdirectories left behind by a prior `SIGKILL`/power loss
+/// inside a dedicated node-owned `snapshot_temp_dir` (e.g. `<state_dir>/.snapshot-sort-tmp`).
+///
+/// Safety invariants:
+/// - NEVER sweeps the OS shared temp directory (`std::env::temp_dir()`).
+/// - NEVER follows symlinks (`symlink_metadata()` must report a real directory).
+/// - Only removes direct child directories matching [`TEMP_DIR_PREFIX`].
+pub(crate) fn sweep_stale_sort_dirs(temp_base: &Path) {
+    if !temp_base.exists() {
+        return;
+    }
+    let os_tmp = std::env::temp_dir();
+    if temp_base == os_tmp {
+        return;
+    }
+    if let (Ok(base_canon), Ok(tmp_canon)) =
+        (fs::canonicalize(temp_base), fs::canonicalize(&os_tmp))
+        && base_canon == tmp_canon
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(temp_base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(TEMP_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// RAII temporary directory deleted unconditionally on drop.
+///
+/// Creates its leaf directory exclusively (`DirBuilder::new().recursive(false)`, mode `0o700` on
+/// Unix) with an OS-entropy random suffix, retrying on `AlreadyExists` so a pre-existing directory
+/// in shared temp storage is never silently reused.
 struct TempRunDir {
     path: PathBuf,
 }
 
 impl TempRunDir {
     fn create_in(base: &Path) -> Result<Self, StateError> {
-        let id = NEXT_TEMP_DIR_ID.fetch_add(1, AtomicOrdering::Relaxed);
-        let dir = base.join(format!(
-            "antelope-snap-sort-{}-{id:016x}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).map_err(|e| {
+        Self::create_in_with_suffix_gen(base, random_temp_suffix_hex)
+    }
+
+    fn create_in_with_suffix_gen<F>(base: &Path, mut next_suffix: F) -> Result<Self, StateError>
+    where
+        F: FnMut() -> String,
+    {
+        fs::create_dir_all(base).map_err(|e| {
             StateError::Snapshot(format!(
-                "create snapshot sort temp dir '{}': {e}",
-                dir.display()
+                "create snapshot sort parent dir '{}': {e}",
+                base.display()
             ))
         })?;
-        Ok(Self { path: dir })
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        let pid = std::process::id();
+        for _ in 0..TEMP_DIR_CREATE_RETRIES {
+            let suffix = next_suffix();
+            let dir = base.join(format!("{TEMP_DIR_PREFIX}{pid}-{suffix}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(StateError::Snapshot(format!(
+                        "create snapshot sort temp dir '{}': {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(StateError::Snapshot(format!(
+            "failed to create unique snapshot sort temp dir inside '{}' after {TEMP_DIR_CREATE_RETRIES} attempts",
+            base.display()
+        )))
     }
 
     fn run_path(&self, name: &str) -> PathBuf {
@@ -303,6 +420,7 @@ impl Drop for TempRunDir {
 struct SpilledRun {
     run_id: usize,
     path: PathBuf,
+    deduped: u64,
 }
 
 struct SpillJob {
@@ -319,19 +437,20 @@ struct SpillerHandle {
 }
 
 impl SpillerHandle {
-    fn spawn() -> Self {
+    fn spawn() -> Result<Self, StateError> {
         let (job_tx, job_rx) = mpsc::sync_channel::<SpillJob>(1);
         let (res_tx, res_rx) = mpsc::sync_channel::<Result<(SpilledRun, SortArena), StateError>>(1);
         let handle = thread::Builder::new()
             .name("antelope-snap-spill".to_owned())
             .spawn(move || {
                 while let Ok(mut job) = job_rx.recv() {
-                    let res = write_sorted_run_file(&job.path, &mut job.arena).map(|()| {
+                    let res = write_sorted_run_file(&job.path, &mut job.arena).map(|deduped| {
                         job.arena.clear();
                         (
                             SpilledRun {
                                 run_id: job.run_id,
                                 path: job.path,
+                                deduped,
                             },
                             job.arena,
                         )
@@ -341,13 +460,15 @@ impl SpillerHandle {
                     }
                 }
             })
-            .expect("spawn snapshot spill worker thread");
-        Self {
+            .map_err(|e| {
+                StateError::Snapshot(format!("spawn snapshot spill worker thread: {e}"))
+            })?;
+        Ok(Self {
             tx: Some(job_tx),
             rx: res_rx,
             handle: Some(handle),
             in_flight: false,
-        }
+        })
     }
 
     fn wait_in_flight(&mut self) -> Result<Option<(SpilledRun, SortArena)>, StateError> {
@@ -373,9 +494,21 @@ impl SpillerHandle {
         Ok(())
     }
 
-    fn shutdown(mut self) {
+    fn shutdown_checked(mut self) -> Result<(), StateError> {
         // Close sender first so worker exits its recv loop promptly, then join before any temp
         // directory cleanup (required on Windows where open handles block directory deletion).
+        self.tx = None;
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            return Err(StateError::Snapshot(
+                "snapshot spill worker thread panicked".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn shutdown_for_drop(mut self) {
         self.tx = None;
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -383,7 +516,9 @@ impl SpillerHandle {
     }
 }
 
-fn write_sorted_run_file(path: &Path, arena: &mut SortArena) -> Result<(), StateError> {
+/// Sorts `arena` in parallel, deduplicates equal keys (keeping highest `seq`), writes a compressed
+/// run file to `path`, and returns the exact count of duplicate rows dropped in this run.
+fn write_sorted_run_file(path: &Path, arena: &mut SortArena) -> Result<u64, StateError> {
     parallel_sort_records(&mut arena.records, &arena.data);
     let file = File::create(path).map_err(|e| {
         StateError::Snapshot(format!("create sort run file '{}': {e}", path.display()))
@@ -398,10 +533,12 @@ fn write_sorted_run_file(path: &Path, arena: &mut SortArena) -> Result<(), State
 
     let data = &arena.data;
     let mut prev_key: Option<&[u8]> = None;
+    let mut deduped = 0u64;
     for rec in &arena.records {
         let key = rec.key(data);
         if prev_key == Some(key) {
             // Equal key with lower `seq` (since `(key ASC, seq DESC)`) -> last-write-wins skip.
+            deduped += 1;
             continue;
         }
         prev_key = Some(key);
@@ -417,14 +554,22 @@ fn write_sorted_run_file(path: &Path, arena: &mut SortArena) -> Result<(), State
     buf_w
         .flush()
         .map_err(|e| StateError::Snapshot(format!("flush sort run '{}': {e}", path.display())))?;
-    Ok(())
+    Ok(deduped)
 }
 
 #[inline]
 fn write_run_record<W: Write>(w: &mut W, key: &[u8], val: &[u8]) -> io::Result<()> {
+    let key_len = u32::try_from(key.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sort run key exceeds u32::MAX"))?;
+    let val_len = u32::try_from(val.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sort run value exceeds u32::MAX",
+        )
+    })?;
     let mut hdr = [0u8; 8];
-    hdr[..4].copy_from_slice(&(key.len() as u32).to_le_bytes());
-    hdr[4..8].copy_from_slice(&(val.len() as u32).to_le_bytes());
+    hdr[..4].copy_from_slice(&key_len.to_le_bytes());
+    hdr[4..8].copy_from_slice(&val_len.to_le_bytes());
     w.write_all(&hdr)?;
     w.write_all(key)?;
     w.write_all(val)?;
@@ -500,6 +645,7 @@ struct MemRunReader<'a> {
     data: &'a [u8],
     records: &'a [RecordRef],
     pos: usize,
+    deduped: u64,
 }
 
 impl<'a> MemRunReader<'a> {
@@ -508,6 +654,7 @@ impl<'a> MemRunReader<'a> {
             data: &arena.data,
             records: &arena.records,
             pos: 0,
+            deduped: 0,
         }
     }
 
@@ -521,6 +668,7 @@ impl<'a> MemRunReader<'a> {
             self.pos += 1;
             let k = rec.key(self.data);
             if last_emitted == Some(k) {
+                self.deduped += 1;
                 continue;
             }
             let v = rec.val(self.data);
@@ -603,6 +751,8 @@ pub(crate) struct SlotSorter {
     temp_base: PathBuf,
     next_run_id: usize,
     next_seq: u64,
+    rows_pushed: u64,
+    deduped_total: u64,
     is_strictly_ascending: bool,
     has_last: bool,
     last_key_off: u64,
@@ -623,6 +773,8 @@ impl SlotSorter {
             temp_base,
             next_run_id: 0,
             next_seq: 0,
+            rows_pushed: 0,
+            deduped_total: 0,
             is_strictly_ascending: true,
             has_last: false,
             last_key_off: 0,
@@ -633,13 +785,15 @@ impl SlotSorter {
     /// Returns `true` if no records have been pushed to this sorter.
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.runs.is_empty() && self.spiller.is_none()
+        self.rows_pushed == 0
     }
 
     /// Pushes one `(key, value)` record into the active flat arena, triggering an asynchronous
     /// parallel sort + compressed spill when the half-budget is reached.
     #[inline]
     pub(crate) fn push(&mut self, key: &[u8], val: &[u8]) -> Result<(), StateError> {
+        let key_len_u32 = u32::try_from(key.len())
+            .map_err(|_| StateError::Snapshot("sort key exceeds u32::MAX".to_owned()))?;
         if self.is_strictly_ascending {
             if self.has_last {
                 let start = self.last_key_off as usize;
@@ -650,7 +804,7 @@ impl SlotSorter {
             }
             if self.is_strictly_ascending {
                 self.last_key_off = self.active.data.len() as u64;
-                self.last_key_len = key.len() as u32;
+                self.last_key_len = key_len_u32;
                 self.has_last = true;
             }
         }
@@ -658,6 +812,7 @@ impl SlotSorter {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.active.push(key, val, seq)?;
+        self.rows_pushed += 1;
 
         if self.active.approx_bytes() >= self.run_budget {
             self.spill_active()?;
@@ -685,8 +840,12 @@ impl SlotSorter {
             .ensure_run_dir()?
             .run_path(&format!("run_{run_id:06}.bin.zst"));
 
-        let spiller = self.spiller.get_or_insert_with(SpillerHandle::spawn);
+        if self.spiller.is_none() {
+            self.spiller = Some(SpillerHandle::spawn()?);
+        }
+        let spiller = self.spiller.as_mut().expect("spiller spawned");
         let recycled = if let Some((done_run, arena)) = spiller.wait_in_flight()? {
+            self.deduped_total = self.deduped_total.saturating_add(done_run.deduped);
             self.runs.push(done_run);
             arena
         } else {
@@ -703,53 +862,80 @@ impl SlotSorter {
     }
 
     /// Consumes all buffered and spilled records, invoking `emit(key, value)` in strictly
-    /// ascending unique key order (exact last-write-wins for duplicates), then immediately
-    /// deletes all temporary run files.
+    /// ascending unique key order (exact last-write-wins for duplicates), verifies exact
+    /// row-count accounting (`emitted + deduped == rows_pushed`), and deletes all temp run files.
     ///
     /// Returns the number of unique `(key, value)` pairs emitted.
-    pub(crate) fn drain_into<F>(mut self, mut emit: F) -> Result<u64, StateError>
+    pub(crate) fn drain_into<F>(self, emit: F) -> Result<u64, StateError>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<(), StateError>,
+    {
+        let (emitted, _deduped) = self.drain_into_counted(emit)?;
+        Ok(emitted)
+    }
+
+    /// Like [`Self::drain_into`], returning `(emitted, deduped)` after verifying
+    /// `emitted + deduped == rows_pushed`.
+    pub(crate) fn drain_into_counted<F>(mut self, mut emit: F) -> Result<(u64, u64), StateError>
     where
         F: FnMut(&[u8], &[u8]) -> Result<(), StateError>,
     {
         if let Some(mut spiller) = self.spiller.take() {
             let wait_res = spiller.wait_in_flight();
-            spiller.shutdown();
+            let join_res = spiller.shutdown_checked();
             if let Some((done_run, _recycled)) = wait_res? {
+                self.deduped_total = self.deduped_total.saturating_add(done_run.deduped);
                 self.runs.push(done_run);
             }
+            join_res?;
         }
 
         // Fast path: everything fit in RAM (zero temp disk I/O).
         if self.runs.is_empty() {
             if self.active.is_empty() {
-                return Ok(0);
+                if self.rows_pushed != 0 {
+                    return Err(StateError::Snapshot(format!(
+                        "SlotSorter row-count mismatch: pushed={} but active arena is empty",
+                        self.rows_pushed
+                    )));
+                }
+                return Ok((0, 0));
             }
-            let emitted = if self.is_strictly_ascending {
+            let (emitted, deduped) = if self.is_strictly_ascending {
                 let data = &self.active.data;
                 let mut count = 0u64;
                 for rec in &self.active.records {
                     emit(rec.key(data), rec.val(data))?;
                     count += 1;
                 }
-                count
+                (count, 0u64)
             } else {
                 parallel_sort_records(&mut self.active.records, &self.active.data);
                 let data = &self.active.data;
                 let mut prev_key: Option<&[u8]> = None;
                 let mut count = 0u64;
+                let mut dup = 0u64;
                 for rec in &self.active.records {
                     let key = rec.key(data);
                     if prev_key == Some(key) {
+                        dup += 1;
                         continue;
                     }
                     prev_key = Some(key);
                     emit(key, rec.val(data))?;
                     count += 1;
                 }
-                count
+                (count, dup)
             };
             self.active.clear();
-            return Ok(emitted);
+            let total_deduped = self.deduped_total.saturating_add(deduped);
+            if emitted.saturating_add(total_deduped) != self.rows_pushed {
+                return Err(StateError::Snapshot(format!(
+                    "SlotSorter in-RAM row-count accounting mismatch: pushed={} != emitted({emitted}) + deduped({total_deduped})",
+                    self.rows_pushed
+                )));
+            }
+            return Ok((emitted, total_deduped));
         }
 
         // External k-way merge path across spilled runs + optional in-RAM tail arena.
@@ -778,13 +964,15 @@ impl SlotSorter {
                     .ensure_run_dir()?
                     .run_path(&format!("merge_p{pass:02}_{super_idx:06}.bin.zst"));
                 super_idx += 1;
-                merge_disk_runs_to_file(&batch, &super_path)?;
+                let merge_deduped = merge_disk_runs_to_file(&batch, &super_path)?;
+                self.deduped_total = self.deduped_total.saturating_add(merge_deduped);
                 for consumed in batch {
                     let _ = fs::remove_file(&consumed.path);
                 }
                 next_runs.push(SpilledRun {
                     run_id: max_run_id,
                     path: super_path,
+                    deduped: 0,
                 });
             }
             self.runs = next_runs;
@@ -812,27 +1000,45 @@ impl SlotSorter {
             ));
         }
 
-        let emitted = kway_merge_sources(&mut sources, &mut emit)?;
+        let (emitted, merge_deduped) = kway_merge_sources(&mut sources, &mut emit)?;
+        let mem_tail_deduped: u64 = sources
+            .iter()
+            .map(|(_, s)| match s {
+                MergeSource::Mem(m) => m.deduped,
+                MergeSource::Disk(_) => 0,
+            })
+            .sum();
 
         // Drop open file readers before deleting the temporary run directory (Windows safety).
         drop(sources);
         self.runs.clear();
         self.active.clear();
         self.run_dir = None;
-        Ok(emitted)
+
+        let total_deduped = self
+            .deduped_total
+            .saturating_add(merge_deduped)
+            .saturating_add(mem_tail_deduped);
+        if emitted.saturating_add(total_deduped) != self.rows_pushed {
+            return Err(StateError::Snapshot(format!(
+                "SlotSorter external merge row-count accounting mismatch: pushed={} != emitted({emitted}) + deduped({total_deduped})",
+                self.rows_pushed
+            )));
+        }
+        Ok((emitted, total_deduped))
     }
 }
 
 impl Drop for SlotSorter {
     fn drop(&mut self) {
         if let Some(spiller) = self.spiller.take() {
-            spiller.shutdown();
+            spiller.shutdown_for_drop();
         }
         self.run_dir = None;
     }
 }
 
-fn merge_disk_runs_to_file(runs: &[SpilledRun], out_path: &Path) -> Result<(), StateError> {
+fn merge_disk_runs_to_file(runs: &[SpilledRun], out_path: &Path) -> Result<u64, StateError> {
     let mut sources: Vec<(usize, MergeSource<'_>)> = Vec::with_capacity(runs.len());
     for run in runs {
         sources.push((
@@ -854,7 +1060,7 @@ fn merge_disk_runs_to_file(runs: &[SpilledRun], out_path: &Path) -> Result<(), S
         ))
     })?;
 
-    kway_merge_sources(&mut sources, &mut |k, v| {
+    let (_emitted, deduped) = kway_merge_sources(&mut sources, &mut |k, v| {
         write_run_record(&mut enc, k, v).map_err(|e| {
             StateError::Snapshot(format!(
                 "write merged sort run '{}': {e}",
@@ -872,13 +1078,13 @@ fn merge_disk_runs_to_file(runs: &[SpilledRun], out_path: &Path) -> Result<(), S
     buf_w.flush().map_err(|e| {
         StateError::Snapshot(format!("flush merged run '{}': {e}", out_path.display()))
     })?;
-    Ok(())
+    Ok(deduped)
 }
 
 fn kway_merge_sources<F>(
     sources: &mut [(usize, MergeSource<'_>)],
     emit: &mut F,
-) -> Result<u64, StateError>
+) -> Result<(u64, u64), StateError>
 where
     F: FnMut(&[u8], &[u8]) -> Result<(), StateError>,
 {
@@ -899,6 +1105,7 @@ where
     let mut last_key: Vec<u8> = Vec::new();
     let mut has_last = false;
     let mut emitted = 0u64;
+    let mut deduped = 0u64;
 
     while let Some(mut entry) = heap.pop() {
         if !has_last || entry.key.as_slice() != last_key.as_slice() {
@@ -907,6 +1114,8 @@ where
             last_key.extend_from_slice(&entry.key);
             has_last = true;
             emitted += 1;
+        } else {
+            deduped += 1;
         }
         let (_, src) = &mut sources[entry.source_idx];
         if src.read_next(&mut entry.key, &mut entry.val)? {
@@ -914,7 +1123,7 @@ where
         }
     }
 
-    Ok(emitted)
+    Ok((emitted, deduped))
 }
 
 // ============================================================================
@@ -1234,6 +1443,7 @@ pub(crate) struct KvRadixBucketer {
     sort_memory_bytes: usize,
     temp_base: PathBuf,
     run_dir: Option<TempRunDir>,
+    rows_pushed: u64,
     // In-RAM staging (used until total exceeds `sort_memory_bytes`) OR per-subchunk staging when bucketed.
     data: Vec<u8>,
     chunks: Vec<KvChunkDesc>,
@@ -1262,6 +1472,7 @@ impl KvRadixBucketer {
             sort_memory_bytes: sort_memory_bytes.max(MIN_RUN_BUDGET_BYTES * 2),
             temp_base,
             run_dir: None,
+            rows_pushed: 0,
             data: Vec::new(),
             chunks: Vec::new(),
             buckets: None,
@@ -1277,15 +1488,22 @@ impl KvRadixBucketer {
     }
 
     #[inline]
-    pub(crate) fn begin_chunk(&mut self, tid: u32) {
+    pub(crate) fn begin_chunk(&mut self, tid: u32) -> Result<(), StateError> {
+        let rank = *self.tid_ranks.get(tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "kv begin_chunk: tid {tid} out of bounds (tid_ranks len={})",
+                self.tid_ranks.len()
+            ))
+        })?;
         self.cur_tid = tid;
-        self.cur_tid_rank = self.tid_ranks[tid as usize];
+        self.cur_tid_rank = rank;
         self.cur_data_off = self.data.len() as u64;
         self.cur_row_count = 0;
         self.cur_min_pk = u64::MAX;
         self.cur_max_pk = 0;
         self.cur_last_pk = 0;
         self.cur_is_asc = true;
+        Ok(())
     }
 
     #[inline]
@@ -1311,7 +1529,10 @@ impl KvRadixBucketer {
         self.data.extend_from_slice(&pk.to_le_bytes());
         self.data.extend_from_slice(&val_len.to_le_bytes());
         self.data.extend_from_slice(encoded_kv_val);
-        self.cur_row_count += 1;
+        self.cur_row_count = self.cur_row_count.checked_add(1).ok_or_else(|| {
+            StateError::Snapshot("kv chunk row_count exceeds u32::MAX".to_owned())
+        })?;
+        self.rows_pushed += 1;
 
         if self.buckets.is_some() {
             if self.cur_row_count as usize >= BUCKET_SUBCHUNK_MAX_ROWS
@@ -1452,12 +1673,19 @@ impl KvRadixBucketer {
         // Fast path: everything fit in RAM -> ZERO disk spill!
         let Some(files) = self.buckets.take() else {
             if self.chunks.is_empty() {
+                if self.rows_pushed != 0 {
+                    return Err(StateError::Snapshot(format!(
+                        "KvRadixBucketer row-count mismatch: pushed={} but chunks empty",
+                        self.rows_pushed
+                    )));
+                }
                 return Ok(());
             }
             let data = std::mem::take(&mut self.data);
             let chunks = std::mem::take(&mut self.chunks);
-            let prepared = prepare_kv_in_ram(data, chunks, None);
+            let prepared = prepare_kv_in_ram(data, chunks, None)?;
             let mut merged = 0u64;
+            let mut deduped = 0u64;
             emit_prepared_kv_bucket(
                 prepared,
                 table_id_map,
@@ -1465,8 +1693,15 @@ impl KvRadixBucketer {
                 &self.temp_base,
                 bulk,
                 &mut merged,
+                &mut deduped,
                 &mut on_row,
             )?;
+            if merged.saturating_add(deduped) != self.rows_pushed {
+                return Err(StateError::Snapshot(format!(
+                    "KvRadixBucketer in-RAM row-count accounting mismatch: pushed={} != emitted({merged}) + deduped({deduped})",
+                    self.rows_pushed
+                )));
+            }
             return Ok(());
         };
 
@@ -1484,7 +1719,9 @@ impl KvRadixBucketer {
 
         let tid_ranks = Arc::clone(&self.tid_ranks);
         let sort_mem = self.sort_memory_bytes;
-        let (tx, rx) = mpsc::sync_channel::<Result<PreparedKvBucket, StateError>>(1);
+        // Rendezvous channel (capacity 0): at most 1 bucket draining + 1 preparing in flight
+        // simultaneously (never 3 prepared buckets resident at once!).
+        let (tx, rx) = mpsc::sync_channel::<Result<PreparedKvBucket, StateError>>(0);
         let prep_handle = thread::Builder::new()
             .name("antelope-kv-prep".to_owned())
             .spawn(move || {
@@ -1502,8 +1739,9 @@ impl KvRadixBucketer {
             .map_err(|e| StateError::Snapshot(format!("spawn kv bucket prep thread: {e}")))?;
 
         let mut merged = 0u64;
+        let mut deduped = 0u64;
         let mut drain_err: Option<StateError> = None;
-        for item in rx {
+        for item in &rx {
             match item {
                 Ok(prepared) => {
                     if let Err(e) = emit_prepared_kv_bucket(
@@ -1513,6 +1751,7 @@ impl KvRadixBucketer {
                         &self.temp_base,
                         bulk,
                         &mut merged,
+                        &mut deduped,
                         &mut on_row,
                     ) {
                         drain_err = Some(e);
@@ -1525,11 +1764,24 @@ impl KvRadixBucketer {
                 }
             }
         }
-        // Drop `rx` implicitly by end of loop; join worker BEFORE `self.run_dir` drops (Windows safety).
-        let _ = prep_handle.join();
+        // Drop `rx` explicitly so worker unblocks if we broke out early, then join BEFORE
+        // `self.run_dir` drops (Windows safety) and propagate any worker panic!
+        drop(rx);
+        let join_res = prep_handle.join();
         self.run_dir = None;
         if let Some(e) = drain_err {
             return Err(e);
+        }
+        if join_res.is_err() {
+            return Err(StateError::Snapshot(
+                "kv bucket prep worker thread panicked".to_owned(),
+            ));
+        }
+        if merged.saturating_add(deduped) != self.rows_pushed {
+            return Err(StateError::Snapshot(format!(
+                "KvRadixBucketer row-count accounting mismatch: pushed={} != emitted({merged}) + deduped({deduped})",
+                self.rows_pushed
+            )));
         }
         Ok(())
     }
@@ -1555,18 +1807,20 @@ fn write_kv_chunk_to_bucket(
         files.writers[b] = Some(ZstdBucketWriter::create(path)?);
     }
     let w = files.writers[b].as_mut().expect("bucket writer created");
-    // 29-byte header: tid:4 | row_count:4 | payload_len:4 | is_asc:1 | min_pk:8 | max_pk:8
-    let mut hdr = [0u8; 29];
+    let payload_len = u64::try_from(payload.len())
+        .map_err(|_| StateError::Snapshot("kv bucket chunk payload exceeds u64::MAX".to_owned()))?;
+    // 33-byte header: tid:4 | row_count:4 | payload_len:8 | is_asc:1 | min_pk:8 | max_pk:8
+    let mut hdr = [0u8; 33];
     hdr[0..4].copy_from_slice(&tid.to_le_bytes());
     hdr[4..8].copy_from_slice(&row_count.to_le_bytes());
-    hdr[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    hdr[12] = u8::from(is_asc);
-    hdr[13..21].copy_from_slice(&min_pk.to_le_bytes());
-    hdr[21..29].copy_from_slice(&max_pk.to_le_bytes());
+    hdr[8..16].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[16] = u8::from(is_asc);
+    hdr[17..25].copy_from_slice(&min_pk.to_le_bytes());
+    hdr[25..33].copy_from_slice(&max_pk.to_le_bytes());
     w.write_all(&hdr)?;
     w.write_all(payload)?;
     files.bucket_bytes[b] = files.bucket_bytes[b]
-        .saturating_add(payload.len() as u64)
+        .saturating_add(payload_len)
         .saturating_add(u64::from(row_count) * 40);
     Ok(())
 }
@@ -1578,17 +1832,36 @@ fn load_and_prepare_kv_bucket(
     let mut reader = open_zstd_bucket_reader(&path)?;
     let mut data: Vec<u8> = Vec::new();
     let mut chunks: Vec<KvChunkDesc> = Vec::new();
-    let mut hdr = [0u8; 29];
+    let mut hdr = [0u8; 33];
 
     while read_exact_or_eof(&mut reader, &mut hdr, &path)? {
         let tid = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
         let row_count = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
-        let payload_len = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
-        let is_strictly_asc = hdr[12] != 0;
-        let min_pk = u64::from_le_bytes(hdr[13..21].try_into().expect("8 bytes"));
-        let max_pk = u64::from_le_bytes(hdr[21..29].try_into().expect("8 bytes"));
+        let payload_len_u64 = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+        let payload_len = usize::try_from(payload_len_u64).map_err(|_| {
+            StateError::Snapshot(format!(
+                "kv bucket '{}' payload_len {payload_len_u64} overflows usize",
+                path.display()
+            ))
+        })?;
+        let is_strictly_asc = hdr[16] != 0;
+        let min_pk = u64::from_le_bytes(hdr[17..25].try_into().expect("8 bytes"));
+        let max_pk = u64::from_le_bytes(hdr[25..33].try_into().expect("8 bytes"));
+        let tid_rank = *tid_ranks.get(tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt kv bucket '{}': tid {tid} out of bounds (len={})",
+                path.display(),
+                tid_ranks.len()
+            ))
+        })?;
         let data_off = data.len() as u64;
-        data.resize(data.len() + payload_len, 0);
+        let new_len = data.len().checked_add(payload_len).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "kv bucket '{}' buffer size overflow",
+                path.display()
+            ))
+        })?;
+        data.resize(new_len, 0);
         reader
             .read_exact(&mut data[data_off as usize..])
             .map_err(|e| {
@@ -1596,7 +1869,7 @@ fn load_and_prepare_kv_bucket(
             })?;
         chunks.push(KvChunkDesc {
             tid,
-            tid_rank: tid_ranks[tid as usize],
+            tid_rank,
             data_off,
             row_count,
             min_pk,
@@ -1605,14 +1878,14 @@ fn load_and_prepare_kv_bucket(
         });
     }
     drop(reader);
-    Ok(prepare_kv_in_ram(data, chunks, Some(path)))
+    prepare_kv_in_ram(data, chunks, Some(path))
 }
 
 fn prepare_kv_in_ram(
     data: Vec<u8>,
     mut chunks: Vec<KvChunkDesc>,
     path: Option<PathBuf>,
-) -> PreparedKvBucket {
+) -> Result<PreparedKvBucket, StateError> {
     // Chunk-order fast path: if every chunk has strictly ascending `pk`s AND sorting chunk
     // descriptors by `(tid_rank, min_pk)` yields strictly non-overlapping `pk` ranges within
     // every `tid_rank`, ZERO row-level sorting is needed!
@@ -1628,11 +1901,11 @@ fn prepare_kv_in_ram(
             .windows(2)
             .all(|w| w[0].tid_rank < w[1].tid_rank || w[0].max_pk < w[1].min_pk);
         if non_overlapping {
-            return PreparedKvBucket::ChunkOrdered {
+            return Ok(PreparedKvBucket::ChunkOrdered {
                 data,
                 chunks: sorted_chunks,
                 path,
-            };
+            });
         }
     }
 
@@ -1642,21 +1915,33 @@ fn prepare_kv_in_ram(
     let mut rows: Vec<KvRowRef> = Vec::with_capacity(total_rows);
     let mut seq = 0u64;
     for c in chunks.drain(..) {
-        let mut off = c.data_off as usize;
+        let mut off = usize::try_from(c.data_off)
+            .map_err(|_| StateError::Snapshot("kv chunk offset overflow".to_owned()))?;
         for _ in 0..c.row_count {
-            let pk = u64::from_le_bytes(data[off..off + 8].try_into().expect("8 bytes"));
-            let val_len = u32::from_le_bytes(data[off + 8..off + 12].try_into().expect("4 bytes"));
-            let val_off = (off + 12) as u64;
+            let hdr_slice = data.get(off..off + 12).ok_or_else(|| {
+                StateError::Snapshot("corrupt kv bucket: truncated row header".to_owned())
+            })?;
+            let pk = u64::from_le_bytes(hdr_slice[0..8].try_into().expect("8 bytes"));
+            let val_len = u32::from_le_bytes(hdr_slice[8..12].try_into().expect("4 bytes"));
+            let val_start = off + 12;
+            let val_end = val_start.checked_add(val_len as usize).ok_or_else(|| {
+                StateError::Snapshot("corrupt kv bucket: row value length overflow".to_owned())
+            })?;
+            if val_end > data.len() {
+                return Err(StateError::Snapshot(
+                    "corrupt kv bucket: truncated row value payload".to_owned(),
+                ));
+            }
             rows.push(KvRowRef {
                 tid_rank: c.tid_rank,
                 tid: c.tid,
                 pk,
-                val_off,
+                val_off: val_start as u64,
                 val_len,
                 seq,
             });
             seq += 1;
-            off += 12 + val_len as usize;
+            off = val_end;
         }
     }
     parallel_sort_by(&mut rows, |a, b| {
@@ -1665,9 +1950,10 @@ fn prepare_kv_in_ram(
             .then_with(|| a.pk.cmp(&b.pk))
             .then_with(|| b.seq.cmp(&a.seq))
     });
-    PreparedKvBucket::RowSorted { data, rows, path }
+    Ok(PreparedKvBucket::RowSorted { data, rows, path })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_prepared_kv_bucket<F>(
     prepared: PreparedKvBucket,
     table_id_map: &[(u64, u64, u64)],
@@ -1675,6 +1961,7 @@ fn emit_prepared_kv_bucket<F>(
     temp_base: &Path,
     bulk: &mut dyn BulkLoadWriter,
     merged: &mut u64,
+    deduped: &mut u64,
     on_row: &mut F,
 ) -> Result<(), StateError>
 where
@@ -1684,18 +1971,28 @@ where
         PreparedKvBucket::ChunkOrdered { data, chunks, path } => {
             let mut key = [0u8; 32];
             for c in chunks {
-                let (code, scope, table) = table_id_map[c.tid as usize];
+                let &(code, scope, table) = table_id_map.get(c.tid as usize).ok_or_else(|| {
+                    StateError::Snapshot(format!("corrupt kv bucket: tid {} out of bounds", c.tid))
+                })?;
                 key[..24].copy_from_slice(&encode_table_key(code, scope, table));
-                let mut off = c.data_off as usize;
+                let mut off = usize::try_from(c.data_off)
+                    .map_err(|_| StateError::Snapshot("kv chunk offset overflow".to_owned()))?;
                 for _ in 0..c.row_count {
-                    let pk = u64::from_le_bytes(data[off..off + 8].try_into().expect("8 bytes"));
+                    let hdr_slice = data.get(off..off + 12).ok_or_else(|| {
+                        StateError::Snapshot("corrupt kv bucket: truncated row header".to_owned())
+                    })?;
+                    let pk = u64::from_le_bytes(hdr_slice[0..8].try_into().expect("8 bytes"));
                     let val_len =
-                        u32::from_le_bytes(data[off + 8..off + 12].try_into().expect("4 bytes"))
-                            as usize;
+                        u32::from_le_bytes(hdr_slice[8..12].try_into().expect("4 bytes")) as usize;
                     let val_start = off + 12;
-                    let val_end = val_start + val_len;
+                    let val_end = val_start.checked_add(val_len).ok_or_else(|| {
+                        StateError::Snapshot("corrupt kv bucket: value len overflow".to_owned())
+                    })?;
+                    let val_slice = data.get(val_start..val_end).ok_or_else(|| {
+                        StateError::Snapshot("corrupt kv bucket: truncated row value".to_owned())
+                    })?;
                     key[24..32].copy_from_slice(&pk.to_be_bytes());
-                    bulk.append_sorted(StorageSlot::KeyValue, &key, &data[val_start..val_end])?;
+                    bulk.append_sorted(StorageSlot::KeyValue, &key, val_slice)?;
                     off = val_end;
                     *merged += 1;
                     if (*merged & PROGRESS_BATCH_MASK) == 0 {
@@ -1714,18 +2011,28 @@ where
             let mut key = [0u8; 32];
             for r in rows {
                 if prev == Some((r.tid_rank, r.pk)) {
+                    *deduped += 1;
                     continue;
                 }
                 prev = Some((r.tid_rank, r.pk));
                 if r.tid != cur_tid {
-                    let (code, scope, table) = table_id_map[r.tid as usize];
+                    let &(code, scope, table) =
+                        table_id_map.get(r.tid as usize).ok_or_else(|| {
+                            StateError::Snapshot(format!(
+                                "corrupt kv row: tid {} out of bounds",
+                                r.tid
+                            ))
+                        })?;
                     key[..24].copy_from_slice(&encode_table_key(code, scope, table));
                     cur_tid = r.tid;
                 }
                 key[24..32].copy_from_slice(&r.pk.to_be_bytes());
                 let start = r.val_off as usize;
                 let end = start + r.val_len as usize;
-                bulk.append_sorted(StorageSlot::KeyValue, &key, &data[start..end])?;
+                let val_slice = data.get(start..end).ok_or_else(|| {
+                    StateError::Snapshot("corrupt kv row: value slice out of bounds".to_owned())
+                })?;
+                bulk.append_sorted(StorageSlot::KeyValue, &key, val_slice)?;
                 *merged += 1;
                 if (*merged & PROGRESS_BATCH_MASK) == 0 {
                     on_row(*merged);
@@ -1741,15 +2048,25 @@ where
             // so peak RAM stays strictly <= `sort_memory_bytes` even if 1 single `tid` owns 100%!
             let mut sorter = SlotSorter::new(sort_memory_bytes, temp_base.to_path_buf());
             let mut reader = open_zstd_bucket_reader(&path)?;
-            let mut hdr = [0u8; 29];
+            let mut hdr = [0u8; 33];
             let mut payload: Vec<u8> = Vec::new();
             let mut key = [0u8; 32];
             while read_exact_or_eof(&mut reader, &mut hdr, &path)? {
                 let tid = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
                 let row_count = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
-                let payload_len =
-                    u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
-                let (code, scope, table) = table_id_map[tid as usize];
+                let payload_len_u64 = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+                let payload_len = usize::try_from(payload_len_u64).map_err(|_| {
+                    StateError::Snapshot(format!(
+                        "skewed kv bucket '{}' payload_len {payload_len_u64} overflows usize",
+                        path.display()
+                    ))
+                })?;
+                let &(code, scope, table) = table_id_map.get(tid as usize).ok_or_else(|| {
+                    StateError::Snapshot(format!(
+                        "corrupt skewed kv bucket '{}': tid {tid} out of bounds",
+                        path.display()
+                    ))
+                })?;
                 key[..24].copy_from_slice(&encode_table_key(code, scope, table));
                 payload.resize(payload_len, 0);
                 reader.read_exact(&mut payload).map_err(|e| {
@@ -1757,20 +2074,36 @@ where
                 })?;
                 let mut off = 0usize;
                 for _ in 0..row_count {
-                    let pk = u64::from_le_bytes(payload[off..off + 8].try_into().expect("8 bytes"));
+                    let hdr_slice = payload.get(off..off + 12).ok_or_else(|| {
+                        StateError::Snapshot(format!(
+                            "corrupt skewed kv bucket '{}': truncated row header",
+                            path.display()
+                        ))
+                    })?;
+                    let pk = u64::from_le_bytes(hdr_slice[0..8].try_into().expect("8 bytes"));
                     let val_len =
-                        u32::from_le_bytes(payload[off + 8..off + 12].try_into().expect("4 bytes"))
-                            as usize;
+                        u32::from_le_bytes(hdr_slice[8..12].try_into().expect("4 bytes")) as usize;
                     let val_start = off + 12;
-                    let val_end = val_start + val_len;
+                    let val_end = val_start.checked_add(val_len).ok_or_else(|| {
+                        StateError::Snapshot(format!(
+                            "corrupt skewed kv bucket '{}': value len overflow",
+                            path.display()
+                        ))
+                    })?;
+                    let val_slice = payload.get(val_start..val_end).ok_or_else(|| {
+                        StateError::Snapshot(format!(
+                            "corrupt skewed kv bucket '{}': truncated row value",
+                            path.display()
+                        ))
+                    })?;
                     key[24..32].copy_from_slice(&pk.to_be_bytes());
-                    sorter.push(&key, &payload[val_start..val_end])?;
+                    sorter.push(&key, val_slice)?;
                     off = val_end;
                 }
             }
             drop(reader);
             let _ = fs::remove_file(&path);
-            sorter.drain_into(|k, v| {
+            let (_emitted, sub_deduped) = sorter.drain_into_counted(|k, v| {
                 bulk.append_sorted(StorageSlot::KeyValue, k, v)?;
                 *merged += 1;
                 if (*merged & PROGRESS_BATCH_MASK) == 0 {
@@ -1778,6 +2111,7 @@ where
                 }
                 Ok(())
             })?;
+            *deduped = deduped.saturating_add(sub_deduped);
             Ok(())
         }
     }
@@ -2643,6 +2977,16 @@ struct IdxBucketFiles {
 /// in-RAM secondary sort, and shatters extreme single-`tid` skew (like Vaulta's two 166M-row
 /// `index256_object` tables!) by streaming primary rows straight to `MDBX_APPEND` while
 /// sub-bucketing secondary keys into 64 top-byte radix sub-buckets!
+/// Tracks exact primary & secondary row-count accounting across `IndexBucketer` drains so any
+/// dropped row, truncated spill file, or worker panic fails closed before committing a snapshot.
+#[derive(Default)]
+struct IdxRowAccounting {
+    pri_emitted: u64,
+    pri_deduped: u64,
+    sec_emitted: u64,
+    sec_deduped: u64,
+}
+
 pub(crate) struct IndexBucketer<E: CompactIndexEntry> {
     tid_ranks: Arc<Vec<u32>>,
     num_ranks: u32,
@@ -2650,6 +2994,7 @@ pub(crate) struct IndexBucketer<E: CompactIndexEntry> {
     max_in_ram_rows: usize,
     temp_base: PathBuf,
     run_dir: Option<TempRunDir>,
+    rows_pushed: u64,
     entries: Vec<E>,
     chunks: Vec<IdxChunkDesc>,
     buckets: Option<IdxBucketFiles>,
@@ -2682,6 +3027,7 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
             max_in_ram_rows,
             temp_base,
             run_dir: None,
+            rows_pushed: 0,
             entries: Vec::new(),
             chunks: Vec::new(),
             buckets: None,
@@ -2697,15 +3043,22 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
     }
 
     #[inline]
-    pub(crate) fn begin_chunk(&mut self, tid: u32) {
+    pub(crate) fn begin_chunk(&mut self, tid: u32) -> Result<(), StateError> {
+        let rank = *self.tid_ranks.get(tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "index begin_chunk: tid {tid} out of bounds (tid_ranks len={})",
+                self.tid_ranks.len()
+            ))
+        })?;
         self.cur_tid = tid;
-        self.cur_tid_rank = self.tid_ranks[tid as usize];
+        self.cur_tid_rank = rank;
         self.cur_start_idx = self.entries.len();
         self.cur_row_count = 0;
         self.cur_min_pk = u64::MAX;
         self.cur_max_pk = 0;
         self.cur_last_pk = 0;
         self.cur_is_asc = true;
+        Ok(())
     }
 
     #[inline]
@@ -2729,6 +3082,7 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
         }
         self.entries.push(entry);
         self.cur_row_count += 1;
+        self.rows_pushed += 1;
 
         if self.buckets.is_some() {
             if self.cur_row_count >= BUCKET_SUBCHUNK_MAX_ROWS {
@@ -2853,22 +3207,29 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
         self.end_chunk()?;
 
         // Fast path: entire index section fit in RAM -> ZERO disk spill!
+        let mut acct = IdxRowAccounting::default();
         let Some(files) = self.buckets.take() else {
             if self.entries.is_empty() {
+                if self.rows_pushed != 0 {
+                    return Err(StateError::Snapshot(format!(
+                        "IndexBucketer row-count mismatch: pushed={} but entries empty",
+                        self.rows_pushed
+                    )));
+                }
                 return Ok(());
             }
             let entries = std::mem::take(&mut self.entries);
             let chunks = std::mem::take(&mut self.chunks);
-            let prepared = prepare_idx_in_ram(entries, chunks, &self.tid_ranks, None);
-            let mut merged = 0u64;
+            let prepared = prepare_idx_in_ram(entries, chunks, &self.tid_ranks, None)?;
             emit_prepared_idx_in_ram(
                 prepared,
                 table_id_map,
                 &self.tid_ranks,
                 bulk,
-                &mut merged,
+                &mut acct,
                 &mut on_row,
             )?;
+            verify_idx_accounting(self.rows_pushed, &acct)?;
             return Ok(());
         };
 
@@ -2891,7 +3252,8 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
 
         let tid_ranks = Arc::clone(&self.tid_ranks);
         let max_in_ram_rows = self.max_in_ram_rows;
-        let (tx, rx) = mpsc::sync_channel::<Result<PreparedIdxBucket<E>, StateError>>(1);
+        // Rendezvous channel (capacity 0): at most 1 bucket draining + 1 preparing in flight!
+        let (tx, rx) = mpsc::sync_channel::<Result<PreparedIdxBucket<E>, StateError>>(0);
         let prep_handle = thread::Builder::new()
             .name("antelope-idx-prep".to_owned())
             .spawn(move || {
@@ -2908,9 +3270,8 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
             })
             .map_err(|e| StateError::Snapshot(format!("spawn index bucket prep thread: {e}")))?;
 
-        let mut merged = 0u64;
         let mut drain_err: Option<StateError> = None;
-        for item in rx {
+        for item in &rx {
             match item {
                 Ok(PreparedIdxBucket::InRam {
                     entries,
@@ -2926,7 +3287,7 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
                         table_id_map,
                         &self.tid_ranks,
                         bulk,
-                        &mut merged,
+                        &mut acct,
                         &mut on_row,
                     );
                     if let Err(e) = res {
@@ -2944,7 +3305,7 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
                         self.max_in_ram_rows,
                         &self.temp_base,
                         bulk,
-                        &mut merged,
+                        &mut acct,
                         &mut on_row,
                     );
                     if let Err(e) = res {
@@ -2958,13 +3319,38 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
                 }
             }
         }
-        let _ = prep_handle.join();
+        drop(rx);
+        let join_res = prep_handle.join();
         self.run_dir = None;
         if let Some(e) = drain_err {
             return Err(e);
         }
+        if join_res.is_err() {
+            return Err(StateError::Snapshot(
+                "index bucket prep worker thread panicked".to_owned(),
+            ));
+        }
+        verify_idx_accounting(self.rows_pushed, &acct)?;
         Ok(())
     }
+}
+
+fn verify_idx_accounting(rows_pushed: u64, acct: &IdxRowAccounting) -> Result<(), StateError> {
+    let pri_total = acct.pri_emitted.saturating_add(acct.pri_deduped);
+    if pri_total != rows_pushed {
+        return Err(StateError::Snapshot(format!(
+            "IndexBucketer primary row-count accounting mismatch: pushed={rows_pushed} != emitted({}) + deduped({})",
+            acct.pri_emitted, acct.pri_deduped
+        )));
+    }
+    let sec_total = acct.sec_emitted.saturating_add(acct.sec_deduped);
+    if sec_total != rows_pushed {
+        return Err(StateError::Snapshot(format!(
+            "IndexBucketer secondary row-count accounting mismatch: pushed={rows_pushed} != emitted({}) + deduped({})",
+            acct.sec_emitted, acct.sec_deduped
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3004,14 +3390,21 @@ fn write_idx_chunk_raw<E: CompactIndexEntry>(
     entries: &[E],
     wire_buf: &mut Vec<u8>,
 ) -> Result<(), StateError> {
+    let row_count = u32::try_from(entries.len()).map_err(|_| {
+        StateError::Snapshot("idx bucket chunk row_count exceeds u32::MAX".to_owned())
+    })?;
+    let wire_len = entries
+        .len()
+        .checked_mul(E::WIRE_BYTES)
+        .ok_or_else(|| StateError::Snapshot("idx bucket chunk byte length overflow".to_owned()))?;
     // 25-byte header: tid:4 | row_count:4 | is_asc:1 | min_pk:8 | max_pk:8
     let mut hdr = [0u8; 25];
     hdr[0..4].copy_from_slice(&tid.to_le_bytes());
-    hdr[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    hdr[4..8].copy_from_slice(&row_count.to_le_bytes());
     hdr[8] = u8::from(is_asc);
     hdr[9..17].copy_from_slice(&min_pk.to_le_bytes());
     hdr[17..25].copy_from_slice(&max_pk.to_le_bytes());
-    wire_buf.resize(entries.len() * E::WIRE_BYTES, 0);
+    wire_buf.resize(wire_len, 0);
     for (i, e) in entries.iter().enumerate() {
         let off = i * E::WIRE_BYTES;
         e.write_wire(&mut wire_buf[off..off + E::WIRE_BYTES]);
@@ -3037,8 +3430,21 @@ fn load_and_prepare_idx_bucket<E: CompactIndexEntry>(
         let is_strictly_asc = hdr[8] != 0;
         let min_pk = u64::from_le_bytes(hdr[9..17].try_into().expect("8 bytes"));
         let max_pk = u64::from_le_bytes(hdr[17..25].try_into().expect("8 bytes"));
+        let tid_rank = *tid_ranks.get(tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt idx bucket '{}': tid {tid} out of bounds (len={})",
+                path.display(),
+                tid_ranks.len()
+            ))
+        })?;
+        let raw_len = row_count.checked_mul(E::WIRE_BYTES).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt idx bucket '{}': row_count {row_count} byte length overflow",
+                path.display()
+            ))
+        })?;
         let start_idx = entries.len();
-        raw_buf.resize(row_count * E::WIRE_BYTES, 0);
+        raw_buf.resize(raw_len, 0);
         reader.read_exact(&mut raw_buf).map_err(|e| {
             StateError::Snapshot(format!("read idx bucket '{}': {e}", path.display()))
         })?;
@@ -3048,7 +3454,7 @@ fn load_and_prepare_idx_bucket<E: CompactIndexEntry>(
             entries.push(E::read_wire(tid, &raw_buf[off..off + E::WIRE_BYTES]));
         }
         chunks.push(IdxChunkDesc {
-            tid_rank: tid_ranks[tid as usize],
+            tid_rank,
             start_idx,
             row_count,
             min_pk,
@@ -3057,7 +3463,7 @@ fn load_and_prepare_idx_bucket<E: CompactIndexEntry>(
         });
     }
     drop(reader);
-    Ok(prepare_idx_in_ram(entries, chunks, tid_ranks, Some(path)))
+    prepare_idx_in_ram(entries, chunks, tid_ranks, Some(path))
 }
 
 fn prepare_idx_in_ram<E: CompactIndexEntry>(
@@ -3065,7 +3471,7 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
     chunks: Vec<IdxChunkDesc>,
     tid_ranks: &[u32],
     path: Option<PathBuf>,
-) -> PreparedIdxBucket<E> {
+) -> Result<PreparedIdxBucket<E>, StateError> {
     // Primary plan: zero-row-sort chunk fast path when all chunks are strictly ascending & disjoint.
     // Secondary sorting is intentionally deferred to `emit_prepared_idx_in_ram` AFTER Primary is
     // emitted, where each `tid_rank` group is sorted in-place (small) or via L3-resident 256-way
@@ -3085,7 +3491,10 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
         if non_overlapping {
             PrimaryPlan::Chunks(sorted_chunks)
         } else {
-            let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+            let n = u32::try_from(entries.len()).map_err(|_| {
+                StateError::Snapshot("idx in-RAM entry count exceeds u32::MAX".to_owned())
+            })?;
+            let mut order: Vec<u32> = (0..n).collect();
             parallel_sort_by(&mut order, |&ia, &ib| {
                 let a = &entries[ia as usize];
                 let b = &entries[ib as usize];
@@ -3100,7 +3509,10 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
             }
         }
     } else {
-        let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+        let n = u32::try_from(entries.len()).map_err(|_| {
+            StateError::Snapshot("idx in-RAM entry count exceeds u32::MAX".to_owned())
+        })?;
+        let mut order: Vec<u32> = (0..n).collect();
         parallel_sort_by(&mut order, |&ia, &ib| {
             let a = &entries[ia as usize];
             let b = &entries[ib as usize];
@@ -3112,11 +3524,11 @@ fn prepare_idx_in_ram<E: CompactIndexEntry>(
         PrimaryPlan::Indices { order, chunks }
     };
 
-    PreparedIdxBucket::InRam {
+    Ok(PreparedIdxBucket::InRam {
         entries,
         primary,
         path,
-    }
+    })
 }
 
 fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
@@ -3124,7 +3536,7 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
     table_id_map: &[(u64, u64, u64)],
     tid_ranks: &[u32],
     bulk: &mut dyn BulkLoadWriter,
-    merged: &mut u64,
+    acct: &mut IdxRowAccounting,
     on_row: &mut F,
 ) -> Result<(), StateError> {
     let PreparedIdxBucket::InRam {
@@ -3144,14 +3556,26 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
                 if c.row_count == 0 {
                     continue;
                 }
-                let slice = &entries[c.start_idx..c.start_idx + c.row_count];
-                let (code, scope, table) = table_id_map[slice[0].tid() as usize];
+                let end = c
+                    .start_idx
+                    .checked_add(c.row_count)
+                    .ok_or_else(|| StateError::Snapshot("idx chunk range overflow".to_owned()))?;
+                let slice = entries.get(c.start_idx..end).ok_or_else(|| {
+                    StateError::Snapshot("idx chunk slice out of bounds".to_owned())
+                })?;
+                let &(code, scope, table) =
+                    table_id_map.get(slice[0].tid() as usize).ok_or_else(|| {
+                        StateError::Snapshot(format!(
+                            "idx chunk tid {} out of bounds",
+                            slice[0].tid()
+                        ))
+                    })?;
                 let prefix = encode_table_key(code, scope, table);
                 for e in slice {
                     e.emit_primary_with_prefix(&prefix, bulk)?;
-                    *merged += 1;
-                    if (*merged & PROGRESS_BATCH_MASK) == 0 {
-                        on_row(*merged);
+                    acct.pri_emitted += 1;
+                    if (acct.pri_emitted & PROGRESS_BATCH_MASK) == 0 {
+                        on_row(acct.pri_emitted);
                     }
                 }
             }
@@ -3163,21 +3587,27 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
             let mut prefix = [0u8; 24];
             for idx in order {
                 let e = &entries[idx as usize];
-                let r = tid_ranks[e.tid() as usize];
+                let r = *tid_ranks.get(e.tid() as usize).ok_or_else(|| {
+                    StateError::Snapshot(format!("idx entry tid {} out of bounds", e.tid()))
+                })?;
                 if prev == Some((r, e.pk())) {
+                    acct.pri_deduped += 1;
                     continue;
                 }
                 prev = Some((r, e.pk()));
                 let tid = e.tid();
                 if tid != cur_tid {
-                    let (code, scope, table) = table_id_map[tid as usize];
+                    let &(code, scope, table) =
+                        table_id_map.get(tid as usize).ok_or_else(|| {
+                            StateError::Snapshot(format!("idx entry tid {tid} out of bounds"))
+                        })?;
                     prefix = encode_table_key(code, scope, table);
                     cur_tid = tid;
                 }
                 e.emit_primary_with_prefix(&prefix, bulk)?;
-                *merged += 1;
-                if (*merged & PROGRESS_BATCH_MASK) == 0 {
-                    on_row(*merged);
+                acct.pri_emitted += 1;
+                if (acct.pri_emitted & PROGRESS_BATCH_MASK) == 0 {
+                    on_row(acct.pri_emitted);
                 }
             }
             chunks
@@ -3194,7 +3624,6 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
             .then_with(|| a.start_idx.cmp(&b.start_idx))
     });
 
-    let mut sec_emitted = 0u64;
     let mut g_start = 0usize;
     while g_start < chunks.len() {
         let rank = chunks[g_start].tid_rank;
@@ -3210,8 +3639,13 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
         if group_rows == 0 {
             continue;
         }
-        let first_tid = entries[group[0].start_idx].tid();
-        let (code, scope, table) = table_id_map[first_tid as usize];
+        let first_tid = entries
+            .get(group[0].start_idx)
+            .ok_or_else(|| StateError::Snapshot("idx group start_idx out of bounds".to_owned()))?
+            .tid();
+        let &(code, scope, table) = table_id_map.get(first_tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!("idx group tid {first_tid} out of bounds"))
+        })?;
         let prefix = encode_table_key(code, scope, table);
 
         if group_rows < IDX_RADIX_SORT_MIN_ROWS {
@@ -3234,12 +3668,13 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
                         && slice[i].pk() == slice[i + 1].pk()
                         && slice[i].eq_secondary(&slice[i + 1])
                     {
+                        acct.sec_deduped += 1;
                         continue;
                     }
                     slice[i].emit_secondary_with_prefix(&prefix, bulk)?;
-                    sec_emitted += 1;
-                    if (sec_emitted & PROGRESS_BATCH_MASK) == 0 {
-                        on_row(*merged);
+                    acct.sec_emitted += 1;
+                    if (acct.sec_emitted & PROGRESS_BATCH_MASK) == 0 {
+                        on_row(acct.pri_emitted);
                     }
                 }
             } else {
@@ -3255,14 +3690,7 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
                 } else {
                     items.sort_unstable_by(E::cmp_sec_item);
                 }
-                emit_sorted_sec_items::<E, _>(
-                    &items,
-                    &prefix,
-                    bulk,
-                    *merged,
-                    &mut sec_emitted,
-                    on_row,
-                )?;
+                emit_sorted_sec_items::<E, _>(&items, &prefix, bulk, acct, on_row)?;
             }
         } else {
             // Large table (>= 65,536 rows, e.g. Vaulta's two 166M-row `index256_object` tables!):
@@ -3270,14 +3698,7 @@ fn emit_prepared_idx_in_ram<E: CompactIndexEntry, F: FnMut(u64)>(
             // L3-resident!), sort all 256 buckets in parallel across CPU cores, and stream
             // buckets `0..256` sequentially straight into `MDBX_APPEND`!
             emit_large_tid_secondary_radix::<E, _>(
-                &entries,
-                group,
-                group_rows,
-                &prefix,
-                bulk,
-                *merged,
-                &mut sec_emitted,
-                on_row,
+                &entries, group, group_rows, &prefix, bulk, acct, on_row,
             )?;
         }
     }
@@ -3293,19 +3714,19 @@ fn emit_sorted_sec_items<E: CompactIndexEntry, F: FnMut(u64)>(
     items: &[E::SecItem],
     prefix: &[u8; 24],
     bulk: &mut dyn BulkLoadWriter,
-    merged: u64,
-    sec_emitted: &mut u64,
+    acct: &mut IdxRowAccounting,
     on_row: &mut F,
 ) -> Result<(), StateError> {
     let len = items.len();
     for i in 0..len {
         if i + 1 < len && E::eq_sec_item_key(&items[i], &items[i + 1]) {
+            acct.sec_deduped += 1;
             continue;
         }
         E::emit_sec_item_with_prefix(&items[i], prefix, bulk)?;
-        *sec_emitted += 1;
-        if (*sec_emitted & PROGRESS_BATCH_MASK) == 0 {
-            on_row(merged);
+        acct.sec_emitted += 1;
+        if (acct.sec_emitted & PROGRESS_BATCH_MASK) == 0 {
+            on_row(acct.pri_emitted);
         }
     }
     Ok(())
@@ -3318,8 +3739,7 @@ fn emit_large_tid_secondary_radix<E: CompactIndexEntry, F: FnMut(u64)>(
     group_rows: usize,
     prefix: &[u8; 24],
     bulk: &mut dyn BulkLoadWriter,
-    merged: u64,
-    sec_emitted: &mut u64,
+    acct: &mut IdxRowAccounting,
     on_row: &mut F,
 ) -> Result<(), StateError> {
     let num_threads = thread::available_parallelism()
@@ -3333,7 +3753,7 @@ fn emit_large_tid_secondary_radix<E: CompactIndexEntry, F: FnMut(u64)>(
         if group.len() == 1 {
             let slice = &entries[group[0].start_idx..group[0].start_idx + group[0].row_count];
             let chunk_size = slice.len().div_ceil(num_threads).max(1);
-            let partials: Vec<[usize; 256]> = thread::scope(|s| {
+            let partials: Result<Vec<[usize; 256]>, StateError> = thread::scope(|s| {
                 let handles: Vec<_> = slice
                     .chunks(chunk_size)
                     .map(|sub| {
@@ -3348,17 +3768,21 @@ fn emit_large_tid_secondary_radix<E: CompactIndexEntry, F: FnMut(u64)>(
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("radix count worker panicked"))
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            StateError::Snapshot("radix count worker thread panicked".to_owned())
+                        })
+                    })
                     .collect()
             });
-            for local in partials {
+            for local in partials? {
                 for b in 0..256 {
                     counts[b] += local[b];
                 }
             }
         } else {
             let chunk_step = group.len().div_ceil(num_threads).max(1);
-            let partials: Vec<[usize; 256]> = thread::scope(|s| {
+            let partials: Result<Vec<[usize; 256]>, StateError> = thread::scope(|s| {
                 let handles: Vec<_> = group
                     .chunks(chunk_step)
                     .map(|sub_chunks| {
@@ -3375,10 +3799,14 @@ fn emit_large_tid_secondary_radix<E: CompactIndexEntry, F: FnMut(u64)>(
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("radix count worker panicked"))
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            StateError::Snapshot("radix count worker thread panicked".to_owned())
+                        })
+                    })
                     .collect()
             });
-            for local in partials {
+            for local in partials? {
                 for b in 0..256 {
                     counts[b] += local[b];
                 }
@@ -3438,32 +3866,45 @@ fn emit_large_tid_secondary_radix<E: CompactIndexEntry, F: FnMut(u64)>(
             let worker_count = num_threads.min(work.len());
             let queue = Mutex::new(work);
             let done = Mutex::new(sorted_slots);
-            thread::scope(|s| {
-                for _ in 0..worker_count {
-                    s.spawn(|| {
-                        loop {
-                            let next = queue.lock().expect("radix work queue poisoned").pop();
-                            let Some((b, mut bucket)) = next else {
-                                break;
-                            };
-                            if E::NEEDS_STABLE_SECONDARY_DEDUP {
-                                bucket.sort_by(E::cmp_sec_item);
-                            } else {
-                                bucket.sort_unstable_by(E::cmp_sec_item);
+            let scope_res: Result<(), StateError> = thread::scope(|s| {
+                let handles: Vec<_> = (0..worker_count)
+                    .map(|_| {
+                        s.spawn(|| {
+                            loop {
+                                let next = queue.lock().expect("radix work queue poisoned").pop();
+                                let Some((b, mut bucket)) = next else {
+                                    break;
+                                };
+                                if E::NEEDS_STABLE_SECONDARY_DEDUP {
+                                    bucket.sort_by(E::cmp_sec_item);
+                                } else {
+                                    bucket.sort_unstable_by(E::cmp_sec_item);
+                                }
+                                done.lock().expect("radix done slots poisoned")[b] = Some(bucket);
                             }
-                            done.lock().expect("radix done slots poisoned")[b] = Some(bucket);
-                        }
-                    });
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    if h.join().is_err() {
+                        return Err(StateError::Snapshot(
+                            "radix sort worker thread panicked".to_owned(),
+                        ));
+                    }
                 }
+                Ok(())
             });
-            sorted_slots = done.into_inner().expect("radix done slots poisoned");
+            scope_res?;
+            sorted_slots = done
+                .into_inner()
+                .map_err(|_| StateError::Snapshot("radix done slots mutex poisoned".to_owned()))?;
         }
     }
 
     // Pass 4: Emit buckets `0..256` sequentially straight into `MDBX_APPEND`, freeing each
     // bucket immediately after emitting!
     for bucket in sorted_slots.into_iter().flatten() {
-        emit_sorted_sec_items::<E, _>(&bucket, prefix, bulk, merged, sec_emitted, on_row)?;
+        emit_sorted_sec_items::<E, _>(&bucket, prefix, bulk, acct, on_row)?;
     }
     Ok(())
 }
@@ -3486,7 +3927,7 @@ fn drain_skewed_idx_bucket<E: CompactIndexEntry, F: FnMut(u64)>(
     max_in_ram_rows: usize,
     temp_base: &Path,
     bulk: &mut dyn BulkLoadWriter,
-    merged: &mut u64,
+    acct: &mut IdxRowAccounting,
     on_row: &mut F,
 ) -> Result<(), StateError> {
     let sub_dir = TempRunDir::create_in(temp_base)?;
@@ -3496,7 +3937,13 @@ fn drain_skewed_idx_bucket<E: CompactIndexEntry, F: FnMut(u64)>(
     {
         let mut by_rank: HashMap<u32, u64> = HashMap::with_capacity(tid_counts.len());
         for (tid, cnt) in tid_counts {
-            *by_rank.entry(tid_ranks[tid as usize]).or_insert(0) += cnt;
+            let r = *tid_ranks.get(tid as usize).ok_or_else(|| {
+                StateError::Snapshot(format!(
+                    "corrupt skewed idx bucket '{}': tid {tid} out of bounds",
+                    bucket_path.display()
+                ))
+            })?;
+            *by_rank.entry(r).or_insert(0) += cnt;
         }
         rank_rows.extend(by_rank);
         rank_rows.sort_unstable_by_key(|&(r, _)| r);
@@ -3578,16 +4025,32 @@ fn drain_skewed_idx_bucket<E: CompactIndexEntry, F: FnMut(u64)>(
         let is_asc = hdr[8] != 0;
         let min_pk = u64::from_le_bytes(hdr[9..17].try_into().expect("8 bytes"));
         let max_pk = u64::from_le_bytes(hdr[17..25].try_into().expect("8 bytes"));
-        raw_buf.resize(row_count * E::WIRE_BYTES, 0);
+        let raw_len = row_count.checked_mul(E::WIRE_BYTES).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt skewed idx bucket '{}': row_count {row_count} byte overflow",
+                bucket_path.display()
+            ))
+        })?;
+        raw_buf.resize(raw_len, 0);
         reader.read_exact(&mut raw_buf).map_err(|e| {
             StateError::Snapshot(format!(
                 "read skewed idx bucket '{}': {e}",
                 bucket_path.display()
             ))
         })?;
-        let r = tid_ranks[tid as usize];
+        let r = *tid_ranks.get(tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt skewed idx bucket '{}': tid {tid} out of bounds",
+                bucket_path.display()
+            ))
+        })?;
         let sub_idx = ranges.partition_point(|sr| sr.max_rank < r);
-        let sr = &mut ranges[sub_idx];
+        let sr = ranges.get_mut(sub_idx).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt skewed idx bucket '{}': rank {r} outside planned sub-ranges",
+                bucket_path.display()
+            ))
+        })?;
         if sr.is_singleton_giant {
             if !is_asc {
                 sr.all_chunks_asc = false;
@@ -3618,7 +4081,7 @@ fn drain_skewed_idx_bucket<E: CompactIndexEntry, F: FnMut(u64)>(
         let sub_path = writer.finish()?;
         if !sr.is_singleton_giant || sr.total_rows as usize <= max_in_ram_rows {
             let prepared = load_and_prepare_idx_bucket::<E>(sub_path, tid_ranks)?;
-            emit_prepared_idx_in_ram(prepared, table_id_map, tid_ranks, bulk, merged, on_row)?;
+            emit_prepared_idx_in_ram(prepared, table_id_map, tid_ranks, bulk, acct, on_row)?;
         } else {
             drain_giant_singleton_tid_index::<E, _>(
                 sub_path,
@@ -3628,7 +4091,7 @@ fn drain_skewed_idx_bucket<E: CompactIndexEntry, F: FnMut(u64)>(
                 max_in_ram_rows,
                 temp_base,
                 bulk,
-                merged,
+                acct,
                 on_row,
             )?;
         }
@@ -3653,7 +4116,7 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
     max_in_ram_rows: usize,
     temp_base: &Path,
     bulk: &mut dyn BulkLoadWriter,
-    merged: &mut u64,
+    acct: &mut IdxRowAccounting,
     on_row: &mut F,
 ) -> Result<(), StateError> {
     let sec_dir = TempRunDir::create_in(temp_base)?;
@@ -3679,9 +4142,20 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         let tid = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
         let row_count = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes")) as usize;
         giant_tid = Some(tid);
-        let (code, scope, table) = table_id_map[tid as usize];
+        let &(code, scope, table) = table_id_map.get(tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt giant tid idx '{}': tid {tid} out of bounds",
+                sub_path.display()
+            ))
+        })?;
         let prefix = encode_table_key(code, scope, table);
-        raw_buf.resize(row_count * E::WIRE_BYTES, 0);
+        let raw_len = row_count.checked_mul(E::WIRE_BYTES).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "corrupt giant tid idx '{}': row_count {row_count} byte overflow",
+                sub_path.display()
+            ))
+        })?;
+        raw_buf.resize(raw_len, 0);
         reader.read_exact(&mut raw_buf).map_err(|e| {
             StateError::Snapshot(format!("read giant tid idx '{}': {e}", sub_path.display()))
         })?;
@@ -3694,9 +4168,9 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
             } else {
                 // Fast path: primary keys are ALREADY strictly ascending -> stream straight to MDBX_APPEND!
                 entry.emit_primary_with_prefix(&prefix, bulk)?;
-                *merged += 1;
-                if (*merged & PROGRESS_BATCH_MASK) == 0 {
-                    on_row(*merged);
+                acct.pri_emitted += 1;
+                if (acct.pri_emitted & PROGRESS_BATCH_MASK) == 0 {
+                    on_row(acct.pri_emitted);
                 }
             }
             let sb = ((entry.sec_top_byte() as usize) * SEC_RADIX_SUBBUCKETS) / 256;
@@ -3719,20 +4193,23 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
     let _ = fs::remove_file(&sub_path);
 
     if let Some(ps) = primary_fallback {
-        ps.drain_into(|k, v| {
+        let (_emitted, pri_deduped) = ps.drain_into_counted(|k, v| {
             bulk.append_sorted(E::PRIMARY_SLOT, k, v)?;
-            *merged += 1;
-            if (*merged & PROGRESS_BATCH_MASK) == 0 {
-                on_row(*merged);
+            acct.pri_emitted += 1;
+            if (acct.pri_emitted & PROGRESS_BATCH_MASK) == 0 {
+                on_row(acct.pri_emitted);
             }
             Ok(())
         })?;
+        acct.pri_deduped = acct.pri_deduped.saturating_add(pri_deduped);
     }
 
     let Some(tid) = giant_tid else {
         return Ok(());
     };
-    let (code, scope, table) = table_id_map[tid as usize];
+    let &(code, scope, table) = table_id_map.get(tid as usize).ok_or_else(|| {
+        StateError::Snapshot(format!("giant tid {tid} out of bounds in table_id_map"))
+    })?;
     let prefix = encode_table_key(code, scope, table);
 
     // Flush remaining staged bytes and close all secondary sub-bucket writers.
@@ -3764,7 +4241,8 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         Skewed { path: PathBuf, count: u64 },
     }
 
-    let (tx, rx) = mpsc::sync_channel::<Result<PreparedSecSub<E::SecItem>, StateError>>(1);
+    // Rendezvous channel (capacity 0): at most 1 sub-bucket draining + 1 preparing in flight!
+    let (tx, rx) = mpsc::sync_channel::<Result<PreparedSecSub<E::SecItem>, StateError>>(0);
     let prep_handle = thread::Builder::new()
         .name("antelope-sec-sub-prep".to_owned())
         .spawn(move || {
@@ -3774,7 +4252,19 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
                 } else {
                     (|| -> Result<PreparedSecSub<E::SecItem>, StateError> {
                         let mut r = open_zstd_bucket_reader(&path)?;
-                        let total_bytes = (count as usize) * E::WIRE_BYTES;
+                        let count_usize = usize::try_from(count).map_err(|_| {
+                            StateError::Snapshot(format!(
+                                "sec sub-bucket '{}' count {count} overflows usize",
+                                path.display()
+                            ))
+                        })?;
+                        let total_bytes =
+                            count_usize.checked_mul(E::WIRE_BYTES).ok_or_else(|| {
+                                StateError::Snapshot(format!(
+                                    "sec sub-bucket '{}' byte size overflow",
+                                    path.display()
+                                ))
+                            })?;
                         let mut buf = vec![0u8; total_bytes];
                         r.read_exact(&mut buf).map_err(|e| {
                             StateError::Snapshot(format!(
@@ -3783,8 +4273,8 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
                             ))
                         })?;
                         drop(r);
-                        let mut items = Vec::with_capacity(count as usize);
-                        for i in 0..count as usize {
+                        let mut items = Vec::with_capacity(count_usize);
+                        for i in 0..count_usize {
                             let off = i * E::WIRE_BYTES;
                             items.push(
                                 E::read_wire(tid, &buf[off..off + E::WIRE_BYTES]).to_sec_item(),
@@ -3807,18 +4297,11 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
         .map_err(|e| StateError::Snapshot(format!("spawn sec sub-bucket prep thread: {e}")))?;
 
     let mut drain_err: Option<StateError> = None;
-    let mut sec_emitted = 0u64;
-    for item in rx {
+    for item in &rx {
         match item {
             Ok(PreparedSecSub::InRam { items, path }) => {
-                if let Err(err) = emit_sorted_sec_items::<E, _>(
-                    &items,
-                    &prefix,
-                    bulk,
-                    *merged,
-                    &mut sec_emitted,
-                    on_row,
-                ) {
+                if let Err(err) = emit_sorted_sec_items::<E, _>(&items, &prefix, bulk, acct, on_row)
+                {
                     drain_err = Some(err);
                 }
                 let _ = fs::remove_file(path);
@@ -3844,7 +4327,10 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
                     }
                     drop(r);
                     let _ = fs::remove_file(&path);
-                    sorter.drain_into(|k, v| bulk.append_sorted(E::SECONDARY_SLOT, k, v))?;
+                    let (emitted, deduped) = sorter
+                        .drain_into_counted(|k, v| bulk.append_sorted(E::SECONDARY_SLOT, k, v))?;
+                    acct.sec_emitted = acct.sec_emitted.saturating_add(emitted);
+                    acct.sec_deduped = acct.sec_deduped.saturating_add(deduped);
                     Ok(())
                 })();
                 if let Err(err) = res {
@@ -3858,10 +4344,16 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
             }
         }
     }
-    let _ = prep_handle.join();
+    drop(rx);
+    let join_res = prep_handle.join();
     drop(sec_dir);
     if let Some(err) = drain_err {
         return Err(err);
+    }
+    if join_res.is_err() {
+        return Err(StateError::Snapshot(
+            "secondary index sub-bucket prep worker thread panicked".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -4059,7 +4551,7 @@ mod tests {
         };
 
         // Giant tid 1: Chunk A (35,000 rows, ascending pk 0..35,000, covering all 256 top bytes).
-        idx256_bucketer.begin_chunk(1);
+        idx256_bucketer.begin_chunk(1).unwrap();
         for i in 0..35_000u64 {
             let top = (i % 256) as u128;
             let lo = (top << 120) | (u128::from(next_u64(&mut rng)) << 56) | u128::from(i);
@@ -4069,7 +4561,7 @@ mod tests {
         idx256_bucketer.end_chunk().unwrap();
 
         // Interleaved small tid 2 (single chunk, 200 rows with unsorted secondary keys).
-        idx256_bucketer.begin_chunk(2);
+        idx256_bucketer.begin_chunk(2).unwrap();
         for i in 0..200u64 {
             let lo = u128::from(next_u64(&mut rng));
             let hi = u128::from(next_u64(&mut rng));
@@ -4087,7 +4579,7 @@ mod tests {
 
         // Giant tid 1: Chunk B (35,000 rows, ascending pk 35,000..70,000 + explicit duplicates
         // overlapping Chunk A's pk=42 and identical secondary keys!).
-        idx256_bucketer.begin_chunk(1);
+        idx256_bucketer.begin_chunk(1).unwrap();
         // Overlapping duplicate of pk=42 with a NEW payer to test last-write-wins!
         push_256(
             &mut idx256_bucketer,
@@ -4158,7 +4650,7 @@ mod tests {
             });
         };
 
-        idx_dbl_bucketer.begin_chunk(1);
+        idx_dbl_bucketer.begin_chunk(1).unwrap();
         // pk=1: `-0.0` first, then `+0.0` later -> `+0.0` MUST win!
         push_dbl(
             &mut idx_dbl_bucketer,
@@ -4272,5 +4764,127 @@ mod tests {
             mdbx.get(StorageSlot::IndexDoubleBySecondary, &k2).unwrap(),
             Some(Float64Key::NEG_ZERO_BITS.to_le_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn spill_row_accounting_and_corrupt_bucket_tid_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Corrupting a spilled SlotSorter run to drop rows (valid empty zstd frame) MUST fail
+        //    closed via row-count accounting instead of silently completing with missing rows!
+        let mut sorter = SlotSorter::new(32 * 1024, tmp.path().to_path_buf());
+        for i in (0..4_000u64).rev() {
+            sorter.push(&i.to_be_bytes(), &[0x5Au8; 32]).unwrap();
+        }
+        if let Some(spiller) = sorter.spiller.as_mut()
+            && let Some((done, _)) = spiller.wait_in_flight().unwrap()
+        {
+            sorter.deduped_total = sorter.deduped_total.saturating_add(done.deduped);
+            sorter.runs.push(done);
+        }
+        assert!(
+            !sorter.runs.is_empty(),
+            "expected at least one spilled run file"
+        );
+        // Overwrite run 0 with a valid empty zstd stream -> simulates dropped rows without EOF error.
+        let run0 = sorter.runs[0].path.clone();
+        {
+            let f = File::create(&run0).unwrap();
+            let enc = zstd::stream::write::Encoder::new(f, SPILL_ZSTD_LEVEL).unwrap();
+            enc.finish().unwrap();
+        }
+        let err = sorter
+            .drain_into(|_, _| Ok(()))
+            .expect_err("dropped rows in spilled run must fail row-count accounting");
+        assert!(
+            err.to_string().contains("row-count accounting mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Out-of-bounds `tid` inside a KV bucket file fails cleanly with `Err` (no panic!).
+        let bad_bucket = tmp.path().join("bad_tid.bin.zst");
+        {
+            let mut w = ZstdBucketWriter::create(bad_bucket.clone()).unwrap();
+            let mut hdr = [0u8; 33];
+            hdr[0..4].copy_from_slice(&999u32.to_le_bytes()); // out-of-bounds tid
+            hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+            hdr[8..16].copy_from_slice(&12u64.to_le_bytes());
+            w.write_all(&hdr).unwrap();
+            w.write_all(&[0u8; 12]).unwrap();
+            let _ = w.finish().unwrap();
+        }
+        let err = load_and_prepare_kv_bucket(bad_bucket, &[0, 1])
+            .err()
+            .expect("out-of-bounds tid in bucket must fail cleanly");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected bucket error: {err}"
+        );
+    }
+
+    #[test]
+    fn temp_run_dir_avoids_preexisting_dirs_and_sweeps_stale_dirs_safely() {
+        let tmp = TempDir::new().unwrap();
+        let dedicated = tmp.path().join(".snapshot-sort-tmp");
+        fs::create_dir_all(&dedicated).unwrap();
+
+        // 1. Pre-create a colliding directory; `TempRunDir` MUST retry and never reuse it!
+        let colliding_name = format!("{TEMP_DIR_PREFIX}{}-collide", std::process::id());
+        let colliding_path = dedicated.join(&colliding_name);
+        fs::create_dir(&colliding_path).unwrap();
+        let sentinel_file = colliding_path.join("do_not_touch.txt");
+        fs::write(&sentinel_file, b"keep").unwrap();
+
+        let mut attempts = 0usize;
+        let created_path = {
+            let dir = TempRunDir::create_in_with_suffix_gen(&dedicated, || {
+                attempts += 1;
+                if attempts <= 2 {
+                    "collide".to_owned()
+                } else {
+                    "fresh_unique".to_owned()
+                }
+            })
+            .expect("should retry past AlreadyExists and create unique dir");
+            assert_eq!(attempts, 3);
+            assert_ne!(dir.path, colliding_path);
+            assert!(dir.path.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&dir.path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o700,
+                    "TempRunDir must have 0o700 permissions on Unix"
+                );
+            }
+            dir.path.clone()
+        };
+        assert!(!created_path.exists(), "TempRunDir must clean up on Drop");
+        assert!(
+            sentinel_file.exists(),
+            "pre-existing colliding dir must never be reused or deleted by TempRunDir"
+        );
+
+        // 2. `sweep_stale_sort_dirs` removes stale `antelope-snap-sort-*` dirs inside our
+        //    dedicated temp dir while preserving unrelated dirs and files!
+        let stale2 = dedicated.join(format!("{TEMP_DIR_PREFIX}99999-deadbeef"));
+        fs::create_dir(&stale2).unwrap();
+        let unrelated_dir = dedicated.join("keep-dir");
+        fs::create_dir(&unrelated_dir).unwrap();
+        let unrelated_file = dedicated.join("keep.txt");
+        fs::write(&unrelated_file, b"ok").unwrap();
+
+        sweep_stale_sort_dirs(&dedicated);
+        assert!(
+            !colliding_path.exists(),
+            "stale antelope-snap-sort-* dir should be swept"
+        );
+        assert!(
+            !stale2.exists(),
+            "second stale antelope-snap-sort-* dir should be swept"
+        );
+        assert!(unrelated_dir.exists(), "unrelated dir must remain intact");
+        assert!(unrelated_file.exists(), "unrelated file must remain intact");
     }
 }

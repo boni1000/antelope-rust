@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::backend::{BulkLoadWriter, DurabilityMode, FinalizedBackend, StorageWriteOp};
 use crate::bulk_sort::{
     Idx64Entry, Idx128Entry, Idx256Entry, IdxDoubleEntry, IdxLongDoubleEntry, IndexBucketer,
-    KvRadixBucketer, SlotSorter, compute_tid_ranks,
+    KvRadixBucketer, SlotSorter, compute_tid_ranks, sweep_stale_sort_dirs,
 };
 use crate::keys::{
     SINGLETON_KEY, decode_primary_row_key, decode_table_key, encode_block_summary_key,
@@ -291,7 +291,15 @@ impl<B: FinalizedBackend> ChainState<B> {
 
         let sort_mem = options.sort_memory_bytes;
         let half_sort_mem = (sort_mem / 2).max(16 * 1024);
-        let temp_base = options.temp_dir.unwrap_or_else(std::env::temp_dir);
+        let temp_base = match options.temp_dir {
+            Some(dir) => {
+                // Sweep stale `antelope-snap-sort-*` dirs left by a prior SIGKILL/crash inside
+                // our dedicated node-owned `snapshot_temp_dir` (never sweeps shared `/tmp`).
+                sweep_stale_sort_dirs(&dir);
+                dir
+            }
+            None => std::env::temp_dir(),
+        };
         let mut progress = ProgressTracker::new(progress_counters);
 
         let mut bulk = self.backend.begin_bulk_load()?;
@@ -817,7 +825,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX64}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
-                        bucketer.begin_chunk(tid_u32);
+                        bucketer.begin_chunk(tid_u32)?;
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx64.primary_key")?;
                             let payer = sec.read_u64("idx64.payer")?;
@@ -874,7 +882,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX128}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
-                        bucketer.begin_chunk(tid_u32);
+                        bucketer.begin_chunk(tid_u32)?;
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx128.primary_key")?;
                             let payer = sec.read_u64("idx128.payer")?;
@@ -931,7 +939,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX256}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
-                        bucketer.begin_chunk(tid_u32);
+                        bucketer.begin_chunk(tid_u32)?;
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx256.primary_key")?;
                             let payer = sec.read_u64("idx256.payer")?;
@@ -990,7 +998,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX_DOUBLE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
-                        bucketer.begin_chunk(tid_u32);
+                        bucketer.begin_chunk(tid_u32)?;
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx_double.primary_key")?;
                             let payer = sec.read_u64("idx_double.payer")?;
@@ -1046,7 +1054,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 "{SEC_INDEX_LONG_DOUBLE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
                             )));
                         }
-                        bucketer.begin_chunk(tid_u32);
+                        bucketer.begin_chunk(tid_u32)?;
                         for _ in 0..chunk_len {
                             let pk = sec.read_u64("idx_long_double.primary_key")?;
                             let payer = sec.read_u64("idx_long_double.payer")?;
@@ -1099,12 +1107,14 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     sec.ensure_eof()?;
                     if !sorter.is_empty() {
-                        let mut merged = 0u64;
-                        sorter.drain_into(|k, v| {
+                        let mut perm_emitted = 0u64;
+                        let mut usage_emitted = 0u64;
+                        let sorter_emitted = sorter.drain_into(|k, v| {
                             bulk.append_sorted(StorageSlot::Permission, k, v)?;
+                            perm_emitted += 1;
                             bulk.append_sorted(StorageSlot::PermissionUsage, k, &v[32..40])?;
-                            merged += 1;
-                            if (merged & PROGRESS_ROW_MASK) == 0 {
+                            usage_emitted += 1;
+                            if (perm_emitted & PROGRESS_ROW_MASK) == 0 {
                                 progress.maybe_log_unmasked(
                                     SEC_PERMISSION,
                                     "merging",
@@ -1113,6 +1123,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                             }
                             Ok(())
                         })?;
+                        if perm_emitted != sorter_emitted || usage_emitted != sorter_emitted {
+                            return Err(StateError::Snapshot(format!(
+                                "{SEC_PERMISSION} 2-for-1 row-count mismatch: perm={perm_emitted}, usage={usage_emitted}, sorter={sorter_emitted}"
+                            )));
+                        }
                     }
                     standard_sections_loaded += 1;
                 }
@@ -1186,10 +1201,16 @@ impl<B: FinalizedBackend> ChainState<B> {
                     // Fork-specific unknown section (e.g. Ultra account_free_actions_object):
                     // preserve verbatim in SnapshotMeta for lossless v8 round-trip export.
                     let payload = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
-                    let meta_key = unknown_meta_key(unknown_sections_preserved as u32);
+                    let unknown_idx = u32::try_from(unknown_sections_preserved).map_err(|_| {
+                        StateError::Snapshot("unknown section count exceeds u32::MAX".to_owned())
+                    })?;
+                    let sec_name_len = u32::try_from(sec_name.len()).map_err(|_| {
+                        StateError::Snapshot("unknown section name exceeds u32::MAX".to_owned())
+                    })?;
+                    let meta_key = unknown_meta_key(unknown_idx);
                     let mut encoded = Vec::with_capacity(12 + sec_name.len() + payload.len());
                     encoded.extend_from_slice(&sec_rows.to_le_bytes());
-                    encoded.extend_from_slice(&(sec_name.len() as u32).to_le_bytes());
+                    encoded.extend_from_slice(&sec_name_len.to_le_bytes());
                     encoded.extend_from_slice(sec_name.as_bytes());
                     encoded.extend_from_slice(&payload);
                     bulk.put_unsorted(StorageSlot::SnapshotMeta, &meta_key, &encoded)?;
@@ -2336,7 +2357,7 @@ fn load_kv_section_radix(
                 "{SEC_KEY_VALUE}: chunk framing+rows ({declared_consumed}) exceeds declared section row_count ({sec_rows})"
             )));
         }
-        bucketer.begin_chunk(tid_u32);
+        bucketer.begin_chunk(tid_u32)?;
         for _ in 0..chunk_len {
             let pk = sec.read_u64("kv.primary_key")?;
             let payer = sec.read_u64("kv.payer")?;
@@ -2497,7 +2518,12 @@ fn try_load_kv_seekable_bin(
                     StateError::Snapshot(format!("seek raw snapshot '{}': {e}", bin_path.display()))
                 })?;
         }
-        let (code, scope, table) = table_id_map[chunk.tid as usize];
+        let &(code, scope, table) = table_id_map.get(chunk.tid as usize).ok_or_else(|| {
+            StateError::Snapshot(format!(
+                "{SEC_KEY_VALUE}: seekable chunk tid {} out of bounds",
+                chunk.tid
+            ))
+        })?;
         key[..24].copy_from_slice(&encode_table_key(code, scope, table));
         let mut chunk_bytes = 0u64;
         for _ in 0..chunk.chunk_len {
@@ -2521,6 +2547,11 @@ fn try_load_kv_seekable_bin(
             }
         }
         cur_file_pos = chunk.rows_file_offset + chunk_bytes;
+    }
+    if loaded != total_kv_rows {
+        return Err(StateError::Snapshot(format!(
+            "{SEC_KEY_VALUE} seekable fast-path row-count mismatch: scanned={total_kv_rows} != emitted={loaded}"
+        )));
     }
     Ok(Some(total_kv_rows))
 }
@@ -2767,7 +2798,11 @@ impl BufferedSnapshotStream<'_> {
             return Ok(false);
         }
         match &mut self.source {
-            StreamSource::Pipelined { rx, recycle_tx, .. } => {
+            StreamSource::Pipelined {
+                rx,
+                recycle_tx,
+                handle,
+            } => {
                 // Return previous chunk buffer to background pool for reuse (zero reallocs).
                 if let Some(rtx) = recycle_tx.as_ref()
                     && self.buf.capacity() >= PIPE_CHUNK_BYTES
@@ -2785,6 +2820,15 @@ impl BufferedSnapshotStream<'_> {
                             self.eof = true;
                             self.pos = 0;
                             self.end = 0;
+                            drop(rx.take());
+                            drop(recycle_tx.take());
+                            if let Some(h) = handle.take()
+                                && h.join().is_err()
+                            {
+                                return Err(StateError::Snapshot(
+                                    "snapshot reader worker thread panicked".to_owned(),
+                                ));
+                            }
                             return Ok(false);
                         }
                         self.uncompressed_read
@@ -2796,10 +2840,24 @@ impl BufferedSnapshotStream<'_> {
                     }
                     Ok(Err(e)) => Err(StateError::Snapshot(format!("read snapshot stream: {e}"))),
                     Err(_) => {
+                        // Clean EOF ALWAYS sends an empty `Ok(Vec::new())` sentinel, so a closed
+                        // channel without that sentinel means the reader thread aborted/panicked!
                         self.eof = true;
                         self.pos = 0;
                         self.end = 0;
-                        Ok(false)
+                        drop(rx.take());
+                        drop(recycle_tx.take());
+                        let panicked = handle.take().is_some_and(|h| h.join().is_err());
+                        if panicked {
+                            Err(StateError::Snapshot(
+                                "snapshot reader worker thread panicked".to_owned(),
+                            ))
+                        } else {
+                            Err(StateError::Snapshot(
+                                "snapshot reader worker thread terminated unexpectedly before EOF"
+                                    .to_owned(),
+                            ))
+                        }
                     }
                 }
             }
@@ -5227,6 +5285,728 @@ mod tests {
                 leaked.is_empty(),
                 "leaked temp files after {label}: {leaked:?}"
             );
+        }
+    }
+
+    /// Completely independent reference direct-apply v8 snapshot loader (matching the pre-PR#78
+    /// `apply_batch` UPSERT semantics directly into [`MemBackend`] with ZERO `bulk_sort`,
+    /// ZERO `BulkLoadWriter`, and ZERO radix/index bucketing).
+    fn reference_direct_apply_v8_snapshot_into_mem(raw: &[u8]) -> crate::backend::MemBackend {
+        use crate::backend::MemBackend;
+        use crate::keys::{
+            Float64Key, Float128Key, Key256, encode_idx_double_secondary_key,
+            encode_idx_long_double_secondary_key, encode_idx64_secondary_key,
+            encode_idx128_secondary_key, encode_idx256_secondary_key, encode_primary_row_key,
+        };
+        use crate::state::FinalizedCheckpoint;
+        use hyperion_snapshot::types::{
+            AccountMetadataRow, AccountRamCorrectionRow, AccountRow, CodeRow,
+            GeneratedTransactionRow, PermissionLinkRow, PermissionRow, ResourceLimitsRow,
+            ResourceUsageRow, TableIdRow, TransactionRow,
+        };
+
+        let mem = MemBackend::new();
+        let mut ops: Vec<StorageWriteOp> = Vec::new();
+        let mut put = |slot: StorageSlot, key: Vec<u8>, value: Vec<u8>| {
+            ops.push(StorageWriteOp::Put { slot, key, value });
+        };
+
+        let mut pos = 0usize;
+        assert_eq!(
+            u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()),
+            MAGIC
+        );
+        pos += 4;
+        assert_eq!(
+            u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()),
+            FILE_FORMAT_VERSION
+        );
+        pos += 4;
+
+        let mut table_id_map: Vec<(u64, u64, u64)> = Vec::new();
+        let mut unknown_idx = 0u32;
+
+        loop {
+            let sec_len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            if sec_len == u64::MAX {
+                break;
+            }
+            let sec_end = pos + sec_len as usize;
+            let sec_rows = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let nul = raw[pos..sec_end].iter().position(|&b| b == 0).unwrap();
+            let sec_name = std::str::from_utf8(&raw[pos..pos + nul]).unwrap();
+            pos += nul + 1;
+            let payload = &raw[pos..sec_end];
+            pos = sec_end;
+
+            let mut r = BinReader::new(payload);
+            match sec_name {
+                SEC_HEADER => {
+                    let hdr = ChainSnapshotHeader::decode(&mut r).unwrap();
+                    assert_eq!(hdr.version, 8);
+                }
+                SEC_BLOCK_STATE => {
+                    let bs = BlockStateDataV8::decode(&mut r).unwrap();
+                    let enc_len = payload.len() - r.remaining();
+                    put(
+                        StorageSlot::BlockState,
+                        SINGLETON_KEY.to_vec(),
+                        payload[..enc_len].to_vec(),
+                    );
+                    if enc_len < payload.len() {
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            trail_meta_key(SEC_BLOCK_STATE),
+                            payload[enc_len..].to_vec(),
+                        );
+                    }
+                    let head_id = bs
+                        .savanna
+                        .as_ref()
+                        .map(|s| s.block_id)
+                        .or_else(|| bs.legacy.as_ref().map(|l| l.id));
+                    if let (Some(bn), Some(bid)) = (bs.block_num(), head_id) {
+                        let ckpt = FinalizedCheckpoint {
+                            block_num: bn,
+                            block_id: bid,
+                        };
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            META_CHECKPOINT_KEY.to_vec(),
+                            ckpt.encode().to_vec(),
+                        );
+                    }
+                }
+                SEC_GLOBAL_PROP => {
+                    let _ = GlobalPropertyRow::decode(&mut r).unwrap();
+                    let enc_len = payload.len() - r.remaining();
+                    put(
+                        StorageSlot::GlobalProperty,
+                        SINGLETON_KEY.to_vec(),
+                        payload[..enc_len].to_vec(),
+                    );
+                    if enc_len < payload.len() {
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            trail_meta_key(SEC_GLOBAL_PROP),
+                            payload[enc_len..].to_vec(),
+                        );
+                    }
+                }
+                SEC_PROTOCOL_STATE => {
+                    let _ = ProtocolStateRow::decode(&mut r).unwrap();
+                    let enc_len = payload.len() - r.remaining();
+                    put(
+                        StorageSlot::ProtocolState,
+                        SINGLETON_KEY.to_vec(),
+                        payload[..enc_len].to_vec(),
+                    );
+                    if enc_len < payload.len() {
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            trail_meta_key(SEC_PROTOCOL_STATE),
+                            payload[enc_len..].to_vec(),
+                        );
+                    }
+                }
+                SEC_DYN_GLOBAL_PROP => {
+                    let _ = DynamicGlobalPropertyRow::decode(&mut r).unwrap();
+                    let enc_len = payload.len() - r.remaining();
+                    put(
+                        StorageSlot::DynamicGlobalProperty,
+                        SINGLETON_KEY.to_vec(),
+                        payload[..enc_len].to_vec(),
+                    );
+                    if enc_len < payload.len() {
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            trail_meta_key(SEC_DYN_GLOBAL_PROP),
+                            payload[enc_len..].to_vec(),
+                        );
+                    }
+                }
+                SEC_RESOURCE_LIMITS_STATE => {
+                    let _ = ResourceLimitsStateRow::decode(&mut r).unwrap();
+                    let enc_len = payload.len() - r.remaining();
+                    put(
+                        StorageSlot::ResourceLimitsState,
+                        SINGLETON_KEY.to_vec(),
+                        payload[..enc_len].to_vec(),
+                    );
+                    if enc_len < payload.len() {
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            trail_meta_key(SEC_RESOURCE_LIMITS_STATE),
+                            payload[enc_len..].to_vec(),
+                        );
+                    }
+                }
+                SEC_RESOURCE_LIMITS_CONFIG => {
+                    let _ = ResourceLimitsConfigRow::decode(&mut r).unwrap();
+                    let enc_len = payload.len() - r.remaining();
+                    put(
+                        StorageSlot::ResourceLimitsConfig,
+                        SINGLETON_KEY.to_vec(),
+                        payload[..enc_len].to_vec(),
+                    );
+                    if enc_len < payload.len() {
+                        put(
+                            StorageSlot::SnapshotMeta,
+                            trail_meta_key(SEC_RESOURCE_LIMITS_CONFIG),
+                            payload[enc_len..].to_vec(),
+                        );
+                    }
+                }
+                SEC_ACCOUNT => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = AccountRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::Account,
+                            encode_u64_key(row.name).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_ACCOUNT_META => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = AccountMetadataRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::AccountMetadata,
+                            encode_u64_key(row.name).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_ACCOUNT_RAM_CORR => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = AccountRamCorrectionRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::AccountRamCorrection,
+                            encode_u64_key(row.name).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_BLOCK_SUMMARY => {
+                    for idx in 0..sec_rows {
+                        let val = r.read_array::<32>("ref.block_summary").unwrap();
+                        put(
+                            StorageSlot::BlockSummary,
+                            encode_block_summary_key(idx as u16).to_vec(),
+                            val.to_vec(),
+                        );
+                    }
+                }
+                SEC_TRANSACTION => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = TransactionRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::Transaction,
+                            row.trx_id.to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                        put(
+                            StorageSlot::TransactionByExpiration,
+                            encode_tx_expiration_key(row.expiration, &row.trx_id).to_vec(),
+                            Vec::new(),
+                        );
+                    }
+                }
+                SEC_GEN_TRANSACTION => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = GeneratedTransactionRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::GeneratedTransaction,
+                            row.trx_id.to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                        put(
+                            StorageSlot::GeneratedTransactionBySenderId,
+                            encode_gen_tx_sender_key(row.sender, row.sender_id).to_vec(),
+                            row.trx_id.to_vec(),
+                        );
+                    }
+                }
+                SEC_TABLE_ID => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = TableIdRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        table_id_map.push((row.code, row.scope, row.table));
+                        put(
+                            StorageSlot::TableId,
+                            encode_table_key(row.code, row.scope, row.table).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_CODE => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = CodeRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::Code,
+                            encode_code_key(&row.code_hash, row.vm_type, row.vm_version).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_KEY_VALUE => {
+                    while !r.is_empty() {
+                        let tid = r.read_i64("ref.kv.tid").unwrap() as usize;
+                        let (code, scope, table) = table_id_map[tid];
+                        let n_rows = r.read_varuint32().unwrap();
+                        for _ in 0..n_rows {
+                            let pk = r.read_u64("ref.kv.pk").unwrap();
+                            let payer = r.read_u64("ref.kv.payer").unwrap();
+                            let val = r.read_bytes("ref.kv.val").unwrap();
+                            let mut encoded_val = Vec::with_capacity(8 + val.len());
+                            encoded_val.extend_from_slice(&payer.to_le_bytes());
+                            encoded_val.extend_from_slice(&val);
+                            put(
+                                StorageSlot::KeyValue,
+                                encode_primary_row_key(code, scope, table, pk).to_vec(),
+                                encoded_val,
+                            );
+                        }
+                    }
+                }
+                SEC_INDEX64 => {
+                    while !r.is_empty() {
+                        let tid = r.read_i64("ref.i64.tid").unwrap() as usize;
+                        let (code, scope, table) = table_id_map[tid];
+                        let n_rows = r.read_varuint32().unwrap();
+                        for _ in 0..n_rows {
+                            let pk = r.read_u64("ref.i64.pk").unwrap();
+                            let payer = r.read_u64("ref.i64.payer").unwrap();
+                            let sec = r.read_u64("ref.i64.sec").unwrap();
+                            let mut v = [0u8; 16];
+                            v[..8].copy_from_slice(&payer.to_le_bytes());
+                            v[8..16].copy_from_slice(&sec.to_le_bytes());
+                            put(
+                                StorageSlot::Index64,
+                                encode_primary_row_key(code, scope, table, pk).to_vec(),
+                                v.to_vec(),
+                            );
+                            put(
+                                StorageSlot::Index64BySecondary,
+                                encode_idx64_secondary_key(code, scope, table, sec, pk).to_vec(),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+                SEC_INDEX128 => {
+                    while !r.is_empty() {
+                        let tid = r.read_i64("ref.i128.tid").unwrap() as usize;
+                        let (code, scope, table) = table_id_map[tid];
+                        let n_rows = r.read_varuint32().unwrap();
+                        for _ in 0..n_rows {
+                            let pk = r.read_u64("ref.i128.pk").unwrap();
+                            let payer = r.read_u64("ref.i128.payer").unwrap();
+                            let sec = r.read_u128("ref.i128.sec").unwrap();
+                            let mut v = [0u8; 24];
+                            v[..8].copy_from_slice(&payer.to_le_bytes());
+                            v[8..24].copy_from_slice(&sec.to_le_bytes());
+                            put(
+                                StorageSlot::Index128,
+                                encode_primary_row_key(code, scope, table, pk).to_vec(),
+                                v.to_vec(),
+                            );
+                            put(
+                                StorageSlot::Index128BySecondary,
+                                encode_idx128_secondary_key(code, scope, table, sec, pk).to_vec(),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+                SEC_INDEX256 => {
+                    while !r.is_empty() {
+                        let tid = r.read_i64("ref.i256.tid").unwrap() as usize;
+                        let (code, scope, table) = table_id_map[tid];
+                        let n_rows = r.read_varuint32().unwrap();
+                        for _ in 0..n_rows {
+                            let pk = r.read_u64("ref.i256.pk").unwrap();
+                            let payer = r.read_u64("ref.i256.payer").unwrap();
+                            let lo = r.read_u128("ref.i256.lo").unwrap();
+                            let hi = r.read_u128("ref.i256.hi").unwrap();
+                            let sec = Key256([lo, hi]);
+                            let mut v = [0u8; 40];
+                            v[..8].copy_from_slice(&payer.to_le_bytes());
+                            v[8..40].copy_from_slice(&sec.to_le_bytes());
+                            put(
+                                StorageSlot::Index256,
+                                encode_primary_row_key(code, scope, table, pk).to_vec(),
+                                v.to_vec(),
+                            );
+                            put(
+                                StorageSlot::Index256BySecondary,
+                                encode_idx256_secondary_key(code, scope, table, sec, pk).to_vec(),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+                SEC_INDEX_DOUBLE => {
+                    while !r.is_empty() {
+                        let tid = r.read_i64("ref.idbl.tid").unwrap() as usize;
+                        let (code, scope, table) = table_id_map[tid];
+                        let n_rows = r.read_varuint32().unwrap();
+                        for _ in 0..n_rows {
+                            let pk = r.read_u64("ref.idbl.pk").unwrap();
+                            let payer = r.read_u64("ref.idbl.payer").unwrap();
+                            let bits = r.read_u64("ref.idbl.bits").unwrap();
+                            let mut v = [0u8; 16];
+                            v[..8].copy_from_slice(&payer.to_le_bytes());
+                            v[8..16].copy_from_slice(&bits.to_le_bytes());
+                            let fk = Float64Key::from_bits(bits).unwrap();
+                            put(
+                                StorageSlot::IndexDouble,
+                                encode_primary_row_key(code, scope, table, pk).to_vec(),
+                                v.to_vec(),
+                            );
+                            put(
+                                StorageSlot::IndexDoubleBySecondary,
+                                encode_idx_double_secondary_key(code, scope, table, fk, pk)
+                                    .to_vec(),
+                                bits.to_le_bytes().to_vec(),
+                            );
+                        }
+                    }
+                }
+                SEC_INDEX_LONG_DOUBLE => {
+                    while !r.is_empty() {
+                        let tid = r.read_i64("ref.ildbl.tid").unwrap() as usize;
+                        let (code, scope, table) = table_id_map[tid];
+                        let n_rows = r.read_varuint32().unwrap();
+                        for _ in 0..n_rows {
+                            let pk = r.read_u64("ref.ildbl.pk").unwrap();
+                            let payer = r.read_u64("ref.ildbl.payer").unwrap();
+                            let bits = r.read_array::<16>("ref.ildbl.bits").unwrap();
+                            let mut v = [0u8; 24];
+                            v[..8].copy_from_slice(&payer.to_le_bytes());
+                            v[8..24].copy_from_slice(&bits);
+                            let fk = Float128Key::from_bytes(bits).unwrap();
+                            put(
+                                StorageSlot::IndexLongDouble,
+                                encode_primary_row_key(code, scope, table, pk).to_vec(),
+                                v.to_vec(),
+                            );
+                            put(
+                                StorageSlot::IndexLongDoubleBySecondary,
+                                encode_idx_long_double_secondary_key(code, scope, table, fk, pk)
+                                    .to_vec(),
+                                bits.to_vec(),
+                            );
+                        }
+                    }
+                }
+                SEC_PERMISSION => {
+                    let mut has_reserved = false;
+                    for idx in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = PermissionRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        let key = encode_permission_key(row.owner, row.name);
+                        if idx == 0 {
+                            has_reserved = row.owner == 0 && row.name == 0;
+                        } else if idx == 1 && has_reserved {
+                            put(
+                                StorageSlot::SnapshotMeta,
+                                META_FIRST_PERMISSION.to_vec(),
+                                key.to_vec(),
+                            );
+                        }
+                        put(
+                            StorageSlot::Permission,
+                            key.to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                        put(
+                            StorageSlot::PermissionUsage,
+                            key.to_vec(),
+                            row.last_used.to_le_bytes().to_vec(),
+                        );
+                    }
+                }
+                SEC_PERMISSION_LINK => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = PermissionLinkRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::PermissionLink,
+                            encode_permission_link_key(row.account, row.code, row.message_type)
+                                .to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_RESOURCE_LIMITS => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = ResourceLimitsRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::ResourceLimits,
+                            encode_u64_key(row.owner).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                SEC_RESOURCE_USAGE => {
+                    for _ in 0..sec_rows {
+                        let start = payload.len() - r.remaining();
+                        let row = ResourceUsageRow::decode(&mut r).unwrap();
+                        let end = payload.len() - r.remaining();
+                        put(
+                            StorageSlot::ResourceUsage,
+                            encode_u64_key(row.owner).to_vec(),
+                            payload[start..end].to_vec(),
+                        );
+                    }
+                }
+                _ => {
+                    let meta_key = unknown_meta_key(unknown_idx);
+                    unknown_idx += 1;
+                    let mut encoded = Vec::with_capacity(12 + sec_name.len() + payload.len());
+                    encoded.extend_from_slice(&sec_rows.to_le_bytes());
+                    encoded.extend_from_slice(&(sec_name.len() as u32).to_le_bytes());
+                    encoded.extend_from_slice(sec_name.as_bytes());
+                    encoded.extend_from_slice(payload);
+                    put(StorageSlot::SnapshotMeta, meta_key, encoded);
+                }
+            }
+        }
+        mem.apply_batch(&ops, Some(DurabilityMode::Durable))
+            .unwrap();
+        mem
+    }
+
+    #[test]
+    fn bulk_loader_matches_independent_reference_direct_apply_bit_for_bit_across_all_paths() {
+        use crate::mdbx_backend::{MdbxBackend, MdbxOptions};
+
+        let assert_all_36_slots_eq =
+            |label: &str, actual: &dyn FinalizedBackend, expected: &dyn FinalizedBackend| {
+                for slot in StorageSlot::ALL {
+                    let mut a_rows = Vec::new();
+                    actual
+                        .for_each_in_slot(slot, &mut |k, v| {
+                            a_rows.push((k.to_vec(), v.to_vec()));
+                            Ok(())
+                        })
+                        .unwrap();
+                    let mut e_rows = Vec::new();
+                    expected
+                        .for_each_in_slot(slot, &mut |k, v| {
+                            e_rows.push((k.to_vec(), v.to_vec()));
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        a_rows.len(),
+                        e_rows.len(),
+                        "{label}: row count mismatch in slot {slot:?}"
+                    );
+                    assert_eq!(
+                        a_rows, e_rows,
+                        "{label}: bit-for-bit mismatch in slot {slot:?}"
+                    );
+                }
+            };
+
+        let tmp = TempDir::new().unwrap();
+        let sort_tmp = tmp.path().join("sort_tmp");
+
+        // Fixture A: Rich 25-section snapshot with out-of-order chunks, overlapping duplicate KV
+        // rows (last-write-wins), duplicate accounts, all 5 index types, SEC_PERMISSION 2-for-1
+        // with reserved ID 0, trailing extensions, and unknown fork section!
+        let rich_raw = build_rich_synthetic_v8_snapshot_bytes();
+        let rich_ref = reference_direct_apply_v8_snapshot_into_mem(&rich_raw);
+
+        let rich_bin = tmp.path().join("rich_parity.bin");
+        std::fs::write(&rich_bin, &rich_raw).unwrap();
+        let rich_zst = tmp.path().join("rich_parity.bin.zst");
+        {
+            let f = File::create(&rich_zst).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            enc.write_all(&rich_raw).unwrap();
+            enc.finish().unwrap();
+        }
+
+        for (label, path, sort_mem) in [
+            ("rich_in_ram_bin", &rich_bin, 64 * 1024 * 1024),
+            ("rich_forced_spill_bin", &rich_bin, 32 * 1024),
+            ("rich_in_ram_zst", &rich_zst, 64 * 1024 * 1024),
+            ("rich_forced_spill_zst", &rich_zst, 32 * 1024),
+        ] {
+            let db_dir = tmp.path().join(label);
+            MdbxBackend::bulk_import_v8_snapshot_into_dir(
+                &db_dir,
+                MdbxOptions::default(),
+                SnapshotInput::Path(path),
+                SnapshotLoadOptions {
+                    sort_memory_bytes: sort_mem,
+                    temp_dir: Some(sort_tmp.clone()),
+                },
+            )
+            .unwrap();
+            let reopened =
+                MdbxBackend::open_or_create(&db_dir, DurabilityMode::NoMetaSync).unwrap();
+            assert_all_36_slots_eq(label, &reopened, &rich_ref);
+        }
+
+        // Fixture B: Clean chunk-order KV (exercises seekable `.bin` zero-spill fast path AND
+        // `KvRadixBucketer` chunk-order fast path!) + giant singleton-`tid` `index256` with
+        // adversarial identical-top-byte skew (exercises BOTH 256-way MSB radix in-RAM AND
+        // `drain_skewed_idx_bucket` -> `drain_giant_singleton_tid_index` -> `SlotSorter` fallback)!
+        let mut skew_raw = Vec::new();
+        skew_raw.extend_from_slice(&MAGIC.to_le_bytes());
+        skew_raw.extend_from_slice(&FILE_FORMAT_VERSION.to_le_bytes());
+        let write_sec = |dst: &mut Vec<u8>, name: &str, rows: u64, payload: &[u8]| {
+            let section_len = (8 + name.len() + 1 + payload.len()) as u64;
+            dst.extend_from_slice(&section_len.to_le_bytes());
+            dst.extend_from_slice(&rows.to_le_bytes());
+            dst.extend_from_slice(name.as_bytes());
+            dst.push(0);
+            dst.extend_from_slice(payload);
+        };
+        let mut hdr_w = BinWriter::new();
+        ChainSnapshotHeader { version: 8 }.encode(&mut hdr_w);
+        write_sec(&mut skew_raw, SEC_HEADER, 1, hdr_w.as_slice());
+
+        let base_state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut base_loaded = ChainState::new_in_memory(ReversibleLimits::default());
+        base_loaded
+            .load_from_v8_snapshot(SnapshotInput::Bytes(&rich_raw))
+            .unwrap();
+        let _ = base_state;
+        write_sec(
+            &mut skew_raw,
+            SEC_BLOCK_STATE,
+            1,
+            &base_loaded
+                .get_slot(StorageSlot::BlockState, &SINGLETON_KEY)
+                .unwrap()
+                .unwrap(),
+        );
+        // 3 tables: tid 0 (ascending KV + normal index256), tid 1 (giant 256-way radix + skew
+        // index256), tid 2 (adversarial 100% identical top-byte `0xEE` index256).
+        let mut tid_w = BinWriter::new();
+        for (code, scope, table) in [
+            (n("zzzacct"), n("scopez"), n("tblz")),
+            (n("aaaacct"), n("scopea"), n("tbla")),
+            (n("mmmacct"), n("scopem"), n("tblm")),
+        ] {
+            hyperion_snapshot::types::TableIdRow {
+                code,
+                scope,
+                table,
+                payer: code,
+                count: 1,
+            }
+            .encode(&mut tid_w);
+        }
+        write_sec(&mut skew_raw, SEC_TABLE_ID, 3, tid_w.as_slice());
+
+        // Strictly ascending disjoint KV chunks across tids 0 and 1 (triggers seekable `.bin`!).
+        let mut kv_w = BinWriter::new();
+        let mut kv_decl = 0u64;
+        for (tid, base_pk) in [(0i64, 0u64), (1i64, 100u64), (0i64, 500u64)] {
+            let chunk_n = 200u32;
+            kv_w.write_i64(tid);
+            kv_w.write_varuint32(chunk_n);
+            for i in 0..u64::from(chunk_n) {
+                kv_w.write_u64(base_pk + i);
+                kv_w.write_u64(n("aaaacct"));
+                kv_w.write_bytes(&format!("kv_{tid}_{i:04}").into_bytes());
+            }
+            kv_decl += 2 + u64::from(chunk_n);
+        }
+        write_sec(&mut skew_raw, SEC_KEY_VALUE, kv_decl, kv_w.as_slice());
+
+        // Giant tid 1: 2,000 rows spanning all 256 top bytes; tid 2: 1,000 rows all sharing
+        // top byte `0xEE` (triggers adversarial identical-prefix `SlotSorter` fallback under 32 KiB!).
+        let mut idx_w = BinWriter::new();
+        let mut idx_decl = 0u64;
+        let mut rng: u64 = 0xfeed_face_cafe_beef;
+        let mut next_u64 = || -> u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+        idx_w.write_i64(1);
+        idx_w.write_varuint32(2_000);
+        for pk in 0..2_000u64 {
+            let top = (pk % 256) as u128;
+            let lo = (top << 120) | u128::from(next_u64());
+            let hi = u128::from(next_u64());
+            idx_w.write_u64(pk);
+            idx_w.write_u64(n("aaaacct"));
+            idx_w.write_u128(lo);
+            idx_w.write_u128(hi);
+        }
+        idx_decl += 2 + 2_000;
+        idx_w.write_i64(2);
+        idx_w.write_varuint32(1_000);
+        for pk in 0..1_000u64 {
+            let lo = (0xEEu128 << 120) | u128::from(next_u64());
+            let hi = u128::from(next_u64());
+            idx_w.write_u64(pk);
+            idx_w.write_u64(n("mmmacct"));
+            idx_w.write_u128(lo);
+            idx_w.write_u128(hi);
+        }
+        idx_decl += 2 + 1_000;
+        write_sec(&mut skew_raw, SEC_INDEX256, idx_decl, idx_w.as_slice());
+        skew_raw.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let skew_ref = reference_direct_apply_v8_snapshot_into_mem(&skew_raw);
+        let skew_bin = tmp.path().join("skew_parity.bin");
+        std::fs::write(&skew_bin, &skew_raw).unwrap();
+        let skew_zst = tmp.path().join("skew_parity.bin.zst");
+        {
+            let f = File::create(&skew_zst).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            enc.write_all(&skew_raw).unwrap();
+            enc.finish().unwrap();
+        }
+
+        for (label, path, sort_mem) in [
+            ("skew_seekable_bin_spill", &skew_bin, 32 * 1024),
+            ("skew_zst_in_ram", &skew_zst, 64 * 1024 * 1024),
+            ("skew_zst_forced_spill", &skew_zst, 32 * 1024),
+        ] {
+            let db_dir = tmp.path().join(label);
+            MdbxBackend::bulk_import_v8_snapshot_into_dir(
+                &db_dir,
+                MdbxOptions::default(),
+                SnapshotInput::Path(path),
+                SnapshotLoadOptions {
+                    sort_memory_bytes: sort_mem,
+                    temp_dir: Some(sort_tmp.clone()),
+                },
+            )
+            .unwrap();
+            let reopened =
+                MdbxBackend::open_or_create(&db_dir, DurabilityMode::NoMetaSync).unwrap();
+            assert_all_36_slots_eq(label, &reopened, &skew_ref);
         }
     }
 }

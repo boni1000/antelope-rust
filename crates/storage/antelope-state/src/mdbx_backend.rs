@@ -169,7 +169,7 @@ mod ffi_bridge {
     use std::cell::RefCell;
     use std::path::Path;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     static NEXT_ENV_ID: AtomicU64 = AtomicU64::new(1);
@@ -208,7 +208,7 @@ mod ffi_bridge {
         Transaction as MdbxTransaction,
     };
 
-    use crate::backend::BulkLoadWriter;
+    use crate::backend::{AscendingKeyGuard, BulkLoadWriter};
 
     /// Always use `NoWriteMap` (read-only mmap + explicit write syscalls) across all platforms so
     /// wild pointers can never corrupt mapped DB pages and commits avoid whole-file `msync`/
@@ -246,6 +246,10 @@ mod ffi_bridge {
         txns_created: AtomicU64,
         txns_renewed: AtomicU64,
         txns_reset: AtomicU64,
+        /// Set to `true` if `BulkEnvGuard::drop` ever fails to restore original MDBX flags,
+        /// `txn_dp_limit`, `sync_bytes`, `sync_period`, or `growth_step`. Once poisoned, all
+        /// subsequent writes/syncs fail closed rather than silently running in `MDBX_SAFE_NOSYNC`.
+        bulk_restore_poisoned: AtomicBool,
     }
 
     struct PinnedRoEntry {
@@ -422,7 +426,23 @@ mod ffi_bridge {
                 txns_created: AtomicU64::new(0),
                 txns_renewed: AtomicU64::new(0),
                 txns_reset: AtomicU64::new(0),
+                bulk_restore_poisoned: AtomicBool::new(false),
             })
+        }
+
+        #[inline]
+        pub(super) fn mark_bulk_restore_poisoned(&self) {
+            self.bulk_restore_poisoned.store(true, Ordering::Release);
+        }
+
+        #[inline]
+        pub(super) fn ensure_not_bulk_poisoned(&self) -> Result<(), StateError> {
+            if self.bulk_restore_poisoned.load(Ordering::Acquire) {
+                return Err(StateError::Backend(
+                    "mdbx environment poisoned: BulkEnvGuard failed to restore original sync flags or geometry; reopen the database before writing".to_owned(),
+                ));
+            }
+            Ok(())
         }
 
         /// Returns the MDBX environment's maximum supported key size in bytes for default
@@ -703,12 +723,14 @@ mod ffi_bridge {
         }
 
         pub(super) fn begin_bulk_load(&self) -> Result<MdbxBulkLoadWriter<'_>, StateError> {
+            self.ensure_not_bulk_poisoned()?;
             self.unpin_current_thread();
             let env_guard = BulkEnvGuard::enter(self)?;
             Ok(MdbxBulkLoadWriter {
                 cursors: [None; NUM_STORAGE_SLOTS],
                 last_slot: usize::MAX,
                 last_cursor: std::ptr::null_mut(),
+                order_guard: AscendingKeyGuard::new(),
                 txn: None,
                 pending_bytes: 0,
                 total_appended_bytes: 0,
@@ -892,19 +914,62 @@ mod ffi_bridge {
     impl Drop for BulkEnvGuard<'_> {
         #[allow(clippy::unnecessary_cast)]
         fn drop(&mut self) {
-            if self.grow_changed
-                && let Ok(orig_isize) = isize::try_from(self.orig_grow)
+            if self.grow_changed {
+                match isize::try_from(self.orig_grow) {
+                    Ok(orig_isize) => {
+                        if let Err(err) = self.owner.set_growth_step_bytes(orig_isize) {
+                            tracing::error!(
+                                target: "storage",
+                                error = %err,
+                                orig_grow = self.orig_grow,
+                                "mdbx BulkEnvGuard failed to restore growth_step; poisoning environment"
+                            );
+                            self.owner.mark_bulk_restore_poisoned();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "storage",
+                            error = %err,
+                            orig_grow = self.orig_grow,
+                            "mdbx BulkEnvGuard orig_grow overflow; poisoning environment"
+                        );
+                        self.owner.mark_bulk_restore_poisoned();
+                    }
+                }
+            }
+            if self.dp_limit_changed
+                && let Err(err) = self.owner.set_txn_dp_limit(self.orig_dp_limit)
             {
-                let _ = self.owner.set_growth_step_bytes(orig_isize);
+                tracing::error!(
+                    target: "storage",
+                    error = %err,
+                    orig_dp_limit = self.orig_dp_limit,
+                    "mdbx BulkEnvGuard failed to restore txn_dp_limit; poisoning environment"
+                );
+                self.owner.mark_bulk_restore_poisoned();
             }
-            if self.dp_limit_changed {
-                let _ = self.owner.set_txn_dp_limit(self.orig_dp_limit);
+            if self.sync_bytes_changed
+                && let Err(err) = self.owner.set_sync_bytes(self.orig_sync_bytes)
+            {
+                tracing::error!(
+                    target: "storage",
+                    error = %err,
+                    orig_sync_bytes = self.orig_sync_bytes,
+                    "mdbx BulkEnvGuard failed to restore MDBX_opt_sync_bytes; poisoning environment"
+                );
+                self.owner.mark_bulk_restore_poisoned();
             }
-            if self.sync_bytes_changed {
-                let _ = self.owner.set_sync_bytes(self.orig_sync_bytes);
-            }
-            if self.sync_period_changed {
-                let _ = self.owner.set_sync_period(self.orig_sync_period);
+            if self.sync_period_changed
+                && let Err(err) = self.owner.set_sync_period(self.orig_sync_period)
+            {
+                tracing::error!(
+                    target: "storage",
+                    error = %err,
+                    orig_sync_period = self.orig_sync_period,
+                    "mdbx BulkEnvGuard failed to restore MDBX_opt_sync_period; poisoning environment"
+                );
+                self.owner.mark_bulk_restore_poisoned();
             }
             if self.safe_nosync_enabled {
                 // SAFETY: `self.owner.db.ptr().0` is a valid open `MDBX_env*` with no active RW
@@ -912,19 +977,30 @@ mod ffi_bridge {
                 // Note: libmdbx's `combine_durability_flags` also sets `MDBX_NOMETASYNC` when
                 // enabling `MDBX_SAFE_NOSYNC`, so we explicitly restore `MDBX_NOMETASYNC` to its
                 // exact original bit state as well!
-                unsafe {
-                    let _ = mdbx_sys::mdbx_env_set_flags(
+                let (rc_safe, rc_nometa) = unsafe {
+                    let rc1 = mdbx_sys::mdbx_env_set_flags(
                         self.owner.db.ptr().0,
                         mdbx_sys::MDBX_SAFE_NOSYNC as _,
                         false,
                     );
                     let had_nometasync =
                         (self.orig_flags & (mdbx_sys::MDBX_NOMETASYNC as u32)) != 0;
-                    let _ = mdbx_sys::mdbx_env_set_flags(
+                    let rc2 = mdbx_sys::mdbx_env_set_flags(
                         self.owner.db.ptr().0,
                         mdbx_sys::MDBX_NOMETASYNC as _,
                         had_nometasync,
                     );
+                    (rc1, rc2)
+                };
+                if rc_safe != mdbx_sys::MDBX_SUCCESS || rc_nometa != mdbx_sys::MDBX_SUCCESS {
+                    tracing::error!(
+                        target: "storage",
+                        rc_safe,
+                        rc_nometa,
+                        orig_flags = self.orig_flags,
+                        "mdbx BulkEnvGuard failed to restore durability flags; poisoning environment"
+                    );
+                    self.owner.mark_bulk_restore_poisoned();
                 }
             }
         }
@@ -939,6 +1015,7 @@ mod ffi_bridge {
         cursors: [Option<NonNull<mdbx_sys::MDBX_cursor>>; NUM_STORAGE_SLOTS],
         last_slot: usize,
         last_cursor: *mut mdbx_sys::MDBX_cursor,
+        order_guard: AscendingKeyGuard,
         txn: Option<MdbxTransaction<'a, RW, MdbxWriteKind>>,
         pending_bytes: usize,
         total_appended_bytes: u64,
@@ -1072,6 +1149,7 @@ mod ffi_bridge {
             key: &[u8],
             value: &[u8],
         ) -> Result<(), StateError> {
+            self.order_guard.check_and_record(slot, key)?;
             self.put_with_flag(slot, key, value, mdbx_sys::MDBX_APPEND as _, "bulk append")
         }
 
@@ -1089,7 +1167,25 @@ mod ffi_bridge {
             self.commit_chunk(false)?;
             // Dropping `self` restores `growth_step`, `txn_dp_limit`, and original sync flags.
             drop(self);
+            release_allocator_arenas();
             Ok(())
+        }
+    }
+
+    /// Releases retained per-thread glibc `malloc` arenas back to the OS on Linux/glibc after
+    /// multi-threaded bulk snapshot sorting (reclaims multi-GiB of dead sort arenas on large
+    /// imports). No-op on non-glibc platforms.
+    pub(super) fn release_allocator_arenas() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::ffi::c_int;
+            }
+            // SAFETY: `malloc_trim(0)` is a thread-safe glibc allocator hint that releases
+            // free top-of-heap/arena memory back to the OS with no invalid memory accesses.
+            unsafe {
+                let _ = malloc_trim(0);
+            }
         }
     }
 
@@ -1114,6 +1210,7 @@ mod ffi_bridge {
     pub(super) struct WriteMapBulkEnv {
         tables: [Table<'static>; NUM_STORAGE_SLOTS],
         db: Arc<MdbxDatabase<BulkWriteKind>>,
+        bulk_restore_poisoned: AtomicBool,
     }
 
     impl WriteMapBulkEnv {
@@ -1169,7 +1266,26 @@ mod ffi_bridge {
             let tables: [Table<'static>; NUM_STORAGE_SLOTS] = rebound
                 .try_into()
                 .expect("prime_for_permaopen created exactly NUM_STORAGE_SLOTS handles");
-            Ok(Self { tables, db })
+            Ok(Self {
+                tables,
+                db,
+                bulk_restore_poisoned: AtomicBool::new(false),
+            })
+        }
+
+        #[inline]
+        pub(super) fn mark_bulk_restore_poisoned(&self) {
+            self.bulk_restore_poisoned.store(true, Ordering::Release);
+        }
+
+        #[inline]
+        pub(super) fn ensure_not_bulk_poisoned(&self) -> Result<(), StateError> {
+            if self.bulk_restore_poisoned.load(Ordering::Acquire) {
+                return Err(StateError::Backend(
+                    "mdbx writemap bulk environment poisoned: failed to restore original geometry or sync options".to_owned(),
+                ));
+            }
+            Ok(())
         }
 
         pub(super) fn max_key_size(&self) -> Result<usize, StateError> {
@@ -1329,6 +1445,7 @@ mod ffi_bridge {
         }
 
         pub(super) fn begin_bulk_load(&self) -> Result<WriteMapBulkWriter<'_>, StateError> {
+            self.ensure_not_bulk_poisoned()?;
             let (_lower, _cur, upper, orig_grow) = self.env_geo_bytes()?;
             let orig_sync_bytes = self.get_sync_bytes()?;
             let orig_sync_period = self.get_sync_period()?;
@@ -1336,6 +1453,7 @@ mod ffi_bridge {
                 cursors: [None; NUM_STORAGE_SLOTS],
                 last_slot: usize::MAX,
                 last_cursor: std::ptr::null_mut(),
+                order_guard: AscendingKeyGuard::new(),
                 txn: None,
                 pending_bytes: 0,
                 total_appended_bytes: 0,
@@ -1369,6 +1487,7 @@ mod ffi_bridge {
         cursors: [Option<NonNull<mdbx_sys::MDBX_cursor>>; NUM_STORAGE_SLOTS],
         last_slot: usize,
         last_cursor: *mut mdbx_sys::MDBX_cursor,
+        order_guard: AscendingKeyGuard,
         txn: Option<MdbxTransaction<'a, RW, BulkWriteKind>>,
         pending_bytes: usize,
         total_appended_bytes: u64,
@@ -1526,16 +1645,51 @@ mod ffi_bridge {
         fn drop(&mut self) {
             self.close_cursors();
             drop(self.txn.take());
-            if self.grow_changed
-                && let Ok(orig_isize) = isize::try_from(self.orig_grow)
+            if self.grow_changed {
+                match isize::try_from(self.orig_grow) {
+                    Ok(orig_isize) => {
+                        if let Err(err) = self.owner.set_growth_step_bytes(orig_isize) {
+                            tracing::error!(
+                                target: "storage",
+                                error = %err,
+                                orig_grow = self.orig_grow,
+                                "mdbx WriteMapBulkWriter failed to restore growth_step; poisoning environment"
+                            );
+                            self.owner.mark_bulk_restore_poisoned();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "storage",
+                            error = %err,
+                            orig_grow = self.orig_grow,
+                            "mdbx WriteMapBulkWriter orig_grow overflow; poisoning environment"
+                        );
+                        self.owner.mark_bulk_restore_poisoned();
+                    }
+                }
+            }
+            if self.sync_bytes_changed
+                && let Err(err) = self.owner.set_sync_bytes(self.orig_sync_bytes)
             {
-                let _ = self.owner.set_growth_step_bytes(orig_isize);
+                tracing::error!(
+                    target: "storage",
+                    error = %err,
+                    orig_sync_bytes = self.orig_sync_bytes,
+                    "mdbx WriteMapBulkWriter failed to restore MDBX_opt_sync_bytes; poisoning environment"
+                );
+                self.owner.mark_bulk_restore_poisoned();
             }
-            if self.sync_bytes_changed {
-                let _ = self.owner.set_sync_bytes(self.orig_sync_bytes);
-            }
-            if self.sync_period_changed {
-                let _ = self.owner.set_sync_period(self.orig_sync_period);
+            if self.sync_period_changed
+                && let Err(err) = self.owner.set_sync_period(self.orig_sync_period)
+            {
+                tracing::error!(
+                    target: "storage",
+                    error = %err,
+                    orig_sync_period = self.orig_sync_period,
+                    "mdbx WriteMapBulkWriter failed to restore MDBX_opt_sync_period; poisoning environment"
+                );
+                self.owner.mark_bulk_restore_poisoned();
             }
         }
     }
@@ -1548,6 +1702,7 @@ mod ffi_bridge {
             key: &[u8],
             value: &[u8],
         ) -> Result<(), StateError> {
+            self.order_guard.check_and_record(slot, key)?;
             self.put_with_flag(
                 slot,
                 key,
@@ -1762,6 +1917,7 @@ impl FinalizedBackend for MdbxWriteMapBulkBackend {
         ops: &[StorageWriteOp],
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -1800,6 +1956,7 @@ impl FinalizedBackend for MdbxWriteMapBulkBackend {
     }
 
     fn clear_all(&self) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         let rw = self
             .env
             .db()
@@ -1815,6 +1972,7 @@ impl FinalizedBackend for MdbxWriteMapBulkBackend {
     }
 
     fn sync(&self) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         let _ = self
             .env
             .db()
@@ -2022,11 +2180,13 @@ impl MdbxBackend {
 
         let backend = MdbxWriteMapBulkBackend { env, dir_path };
         let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
-        let summary = state.load_from_v8_snapshot_with_options(input, load_options)?;
+        let result = state.load_from_v8_snapshot_with_options(input, load_options);
         // Drop `state` (and its `WriteMapBulkEnv`) before returning so the caller can immediately
-        // reopen `mdbx.dat` in normal `NoWriteMap` + `NoMetaSync` mode.
+        // reopen `mdbx.dat` in normal `NoWriteMap` + `NoMetaSync` mode, then trim retained glibc
+        // per-thread sort arenas on Linux.
         drop(state);
-        Ok(summary)
+        ffi_bridge::release_allocator_arenas();
+        result
     }
 
     /// Returns the filesystem directory containing `mdbx.dat` and `mdbx.lck`.
@@ -2075,6 +2235,11 @@ impl MdbxBackend {
     #[cfg(test)]
     pub(crate) fn sync_period_raw(&self) -> Result<u64, StateError> {
         self.env.get_sync_period()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_bulk_restore_for_test(&self) {
+        self.env.mark_bulk_restore_poisoned();
     }
 
     #[cfg(test)]
@@ -2658,6 +2823,7 @@ impl FinalizedBackend for MdbxBackend {
         ops: &[StorageWriteOp],
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -2702,6 +2868,7 @@ impl FinalizedBackend for MdbxBackend {
         ops: &[&StorageWriteOp],
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -2763,6 +2930,7 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn clear_all(&self) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         let rw = self
             .env
             .db()
@@ -2778,6 +2946,7 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn sync(&self) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         let _ = self
             .env
             .db()
@@ -2787,6 +2956,7 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn sync_async(&self) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
         match self.durability {
             DurabilityMode::Durable => self.sync(),
             // Non-blocking steady flush via `mdbx_env_sync_ex(env, false, true)`: clears
@@ -3367,8 +3537,16 @@ mod tests {
                 .append_sorted(StorageSlot::KeyValue, b"k_001", b"v1")
                 .expect_err("out-of-order key must fail under MDBX_APPEND");
             assert!(
-                err.to_string().contains("bulk append"),
+                err.to_string().contains("non-strictly-ascending")
+                    || err.to_string().contains("bulk append"),
                 "unexpected error: {err}"
+            );
+            let dup_err = bulk
+                .append_sorted(StorageSlot::KeyValue, b"k_002", b"v2_dup")
+                .expect_err("equal key must fail under strict append_sorted");
+            assert!(
+                dup_err.to_string().contains("non-strictly-ascending"),
+                "unexpected dup error: {dup_err}"
             );
             // Drop without finish() -> aborts txn and restores env flags/geometry/sync options.
         }
@@ -3445,6 +3623,86 @@ mod tests {
         assert_eq!(def_db.sync_bytes_raw().unwrap(), def_orig_sync_bytes);
         assert_eq!(def_db.sync_period_raw().unwrap(), def_orig_sync_period);
         assert_eq!(def_db.slot_len(StorageSlot::KeyValue).unwrap(), 1);
+
+        // 6. Strict-ascending enforcement on MemBackend (DefaultBulkLoadWriter) and WriteMapBulkEnv
+        //    for equal keys, AND bulk_restore_poisoned blocks subsequent commits/syncs!
+        let mem = MemBackend::new();
+        {
+            let mut mb = mem.begin_bulk_load().unwrap();
+            mb.append_sorted(StorageSlot::KeyValue, b"k1", b"v1")
+                .unwrap();
+            let err = mb
+                .append_sorted(StorageSlot::KeyValue, b"k1", b"v1_dup")
+                .expect_err("DefaultBulkLoadWriter must reject duplicate key in append_sorted");
+            assert!(err.to_string().contains("non-strictly-ascending"));
+            // `put_unsorted` still allows arbitrary overwrites on SnapshotMeta.
+            mb.put_unsorted(StorageSlot::SnapshotMeta, b"m", b"1")
+                .unwrap();
+            mb.put_unsorted(StorageSlot::SnapshotMeta, b"m", b"2")
+                .unwrap();
+            mb.finish().unwrap();
+        }
+        {
+            let mut wm_bulk = wm_env.begin_bulk_load().unwrap();
+            wm_bulk
+                .append_sorted(StorageSlot::KeyValue, b"a", b"1")
+                .unwrap();
+            let err = wm_bulk
+                .append_sorted(StorageSlot::KeyValue, b"a", b"2")
+                .expect_err("WriteMapBulkWriter must reject duplicate key in append_sorted");
+            assert!(err.to_string().contains("non-strictly-ascending"));
+        }
+
+        // Poisoned `bulk_restore_poisoned` must fail closed on subsequent writes & syncs!
+        def_db.poison_bulk_restore_for_test();
+        let op = StorageWriteOp::Put {
+            slot: StorageSlot::KeyValue,
+            key: b"k2".to_vec(),
+            value: b"v2".to_vec(),
+        };
+        assert!(
+            def_db
+                .apply_batch(std::slice::from_ref(&op), Some(DurabilityMode::Durable))
+                .expect_err("poisoned env must reject apply_batch")
+                .to_string()
+                .contains("poisoned")
+        );
+        assert!(
+            def_db
+                .apply_batch_refs(&[&op], Some(DurabilityMode::Durable))
+                .expect_err("poisoned env must reject apply_batch_refs")
+                .to_string()
+                .contains("poisoned")
+        );
+        assert!(
+            def_db
+                .sync()
+                .expect_err("poisoned env must reject sync")
+                .to_string()
+                .contains("poisoned")
+        );
+        assert!(
+            def_db
+                .sync_async()
+                .expect_err("poisoned env must reject sync_async")
+                .to_string()
+                .contains("poisoned")
+        );
+        assert!(
+            def_db
+                .clear_all()
+                .expect_err("poisoned env must reject clear_all")
+                .to_string()
+                .contains("poisoned")
+        );
+        assert!(
+            def_db
+                .begin_bulk_load()
+                .err()
+                .expect("poisoned env must reject begin_bulk_load")
+                .to_string()
+                .contains("poisoned")
+        );
     }
 
     #[test]

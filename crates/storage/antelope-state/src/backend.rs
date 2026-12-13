@@ -211,11 +211,87 @@ pub trait BulkLoadWriter {
 
 const DEFAULT_BULK_BATCH_OPS: usize = 32_768;
 
+/// Zero-allocation per-slot last-key tracker (`<= 128` B inline covers 100% of Antelope consensus
+/// keys; rare oversized keys spill to heap) used to enforce strict `key > last_key` ordering
+/// across every [`BulkLoadWriter::append_sorted`] implementation (catching equal-key and
+/// out-of-order sorter bugs loudly instead of letting them silently overwrite).
+pub(crate) enum LastKeyBuf {
+    Empty,
+    Inline { len: u8, buf: [u8; 128] },
+    Heap(Vec<u8>),
+}
+
+impl LastKeyBuf {
+    #[inline]
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::Empty => None,
+            Self::Inline { len, buf } => Some(&buf[..usize::from(*len)]),
+            Self::Heap(v) => Some(v.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, key: &[u8]) {
+        if key.len() <= 128 {
+            let mut buf = [0u8; 128];
+            buf[..key.len()].copy_from_slice(key);
+            *self = Self::Inline {
+                len: key.len() as u8,
+                buf,
+            };
+        } else {
+            match self {
+                Self::Heap(v) => {
+                    v.clear();
+                    v.extend_from_slice(key);
+                }
+                _ => *self = Self::Heap(key.to_vec()),
+            }
+        }
+    }
+}
+
+/// Per-slot strict-ascending key guard shared by [`DefaultBulkLoadWriter`] and native MDBX
+/// bulk-load writers.
+pub(crate) struct AscendingKeyGuard {
+    last: [LastKeyBuf; NUM_STORAGE_SLOTS],
+}
+
+impl AscendingKeyGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            last: std::array::from_fn(|_| LastKeyBuf::Empty),
+        }
+    }
+
+    /// Verifies `key > last_key` for `slot` (rejecting both out-of-order `<` and duplicate `==`
+    /// keys) and records `key` as the new last key.
+    #[inline]
+    pub(crate) fn check_and_record(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+    ) -> Result<(), StateError> {
+        let entry = &mut self.last[slot as usize];
+        if let Some(prev) = entry.as_slice()
+            && key <= prev
+        {
+            return Err(StateError::Backend(format!(
+                "bulk append non-strictly-ascending key in slot {slot:?} (duplicate or out-of-order key)"
+            )));
+        }
+        entry.set(key);
+        Ok(())
+    }
+}
+
 /// Fallback [`BulkLoadWriter`] batching writes into [`FinalizedBackend::apply_batch`] calls
 /// (`DurabilityMode::Deferred`) for backends without a specialized native append cursor.
 struct DefaultBulkLoadWriter<'a, B: FinalizedBackend + ?Sized> {
     backend: &'a B,
     batch: Vec<StorageWriteOp>,
+    order_guard: AscendingKeyGuard,
 }
 
 impl<'a, B: FinalizedBackend + ?Sized> DefaultBulkLoadWriter<'a, B> {
@@ -223,6 +299,7 @@ impl<'a, B: FinalizedBackend + ?Sized> DefaultBulkLoadWriter<'a, B> {
         Self {
             backend,
             batch: Vec::with_capacity(DEFAULT_BULK_BATCH_OPS),
+            order_guard: AscendingKeyGuard::new(),
         }
     }
 
@@ -231,6 +308,19 @@ impl<'a, B: FinalizedBackend + ?Sized> DefaultBulkLoadWriter<'a, B> {
             self.backend
                 .apply_batch(&self.batch, Some(DurabilityMode::Deferred))?;
             self.batch.clear();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_op(&mut self, slot: StorageSlot, key: &[u8], value: &[u8]) -> Result<(), StateError> {
+        self.batch.push(StorageWriteOp::Put {
+            slot,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
+        if self.batch.len() >= DEFAULT_BULK_BATCH_OPS {
+            self.flush()?;
         }
         Ok(())
     }
@@ -243,15 +333,8 @@ impl<B: FinalizedBackend + ?Sized> BulkLoadWriter for DefaultBulkLoadWriter<'_, 
         key: &[u8],
         value: &[u8],
     ) -> Result<(), StateError> {
-        self.batch.push(StorageWriteOp::Put {
-            slot,
-            key: key.to_vec(),
-            value: value.to_vec(),
-        });
-        if self.batch.len() >= DEFAULT_BULK_BATCH_OPS {
-            self.flush()?;
-        }
-        Ok(())
+        self.order_guard.check_and_record(slot, key)?;
+        self.push_op(slot, key, value)
     }
 
     fn put_unsorted(
@@ -260,7 +343,7 @@ impl<B: FinalizedBackend + ?Sized> BulkLoadWriter for DefaultBulkLoadWriter<'_, 
         key: &[u8],
         value: &[u8],
     ) -> Result<(), StateError> {
-        self.append_sorted(slot, key, value)
+        self.push_op(slot, key, value)
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), StateError> {

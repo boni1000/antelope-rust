@@ -225,8 +225,8 @@ pub struct NodeConfigSection {
     pub mdbx_max_size_gb: Option<u64>,
     /// MDBX incremental growth step in MiB during normal runtime (default `64` MiB; must be `>= 1`).
     pub mdbx_growth_step_mb: Option<u64>,
-    /// RAM budget in MiB for sorting snapshot sections before spilling compressed runs during
-    /// bulk snapshot import (default `1024` MiB; must be `>= 16`).
+    /// RAM budget in MiB for sorting/bucketing snapshot sections before spilling compressed runs
+    /// during bulk snapshot import (default `2048` MiB on 64-bit, `256` MiB on 32-bit; must be `>= 16`).
     pub snapshot_sort_memory_mb: Option<u64>,
     /// Optional temporary directory for external-sort spill files during bulk snapshot import
     /// (defaults to `<state_dir>/.snapshot-sort-tmp`).
