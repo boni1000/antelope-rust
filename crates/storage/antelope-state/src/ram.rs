@@ -4,6 +4,7 @@
 //! `permission_link_object.hpp:68-73`, `generated_transaction_object.hpp:107-112`,
 //! `apply_context.cpp:670-921`, `eosio_contract.cpp:117-447`).
 
+use antelope_primitives::varuint32_encoded_len;
 use hyperion_snapshot::BinWriter;
 use hyperion_snapshot::types::{Authority, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -219,12 +220,37 @@ impl RamDeltaList {
     }
 }
 
-/// Computes `fc::raw::pack_size(public_key)` matching Spring's `shared_authority::get_billable_size()`.
+/// Computes `fc::raw::pack_size(public_key)` (wire encoding of `fc::crypto::public_key`).
+///
+/// For authority RAM billing (`shared_authority::get_billable_size()`), Spring stores keys in
+/// `shared_public_key` where WebAuthn keys are wrapped in a `shared_string` with an extra
+/// `varuint32` length prefix; use [`shared_public_key_billable_size`] instead.
 #[must_use]
 pub fn public_key_pack_size(key: &PublicKey) -> u64 {
     let mut w = BinWriter::new();
     key.encode(&mut w);
     w.as_slice().len() as u64
+}
+
+/// Computes exact `fc::raw::pack_size(shared_public_key)` matching Spring's
+/// `shared_authority::get_billable_size()` (`authority.hpp:274-284`).
+///
+/// In Spring, `shared_public_key` is
+/// `std::variant<public_key_shim (K1), r1::public_key_shim, shared_string>`.
+/// A WebAuthn key is stored inside `shared_string` holding the packed `webauthn::public_key`
+/// (`inner_len = 33 + 1 + varuint32(rpid.len) + rpid.len`), so `fc::raw::pack_size(k.key)` is
+/// `1 (variant tag) + varuint32(inner_len) + inner_len`.
+/// Fixed-size `K1` and `R1` keys match [`public_key_pack_size`] (`1 + 33 = 34`).
+#[must_use]
+pub fn shared_public_key_billable_size(key: &PublicKey) -> u64 {
+    match key {
+        PublicKey::WebAuthn { rpid, .. } => {
+            let rpid_len = rpid.len();
+            let inner_len = 33 + 1 + varuint32_encoded_len(rpid_len as u32) + rpid_len;
+            (1 + varuint32_encoded_len(inner_len as u32) + inner_len) as u64
+        }
+        PublicKey::K1(_) | PublicKey::R1(_) => public_key_pack_size(key),
+    }
 }
 
 /// Computes exact `shared_authority::get_billable_size()` (`authority.hpp:274-284`).
@@ -235,7 +261,7 @@ pub fn authority_billable_size(auth: &Authority) -> u64 {
     let mut keys_size = 0u64;
     for kw in &auth.keys {
         keys_size += BILLABLE_SIZE_KEY_WEIGHT;
-        keys_size += public_key_pack_size(&kw.key);
+        keys_size += shared_public_key_billable_size(&kw.key);
     }
     accounts_size + waits_size + keys_size
 }
@@ -433,6 +459,94 @@ mod tests {
         };
         // Standard newaccount with 1 K1 key on owner & active: 2048 + 2*288 + 2*50 = 2724
         assert_eq!(newaccount_ram_delta(&simple, &simple), 2724);
+    }
+
+    #[test]
+    fn webauthn_authority_billable_size_matches_spring_shared_string() {
+        // Valid compressed P-256 generator point
+        let p256_point: [u8; 33] = [
+            0x03, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
+            0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39,
+            0x45, 0xd8, 0x98, 0xc2, 0x96,
+        ];
+
+        // 1. Exact Vaulta mainnet wilybench.gm key: rpid = "vaulta.anchorwallet.io" (22 bytes).
+        //    inner_len = 33 + 1 + 1 + 22 = 57, varuint32(57) = 1.
+        //    wire public_key_pack_size = 1 + 57 = 58 (unchanged).
+        //    shared_public_key billable = 1 + 1 + 57 = 59.
+        //    key_weight = 16 + 59 = 75.
+        let wa_key = PublicKey::WebAuthn {
+            point: p256_point,
+            user_presence: 1,
+            rpid: "vaulta.anchorwallet.io".to_owned(),
+        };
+        assert_eq!(public_key_pack_size(&wa_key), 58);
+        assert_eq!(shared_public_key_billable_size(&wa_key), 59);
+
+        let wa_auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: wa_key,
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(authority_billable_size(&wa_auth), 75);
+        assert_eq!(permission_billable_size(&wa_auth), 288 + 75);
+        // Native newaccount with 1 WA key on owner and 1 on active: 2048 + 2*288 + 2*75 = 2774
+        assert_eq!(newaccount_ram_delta(&wa_auth, &wa_auth), 2774);
+
+        // 2. Boundary: rpid.len() == 92 => inner_len = 33 + 1 + 1 + 92 = 127 => varuint32(127) = 1.
+        let wa_127 = PublicKey::WebAuthn {
+            point: p256_point,
+            user_presence: 1,
+            rpid: "a".repeat(92),
+        };
+        assert_eq!(public_key_pack_size(&wa_127), 128);
+        assert_eq!(shared_public_key_billable_size(&wa_127), 1 + 1 + 127);
+        let auth_127 = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: wa_127,
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(authority_billable_size(&auth_127), 16 + 129);
+
+        // 3. Boundary: rpid.len() == 93 => inner_len = 33 + 1 + 1 + 93 = 128 => varuint32(128) = 2.
+        let wa_128 = PublicKey::WebAuthn {
+            point: p256_point,
+            user_presence: 1,
+            rpid: "a".repeat(93),
+        };
+        assert_eq!(public_key_pack_size(&wa_128), 129);
+        assert_eq!(shared_public_key_billable_size(&wa_128), 1 + 2 + 128);
+        let auth_128 = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: wa_128,
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(authority_billable_size(&auth_128), 16 + 131);
+
+        // 4. K1 and R1 remain unchanged (34 bytes key + 16 = 50 bytes per key_weight).
+        let k1 = PublicKey::K1([2u8; 33]);
+        let r1 = PublicKey::R1(p256_point);
+        assert_eq!(shared_public_key_billable_size(&k1), 34);
+        assert_eq!(shared_public_key_billable_size(&r1), 34);
+        let r1_auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight { key: r1, weight: 1 }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        assert_eq!(authority_billable_size(&r1_auth), 50);
     }
 
     #[test]
