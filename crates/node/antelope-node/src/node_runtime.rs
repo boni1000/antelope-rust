@@ -5460,6 +5460,21 @@ fn open_and_probe_state_with_mdbx_options(
     Ok((opened, decision, wal_guard))
 }
 
+/// Composes protocol-profile MDBX invariants (e.g. Wire's 16 KiB creation page size and
+/// `3,084 B` minimum `max_key_size`) onto operator-configured `[node]` MDBX geometry without
+/// discarding `mdbx_max_size_gb` / `mdbx_growth_step_mb`.
+fn compose_profile_mdbx_options(
+    profile: antelope_primitives::ProtocolProfile,
+    mut base: MdbxOptions,
+) -> MdbxOptions {
+    if profile == antelope_primitives::ProtocolProfile::WireSysioV1 {
+        let wire = MdbxOptions::for_wire_profile();
+        base.page_size = wire.page_size;
+        base.min_max_key_size_bytes = wire.min_max_key_size_bytes;
+    }
+    base
+}
+
 fn open_and_probe_state_with_limits(
     config: &NodeRuntimeConfig,
     limits: ReversibleLimits,
@@ -5520,12 +5535,8 @@ fn open_and_probe_state_with_limits(
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
-            let mdbx_options = match config.spec.extensions.profile {
-                antelope_primitives::ProtocolProfile::WireSysioV1 => {
-                    MdbxOptions::for_wire_profile()
-                }
-                antelope_primitives::ProtocolProfile::Spring => MdbxOptions::default(),
-            };
+            let mdbx_options =
+                compose_profile_mdbx_options(config.spec.extensions.profile, mdbx_options);
             let backend = Arc::new(
                 MdbxBackend::open_or_create_with_options(
                     &path,
@@ -5862,7 +5873,10 @@ impl NodeRuntime {
             // Regenerate its checkpoint before replacing the partial state.
             probe_cfg.reset_from_snapshot = true;
         }
-        let mdbx_options = storage_cfg.mdbx_options()?;
+        let mdbx_options = compose_profile_mdbx_options(
+            config.spec.extensions.profile,
+            storage_cfg.mdbx_options()?,
+        );
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let (mut opened_state, resume_decision, mut reversible_wal_guard) =
             tokio::task::spawn_blocking(move || {
@@ -27767,9 +27781,12 @@ key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]
         let mut wire_cfg = test_config(wire_dir.clone(), ReplayBackendKind::Mdbx);
         wire_cfg.chain_id = chain_id;
         wire_cfg.spec = wire_spec.clone();
-        let (opened, _decision) =
-            open_and_probe_state_with_limits(&wire_cfg, ReversibleLimits::default())
-                .expect("open fresh wire MDBX");
+        let (opened, _decision) = open_and_probe_state_with_limits(
+            &wire_cfg,
+            ReversibleLimits::default(),
+            MdbxOptions::default(),
+        )
+        .expect("open fresh wire MDBX");
         drop(opened);
 
         let wire_db = MdbxBackend::open_or_create_with_options(
@@ -27808,7 +27825,11 @@ key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]
         let mut bad_cfg = test_config(small_dir, ReplayBackendKind::Mdbx);
         bad_cfg.chain_id = chain_id;
         bad_cfg.spec = wire_spec;
-        let err = match open_and_probe_state_with_limits(&bad_cfg, ReversibleLimits::default()) {
+        let err = match open_and_probe_state_with_limits(
+            &bad_cfg,
+            ReversibleLimits::default(),
+            MdbxOptions::default(),
+        ) {
             Ok(_) => panic!("Wire-profile open_and_probe_state_with_limits must reject 4 KiB MDBX"),
             Err(err) => err,
         };
