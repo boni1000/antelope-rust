@@ -383,6 +383,11 @@ impl Link {
                 )
                 .await?;
             }
+            // Both proofs are on the wire and the peer's holds, so the peer may already count
+            // this session as authenticated and send private frames. If registering it fails
+            // from here on, the session ends; continued as an ordinary one it would read
+            // those frames as misbehaviour by a peer that did nothing wrong.
+            unsafe_fallback = true;
             let verifier = Arc::clone(&service);
             let outbound = self.outbound.clone();
             let endpoint = endpoint.map(str::to_owned);
@@ -893,6 +898,8 @@ mod tests {
         allow_stale: std::sync::atomic::AtomicBool,
         /// Makes signing fail while verification still works.
         cannot_prove: std::sync::atomic::AtomicBool,
+        /// Makes registering a verified session fail.
+        cannot_register: std::sync::atomic::AtomicBool,
     }
 
     impl Fixture {
@@ -949,6 +956,7 @@ mod tests {
                 stale: false.into(),
                 allow_stale: false.into(),
                 cannot_prove: false.into(),
+                cannot_register: false.into(),
             })
         }
         fn key_packet(&self) -> SignedBpPeeringKey {
@@ -1002,6 +1010,10 @@ mod tests {
             allow_stale: bool,
         ) -> Result<watch::Receiver<bool>> {
             ensure!(self.admits(allow_stale), "authority suspended");
+            ensure!(
+                !self.cannot_register.load(Ordering::Acquire),
+                "no room for another session"
+            );
             self.registered.store(id, Ordering::Release);
             self.admitted.fetch_add(1, Ordering::AcqRel);
             self.allow_stale.store(allow_stale, Ordering::Release);
@@ -1179,10 +1191,34 @@ mod tests {
         to_a.send_raw_frame(&payload(1, &proof_b).unwrap(), T)
             .await
             .unwrap();
-        // The listener refuses and gives no proof of its own: its go-away arrives, or it
-        // has already closed the socket.
-        read_no_proof(&mut from_a, T).await;
-        assert!(from_a.recv_frame_payload(T).await.is_err());
+        // The listener refuses and gives no proof of its own: its authentication go-away
+        // arrives, or it has already closed the socket. A timeout is not a refusal.
+        loop {
+            match from_a.recv_frame_payload(T).await {
+                Ok(frame) => {
+                    assert!(
+                        !frame.starts_with(&[16, 1]),
+                        "the listener sent its proof to a peer it had not verified"
+                    );
+                    if matches!(
+                        NetMessage::decode_payload(&frame),
+                        Ok(NetMessage::GoAway(go)) if go.reason == GoAwayReason::Authentication
+                    ) {
+                        break;
+                    }
+                }
+                Err(crate::p2p::P2pError::Closed) => break,
+                Err(crate::p2p::P2pError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break;
+                }
+                Err(other) => panic!("the listener did not refuse the relayed proof: {other:?}"),
+            }
+        }
         assert_eq!(producer_a.admitted.load(Ordering::Acquire), 0);
         assert_eq!(producer_a.registered.load(Ordering::Acquire), 0);
         assert!(producer_a.received.lock().unwrap().is_empty());
@@ -1354,6 +1390,48 @@ mod tests {
             }
             assert_eq!(ours.admitted.load(Ordering::Acquire), 0, "{mode:?}");
             assert_eq!(link.producer(), None, "{mode:?}");
+        }
+    }
+
+    /// Once both proofs are on the wire the peer may already count the session as
+    /// authenticated and send private frames. If this node then cannot register the session
+    /// it ends it, in `prefer` as in `required`: continued as an ordinary session it would
+    /// take those frames for misbehaviour by a peer that did nothing wrong.
+    #[tokio::test]
+    async fn a_failure_after_both_proofs_ends_the_session_in_every_mode() {
+        for role in [AuthRole::Listener, AuthRole::Dialer] {
+            for mode in [Mode::Prefer, Mode::Required] {
+                let listening = role == AuthRole::Listener;
+                let (ours, theirs) = (Fixture::new(1), Fixture::new(2));
+                ours.cannot_register.store(true, Ordering::Release);
+                let (node, peer_node) = (Checksum256([0x11; 32]), Checksum256([0x22; 32]));
+                let (mut near, mut far) = pipe();
+                let hs = bp_handshake(peer_node);
+                let (mut link, _out) = Link::new(Some(ours.clone()));
+                let peer = async {
+                    let mine = AuthChallenge::fresh(now_ms()).unwrap();
+                    far.write(payload(0, &mine).unwrap(), T).await.unwrap();
+                    let other: AuthChallenge = decode(&far.read(T).await.unwrap(), 0).unwrap();
+                    let proving = transcript(
+                        role.opposite(),
+                        peer_node,
+                        node,
+                        other.challenge_nonce,
+                        mine.challenge_nonce,
+                    );
+                    let proof = theirs.prove(&proving, now_ms(), false).unwrap();
+                    far.write(payload(1, &proof).unwrap(), T).await.unwrap();
+                    // This node's proof arrives too: the peer now holds both.
+                    assert_eq!(far.read(T).await.unwrap().first(), Some(&16));
+                };
+                let (result, ()) = tokio::join!(
+                    link.authenticate(&mut near, mode, role, CHAIN, node, &hs, 7, None, None),
+                    peer,
+                );
+                assert!(result.is_err(), "listening={listening} {mode:?}");
+                assert_eq!(ours.admitted.load(Ordering::Acquire), 0, "{mode:?}");
+                assert_eq!(link.producer(), None, "{mode:?}");
+            }
         }
     }
 
