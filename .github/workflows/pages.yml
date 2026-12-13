@@ -9,6 +9,7 @@ on:
       - ".agents/skills/**"
       - "specs/**"
       - "README.md"
+      - "CHANGELOG.md"
       - "tools/build-docs.py"
       - "tools/site/**"
       - "tools/light-client-demo/**"
