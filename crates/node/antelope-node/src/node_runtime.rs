@@ -15934,7 +15934,6 @@ async fn run_outbound_p2p_session(
     // `populate_handshake` throttle, see `rehandshake_reply`), starting with the initial one.
     let mut last_handshake_sent = Some((head.head_block_id, Instant::now()));
 
-    let peer_ip = client.peer_socket_addr().map(|addr| addr.ip());
     let peer_sock_addr = client
         .peer_socket_addr()
         .filter(|_| dynamic_producer.is_none())
@@ -15985,7 +15984,7 @@ async fn run_outbound_p2p_session(
     // A producer verified on a connection this node dialed is as good a reason to keep a
     // pending slot for its host as one verified on the listener. The address stays in memory.
     if let Some(ip) = peer_ip.filter(|_| bp_link.producer().is_some()) {
-        peer_registry.bp_preauth().mark_authenticated(ip);
+        peer_registry.bp_known_hosts().mark_authenticated(ip);
     }
     let mesh_suppresses_tx =
         bp_link.blocks_only() || (dynamic_producer.is_some() && suppress_tx_gossip);

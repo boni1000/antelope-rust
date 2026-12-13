@@ -2092,9 +2092,9 @@ pub struct PeerRegistry {
     inbound_refused_host_limit: AtomicU64,
     inbound_refused_cooldown: AtomicU64,
     bp_preauth_refused: AtomicU64,
-    /// Shared by the listener and the outbound sessions: either can learn that a host
-    /// authenticated.
-    bp_preauth: Arc<bp::PreauthBudget>,
+    /// Shared by every listener and the outbound sessions: any of them can learn that a
+    /// host authenticated.
+    bp_known_hosts: Arc<bp::KnownHosts>,
     inbound_trx_dropped_failure_budget: AtomicU64,
     inbound_block_decodes: AtomicU64,
     peer_blocks_duplicate_skipped: AtomicU64,
@@ -2199,7 +2199,7 @@ impl PeerRegistry {
             inbound_refused_host_limit: AtomicU64::new(0),
             inbound_refused_cooldown: AtomicU64::new(0),
             bp_preauth_refused: AtomicU64::new(0),
-            bp_preauth: Arc::new(bp::PreauthBudget::default()),
+            bp_known_hosts: Arc::default(),
             inbound_trx_dropped_failure_budget: AtomicU64::new(0),
             inbound_block_decodes: AtomicU64::new(0),
             peer_blocks_duplicate_skipped: AtomicU64::new(0),
@@ -2256,12 +2256,12 @@ impl PeerRegistry {
             .expect("all decode slots free")
     }
 
-    /// The budget for private handshakes that have not authenticated yet.
-    pub(crate) fn bp_preauth(&self) -> &Arc<bp::PreauthBudget> {
-        &self.bp_preauth
+    /// The hosts that completed BP authentication with this node.
+    pub(crate) fn bp_known_hosts(&self) -> &Arc<bp::KnownHosts> {
+        &self.bp_known_hosts
     }
 
-    /// Counts one private handshake refused by [`PeerRegistry::bp_preauth`].
+    /// Counts one private handshake refused by a listener's [`bp::PreauthBudget`].
     pub(crate) fn record_bp_preauth_refused(&self) {
         self.bp_preauth_refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -3293,7 +3293,10 @@ impl P2pServer {
                 config.bp_auth_mode != BpMode::Off,
             );
         }
-        let preauth = Arc::clone(registry.bp_preauth());
+        // One budget per listener. Only the record of authenticated hosts is the node's.
+        let preauth = Arc::new(bp::PreauthBudget::new(Arc::clone(
+            registry.bp_known_hosts(),
+        )));
         let admission = crate::p2p_admission::InboundAdmission::new(config.inbound_admission);
         let max_frame_bytes = config.max_frame_bytes;
 

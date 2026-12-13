@@ -577,24 +577,82 @@ const MAX_PENDING_PER_HOST: usize = 4;
 /// Handshakes a host may start in a burst; one is given back every `HOST_REFILL_MS`.
 const HOST_BURST: u8 = 6;
 const HOST_REFILL_MS: u64 = 500;
-/// Hosts with a budget entry. Hosts that authenticated before are tracked beyond it.
+/// How long an idle bucket is kept: the time in which a spent one is full again, so that
+/// dropping it gives its host nothing.
+const IDLE_RETENTION: Duration = Duration::from_millis(HOST_BURST as u64 * HOST_REFILL_MS);
+/// Hosts with a budget entry on one listener.
 const MAX_TRACKED_HOSTS: usize = 4096;
 /// Hosts remembered as having authenticated; the least recently authenticated is forgotten
 /// first.
 const MAX_KNOWN_HOSTS: usize = 1024;
 
-/// Admission for private handshakes that have not authenticated yet.
+/// Hosts that completed BP authentication with this node since it started, on any of its
+/// listeners or on a connection it dialed. One record for the node.
 ///
 /// A host is an IPv4 address or an IPv6 `/64`, the unit every other inbound limit is keyed
-/// on: one IPv6 subscriber controls a whole `/64`, so a budget per address is no budget
-/// for it.
+/// on.
 ///
-/// Hosts that completed BP authentication with this node, in either direction, are
-/// remembered for the life of the process. They alone may use the last
-/// [`RESERVED_FOR_KNOWN`] pending slots, and they are never refused for want of room in the
-/// host table. The per-host limits apply to them like to anybody else.
+/// Being remembered is a priority for pending slots and nothing else: every session still
+/// has to authenticate. The record belongs to the address, not to the credential, and it
+/// does not expire. It outlives the producer's place in the schedule and the certificate
+/// that earned it, and whoever holds the address later inherits it, until
+/// [`MAX_KNOWN_HOSTS`] more recent hosts push it out or the node restarts. An expiry would
+/// have to be refreshed by live sessions to be of use, because the peers the reserved slots
+/// are for are the ones that stay connected for days and then need to reconnect.
 #[derive(Default)]
-pub(crate) struct PreauthBudget(Mutex<AdmissionState>);
+pub(crate) struct KnownHosts(Mutex<KnownState>);
+#[derive(Default)]
+struct KnownState {
+    /// Each host with the order in which it last authenticated.
+    hosts: HashMap<HostKey, u64>,
+    by_order: BTreeMap<u64, HostKey>,
+    seq: u64,
+}
+impl KnownHosts {
+    fn state(&self) -> std::sync::MutexGuard<'_, KnownState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records that a session with this host completed BP authentication, as listener or as
+    /// dialer.
+    pub(crate) fn mark_authenticated(&self, ip: IpAddr) {
+        let host = HostKey::new(ip);
+        let mut guard = self.state();
+        let state = &mut *guard;
+        state.seq += 1;
+        let seq = state.seq;
+        if let Some(previous) = state.hosts.insert(host, seq) {
+            state.by_order.remove(&previous);
+        }
+        state.by_order.insert(seq, host);
+        while state.hosts.len() > MAX_KNOWN_HOSTS {
+            let Some((_, oldest)) = state.by_order.pop_first() else {
+                break;
+            };
+            state.hosts.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_known(&self, ip: IpAddr) -> bool {
+        self.state().hosts.contains_key(&HostKey::new(ip))
+    }
+}
+
+/// One listener's admission for private handshakes that have not authenticated yet.
+///
+/// Slots, credits and the host table belong to the listener: what happens on a public
+/// listener must not use up a dedicated one's. Only the record of hosts that authenticated
+/// ([`KnownHosts`]) is shared. Those hosts alone may use the last [`RESERVED_FOR_KNOWN`]
+/// pending slots, and they are never refused for want of room in the host table. The
+/// per-host limits apply to them like to anybody else.
+#[derive(Default)]
+pub(crate) struct PreauthBudget {
+    known: Arc<KnownHosts>,
+    state: Mutex<AdmissionState>,
+}
 #[derive(Default)]
 struct AdmissionState {
     active: usize,
@@ -603,10 +661,6 @@ struct AdmissionState {
     hosts: HashMap<HostKey, HostBudget>,
     // Only idle hosts appear here, ordered by the time their last permit was dropped.
     idle: BTreeSet<(Instant, HostKey)>,
-    /// Hosts that completed BP authentication, with the order in which they last did.
-    known: HashMap<HostKey, u64>,
-    known_order: BTreeMap<u64, HostKey>,
-    known_seq: u64,
 }
 struct HostBudget {
     active: usize,
@@ -619,10 +673,18 @@ pub(crate) struct Permit {
     host: HostKey,
     /// Whether this permit counts against the share open to hosts that never authenticated.
     unverified: bool,
+    released: bool,
 }
 impl PreauthBudget {
+    pub(crate) fn new(known: Arc<KnownHosts>) -> Self {
+        Self {
+            known,
+            state: Mutex::default(),
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, AdmissionState> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -633,32 +695,43 @@ impl PreauthBudget {
 
     fn admit_at(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Option<Permit> {
         let host = HostKey::new(ip);
+        // Lock order: the known hosts, then this budget. A permit takes only the second.
+        let known_hosts = self.known.state();
+        let known = known_hosts.hosts.contains_key(&host);
         let mut guard = self.state();
         let state = &mut *guard;
-        let known = state.known.contains_key(&host);
         if state.active >= MAX_PENDING
             || (!known && state.active_unverified >= MAX_PENDING - RESERVED_FOR_KNOWN)
         {
             return None;
         }
-        if !state.hosts.contains_key(&host) {
-            let limit = if known {
-                MAX_TRACKED_HOSTS + MAX_KNOWN_HOSTS
+        if state.hosts.len() >= MAX_TRACKED_HOSTS && !state.hosts.contains_key(&host) {
+            let victim = if known {
+                // A host that authenticated before is not refused for want of room: filling
+                // the table with addresses must not be a way to shut it out. It takes the
+                // place of the oldest idle host that never authenticated, whatever its age.
+                // That host gets a fresh bucket if it returns, which the share open to
+                // unverified hosts still bounds. A known host's bucket is never given up
+                // this way, or a spent one would come back full. There are at most
+                // `MAX_KNOWN_HOSTS` of those and `MAX_PENDING` busy entries, so a full table
+                // always has such a victim.
+                state
+                    .idle
+                    .iter()
+                    .find(|(_, idle)| !known_hosts.hosts.contains_key(idle))
+                    .copied()
             } else {
-                MAX_TRACKED_HOSTS
+                state
+                    .idle
+                    .first()
+                    .copied()
+                    .filter(|(since, _)| now.duration_since(*since) >= IDLE_RETENTION)
             };
-            if state.hosts.len() >= limit {
-                let (since, old) = *state.idle.first()?;
-                // Retain recent buckets until their full burst would be available again. A
-                // host that authenticated before is not refused for want of room: filling
-                // the table with addresses must not be a way to shut it out.
-                if !known && now.duration_since(since) < Duration::from_secs(3) {
-                    return None;
-                }
-                state.idle.pop_first();
-                state.hosts.remove(&old);
-            }
+            let victim = victim?;
+            state.idle.remove(&victim);
+            state.hosts.remove(&victim.1);
         }
+        drop(known_hosts);
         let entry = state.hosts.entry(host).or_insert(HostBudget {
             active: 0,
             credits: HOST_BURST,
@@ -689,36 +762,20 @@ impl PreauthBudget {
             budget: self.clone(),
             host,
             unverified: !known,
+            released: false,
         })
     }
 
-    /// Records that a session with this host completed BP authentication, as listener or as
-    /// dialer. The host may then use the reserved pending slots.
+    /// Records that a session on this listener completed BP authentication.
     pub(crate) fn mark_authenticated(&self, ip: IpAddr) {
-        let host = HostKey::new(ip);
-        let mut guard = self.state();
-        let state = &mut *guard;
-        state.known_seq += 1;
-        let seq = state.known_seq;
-        if let Some(previous) = state.known.insert(host, seq) {
-            state.known_order.remove(&previous);
-        }
-        state.known_order.insert(seq, host);
-        while state.known.len() > MAX_KNOWN_HOSTS {
-            let Some((_, oldest)) = state.known_order.pop_first() else {
-                break;
-            };
-            state.known.remove(&oldest);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_known(&self, ip: IpAddr) -> bool {
-        self.state().known.contains_key(&HostKey::new(ip))
+        self.known.mark_authenticated(ip);
     }
 }
-impl Drop for Permit {
-    fn drop(&mut self) {
+impl Permit {
+    fn release(&mut self, now: Instant) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
         let mut guard = self.budget.state();
         let state = &mut *guard;
         state.active -= 1;
@@ -728,11 +785,21 @@ impl Drop for Permit {
         if let Some(entry) = state.hosts.get_mut(&self.host) {
             entry.active -= 1;
             if entry.active == 0 {
-                let now = Instant::now();
                 entry.idle_since = Some(now);
                 state.idle.insert((now, self.host));
             }
         }
+    }
+
+    /// Releases the permit at a given time, so a test does not depend on the wall clock.
+    #[cfg(test)]
+    fn drop_at(mut self, now: Instant) {
+        self.release(now);
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.release(Instant::now());
     }
 }
 
@@ -1536,7 +1603,7 @@ mod tests {
 
     #[test]
     fn preauth_forgets_the_least_recently_authenticated_host_first() {
-        let b = PreauthBudget::default();
+        let b = KnownHosts::default();
         let host = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
         let max = MAX_KNOWN_HOSTS as u32;
         for n in 0..max {
@@ -1548,30 +1615,103 @@ mod tests {
         assert!(b.is_known(host(0)));
         assert!(!b.is_known(host(1)));
         assert!(b.is_known(host(max)));
-        let state = b.state();
-        assert_eq!(state.known.len(), MAX_KNOWN_HOSTS);
-        assert_eq!(state.known_order.len(), MAX_KNOWN_HOSTS);
+        let known = b.state();
+        assert_eq!(known.hosts.len(), MAX_KNOWN_HOSTS);
+        assert_eq!(known.by_order.len(), MAX_KNOWN_HOSTS);
     }
 
+    /// A full host table refuses a stranger until some bucket has been idle long enough to
+    /// be worth nothing, but makes room for a known host at once, and never by giving up
+    /// another known host's bucket: that one may be spent, and would come back full.
     #[test]
-    fn preauth_admits_a_known_host_when_the_host_table_is_full() {
+    fn preauth_makes_room_for_a_known_host_without_refilling_another() {
         let b = Arc::new(PreauthBudget::default());
+        let t0 = Instant::now();
         let host = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
-        for n in 0..MAX_TRACKED_HOSTS as u32 {
-            drop(b.admit(host(n)).unwrap());
+
+        // A known host spends its burst and goes idle. Its bucket is the oldest idle one.
+        let veteran = IpAddr::from([198, 18, 0, 1]);
+        b.mark_authenticated(veteran);
+        for _ in 0..HOST_BURST {
+            b.admit_at(veteran, t0).unwrap().drop_at(t0);
         }
-        // Every entry was idle a moment ago, so none may be evicted for a stranger.
+        assert!(b.admit_at(veteran, t0).is_none(), "the burst is spent");
+
+        let filled = t0 + Duration::from_millis(1);
+        for n in 1..MAX_TRACKED_HOSTS as u32 {
+            b.admit_at(host(n), filled).unwrap().drop_at(filled);
+        }
+        assert_eq!(b.state().hosts.len(), MAX_TRACKED_HOSTS);
+
+        let soon = t0 + Duration::from_millis(2);
         let stranger = IpAddr::from([192, 0, 2, 1]);
-        assert!(b.admit(stranger).is_none());
-        // Hosts that authenticated before get entries beyond the table limit, and when
-        // those are used up too, the oldest idle entry makes way at once.
-        let known = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(0xc612_0000 + n));
-        for n in 0..=MAX_KNOWN_HOSTS as u32 {
-            b.mark_authenticated(known(n));
-            assert!(b.admit(known(n)).is_some(), "known host {n} was shut out");
+        assert!(b.admit_at(stranger, soon).is_none());
+
+        let other = IpAddr::from([198, 18, 0, 2]);
+        b.mark_authenticated(other);
+        b.admit_at(other, soon)
+            .expect("a known host is not refused for want of room")
+            .drop_at(soon);
+        assert_eq!(b.state().hosts.len(), MAX_TRACKED_HOSTS);
+        assert!(
+            b.admit_at(veteran, soon).is_none(),
+            "the spent bucket of a known host was given up and came back full"
+        );
+
+        // Once the oldest bucket has been idle for the retention time, a stranger gets room.
+        let later = t0 + IDLE_RETENTION;
+        assert!(b.admit_at(stranger, later).is_some());
+        assert_eq!(b.state().hosts.len(), MAX_TRACKED_HOSTS);
+    }
+
+    /// Two listeners of one node share the record of authenticated hosts and nothing else:
+    /// handshakes pending on one do not use up the other's slots.
+    #[tokio::test]
+    async fn listeners_keep_separate_budgets_and_share_known_hosts() {
+        use tokio::io::AsyncReadExt;
+        let registry = Arc::new(PeerRegistry::new());
+        registry.set_bp_transport(Fixture::new(1)).unwrap();
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), CHAIN);
+            cfg.bp_auth_mode = Mode::Required;
+            let (handle, _events) = P2pServer::bind_with_registry(
+                cfg,
+                Arc::new(InMemoryBlockProvider::new(CHAIN)),
+                Arc::clone(&registry),
+            )
+            .await
+            .unwrap();
+            listeners.push(handle);
         }
-        assert_eq!(b.state().hosts.len(), MAX_TRACKED_HOSTS + MAX_KNOWN_HOSTS);
-        assert!(b.admit(stranger).is_none());
+        // Whether the listener dropped the connection at accept time.
+        async fn refused(stream: &mut tokio::net::TcpStream) -> bool {
+            let mut byte = [0u8; 1];
+            tokio::time::timeout(Duration::from_millis(300), stream.read(&mut byte))
+                .await
+                .is_ok()
+        }
+        let (first, second) = (listeners[0].local_addr(), listeners[1].local_addr());
+
+        // One host fills its share of the first listener with handshakes it never starts.
+        let mut pending = Vec::new();
+        for _ in 0..MAX_PENDING_PER_HOST {
+            let mut stream = tokio::net::TcpStream::connect(first).await.unwrap();
+            assert!(!refused(&mut stream).await);
+            pending.push(stream);
+        }
+        let mut over = tokio::net::TcpStream::connect(first).await.unwrap();
+        assert!(refused(&mut over).await, "the host's share is used up");
+        assert_eq!(listeners[0].stats().bp_preauth_refused, 1);
+
+        // The second listener has counted none of them.
+        let mut elsewhere = tokio::net::TcpStream::connect(second).await.unwrap();
+        assert!(
+            !refused(&mut elsewhere).await,
+            "handshakes pending on one listener used up the other's slots"
+        );
+        assert_eq!(listeners[1].stats().bp_preauth_refused, 1);
+        drop(pending);
     }
 
     /// The listener remembers a host only once a session from it has authenticated: neither
@@ -1613,7 +1753,7 @@ mod tests {
             ordinary.recv_message(T).await.unwrap(),
             NetMessage::GoAway(go) if go.reason == GoAwayReason::Authentication
         ));
-        assert!(!registry.bp_preauth().is_known(loopback));
+        assert!(!registry.bp_known_hosts().is_known(loopback));
 
         // A peer that proves a scheduled producer's credential is remembered.
         let node = Checksum256([3; 32]);
@@ -1636,7 +1776,7 @@ mod tests {
         .await
         .unwrap();
         let deadline = Instant::now() + T;
-        while !registry.bp_preauth().is_known(loopback) {
+        while !registry.bp_known_hosts().is_known(loopback) {
             assert!(Instant::now() < deadline, "the host was never remembered");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
