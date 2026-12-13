@@ -1091,6 +1091,45 @@ fn stage1_hard_max_depth_16_runs_on_every_execution_tier() {
     });
 }
 
+const ITERATOR_TIERS: [ExecutionTier; 5] = [
+    ExecutionTier::Wasmi,
+    ExecutionTier::Winch,
+    ExecutionTier::Cranelift,
+    ExecutionTier::Tiered,
+    ExecutionTier::Lockstep,
+];
+
+fn run_iterator_case(
+    tier: ExecutionTier,
+    alice: Name,
+    wat: &str,
+) -> (
+    ExecutionOutcome,
+    crate::host_adapter::ApplyHostOutputs,
+    Vec<NestedCallRecord>,
+) {
+    let (mut state, cfg) = setup_test_state();
+    deploy_contract(&mut state, alice, false, wat);
+    let mut cache = PreparedCache::new(tier, &cfg, None).expect("cache");
+    let result = run_root_with_nested_host(
+        &mut state,
+        &mut cache,
+        &cfg,
+        alice,
+        false,
+        &mut BTreeMap::new(),
+        false,
+    );
+    if matches!(tier, ExecutionTier::Cranelift) {
+        assert_eq!(
+            cache.cached_winch_fallback_count(),
+            0,
+            "expected native Cranelift"
+        );
+    }
+    result
+}
+
 #[test]
 fn stage1_descendant_erase_is_visible_only_through_committed_savepoints() {
     run_on_exec_thread("nested-iterator", || {
@@ -1147,32 +1186,8 @@ fn stage1_descendant_erase_is_visible_only_through_committed_savepoints() {
             rollback = TEST_NESTED_CALL_MAGIC | TEST_FLAG_EXPECT_ROLLBACK,
         );
 
-        for tier in [
-            ExecutionTier::Wasmi,
-            ExecutionTier::Winch,
-            ExecutionTier::Cranelift,
-            ExecutionTier::Tiered,
-            ExecutionTier::Lockstep,
-        ] {
-            let (mut state, cfg) = setup_test_state();
-            deploy_contract(&mut state, alice, false, &wat);
-            let mut cache = PreparedCache::new(tier, &cfg, None).expect("cache");
-            let (outcome, outputs, calls) = run_root_with_nested_host(
-                &mut state,
-                &mut cache,
-                &cfg,
-                alice,
-                false,
-                &mut BTreeMap::new(),
-                false,
-            );
-            if matches!(tier, ExecutionTier::Cranelift) {
-                assert_eq!(
-                    cache.cached_winch_fallback_count(),
-                    0,
-                    "expected native Cranelift"
-                );
-            }
+        for tier in ITERATOR_TIERS {
+            let (outcome, outputs, calls) = run_iterator_case(tier, alice, &wat);
             assert_eq!(
                 outputs.console, "before stale read",
                 "{tier:?}: {outcome:?}"
@@ -1183,6 +1198,53 @@ fn stage1_descendant_erase_is_visible_only_through_committed_savepoints() {
                     if message.contains("dereference of deleted object")),
                 "{tier:?}: {outcome:?}"
             );
+        }
+    });
+}
+
+#[test]
+fn stage1_rollback_restores_secondary_row_and_end_after_table_recreation() {
+    run_on_exec_thread("nested-secondary-rollback", || {
+        let alice = well_known_name("alice");
+        for family in ["idx64", "idx128", "idx256", "idx_double", "idx_long_double"] {
+            // The zeroed key at 64 is valid in every family. idx256 additionally
+            // takes its length in 128-bit words. Keep the primary output at 32.
+            let (length_param, length_arg) = if family == "idx256" {
+                ("i32", "(i32.const 2)")
+            } else {
+                ("", "")
+            };
+            let wat = format!(
+                r#"(module
+                  (import "env" "db_{family}_store" (func $store (param i64 i64 i64 i64 i32 {length_param}) (result i32)))
+                  (import "env" "db_{family}_remove" (func $remove (param i32)))
+                  (import "env" "db_{family}_end" (func $end (param i64 i64 i64) (result i32)))
+                  (import "env" "db_{family}_previous" (func $prev (param i32 i32) (result i32)))
+                  (import "env" "db_{family}_next" (func $next (param i32 i32) (result i32)))
+                  (import "env" "get_code_hash" (func $call (param i64 i32 i32 i32) (result i32)))
+                  (memory (export "memory") 1)
+                  (func (export "apply") (param $r i64) (param i64) (param $depth i64)
+                    (local $row i32) (local $old_end i32)
+                    (if (i64.eq (local.get $depth) (i64.const 1)) (then
+                      ;; Erase the only row, dropping the table, then replace it with PK 9.
+                      (call $remove (call $prev (call $end (local.get $r) (local.get $r) (i64.const 1)) (i32.const 32)))
+                      (if (i32.ne (call $end (local.get $r) (local.get $r) (i64.const 1)) (i32.const -1)) (then unreachable))
+                      (drop (call $store (local.get $r) (i64.const 1) (local.get $r) (i64.const 9) (i32.const 64) {length_arg}))
+                      (return)))
+                    (local.set $row (call $store (local.get $r) (i64.const 1) (local.get $r) (i64.const 7) (i32.const 64) {length_arg}))
+                    (local.set $old_end (call $end (local.get $r) (local.get $r) (i64.const 1)))
+                    (if (i32.ne (call $call (local.get $r) (i32.const {rollback}) (i32.const 0) (i32.const 0)) (i32.const -10001)) (then unreachable))
+                    ;; Step both ways using the caller's pre-call handles.
+                    (if (i32.ne (call $next (local.get $row) (i32.const 32)) (local.get $old_end)) (then unreachable))
+                    (if (i32.ne (call $prev (local.get $old_end) (i32.const 32)) (local.get $row)) (then unreachable))
+                    (if (i64.ne (i64.load (i32.const 32)) (i64.const 7)) (then unreachable))))"#,
+                rollback = TEST_NESTED_CALL_MAGIC | TEST_FLAG_EXPECT_ROLLBACK,
+            );
+            for tier in ITERATOR_TIERS {
+                let (outcome, _, calls) = run_iterator_case(tier, alice, &wat);
+                assert_eq!(outcome, ExecutionOutcome::Completed, "{family} on {tier}");
+                assert_eq!(calls, [(1, alice, alice, false)], "{family} on {tier}");
+            }
         }
     });
 }
