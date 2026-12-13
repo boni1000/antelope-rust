@@ -18,7 +18,7 @@ use antelope_state::{
 };
 use anyhow::{Context, Result, ensure};
 
-use super::{BlockGate, UnlinkableBlockError};
+use super::{BlockGate, LocalApplyError, UnlinkableBlockError};
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
 
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
@@ -33,9 +33,66 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     // here, bounded by the same admission and pruning rules as their signed bytes.
     side_parents: HashMap<Checksum256, Arc<LegacyDposState>>,
     fork_db: ForkDbStore,
-    payload_bytes: u64,
+    // Bounds losing branches only. The selected branch is never capped: a DPoS LIB
+    // stall must not stop validation (undo state spills to the reversible WAL).
+    side_budget: SideBudget,
+    // Losing blocks refused for capacity. Refusal happens only after the candidate was
+    // executed, and it is not held against the sender, so a resend must not pay that
+    // cost again. Cleared whenever the selected branch changes.
+    refused: RefusedIds,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SideBudget {
+    blocks: usize,
+    bytes: u64,
+}
+
+impl Default for SideBudget {
+    fn default() -> Self {
+        Self {
+            blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS as usize,
+            bytes: DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
+        }
+    }
+}
+
+impl SideBudget {
+    fn exceeded(self, blocks: usize, bytes: u64) -> bool {
+        blocks > self.blocks || bytes > self.bytes
+    }
+}
+
+const MAX_REFUSED_IDS: usize = 1024;
+
+#[derive(Default)]
+struct RefusedIds {
+    order: VecDeque<Checksum256>,
+    ids: HashSet<Checksum256>,
+}
+
+impl RefusedIds {
+    fn contains(&self, id: &Checksum256) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn insert(&mut self, id: Checksum256) {
+        if self.ids.insert(id) {
+            self.order.push_back(id);
+            if self.order.len() > MAX_REFUSED_IDS
+                && let Some(old) = self.order.pop_front()
+            {
+                self.ids.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.ids.clear();
+    }
 }
 
 fn rank(head: &LegacyReplayState) -> (u32, u32, Checksum256) {
@@ -70,7 +127,8 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             logged_transition: 0,
             side_parents: HashMap::new(),
             fork_db,
-            payload_bytes: 0,
+            side_budget: SideBudget::default(),
+            refused: RefusedIds::default(),
             gate: None,
             failed: false,
         };
@@ -78,6 +136,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let count = follower.fork_db.len();
         follower.replay_forks(log)?;
         follower.finalize(&mut |entry, last| before_commit(log, entry, last))?;
+        follower.trim_side_branches(None);
         if inserted || follower.fork_db.len() != count {
             follower.fork_db.persist()?;
         }
@@ -112,11 +171,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             // IF genesis invalidates the legacy block_state image. Keep all transition
             // bytes pinned, including records missing from a lagging fork_db.
             self.logged_transition = height;
-            self.payload_bytes += raw.len() as u64;
-            ensure!(
-                !Self::exceeds_limits(self.len(), self.payload_bytes),
-                "logged transition exceeds reversible limits"
-            );
             let previous_id = block.signed_header.header.previous;
             if let Some(entry) = self.fork_db.get_by_id(&id) {
                 ensure!(
@@ -173,11 +227,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 stale.insert(id);
                 continue;
             }
-            self.payload_bytes += entry.raw_signed_block.len() as u64;
-            ensure!(
-                !Self::exceeds_limits(self.len() + 1, self.payload_bytes),
-                "legacy fork_db exceeds reversible limits"
-            );
             self.consider(&block, id)
                 .with_context(|| format!("replaying DPoS fork_db block {id}"))?;
         }
@@ -266,6 +315,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             return Ok(false);
         }
         let height = block.block_num();
+        if self.refused.contains(&id) {
+            return Err(Self::over_budget(height));
+        }
         ensure!(
             height > self.logged_transition,
             "fork conflicts with logged transition"
@@ -293,19 +345,29 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         // After selecting a valid block, failure of any durability step requires a
         // restart. In particular, never keep accepting blocks after a partial log append.
         self.failed = true;
-        self.payload_bytes += raw.len() as u64;
         if changed {
+            self.refused.clear();
             self.finalize(before_commit)?;
         }
-        if !self.trim_side_branches(id)? {
+        if !self.trim_side_branches(Some(id)) {
+            // Only a losing block is ever refused here, and only for local capacity:
+            // it is valid, so the peer that relayed it is not at fault.
             self.failed = false;
-            anyhow::bail!("legacy side block #{height} exceeds reversible limits");
+            self.refused.insert(id);
+            return Err(Self::over_budget(height));
         }
         // No admission may be published until *both* the selected and losing
         // branches can be reconstructed after an abrupt restart.
         self.fork_db.persist()?;
         self.failed = false;
         Ok(changed)
+    }
+
+    fn over_budget(height: u32) -> anyhow::Error {
+        LocalApplyError(format!(
+            "legacy side block #{height} does not fit the side-branch budget"
+        ))
+        .into()
     }
 
     fn consider(&mut self, block: &SignedBlock, id: Checksum256) -> Result<bool> {
@@ -423,7 +485,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let (height, anchor) = self.lib();
         // A lagging disk image need not contain the losing parent at LIB. Remove
         // detached children at LIB+1 and propagate that decision in height order.
-        self.payload_bytes = 0;
         let mut stale = HashSet::new();
         for entry in self.fork_db.entries() {
             if entry.block_num <= height
@@ -431,8 +492,6 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     && (entry.block_num - 1 == height || stale.contains(&entry.previous_id)))
             {
                 stale.insert(entry.block_id);
-            } else if self.known(&entry.block_id) {
-                self.payload_bytes += entry.raw_signed_block.len() as u64;
             }
         }
         for id in stale {
@@ -448,44 +507,39 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         }
     }
 
-    fn exceeds_limits(count: usize, bytes: u64) -> bool {
-        count > DEFAULT_MAX_REVERSIBLE_BLOCKS as usize
-            || bytes > DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES
-    }
-
-    fn trim_side_branches(&mut self, incoming: Checksum256) -> Result<bool> {
-        let mut count = self.len();
-        let mut bytes = self.payload_bytes;
-        if Self::exceeds_limits(count, bytes) {
-            // Evict from the leaves down so retained blocks can always be replayed.
-            // Side-fork churn cannot crowd out a canonical extension.
-            let side: Vec<_> = self
-                .fork_db
-                .entries()
-                .filter(|entry| self.side_parents.contains_key(&entry.block_id))
-                .map(|entry| (entry.block_id, entry.raw_signed_block.len()))
-                .collect();
-            let mut leaves = side.iter().rev();
-            while Self::exceeds_limits(count, bytes) {
-                let &(id, len) = leaves
-                    .next()
-                    .context("legacy canonical branch exceeds reversible limits")?;
-                // If the incoming leaf itself would be evicted, reject just that
-                // admission. Leave the durable tree and all previous branches intact.
-                if id == incoming {
-                    self.payload_bytes -= len as u64;
-                    self.remove(&id);
-                    return Ok(false);
-                }
-                count -= 1;
-                bytes -= len as u64;
-            }
-            self.payload_bytes = bytes;
-            for (id, _) in side.into_iter().rev().take(self.len() - count) {
-                self.remove(&id);
-            }
+    // Returns false only when `incoming` itself is evicted; that admission is refused and
+    // every previously retained branch stays intact.
+    fn trim_side_branches(&mut self, incoming: Option<Checksum256>) -> bool {
+        let mut side: Vec<_> = self
+            .side_parents
+            .keys()
+            .filter_map(|id| Some((*id, self.fork_db.get_by_id(id)?.raw_signed_block.len())))
+            .collect();
+        let mut count = side.len();
+        let mut bytes: u64 = side.iter().map(|&(_, len)| len as u64).sum();
+        if !self.side_budget.exceeded(count, bytes) {
+            return true;
         }
-        Ok(true)
+        // IDs start with the big-endian height. Evicting the highest first never leaves a
+        // retained block without its parent, so every retained branch can be replayed.
+        side.sort_unstable_by_key(|&(id, _)| id);
+        let mut evict = Vec::new();
+        for &(id, len) in side.iter().rev() {
+            if !self.side_budget.exceeded(count, bytes) {
+                break;
+            }
+            if Some(id) == incoming {
+                self.remove(&id);
+                return false;
+            }
+            evict.push(id);
+            count -= 1;
+            bytes -= len as u64;
+        }
+        for id in evict {
+            self.remove(&id);
+        }
+        true
     }
 
     fn tip(&self) -> &LegacyReplayState {
@@ -838,16 +892,74 @@ mod tests {
         follower.set_gate(Arc::clone(&gate));
         assert!(gate.is_known(&parent.block_id()?));
 
-        // Exhaust the payload budget without allocating a multi-gigabyte fixture.
-        follower.payload_bytes = DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES;
-        assert!(reversible(&mut follower, &child).is_err());
+        // Exhaust the side-branch budget without allocating a multi-gigabyte fixture.
+        follower.side_budget = SideBudget {
+            blocks: 0,
+            bytes: u64::MAX,
+        };
+        let err = reversible(&mut follower, &child).unwrap_err();
+        // A valid block refused for local capacity must not be held against its sender.
+        assert!(err.downcast_ref::<LocalApplyError>().is_some());
         assert!(!follower.failed());
+        assert!(follower.known(&parent.block_id()?));
         assert!(!follower.known(&child.block_id()?));
         assert!(!follower.side_parents.contains_key(&child.block_id()?));
         assert!(reversible(&mut follower, &main.next(round + 3, 0)?)?);
         assert!(!gate.is_known(&parent.block_id()?));
         assert!(!follower.known(&parent.block_id()?));
         assert_unlinkable(&mut follower)?;
+        Ok(())
+    }
+
+    // A DPoS LIB stall longer than the reversible limits used to stop the writer for good,
+    // and the restart replay refused the same fork store. The selected branch is unbounded;
+    // only losing branches are trimmed.
+    #[test]
+    fn selected_branch_grows_past_the_side_budget_while_lib_stalls() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let tight = SideBudget {
+            blocks: 2,
+            bytes: 1,
+        };
+        follower.side_budget = tight;
+        let mut main = fixture.base.clone();
+        let mut side = fixture.base.clone();
+        let round = main.round;
+        assert!(round >= 6, "one producer must sign every block below");
+        let lib = follower.lib();
+        for slot in round..round + 5 {
+            assert!(reversible(&mut follower, &main.next(slot, 0)?)?);
+        }
+        assert_eq!(follower.lib(), lib, "LIB must stall for this test");
+        assert!(follower.len() > tight.blocks);
+        assert!(!follower.failed());
+
+        // Losing blocks are still bounded, and refusing one does not stop the writer.
+        let loser = side.next(round + 5, 1)?;
+        let err = reversible(&mut follower, &loser).unwrap_err();
+        assert!(err.downcast_ref::<LocalApplyError>().is_some());
+        assert!(!follower.failed());
+        assert!(!follower.known(&loser.block_id()?));
+        // A resend is refused before the candidate is executed again.
+        follower.state.set_capture_last_write_set(true);
+        let err = reversible(&mut follower, &loser).unwrap_err();
+        assert!(err.downcast_ref::<LocalApplyError>().is_some());
+        assert!(follower.state.take_last_write_set().is_none());
+        assert!(follower.refused.contains(&loser.block_id()?));
+        let head = follower.id();
+        assert!(reversible(&mut follower, &main.next(round + 5, 0)?)?);
+        assert_ne!(follower.id(), head);
+        // A new selected head may change what fits, so earlier refusals are forgotten.
+        assert!(!follower.refused.contains(&loser.block_id()?));
+
+        // The restart replay accepts the same selected branch.
+        let head = follower.id();
+        drop(follower);
+        let follower = fixture.open()?;
+        assert_eq!(follower.id(), head);
+        assert_eq!(follower.lib(), lib);
+        assert!(!follower.failed());
         Ok(())
     }
 
