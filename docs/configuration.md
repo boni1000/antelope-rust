@@ -84,6 +84,24 @@ keys, HA, indexing or WebTransport light proofs on a legacy start.
 | `log_max_files` | Integer (`usize`) | `14` | CLI `--log-max-files <COUNT>`. Maximum rotated archive files retained on disk (`0` disables archive pruning). |
 | `status_interval_secs` | Integer (`u64`) | `5` | CLI `--status-interval-secs <SECS>`. Periodic `LIVE`/`SYNC` status log interval in seconds (`0` disables periodic heartbeats while keeping state transitions and lifecycle logs active). |
 | `log_produced_blocks` | String | `"round"` (`"block"` in `spring`) | CLI `--log-produced-blocks <round\|block>`. Locally produced block verbosity: `"round"` logs one `INFO` summary per round (per-block at `DEBUG`); `"block"` logs every produced block at `INFO`. |
+| `durability` | String | `"strict"` | CLI `--durability <strict\|checkpoint\|periodic\|none>` (case-insensitive in TOML and CLI). Filesystem `fsync` durability cadence for block log, SHiP, `fork_db.dat`, and finalized state commits. Optional equal-or-stricter per-store overrides are available in `[blocks]` and `[ship]`. **Never** relaxes Savanna `FileSafetyStore` (`safety.dat`, `SB-04`) or `[ha_mesh]` `ha_state.dat`. |
+| `sync_interval_blocks` | Integer (`u32`) | `1000` (in `periodic`) | CLI `--sync-interval-blocks <N>`. Finalized-block interval between unified durable `fsync` barriers when `durability = "periodic"`. Omitting this key keeps the default (`1000`) active even if `sync_interval_ms` is set; setting `0` explicitly disables the block-count trigger (requires `sync_interval_ms >= 1`). |
+| `sync_interval_ms` | Integer (`u64`) | `5000` (in `periodic`) | CLI `--sync-interval-ms <MS>`. Elapsed-time interval in milliseconds between unified durable `fsync` barriers when `durability = "periodic"`, evaluated on block apply (not a wall-clock idle timer). Omitting this key keeps the default (`5000`) active even if `sync_interval_blocks` is set; setting `0` explicitly disables the time trigger (requires `sync_interval_blocks >= 1`). |
+
+#### Storage Durability Cadence
+
+On hosts sharing disks with write-heavy services, per-checkpoint and per-chunk `fsync` barriers can stall the chain and SHiP writers on kernel journal commits. Operators of API/SHiP followers or initial catch-up syncs can tune `[node].durability` (with optional equal-or-stricter overrides in `[blocks]` and `[ship]`):
+
+| Mode | Default? | Live `fsync` Cadence | `PRR-054`/`PRR-055`/`PRR-074` Ordering | MDBX Mode | Clean Shutdown & Snapshots | Unclean Crash / Power-Loss Recovery |
+| --- | --- | --- | --- | --- | --- | --- |
+| `"strict"` | **Yes** (all nodes, including producers/finalizers) | Every 25 finalized blocks + per-64-block chunk seal + stride rotation + `fork_db.dat` | Strict logs-before-state & chunk-before-WAL-trim | `NoMetaSync` (crash-safe) | Full flush + `sync_all()` | Zero data loss through last durable checkpoint; resumes automatically from MDBX/`fork_db.dat`. |
+| `"checkpoint"` | No | Zero per-append `fsync`; synced on 64-block LIB checkpoints (aligned with Zstd chunks), stride rotations, and `fork_db.dat` | Strict (preserved) | `NoMetaSync` (crash-safe) | Full flush + `sync_all()` | Resumes automatically from last LIB checkpoint + block-log replay. |
+| `"periodic"` | No | Zero hot-path `fsync` between barriers; unified BlockLog + SHiP + state barrier at `sync_interval_blocks` (default `1000`), `sync_interval_ms` (default `5000`, checked on block apply), or `reversible_max_in_memory_blocks` cap; Zstd chunks batch up to `1024` blocks / `64 MiB` per `PRR-055` barrier; stride rotations always `fsync` | Strict (preserved per unified barrier; state never outruns durable logs) | `NoMetaSync` (crash-safe) | Full flush + `sync_all()` | Resumes automatically from last periodic barrier + durable block-log replay; at most one periodic window of blocks needs P2P resync. |
+| `"none"` | No | Zero live `fsync` on block append/chunk flush/`fork_db.dat`/state (Spring-like OS page-cache writes); stride rotations still `fsync` sealed segments before rename | Relaxed during live sync (clean shutdown calls `sync_all()` + dir sync) | `Deferred` (`SafeNoSync`, NOT power-loss safe) | Full flush + `sync_all()` | Clean restarts lose zero blocks; an unclean power loss may leave state corrupt and require `--reset-from-snapshot` (and `--delete-state-history` if SHiP is enabled). |
+
+> **Per-Store Override Hierarchy (`strict > checkpoint > periodic > none`):** `[blocks].durability` and `[ship].durability` must be **equal to or stricter than** `[node].durability` (for example, `[node] = "periodic"` with `[blocks] = "strict"` is valid, whereas `[node] = "strict"` with `[ship] = "none"` is rejected at startup so durable finalized state can never outrun durable logs). When CLI `--durability <MODE>` tightens `[node].durability`, any weaker TOML `[blocks]`/`[ship]` override is tightened to match unless an explicit weaker `--blocks-durability`/`--ship-durability` CLI flag was passed (which fails validation).
+>
+> **Producer & Finalizer Safety (`SB-04`):** `strict` is always the default. If a producer or active Savanna finalizer explicitly configures `"checkpoint"`, `"periodic"`, or `"none"`, startup emits a `WARN` describing crash-recovery implications. **`FileSafetyStore` (`safety.dat`, `SB-04` Savanna equivocation protection) and `[ha_mesh]` epoch fencing (`ha_state.dat`) are NEVER relaxed by `durability`** and always perform strict atomic `write-temp -> fsync -> rename -> parent-dir fsync` before every vote or block signature.
 
 ### `[blocks]`
 
@@ -100,6 +118,9 @@ Multi-format on-disk block log storage (see [`docs/storage.md`](./storage.md) fo
 | `spring_dir` | Path | None | CLI `--blocks-spring-dir`. Existing Spring `blocks/` directory mounted strictly read-only (`hybrid` only). |
 | `spring_retained_dir` | Path | None | CLI `--blocks-spring-retained-dir`. Optional Spring retained-segment directory override (`hybrid` only). |
 | `hybrid_cutoff_block` | Integer (`u32`) | None | CLI `--blocks-hybrid-cutoff-block`. Optional explicit inclusive cutoff block (`>= 1`) for initial `hybrid` mount. |
+| `durability` | String | Inherits `[node].durability` | CLI `--blocks-durability <strict\|checkpoint\|periodic\|none>` (case-insensitive). Optional per-store `fsync` durability override for the block log (must be equal to or stricter than `[node].durability`). |
+| `sync_interval_blocks` | Integer (`u32`) | Inherits `[node]` | TOML-only. Optional block-count `fsync` interval override for `[blocks]` when its durability is `"periodic"` (`0` disables block trigger). |
+| `sync_interval_ms` | Integer (`u64`) | Inherits `[node]` | TOML-only. Optional millisecond `fsync` interval override for `[blocks]` when its durability is `"periodic"` (`0` disables time trigger; evaluated on block apply). |
 
 ### `[p2p]`
 
@@ -313,6 +334,9 @@ See [`docs/storage.md`](./storage.md) and [`docs/apis-and-monitoring.md`](./apis
 | `spring_dir` | Path | None | CLI `--ship-spring-dir`. Existing Spring `state-history/` directory mounted strictly read-only (`hybrid` only). |
 | `spring_retained_dir` | Path | None | CLI `--ship-spring-retained-dir`. Optional Spring retained-segment directory override (`hybrid` only). |
 | `hybrid_cutoff_block` | Integer (`u32`) | None | CLI `--ship-hybrid-cutoff-block`. Optional explicit inclusive cutoff block (`>= 1`) for initial `hybrid` mount. |
+| `durability` | String | Inherits `[node].durability` | CLI `--ship-durability <strict\|checkpoint\|periodic\|none>` (case-insensitive). Optional per-store `fsync` durability override for SHiP disk storage (must be equal to or stricter than `[node].durability`). |
+| `sync_interval_blocks` | Integer (`u32`) | Inherits `[node]` | TOML-only. Optional block-count `fsync` interval override for `[ship]` when its durability is `"periodic"` (`0` disables block trigger). |
+| `sync_interval_ms` | Integer (`u64`) | Inherits `[node]` | TOML-only. Optional millisecond `fsync` interval override for `[ship]` when its durability is `"periodic"` (`0` disables time trigger; evaluated on block apply). |
 
 ### `[monitor]`
 

@@ -29,6 +29,7 @@ use crate::deep_api::{
     DEFAULT_DEEP_MAX_FRAME_BYTES, DEFAULT_DEEP_MAX_SCAN_LIMIT, DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
     DeepApiConfig, ScanSlotPolicy, check_deep_api_exposure,
 };
+pub use crate::durability::{DurabilityCadence, DurabilityPolicy, NodeDurabilityConfig};
 use crate::ha_mesh::HaMeshConfig;
 use crate::logging::{
     DEFAULT_LOG_MAX_FILES, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_STATUS_INTERVAL_SECS, LogConfig,
@@ -245,6 +246,18 @@ pub struct NodeConfigSection {
     /// Locally produced block log verbosity (`"round"` or `"block"`; defaults to `"block"`
     /// when `log_format = "spring"` and `"round"` otherwise).
     pub log_produced_blocks: Option<ProducedBlockLogMode>,
+    /// Filesystem `fsync` durability cadence for block log, SHiP, `fork_db.dat`, and finalized
+    /// state (`"strict"`, `"checkpoint"`, `"periodic"`, or `"none"`; default: `"strict"`).
+    /// Savanna `FileSafetyStore` (`safety.dat`, `SB-04`) is NEVER relaxed by this setting.
+    pub durability: Option<DurabilityCadence>,
+    /// Finalized-block interval between durable `fsync` barriers when `durability = "periodic"`
+    /// (default: `1000` when neither interval is set; `0` disables the block trigger if
+    /// `sync_interval_ms >= 1`).
+    pub sync_interval_blocks: Option<u32>,
+    /// Elapsed-time interval in milliseconds between durable `fsync` barriers when
+    /// `durability = "periodic"` (default: `5000` when neither interval is set; `0` disables the
+    /// time trigger if `sync_interval_blocks >= 1`).
+    pub sync_interval_ms: Option<u64>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -598,6 +611,13 @@ pub struct BlocksConfigSection {
     pub spring_retained_dir: Option<PathBuf>,
     /// Optional explicit inclusive cutoff block for initial `hybrid` mount (`hybrid` only).
     pub hybrid_cutoff_block: Option<u32>,
+    /// Optional per-store durability override for the block log (`"strict"`, `"checkpoint"`,
+    /// `"periodic"`, or `"none"`; inherits `[node].durability` when omitted).
+    pub durability: Option<DurabilityCadence>,
+    /// Optional block-count `fsync` interval override for `[blocks]` when `durability = "periodic"`.
+    pub sync_interval_blocks: Option<u32>,
+    /// Optional millisecond `fsync` interval override for `[blocks]` when `durability = "periodic"`.
+    pub sync_interval_ms: Option<u64>,
 }
 
 /// `[ship]` section of an `antelope-node` TOML configuration file.
@@ -653,6 +673,13 @@ pub struct ShipConfigSection {
     pub spring_retained_dir: Option<PathBuf>,
     /// Optional explicit inclusive cutoff block for initial `hybrid` mount (`hybrid` only).
     pub hybrid_cutoff_block: Option<u32>,
+    /// Optional per-store durability override for SHiP disk storage (`"strict"`, `"checkpoint"`,
+    /// `"periodic"`, or `"none"`; inherits `[node].durability` when omitted).
+    pub durability: Option<DurabilityCadence>,
+    /// Optional block-count `fsync` interval override for `[ship]` when `durability = "periodic"`.
+    pub sync_interval_blocks: Option<u32>,
+    /// Optional millisecond `fsync` interval override for `[ship]` when `durability = "periodic"`.
+    pub sync_interval_ms: Option<u64>,
 }
 
 /// Multi-format `[blocks]` and `[ship]` runtime storage configuration consumed by
@@ -733,6 +760,9 @@ pub struct NodeStorageConfig {
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
     /// action-proof cache (default `18_000`, valid range `1..=100_000`).
     pub light_proof_cache_blocks: usize,
+    /// Resolved filesystem `fsync` durability policy for node state/`fork_db`, block log, and SHiP.
+    /// Savanna `FileSafetyStore` (`safety.dat`, `SB-04`) is NEVER relaxed by this setting.
+    pub durability: NodeDurabilityConfig,
 }
 
 impl Default for NodeStorageConfig {
@@ -770,6 +800,7 @@ impl Default for NodeStorageConfig {
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
             reversible_max_resident_bytes: DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
             light_proof_cache_blocks: DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+            durability: NodeDurabilityConfig::default(),
         }
     }
 }
@@ -1278,6 +1309,11 @@ pub struct RunCliOverrides {
     pub log_max_files: Option<usize>,
     pub status_interval_secs: Option<u64>,
     pub log_produced_blocks: Option<ProducedBlockLogMode>,
+    pub durability: Option<DurabilityCadence>,
+    pub sync_interval_blocks: Option<u32>,
+    pub sync_interval_ms: Option<u64>,
+    pub blocks_durability: Option<DurabilityCadence>,
+    pub ship_durability: Option<DurabilityCadence>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1384,6 +1420,11 @@ impl fmt::Debug for RunCliOverrides {
             .field("log_max_files", &self.log_max_files)
             .field("status_interval_secs", &self.status_interval_secs)
             .field("log_produced_blocks", &self.log_produced_blocks)
+            .field("durability", &self.durability)
+            .field("sync_interval_blocks", &self.sync_interval_blocks)
+            .field("sync_interval_ms", &self.sync_interval_ms)
+            .field("blocks_durability", &self.blocks_durability)
+            .field("ship_durability", &self.ship_durability)
             .finish()
     }
 }
@@ -1520,6 +1561,8 @@ pub struct ResolvedRunOptions {
     pub status_interval_secs: u64,
     /// `[node] log_produced_blocks` (`round` or `block`).
     pub log_produced_blocks: ProducedBlockLogMode,
+    /// Resolved filesystem `fsync` durability policies for `[node]`, `[blocks]`, and `[ship]`.
+    pub durability: NodeDurabilityConfig,
 }
 
 impl ResolvedRunOptions {
@@ -1560,6 +1603,7 @@ impl ResolvedRunOptions {
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
             reversible_max_resident_bytes: self.reversible_max_resident_bytes,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            durability: self.durability,
         }
     }
 
@@ -1717,6 +1761,7 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("log_max_files", &self.log_max_files)
             .field("status_interval_secs", &self.status_interval_secs)
             .field("log_produced_blocks", &self.log_produced_blocks)
+            .field("durability", &self.durability)
             .finish()
     }
 }
@@ -2202,6 +2247,57 @@ pub fn resolve_run_options(
         "--genesis-block-log / [blocks].genesis_block_log requires a plain Spring genesis without Savanna finalizer keys"
     );
 
+    let node_cadence = cli
+        .durability
+        .or(cfg.node.durability)
+        .unwrap_or(DurabilityCadence::Strict);
+    let node_sync_interval_blocks = cli.sync_interval_blocks.or(cfg.node.sync_interval_blocks);
+    let node_sync_interval_ms = cli.sync_interval_ms.or(cfg.node.sync_interval_ms);
+    let node_durability = DurabilityPolicy::resolve(
+        "[node]",
+        node_cadence,
+        node_sync_interval_blocks,
+        node_sync_interval_ms,
+    )?;
+    let resolve_store_cadence = |cli_store: Option<DurabilityCadence>,
+                                 toml_store: Option<DurabilityCadence>|
+     -> DurabilityCadence {
+        if let Some(c) = cli_store {
+            return c;
+        }
+        if let Some(cli_n) = cli.durability {
+            // An explicit CLI `--durability` flag tightens any weaker TOML per-store override
+            // cleanly while keeping any stricter TOML override intact.
+            return match toml_store {
+                Some(toml_s) if toml_s.strength() >= cli_n.strength() => toml_s,
+                _ => cli_n,
+            };
+        }
+        toml_store.unwrap_or(node_cadence)
+    };
+    let blocks_cadence = resolve_store_cadence(cli.blocks_durability, cfg.blocks.durability);
+    let blocks_durability = DurabilityPolicy::resolve(
+        "[blocks]",
+        blocks_cadence,
+        cfg.blocks
+            .sync_interval_blocks
+            .or(node_sync_interval_blocks),
+        cfg.blocks.sync_interval_ms.or(node_sync_interval_ms),
+    )?;
+    let ship_cadence = resolve_store_cadence(cli.ship_durability, cfg.ship.durability);
+    let ship_durability = DurabilityPolicy::resolve(
+        "[ship]",
+        ship_cadence,
+        cfg.ship.sync_interval_blocks.or(node_sync_interval_blocks),
+        cfg.ship.sync_interval_ms.or(node_sync_interval_ms),
+    )?;
+    let durability = NodeDurabilityConfig {
+        node: node_durability,
+        blocks: blocks_durability,
+        ship: ship_durability,
+    };
+    durability.validate()?;
+
     cfg.topology.validate()?;
     let bp = crate::bp_peering::BpOptions {
         mode: cfg.p2p.bp_auth_mode,
@@ -2397,6 +2493,7 @@ pub fn resolve_run_options(
                 .or(cfg.node.log_produced_blocks)
                 .unwrap_or_else(|| ProducedBlockLogMode::default_for(resolved_fmt))
         },
+        durability,
     })
 }
 
@@ -5284,5 +5381,186 @@ genesis_finalizer_keys = ["PUB_BLS_from_toml"]
         )
         .expect_err("finalizer keys without genesis_json must be rejected");
         assert!(err.to_string().contains("requires"), "got: {err}");
+    }
+
+    #[test]
+    fn durability_cadence_toml_cli_overrides_and_validation() {
+        // Default for both followers and producers is `strict`.
+        let default_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[producer]
+names = ["proda"]
+"#;
+        let parsed = NodeConfigFile::from_toml_str(default_toml).expect("default parses");
+        let resolved =
+            resolve_run_options(Some(parsed), RunCliOverrides::default()).expect("resolves");
+        assert_eq!(resolved.durability, NodeDurabilityConfig::default());
+        assert!(!resolved.durability.is_any_relaxed());
+
+        // All four modes parse cleanly (case-insensitive in TOML); per-store overrides may be
+        // equal or stricter than `[node]`.
+        let mixed_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[node]
+durability = "NONE"
+
+[blocks]
+durability = "Checkpoint"
+
+[ship]
+durability = "periodic"
+sync_interval_blocks = 2000
+sync_interval_ms = 10000
+"#;
+        let parsed = NodeConfigFile::from_toml_str(mixed_toml).expect("mixed TOML parses");
+        let resolved = resolve_run_options(Some(parsed.clone()), RunCliOverrides::default())
+            .expect("equal/stricter per-store overrides resolve");
+        assert_eq!(resolved.durability.node, DurabilityPolicy::none());
+        assert_eq!(resolved.durability.blocks, DurabilityPolicy::checkpoint());
+        assert_eq!(
+            resolved.durability.ship.cadence,
+            DurabilityCadence::Periodic
+        );
+        assert_eq!(resolved.durability.ship.sync_interval_blocks, Some(2000));
+        assert_eq!(resolved.durability.ship.sync_interval_ms, Some(10_000));
+        assert_eq!(resolved.storage_config().durability, resolved.durability);
+
+        // CLI `--durability strict` cleanly tightens weaker TOML per-store overrides without failing.
+        let cli_tightened = resolve_run_options(
+            Some(parsed.clone()),
+            RunCliOverrides {
+                durability: Some(DurabilityCadence::Strict),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI --durability strict tightens relaxed TOML");
+        assert_eq!(cli_tightened.durability, NodeDurabilityConfig::default());
+
+        // CLI `--durability periodic` keeps stricter TOML `[blocks] = checkpoint` intact and
+        // applies CLI periodic interval overrides.
+        let cli_periodic = resolve_run_options(
+            Some(parsed),
+            RunCliOverrides {
+                durability: Some(DurabilityCadence::Periodic),
+                sync_interval_blocks: Some(500),
+                sync_interval_ms: Some(0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI --durability periodic resolves");
+        assert_eq!(
+            cli_periodic.durability.node.cadence,
+            DurabilityCadence::Periodic
+        );
+        assert_eq!(cli_periodic.durability.node.sync_interval_blocks, Some(500));
+        assert_eq!(cli_periodic.durability.node.sync_interval_ms, None);
+        assert_eq!(
+            cli_periodic.durability.blocks,
+            DurabilityPolicy::checkpoint()
+        );
+        assert_eq!(
+            cli_periodic.durability.ship.cadence,
+            DurabilityCadence::Periodic
+        );
+
+        // Rejects `[blocks]` or `[ship]` weaker than `[node]` (both in TOML and via CLI).
+        for weaker_toml in [
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"strict\"\n[blocks]\ndurability = \"checkpoint\"\n",
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"strict\"\n[ship]\ndurability = \"none\"\n",
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"checkpoint\"\n[blocks]\ndurability = \"periodic\"\n",
+            "[chain]\nspec = \"specs/vaulta.toml\"\n[node]\ndurability = \"periodic\"\n[ship]\ndurability = \"none\"\n",
+        ] {
+            let cfg = NodeConfigFile::from_toml_str(weaker_toml).expect("syntax valid");
+            let err = resolve_run_options(Some(cfg), RunCliOverrides::default())
+                .expect_err("store weaker than [node] must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("cannot be weaker than [node].durability"),
+                "got: {err}"
+            );
+        }
+        let err = resolve_run_options(
+            None,
+            RunCliOverrides {
+                spec: Some(PathBuf::from("specs/vaulta.toml")),
+                durability: Some(DurabilityCadence::Strict),
+                ship_durability: Some(DurabilityCadence::None),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect_err("explicit CLI weaker store override must be rejected");
+        assert!(
+            err.to_string()
+                .contains("cannot be weaker than [node].durability"),
+            "got: {err}"
+        );
+
+        // `[node]` periodic inherits defaults (1000 blocks / 5000 ms) into `[blocks]` and `[ship]`.
+        let periodic_default_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[node]
+durability = "periodic"
+"#;
+        let parsed =
+            NodeConfigFile::from_toml_str(periodic_default_toml).expect("periodic default parses");
+        let resolved =
+            resolve_run_options(Some(parsed), RunCliOverrides::default()).expect("resolves");
+        for policy in [
+            resolved.durability.node,
+            resolved.durability.blocks,
+            resolved.durability.ship,
+        ] {
+            assert_eq!(policy.cadence, DurabilityCadence::Periodic);
+            assert_eq!(
+                policy.sync_interval_blocks,
+                Some(crate::durability::DEFAULT_PERIODIC_SYNC_INTERVAL_BLOCKS)
+            );
+            assert_eq!(
+                policy.sync_interval_ms,
+                Some(crate::durability::DEFAULT_PERIODIC_SYNC_INTERVAL_MS)
+            );
+        }
+
+        // Validation rejects `periodic` with both intervals disabled (`0`).
+        let zero_periodic = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[node]
+durability = "periodic"
+sync_interval_blocks = 0
+sync_interval_ms = 0
+"#;
+        let parsed = NodeConfigFile::from_toml_str(zero_periodic).expect("syntax valid");
+        let err = resolve_run_options(Some(parsed), RunCliOverrides::default())
+            .expect_err("both zero intervals must be rejected");
+        assert!(
+            err.to_string().contains("sync_interval_blocks >= 1"),
+            "got: {err}"
+        );
+
+        // Invalid mode string rejected.
+        let bad_mode = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[node]
+durability = "unsafe-fast"
+"#;
+        assert!(NodeConfigFile::from_toml_str(bad_mode).is_err());
+
+        // Unknown fields rejected under `#[serde(deny_unknown_fields)]`.
+        for bad_unknown in [
+            "[node]\ndurability_mode = \"none\"\n",
+            "[blocks]\nfsync_cadence = \"none\"\n",
+            "[ship]\nsync_every_ms = 1000\n",
+        ] {
+            assert!(
+                NodeConfigFile::from_toml_str(bad_unknown).is_err(),
+                "unknown field must be rejected: {bad_unknown}"
+            );
+        }
     }
 }

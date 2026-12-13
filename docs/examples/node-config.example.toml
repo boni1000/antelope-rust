@@ -56,6 +56,11 @@ contracts_console = false
 # log_max_files = 14                        # Keep at most N rotated archives on disk (0 disables pruning)
 # status_interval_secs = 5                  # Periodic LIVE/SYNC heartbeat interval (0 disables periodic heartbeats)
 # log_produced_blocks = "round"             # "round" (1 summary/round) | "block" (every produced block; default in "spring")
+# Filesystem fsync durability cadence ("strict" default; "checkpoint" | "periodic" | "none" for
+# faster API/SHiP sync on shared disks; clean shutdown always syncs; safety.dat SB-04 is NEVER relaxed):
+# durability = "strict"
+# sync_interval_blocks = 1000               # Used when durability = "periodic" (0 disables block trigger)
+# sync_interval_ms = 5000                   # Used when durability = "periodic" (0 disables time trigger)
 
 [p2p]
 listen = "127.0.0.1:9876"
@@ -153,6 +158,11 @@ enable_producer_api = false
 # spring_dir = "/var/lib/spring/data/blocks"
 # spring_retained_dir = "/var/lib/spring/data/blocks/retained"
 # hybrid_cutoff_block = 420_000_000
+# Optional per-store durability override (must be equal to or stricter than `[node].durability`:
+# strict > checkpoint > periodic > none; inherits `[node].durability` when omitted):
+# durability = "strict"
+# sync_interval_blocks = 1000
+# sync_interval_ms = 5000
 
 [ship]
 listen = "127.0.0.1:8080"
@@ -185,6 +195,11 @@ finality_data_history = true
 # spring_dir = "/var/lib/spring/data/state-history"
 # spring_retained_dir = "/var/lib/spring/data/state-history/retained"
 # hybrid_cutoff_block = 420_000_000
+# Optional per-store durability override (must be equal to or stricter than `[node].durability`:
+# strict > checkpoint > periodic > none; inherits `[node].durability` when omitted):
+# durability = "strict"
+# sync_interval_blocks = 1000
+# sync_interval_ms = 5000
 
 # [topology]
 # enabled = true                 # Receive and relay verified reports on negotiated +topo1 links

@@ -1548,6 +1548,31 @@ pub struct RunNodeArgs {
     /// format and `round` otherwise).
     #[arg(long, value_name = "MODE")]
     pub log_produced_blocks: Option<ProducedBlockLogMode>,
+
+    /// Filesystem `fsync` durability cadence (`strict`, `checkpoint`, `periodic`, or `none`;
+    /// default: `strict`). Never relaxes Savanna `safety.dat` (`SB-04`).
+    #[arg(long, value_name = "MODE")]
+    pub durability: Option<antelope_node::durability::DurabilityCadence>,
+
+    /// Finalized-block interval between durable `fsync` barriers when `--durability periodic`
+    /// (default: 1000 when neither interval is set; 0 disables block trigger).
+    #[arg(long, value_name = "N")]
+    pub sync_interval_blocks: Option<u32>,
+
+    /// Elapsed-time interval in milliseconds between durable `fsync` barriers when
+    /// `--durability periodic` (default: 5000 when neither interval is set; 0 disables time trigger).
+    #[arg(long, value_name = "MS")]
+    pub sync_interval_ms: Option<u64>,
+
+    /// Optional per-store durability override for the block log (`strict`, `checkpoint`,
+    /// `periodic`, or `none`; inherits `--durability` / `[node].durability` when omitted).
+    #[arg(long, value_name = "MODE")]
+    pub blocks_durability: Option<antelope_node::durability::DurabilityCadence>,
+
+    /// Optional per-store durability override for SHiP disk storage (`strict`, `checkpoint`,
+    /// `periodic`, or `none`; inherits `--durability` / `[node].durability` when omitted).
+    #[arg(long, value_name = "MODE")]
+    pub ship_durability: Option<antelope_node::durability::DurabilityCadence>,
 }
 
 impl RunNodeArgs {
@@ -1654,6 +1679,11 @@ impl RunNodeArgs {
             log_max_files: self.log_max_files,
             status_interval_secs: self.status_interval_secs,
             log_produced_blocks: self.log_produced_blocks,
+            durability: self.durability,
+            sync_interval_blocks: self.sync_interval_blocks,
+            sync_interval_ms: self.sync_interval_ms,
+            blocks_durability: self.blocks_durability,
+            ship_durability: self.ship_durability,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))

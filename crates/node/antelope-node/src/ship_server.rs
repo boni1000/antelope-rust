@@ -3026,6 +3026,41 @@ impl ShipArchive {
         Ok(last.map_or(ShipDurableCap::Empty, ShipDurableCap::Through))
     }
 
+    /// Drains the SHiP writer queue and returns the highest block written to the backing
+    /// [`ShipDiskStore`] WITHOUT calling `fsync` (used only under `durability = "none"`).
+    #[must_use]
+    pub fn written_disk_cap(&self) -> ShipDurableCap {
+        self.flush();
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(disk) = guard.disk.as_ref() else {
+            return ShipDurableCap::NoDiskStore;
+        };
+        disk.last_block_num()
+            .map_or(ShipDurableCap::Empty, ShipDurableCap::Through)
+    }
+
+    /// Test-only accessor for the highest block number durably `fsync`ed to the backing
+    /// [`ShipDiskStore`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn durable_block_num(&self) -> u32 {
+        self.progress.durable_block_num.load(Ordering::Acquire)
+    }
+
+    /// Test-only counter of `fsync` calls performed by the backing [`ShipDiskStore`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn disk_fsync_count(&self) -> u64 {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.disk.as_ref().map_or(0, ShipDiskStore::fsync_count)
+    }
+
     /// Sets the only block an empty disk store accepts as its first record (PRR-074): the
     /// block right above the committed chain state. Any other first record fails with
     /// [`ShipStoreError::NonContiguous`] (fatal for the node), so an empty store can never

@@ -8,8 +8,9 @@
 //! - Sharded per-thread parked `RO` transaction pool using `mdbx_txn_reset` / `mdbx_txn_renew`
 //!   (eliminates Spike 4's 20× `mdbx.lck` reader-slot allocation contention while immediately
 //!   releasing MVCC read-snapshot pins between reads so freelist pages reclaim freely).
-//! - Strict `SyncMode::Durable` or `SyncMode::NoMetaSync` (never `SafeNoSync`, avoiding Spike 4's
-//!   bimodal 92–217 ms steady-reclaim commit spikes).
+//! - Strict `SyncMode::Durable` or `SyncMode::NoMetaSync` for normal live operation (`SafeNoSync`
+//!   / `DurabilityMode::Deferred` is reserved for explicit `durability = "none"` and bulk import,
+//!   avoiding Spike 4's bimodal 92–217 ms steady-reclaim commit spikes in durable modes).
 //! - Explicit crash-durable `db.sync(true)` barrier when `apply_batch` receives
 //!   `Some(DurabilityMode::Durable)` on a `NoMetaSync`/`Deferred` database, guaranteeing
 //!   crash-durable LIB finalization across drop/reopen.
