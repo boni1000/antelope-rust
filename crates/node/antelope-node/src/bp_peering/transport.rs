@@ -690,15 +690,26 @@ impl PreauthBudget {
     }
 
     pub(crate) fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Permit> {
-        self.admit_at(ip, Instant::now())
+        self.admit_with(ip, None)
     }
 
+    /// Admits at a given time, so a test does not depend on the wall clock.
+    #[cfg(test)]
     fn admit_at(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Option<Permit> {
+        self.admit_with(ip, Some(now))
+    }
+
+    fn admit_with(self: &Arc<Self>, ip: IpAddr, at: Option<Instant>) -> Option<Permit> {
         let host = HostKey::new(ip);
         // Lock order: the known hosts, then this budget. A permit takes only the second.
         let known_hosts = self.known.state();
         let known = known_hosts.hosts.contains_key(&host);
         let mut guard = self.state();
+        // The clock is read with the lock held, here and when a permit is released, so that
+        // the times stored for a host are in the order the changes took effect. Read before
+        // it, a release that waited for the lock would mark its host idle since a time
+        // older than that host's latest activity.
+        let now = at.unwrap_or_else(Instant::now);
         let state = &mut *guard;
         if state.active >= MAX_PENDING
             || (!known && state.active_unverified >= MAX_PENDING - RESERVED_FOR_KNOWN)
@@ -772,11 +783,12 @@ impl PreauthBudget {
     }
 }
 impl Permit {
-    fn release(&mut self, now: Instant) {
+    fn release(&mut self, at: Option<Instant>) {
         if std::mem::replace(&mut self.released, true) {
             return;
         }
         let mut guard = self.budget.state();
+        let now = at.unwrap_or_else(Instant::now);
         let state = &mut *guard;
         state.active -= 1;
         if self.unverified {
@@ -794,12 +806,12 @@ impl Permit {
     /// Releases the permit at a given time, so a test does not depend on the wall clock.
     #[cfg(test)]
     fn drop_at(mut self, now: Instant) {
-        self.release(now);
+        self.release(Some(now));
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.release(Instant::now());
+        self.release(None);
     }
 }
 
@@ -1618,6 +1630,30 @@ mod tests {
         let known = b.state();
         assert_eq!(known.hosts.len(), MAX_KNOWN_HOSTS);
         assert_eq!(known.by_order.len(), MAX_KNOWN_HOSTS);
+    }
+
+    /// A host that authenticated on one listener has the reserved slots of another.
+    #[test]
+    fn preauth_reserved_slots_follow_a_host_across_listeners() {
+        let known = Arc::new(KnownHosts::default());
+        let first = Arc::new(PreauthBudget::new(Arc::clone(&known)));
+        let second = Arc::new(PreauthBudget::new(known));
+        let now = Instant::now();
+        let host = |n: usize| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n as u32));
+        let veteran = IpAddr::from([198, 18, 0, 1]);
+        first.mark_authenticated(veteran);
+
+        // Hosts nobody verified hold every slot open to them on the second listener.
+        let open = MAX_PENDING - RESERVED_FOR_KNOWN;
+        let held: Vec<_> = (0..open)
+            .map(|n| second.admit_at(host(n), now).unwrap())
+            .collect();
+        assert!(second.admit_at(host(open), now).is_none());
+        assert!(
+            second.admit_at(veteran, now).is_some(),
+            "a host that authenticated on another listener was not recognised"
+        );
+        drop(held);
     }
 
     /// A full host table refuses a stranger until some bucket has been idle long enough to
