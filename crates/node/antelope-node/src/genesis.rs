@@ -186,8 +186,12 @@ where
 
 /// Standard 17-field Spring `initial_configuration` JSON object with Spring defaults for any
 /// omitted field.
+///
+/// Unknown/historical fields (such as EOSIO/Leap `max_ram_size`,
+/// `max_generated_transaction_count`, or `max_action_return_value_size`) are ignored during
+/// deserialization to match Spring's `fc::from_variant` for `chain_config_v0`, and are never
+/// hashed into `chain_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GenesisConfigurationJson {
     #[serde(
         default = "default_max_block_net_usage",
@@ -621,8 +625,65 @@ pub struct LegacySpringGenesisPermission {
     pub authority: Authority,
 }
 
+const KNOWN_GENESIS_CONFIG_FIELDS: &[&str] = &[
+    "max_block_net_usage",
+    "target_block_net_usage_pct",
+    "max_transaction_net_usage",
+    "base_per_transaction_net_usage",
+    "net_usage_leeway",
+    "context_free_discount_net_usage_num",
+    "context_free_discount_net_usage_den",
+    "max_block_cpu_usage",
+    "target_block_cpu_usage_pct",
+    "max_transaction_cpu_usage",
+    "min_transaction_cpu_usage",
+    "max_transaction_lifetime",
+    "deferred_trx_expiration_window",
+    "max_transaction_delay",
+    "max_inline_action_size",
+    "max_inline_action_depth",
+    "max_authority_depth",
+];
+
+const KNOWN_LEGACY_GENESIS_TOP_LEVEL_FIELDS: &[&str] =
+    &["initial_timestamp", "initial_key", "initial_configuration"];
+
+fn collect_unknown_keys<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    known: &[&str],
+) -> Vec<&'a str> {
+    let mut unknown: Vec<&'a str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !known.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    unknown
+}
+
+fn warn_unknown_genesis_config_fields(object: &serde_json::Map<String, serde_json::Value>) {
+    let unknown = collect_unknown_keys(object, KNOWN_GENESIS_CONFIG_FIELDS);
+    if !unknown.is_empty() {
+        tracing::warn!(
+            ignored_fields = ?unknown,
+            "ignoring unknown/legacy fields in genesis.json initial_configuration (not part of SpringChainConfigV0 or chain_id)"
+        );
+    }
+}
+
+fn warn_unknown_legacy_genesis_top_level_fields(
+    object: &serde_json::Map<String, serde_json::Value>,
+) {
+    let unknown = collect_unknown_keys(object, KNOWN_LEGACY_GENESIS_TOP_LEVEL_FIELDS);
+    if !unknown.is_empty() {
+        tracing::warn!(
+            ignored_fields = ?unknown,
+            "ignoring unknown/legacy top-level fields in plain Spring genesis.json (not hashed into chain_id)"
+        );
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct LegacySpringGenesisJson {
     initial_timestamp: String,
     initial_key: String,
@@ -640,6 +701,10 @@ pub fn resolve_legacy_spring_genesis(
     spec.validate().context("invalid chain specification")?;
     let document: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(json).context("plain Spring genesis.json must be an object")?;
+    ensure!(
+        !document.contains_key("savanna"),
+        "plain Spring genesis.json must not contain a `savanna` section (use Savanna genesis bootstrap instead)"
+    );
     if let Some(configuration) = document.get("initial_configuration") {
         ensure!(
             configuration.is_object(),
@@ -649,6 +714,10 @@ pub fn resolve_legacy_spring_genesis(
     // Deserialize the original document to retain duplicate-field checks.
     let parsed: LegacySpringGenesisJson =
         serde_json::from_str(json).context("invalid plain Spring genesis.json schema")?;
+    warn_unknown_legacy_genesis_top_level_fields(&document);
+    if let Some(serde_json::Value::Object(cfg)) = document.get("initial_configuration") {
+        warn_unknown_genesis_config_fields(cfg);
+    }
     let initial_timestamp_us = parse_iso8601_to_us(&parsed.initial_timestamp)?;
     let initial_key = parse_genesis_public_key(&parsed.initial_key, spec, "initial_key")?;
     validate_block_signing_key(&initial_key, "initial_key")?;
@@ -812,6 +881,11 @@ pub fn parse_and_resolve_genesis_str(
     spec.validate().context("invalid chain specification")?;
     let parsed: GenesisJson =
         serde_json::from_str(json_str).context("invalid genesis.json schema")?;
+    if let Ok(serde_json::Value::Object(doc)) = serde_json::from_str::<serde_json::Value>(json_str)
+        && let Some(serde_json::Value::Object(cfg)) = doc.get("initial_configuration")
+    {
+        warn_unknown_genesis_config_fields(cfg);
+    }
     resolve_genesis(parsed, spec, finalizer_key_overrides)
 }
 
@@ -3041,6 +3115,171 @@ mod tests {
         assert!(
             seed_legacy_genesis_chain_state(&mut state, &wire_spec, &legacy).is_err(),
             "seed_legacy_genesis_chain_state must keep the #59 Spring-only entry guard intact"
+        );
+    }
+
+    const JUNGLE4_LEGACY_GENESIS_JSON: &str = r#"{
+  "initial_timestamp": "2022-02-22T22:22:22",
+  "initial_key": "EOS5UAjunGLeR6eBfbpU4CxGssxa9DKKjbPA4zrCuUpoJQwvdpACs",
+  "initial_configuration": {
+    "max_block_net_usage": 1048576,
+    "target_block_net_usage_pct": 1000,
+    "max_transaction_net_usage": 524287,
+    "base_per_transaction_net_usage": 12,
+    "net_usage_leeway": 500,
+    "context_free_discount_net_usage_num": 20,
+    "context_free_discount_net_usage_den": 100,
+    "max_block_cpu_usage": 200000,
+    "target_block_cpu_usage_pct": 10,
+    "max_transaction_cpu_usage": 150000,
+    "min_transaction_cpu_usage": 1,
+    "max_transaction_lifetime": 3600,
+    "deferred_trx_expiration_window": 600,
+    "max_transaction_delay": 3888000,
+    "max_inline_action_size": 524287,
+    "max_inline_action_depth": 32,
+    "max_authority_depth": 6,
+    "max_ram_size": 68719476736
+  }
+}"#;
+
+    #[test]
+    fn jungle4_legacy_genesis_ignores_max_ram_size_and_matches_chain_id() {
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/jungle4.toml")).unwrap();
+        let with_extra = resolve_legacy_spring_genesis(
+            JUNGLE4_LEGACY_GENESIS_JSON,
+            &spec,
+            Some(spec.network.chain_id),
+        )
+        .expect("Jungle4 genesis.json with max_ram_size must parse cleanly");
+
+        assert_eq!(
+            with_extra.chain_id.to_string(),
+            "73e4385a2708e6d7048834fbc1079f2fabb17b3c125b146af438971e90716c4d"
+        );
+
+        let mut without_extra_doc: serde_json::Value =
+            serde_json::from_str(JUNGLE4_LEGACY_GENESIS_JSON).unwrap();
+        without_extra_doc["initial_configuration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_ram_size");
+        let without_extra =
+            resolve_legacy_spring_genesis(&without_extra_doc.to_string(), &spec, None)
+                .expect("Jungle4 genesis.json without max_ram_size must parse cleanly");
+
+        assert_eq!(with_extra.chain_id, without_extra.chain_id);
+        assert_eq!(with_extra.genesis_block_id, without_extra.genesis_block_id);
+        assert_eq!(
+            with_extra.spring_genesis.initial_configuration,
+            without_extra.spring_genesis.initial_configuration
+        );
+    }
+
+    #[test]
+    fn legacy_genesis_ignores_unknown_top_level_fields_without_changing_chain_id() {
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/jungle4.toml")).unwrap();
+        let baseline =
+            resolve_legacy_spring_genesis(JUNGLE4_LEGACY_GENESIS_JSON, &spec, None).unwrap();
+
+        let mut doc: serde_json::Value = serde_json::from_str(JUNGLE4_LEGACY_GENESIS_JSON).unwrap();
+        doc["initial_chain_id"] =
+            serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
+        doc["initial_configuration"]["max_generated_transaction_count"] = serde_json::json!(16);
+        doc["initial_configuration"]["max_action_return_value_size"] = serde_json::json!(256);
+
+        let resolved = resolve_legacy_spring_genesis(&doc.to_string(), &spec, None)
+            .expect("legacy top-level and initial_configuration fields must be ignored");
+        assert_eq!(resolved.chain_id, baseline.chain_id);
+        assert_eq!(resolved.genesis_block_id, baseline.genesis_block_id);
+        assert_eq!(
+            resolved.spring_genesis.initial_configuration,
+            baseline.spring_genesis.initial_configuration
+        );
+    }
+
+    #[test]
+    fn legacy_genesis_explicitly_rejects_savanna_section() {
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/jungle4.toml")).unwrap();
+        for savanna_val in [serde_json::json!({}), serde_json::Value::Null] {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(JUNGLE4_LEGACY_GENESIS_JSON).unwrap();
+            doc["savanna"] = savanna_val;
+            let err = resolve_legacy_spring_genesis(&doc.to_string(), &spec, None)
+                .expect_err("resolve_legacy_spring_genesis must reject savanna section");
+            assert!(
+                err.to_string().contains("savanna"),
+                "expected clear savanna rejection error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn savanna_genesis_rejects_unknown_top_level_and_savanna_fields_but_allows_legacy_config_fields()
+     {
+        let spec = test_spec();
+        let (_, k1_str) = det_k1(0x61);
+        let bls_pk = det_bls(0x62);
+
+        let base_doc = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{k1_str}",
+                "initial_configuration": {{
+                    "max_block_net_usage": 1048576
+                }},
+                "savanna": {{
+                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
+                }}
+            }}"#
+        );
+        let baseline = parse_and_resolve_genesis_str(&base_doc, &spec, &[]).unwrap();
+
+        // Extra legacy fields inside initial_configuration are accepted and do not affect chain_id.
+        let mut with_legacy_cfg: serde_json::Value = serde_json::from_str(&base_doc).unwrap();
+        with_legacy_cfg["initial_configuration"]["max_ram_size"] =
+            serde_json::json!(68_719_476_736u64);
+        with_legacy_cfg["initial_configuration"]["max_action_return_value_size"] =
+            serde_json::json!(256);
+        let resolved =
+            parse_and_resolve_genesis_str(&with_legacy_cfg.to_string(), &spec, &[]).unwrap();
+        assert_eq!(resolved.chain_id, baseline.chain_id);
+        assert_eq!(
+            resolved.spring_genesis.initial_configuration,
+            baseline.spring_genesis.initial_configuration
+        );
+
+        // Unknown top-level key in Savanna GenesisJson is still rejected.
+        let mut bad_top: serde_json::Value = serde_json::from_str(&base_doc).unwrap();
+        bad_top["unknown_top_level"] = serde_json::json!(true);
+        let err = parse_and_resolve_genesis_str(&bad_top.to_string(), &spec, &[])
+            .expect_err("Savanna GenesisJson must reject unknown top-level fields");
+        assert!(
+            format!("{err:#}").contains("unknown field `unknown_top_level`"),
+            "unexpected error: {err:#}"
+        );
+
+        // Unknown field inside "savanna" is still rejected.
+        let mut bad_savanna: serde_json::Value = serde_json::from_str(&base_doc).unwrap();
+        bad_savanna["savanna"]["unknown_savanna_key"] = serde_json::json!(123);
+        let err = parse_and_resolve_genesis_str(&bad_savanna.to_string(), &spec, &[])
+            .expect_err("SavannaGenesisJson must reject unknown fields");
+        assert!(
+            format!("{err:#}").contains("unknown field `unknown_savanna_key`"),
+            "unexpected error: {err:#}"
+        );
+
+        // Unknown field inside "savanna.initial_finalizers[0]" is still rejected.
+        let mut bad_finalizer: serde_json::Value = serde_json::from_str(&base_doc).unwrap();
+        bad_finalizer["savanna"]["initial_finalizers"][0]["typo_field"] = serde_json::json!("x");
+        let err = parse_and_resolve_genesis_str(&bad_finalizer.to_string(), &spec, &[])
+            .expect_err("GenesisFinalizerJson must reject unknown fields");
+        assert!(
+            format!("{err:#}").contains("unknown field `typo_field`"),
+            "unexpected error: {err:#}"
         );
     }
 }
