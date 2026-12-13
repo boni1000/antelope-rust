@@ -2281,7 +2281,7 @@ fn render_ship_durability_metrics(out: &mut String, p: &ShipWriterProgress) {
 /// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
 /// off-writer vote verification).
 fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
-    let series: [(&str, &str, &str, u64); 41] = [
+    let series: [(&str, &str, &str, u64); 42] = [
         (
             "antelope_p2p_inbound_queued_bytes",
             "gauge",
@@ -2347,6 +2347,12 @@ fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
             "counter",
             "Inbound P2P connections refused at accept time because their host was recently closed for misbehavior.",
             g.inbound_refused_cooldown,
+        ),
+        (
+            "antelope_p2p_bp_preauth_refused_total",
+            "counter",
+            "Private BP handshakes refused because the budget for handshakes that have not authenticated yet was used up.",
+            g.bp_preauth_refused,
         ),
         (
             "antelope_p2p_inbound_trx_dropped_failure_budget_total",
@@ -5141,6 +5147,8 @@ mod tests {
         registry.record_pq_vote_dropped();
         registry.record_pq_vote_dropped();
         registry.record_pq_vote_dropped();
+        registry.record_bp_preauth_refused();
+        registry.record_bp_preauth_refused();
         registry.record_prerecover_mroot_mismatch_skip();
         let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
         assert!(prom.contains("# TYPE antelope_p2p_vote_threads gauge"));
@@ -5149,6 +5157,8 @@ mod tests {
         assert!(prom.contains("antelope_p2p_votes_dropped_disabled_total 2"));
         assert!(prom.contains("# TYPE antelope_p2p_pq_votes_dropped_total counter"));
         assert!(prom.contains("antelope_p2p_pq_votes_dropped_total 3"));
+        assert!(prom.contains("# TYPE antelope_p2p_bp_preauth_refused_total counter"));
+        assert!(prom.contains("antelope_p2p_bp_preauth_refused_total 2"));
         assert!(
             prom.contains(
                 "# TYPE antelope_p2p_prerecover_block_mroot_mismatch_skips_total counter"

@@ -93,6 +93,12 @@ pub enum ChainbaseTable {
     ResourceLimitsState,
     /// `resource_limits_config_object` (`resource_limits_private.hpp:254-269`).
     ResourceLimitsConfig,
+
+    // --- Wire sysio KV tables (unused on Spring chains; excluded from `Self::ALL`) ---
+    /// Wire `kv_object` (`kv_table_objects.hpp:44-60`).
+    WireKv,
+    /// Wire `kv_index_object` (`kv_table_objects.hpp:141-155`).
+    WireKvIndex,
 }
 
 impl ChainbaseTable {
@@ -125,6 +131,37 @@ impl ChainbaseTable {
         Self::ResourceLimitsConfig,
     ];
 
+    /// All 27 chainbase tables including Wire `sysio` KV primary and secondary tables.
+    pub const ALL_INCLUDING_WIRE: [Self; 27] = [
+        Self::Account,
+        Self::AccountMetadata,
+        Self::AccountRamCorrection,
+        Self::GlobalProperty,
+        Self::ProtocolState,
+        Self::DynamicGlobalProperty,
+        Self::BlockSummary,
+        Self::Transaction,
+        Self::GeneratedTransaction,
+        Self::TableId,
+        Self::Code,
+        Self::DatabaseHeader,
+        Self::KeyValue,
+        Self::Index64,
+        Self::Index128,
+        Self::Index256,
+        Self::IndexDouble,
+        Self::IndexLongDouble,
+        Self::Permission,
+        Self::PermissionUsage,
+        Self::PermissionLink,
+        Self::ResourceLimits,
+        Self::ResourceUsage,
+        Self::ResourceLimitsState,
+        Self::ResourceLimitsConfig,
+        Self::WireKv,
+        Self::WireKvIndex,
+    ];
+
     /// Returns the Spring index-set group registering this table.
     #[must_use]
     pub const fn index_set(self) -> IndexSet {
@@ -146,7 +183,9 @@ impl ChainbaseTable {
             | Self::Index128
             | Self::Index256
             | Self::IndexDouble
-            | Self::IndexLongDouble => IndexSet::ContractDatabase,
+            | Self::IndexLongDouble
+            | Self::WireKv
+            | Self::WireKvIndex => IndexSet::ContractDatabase,
             Self::Permission | Self::PermissionUsage | Self::PermissionLink => {
                 IndexSet::Authorization
             }
@@ -173,7 +212,9 @@ impl ChainbaseTable {
             | Self::IndexLongDouble
             | Self::PermissionLink
             | Self::ResourceUsage
-            | Self::ResourceLimitsConfig => ShipCoverage::Full,
+            | Self::ResourceLimitsConfig
+            | Self::WireKv
+            | Self::WireKvIndex => ShipCoverage::Full,
 
             // 8 partially emitted / filtered SHiP tables
             Self::AccountMetadata
@@ -218,6 +259,8 @@ impl ChainbaseTable {
             Self::ResourceUsage => Some("resource_usage"),
             Self::ResourceLimitsState => Some("resource_limits_state"),
             Self::ResourceLimitsConfig => Some("resource_limits_config"),
+            Self::WireKv => Some("contract_row_kv"),
+            Self::WireKvIndex => Some("contract_index_kv"),
             Self::AccountRamCorrection
             | Self::DynamicGlobalProperty
             | Self::BlockSummary
@@ -234,10 +277,11 @@ impl ChainbaseTable {
     }
 
     /// Returns `true` if this table is represented in a Spring v8 portable snapshot
-    /// (note: `PermissionUsage` is inlined into the `permission_object` section).
+    /// (note: `PermissionUsage` is inlined into the `permission_object` section;
+    /// `WireKv` and `WireKvIndex` belong to WIRE v1 snapshots, not Spring v8).
     #[must_use]
     pub const fn in_v8_snapshot(self) -> bool {
-        self.is_consensus_relevant()
+        self.is_consensus_relevant() && !matches!(self, Self::WireKv | Self::WireKvIndex)
     }
 
     /// Returns the fixed 16-byte-aligned `billable_size_v<T>` base RAM overhead in bytes
@@ -247,7 +291,7 @@ impl ChainbaseTable {
     #[must_use]
     pub const fn base_billable_size_bytes(self) -> Option<u64> {
         match self {
-            Self::TableId | Self::KeyValue => Some(112),
+            Self::TableId | Self::KeyValue | Self::WireKv | Self::WireKvIndex => Some(112),
             Self::Index64 | Self::IndexDouble => Some(128),
             Self::Index128 | Self::IndexLongDouble | Self::PermissionLink => Some(144),
             Self::Index256 => Some(160),
@@ -393,10 +437,14 @@ impl StorageSlot {
             ChainbaseTable::ResourceUsage => Self::ResourceUsage,
             ChainbaseTable::ResourceLimitsState => Self::ResourceLimitsState,
             ChainbaseTable::ResourceLimitsConfig => Self::ResourceLimitsConfig,
+            ChainbaseTable::WireKv => Self::WireKv,
+            ChainbaseTable::WireKvIndex => Self::WireKvIndex,
         }
     }
 
-    /// Maps this slot back to a [`ChainbaseTable`] if it represents one of the 25 primary tables.
+    /// Maps this slot back to a [`ChainbaseTable`] if it represents a primary consensus table
+    /// (including Wire `WireKv` / `WireKvIndex` slots so KV mutations enter `TableMutation`,
+    /// `BlockWriteSet`, `DeltaSink`, reversible rollback restore, and `StateCommitmentHook`).
     #[inline]
     #[must_use]
     pub const fn as_chainbase_table(self) -> Option<ChainbaseTable> {
@@ -426,6 +474,8 @@ impl StorageSlot {
             Self::ResourceUsage => Some(ChainbaseTable::ResourceUsage),
             Self::ResourceLimitsState => Some(ChainbaseTable::ResourceLimitsState),
             Self::ResourceLimitsConfig => Some(ChainbaseTable::ResourceLimitsConfig),
+            Self::WireKv => Some(ChainbaseTable::WireKv),
+            Self::WireKvIndex => Some(ChainbaseTable::WireKvIndex),
             Self::BlockState
             | Self::SnapshotMeta
             | Self::Index64BySecondary
@@ -434,9 +484,7 @@ impl StorageSlot {
             | Self::IndexDoubleBySecondary
             | Self::IndexLongDoubleBySecondary
             | Self::TransactionByExpiration
-            | Self::GeneratedTransactionBySenderId
-            | Self::WireKv
-            | Self::WireKvIndex => None,
+            | Self::GeneratedTransactionBySenderId => None,
         }
     }
 

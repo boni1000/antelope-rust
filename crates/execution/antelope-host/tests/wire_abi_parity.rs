@@ -8,9 +8,10 @@ use std::collections::HashSet;
 use antelope_host::{
     AbiImportError, ActivationGate, HOST_INTRINSICS, HostAbiProfile, HostError,
     InMemoryHostBackend, LinearMemoryView, PointerError, SPRING_HOST_SIGNATURES,
-    WIRE_BLAKE2B_256_DIGEST_LEN, WIRE_GENESIS_INTRINSIC_COUNT, WIRE_GENESIS_INTRINSICS,
-    WIRE_ONLY_HOST_INTRINSICS, WIRE_ONLY_INTRINSIC_COUNT, WIRE_SHARED_INTRINSIC_COUNT, WasmValType,
-    blake2b_256, blake2b_256_checked, compute_wire_slice_copy_range, dispatch_wire_blake2b_256,
+    WIRE_BLAKE2B_256_DIGEST_LEN, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,
+    WIRE_GENESIS_INTRINSIC_COUNT, WIRE_GENESIS_INTRINSICS, WIRE_ONLY_HOST_INTRINSICS,
+    WIRE_ONLY_INTRINSIC_COUNT, WIRE_SHARED_INTRINSIC_COUNT, WasmValType, blake2b_256,
+    blake2b_256_checked, compute_wire_slice_copy_range, dispatch_wire_blake2b_256,
     lookup_intrinsic, lookup_wire_genesis_intrinsic, lookup_wire_only_intrinsic,
     validate_env_import_signature, validate_wasm_setcode_imports, validate_wire_byte_span,
     validate_wire_kv_read_buffers, validate_wire_non_aliasing, validate_wire_table_id,
@@ -138,18 +139,33 @@ fn all_115_wire_genesis_intrinsics_pass_setcode_under_wire_and_29_wire_only_reje
             .collect();
     let wasm_all_115 = build_wasm_with_imports(&all_115_imports);
 
-    let validated = validate_wire_wasm_setcode_imports(&wasm_all_115)
-        .expect("all 115 Wire genesis intrinsics must pass under WireSysioV1");
+    let validated =
+        validate_wire_wasm_setcode_imports(&wasm_all_115, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS)
+            .expect("all 115 Wire genesis intrinsics must pass under WireSysioV1");
     assert_eq!(validated.len(), 115);
     assert_eq!(
-        validate_wasm_setcode_imports(HostAbiProfile::WireSysioV1, &wasm_all_115),
+        validate_wasm_setcode_imports(
+            HostAbiProfile::WireSysioV1,
+            &wasm_all_115,
+            WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,
+        ),
         Ok(validated)
     );
+
+    // H2: dynamic `max_section_elements` from active WASM config is enforced (rejects 115 > 114).
+    assert!(matches!(
+        validate_wire_wasm_setcode_imports(&wasm_all_115, 114),
+        Err(AbiImportError::InvalidWasm(ref msg)) if msg.contains("max_section_elements")
+    ));
 
     // H3: Wire WASM validator explicitly rejects HostAbiProfile::Spring so Spring can never bypass
     // `antelope-wasm-frontend` (custom_intrinsics + dynamic feature gates).
     assert_eq!(
-        validate_wasm_setcode_imports(HostAbiProfile::Spring, &wasm_all_115),
+        validate_wasm_setcode_imports(
+            HostAbiProfile::Spring,
+            &wasm_all_115,
+            WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,
+        ),
         Err(AbiImportError::SpringValidatorRequired)
     );
 
@@ -161,7 +177,10 @@ fn all_115_wire_genesis_intrinsics_pass_setcode_under_wire_and_29_wire_only_reje
         let single_wasm =
             build_wasm_with_imports(&[("env", spec.sig.name, spec.sig.params, spec.sig.results)]);
         assert_eq!(
-            validate_wire_wasm_setcode_imports(&single_wasm),
+            validate_wire_wasm_setcode_imports(
+                &single_wasm,
+                WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS
+            ),
             Ok(vec![spec.sig.name.to_owned()])
         );
         if is_wire_only {
@@ -221,7 +240,7 @@ fn all_111_spring_only_intrinsics_rejected_under_wire_and_wrong_signatures_rejec
                 Ok(())
             );
             assert_eq!(
-                validate_wire_wasm_setcode_imports(&wasm),
+                validate_wire_wasm_setcode_imports(&wasm, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
                 Err(AbiImportError::ForbiddenImport {
                     profile: HostAbiProfile::WireSysioV1,
                     name: sig.name.to_owned(),
@@ -239,7 +258,10 @@ fn all_111_spring_only_intrinsics_rejected_under_wire_and_wrong_signatures_rejec
     let bad_kv_idx_store =
         build_wasm_with_imports(&[("env", "kv_idx_store", &[I32, I64, I32, I32, I32, I32], &[])]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&bad_kv_idx_store),
+        validate_wire_wasm_setcode_imports(
+            &bad_kv_idx_store,
+            WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,
+        ),
         Err(AbiImportError::SignatureMismatch {
             profile: HostAbiProfile::WireSysioV1,
             ref name,
@@ -251,7 +273,7 @@ fn all_111_spring_only_intrinsics_rejected_under_wire_and_wrong_signatures_rejec
     let bad_kv_set =
         build_wasm_with_imports(&[("env", "kv_set", &[I32, I64, I32, I32, I32, I32], &[I32])]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&bad_kv_set),
+        validate_wire_wasm_setcode_imports(&bad_kv_set, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::SignatureMismatch {
             profile: HostAbiProfile::WireSysioV1,
             ref name,
@@ -262,7 +284,7 @@ fn all_111_spring_only_intrinsics_rejected_under_wire_and_wrong_signatures_rejec
     // blake2b_256 missing return I32 -> must reject!
     let bad_blake = build_wasm_with_imports(&[("env", "blake2b_256", &[I32, I32, I32, I32], &[])]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&bad_blake),
+        validate_wire_wasm_setcode_imports(&bad_blake, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::SignatureMismatch {
             profile: HostAbiProfile::WireSysioV1,
             ref name,
@@ -273,7 +295,7 @@ fn all_111_spring_only_intrinsics_rejected_under_wire_and_wrong_signatures_rejec
     // Non-"env" modules (including sysio_injection / eosio_injection) rejected at setcode.
     let bad_mod = build_wasm_with_imports(&[("sysio_injection", "_sysio_f32_add", &[], &[])]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&bad_mod),
+        validate_wire_wasm_setcode_imports(&bad_mod, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::NonEnvImportModule { ref module, .. }) if module == "sysio_injection"
     ));
 
@@ -327,11 +349,14 @@ fn all_111_spring_only_intrinsics_rejected_under_wire_and_wrong_signatures_rejec
 fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rejected() {
     // 1. Invalid magic / truncated header.
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(b"notwasm"),
+        validate_wire_wasm_setcode_imports(b"notwasm", WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::InvalidWasm(_))
     ));
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(b"\0asm\x02\x00\x00\x00"),
+        validate_wire_wasm_setcode_imports(
+            b"\0asm\x02\x00\x00\x00",
+            WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,
+        ),
         Err(AbiImportError::InvalidWasm(_))
     ));
 
@@ -347,7 +372,7 @@ fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rej
         2, 13, 1, 3, b'e', b'n', b'v', 5, b'a', b'b', b'o', b'r', b't', 0x00, 0,
     ]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&out_of_order),
+        validate_wire_wasm_setcode_imports(&out_of_order, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::InvalidWasm(ref msg)) if msg.contains("out-of-order")
     ));
 
@@ -357,7 +382,7 @@ fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rej
     unknown_sec12.extend_from_slice(&[3, 1, 0]); // empty Function section
     unknown_sec12.extend_from_slice(&[12, 1, 0]); // non-MVP DataCount section 12
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&unknown_sec12),
+        validate_wire_wasm_setcode_imports(&unknown_sec12, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::InvalidWasm(ref msg)) if msg.contains("unknown non-MVP WASM section id 12")
     ));
 
@@ -365,7 +390,7 @@ fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rej
     unknown_sec99.extend_from_slice(b"\0asm\x01\x00\x00\x00");
     unknown_sec99.extend_from_slice(&[99, 0]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&unknown_sec99),
+        validate_wire_wasm_setcode_imports(&unknown_sec99, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::InvalidWasm(ref msg)) if msg.contains("99")
     ));
 
@@ -375,7 +400,7 @@ fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rej
     trunc_trailing.extend_from_slice(&[3, 1, 0]); // valid Function section
     trunc_trailing.extend_from_slice(&[10, 5, 0x00]); // Code section declares 5 bytes, only 1 present
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&trunc_trailing),
+        validate_wire_wasm_setcode_imports(&trunc_trailing, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,),
         Err(AbiImportError::InvalidWasm(_))
     ));
 
@@ -384,7 +409,7 @@ fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rej
     overlong_res.extend_from_slice(b"\0asm\x01\x00\x00\x00");
     overlong_res.extend_from_slice(&[1, 6, 1, 0x60, 0, 0x81, 0x00, 0x7F]);
     assert!(matches!(
-        validate_wire_wasm_setcode_imports(&overlong_res),
+        validate_wire_wasm_setcode_imports(&overlong_res, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::InvalidWasm(_))
     ));
 
@@ -405,7 +430,7 @@ fn malformed_wasm_out_of_order_sections_unknown_ids_and_non_function_imports_rej
     push_varuint32(&mut mem_import, imp.len() as u32);
     mem_import.extend_from_slice(&imp);
     assert_eq!(
-        validate_wire_wasm_setcode_imports(&mem_import),
+        validate_wire_wasm_setcode_imports(&mem_import, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS),
         Err(AbiImportError::NonFunctionImport {
             module: "env".to_owned(),
             name: "memory".to_owned(),

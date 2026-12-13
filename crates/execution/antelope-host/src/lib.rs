@@ -41,7 +41,8 @@ pub use registry::{
     lookup_modern_crypto_v2_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
 };
 pub use wire_abi::{
-    AbiImportError, HostAbiProfile, HostFnSig, SPRING_HOST_SIGNATURES, WIRE_BLAKE2B_256_DIGEST_LEN,
+    AbiImportError, HostAbiProfile, HostFnSig, SPRING_HOST_SIGNATURES, WIRE_ALLOWED_SPRING_IDS,
+    WIRE_BLAKE2B_256_DIGEST_LEN, WIRE_DEFAULT_MAX_WASM_SECTION_ELEMENTS,
     WIRE_GENESIS_INTRINSIC_COUNT, WIRE_GENESIS_INTRINSICS, WIRE_KV_MAX_TABLE_ID,
     WIRE_ONLY_HOST_INTRINSICS, WIRE_ONLY_INTRINSIC_COUNT, WIRE_ONLY_SIGNATURES,
     WIRE_SHARED_INTRINSIC_COUNT, WasmValType, WireIntrinsicSpec, blake2b_256, blake2b_256_checked,

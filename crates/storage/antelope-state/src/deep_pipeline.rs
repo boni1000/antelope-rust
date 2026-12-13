@@ -23,9 +23,8 @@ pub const STATE_COMMITMENT_DOMAIN_V1: &[u8] = b"ANTELOPE_STATE_COMMIT_V1";
 const MUTATION_TAG_DELETE: u8 = 0;
 const MUTATION_TAG_UPSERT: u8 = 1;
 
-/// Returns `true` if `table` is a contract-scoped chainbase table whose canonical key starts
-/// with the 24-byte big-endian `(code, scope, table)` triple (`TableId`, `KeyValue`, and all
-/// 5 secondary index tables).
+/// Returns `true` if `table` is a contract-scoped chainbase table (`TableId`, `KeyValue`,
+/// all 5 Spring secondary index tables, or Wire `WireKv`/`WireKvIndex`).
 #[inline]
 #[must_use]
 pub const fn is_contract_table(table: ChainbaseTable) -> bool {
@@ -38,6 +37,8 @@ pub const fn is_contract_table(table: ChainbaseTable) -> bool {
             | ChainbaseTable::Index256
             | ChainbaseTable::IndexDouble
             | ChainbaseTable::IndexLongDouble
+            | ChainbaseTable::WireKv
+            | ChainbaseTable::WireKvIndex
     )
 }
 
@@ -197,6 +198,27 @@ impl DeltaFilter {
         }
 
         if self.contract_codes.is_none() && self.contract_tables.is_none() {
+            return true;
+        }
+
+        // Wire KV keys begin with `(code: u64 BE, table_id: u16 BE)` (10-byte prefix) rather
+        // than Spring's 24-byte `(code, scope, table)` triple.
+        if matches!(table, ChainbaseTable::WireKv | ChainbaseTable::WireKvIndex) {
+            if key.len() < 10 {
+                return false;
+            }
+            let code = u64::from_be_bytes(key[..8].try_into().expect("8 bytes"));
+            let table_id = u64::from(u16::from_be_bytes(key[8..10].try_into().expect("2 bytes")));
+            if let Some(ref codes) = self.contract_codes
+                && !codes.contains(&code)
+            {
+                return false;
+            }
+            if let Some(ref pairs) = self.contract_tables
+                && !pairs.contains(&(code, table_id))
+            {
+                return false;
+            }
             return true;
         }
 

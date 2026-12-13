@@ -487,6 +487,47 @@ pub fn validate_legacy_module(
     })
 }
 
+/// Validates a WebAssembly 1.0 MVP contract module against all W3C MVP rules, `WasmConfig`
+/// limits, and `apply(i64, i64, i64) -> ()` export requirements while delegating `"env"`
+/// import allowlist & signature verification to the caller (used for non-Spring profiles such
+/// as `HostAbiProfile::WireSysioV1` after `validate_wire_wasm_setcode_imports` passes).
+pub fn validate_module_with_external_import_check(
+    profile: ProfileId,
+    code_hash: Checksum256,
+    wasm: &[u8],
+    mode: ValidationMode,
+    config: &WasmConfig,
+) -> Result<ValidatedModule, FrontendError> {
+    config.validate()?;
+    let relaxations = ParserRelaxations::for_mode(mode);
+    let enforce_deploy_caps = mode == ValidationMode::Setcode;
+
+    if enforce_deploy_caps && wasm.len() > config.max_module_bytes as usize {
+        return Err(FrontendError::ModuleTooLarge {
+            actual: wasm.len(),
+            limit: config.max_module_bytes,
+        });
+    }
+
+    let (decoded, uses_memory_grow, needs_canonical_reencode, used_softfloat_ops) =
+        decode_and_validate_mvp(wasm, enforce_deploy_caps, relaxations, config, None)?;
+
+    let canonical_wasm = if needs_canonical_reencode {
+        encode_mvp_module(&decoded)
+    } else {
+        wasm.to_vec()
+    };
+
+    Ok(ValidatedModule {
+        profile,
+        code_hash,
+        mode,
+        raw_wasm: canonical_wasm,
+        uses_memory_grow,
+        used_softfloat_ops,
+    })
+}
+
 /// Clean-room decode of an already-canonical MVP WebAssembly module (used by `rewriter.rs`
 /// for both validated contract modules and the embedded `antelope-softfloat` library, with
 /// zero `wasmparser` hardcoded caps).

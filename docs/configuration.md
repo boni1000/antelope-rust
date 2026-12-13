@@ -135,6 +135,8 @@ A node restarting from an older checkpoint can authenticate an operator-pinned r
 
 Set `[p2p].bp_auth_mode` to `"off"` (default), `"prefer"`, or `"required"`. The setting applies to the ordinary listener and operator-pinned outbound peers. With `prefer`, a Spring peer can continue ordinary block and vote exchange. A required listener admits only peers that complete mutual authentication. Set `[p2p].bp_listen` to a separate socket address for a dedicated required listener. A dedicated sentry may omit `[p2p].listen`. Static `[p2p].peers` supply the initial route to other sentries and stay under operator control through migrations.
 
+Each listener holds at most 32 handshakes that have not authenticated yet, and one host (an IPv4 address or an IPv6 `/64`) at most four of them. Eight of the 32 are kept for hosts that have completed BP authentication with this node since it started, on any listener or on a connection it dialed, so that peers it already knows can reconnect while other hosts keep the rest occupied. This is a priority for pending slots only: every session still authenticates. The node remembers the address, not the credential, and the record does not expire, so it outlives a producer's place in the schedule and passes to whoever holds the address next. The node forgets these hosts when it restarts. `antelope_p2p_bp_preauth_refused_total` counts the handshakes refused by this budget.
+
 #### Issue the sentry credential
 
 On the sentry, generate its disposable key in a new provider file. Give the offline issuer the printed public key.
