@@ -323,9 +323,11 @@ impl Drop for HostSlot {
 /// Each host has a token bucket of writer time. A transaction that is not queued takes the
 /// time it ran out of it; one that is queued, and a duplicate, take nothing. While a host's
 /// bucket is empty its transactions are dropped before signature recovery and execution. A
-/// transaction that is admitted may not run for longer than its sender has left, contract
-/// compilation included, so a sender cannot overdraw by more than the slack in stopping a
-/// transaction. The buckets refill at a fixed rate.
+/// transaction that is admitted gets what its sender has left as its hard deadline. That
+/// deadline is checked before each action and enforced inside contract execution, but a
+/// contract compilation that is under way is not interrupted, so a sender can overdraw by
+/// one compilation. What it overdraws stays as debt in its bucket. The buckets refill at a
+/// fixed rate.
 ///
 /// The charge is the time spent, not a count, because an honest peer does relay
 /// transactions that fail here: one that depends on a transaction this node has not seen
@@ -349,7 +351,7 @@ impl Drop for HostSlot {
 /// Transactions from configured outbound peers and from the HTTP API are not limited here.
 ///
 /// Hosts are keyed as in [`InboundAdmission`], and loopback is exempt unless configured.
-/// The limiter is used from one task and needs no lock.
+/// A node has one limiter for all its listeners, since they feed the same chain writer.
 #[derive(Debug)]
 pub(crate) struct FailedTrxBudget {
     host: BucketLimits,
@@ -383,23 +385,30 @@ struct TrxBucket {
     tokens_us: i64,
     /// Instant up to which the refill has been credited.
     refilled_at: Instant,
+    /// The part of a token earned up to `refilled_at` and not credited yet, in billionths.
+    carry: u32,
 }
 
 impl TrxBucket {
-    /// Credits the refill for the time since the bucket was last refilled.
+    /// Credits the refill for the time since the bucket was last refilled. The fraction of
+    /// a token that an interval earns is carried to the next one, so many short intervals
+    /// refill exactly as much as one long one, whatever the rate.
     fn refill(&mut self, limits: BucketLimits, now: Instant) {
-        let rate = limits.refill_us_per_sec as u128;
-        let elapsed_us = now.saturating_duration_since(self.refilled_at).as_micros();
-        let added = elapsed_us.saturating_mul(rate) / 1_000_000;
-        if added == 0 {
+        let elapsed_ns = now.saturating_duration_since(self.refilled_at).as_nanos();
+        if elapsed_ns == 0 {
             return;
         }
-        // Advance only by the time the credited tokens account for, so that many short
-        // intervals refill exactly as much as one long one.
-        let consumed_us = added * 1_000_000 / rate;
-        self.refilled_at += Duration::from_micros(u64::try_from(consumed_us).unwrap_or(0));
-        let added = i64::try_from(added).unwrap_or(i64::MAX);
-        self.tokens_us = self.tokens_us.saturating_add(added).min(limits.burst_us);
+        self.refilled_at = now;
+        let earned = elapsed_ns
+            .saturating_mul(limits.refill_us_per_sec as u128)
+            .saturating_add(u128::from(self.carry));
+        let added = i64::try_from(earned / 1_000_000_000).unwrap_or(i64::MAX);
+        self.carry = (earned % 1_000_000_000) as u32;
+        self.tokens_us = self.tokens_us.saturating_add(added);
+        if self.tokens_us >= limits.burst_us {
+            self.tokens_us = limits.burst_us;
+            self.carry = 0;
+        }
     }
 
     /// Takes `spent_us` out. One transaction is bounded by its hard deadline, so the debt is
@@ -472,6 +481,7 @@ impl FailedTrxBudget {
             shared: TrxBucket {
                 tokens_us: total.burst_us,
                 refilled_at: Instant::now(),
+                carry: 0,
             },
             credits: HashMap::new(),
         }
@@ -530,11 +540,18 @@ impl FailedTrxBudget {
         }
         let held = self.credit_left(&key, now);
         if held == 0 && self.credits.len() >= MAX_TRACKED_HOSTS {
-            // Full: the host with the least credit gives way, so that hosts with a long
-            // record cannot be pushed out by ones that have barely any.
-            let least = self.credits.iter().min_by_key(|(_, credit)| credit.us);
-            if let Some((&least, _)) = least {
-                self.credits.remove(&least);
+            // Full. Credit that has decayed away goes first; if every host still has some,
+            // the one with the least gives way, so that hosts with a long record cannot be
+            // pushed out by ones that have barely any.
+            self.credits.retain(|_, credit| {
+                credit.decay(now);
+                credit.us > 0
+            });
+            if self.credits.len() >= MAX_TRACKED_HOSTS {
+                let least = self.credits.iter().min_by_key(|(_, credit)| credit.us);
+                if let Some((&least, _)) = least {
+                    self.credits.remove(&least);
+                }
             }
         }
         let credit = self.credits.entry(key).or_insert(Credit {
@@ -598,6 +615,7 @@ impl FailedTrxBudget {
                 TrxBucket {
                     tokens_us: self.host.burst_us,
                     refilled_at: now,
+                    carry: 0,
                 }
             }
         };
@@ -943,6 +961,52 @@ mod tests {
         assert!(!once.admits_at(host, t0 + Duration::from_secs(5)));
         assert!(once.admits_at(host, t0 + Duration::from_millis(5_101)));
         assert!(often.admits_at(host, t0 + Duration::from_millis(5_101)));
+    }
+
+    #[test]
+    fn refill_is_exact_at_a_rate_that_does_not_divide_evenly() {
+        // 60 ms per second is one token every 16.67 microseconds.
+        let uneven = InboundAdmissionConfig {
+            failed_trx_refill_per_sec: 60 * MS,
+            ..cfg()
+        };
+        let mut often = FailedTrxBudget::new(uneven);
+        let mut once = FailedTrxBudget::new(uneven);
+        let host = ip("203.0.113.7");
+        let t0 = Instant::now();
+        often.charge_at(host, 50 * MS, t0);
+        once.charge_at(host, 50 * MS, t0);
+        let step = Duration::from_nanos(3_333);
+        let mut t = t0;
+        for _ in 0..3_000 {
+            t += step;
+            often.admit_at(host, t);
+        }
+        // 9.999 ms at 60 ms per second is 599.94 tokens: 599 whole ones on top of 50 ms.
+        assert_eq!(
+            once.admit_at(host, t),
+            TrxAdmission::Within(Duration::from_micros(50_599))
+        );
+        assert_eq!(often.admit_at(host, t), once.admit_at(host, t));
+    }
+
+    #[test]
+    fn stale_credit_gives_way_before_an_active_host() {
+        let mut b = FailedTrxBudget::new(cfg());
+        let t0 = Instant::now();
+        // The table is one short of full with hosts that earned a lot and then went quiet.
+        for i in 0..(MAX_TRACKED_HOSTS as u32 - 1) {
+            let host = IpAddr::V4(std::net::Ipv4Addr::from(0x0A00_0000 + i));
+            b.credit_at(host, 50 * MS, t0);
+        }
+        // Half an hour later their credit has decayed away. An active host has a little.
+        let later = t0 + Duration::from_secs(1_800);
+        let relay = ip("203.0.113.7");
+        b.credit_at(relay, MS, later);
+        assert_eq!(b.credits.len(), MAX_TRACKED_HOSTS);
+        b.credit_at(ip("203.0.113.8"), MS, later);
+        assert_eq!(b.credit_of(relay), MS, "the active host keeps its credit");
+        assert_eq!(b.credits.len(), 2, "the stale records are the ones dropped");
     }
 
     #[test]
