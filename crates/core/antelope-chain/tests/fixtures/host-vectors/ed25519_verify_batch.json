@@ -1,0 +1,3185 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 1,
+ "function": "ed25519_verify_batch",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "MODERN_CRYPTO_V2",
+  "feature_digest": "612e2fcaefed30d702e8404a052ae2c11c373fecc9ac65384fdfa23f0d67ad8a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "msgs",
+   "kind": "span",
+   "note": "concatenated messages"
+  },
+  {
+   "name": "lens",
+   "kind": "span",
+   "note": "n little-endian u32 message byte lengths"
+  },
+  {
+   "name": "sigs",
+   "kind": "span",
+   "note": "n concatenated 64-byte Ed25519 signatures"
+  },
+  {
+   "name": "pubs",
+   "kind": "span",
+   "note": "n concatenated 32-byte Ed25519 public keys"
+  }
+ ],
+ "memory": {
+  "pages": 3
+ },
+ "limits": {
+  "max_batch_items": 128,
+  "max_batch_bytes": 262144,
+  "max_message_size": 65536
+ },
+ "blobs": {
+  "rfc1_pub": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "rfc1_sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+  "signer0_pub": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361",
+  "sig_64k_2a": "3fc54f0d3242fd7be66880bee11eba98575916fcd64f872379df7618307c58b761ac0bbe9cb09465e8dc14fb8cac4350bb27d90c9dd4232a98cdb0fac3731607"
+ },
+ "sources": {
+  "rfc8032": {
+   "kind": "standard",
+   "ref": "RFC 8032 section 7.1, TEST 1 to TEST 3 combined into 1-, 2-, and 3-item batches"
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_ed25519_batch.mjs: RFC 8032 implemented with BigInt and cross-checked byte-for-byte against node:crypto Ed25519"
+  },
+  "host-rule": {
+   "kind": "rule",
+   "ref": "env.ed25519_verify_batch (ModernCryptoV2): n in 1..=128, sum(lens) == msgs.len() <= 262144, each len <= 65536, sigs == 64*n, pubs == 32*n; otherwise returns -1"
+  },
+  "observed": {
+   "kind": "observed",
+   "ref": "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation"
+  }
+ },
+ "cases": [
+  {
+   "id": "rfc8032/single-test-1",
+   "description": "1-item batch containing RFC 8032 TEST 1 (empty message)",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "rfc8032"
+  },
+  {
+   "id": "rfc8032/pair-test-1-2",
+   "description": "2-item batch containing RFC 8032 TEST 1 and TEST 2",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "72"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0000000001000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "rfc8032"
+  },
+  {
+   "id": "rfc8032/triple-test-1-2-3",
+   "description": "3-item batch containing RFC 8032 TEST 1, TEST 2, and TEST 3",
+   "tags": [
+    "accept",
+    "standard"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "72af82"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "000000000100000002000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c006291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660cfc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "rfc8032"
+  },
+  {
+   "id": "valid/n-4-mixed-lengths",
+   "description": "4-item batch with distinct keys and message lengths 0, 1, 32, 1024",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "022241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e3032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f211304f6e8daccbea0928476685a4c3e201203f5e7d9cbbdaf91837567594b3d2f1102f4e6d8cabcae90827466584a3c2e1001f3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000010000002000000000040000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "6b4e05cfa54df9b59efa3b83adbc2f6efecea1b27c2b5e9359357567b8fe3b00da3346c3e61728be2ae99691e1c6bd1b942c29fd14fdd1ffb197e0197fa81d0fc51e4dd332cbbe4c6c124c6a552a5fdf896a2a308fe402e16c54ccbe2b7a5890f9214ced1d372584f5833ed94530440ededf37335c2e55047178a24e5a208b02bf1f3117e7229e8543f6cccb9044e27ef41f94cd99f31ff2b958a333728e389b3dd93f1fb136aad3a4dd80a172a6d3fb0210509bd58cecea9fa7a852cc6b2b0f204ab09ce47c8cc4d20989ee87b92fa0aebe178d2fbf701190061dbef064fb9d904e67071abce08d69682c7513cdc95a65adf841882d41a07ceb542d4f7e6d06"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "9eeb01d53b143625175fc37c7c4a576b9cf224c1291517cda6b844b2ee892530cd2294ed7a85290c8b9d9418c99e066c7c82c2f52973a822c7575144901529fee0b459bf1465020bca0aae744c8e1f992c76b2a043f17a1d7ff511b6211307f9a51c719f5b04bf72d87966318d8ca0f94569c68003713b621305be099e734c43"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/n-16-distinct-keys",
+   "description": "16-item batch with 16 distinct keys and messages",
+   "tags": [
+    "accept"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "102f4e6d8cabcae90827466584a3c2e11837567594b3d2f1102f4e6d8cabcae908203f5e7d9cbbdaf91837567594b3d2f1102f28476685a4c3e201203f5e7d9cbbdaf9183756304f6e8daccbea0928476685a4c3e201203f5e7d38577695b4d3f211304f6e8daccbea0928476685a4405f7e9dbcdbfa1938577695b4d3f211304f6e8daccb486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f2506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa19587796b5d4f31231506f8eadcceb0a29486786a5c4e3022140607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a2948676887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8e708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b57897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddc809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e40388a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "100000001100000012000000130000001400000015000000160000001700000018000000190000001a0000001b0000001c0000001d0000001e0000001f000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "65bb1454b367fd76222feb3b6ad28571e4f1db0f028314ddbe18f979f15b90934db4b51e137ff923c304c6751403627fef7ef078a9b5d3a56a5a46f63bed8a015e61c9d9c72d4707b1a045f40176600fe8cf20f047963606e683014c7f860c7fe7d0ca79d79523627c5ae3e5c51805e3638742a2d8ff68104919e3bbd5cab7017c0a4be4f8a62d8a8feef5352692b311fc52e7a4813bfb59be055f4403d4f0ac1856de0659127bd933eacde23c49d1b1f174e306323c94ad095bf1ffae2fad0a3b90dda59ad0164ce0d661737ff09f230e37ed569909f13e6b0a0698b909dbca944c0af8a2af828d1b9554e16c46554afae82ebeac1cc72acffcca2bc2248e09b760ce256901f0444279bda85db375bf6b69d6ef7d600a9123fb599aa72234af573bad175370e04629e12c6898673d379a8df88422e5db1826e934e5dd96bc06a4b8f647384298631e2755b435c25518900224d17d664f8d8617e2118691a4dcebf8e4ab07f2b85354ab5119979201617dbcb2cb4a670d1fd320c532426cf90590130e9d57b075a0b561f0900aef5e58bf3f5780ea052ae6f5befaf6c7eeb26b1c5d4dce6058f66c5908c9435036763b0bb52c95af94082dc091a5a3bc0efa05b1109526ce331a71af4f1cfda2d21a3b9d6fcc2fd337cd5713595f208788e26477b7a6fd5997dd2f4f11c98abdc919ecfcf9ed44b7fc8670db6b0e559ae91f04723d80be038935be36d3285ae52f663ce65255d4276e2388d55d7f59fceabc9f991a0c35029e2a27db6e59639cb65ccbd56ab58ffa26f408908bf12b6381bb03cf66a513d002bfe86d0dfe076f345104829797e8da5be48cb13794cb55565caf14582e79e6550a6ffd0e15e31abf43cc278ed8f80c214e5e1ab54c8ac3d42f0bd24da775d1f29e75e3d8535f62851562526facda185ffa09862265aa20cdebbfa58b441d60bb8f99e797492b007add1b5c7209dffbf2b8599837df40734b5e0e317e6b7c4124328f84bfde79841aa0c32da9acb299369da6137bd855ce22f02cfa2aab2347dd4391aef8e4ca8fa9d7096fb38c3c70e47056e9c49b350ffe19062dcd4a264fe32727437adc62a2df87bad97e5ab76b48e58659fd13e3c48eecdd685b413d3e3a31ea0a16105fdc779578abef1f123d66a129066bd4477c0fb9067d4eda1072f04b093d57bcfcd6b453ee6bd3519d974b83b33053d77085056010292c79888a508837c00e791a26706ccebe8cef9f3e9c6f5074cc90446f972602f2ffd3e13b68f540e9a5a37091087ad050f904523fdab927c92ea8bc18f53babc1e70f0436108abfc5c565d83aa00b8fe64c7d41d13e961129963f4e6d454e0a3ad17fde79ff80de06d86bebe534d2ed21e369e46c7d8a3914b9c602ec0eca741325b27d4ee92ae13d128036eb03162fe4b756f90b12859a6ff52571a5c45d00"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "2c9604ce5788e08a10602dfbc7bc5f514e0958698c7b43c6b3b80329f0177ac08464b6b8af000577263f321ae7d19ddba6534fa86b80219f31c47bc758c104400f12fec7dfccf59540254babff161051e481f3c2eaa2d04bad91e85945b9ee299dae0b90aaf61a6066d80388d999d2802560fc5b55a3d2bc69079fe4a788cd424f3bd1ae5c69395f0922768677c5da4f1c616649f0ed9f1934317a5d86b46adc1a5581841ec4667dab008cd37b054eee16abaf95ab081f1a0fcf7d022908c7b41ae3b9c0815c54d6849446bd7838e034add88601ecc9a6afdd2ce3df36a54a23e1715c8f66b2f19dfd09db71449ae64216f79768404609b1c8498897805eafd95ed086752d56cae66bdc3dfc7494a68b3299423c7b9364454640d5aed163bb5d1a13e3c2004cbec0f289d8eb9a3113273be9f234327b578a504b395b59b8acd4c8f12324ed8055e1ee5617d821e588fd487885184e94518a18bd83f4d4899724372e63c0fb21e6db8b53cb33fcb154320d1a9e223977eda978941a36800f581c5342ab3872946570a33bdf9c5fb8037339f7e92b4ee68deb2cc802aee4df57b4eaa1cd3d8a85b14648b05b220c0bffa4fc6e3b8099b47710d7a4a81a44950dda056c38086e6e232e91ba624837ecc9b002a91304e3fbaf71ad71708902ab32445443a013e14ab2ae707260a48cb73ed3ec5b956b3bf2588eb793bed4aa7efd20"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/n-128-max-items",
+   "description": "128-item batch (exact max_batch_items limit)",
+   "tags": [
+    "accept",
+    "limit"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "repeat": {
+       "byte": "00",
+       "count": 512
+      }
+     }
+    },
+    "sigs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       }
+      ]
+     }
+    },
+    "pubs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/n-1-max-message-65536",
+   "description": "1-item batch with a 65536-byte message (exact max_message_size limit)",
+   "tags": [
+    "accept",
+    "limit"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "repeat": {
+       "byte": "2a",
+       "count": 65536
+      }
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000100"
+     }
+    },
+    "sigs": {
+     "data": {
+      "blob": "sig_64k_2a"
+     }
+    },
+    "pubs": {
+     "data": {
+      "blob": "signer0_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "valid/n-4-max-batch-bytes-262144",
+   "description": "4-item batch of 65536-byte messages totaling 262144 bytes (exact max_batch_bytes limit)",
+   "tags": [
+    "accept",
+    "limit"
+   ],
+   "memory": {
+    "pages": 6
+   },
+   "inputs": {
+    "msgs": {
+     "data": {
+      "repeat": {
+       "byte": "2a",
+       "count": 262144
+      }
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000100000001000000010000000100"
+     }
+    },
+    "sigs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "blob": "sig_64k_2a"
+       }
+      ]
+     }
+    },
+    "pubs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/first-of-3-bad-sig",
+   "description": "3-item batch with 1 bit flipped in the first signature",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "72af82"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "000000000100000002000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e4564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c006291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660cfc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/middle-of-3-bad-msg",
+   "description": "3-item batch with 1 bit flipped in the second message",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "73af82"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "000000000100000002000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c006291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660cfc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/last-of-3-bad-pub",
+   "description": "3-item batch with the last public key replaced by another valid key",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "72af82"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "000000000100000002000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c006291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "tamper/swapped-lengths",
+   "description": "2-item batch with the same message bytes split as [1, 0] instead of [0, 1]",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "72"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0100000000000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/noncanonical-pubkey",
+   "description": "non-canonical public key (y = p + 3) rejected before single-verifier fallback",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/noncanonical-r",
+   "description": "non-canonical R encoding (y = p + 3) rejected",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/s-equals-l",
+   "description": "signature scalar S == L (group order) rejected",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/small-order-pubkey-identity",
+   "description": "identity public key with R = [s]B, S = s rejected",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "69642d6b6579"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "06000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "7919be1e96b2fcbc42f7658d95780ff9e1b344e008a58ba063ec707f7520d4c93574d1a6793c0c3eb4fd9f7a70321cdb44f5984205a16f3469c436a82d9fe105"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/small-order-r-order-8",
+   "description": "order-8 R with ordinary key and S = k*a rejected",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "736d616c6c2d6f726465722d7238"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0e000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa8c5cf6cb20c8d2652b5d3ef0852b9c7de19b1d3fb9e1e8a93e447138d6edce09"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/small-order-r-identity",
+   "description": "identity R with ordinary key and S = k*a rejected",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "736d616c6c2d6f726465722d722d6964"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "10000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000004c467d5705891dcf3e0aa12f90a5fce4a79d901a6f701fba0660680ed01c630f"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/mixed-order-key-k-multiple-of-8",
+   "description": "mixed-order key ([a]B + T8) with k % 8 == 0; falls back to strict single verifier and accepts",
+   "tags": [
+    "accept",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "6261746368206d69786564206b6579206b25383d3d30202332"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "19000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "33505adba692c8314ea6c4bfc979340c74357d0a652054e95ec4c9544a0fc26e23ca83c20c290d98744dfce09cc96941d4ed2bfbca3b06bf44540a1224027706"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "c637db5ca59b060c6b9fad03b096c9ac1f251ea7e7e644db5107d0644abc84a4"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/batch-ordinary-plus-mixed-order-valid",
+   "description": "2-item batch combining RFC 8032 TEST 2 (MSM path) with a valid mixed-order item (strict fallback path)",
+   "tags": [
+    "accept",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "726261746368206d69786564206b6579206b25383d3d30202332"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0100000019000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c0033505adba692c8314ea6c4bfc979340c74357d0a652054e95ec4c9544a0fc26e23ca83c20c290d98744dfce09cc96941d4ed2bfbca3b06bf44540a1224027706"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660cc637db5ca59b060c6b9fad03b096c9ac1f251ea7e7e644db5107d0644abc84a4"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/mixed-order-key-k-odd",
+   "description": "mixed-order key ([a]B + T8) with odd k; strict single-verifier fallback rejects",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "6261746368206d69786564206b6579206b206f6464202330"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "18000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "33505adba692c8314ea6c4bfc979340c74357d0a652054e95ec4c9544a0fc26ed40eb051b7febbf1bcfd8d1ef8ead9e5b8b710c14f14fddf97253bce69699204"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "c637db5ca59b060c6b9fad03b096c9ac1f251ea7e7e644db5107d0644abc84a4"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/mixed-order-r",
+   "description": "mixed-order R ([r]B + T8) with ordinary key; strict single-verifier fallback rejects",
+   "tags": [
+    "reject",
+    "edge"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "6261746368206d697865642052"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0d000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "61e6b7c7103313e7d9d18a7a5f9ce05de63f35cafa8638671ebd5e29188d725b397e3f4d7e38017e86211d3ef7e4e257229c95aa4b21bdebbe73297680ade20a"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "size/n-0-all-empty",
+   "description": "empty batch (n = 0) rejected",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/n-129-over-max-items",
+   "description": "129 valid items (one over max_batch_items) rejected",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "repeat": {
+       "byte": "00",
+       "count": 516
+      }
+     }
+    },
+    "sigs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       },
+       {
+        "blob": "rfc1_sig"
+       }
+      ]
+     }
+    },
+    "pubs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       },
+       {
+        "blob": "rfc1_pub"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/msg-65537-over-max-message",
+   "description": "1 valid item with a 65537-byte message (one over max_message_size) rejected",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "repeat": {
+       "byte": "2a",
+       "count": 65537
+      }
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "01000100"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "c90ae369ba416f47b8f74bcf5b54c90691007c1208430e16b134f0e1920e051d59d3511309a0f30d70918384687efaf4291468072790a9c0b6c542ffe7c46f08"
+     }
+    },
+    "pubs": {
+     "data": {
+      "blob": "signer0_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/batch-bytes-262145-over-max-batch",
+   "description": "5 valid items totaling 262145 bytes (one over max_batch_bytes) rejected",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "memory": {
+    "pages": 6
+   },
+   "inputs": {
+    "msgs": {
+     "data": {
+      "repeat": {
+       "byte": "2a",
+       "count": 262145
+      }
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0000010000000100000001000000010001000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "blob": "sig_64k_2a"
+       },
+       {
+        "hex": "0eaa9056a2df1a25abff5979c98ebef533c7154fe273ced947f04e82448928c2b6d6d664e2a0071e32640a3680d54f959cd7695adc301366a500342837415008"
+       }
+      ]
+     }
+    },
+    "pubs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       },
+       {
+        "blob": "signer0_pub"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/lens-not-multiple-of-4-len-3",
+   "description": "lens length 3 (not a multiple of 4)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/lens-not-multiple-of-4-len-5",
+   "description": "lens length 5 (not a multiple of 4)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "0000000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/lens-sum-short-of-msgs",
+   "description": "msgs has 1 extra byte beyond sum(lens)",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "42"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/lens-sum-exceeds-msgs",
+   "description": "lens claims 1 byte but msgs is empty",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "01000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/lens-u32-max-overflow",
+   "description": "lens entry 0xffffffff rejected",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "ffffffff"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/sigs-short-63",
+   "description": "sigs length 63 for n = 1",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a10"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/sigs-long-65",
+   "description": "sigs length 65 for n = 1",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b00"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/pubs-short-31",
+   "description": "pubs length 31 for n = 1",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f70751"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/pubs-long-33",
+   "description": "pubs length 33 for n = 1",
+   "tags": [
+    "reject",
+    "size"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a00"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "memory/empty-msgs-ptr-zero",
+   "description": "empty msgs at pointer 0",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/empty-msgs-ptr-at-end",
+   "description": "empty msgs whose pointer equals the memory size",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 196608,
+     "len": 0
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/empty-msgs-ptr-past-end",
+   "description": "empty msgs whose pointer is one past the memory size",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 196609,
+     "len": 0
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/pubs-ends-at-end",
+   "description": "pubs occupying the last 32 bytes of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 196576,
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/pubs-one-past-end",
+   "description": "pubs span reaching one byte past the end of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 196577,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/lens-one-past-end",
+   "description": "lens span reaching one byte past the end of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 196605,
+     "len": 4
+    },
+    "sigs": {
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/sigs-one-past-end",
+   "description": "sigs span reaching one byte past the end of memory",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "ptr": 196545,
+     "len": 64
+    },
+    "pubs": {
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/no-memory",
+   "description": "module without memory, every span (0, 0)",
+   "tags": [
+    "memory"
+   ],
+   "memory": "none",
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sigs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "pubs": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/msgs-aliases-pubs-valid",
+   "description": "read-only msgs and pubs spans share the exact same 32-byte address; valid batch returns 0 (no aliasing trap)",
+   "tags": [
+    "memory",
+    "accept"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 256,
+     "len": 32
+    },
+    "lens": {
+     "ptr": 512,
+     "data": {
+      "hex": "20000000"
+     }
+    },
+    "sigs": {
+     "ptr": 640,
+     "data": {
+      "hex": "7798168d42f019f321dd4a769a4ac8e8ab6bec0c6eb9904328411001432c71c4c1a23ee475ff7214332370a65f402d86a09e50913182dca0a630af50e2886303"
+     }
+    },
+    "pubs": {
+     "ptr": 256,
+     "data": {
+      "blob": "signer0_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "observed"
+  }
+ ]
+}

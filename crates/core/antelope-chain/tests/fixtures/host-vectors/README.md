@@ -4,8 +4,20 @@ One JSON file per host function, checked against `host-vectors.schema.json`. Eac
 implementation reads the same files in its own unit test. A case describes one call
 (arguments and linear memory) and the single outcome every implementation must produce.
 
-`mldsa_verify.json` is a worked example: the 60 existing oracle vectors plus the
-memory and size edge cases, converted to this format.
+`mldsa_verify.json`, `ed25519_verify.json`, `fndsa_verify.json`, `lms_verify.json`,
+`bip340_verify.json`, and `ed25519_verify_batch.json` are the draft-1 files currently
+vendored here.
+
+## Files
+
+| File | Import | Activation | Cases | Return convention |
+|---|---|---|---:|---|
+| `mldsa_verify.json` | `env.mldsa_verify` | `protocol_feature` (`MLDSA_VERIFY`) | 71 | `0` valid, `-1` invalid |
+| `ed25519_verify.json` | `env.ed25519_verify` | `genesis` (`alcor-testnet.toml`) | 58 | `0` valid, `-1` invalid |
+| `fndsa_verify.json` | `env.fndsa_verify` | `genesis` (`pq-devnet.toml`) | 46 | `1` valid, `0` invalid; `msg > 64 KiB` traps `other` |
+| `lms_verify.json` | `env.lms_verify` | `genesis` (`pq-devnet.toml`) | 47 | `1` valid, `0` invalid; msg/sig/pk caps trap `other` |
+| `bip340_verify.json` | `env.bip340_verify` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 54 | `0` valid, `-1` invalid |
+| `ed25519_verify_batch.json` | `env.ed25519_verify_batch` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 44 | `0` valid, `-1` invalid |
 
 ## Scope
 
@@ -125,3 +137,22 @@ each one:
   runtime's built-in verifier gives the other answer than the expected outcome. An
   implementation that verifies with a library of that kind will differ on these
   cases, and a difference here is a consensus difference.
+
+The following files are also written by deterministic, zero-dependency generators under
+`tools/host-vectors/` (no network, no secret material emitted to JSON):
+
+    bun tools/host-vectors/gen_lms.mjs <output.json>
+    bun tools/host-vectors/gen_bip340.mjs <output.json>
+    bun tools/host-vectors/gen_ed25519_batch.mjs <output.json>
+
+- `gen_lms.mjs` implements RFC 8554 SHA-256 LMS (`H5_W4`, `H5_W8`) and 2-level HSS
+  signing and verification directly over `node:crypto` SHA-256 and self-checks every case.
+- `gen_bip340.mjs` implements secp256k1 and BIP-340 in pure BigInt, verifies all 19
+  official BIP-340 test vectors (`0..=18`), and self-checks every case.
+- `gen_ed25519_batch.mjs` reuses the pure-BigInt RFC 8032 implementation cross-checked
+  byte-for-byte against `node:crypto` Ed25519, covering framing limits (`max_batch_items = 128`,
+  `max_batch_bytes = 262144`, `max_message_size = 65536`), canonical point decoding, and
+  mixed-order fallback behavior.
+- `fndsa_verify.json` holds deterministic draft FIPS 206 FN-DSA-512 and FN-DSA-1024
+  public keys and signatures generated via `fn-dsa 0.4.0` (marked `observed` until
+  confirmed against a second FIPS 206 implementation).
