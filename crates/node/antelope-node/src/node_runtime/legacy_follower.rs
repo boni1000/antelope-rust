@@ -36,6 +36,10 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     // Bounds losing branches only. The selected branch is never capped: a DPoS LIB
     // stall must not stop validation (undo state spills to the reversible WAL).
     side_budget: SideBudget,
+    // Losing blocks refused for capacity. Refusal happens only after the candidate was
+    // executed, and it is not held against the sender, so a resend must not pay that
+    // cost again. Cleared whenever the selected branch changes.
+    refused: RefusedIds,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -58,6 +62,36 @@ impl Default for SideBudget {
 impl SideBudget {
     fn exceeded(self, blocks: usize, bytes: u64) -> bool {
         blocks > self.blocks || bytes > self.bytes
+    }
+}
+
+const MAX_REFUSED_IDS: usize = 1024;
+
+#[derive(Default)]
+struct RefusedIds {
+    order: VecDeque<Checksum256>,
+    ids: HashSet<Checksum256>,
+}
+
+impl RefusedIds {
+    fn contains(&self, id: &Checksum256) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn insert(&mut self, id: Checksum256) {
+        if self.ids.insert(id) {
+            self.order.push_back(id);
+            if self.order.len() > MAX_REFUSED_IDS
+                && let Some(old) = self.order.pop_front()
+            {
+                self.ids.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.ids.clear();
     }
 }
 
@@ -94,6 +128,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             side_parents: HashMap::new(),
             fork_db,
             side_budget: SideBudget::default(),
+            refused: RefusedIds::default(),
             gate: None,
             failed: false,
         };
@@ -280,6 +315,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             return Ok(false);
         }
         let height = block.block_num();
+        if self.refused.contains(&id) {
+            return Err(Self::over_budget(height));
+        }
         ensure!(
             height > self.logged_transition,
             "fork conflicts with logged transition"
@@ -308,22 +346,28 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         // restart. In particular, never keep accepting blocks after a partial log append.
         self.failed = true;
         if changed {
+            self.refused.clear();
             self.finalize(before_commit)?;
         }
         if !self.trim_side_branches(Some(id)) {
             // Only a losing block is ever refused here, and only for local capacity:
             // it is valid, so the peer that relayed it is not at fault.
             self.failed = false;
-            return Err(LocalApplyError(format!(
-                "legacy side block #{height} does not fit the side-branch budget"
-            ))
-            .into());
+            self.refused.insert(id);
+            return Err(Self::over_budget(height));
         }
         // No admission may be published until *both* the selected and losing
         // branches can be reconstructed after an abrupt restart.
         self.fork_db.persist()?;
         self.failed = false;
         Ok(changed)
+    }
+
+    fn over_budget(height: u32) -> anyhow::Error {
+        LocalApplyError(format!(
+            "legacy side block #{height} does not fit the side-branch budget"
+        ))
+        .into()
     }
 
     fn consider(&mut self, block: &SignedBlock, id: Checksum256) -> Result<bool> {
@@ -897,9 +941,17 @@ mod tests {
         assert!(err.downcast_ref::<LocalApplyError>().is_some());
         assert!(!follower.failed());
         assert!(!follower.known(&loser.block_id()?));
+        // A resend is refused before the candidate is executed again.
+        follower.state.set_capture_last_write_set(true);
+        let err = reversible(&mut follower, &loser).unwrap_err();
+        assert!(err.downcast_ref::<LocalApplyError>().is_some());
+        assert!(follower.state.take_last_write_set().is_none());
+        assert!(follower.refused.contains(&loser.block_id()?));
         let head = follower.id();
         assert!(reversible(&mut follower, &main.next(round + 5, 0)?)?);
         assert_ne!(follower.id(), head);
+        // A new selected head may change what fits, so earlier refusals are forgotten.
+        assert!(!follower.refused.contains(&loser.block_id()?));
 
         // The restart replay accepts the same selected branch.
         let head = follower.id();
