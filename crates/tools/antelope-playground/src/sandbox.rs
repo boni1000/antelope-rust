@@ -397,6 +397,9 @@ pub struct TableQueryResult {
 /// Largest number of empty blocks one [`PlaygroundSandbox::advance_blocks`] call may produce.
 pub const MAX_ADVANCE_BLOCKS: u32 = 100_000;
 
+/// Reversible blocks the sandbox keeps before folding them into its base state.
+const MAX_REVERSIBLE_HISTORY_BLOCKS: usize = 256;
+
 /// Table query with an index, key bounds and direction, for [`PlaygroundSandbox::query_table_rows`].
 ///
 /// `index_position` is 1 for the primary index and 2 or more for secondary indexes, in the order
@@ -2023,6 +2026,7 @@ impl PlaygroundSandbox {
         &mut self,
         candidate_transactions: Vec<PackedTransaction>,
     ) -> Result<ProducedBlockOutcome> {
+        self.fold_reversible_history_if_long()?;
         let next_slot = BlockSlot::new(self.controller.head().slot.as_u32().saturating_add(1));
         self.controller
             .produce_block(
@@ -2041,6 +2045,21 @@ impl PlaygroundSandbox {
                 None,
             )
             .map_err(|e| anyhow!("produce_block failed: {e}"))
+    }
+
+    /// Folds the reversible block history into the base state once it is
+    /// [`MAX_REVERSIBLE_HISTORY_BLOCKS`] long.
+    ///
+    /// The sandbox produces blocks without quorum certificates, so nothing ever becomes
+    /// irreversible on its own and every block would stay in the undo history. Each block's
+    /// share of that history grows with its length, so a session would stop producing blocks
+    /// after a couple of thousand. Folding keeps the head block, its id and all state; snapshots
+    /// taken earlier still revert, through the full-restore path.
+    fn fold_reversible_history_if_long(&mut self) -> Result<()> {
+        if self.controller.reversible_history_len() >= MAX_REVERSIBLE_HISTORY_BLOCKS {
+            self.apply_direct_state_mutation(|_| Ok(()))?;
+        }
+        Ok(())
     }
 
     fn format_action_traces(
