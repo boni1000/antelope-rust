@@ -10,10 +10,11 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::rust_sdk::ANTELOPE_RUST_SDK_SOURCE;
+use crate::rust_sdk::full_rust_sdk_source;
 use crate::server::{
-    ActionCallInput, CreateAccountRequest, DeployRequest, ForkRequest, FuzzRequest, PlaygroundHub,
-    QueueProposalRequest, ResetRequest, TableQueryInput, parse_frontend,
+    ActionCallInput, AdvanceBlocksRequest, CreateAccountRequest, DeployRequest, ForkRequest,
+    FuzzRequest, GrantCodePermissionRequest, PlaygroundHub, QueueProposalRequest, ResetRequest,
+    TableQueryInput, TransactInput, parse_frontend,
 };
 use crate::templates::{get_template, vault_audit_rs_template};
 use crate::types::CompileRequest;
@@ -409,6 +410,58 @@ impl McpServer {
                     Err(e) => jsonrpc_result(id, mcp_tool_err(&e.to_string(), None)),
                 }
             }
+            "tx_transact" => {
+                let req: TransactInput = match serde_json::from_value(args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return jsonrpc_result(
+                            id,
+                            mcp_tool_err(&format!("invalid tx_transact args: {e}"), None),
+                        );
+                    }
+                };
+                match self.hub.transact("mcp", req).await {
+                    Ok(rep) => jsonrpc_result(id, mcp_tool_ok(&rep)),
+                    Err(e) => jsonrpc_result(id, mcp_tool_err(&e.to_string(), None)),
+                }
+            }
+            "chain_advance" => {
+                let req: AdvanceBlocksRequest = match serde_json::from_value(args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return jsonrpc_result(
+                            id,
+                            mcp_tool_err(&format!("invalid chain_advance args: {e}"), None),
+                        );
+                    }
+                };
+                match self.hub.advance_blocks("mcp", req).await {
+                    Ok(st) => jsonrpc_result(
+                        id,
+                        mcp_tool_ok(&json!({
+                            "head_block_num": st.head_block_num,
+                            "head_block_time_iso": st.head_block_time_iso,
+                            "head_block_time_us": st.head_block_time_us,
+                        })),
+                    ),
+                    Err(e) => jsonrpc_result(id, mcp_tool_err(&e.to_string(), None)),
+                }
+            }
+            "account_grant_code" => {
+                let req: GrantCodePermissionRequest = match serde_json::from_value(args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return jsonrpc_result(
+                            id,
+                            mcp_tool_err(&format!("invalid account_grant_code args: {e}"), None),
+                        );
+                    }
+                };
+                match self.hub.grant_code_permission("mcp", req).await {
+                    Ok(acct) => jsonrpc_result(id, mcp_tool_ok(&acct)),
+                    Err(e) => jsonrpc_result(id, mcp_tool_err(&e.to_string(), None)),
+                }
+            }
             "table_query" => {
                 let req: TableQueryInput = match serde_json::from_value(args) {
                     Ok(v) => v,
@@ -591,7 +644,7 @@ impl McpServer {
                     "contents": [{
                         "uri": uri,
                         "mimeType": "text/x-rust",
-                        "text": ANTELOPE_RUST_SDK_SOURCE,
+                        "text": full_rust_sdk_source(),
                     }]
                 }),
             ),
@@ -616,7 +669,7 @@ fn handle_initialize() -> Value {
             "name": "antelope-playground",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Local Antelope smart contract playground. Discover authoring and testing guides, example source and fixtures under `playground://skills/` via resources/list. Read `playground://sdk/rust` for the embedded `#![no_std]` `antelope_sdk` API. Compile contracts with `contract_compile`, deploy via `contract_deploy`, dry-run with `tx_simulate` (zero state mutation) before `tx_execute`, run property checks with `invariant_fuzz`, and queue audited bundles via `proposal_queue` for explicit human sign-off in the Mission-Control WebUI."
+        "instructions": "Local Antelope smart contract playground. Discover authoring and testing guides, example source and fixtures under `playground://skills/` via resources/list. Read `playground://sdk/rust` for the embedded `#![no_std]` `antelope_sdk` API and `playground://sdk/examples/` for complete contracts built on it. Compile contracts with `contract_compile`, deploy via `contract_deploy`, dry-run with `tx_simulate` (zero state mutation) before `tx_execute`, group actions that belong together with `tx_transact`, give a contract that sends inline actions the code permission with `account_grant_code`, move time forward with `chain_advance`, run property checks with `invariant_fuzz`, and queue audited bundles via `proposal_queue` for explicit human sign-off in the Mission-Control WebUI."
     })
 }
 
@@ -713,6 +766,20 @@ const SKILL_FILES: &[SkillFile] = &[
         description: "Verify sandbox results and prepare a proposal for human review.",
         mime: "text/markdown",
         text: include_str!("../../../../.agents/skills/antelope-contract-testing/SKILL.md"),
+    },
+    SkillFile {
+        uri: "playground://sdk/examples/token.rs",
+        name: "Token example (Rust SDK)",
+        description: "Standard fungible token: typed rows, scoped tables, notifications and RAM payers.",
+        mime: "text/x-rust",
+        text: include_str!("../sdk/examples/token.rs"),
+    },
+    SkillFile {
+        uri: "playground://sdk/examples/lockbox.rs",
+        name: "Time-locked deposit example (Rust SDK)",
+        description: "Holds tokens it is sent: transfer notifications, secondary indexes, a singleton, inline payouts and return values.",
+        mime: "text/x-rust",
+        text: include_str!("../sdk/examples/lockbox.rs"),
     },
     SkillFile {
         uri: "playground://skills/antelope-contract-testing/scripts/check_contract.py",
@@ -930,15 +997,62 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": action_input_schema()
         }),
         json!({
+            "name": "tx_transact",
+            "description": "Run several contract actions as ONE transaction: either all of them apply or none does, exactly as on chain. Use it for flows that only make sense together, such as a deposit followed by the action that spends it. Set `simulate` to dry-run without committing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": action_input_schema(),
+                        "description": "Actions in execution order."
+                    },
+                    "simulate": { "type": "boolean", "default": false, "description": "Dry-run: report the result and leave sandbox state untouched." }
+                },
+                "required": ["actions"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "chain_advance",
+            "description": "Produce empty blocks so chain time and block height move forward by `blocks` block intervals. Use it to test expiry, vesting, cooldowns and anything else that depends on time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blocks": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Number of empty blocks to produce." }
+                },
+                "required": ["blocks"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "account_grant_code",
+            "description": "Add `account@eosio.code` to the account's active permission through a signed eosio::updateauth. A contract needs this before it can send inline actions as itself, for example to pay out tokens it holds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Contract account to grant the permission to." }
+                },
+                "required": ["account"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "table_query",
-            "description": "Query primary-index multi-index table rows for `(code, scope, table)`, returning both raw hex bytes and rs_abieos ABI-decoded JSON objects.",
+            "description": "Query multi-index table rows for `(code, scope, table)` through the primary index or a secondary index, with optional inclusive key bounds and reverse order, returning both raw hex bytes and rs_abieos ABI-decoded JSON objects.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string", "description": "Contract account owning the table." },
-                    "scope": { "type": "string", "description": "Table scope name or numeric u64 (defaults to `code`)." },
+                    "scope": { "type": "string", "description": "Table scope: account name, token symbol code (e.g. `EOS`) or numeric u64 (defaults to `code`)." },
                     "table": { "type": "string", "description": "Table name." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
+                    "index_position": { "type": "integer", "minimum": 1, "maximum": 17, "default": 1, "description": "1 = primary index; 2 = first secondary index the contract declares, 3 = second, and so on." },
+                    "key_type": { "type": "string", "enum": ["i64", "name", "i128", "i256", "sha256"], "description": "Key kind of the chosen secondary index. Required when `index_position` is 2 or more." },
+                    "lower_bound": { "type": "string", "description": "Inclusive lower key bound. 64-bit: decimal, account name or symbol code. 128-bit: decimal or 0x hex. 256-bit: 64 hex digits." },
+                    "upper_bound": { "type": "string", "description": "Inclusive upper key bound, same forms as `lower_bound`." },
+                    "reverse": { "type": "boolean", "default": false, "description": "Return rows from the highest key down." }
                 },
                 "required": ["code", "table"],
                 "additionalProperties": false

@@ -47,7 +47,7 @@ Use the left and right arrow keys while focused on a tab. On narrow screens, use
 
 Speaks standard JSON-RPC 2.0 MCP (`2024-11-05`) over stdio. When `--ui-listen <ADDR>` is supplied, the MCP server and the Mission-Control WebUI share the exact same live sandbox runtime and stream every agent tool call over SSE (`/api/stream`) in real time.
 
-### MCP Tools (`15`)
+### MCP Tools (`18`)
 
 | Tool | Purpose |
 | --- | --- |
@@ -60,7 +60,10 @@ Speaks standard JSON-RPC 2.0 MCP (`2024-11-05`) over stdio. When `--ui-listen <A
 | `contract_deploy` | Compiles (optional) and deploys via real signed `eosio::setcode` + `eosio::setabi`, reporting code hash and RAM delta. |
 | `tx_simulate` | Dry-runs an action with zero persistent state mutation, returning full trace, ABI-decoded diffs, RAM deltas, and optional lockstep proof. |
 | `tx_execute` | Commits an action in a real Savanna block, returning console output, nested action tree, before → after table diffs, and RAM deltas. |
-| `table_query` | Queries any multi-index table with both raw hex and `rs_abieos` ABI-decoded JSON rows. |
+| `tx_transact` | Runs several actions as one transaction: all of them apply or none does. Set `simulate` for a dry run. |
+| `account_grant_code` | Adds `account@eosio.code` to the account's active permission so its contract can send inline actions, for example to pay out tokens it holds. |
+| `chain_advance` | Produces empty blocks so block time and height move forward, for testing expiry, vesting and cooldowns. |
+| `table_query` | Queries any multi-index table through its primary or a secondary index (`index_position`, `key_type`), with inclusive bounds and reverse order. Returns raw hex and `rs_abieos` ABI-decoded JSON rows. |
 | `state_snapshot` / `state_revert` | Save or restore a named local checkpoint. |
 | `invariant_fuzz` | Runs deterministic property-based fuzzing and returns minimized counterexample traces on invariant failure. |
 | `proposal_queue` / `proposal_status` | Queue proposed local actions or query their review status. The automatic dry run covers the first action only. |
@@ -71,6 +74,8 @@ Speaks standard JSON-RPC 2.0 MCP (`2024-11-05`) over stdio. When `--ui-listen <A
 - `playground://templates` — Full built-in starter contract catalog.
 - `playground://proposals` — Pending and decided Human Approval Gate proposals.
 - `playground://sdk/rust` — Complete embedded `#![no_std]` `antelope_sdk` Rust contract prelude API for AI agents.
+- `playground://sdk/examples/token.rs` — Standard fungible token written with the SDK.
+- `playground://sdk/examples/lockbox.rs` — Contract that holds tokens it is sent and pays them back after a lock.
 
 The following resources ship with the MCP server. Use `resources/list` to discover them and `resources/read` with the exact URI to fetch their text.
 
@@ -82,7 +87,22 @@ The following resources ship with the MCP server. Use `resources/list` to discov
 
 ## Writing Rust contracts with the embedded SDK
 
-The Rust frontend supplies `antelope_sdk` and its panic handler. Read `playground://sdk/rust` in the connected MCP server for the exact API. The [complete tally source](../.agents/skills/antelope-contracts/assets/tally.rs) shows fixed-length action decoding, authorization, checked arithmetic and row encoding. The [development guide](smart-contracts.md) walks through the ABI, table and rejection tests.
+The Rust frontend supplies `antelope_sdk`, a panic handler and a heap allocator. Read `playground://sdk/rust` in the connected MCP server for the exact API. The [development guide](smart-contracts.md) walks through the ABI, table and rejection tests.
+
+The SDK has two layers, and a contract can mix them:
+
+| Layer | What it gives you | Example |
+| --- | --- | --- |
+| Core, no allocation | Host calls, `Name`, the primary table handle `TableI64`, and a fixed-buffer `Reader` and `Writer`. | [tally.rs](../.agents/skills/antelope-contracts/assets/tally.rs) |
+| Heap-backed | `Vec`, `String`, `BTreeMap` and `format!`; `Symbol`, `Asset` and 128-bit integers; the `Pack` and `Unpack` codec; typed `Table<R>` with 64, 128 and 256-bit secondary indexes; `Singleton`; inline `Action`s; typed return values; `keccak256`, `sha512` and `k1_recover`. | [token.rs](../crates/tools/antelope-playground/sdk/examples/token.rs), [lockbox.rs](../crates/tools/antelope-playground/sdk/examples/lockbox.rs) |
+
+A contract that never allocates gets none of the heap code in its WASM. Tables written through `Table<R>` use the same storage layout as the C++ toolchain, so a Rust contract can read tables a C++ contract wrote and the other way round.
+
+Three things to know when writing against the heap-backed layer:
+
+- **Rows are plain structs.** Implement `Pack`, `Unpack` and `Row` by hand, field by field in ABI order. `macro_rules!` is not available in contract source.
+- **Tables are addressed by key.** `Table` and `Index` methods return rows, never chain iterators. To erase rows while walking an index, fetch the next row first, as `sweep` in the lockbox example does.
+- **Inline actions need a permission.** A contract that sends actions as itself needs `eosio.code` on its active permission: call `account_grant_code` in the sandbox.
 
 ## Recording Demos & Automated Visual QA
 

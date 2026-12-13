@@ -146,7 +146,7 @@ async fn mcp_json_rpc_session_full_lifecycle() {
         .await
         .expect("resources/list");
     let resources = res_list["result"]["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 9);
+    assert_eq!(resources.len(), 11);
     for (path, mime, source) in [
         (
             "antelope-contracts/SKILL.md",
