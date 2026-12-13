@@ -5,7 +5,8 @@
 // The output is deterministic: no randomness, no clock, no network.
 //
 // Uses an independent pure-BigInt RFC 8032 Ed25519 implementation cross-checked against
-// `node:crypto` Ed25519 and RFC 8032 section 7.1 TEST 1..3.
+// `node:crypto` Ed25519 and RFC 8032 section 7.1 TEST 1..3. Expected return values are
+// computed by the independent strict verifier (strictVerifyBatch), never hardcoded.
 
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -39,6 +40,7 @@ function add(p, q) {
   const E = B - A, F = Dd - C, G = Dd + C, H = B + A;
   return { X: mod(E * F), Y: mod(G * H), T: mod(E * H), Z: mod(F * G) };
 }
+const neg = (p) => ({ X: mod(-p.X), Y: p.Y, Z: p.Z, T: mod(-p.T) });
 function mul(k, p) {
   let result = IDENTITY;
   let addend = p;
@@ -104,6 +106,62 @@ function signRfc(key, msg) {
   return Buffer.concat([rEnc, toLE(s, 32)]);
 }
 
+const MAX_BATCH_ITEMS = 128;
+const MAX_BATCH_BYTES = 262144;
+const MAX_MESSAGE = 65536;
+
+// Independent strict single-item verifier matching `env.ed25519_verify_batch`:
+// canonical RFC 8032 encodings for A and R, neither small-order, S < L, cofactorless equation.
+function strictVerifySingle(pub, msg, sig) {
+  if (pub.length !== 32 || sig.length !== 64 || msg.length > MAX_MESSAGE) return false;
+  const s = fromLE(sig.subarray(32));
+  if (s >= L) return false;
+  const a = decode(pub);
+  const r = decode(sig.subarray(0, 32));
+  if (!a || !r || !a.canonical || !r.canonical) return false;
+  if (isSmallOrder(a.point) || isSmallOrder(r.point)) return false;
+  const k = challenge(sig.subarray(0, 32), pub, msg);
+  return equal(mul(s, BASE), add(r.point, mul(k, a.point)));
+}
+
+// Residual error point E = [S]B - R - [k]A (for self-checking batch-attack cancellation).
+function residualPoint(pub, msg, sig) {
+  const s = fromLE(sig.subarray(32));
+  const a = decode(pub).point;
+  const r = decode(sig.subarray(0, 32)).point;
+  const k = challenge(sig.subarray(0, 32), pub, msg);
+  return add(mul(s, BASE), neg(add(r, mul(k, a))));
+}
+
+// Independent batch oracle: validates framing/limits, then returns the logical AND of
+// `strictVerifySingle` over every item in the batch.
+function strictVerifyBatch(msgs, lens, sigs, pubs) {
+  if (lens.length % 4 !== 0) return false;
+  const n = lens.length / 4;
+  if (n < 1 || n > MAX_BATCH_ITEMS) return false;
+  if (msgs.length > MAX_BATCH_BYTES || sigs.length !== 64 * n || pubs.length !== 32 * n) {
+    return false;
+  }
+  const sizes = [];
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const size = lens.readUInt32LE(i * 4);
+    if (size > MAX_MESSAGE) return false;
+    sizes.push(size);
+    total += size;
+  }
+  if (total !== msgs.length) return false;
+  let offset = 0;
+  for (let i = 0; i < n; i++) {
+    const msg = msgs.subarray(offset, offset + sizes[i]);
+    offset += sizes[i];
+    const sig = sigs.subarray(i * 64, (i + 1) * 64);
+    const pub = pubs.subarray(i * 32, (i + 1) * 32);
+    if (!strictVerifySingle(pub, msg, sig)) return false;
+  }
+  return true;
+}
+
 const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 function builtinSign(seed, msg) {
   const key = createPrivateKey({
@@ -132,11 +190,7 @@ function modernCryptoV2FeatureDigest() {
 
 // --- building the file --------------------------------------------------------------------
 
-const MAX_BATCH_ITEMS = 128;
-const MAX_BATCH_BYTES = 262144;
-const MAX_MESSAGE = 65536;
 const MEMORY_BYTES = 3 * 65536;
-
 const hex = (b) => Buffer.from(b).toString("hex");
 const ascii = (s) => Buffer.from(s, "ascii");
 const check = (ok, what) => {
@@ -152,6 +206,15 @@ function bytesOf(data) {
     return { repeat: { byte: hex([data[0]]), count: data.length } };
   }
   return { hex: hex(data) };
+}
+
+function resolveBytesSpec(spec) {
+  if (Buffer.isBuffer(spec)) return spec;
+  if (spec.hex !== undefined) return Buffer.from(spec.hex, "hex");
+  if (spec.blob !== undefined) return Buffer.from(blobs[spec.blob], "hex");
+  if (spec.repeat !== undefined) return Buffer.alloc(spec.repeat.count, parseInt(spec.repeat.byte, 16));
+  if (spec.concat !== undefined) return Buffer.concat(spec.concat.map(resolveBytesSpec));
+  throw new Error(`unknown bytes spec ${JSON.stringify(spec)}`);
 }
 
 function u32le(n) {
@@ -182,7 +245,16 @@ function addCase({ id, description, tags, memory, inputs, expect, source }) {
   });
 }
 
-function batchCase({ id, description, tags, memory, msgs, lens, sigs, pubs, expect, source }) {
+// Computes the expected return value from `strictVerifyBatch` (independent BigInt oracle)
+// and verifies it matches `wantAccept` so no expectation is hardcoded silently.
+function batchCase({ id, description, tags, memory, msgs, lens, sigs, pubs, wantAccept, source }) {
+  const msgsBuf = resolveBytesSpec(msgs);
+  const lensBuf = resolveBytesSpec(lens);
+  const sigsBuf = resolveBytesSpec(sigs);
+  const pubsBuf = resolveBytesSpec(pubs);
+  const oracleOk = strictVerifyBatch(msgsBuf, lensBuf, sigsBuf, pubsBuf);
+  check(oracleOk === wantAccept, `${id}: strictVerifyBatch=${oracleOk} != wantAccept=${wantAccept}`);
+  const expect = oracleOk ? 0 : -1;
   const asData = (v) => (Buffer.isBuffer(v) ? { data: bytesOf(v) } : { data: v });
   addCase({
     id,
@@ -246,7 +318,7 @@ batchCase({
   description: "1-item batch containing RFC 8032 TEST 1 (empty message)",
   tags: ["accept", "standard"],
   ...packBatch([RFC[0]]),
-  expect: 0,
+  wantAccept: true,
   source: "rfc8032",
 });
 batchCase({
@@ -254,7 +326,7 @@ batchCase({
   description: "2-item batch containing RFC 8032 TEST 1 and TEST 2",
   tags: ["accept", "standard"],
   ...packBatch([RFC[0], RFC[1]]),
-  expect: 0,
+  wantAccept: true,
   source: "rfc8032",
 });
 batchCase({
@@ -262,7 +334,7 @@ batchCase({
   description: "3-item batch containing RFC 8032 TEST 1, TEST 2, and TEST 3",
   tags: ["accept", "standard"],
   ...packBatch([RFC[0], RFC[1], RFC[2]]),
-  expect: 0,
+  wantAccept: true,
   source: "rfc8032",
 });
 
@@ -274,6 +346,7 @@ const messageOf = (len, salt = 0) => {
   return out;
 };
 const signer0 = keyFromSeed(seedFor("signer-0"));
+const signer1 = keyFromSeed(seedFor("signer-1"));
 
 {
   const items = [0, 1, 32, 1024].map((len, i) => {
@@ -286,28 +359,25 @@ const signer0 = keyFromSeed(seedFor("signer-0"));
     description: "4-item batch with distinct keys and message lengths 0, 1, 32, 1024",
     tags: ["accept"],
     ...packBatch(items),
-    expect: 0,
+    wantAccept: true,
     source: "oracle",
   });
 }
 
-{
-  const items = Array.from({ length: 16 }, (_, i) => {
-    const k = keyFromSeed(seedFor(`distinct-${i}`));
-    const msg = messageOf(16 + i, i * 7);
-    return { msg, sig: validSig(k, msg), pub: k.pub };
-  });
-  batchCase({
-    id: "valid/n-16-distinct-keys",
-    description: "16-item batch with 16 distinct keys and messages",
-    tags: ["accept"],
-    ...packBatch(items),
-    expect: 0,
-    source: "oracle",
-  });
-}
+const distinct16 = Array.from({ length: 16 }, (_, i) => {
+  const k = keyFromSeed(seedFor(`distinct-${i}`));
+  const msg = messageOf(16 + i, i * 7);
+  return { msg, sig: validSig(k, msg), pub: k.pub };
+});
+batchCase({
+  id: "valid/n-16-distinct-keys",
+  description: "16-item batch with 16 distinct keys and messages",
+  tags: ["accept"],
+  ...packBatch(distinct16),
+  wantAccept: true,
+  source: "oracle",
+});
 
-// 128 items (exact MAX_BATCH_ITEMS cap) using blob concatenation to keep fixture compact.
 batchCase({
   id: "valid/n-128-max-items",
   description: "128-item batch (exact max_batch_items limit)",
@@ -316,11 +386,10 @@ batchCase({
   lens: { repeat: { byte: "00", count: MAX_BATCH_ITEMS * 4 } },
   sigs: { concat: Array.from({ length: MAX_BATCH_ITEMS }, () => ({ blob: "rfc1_sig" })) },
   pubs: { concat: Array.from({ length: MAX_BATCH_ITEMS }, () => ({ blob: "rfc1_pub" })) },
-  expect: 0,
+  wantAccept: true,
   source: "oracle",
 });
 
-// 1 item at exact 64 KiB message limit, and 4 items at exact 256 KiB total batch bytes limit.
 const msg64k = Buffer.alloc(MAX_MESSAGE, 0x2a);
 const sig64k = validSig(signer0, msg64k);
 blobs.signer0_pub = hex(signer0.pub);
@@ -334,7 +403,7 @@ batchCase({
   lens: u32le(MAX_MESSAGE),
   sigs: { blob: "sig_64k_2a" },
   pubs: { blob: "signer0_pub" },
-  expect: 0,
+  wantAccept: true,
   source: "oracle",
 });
 
@@ -347,11 +416,11 @@ batchCase({
   lens: Buffer.concat([u32le(MAX_MESSAGE), u32le(MAX_MESSAGE), u32le(MAX_MESSAGE), u32le(MAX_MESSAGE)]),
   sigs: { concat: Array.from({ length: 4 }, () => ({ blob: "sig_64k_2a" })) },
   pubs: { concat: Array.from({ length: 4 }, () => ({ blob: "signer0_pub" })) },
-  expect: 0,
+  wantAccept: true,
   source: "oracle",
 });
 
-// 3. Tamper cases (single bad item in each position + framing shift).
+// 3. Tamper cases (single bad item in each position, framing shift, and buried in 16-item batch).
 const flip = (buf, idx, mask) => {
   const out = Buffer.from(buf);
   out[idx] ^= mask;
@@ -367,7 +436,7 @@ const flip = (buf, idx, mask) => {
     lens: b.lens,
     sigs: flip(b.sigs, 0, 0x01),
     pubs: b.pubs,
-    expect: -1,
+    wantAccept: false,
     source: "oracle",
   });
   batchCase({
@@ -378,7 +447,7 @@ const flip = (buf, idx, mask) => {
     lens: b.lens,
     sigs: b.sigs,
     pubs: b.pubs,
-    expect: -1,
+    wantAccept: false,
     source: "oracle",
   });
   batchCase({
@@ -389,7 +458,7 @@ const flip = (buf, idx, mask) => {
     lens: b.lens,
     sigs: b.sigs,
     pubs: Buffer.concat([RFC[0].pub, RFC[1].pub, signer0.pub]),
-    expect: -1,
+    wantAccept: false,
     source: "oracle",
   });
   batchCase({
@@ -400,13 +469,25 @@ const flip = (buf, idx, mask) => {
     lens: Buffer.concat([u32le(1), u32le(0)]),
     sigs: Buffer.concat([RFC[0].sig, RFC[1].sig]),
     pubs: Buffer.concat([RFC[0].pub, RFC[1].pub]),
-    expect: -1,
+    wantAccept: false,
+    source: "oracle",
+  });
+  // Single bad signature buried inside a 16-item distinct-key batch (index 11).
+  const b16 = packBatch(distinct16);
+  batchCase({
+    id: "tamper/1-of-16-bad-sig-at-index-11",
+    description: "16-item distinct-key batch with 1 bit flipped in item 11's signature only",
+    tags: ["reject", "tamper"],
+    msgs: b16.msgs,
+    lens: b16.lens,
+    sigs: flip(b16.sigs, 11 * 64 + 32, 0x01),
+    pubs: b16.pubs,
+    wantAccept: false,
     source: "oracle",
   });
 }
 
-// 4. Cryptographic edge cases (canonicality, small order, mixed-order fallback).
-// Order-8 torsion point from RFC 8032 / edwards25519.
+// 4. Cryptographic & batch-verification differential edge cases.
 const T8 = decode(Buffer.from("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa", "hex")).point;
 check(!isIdentity(T8) && isSmallOrder(T8) && !isIdentity(mul(4n, T8)), "T8 has exact order 8");
 
@@ -421,7 +502,87 @@ function grind(label, rEnc, aEnc, want) {
   throw new Error(`grind failed: ${label}`);
 }
 
-// Non-canonical public key y = p + 3 (on curve after reduction, not small-order, rejected by decompress_rfc8032).
+// 4a. S + L: valid signature with group order L added to S (satisfies [S]B = R + [k]A mod L,
+//     rejected ONLY because RFC 8032 requires S < L).
+{
+  const msg = ascii("batch s-plus-group-order");
+  const sig = validSig(signer0, msg);
+  const sPlusL = fromLE(sig.subarray(32)) + L;
+  check(sPlusL < 2n ** 256n, "S + L fits in 32 bytes");
+  const badSig = Buffer.concat([sig.subarray(0, 32), toLE(sPlusL, 32)]);
+  check(isIdentity(residualPoint(signer0.pub, msg, badSig)), "S + L still satisfies curve equation");
+  batchCase({
+    id: "edge/s-plus-group-order",
+    description: "valid signature with group order L added to S (curve equation holds, S >= L rejects)",
+    tags: ["reject", "edge", "equation:cofactorless-holds"],
+    msgs: msg,
+    lens: u32le(msg.length),
+    sigs: badSig,
+    pubs: signer0.pub,
+    wantAccept: false,
+    source: "observed",
+  });
+}
+
+// 4b. Classic unrandomized-batch attack: two forged signatures whose errors (+B and -B) cancel
+//     exactly in an unweighted sum (E0 + E1 == 0), caught only by randomized/transcript weights.
+{
+  const m0 = ascii("batch cancel error item 0");
+  const m1 = ascii("batch cancel error item 1");
+  const s0 = validSig(signer0, m0);
+  const s1 = validSig(signer1, m1);
+  const forged0 = Buffer.concat([s0.subarray(0, 32), toLE(mod(fromLE(s0.subarray(32)) + 1n, L), 32)]);
+  const forged1 = Buffer.concat([s1.subarray(0, 32), toLE(mod(fromLE(s1.subarray(32)) - 1n, L), 32)]);
+  const e0 = residualPoint(signer0.pub, m0, forged0);
+  const e1 = residualPoint(signer1.pub, m1, forged1);
+  check(!isIdentity(e0) && !isIdentity(e1), "each forged item fails individually");
+  check(isIdentity(add(e0, e1)), "forged pair errors cancel exactly in an unrandomized sum");
+  batchCase({
+    id: "edge/cancelling-error-pair",
+    description: "two forged signatures with S0'=S0+1 (+B error) and S1'=S1-1 (-B error); unrandomized sum cancels to identity, weighted batch rejects",
+    tags: ["reject", "edge", "batch-attack"],
+    ...packBatch([
+      { msg: m0, sig: forged0, pub: signer0.pub },
+      { msg: m1, sig: forged1, pub: signer1.pub },
+    ]),
+    wantAccept: false,
+    source: "oracle",
+  });
+}
+
+// 4c. Torsion-cancelling pair: R0' = [r0]B + T8 (error -T8) and R1' = [r1]B - T8 (error +T8).
+//     Both pass cofactored verification individually AND cancel to identity in an unweighted
+//     cofactorless sum (E0 + E1 == 0); strict batch verification rejects both.
+{
+  const m0 = ascii("batch torsion cancel item 0");
+  const m1 = ascii("batch torsion cancel item 1");
+  const r0 = nonce("torsion-cancel-0");
+  const r1 = nonce("torsion-cancel-1");
+  const r0Enc = encode(add(mul(r0, BASE), T8));
+  const r1Enc = encode(add(mul(r1, BASE), neg(T8)));
+  const forged0 = sigWith(signer0.a, r0, r0Enc, signer0.pub, m0);
+  const forged1 = sigWith(signer1.a, r1, r1Enc, signer1.pub, m1);
+  const e0 = residualPoint(signer0.pub, m0, forged0);
+  const e1 = residualPoint(signer1.pub, m1, forged1);
+  check(!isIdentity(e0) && !isIdentity(e1), "each torsion-perturbed item fails cofactorless equation");
+  check(isIdentity(mul(8n, e0)) && isIdentity(mul(8n, e1)), "each item passes cofactored equation");
+  check(isIdentity(add(e0, e1)), "torsion errors cancel exactly in unweighted sum");
+  batchCase({
+    id: "edge/torsion-cancelling-pair",
+    description: "two mixed-order signatures with R0'=[r0]B+T8 and R1'=[r1]B-T8; cofactored check and unweighted sum both pass, strict batch rejects",
+    tags: ["reject", "edge", "batch-attack", "equation:cofactored-only"],
+    ...packBatch([
+      { msg: m0, sig: forged0, pub: signer0.pub },
+      { msg: m1, sig: forged1, pub: signer1.pub },
+    ]),
+    wantAccept: false,
+    source: "observed",
+  });
+}
+
+// 4d. Non-canonical encodings (y >= p):
+//     - y = p + 3 (not small-order) rejected by decompress_rfc8032 before single-verifier fallback.
+//     - y = p + 1 (non-canonical identity) where the curve equation holds cofactorlessly.
 {
   const nonCanonPub = toLE(P + 3n, 32);
   const dec = decode(nonCanonPub);
@@ -434,64 +595,70 @@ function grind(label, rEnc, aEnc, want) {
     lens: u32le(0),
     sigs: RFC[0].sig,
     pubs: nonCanonPub,
-    expect: -1,
+    wantAccept: false,
     source: "observed",
   });
-}
-// Non-canonical R (y = p + 3).
-{
-  const nonCanonR = toLE(P + 3n, 32);
+
+  const nonCanonId = toLE(P + 1n, 32);
+  const s = nonce("noncanon-id-key");
+  const msgKey = ascii("batch noncanonical identity key");
+  const sigKey = Buffer.concat([encode(mul(s, BASE)), toLE(s, 32)]);
+  check(isIdentity(residualPoint(nonCanonId, msgKey, sigKey)), "equation holds for non-canonical identity key");
   batchCase({
-    id: "edge/noncanonical-r",
-    description: "non-canonical R encoding (y = p + 3) rejected",
-    tags: ["reject", "edge"],
-    msgs: Buffer.alloc(0),
-    lens: u32le(0),
-    sigs: Buffer.concat([nonCanonR, RFC[0].sig.subarray(32)]),
-    pubs: RFC[0].pub,
-    expect: -1,
+    id: "edge/noncanonical-identity-key-y-not-reduced",
+    description: "non-canonical identity public key (y = p + 1) with R = [s]B, S = s; equation holds cofactorlessly, canonicality/small-order rejects",
+    tags: ["reject", "edge", "equation:cofactorless-holds"],
+    msgs: msgKey,
+    lens: u32le(msgKey.length),
+    sigs: sigKey,
+    pubs: nonCanonId,
+    wantAccept: false,
+    source: "observed",
+  });
+
+  const msgR = ascii("batch noncanonical identity R");
+  const sigR = sigWith(signer0.a, 0n, nonCanonId, signer0.pub, msgR);
+  check(isIdentity(residualPoint(signer0.pub, msgR, sigR)), "equation holds for non-canonical identity R");
+  batchCase({
+    id: "edge/noncanonical-r-identity-y-not-reduced",
+    description: "non-canonical identity R (y = p + 1) with ordinary key and S = k*a; equation holds cofactorlessly, canonicality/small-order rejects",
+    tags: ["reject", "edge", "equation:cofactorless-holds"],
+    msgs: msgR,
+    lens: u32le(msgR.length),
+    sigs: sigR,
+    pubs: signer0.pub,
+    wantAccept: false,
     source: "observed",
   });
 }
-// S == L (non-canonical scalar).
-batchCase({
-  id: "edge/s-equals-l",
-  description: "signature scalar S == L (group order) rejected",
-  tags: ["reject", "edge"],
-  msgs: Buffer.alloc(0),
-  lens: u32le(0),
-  sigs: Buffer.concat([RFC[0].sig.subarray(0, 32), toLE(L, 32)]),
-  pubs: RFC[0].pub,
-  expect: -1,
-  source: "observed",
-});
-// Small-order pubkey (identity) with R = [s]B, S = s.
+
+// 4e. Small-order A and small-order R (order 8 and identity).
 {
   const s = nonce("id-key");
+  const msg = ascii("id-key");
   batchCase({
     id: "edge/small-order-pubkey-identity",
-    description: "identity public key with R = [s]B, S = s rejected",
-    tags: ["reject", "edge"],
-    msgs: ascii("id-key"),
-    lens: u32le(6),
+    description: "identity public key with R = [s]B, S = s; equation holds cofactorlessly, small-order check rejects",
+    tags: ["reject", "edge", "equation:cofactorless-holds"],
+    msgs: msg,
+    lens: u32le(msg.length),
     sigs: Buffer.concat([encode(mul(s, BASE)), toLE(s, 32)]),
     pubs: encode(IDENTITY),
-    expect: -1,
+    wantAccept: false,
     source: "observed",
   });
 }
-// Small-order R (order 8 and identity) with ordinary key.
 {
   const msg = ascii("small-order-r8");
   batchCase({
     id: "edge/small-order-r-order-8",
-    description: "order-8 R with ordinary key and S = k*a rejected",
-    tags: ["reject", "edge"],
+    description: "order-8 R with ordinary key and S = k*a; holds only after multiplying by 8",
+    tags: ["reject", "edge", "equation:cofactored-only"],
     msgs: msg,
     lens: u32le(msg.length),
     sigs: sigWith(signer0.a, 0n, encode(T8), signer0.pub, msg),
     pubs: signer0.pub,
-    expect: -1,
+    wantAccept: false,
     source: "observed",
   });
 }
@@ -499,21 +666,18 @@ batchCase({
   const msg = ascii("small-order-r-id");
   batchCase({
     id: "edge/small-order-r-identity",
-    description: "identity R with ordinary key and S = k*a rejected",
-    tags: ["reject", "edge"],
+    description: "identity R with ordinary key and S = k*a; equation holds cofactorlessly, only small-order check on R rejects",
+    tags: ["reject", "edge", "equation:cofactorless-holds"],
     msgs: msg,
     lens: u32le(msg.length),
     sigs: sigWith(signer0.a, 0n, encode(IDENTITY), signer0.pub, msg),
     pubs: signer0.pub,
-    expect: -1,
+    wantAccept: false,
     source: "observed",
   });
 }
 
-// Mixed-order key: canonical encoding of [a]B + T8.
-// Batch verifier routes non-torsion-free items to strict single verifier:
-//   - when k % 8 == 0, cofactorless equation holds -> returns 0 (accept)
-//   - when k is odd, cofactorless equation fails -> returns -1 (reject)
+// 4f. Mixed-order points (strict fallback path integrated with MSM path).
 {
   const mixedKey = encode(add(mul(signer0.a, BASE), T8));
   const r = nonce("mixed-key");
@@ -523,22 +687,21 @@ batchCase({
   batchCase({
     id: "edge/mixed-order-key-k-multiple-of-8",
     description: "mixed-order key ([a]B + T8) with k % 8 == 0; falls back to strict single verifier and accepts",
-    tags: ["accept", "edge"],
+    tags: ["accept", "edge", "equation:cofactorless-holds"],
     msgs: msgHolds,
     lens: u32le(msgHolds.length),
     sigs: sigHolds,
     pubs: mixedKey,
-    expect: 0,
+    wantAccept: true,
     source: "observed",
   });
 
-  // Mixed batch combining ordinary prime-order item + valid mixed-order item.
   batchCase({
     id: "edge/batch-ordinary-plus-mixed-order-valid",
     description: "2-item batch combining RFC 8032 TEST 2 (MSM path) with a valid mixed-order item (strict fallback path)",
-    tags: ["accept", "edge"],
+    tags: ["accept", "edge", "equation:cofactorless-holds"],
     ...packBatch([RFC[1], { msg: msgHolds, sig: sigHolds, pub: mixedKey }]),
-    expect: 0,
+    wantAccept: true,
     source: "observed",
   });
 
@@ -547,12 +710,12 @@ batchCase({
   batchCase({
     id: "edge/mixed-order-key-k-odd",
     description: "mixed-order key ([a]B + T8) with odd k; strict single-verifier fallback rejects",
-    tags: ["reject", "edge"],
+    tags: ["reject", "edge", "equation:cofactored-only"],
     msgs: msgFails,
     lens: u32le(msgFails.length),
     sigs: sigFails,
     pubs: mixedKey,
-    expect: -1,
+    wantAccept: false,
     source: "observed",
   });
 
@@ -561,17 +724,17 @@ batchCase({
   batchCase({
     id: "edge/mixed-order-r",
     description: "mixed-order R ([r]B + T8) with ordinary key; strict single-verifier fallback rejects",
-    tags: ["reject", "edge"],
+    tags: ["reject", "edge", "equation:cofactored-only"],
     msgs: msgMixedR,
     lens: u32le(msgMixedR.length),
     sigs: sigWith(signer0.a, r, mixedR, signer0.pub, msgMixedR),
     pubs: signer0.pub,
-    expect: -1,
+    wantAccept: false,
     source: "observed",
   });
 }
 
-// 5. Host framing and limit rules (return -1 without trapping).
+// 5. Host framing and limit rules (computed via strictVerifyBatch -> -1 without trapping).
 batchCase({
   id: "size/n-0-all-empty",
   description: "empty batch (n = 0) rejected",
@@ -580,7 +743,7 @@ batchCase({
   lens: Buffer.alloc(0),
   sigs: Buffer.alloc(0),
   pubs: Buffer.alloc(0),
-  expect: -1,
+  wantAccept: false,
   source: "host-rule",
 });
 batchCase({
@@ -591,7 +754,7 @@ batchCase({
   lens: { repeat: { byte: "00", count: (MAX_BATCH_ITEMS + 1) * 4 } },
   sigs: { concat: Array.from({ length: MAX_BATCH_ITEMS + 1 }, () => ({ blob: "rfc1_sig" })) },
   pubs: { concat: Array.from({ length: MAX_BATCH_ITEMS + 1 }, () => ({ blob: "rfc1_pub" })) },
-  expect: -1,
+  wantAccept: false,
   source: "host-rule",
 });
 {
@@ -605,7 +768,7 @@ batchCase({
     lens: u32le(MAX_MESSAGE + 1),
     sigs: sigOver,
     pubs: { blob: "signer0_pub" },
-    expect: -1,
+    wantAccept: false,
     source: "host-rule",
   });
 }
@@ -635,7 +798,7 @@ batchCase({
       ],
     },
     pubs: { concat: Array.from({ length: 5 }, () => ({ blob: "signer0_pub" })) },
-    expect: -1,
+    wantAccept: false,
     source: "host-rule",
   });
 }
@@ -650,7 +813,7 @@ for (const [id, description, msgs, lens, sigs, pubs] of [
   ["size/pubs-short-31", "pubs length 31 for n = 1", Buffer.alloc(0), u32le(0), RFC[0].sig, RFC[0].pub.subarray(0, 31)],
   ["size/pubs-long-33", "pubs length 33 for n = 1", Buffer.alloc(0), u32le(0), RFC[0].sig, Buffer.concat([RFC[0].pub, Buffer.from([0])])],
 ]) {
-  batchCase({ id, description, tags: ["reject", "size"], msgs, lens, sigs, pubs, expect: -1, source: "host-rule" });
+  batchCase({ id, description, tags: ["reject", "size"], msgs, lens, sigs, pubs, wantAccept: false, source: "host-rule" });
 }
 
 // 6. Memory boundary and read-only aliasing cases.
@@ -736,6 +899,7 @@ addCase({
 
 // Read-only inputs allow aliasing: sign signer0.pub itself so msgs and pubs share [256, 288).
 const selfSig = validSig(signer0, signer0.pub);
+check(strictVerifySingle(signer0.pub, signer0.pub, selfSig), "self-aliased batch item valid");
 addCase({
   id: "memory/msgs-aliases-pubs-valid",
   description: "read-only msgs and pubs spans share the exact same 32-byte address; valid batch returns 0 (no aliasing trap)",
@@ -782,7 +946,7 @@ const file = {
     },
     oracle: {
       kind: "oracle",
-      ref: "tools/host-vectors/gen_ed25519_batch.mjs: RFC 8032 implemented with BigInt and cross-checked byte-for-byte against node:crypto Ed25519",
+      ref: "tools/host-vectors/gen_ed25519_batch.mjs: expected outcomes computed by an independent pure-BigInt RFC 8032 strict verifier (cross-checked byte-for-byte against node:crypto Ed25519)",
     },
     "host-rule": {
       kind: "rule",
@@ -790,7 +954,7 @@ const file = {
     },
     observed: {
       kind: "observed",
-      ref: "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation",
+      ref: "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, logical AND of strict single-item verification, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation",
     },
   },
   cases,

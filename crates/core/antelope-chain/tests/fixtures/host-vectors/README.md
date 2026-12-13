@@ -15,9 +15,9 @@ vendored here.
 | `mldsa_verify.json` | `env.mldsa_verify` | `protocol_feature` (`MLDSA_VERIFY`) | 71 | `0` valid, `-1` invalid |
 | `ed25519_verify.json` | `env.ed25519_verify` | `genesis` (`alcor-testnet.toml`) | 58 | `0` valid, `-1` invalid |
 | `fndsa_verify.json` | `env.fndsa_verify` | `genesis` (`pq-devnet.toml`) | 46 | `1` valid, `0` invalid; `msg > 64 KiB` traps `other` |
-| `lms_verify.json` | `env.lms_verify` | `genesis` (`pq-devnet.toml`) | 47 | `1` valid, `0` invalid; msg/sig/pk caps trap `other` |
+| `lms_verify.json` | `env.lms_verify` | `genesis` (`pq-devnet.toml`) | 55 | `1` valid, `0` invalid; msg/sig/pk caps trap `other` |
 | `bip340_verify.json` | `env.bip340_verify` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 54 | `0` valid, `-1` invalid |
-| `ed25519_verify_batch.json` | `env.ed25519_verify_batch` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 44 | `0` valid, `-1` invalid |
+| `ed25519_verify_batch.json` | `env.ed25519_verify_batch` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 48 | `0` valid, `-1` invalid |
 
 ## Scope
 
@@ -145,14 +145,28 @@ The following files are also written by deterministic, zero-dependency generator
     bun tools/host-vectors/gen_bip340.mjs <output.json>
     bun tools/host-vectors/gen_ed25519_batch.mjs <output.json>
 
-- `gen_lms.mjs` implements RFC 8554 SHA-256 LMS (`H5_W4`, `H5_W8`) and 2-level HSS
-  signing and verification directly over `node:crypto` SHA-256 and self-checks every case.
+- `gen_lms.mjs` embeds and verifies RFC 8554 Appendix F Test Case 1 (`H5_W8 x H5_W8`) and
+  Test Case 2 (`H10_W4 x H5_W8`, plus its extracted top-level `LMS H10_W4` signature), and
+  implements RFC 8554 SHA-256 LMS (`H5`, `H10`, `H15`, `H20`, `H25` — typecodes `5..=9`;
+  `LMOTS_SHA256_N32_W4`/`W8` — typecodes `3`/`4`, plus genuine self-consistent `W1`/`W2`
+  signatures rejected as unsupported parameters) and 2-level HSS (`L = 2`, `Nspk = 1`) directly
+  over `node:crypto` SHA-256. In addition to raw RFC 8554 signatures, `env.lms_verify` accepts
+  the Antelope wire convention `key_hint(32) || raw_sig` where `key_hint = SHA-256(pk)`; those
+  cases are tagged `wire` and sourced under `wire-hint` (`observed`).
 - `gen_bip340.mjs` implements secp256k1 and BIP-340 in pure BigInt, verifies all 19
   official BIP-340 test vectors (`0..=18`), and self-checks every case.
-- `gen_ed25519_batch.mjs` reuses the pure-BigInt RFC 8032 implementation cross-checked
-  byte-for-byte against `node:crypto` Ed25519, covering framing limits (`max_batch_items = 128`,
-  `max_batch_bytes = 262144`, `max_message_size = 65536`), canonical point decoding, and
-  mixed-order fallback behavior.
-- `fndsa_verify.json` holds deterministic draft FIPS 206 FN-DSA-512 and FN-DSA-1024
-  public keys and signatures generated via `fn-dsa 0.4.0` (marked `observed` until
-  confirmed against a second FIPS 206 implementation).
+- `gen_ed25519_batch.mjs` computes every expected outcome via an independent pure-BigInt
+  RFC 8032 strict verifier cross-checked byte-for-byte against `node:crypto` Ed25519. It
+  covers framing/limit boundaries (`max_batch_items = 128`, `max_batch_bytes = 262144`,
+  `max_message_size = 65536`), canonical RFC 8032 point decoding, mixed-order fallback,
+  and batch-verification attacks (`S + L`, error-cancelling pairs, torsion-cancelling pairs,
+  and a single bad item buried in a 16-item batch). Consensus invariant: for every well-framed
+  in-cap batch, **the batch result equals the logical AND of `env.ed25519_verify` on each item**
+  (and rejects non-canonical point encodings).
+- `fndsa_verify.json` holds deterministic **Draft FIPS 206** (`FN-DSA-512` `logn = 9`, 897 B pk /
+  666 B raw sig; `FN-DSA-1024` `logn = 10`, 1,793 B pk / 1,280 B raw sig) vectors generated via
+  Thomas Pornin's `fn-dsa 0.4.0` crate in **pure raw mode with empty domain context**
+  (`DOMAIN_NONE`, `HASH_ID_RAW` — no pre-hashing, no context string). Like `env.lms_verify`,
+  `env.fndsa_verify` also accepts Antelope's `key_hint(32) || raw_sig` wire payload (`698` /
+  `1,312` B where `key_hint = SHA-256(pk)`). Cases are marked `observed` until confirmed
+  against a second Draft FIPS 206 implementation.

@@ -99,7 +99,7 @@ const FNDSA_VERIFY: Vendored = Vendored {
 const LMS_VERIFY: Vendored = Vendored {
     name: "lms_verify.json",
     text: include_str!("fixtures/host-vectors/lms_verify.json"),
-    sha256_lf: "25f45cdb057d912d5b638e3c2a5b29603434fc98577050a41c97428d3b1cc7ea",
+    sha256_lf: "3fb02cf1f5c460ca4f4432a39c34560969c1bf55b585d65e415f98e130c7bf3e",
 };
 
 /// Written by `tools/host-vectors/gen_bip340.mjs`; regenerating it must give the same bytes.
@@ -113,7 +113,7 @@ const BIP340_VERIFY: Vendored = Vendored {
 const ED25519_VERIFY_BATCH: Vendored = Vendored {
     name: "ed25519_verify_batch.json",
     text: include_str!("fixtures/host-vectors/ed25519_verify_batch.json"),
-    sha256_lf: "0364eb6e075b3e3ff36f72abea8f072970156e0755b7a7f51b86e6373c89241d",
+    sha256_lf: "52d7e456fbb9b260b63fad4262548aacfb86ce4f885bbc9012a13ebd6480d7b9",
 };
 
 /// The account every generated case contract is deployed to.
@@ -1931,7 +1931,7 @@ fn fndsa_verify_vectors_hold_on_every_execution_tier() {
 
 #[test]
 fn lms_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 47);
+    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 55);
     assert_eq!(file.activation, Activation::Genesis);
 }
 
@@ -1948,13 +1948,166 @@ fn bip340_verify_vectors_hold_on_every_execution_tier() {
 
 #[test]
 fn ed25519_verify_batch_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 44);
+    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 48);
     assert_eq!(
         file.activation,
         Activation::ProtocolFeature {
             digest: ProtocolFeature::ModernCryptoV2.default_digest(),
         }
     );
+}
+
+/// Consensus invariant: for every well-framed, within-limits non-trap batch case,
+/// `env.ed25519_verify_batch` returns `0` iff `env.ed25519_verify` returns `0` for every item
+/// in the batch (logical AND of single-item verification).
+#[test]
+fn ed25519_verify_batch_matches_and_of_single_ed25519_verify() {
+    const MAX_BATCH_ITEMS: usize = 128;
+    const MAX_BATCH_BYTES: usize = 256 * 1024;
+    const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+    let batch_file = load_vendored(&ED25519_VERIFY_BATCH);
+    let single_file = load_vendored(&ED25519_VERIFY);
+
+    let read_span = |mem: &[u8], ptr_arg: WasmArg, len_arg: WasmArg| -> Vec<u8> {
+        let WasmArg::I32(ptr) = ptr_arg else {
+            panic!("expected i32 ptr");
+        };
+        let WasmArg::I32(len) = len_arg else {
+            panic!("expected i32 len");
+        };
+        let start = ptr as usize;
+        let end = start + len as usize;
+        mem[start..end].to_vec()
+    };
+
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(TIER_THREAD_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                type SingleVerifyKey = (Vec<u8>, Vec<u8>, Vec<u8>);
+                let mut chain = TierChain::new(
+                    ExecutionTier::Wasmi,
+                    VectorChainSpec::Alcor,
+                    ActiveFeatures::None,
+                );
+                let mut memo: BTreeMap<SingleVerifyKey, bool> = BTreeMap::new();
+                let mut checked_batches = 0usize;
+
+                for case in &batch_file.cases {
+                    let Outcome::Return(expected_rc) = case.expect else {
+                        continue;
+                    };
+                    let Memory::Pages(pages) = case.memory else {
+                        continue;
+                    };
+                    let mut mem = vec![0u8; pages as usize * PAGE_BYTES as usize];
+                    if !case.image.is_empty() {
+                        let base = case.image_base as usize;
+                        mem[base..base + case.image.len()].copy_from_slice(&case.image);
+                    }
+                    let msgs = read_span(&mem, case.args[0], case.args[1]);
+                    let lens = read_span(&mem, case.args[2], case.args[3]);
+                    let sigs = read_span(&mem, case.args[4], case.args[5]);
+                    let pubs = read_span(&mem, case.args[6], case.args[7]);
+
+                    // Skip framing/limit rejection cases (where the batch cannot be decomposed
+                    // into valid in-cap single items).
+                    if lens.len() % 4 != 0 {
+                        continue;
+                    }
+                    let n = lens.len() / 4;
+                    if !(1..=MAX_BATCH_ITEMS).contains(&n)
+                        || msgs.len() > MAX_BATCH_BYTES
+                        || sigs.len() != 64 * n
+                        || pubs.len() != 32 * n
+                    {
+                        continue;
+                    }
+                    let mut sizes = Vec::with_capacity(n);
+                    let mut total = 0usize;
+                    let mut within_item_cap = true;
+                    for chunk in lens.as_chunks::<4>().0 {
+                        let sz = u32::from_le_bytes(*chunk) as usize;
+                        if sz > MAX_MESSAGE_BYTES {
+                            within_item_cap = false;
+                            break;
+                        }
+                        sizes.push(sz);
+                        total += sz;
+                    }
+                    if !within_item_cap || total != msgs.len() {
+                        continue;
+                    }
+
+                    let mut offset = 0usize;
+                    let mut all_valid = true;
+                    for (i, sz) in sizes.into_iter().enumerate() {
+                        let msg = msgs[offset..offset + sz].to_vec();
+                        offset += sz;
+                        let sig = sigs[i * 64..(i + 1) * 64].to_vec();
+                        let pk = pubs[i * 32..(i + 1) * 32].to_vec();
+                        let key = (msg.clone(), sig.clone(), pk.clone());
+                        let item_ok = if let Some(&cached) = memo.get(&key) {
+                            cached
+                        } else {
+                            let msg_base = PLACE_BASE as usize;
+                            let sig_base = (msg_base + msg.len()).next_multiple_of(8) + 8;
+                            let pk_base = (sig_base + sig.len()).next_multiple_of(8) + 8;
+                            let end = pk_base + pk.len();
+                            let mut image = vec![0u8; end - msg_base];
+                            image[..msg.len()].copy_from_slice(&msg);
+                            image[sig_base - msg_base..sig_base - msg_base + sig.len()]
+                                .copy_from_slice(&sig);
+                            image[pk_base - msg_base..pk_base - msg_base + pk.len()]
+                                .copy_from_slice(&pk);
+                            let single_case = Case {
+                                id: format!("single/{}#{i}", case.id),
+                                memory: Memory::Pages(3),
+                                args: vec![
+                                    WasmArg::I32(msg_base as u32),
+                                    WasmArg::I32(msg.len() as u32),
+                                    WasmArg::I32(sig_base as u32),
+                                    WasmArg::I32(sig.len() as u32),
+                                    WasmArg::I32(pk_base as u32),
+                                    WasmArg::I32(pk.len() as u32),
+                                ],
+                                image_base: msg_base as u32,
+                                image,
+                                expect: Outcome::Return(0),
+                            };
+                            let ok = match chain.run(&single_file, &single_case) {
+                                Ok(Outcome::Return(0)) => true,
+                                Ok(Outcome::Return(-1)) => false,
+                                other => panic!(
+                                    "unexpected single ed25519_verify outcome for {}#{i}: {other:?}",
+                                    case.id
+                                ),
+                            };
+                            memo.insert(key, ok);
+                            ok
+                        };
+                        all_valid &= item_ok;
+                    }
+
+                    assert_eq!(
+                        all_valid,
+                        expected_rc == 0,
+                        "batch case `{}` violated AND invariant: batch expect={expected_rc}, AND(single ed25519_verify)={all_valid}",
+                        case.id
+                    );
+                    checked_batches += 1;
+                }
+
+                assert!(
+                    checked_batches >= 28,
+                    "expected >= 28 well-framed batch cases checked against single ed25519_verify, got {checked_batches}"
+                );
+            })
+            .expect("spawn AND-invariant thread")
+            .join()
+            .expect("AND-invariant thread panicked");
+    });
 }
 
 /// `activation.before` says a contract importing the function cannot be deployed until the

@@ -65,7 +65,7 @@
   },
   "oracle": {
    "kind": "oracle",
-   "ref": "tools/host-vectors/gen_ed25519_batch.mjs: RFC 8032 implemented with BigInt and cross-checked byte-for-byte against node:crypto Ed25519"
+   "ref": "tools/host-vectors/gen_ed25519_batch.mjs: expected outcomes computed by an independent pure-BigInt RFC 8032 strict verifier (cross-checked byte-for-byte against node:crypto Ed25519)"
   },
   "host-rule": {
    "kind": "rule",
@@ -73,7 +73,7 @@
   },
   "observed": {
    "kind": "observed",
-   "ref": "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation"
+   "ref": "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, logical AND of strict single-item verification, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation"
   }
  },
  "cases": [
@@ -1292,6 +1292,146 @@
    "source": "oracle"
   },
   {
+   "id": "tamper/1-of-16-bad-sig-at-index-11",
+   "description": "16-item distinct-key batch with 1 bit flipped in item 11's signature only",
+   "tags": [
+    "reject",
+    "tamper"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "102f4e6d8cabcae90827466584a3c2e11837567594b3d2f1102f4e6d8cabcae908203f5e7d9cbbdaf91837567594b3d2f1102f28476685a4c3e201203f5e7d9cbbdaf9183756304f6e8daccbea0928476685a4c3e201203f5e7d38577695b4d3f211304f6e8daccbea0928476685a4405f7e9dbcdbfa1938577695b4d3f211304f6e8daccb486786a5c4e30221405f7e9dbcdbfa1938577695b4d3f2506f8eadcceb0a29486786a5c4e30221405f7e9dbcdbfa19587796b5d4f31231506f8eadcceb0a29486786a5c4e3022140607f9ebddcfb1a39587796b5d4f31231506f8eadcceb0a2948676887a6c5e4032241607f9ebddcfb1a39587796b5d4f31231506f8e708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b57897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddc809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e40388a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "100000001100000012000000130000001400000015000000160000001700000018000000190000001a0000001b0000001c0000001d0000001e0000001f000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "65bb1454b367fd76222feb3b6ad28571e4f1db0f028314ddbe18f979f15b90934db4b51e137ff923c304c6751403627fef7ef078a9b5d3a56a5a46f63bed8a015e61c9d9c72d4707b1a045f40176600fe8cf20f047963606e683014c7f860c7fe7d0ca79d79523627c5ae3e5c51805e3638742a2d8ff68104919e3bbd5cab7017c0a4be4f8a62d8a8feef5352692b311fc52e7a4813bfb59be055f4403d4f0ac1856de0659127bd933eacde23c49d1b1f174e306323c94ad095bf1ffae2fad0a3b90dda59ad0164ce0d661737ff09f230e37ed569909f13e6b0a0698b909dbca944c0af8a2af828d1b9554e16c46554afae82ebeac1cc72acffcca2bc2248e09b760ce256901f0444279bda85db375bf6b69d6ef7d600a9123fb599aa72234af573bad175370e04629e12c6898673d379a8df88422e5db1826e934e5dd96bc06a4b8f647384298631e2755b435c25518900224d17d664f8d8617e2118691a4dcebf8e4ab07f2b85354ab5119979201617dbcb2cb4a670d1fd320c532426cf90590130e9d57b075a0b561f0900aef5e58bf3f5780ea052ae6f5befaf6c7eeb26b1c5d4dce6058f66c5908c9435036763b0bb52c95af94082dc091a5a3bc0efa05b1109526ce331a71af4f1cfda2d21a3b9d6fcc2fd337cd5713595f208788e26477b7a6fd5997dd2f4f11c98abdc919ecfcf9ed44b7fc8670db6b0e559ae91f04723d80be038935be36d3285ae52f663ce65255d4276e2388d55d7f59fceabc9f991a0c35029e2a27db6e59639cb65ccbd56ab58ffa26f408908bf12b6381bb03cf66a513d002bfe86d0dfe076f345104829797e8da5be48cb13794cb55565caf14582e79e6550a6ffd0e15e31abf43cc278ed8f80c214e5e1ab54c8ac3d42f0bd24da775d1f29e75e3d8535f62851562526facda185ffa09862265aa20cdebbfa58b441d60bb8f99e797492b007add1b5c7209dffbf2b8599837df40734b5e0e317e6b7c4124328f84bfde79841aa0c32da9acb299369da6137bd855ce22f02cfb2aab2347dd4391aef8e4ca8fa9d7096fb38c3c70e47056e9c49b350ffe19062dcd4a264fe32727437adc62a2df87bad97e5ab76b48e58659fd13e3c48eecdd685b413d3e3a31ea0a16105fdc779578abef1f123d66a129066bd4477c0fb9067d4eda1072f04b093d57bcfcd6b453ee6bd3519d974b83b33053d77085056010292c79888a508837c00e791a26706ccebe8cef9f3e9c6f5074cc90446f972602f2ffd3e13b68f540e9a5a37091087ad050f904523fdab927c92ea8bc18f53babc1e70f0436108abfc5c565d83aa00b8fe64c7d41d13e961129963f4e6d454e0a3ad17fde79ff80de06d86bebe534d2ed21e369e46c7d8a3914b9c602ec0eca741325b27d4ee92ae13d128036eb03162fe4b756f90b12859a6ff52571a5c45d00"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "2c9604ce5788e08a10602dfbc7bc5f514e0958698c7b43c6b3b80329f0177ac08464b6b8af000577263f321ae7d19ddba6534fa86b80219f31c47bc758c104400f12fec7dfccf59540254babff161051e481f3c2eaa2d04bad91e85945b9ee299dae0b90aaf61a6066d80388d999d2802560fc5b55a3d2bc69079fe4a788cd424f3bd1ae5c69395f0922768677c5da4f1c616649f0ed9f1934317a5d86b46adc1a5581841ec4667dab008cd37b054eee16abaf95ab081f1a0fcf7d022908c7b41ae3b9c0815c54d6849446bd7838e034add88601ecc9a6afdd2ce3df36a54a23e1715c8f66b2f19dfd09db71449ae64216f79768404609b1c8498897805eafd95ed086752d56cae66bdc3dfc7494a68b3299423c7b9364454640d5aed163bb5d1a13e3c2004cbec0f289d8eb9a3113273be9f234327b578a504b395b59b8acd4c8f12324ed8055e1ee5617d821e588fd487885184e94518a18bd83f4d4899724372e63c0fb21e6db8b53cb33fcb154320d1a9e223977eda978941a36800f581c5342ab3872946570a33bdf9c5fb8037339f7e92b4ee68deb2cc802aee4df57b4eaa1cd3d8a85b14648b05b220c0bffa4fc6e3b8099b47710d7a4a81a44950dda056c38086e6e232e91ba624837ecc9b002a91304e3fbaf71ad71708902ab32445443a013e14ab2ae707260a48cb73ed3ec5b956b3bf2588eb793bed4aa7efd20"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/s-plus-group-order",
+   "description": "valid signature with group order L added to S (curve equation holds, S >= L rejects)",
+   "tags": [
+    "reject",
+    "edge",
+    "equation:cofactorless-holds"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "626174636820732d706c75732d67726f75702d6f72646572"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "18000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "1ec25b186a680ee2bece9527d9b5f89ba7f691bdd3544497d3f44fee90d361d4b29e271394268fd743b2b63c56d088b5684ae5c3276bbf193c8edd1e89bff21e"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
+   "id": "edge/cancelling-error-pair",
+   "description": "two forged signatures with S0'=S0+1 (+B error) and S1'=S1-1 (-B error); unrandomized sum cancels to identity, weighted batch rejects",
+   "tags": [
+    "reject",
+    "edge",
+    "batch-attack"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "62617463682063616e63656c206572726f72206974656d203062617463682063616e63656c206572726f72206974656d2031"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "1900000019000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "85a8c81ff5494a6033f0a1fe243406f9f19ac7fa6ce7a6b4864dcc737a159333ab1a526624d3de3ac1675444e38d33d4c3e7d135553db60d2123fd7b7eac1a05e1dae89a301c0c55ccd3d5c46568b93d5b496440784f3b987d6fcced71c5b0a3257a0f834aab76ee0421efa4af73c68a6859d9667230b7cb6cce6d0f5386d004"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a36146f486156f49f26c7e91325f7e007db9e3677aa537c6864fc35c5748e970c38a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "edge/torsion-cancelling-pair",
+   "description": "two mixed-order signatures with R0'=[r0]B+T8 and R1'=[r1]B-T8; cofactored check and unweighted sum both pass, strict batch rejects",
+   "tags": [
+    "reject",
+    "edge",
+    "batch-attack",
+    "equation:cofactored-only"
+   ],
+   "inputs": {
+    "msgs": {
+     "data": {
+      "hex": "626174636820746f7273696f6e2063616e63656c206974656d2030626174636820746f7273696f6e2063616e63656c206974656d2031"
+     }
+    },
+    "lens": {
+     "data": {
+      "hex": "1b0000001b000000"
+     }
+    },
+    "sigs": {
+     "data": {
+      "hex": "fd9cbe262294f376a71680b0ebf9c28bac556fb2bf90a90d516ae6af88b4c54e1cfa8be4f4c9c6e32c3f090f73eac0bc83ba011bc33e962ceba41543816d1e03b53c513ee6fc45f9ef1b0ff7658e77e1e495d99d2bbfa02f7323ccaacb34d8d808584ccebaa26b6d356a55edfb818b82c02ea276ba1700ede907e5d4a472b80f"
+     }
+    },
+    "pubs": {
+     "data": {
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a36146f486156f49f26c7e91325f7e007db9e3677aa537c6864fc35c5748e970c38a"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "observed"
+  },
+  {
    "id": "edge/noncanonical-pubkey",
    "description": "non-canonical public key (y = p + 3) rejected before single-verifier fallback",
    "tags": [
@@ -1326,31 +1466,32 @@
    "source": "observed"
   },
   {
-   "id": "edge/noncanonical-r",
-   "description": "non-canonical R encoding (y = p + 3) rejected",
+   "id": "edge/noncanonical-identity-key-y-not-reduced",
+   "description": "non-canonical identity public key (y = p + 1) with R = [s]B, S = s; equation holds cofactorlessly, canonicality/small-order rejects",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactorless-holds"
    ],
    "inputs": {
     "msgs": {
      "data": {
-      "hex": ""
+      "hex": "6261746368206e6f6e63616e6f6e6963616c206964656e74697479206b6579"
      }
     },
     "lens": {
      "data": {
-      "hex": "00000000"
+      "hex": "1f000000"
      }
     },
     "sigs": {
      "data": {
-      "hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+      "hex": "0f31ec9306e91092b71c51a6df9021cf856bfe6262944efc1321d4b1d9899a11d0e757960f9e9bff12373fc55f9cf205468fa53f6b9f075dd60f23e4e4ab4407"
      }
     },
     "pubs": {
      "data": {
-      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+      "hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
      }
     }
    },
@@ -1360,31 +1501,32 @@
    "source": "observed"
   },
   {
-   "id": "edge/s-equals-l",
-   "description": "signature scalar S == L (group order) rejected",
+   "id": "edge/noncanonical-r-identity-y-not-reduced",
+   "description": "non-canonical identity R (y = p + 1) with ordinary key and S = k*a; equation holds cofactorlessly, canonicality/small-order rejects",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactorless-holds"
    ],
    "inputs": {
     "msgs": {
      "data": {
-      "hex": ""
+      "hex": "6261746368206e6f6e63616e6f6e6963616c206964656e746974792052"
      }
     },
     "lens": {
      "data": {
-      "hex": "00000000"
+      "hex": "1d000000"
      }
     },
     "sigs": {
      "data": {
-      "hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+      "hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f3e0083e6f61d68577a4a100c6faf98b569dec5607a9c204989afc555f49f950f"
      }
     },
     "pubs": {
      "data": {
-      "hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+      "hex": "6ebc0f7aa4fa45298e5fcb7ac9de562574ac3dd42e025f5177a7cb9560e1a361"
      }
     }
    },
@@ -1395,10 +1537,11 @@
   },
   {
    "id": "edge/small-order-pubkey-identity",
-   "description": "identity public key with R = [s]B, S = s rejected",
+   "description": "identity public key with R = [s]B, S = s; equation holds cofactorlessly, small-order check rejects",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactorless-holds"
    ],
    "inputs": {
     "msgs": {
@@ -1429,10 +1572,11 @@
   },
   {
    "id": "edge/small-order-r-order-8",
-   "description": "order-8 R with ordinary key and S = k*a rejected",
+   "description": "order-8 R with ordinary key and S = k*a; holds only after multiplying by 8",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactored-only"
    ],
    "inputs": {
     "msgs": {
@@ -1463,10 +1607,11 @@
   },
   {
    "id": "edge/small-order-r-identity",
-   "description": "identity R with ordinary key and S = k*a rejected",
+   "description": "identity R with ordinary key and S = k*a; equation holds cofactorlessly, only small-order check on R rejects",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactorless-holds"
    ],
    "inputs": {
     "msgs": {
@@ -1500,7 +1645,8 @@
    "description": "mixed-order key ([a]B + T8) with k % 8 == 0; falls back to strict single verifier and accepts",
    "tags": [
     "accept",
-    "edge"
+    "edge",
+    "equation:cofactorless-holds"
    ],
    "inputs": {
     "msgs": {
@@ -1534,7 +1680,8 @@
    "description": "2-item batch combining RFC 8032 TEST 2 (MSM path) with a valid mixed-order item (strict fallback path)",
    "tags": [
     "accept",
-    "edge"
+    "edge",
+    "equation:cofactorless-holds"
    ],
    "inputs": {
     "msgs": {
@@ -1568,7 +1715,8 @@
    "description": "mixed-order key ([a]B + T8) with odd k; strict single-verifier fallback rejects",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactored-only"
    ],
    "inputs": {
     "msgs": {
@@ -1602,7 +1750,8 @@
    "description": "mixed-order R ([r]B + T8) with ordinary key; strict single-verifier fallback rejects",
    "tags": [
     "reject",
-    "edge"
+    "edge",
+    "equation:cofactored-only"
    ],
    "inputs": {
     "msgs": {
