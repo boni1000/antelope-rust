@@ -41,6 +41,7 @@ repository = "https://github.com/eosrio/antelope-rust"
 [workspace.dependencies]
 # External dependencies (MIT / Apache-2.0 / BSD permissive only)
 anyhow = "1"
+blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

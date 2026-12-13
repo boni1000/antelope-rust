@@ -32,6 +32,18 @@ pub enum SpecError {
     /// System account was empty.
     #[error("chain spec identity.system_account must not be empty")]
     EmptySystemAccount,
+    /// Derived system account/permission name (e.g. `<prefix>prods`) is not a valid Antelope name.
+    #[error("chain spec identity.system_account_prefix produces invalid name '{name}'")]
+    InvalidDerivedSystemName {
+        /// Invalid derived name string.
+        name: String,
+    },
+    /// `identity.system_account_prefix` does not match `<system_account>.` or conflicts with profile.
+    #[error("chain spec identity conflicts with profile: {reason}")]
+    ConflictingIdentity {
+        /// Reason the identity configuration is invalid.
+        reason: String,
+    },
     /// The profile fixes the FC variant order and protocol registry.
     #[error("wire_sysio_v1 requires K1,R1,WA,EM,ED,BLS in order and cannot mix Spring extensions")]
     ConflictingProfile,
@@ -65,12 +77,53 @@ pub struct NetworkSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentitySpec {
-    /// Privileged system account name (e.g. `"eosio"`).
+    /// Privileged system account name (e.g. `"eosio"`, `"sysio"`).
     pub system_account: Name,
-    /// Privileged account name prefix (e.g. `"eosio."`).
+    /// Privileged account name prefix (e.g. `"eosio."`, `"sysio."`).
     pub system_account_prefix: String,
-    /// Default legacy/public key display prefix (e.g. `"EOS"`, `"PUB_"`).
+    /// Default legacy/public key display prefix (e.g. `"EOS"`, `"PUB_"`, `"SYS"`).
     pub default_key_prefix: String,
+}
+
+impl IdentitySpec {
+    /// Derives `<system_account_prefix><suffix>` as a validated Antelope [`Name`].
+    pub fn derived_system_name(&self, suffix: &str) -> Result<Name, SpecError> {
+        let candidate = format!("{}{suffix}", self.system_account_prefix);
+        candidate
+            .parse::<Name>()
+            .map_err(|_| SpecError::InvalidDerivedSystemName { name: candidate })
+    }
+
+    /// Derives the active-producers virtual account (`eosio.prods` / `sysio.prods`).
+    pub fn prods_account(&self) -> Result<Name, SpecError> {
+        self.derived_system_name("prods")
+    }
+
+    /// Derives the null system account (`eosio.null` / `sysio.null`).
+    pub fn null_account(&self) -> Result<Name, SpecError> {
+        self.derived_system_name("null")
+    }
+
+    /// Derives the wildcard permission name (`eosio.any` / `sysio.any`).
+    pub fn any_permission(&self) -> Result<Name, SpecError> {
+        self.derived_system_name("any")
+    }
+
+    /// Derives the inline-code virtual permission name (`eosio.code` / `sysio.code`).
+    pub fn code_permission(&self) -> Result<Name, SpecError> {
+        self.derived_system_name("code")
+    }
+
+    /// Derives the read-only-actions system account (`eosio.roa` / `sysio.roa`).
+    pub fn roa_account(&self) -> Result<Name, SpecError> {
+        self.derived_system_name("roa")
+    }
+
+    /// Returns `true` iff `account` is this chain's configured privileged system account.
+    #[must_use]
+    pub const fn is_system_account(&self, account: Name) -> bool {
+        account.as_u64() == self.system_account.as_u64()
+    }
 }
 
 /// Fork-specific protocol extensions (`[extensions]`).
@@ -201,6 +254,34 @@ impl ChainSpec {
             return Err(SpecError::EmptyField {
                 field: "identity.system_account_prefix",
             });
+        }
+        let expected_prefix = format!("{}.", self.identity.system_account);
+        if self.identity.system_account_prefix != expected_prefix {
+            return Err(SpecError::ConflictingIdentity {
+                reason: format!(
+                    "system_account_prefix '{}' must equal '{expected_prefix}'",
+                    self.identity.system_account_prefix
+                ),
+            });
+        }
+        let (profile_account, profile_prefix) = match self.extensions.profile {
+            ProtocolProfile::Spring => ("eosio", "eosio."),
+            ProtocolProfile::WireSysioV1 => ("sysio", "sysio."),
+        };
+        if self.identity.system_account.to_string() != profile_account
+            || self.identity.system_account_prefix != profile_prefix
+        {
+            return Err(SpecError::ConflictingIdentity {
+                reason: format!(
+                    "profile {:?} requires system_account='{profile_account}' and system_account_prefix='{profile_prefix}', got '{}' / '{}'",
+                    self.extensions.profile,
+                    self.identity.system_account,
+                    self.identity.system_account_prefix
+                ),
+            });
+        }
+        for suffix in ["prods", "null", "any", "code", "roa"] {
+            self.identity.derived_system_name(suffix)?;
         }
         if self.identity.default_key_prefix.trim().is_empty() {
             return Err(SpecError::EmptyField {

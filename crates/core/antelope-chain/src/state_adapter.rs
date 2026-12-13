@@ -343,7 +343,17 @@ pub fn update_producers_authority<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     producers: &[ProducerAuthority],
 ) -> Result<(), ChainError> {
-    let prods_acct = well_known_name("eosio.prods").as_u64();
+    update_producers_authority_for(state, well_known_name("eosio.prods"), producers)
+}
+
+/// Runtime-configurable variant of [`update_producers_authority`] for chains whose producer
+/// virtual account is derived from `ChainSpec::identity` (e.g. `sysio.prods` vs `eosio.prods`).
+pub fn update_producers_authority_for<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    prods_acct: Name,
+    producers: &[ProducerAuthority],
+) -> Result<(), ChainError> {
+    let prods_acct = prods_acct.as_u64();
     let active_perm = well_known_name("active").as_u64();
     let major_perm = well_known_name("prod.major").as_u64();
     let minor_perm = well_known_name("prod.minor").as_u64();
