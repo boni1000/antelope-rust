@@ -16,6 +16,7 @@ Two of the four defaults are **provisional**. Q5 left them to measurement and no
 - Depth default and hard maximum are decided (B7, Q5). The data-size default is Spring's.
 - Each parameter is a `uint32`.
 - A value outside its range is rejected when the parameter is set, and the transaction that tried fails (B1).
+- Each parameter is validated on its own. A data-size limit above the bytes-per-transaction limit is legal; the transaction limit is then the tighter one at call time.
 
 ## D.2 What each limit counts
 
@@ -38,18 +39,24 @@ Both transaction counters:
 
 This extends D6. A failed check of kind "trap" fails the transaction (F1) and cannot be caught.
 
-| # | Check | On failure |
+| # | Step | On failure |
 |---|---|---|
 | 1 | the feature is active and the caller is not context-free | trap |
 | 2 | no unknown flag bit | trap |
 | 3 | depth | trap |
 | 4 | `data_len <= max_sync_call_data_size` | trap |
-| 5 | calls per transaction, after adding this call | trap |
-| 6 | bytes per transaction, after adding `data_len` | trap |
-| 7 | the account exists and has code | `-1` |
-| 8 | the code exports `sync_call` with exactly the expected type | `-2` |
-| 9 | re-entry (appendix C.7) | `-4` |
-| 10 | run the callee | its result |
+| 5 | `data_ptr` and `data_len` lie inside the caller's memory; the call data is copied out | trap |
+| 6 | calls per transaction, after adding this call | trap |
+| 7 | bytes per transaction, after adding `data_len` | trap |
+| 8 | the caller's pending RAM allowance is taken and reset to zero (appendix C.2); the caller's return-value buffer is cleared | cannot fail |
+| 9 | the account exists and has code | `-1` |
+| 10 | the code exports `sync_call` with exactly the expected type | `-2` |
+| 11 | re-entry (appendix C.7) | `-4` |
+| 12 | run the callee | its result |
+
+- Step 5 comes before any status can be returned, because a call that returns `-1`, `-2` or `-4` still has a record with a data hash (appendix B) and a trace with the data (appendix E). The copy is the frame's owned call data (appendix A.4). A zero `data_len` is valid with `data_ptr` anywhere up to and including the end of memory, as for the existing host functions.
+- Step 8 comes before any status can be returned, so that every call consumes the allowance in the same way, and so that after a call that returns a negative status `get_call_return_value` reads an empty value and never the value of an earlier call (F2).
+- From step 6 on, the call is counted and gets a record.
 
 When the callee returns `>= 0`, the return value's length is added to the byte counter; exceeding the limit there is a trap.
 

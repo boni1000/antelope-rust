@@ -23,7 +23,7 @@ CDT emits the original four. A contract that uses the allowance declares the two
 
 - `bytes` is a count of bytes. A negative value traps.
 - It sets the allowance that the **next** `call` made by this frame will carry. Calling it again before that `call` replaces the value.
-- Every `call` invocation consumes it: when `call` is invoked the frame's pending allowance returns to zero, whatever `call` then returns, including `-1`, `-2` and `-4`. A caller that wants an allowance on two calls sets it twice.
+- Every `call` invocation that gets past its trapping checks consumes it: the frame's pending allowance returns to zero whatever `call` then returns, including `-1`, `-2` and `-4`. The exact point is step 8 of appendix D.3. A caller that wants an allowance on two calls sets it twice.
 - The default is zero. A frame that never calls this function grants nothing.
 - It is legal in a read-only frame and has no effect there, since every callee below a read-only frame is read-only and cannot write. It does not trap, so that one function body can serve both read-only and read-write callers.
 - It changes no state and needs no savepoint: the pending value lives in the calling frame and dies with it.
@@ -57,6 +57,7 @@ Each frame above 0 holds two numbers: `granted`, fixed when the frame is created
 - Only the frame's own operations count. Operations of frames it calls are charged under their own allowances, to their own senders.
 - `get_call_ram_allowance()` returns `granted - net`, limited to the range of a non-negative `i64`.
 - A trap for exceeding the allowance is a trap, not a status. The callee can avoid it by reading the remaining allowance first.
+- `net` and `granted - net` are computed without overflow for every `granted` up to the largest `i64` and every amount a frame can free. An implementation that tracks them in 64 bits must check every step.
 
 ## C.5 Commit, rollback and the transaction check
 
@@ -86,6 +87,8 @@ Made by `call` after the argument checks and the lookups for account, code and e
 1. If the new frame would be read-only, it is allowed (R4).
 2. Otherwise, look at every frame on the stack whose `receiver` is the account being called, frame 0 included. If any of them did not set `allow_reentry` on the call it is now waiting on, the call returns `-4` and no callee runs (R1, R3).
 3. Otherwise the frame is pushed read-write.
+
+This is step 11 of appendix D.3.
 
 Notes:
 
