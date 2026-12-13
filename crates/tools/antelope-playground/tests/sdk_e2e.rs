@@ -1165,3 +1165,94 @@ fn wide_integers_square_root_and_long_messages_match_a_reference() {
     let error = report.error.clone().unwrap_or_default();
     assert!(error.contains("abort() called"), "{error}");
 }
+
+// ---------------------------------------------------------------------------
+// A contract that pays out of a balance held by another account
+// ---------------------------------------------------------------------------
+
+const PAYER_SOURCE: &str = r#"
+//@abi action pay(to:name, quantity:asset)
+use antelope_sdk::*;
+
+struct Transfer {
+    from: Name,
+    to: Name,
+    quantity: Asset,
+    memo: String,
+}
+impl Pack for Transfer {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.from.pack(out);
+        self.to.pack(out);
+        self.quantity.pack(out);
+        self.memo.pack(out);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn apply(receiver: u64, code: u64, action: u64) {
+    if code != receiver || action != name("pay") {
+        return;
+    }
+    let mut a = ActionArgs::read();
+    let to: Name = a.next_arg();
+    let quantity: Asset = a.next_arg();
+    let vault = Name::new("vault");
+    Action::new(
+        Name::new("token"),
+        Name::new("transfer"),
+        PermissionLevel::active(vault),
+        &Transfer { from: vault, to, quantity, memo: String::from("payout") },
+    )
+    .send();
+}
+"#;
+
+#[test]
+fn a_contract_can_be_trusted_with_another_accounts_active_permission() {
+    if !rust_ready() {
+        return;
+    }
+    let mut sb = boot();
+    sb.create_account("payer", -1).expect("create payer");
+    sb.create_account("vault", -1).expect("create vault");
+    deploy(&mut sb, "payer", &compile("payer", PAYER_SOURCE));
+    let funded = sb
+        .execute_action(transfer("dev", "vault", "50.0000 TOK"))
+        .expect("fund vault");
+    assert_executed(&funded, "fund vault");
+
+    let pay = || {
+        ActionRequest::json(
+            "payer",
+            "pay",
+            "bob",
+            json!({ "to": "bob", "quantity": "5.0000 TOK" }),
+        )
+    };
+
+    // The contract's own code permission does not let it spend the vault's balance.
+    sb.grant_code_permission("payer").expect("grant own code");
+    let refused = sb.execute_action(pay()).expect("run");
+    assert_ne!(refused.status, ExecutionStatus::Executed);
+    assert_eq!(balance(&sb, "vault"), "50.0000 TOK");
+
+    // An account that does not exist cannot be trusted.
+    assert!(sb.grant_code_permission_to("vault", &["nobody"]).is_err());
+    assert!(sb.grant_code_permission_to("vault", &[]).is_err());
+
+    // Once the vault trusts the contract's code, the payout goes through. Naming the contract
+    // twice, or out of order with another one, is accepted.
+    sb.grant_code_permission_to("vault", &["token", "payer", "payer"])
+        .expect("grant the vault's active permission to the payer contract");
+    let paid = sb.execute_action(pay()).expect("run");
+    assert_executed(&paid, "payout from the vault");
+    assert_eq!(balance(&sb, "vault"), "45.0000 TOK");
+    assert_eq!(balance(&sb, "bob"), "105.0000 TOK");
+
+    // The vault can still sign for itself.
+    let own = sb
+        .execute_action(transfer("vault", "alice", "1.0000 TOK"))
+        .expect("run");
+    assert_executed(&own, "the vault's own transfer");
+}

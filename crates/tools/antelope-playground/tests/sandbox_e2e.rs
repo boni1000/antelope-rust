@@ -1137,3 +1137,72 @@ fn long_sessions_keep_producing_blocks_and_old_snapshots_still_revert() {
     assert_eq!(rows_back.len(), rows_early.len());
     assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
 }
+
+#[test]
+fn a_time_skip_moves_the_clock_by_days_with_a_single_block() {
+    let mut sb = PlaygroundSandbox::new(SandboxConfig::default()).expect("boot sandbox");
+    let wasm = wat::parse_str(HELLO_WAT_SOURCE).expect("compile hello_wat");
+    assert!(
+        sb.deploy_contract("dev", &wasm, Some(HELLO_WAT_ABI_JSON), &[])
+            .unwrap()
+            .success
+    );
+    let greet = |sb: &mut PlaygroundSandbox, user: &str| {
+        sb.execute_action(ActionRequest::json(
+            "dev",
+            "hi",
+            user,
+            json!({ "user": user }),
+        ))
+        .expect("execute hi")
+    };
+    assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+    let before = sb.take_snapshot("before").expect("snapshot");
+    let rows_before = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+
+    // Thirty days pass with one block: the slots in between stay empty.
+    let start = sb.status().unwrap();
+    let thirty_days: u32 = 30 * 24 * 60 * 60;
+    let skipped = sb.advance_time(thirty_days).expect("skip thirty days");
+    assert_eq!(skipped.head_block_num, start.head_block_num + 1);
+    assert_eq!(
+        skipped.head_block_time_us - start.head_block_time_us,
+        i64::from(thirty_days) * 1_000_000
+    );
+
+    // The chain carries on from the new time: transactions run and the next block is one block
+    // interval later.
+    assert_eq!(greet(&mut sb, "bob").status, ExecutionStatus::Executed);
+    let next = sb.status().unwrap();
+    assert_eq!(next.head_block_num, skipped.head_block_num + 1);
+    assert_eq!(
+        next.head_block_time_us - skipped.head_block_time_us,
+        500_000
+    );
+
+    // A wait shorter than a block interval still produces the next block; a zero or absurd wait
+    // is refused.
+    let short = sb.advance_time(1).expect("skip one second");
+    assert_eq!(
+        short.head_block_time_us - next.head_block_time_us,
+        1_000_000
+    );
+    assert!(sb.advance_time(0).is_err());
+    assert!(sb.advance_time(u32::MAX).is_err());
+
+    // Several long skips in a row, then blocks one by one.
+    for _ in 0..5 {
+        sb.advance_time(365 * 24 * 60 * 60).expect("skip a year");
+    }
+    let st = sb.advance_blocks(10).expect("ten blocks after the skips");
+    assert_eq!(st.head_block_num, short.head_block_num + 15);
+    assert_eq!(greet(&mut sb, "alice").status, ExecutionStatus::Executed);
+
+    // A snapshot taken before the skips still reverts.
+    let back = sb.revert_snapshot("before").expect("revert");
+    assert_eq!(back.head_block_num, before.block_num);
+    assert_eq!(back.head_block_id, before.block_id);
+    assert_eq!(back.head_block_time_us, start.head_block_time_us);
+    let rows_back = sb.query_table("dev", "dev", "greets", 10).unwrap().rows;
+    assert_eq!(rows_back.len(), rows_before.len());
+}

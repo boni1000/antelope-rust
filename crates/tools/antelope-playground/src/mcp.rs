@@ -1016,23 +1016,24 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "chain_advance",
-            "description": "Produce empty blocks so chain time and block height move forward by `blocks` block intervals. Use it to test expiry, vesting, cooldowns and anything else that depends on time.",
+            "description": "Move chain time forward, to test expiry, vesting, cooldowns and anything else that depends on time. Give `blocks` to produce that many empty blocks, one per block interval, or `seconds` to skip a long wait (hours, days, months) with a single block produced at a later slot. Give one of the two.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "blocks": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Number of empty blocks to produce." }
+                    "blocks": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Number of empty blocks to produce. Use it when block height matters or the wait is short." },
+                    "seconds": { "type": "integer", "minimum": 1, "maximum": 315360000, "description": "Seconds to skip with one block; the slots in between stay empty and block height goes up by one." }
                 },
-                "required": ["blocks"],
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "account_grant_code",
-            "description": "Add `account@eosio.code` to the account's active permission through a signed eosio::updateauth. A contract needs this before it can send inline actions as itself, for example to pay out tokens it holds.",
+            "description": "Add `account@eosio.code` to the account's active permission through a signed eosio::updateauth. A contract needs this before it can send inline actions as itself, for example to pay out tokens it holds. With `code_accounts`, the listed contracts are trusted instead, which lets a contract pay out of a balance held by another account (a treasury or rewards account).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "account": { "type": "string", "description": "Contract account to grant the permission to." }
+                    "account": { "type": "string", "description": "Account whose active permission is changed." },
+                    "code_accounts": { "type": "array", "items": { "type": "string" }, "description": "Contract accounts whose code may act as `account@active`. Defaults to `account` itself. The list replaces any earlier grant." }
                 },
                 "required": ["account"],
                 "additionalProperties": false

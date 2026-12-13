@@ -397,8 +397,16 @@ pub struct TableQueryResult {
 /// Largest number of empty blocks one [`PlaygroundSandbox::advance_blocks`] call may produce.
 pub const MAX_ADVANCE_BLOCKS: u32 = 100_000;
 
+/// Longest wait one [`PlaygroundSandbox::advance_time`] call may skip: ten years.
+pub const MAX_ADVANCE_SECONDS: u32 = 10 * 365 * 24 * 60 * 60;
+
 /// Reversible blocks the sandbox keeps before folding them into its base state.
 const MAX_REVERSIBLE_HISTORY_BLOCKS: usize = 256;
+
+/// Bytes of reversible history the sandbox keeps before folding it into its base state. A block's
+/// share of the history grows with the height of the chain, so on a tall chain the byte budget
+/// of the state store runs out long before [`MAX_REVERSIBLE_HISTORY_BLOCKS`] blocks.
+const MAX_REVERSIBLE_HISTORY_BYTES: usize = 192 * 1024 * 1024;
 
 /// Table query with an index, key bounds and direction, for [`PlaygroundSandbox::query_table_rows`].
 ///
@@ -1066,12 +1074,37 @@ impl PlaygroundSandbox {
     /// A contract needs this before it can, for example, transfer tokens it holds. The account's
     /// dev key stays on the permission, so the account can still sign its own transactions.
     pub fn grant_code_permission(&mut self, account: &str) -> Result<()> {
+        self.grant_code_permission_to(account, &[account])
+    }
+
+    /// Lets the contracts deployed on `contracts` send inline actions as `account@active`, by
+    /// putting `contract@eosio.code` of each of them on the `active` permission of `account`
+    /// through a real signed `eosio::updateauth`. The list replaces any earlier grant, so name
+    /// `account` itself in it to keep its own contract able to act.
+    ///
+    /// This is how a contract pays out of a balance held by another account, for example a
+    /// separate treasury or rewards account. The account's dev key stays on the permission.
+    pub fn grant_code_permission_to(&mut self, account: &str, contracts: &[&str]) -> Result<()> {
         let acct_name = parse_name(account)?;
         let Some(sk) = self.keys.get(&acct_name) else {
             bail!(
                 "no dev signing key registered for '{acct_name}' in sandbox keyring; create the account in the sandbox or call `add_dev_key` first"
             );
         };
+        if contracts.is_empty() {
+            bail!("name at least one contract account to grant `{acct_name}@active` to");
+        }
+        // An authority lists its accounts in ascending order, each once.
+        let mut code_accounts = Vec::with_capacity(contracts.len());
+        for contract in contracts {
+            let contract_name = parse_name(contract)?;
+            if !self.has_account(&contract_name.to_string()) {
+                bail!("contract account '{contract_name}' does not exist in the sandbox");
+            }
+            code_accounts.push(contract_name);
+        }
+        code_accounts.sort_by_key(|name| name.as_u64());
+        code_accounts.dedup();
         let active = well_known_name("active");
         let auth = Authority {
             threshold: 1,
@@ -1079,13 +1112,16 @@ impl PlaygroundSandbox {
                 key: sk.public_key(),
                 weight: 1,
             }],
-            accounts: vec![PermissionLevelWeight {
-                permission: PermissionLevel {
-                    actor: acct_name,
-                    permission: well_known_name("eosio.code"),
-                },
-                weight: 1,
-            }],
+            accounts: code_accounts
+                .into_iter()
+                .map(|actor| PermissionLevelWeight {
+                    permission: PermissionLevel {
+                        actor,
+                        permission: well_known_name("eosio.code"),
+                    },
+                    weight: 1,
+                })
+                .collect(),
             waits: Vec::new(),
         };
 
@@ -1137,6 +1173,30 @@ impl PlaygroundSandbox {
             self.produce_block_with(Vec::new())?;
             self.record_head_linear_block();
         }
+        self.status()
+    }
+
+    /// Moves chain time forward by `seconds` with a single empty block: the block is produced at
+    /// a later slot and the slots in between stay empty, as on a chain whose producers missed
+    /// them. Block height goes up by one.
+    ///
+    /// Use it for long waits (hours, days, months): [`Self::advance_blocks`] produces every
+    /// block, which costs time and memory that grow with the height of the chain. A wait shorter
+    /// than one block interval still produces the next block.
+    pub fn advance_time(&mut self, seconds: u32) -> Result<SandboxStatus> {
+        if seconds == 0 {
+            bail!("seconds must be greater than zero");
+        }
+        if seconds > MAX_ADVANCE_SECONDS {
+            bail!(
+                "cannot skip more than {MAX_ADVANCE_SECONDS} seconds in one call (asked for {seconds})"
+            );
+        }
+        let slots = (u64::from(seconds) * 1000 / self.spec.timing.block_interval_ms).max(1);
+        let slots = u32::try_from(slots)
+            .map_err(|_| anyhow!("{seconds} seconds is more slots than a block can skip"))?;
+        self.produce_block_after(slots, Vec::new())?;
+        self.record_head_linear_block();
         self.status()
     }
 
@@ -2026,8 +2086,22 @@ impl PlaygroundSandbox {
         &mut self,
         candidate_transactions: Vec<PackedTransaction>,
     ) -> Result<ProducedBlockOutcome> {
+        self.produce_block_after(1, candidate_transactions)
+    }
+
+    /// Produces the next block `slots` slots after the head (1 = the very next slot).
+    fn produce_block_after(
+        &mut self,
+        slots: u32,
+        candidate_transactions: Vec<PackedTransaction>,
+    ) -> Result<ProducedBlockOutcome> {
         self.fold_reversible_history_if_long()?;
-        let next_slot = BlockSlot::new(self.controller.head().slot.as_u32().saturating_add(1));
+        let head_slot = self.controller.head().slot.as_u32();
+        let next_slot = BlockSlot::new(
+            head_slot
+                .checked_add(slots)
+                .ok_or_else(|| anyhow!("chain time cannot move {slots} slots further"))?,
+        );
         self.controller
             .produce_block(
                 ProduceBlockRequest {
@@ -2048,7 +2122,7 @@ impl PlaygroundSandbox {
     }
 
     /// Folds the reversible block history into the base state once it is
-    /// [`MAX_REVERSIBLE_HISTORY_BLOCKS`] long.
+    /// [`MAX_REVERSIBLE_HISTORY_BLOCKS`] long or holds [`MAX_REVERSIBLE_HISTORY_BYTES`].
     ///
     /// The sandbox produces blocks without quorum certificates, so nothing ever becomes
     /// irreversible on its own and every block would stay in the undo history. Each block's
@@ -2056,7 +2130,12 @@ impl PlaygroundSandbox {
     /// after a couple of thousand. Folding keeps the head block, its id and all state; snapshots
     /// taken earlier still revert, through the full-restore path.
     fn fold_reversible_history_if_long(&mut self) -> Result<()> {
-        if self.controller.reversible_history_len() >= MAX_REVERSIBLE_HISTORY_BLOCKS {
+        let history_blocks = self.controller.reversible_history_len();
+        if history_blocks >= MAX_REVERSIBLE_HISTORY_BLOCKS
+            || (history_blocks > 0
+                && self.controller.state().total_unfinalized_ram_bytes()
+                    >= MAX_REVERSIBLE_HISTORY_BYTES)
+        {
             self.apply_direct_state_mutation(|_| Ok(()))?;
         }
         Ok(())
