@@ -100,6 +100,7 @@ const MAX_EPOCH_UPDATES: u8 = 2;
 struct Samples {
     rtt: VecDeque<u16>,
     lag: VecDeque<u16>,
+    votes: VecDeque<u16>,
     jitter_us: u64,
     last_rtt_us: Option<u64>,
     outcomes: VecDeque<bool>,
@@ -128,11 +129,19 @@ fn milliseconds(us: u64) -> u16 {
     (us.saturating_add(500) / 1000).min(u64::from(u16::MAX - 1)) as u16
 }
 
+// Bounded by SAMPLE_LIMIT. The schedule has at most 64 entries and any
+// authority change clears the window, so one bit per producer suffices.
+struct SeenBlock {
+    id: Checksum256,
+    received_us: i64,
+    voters: u64,
+}
+
 #[derive(Default)]
 struct Measurements {
     epoch: u64,
     edges: BTreeMap<Name, Samples>,
-    recent: VecDeque<Checksum256>,
+    recent: VecDeque<SeenBlock>,
     apply: VecDeque<u32>,
     peak_cpu_skew: Option<u16>,
     max_apply_us: Option<u32>,
@@ -175,8 +184,9 @@ impl Measurements {
                     },
                     block_prop_p50_ms: quantile(&s.lag, 50).unwrap_or(u16::MAX),
                     block_prop_p95_ms: quantile(&s.lag, 95).unwrap_or(u16::MAX),
-                    vote_latency_p50_ms: u16::MAX,
-                    flags_and_samples: direct | (s.outcomes.len().max(s.lag.len()) as u16),
+                    vote_latency_p50_ms: quantile(&s.votes, 50).unwrap_or(u16::MAX),
+                    flags_and_samples: direct
+                        | (s.outcomes.len().max(s.lag.len()).max(s.votes.len()) as u16),
                 }
             })
             .take(wire::MAX_TOPOLOGY_EDGES)
@@ -314,6 +324,40 @@ impl TopologyService {
         );
     }
 
+    /// Called after worker verification and writer acceptance. Both timestamps
+    /// are local wire times, independent of verification and aggregation delays.
+    pub(crate) fn record_vote(&self, id: Checksum256, producer: Name, received_us: i64) {
+        let schedule = self.schedule.read().unwrap();
+        let Some(schedule) = schedule.as_ref() else {
+            return;
+        };
+        if schedule.producers.len() > wire::MAX_TOPOLOGY_EDGES {
+            return;
+        }
+        let Some(index) = schedule
+            .producers
+            .iter()
+            .position(|p| p.producer_name == producer)
+        else {
+            return;
+        };
+        let mask = 1u64 << index;
+        let mut samples = self.samples.lock().unwrap();
+        samples.advance(unix_ms() / self.epoch_ms());
+        let Some(block) = samples.recent.iter_mut().rev().find(|b| b.id == id) else {
+            return;
+        };
+        if block.voters & mask != 0 || received_us < block.received_us {
+            return;
+        }
+        block.voters |= mask;
+        let lag = received_us.abs_diff(block.received_us);
+        push(
+            &mut samples.edges.entry(producer).or_default().votes,
+            milliseconds(lag),
+        );
+    }
+
     pub(crate) fn record_apply(&self, us: u64, billed_cpu_us: Option<u64>) {
         let mut s = self.samples.lock().unwrap();
         s.advance(unix_ms() / self.epoch_ms());
@@ -374,8 +418,15 @@ impl TopologyTransport for TopologyService {
         }
         let mut s = self.samples.lock().unwrap();
         s.advance(unix_ms() / self.epoch_ms());
-        if !s.recent.contains(&id) {
-            push(&mut s.recent, id);
+        if !s.recent.iter().any(|block| block.id == id) {
+            push(
+                &mut s.recent,
+                SeenBlock {
+                    id,
+                    received_us,
+                    voters: 0,
+                },
+            );
             push(
                 &mut s.edges.entry(producer).or_default().lag,
                 milliseconds(lag as u64),
@@ -981,6 +1032,59 @@ mod tests {
         assert_eq!(s.peak_cpu_skew, Some(14925));
         assert_eq!(quantile(&s.apply, 99), Some(200_000));
         assert!(!serde_json::to_string(&edges).unwrap().contains(endpoint));
+    }
+
+    #[test]
+    fn vote_latency_uses_first_live_block_and_unique_active_voters() {
+        let svc = service();
+        let key = PrivateKey::from_k1_bytes([0x33; 32]).unwrap();
+        let mut schedule = authority(&key);
+        let mut second = schedule.producers[0].clone();
+        second.producer_name = Name(2);
+        schedule.producers.push(second);
+        svc.set_schedule(&schedule);
+        svc.record_vote(CHAIN, Name(2), 1_050_000); // unknown block
+        svc.block_arrived(CHAIN, Name(1), 1_000_000, 1_020_000);
+        svc.block_arrived(CHAIN, Name(1), 1_000_000, 1_035_000);
+        svc.record_vote(CHAIN, Name(3), 1_040_000); // outside schedule
+        svc.record_vote(CHAIN, Name(2), 1_010_000); // before the block
+        assert!(svc.samples.lock().unwrap().edges(Name(1)).is_empty());
+        svc.record_vote(CHAIN, Name(2), 1_060_000);
+        svc.record_vote(CHAIN, Name(2), 1_080_000); // replay
+        svc.record_vote(CHAIN, Name(1), 1_070_000); // independent voter
+        let id = Checksum256([9; 32]);
+        svc.block_arrived(id, Name(1), 1_100_000, 1_110_000);
+        svc.record_vote(id, Name(2), 1_120_000);
+        let next = Checksum256([10; 32]);
+        svc.block_arrived(next, Name(1), 1_200_000, 1_210_000);
+        svc.record_vote(next, Name(2), i64::MAX);
+        let samples = svc.samples.lock().unwrap();
+        assert_eq!(samples.edges[&Name(2)].votes, [40, 10, u16::MAX - 1]);
+        assert_eq!(samples.edges[&Name(1)].votes, [50]);
+        let edges = samples.edges(Name(1));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].vote_latency_p50_ms, 40);
+        assert_eq!(edges[0].sample_count(), 3);
+        assert_eq!(edges[0].rtt_p50_ms, u16::MAX);
+        assert!(!edges[0].is_direct());
+    }
+
+    #[test]
+    fn vote_latency_drops_evicted_blocks_and_resets_with_authority() {
+        let svc = service();
+        let key = PrivateKey::from_k1_bytes([0x33; 32]).unwrap();
+        svc.set_schedule(&authority(&key));
+        for n in 0..=SAMPLE_LIMIT {
+            svc.block_arrived(Checksum256([n as u8; 32]), Name(1), 1_000, 2_000);
+        }
+        svc.record_vote(Checksum256::ZERO, Name(1), 5_000);
+        assert_eq!(
+            svc.samples.lock().unwrap().edges(Name(2))[0].vote_latency_p50_ms,
+            u16::MAX
+        );
+        svc.set_schedule(&authority(&PrivateKey::from_k1_bytes([0x44; 32]).unwrap()));
+        svc.record_vote(Checksum256([1; 32]), Name(1), 5_000);
+        assert!(svc.samples.lock().unwrap().edges.is_empty());
     }
 
     #[test]

@@ -790,6 +790,8 @@ pub enum InboundP2pEvent {
     /// Savanna finalizer `vote_message` received from a peer (variant `9`).
     #[non_exhaustive]
     Vote {
+        /// Local wire time before the event queue, only for opt-in topology measurements.
+        topology_received_us: Option<i64>,
         /// Remote peer socket address.
         peer_addr: SocketAddr,
         /// Decoded Savanna BLS12-381 vote message.
@@ -4996,8 +4998,8 @@ async fn handle_peer_connection(
         // The body starts after the tag as it was actually encoded (a non-canonical tag is
         // longer than one byte), never at a fixed offset.
         let tag_len = peeked.map_or(0, |(_, len)| len);
-        let receipt_us =
-            (tag == Some(7) && registry.topology_transport().is_some()).then(|| now_ns() / 1_000);
+        let receipt_us = (matches!(tag, Some(7 | 9)) && registry.topology_transport().is_some())
+            .then(|| now_ns() / 1_000);
 
         // Blocks of the sync range we asked this peer for are not rate limited (Spring has no
         // per-peer message limit, and our own apply rate may exceed it while syncing); each
@@ -5641,6 +5643,7 @@ async fn handle_peer_connection(
                     break;
                 };
                 let event = InboundP2pEvent::Vote {
+                    topology_received_us: receipt_us,
                     peer_addr,
                     vote,
                     charge,
