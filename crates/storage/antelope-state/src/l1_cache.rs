@@ -45,7 +45,7 @@
 
 use std::any::Any;
 use std::borrow::Borrow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -130,11 +130,16 @@ const ABSENT_ENTRY_OVERHEAD_BYTES: usize = 16
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    /// LIFO stack of active `begin_read_scope()` pins `(cache_id, pinned_commit_gen)` on this thread.
+    /// Per-thread monotonic sequence number uniquely identifying each `begin_read_scope()` frame
+    /// so even out-of-order guard drops remove the exact frame cleanly (`O(1)` in normal LIFO).
+    static NEXT_SCOPE_SEQ: Cell<u64> = const { Cell::new(1) };
+
+    /// LIFO stack of active `begin_read_scope()` pins `(scope_seq, cache_id, pinned_commit_gen)`
+    /// on this thread.
     ///
     /// - `Some(pg)`: inner MVCC `RO` snapshot was proven to open cleanly at quiescent even generation `pg`.
     /// - `None`: a write was in flight or raced while opening the inner `RO` snapshot (conservative bypass).
-    static READ_SCOPE_STACK: RefCell<Vec<(u64, Option<u64>)>> = const { RefCell::new(Vec::new()) };
+    static READ_SCOPE_STACK: RefCell<Vec<(u64, u64, Option<u64>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Returns `true` iff `slot` is eligible for L1 point-lookup caching.
@@ -453,6 +458,9 @@ enum CachedValue {
 
 struct CacheEntry {
     id: u64,
+    /// Monotonic per-shard epoch bumped every time an entry is admitted or converted to `Absent`
+    /// (`0` while `Live`), preventing duplicate `absent_q` growth across `Put -> Delete` cycles.
+    absent_epoch: u64,
     fingerprint: u64,
     value: CachedValue,
     freq: AtomicU8,
@@ -554,6 +562,7 @@ struct S3FifoShard {
     ghost_q: VecDeque<u64>,
     ghost_set: HashSet<u64, RandomState>,
     next_entry_id: u64,
+    next_absent_epoch: u64,
     small_bytes: usize,
     main_bytes: usize,
     negative_bytes: usize,
@@ -565,6 +574,13 @@ struct S3FifoShard {
     data_budget_bytes: usize,
     negative_budget_bytes: usize,
     ghost_budget_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitOutcome {
+    Admitted,
+    Oversize,
+    Skipped,
 }
 
 #[derive(Default)]
@@ -591,6 +607,7 @@ impl S3FifoShard {
             ghost_q: VecDeque::new(),
             ghost_set: HashSet::with_hasher(RandomState::new()),
             next_entry_id: 1,
+            next_absent_epoch: 1,
             small_bytes: 0,
             main_bytes: 0,
             negative_bytes: 0,
@@ -603,6 +620,13 @@ impl S3FifoShard {
             negative_budget_bytes,
             ghost_budget_bytes,
         }
+    }
+
+    #[inline]
+    fn alloc_absent_epoch(&mut self) -> u64 {
+        let epoch = self.next_absent_epoch;
+        self.next_absent_epoch = self.next_absent_epoch.wrapping_add(1).max(1);
+        epoch
     }
 
     #[inline]
@@ -685,12 +709,8 @@ impl S3FifoShard {
 
     fn maybe_compact_queues(&mut self) {
         let live_total = self.entries.len();
-        let q_total = self
-            .small_q
-            .len()
-            .saturating_add(self.main_q.len())
-            .saturating_add(self.absent_q.len());
-        if q_total > live_total.saturating_mul(2).saturating_add(64) {
+        let data_q_total = self.small_q.len().saturating_add(self.main_q.len());
+        if data_q_total > live_total.saturating_mul(2).saturating_add(64) {
             let entries = &self.entries;
             self.small_q.retain(|(ck, id)| {
                 entries
@@ -702,11 +722,23 @@ impl S3FifoShard {
                     .get(ck)
                     .is_some_and(|e| e.id == *id && e.queue == QueueKind::Main)
             });
-            self.absent_q.retain(|(ck, id)| {
+        }
+        if self.absent_q.len() > self.absent_count.saturating_mul(2) {
+            let entries = &self.entries;
+            self.absent_q.retain(|(ck, epoch)| {
                 entries
                     .get(ck)
-                    .is_some_and(|e| e.id == *id && e.is_absent())
+                    .is_some_and(|e| e.is_absent() && e.absent_epoch == *epoch)
             });
+        }
+        for q in [&mut self.small_q, &mut self.main_q, &mut self.absent_q] {
+            if q.capacity() > q.len().saturating_mul(4).saturating_add(64) {
+                q.shrink_to(q.len().saturating_mul(2).saturating_add(16));
+            }
+        }
+        if self.ghost_q.capacity() > self.ghost_q.len().saturating_mul(4).saturating_add(64) {
+            let target = self.ghost_q.len().saturating_mul(2).saturating_add(16);
+            self.ghost_q.shrink_to(target);
         }
     }
 
@@ -788,26 +820,26 @@ impl S3FifoShard {
     }
 
     /// Enforces `negative_bytes + reserve_neg <= negative_budget_bytes` in `O(1)` amortized time
-    /// via `absent_q`.
+    /// via `absent_q` keyed by `(CacheKey, absent_epoch)`.
     fn enforce_negative_cap(
         &mut self,
         reserve_neg: usize,
-        protect_id: Option<u64>,
+        protect_absent_epoch: Option<u64>,
         counts: &mut EvictCounts,
     ) -> bool {
         let mut skipped_protected = false;
         while self.negative_bytes.saturating_add(reserve_neg) > self.negative_budget_bytes {
-            let Some((ck, id)) = self.absent_q.pop_front() else {
+            let Some((ck, epoch)) = self.absent_q.pop_front() else {
                 break;
             };
             let Some(entry) = self.entries.get(&ck) else {
                 continue;
             };
-            if entry.id != id || !entry.is_absent() {
+            if !entry.is_absent() || entry.absent_epoch != epoch {
                 continue;
             }
-            if protect_id == Some(id) {
-                self.absent_q.push_back((ck, id));
+            if protect_absent_epoch == Some(epoch) {
+                self.absent_q.push_back((ck, epoch));
                 if skipped_protected {
                     break;
                 }
@@ -864,7 +896,7 @@ impl S3FifoShard {
             && self.data_bytes().saturating_add(total_reserve) <= self.data_budget_bytes
     }
 
-    /// Admits a `Live` entry on miss. Returns `true` if admitted into `S` or `M`.
+    /// Admits a `Live` entry on miss.
     fn admit_live(
         &mut self,
         slot: StorageSlot,
@@ -872,14 +904,14 @@ impl S3FifoShard {
         value: Box<[u8]>,
         fp: u64,
         counts: &mut EvictCounts,
-    ) -> bool {
+    ) -> AdmitOutcome {
         let entry_bytes = live_entry_bytes(key.len(), value.len());
         if entry_bytes > self.data_budget_bytes || entry_bytes > self.main_budget_bytes {
-            return false;
+            return AdmitOutcome::Oversize;
         }
         if self.lookup(slot, key).is_some() {
             // Concurrent reader already admitted this key at the same generation.
-            return false;
+            return AdmitOutcome::Skipped;
         }
         let ghost_hit = self.ghost_take(fp);
         let target_queue = if ghost_hit {
@@ -890,7 +922,7 @@ impl S3FifoShard {
             // Row fits in `M` but exceeds `S` (10% shard sub-budget): record fingerprint in Ghost
             // on 1st miss so 1-hit large-row scans never pollute `M`; promote on 2nd miss!
             self.ghost_insert(fp);
-            return false;
+            return AdmitOutcome::Skipped;
         };
 
         let (res_small, res_main) = match target_queue {
@@ -898,7 +930,7 @@ impl S3FifoShard {
             QueueKind::Main => (0, entry_bytes),
         };
         if !self.make_room(res_small, res_main, None, counts) {
-            return false;
+            return AdmitOutcome::Skipped;
         }
 
         let id = self.next_entry_id;
@@ -908,6 +940,7 @@ impl S3FifoShard {
             ck.clone(),
             CacheEntry {
                 id,
+                absent_epoch: 0,
                 fingerprint: fp,
                 value: CachedValue::Live(value),
                 freq: AtomicU8::new(0),
@@ -929,7 +962,7 @@ impl S3FifoShard {
         self.maybe_compact_queues();
         debug_assert!(self.data_bytes() <= self.data_budget_bytes);
         debug_assert!(self.ghost_bytes <= self.ghost_budget_bytes);
-        true
+        AdmitOutcome::Admitted
     }
 
     /// Admits an `Absent` tombstone with public-caller DoS defense:
@@ -966,11 +999,13 @@ impl S3FifoShard {
         }
         let id = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
+        let absent_epoch = self.alloc_absent_epoch();
         let ck = CacheKey::new(slot, key);
         self.entries.insert(
             ck.clone(),
             CacheEntry {
                 id,
+                absent_epoch,
                 fingerprint: fp,
                 value: CachedValue::Absent,
                 freq: AtomicU8::new(0),
@@ -982,7 +1017,7 @@ impl S3FifoShard {
         self.negative_bytes = self.negative_bytes.saturating_add(entry_bytes);
         self.absent_count = self.absent_count.saturating_add(1);
         self.main_q.push_back((ck.clone(), id));
-        self.absent_q.push_back((ck, id));
+        self.absent_q.push_back((ck, absent_epoch));
         self.maybe_compact_queues();
         debug_assert!(self.data_bytes() <= self.data_budget_bytes);
         debug_assert!(self.negative_bytes <= self.negative_budget_bytes);
@@ -1021,6 +1056,7 @@ impl S3FifoShard {
 
         if let Some(entry_mut) = self.entries.get_mut(&lookup as &dyn CacheKeyRef) {
             entry_mut.value = CachedValue::Live(Box::from(value));
+            entry_mut.absent_epoch = 0;
             entry_mut.accounted_bytes = new_bytes;
         }
         match queue {
@@ -1046,6 +1082,8 @@ impl S3FifoShard {
         if !self.make_room(0, 0, Some(existing_id), counts) {
             // If even protecting this entry couldn't bring shard within budget, drop it safely.
             let _ = self.remove_entry_by_key(slot, key);
+        } else {
+            self.maybe_compact_queues();
         }
         debug_assert!(self.data_bytes() <= self.data_budget_bytes);
         debug_assert!(self.negative_bytes <= self.negative_budget_bytes);
@@ -1062,12 +1100,14 @@ impl S3FifoShard {
         counts: &mut EvictCounts,
     ) -> bool {
         let lookup = LookupKey { slot, key };
-        let Some(existing) = self.entries.get(&lookup as &dyn CacheKeyRef) else {
+        let Some((existing_ck, existing)) = self.entries.get_key_value(&lookup as &dyn CacheKeyRef)
+        else {
             return false;
         };
         if existing.is_absent() {
             return true;
         }
+        let ck_clone = existing_ck.clone();
         let queue = existing.queue;
         let existing_id = existing.id;
         let old_bytes = existing.accounted_bytes;
@@ -1078,8 +1118,10 @@ impl S3FifoShard {
             && new_bytes <= self.negative_budget_bytes
             && new_bytes <= self.main_budget_bytes
         {
+            let absent_epoch = self.alloc_absent_epoch();
             if let Some(entry_mut) = self.entries.get_mut(&lookup as &dyn CacheKeyRef) {
                 entry_mut.value = CachedValue::Absent;
+                entry_mut.absent_epoch = absent_epoch;
                 entry_mut.accounted_bytes = new_bytes;
             }
             self.main_bytes = self
@@ -1089,13 +1131,14 @@ impl S3FifoShard {
             self.negative_bytes = self.negative_bytes.saturating_add(new_bytes);
             self.live_count = self.live_count.saturating_sub(1);
             self.absent_count = self.absent_count.saturating_add(1);
-            self.absent_q
-                .push_back((CacheKey::new(slot, key), existing_id));
+            self.absent_q.push_back((ck_clone, absent_epoch));
 
-            if !self.enforce_negative_cap(0, Some(existing_id), counts)
+            if !self.enforce_negative_cap(0, Some(absent_epoch), counts)
                 || !self.make_room(0, 0, Some(existing_id), counts)
             {
                 let _ = self.remove_entry_by_key(slot, key);
+            } else {
+                self.maybe_compact_queues();
             }
         } else {
             let _ = self.remove_entry_by_key(slot, key);
@@ -1108,11 +1151,17 @@ impl S3FifoShard {
     fn clear(&mut self) -> usize {
         let cleared = self.entries.len();
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.small_q.clear();
+        self.small_q.shrink_to_fit();
         self.main_q.clear();
+        self.main_q.shrink_to_fit();
         self.absent_q.clear();
+        self.absent_q.shrink_to_fit();
         self.ghost_q.clear();
+        self.ghost_q.shrink_to_fit();
         self.ghost_set.clear();
+        self.ghost_set.shrink_to_fit();
         self.small_bytes = 0;
         self.main_bytes = 0;
         self.negative_bytes = 0;
@@ -1387,8 +1436,8 @@ impl L1CacheCore {
             stack
                 .iter()
                 .rev()
-                .find(|(id, _)| *id == self.cache_id)
-                .map(|(_, pg)| *pg)
+                .find(|(_, id, _)| *id == self.cache_id)
+                .map(|(_, _, pg)| *pg)
         })
     }
 
@@ -1756,10 +1805,10 @@ impl Drop for CommitSeqlockGuard<'_> {
     }
 }
 
-/// RAII read-scope guard ensuring the thread-local LIFO scope entry is popped strictly BEFORE
-/// dropping the underlying backend's MVCC `RO` transaction guard.
+/// RAII read-scope guard ensuring the exact thread-local scope frame (`scope_seq`) is removed
+/// strictly BEFORE dropping the underlying backend's MVCC `RO` transaction guard (`O(1)` in LIFO).
 struct L1ReadScopeGuard {
-    cache_id: u64,
+    scope_seq: u64,
     // Field drop runs strictly AFTER `L1ReadScopeGuard::drop(&mut self)`.
     _inner_guard: Option<Box<dyn Any>>,
 }
@@ -1768,7 +1817,12 @@ impl Drop for L1ReadScopeGuard {
     fn drop(&mut self) {
         READ_SCOPE_STACK.with(|cell| {
             let mut stack = cell.borrow_mut();
-            if let Some(pos) = stack.iter().rposition(|(id, _)| *id == self.cache_id) {
+            if stack
+                .last()
+                .is_some_and(|(seq, _, _)| *seq == self.scope_seq)
+            {
+                stack.pop();
+            } else if let Some(pos) = stack.iter().rposition(|(seq, _, _)| *seq == self.scope_seq) {
                 stack.remove(pos);
             }
         });
@@ -1932,11 +1986,17 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
         } else {
             None
         };
+        let scope_seq = NEXT_SCOPE_SEQ.with(|seq| {
+            let cur = seq.get();
+            seq.set(cur.wrapping_add(1).max(1));
+            cur
+        });
         READ_SCOPE_STACK.with(|cell| {
-            cell.borrow_mut().push((self.core.cache_id, pinned_gen));
+            cell.borrow_mut()
+                .push((scope_seq, self.core.cache_id, pinned_gen));
         });
         Ok(Some(Box::new(L1ReadScopeGuard {
-            cache_id: self.core.cache_id,
+            scope_seq,
             _inner_guard: inner_guard,
         })))
     }
@@ -2025,7 +2085,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                     return Ok(val);
                 }
                 let mut counts = EvictCounts::default();
-                let admitted = {
+                let outcome = {
                     let mut shard = shard_slot
                         .lock
                         .write()
@@ -2033,7 +2093,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                     if self.core.commit_gen.load(Ordering::Acquire) == expected_gen
                         && !self.core.is_poisoned()
                     {
-                        let ok = shard.admit_live(
+                        let res = shard.admit_live(
                             slot,
                             key,
                             Box::from(bytes.as_slice()),
@@ -2041,14 +2101,21 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                             &mut counts,
                         );
                         shard_slot.sync_stats(&shard);
-                        ok
+                        res
                     } else {
-                        false
+                        AdmitOutcome::Skipped
                     }
                 };
                 self.core.metrics.add_evictions(&counts);
-                if admitted {
-                    self.core.warm_sketch.record(slot, key);
+                match outcome {
+                    AdmitOutcome::Admitted => self.core.warm_sketch.record(slot, key),
+                    AdmitOutcome::Oversize => {
+                        self.core
+                            .metrics
+                            .bypass_oversize
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    AdmitOutcome::Skipped => {}
                 }
             }
             None => {
@@ -2185,7 +2252,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
         if found {
             if let Some(boxed) = captured {
                 let mut counts = EvictCounts::default();
-                let admitted = {
+                let outcome = {
                     let mut shard = shard_slot
                         .lock
                         .write()
@@ -2193,16 +2260,23 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                     if self.core.commit_gen.load(Ordering::Acquire) == expected_gen
                         && !self.core.is_poisoned()
                     {
-                        let ok = shard.admit_live(slot, key, boxed, fp, &mut counts);
+                        let res = shard.admit_live(slot, key, boxed, fp, &mut counts);
                         shard_slot.sync_stats(&shard);
-                        ok
+                        res
                     } else {
-                        false
+                        AdmitOutcome::Skipped
                     }
                 };
                 self.core.metrics.add_evictions(&counts);
-                if admitted {
-                    self.core.warm_sketch.record(slot, key);
+                match outcome {
+                    AdmitOutcome::Admitted => self.core.warm_sketch.record(slot, key),
+                    AdmitOutcome::Oversize => {
+                        self.core
+                            .metrics
+                            .bypass_oversize
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    AdmitOutcome::Skipped => {}
                 }
             }
         } else if self.core.cfg.negative_pct > 0 {
@@ -2355,6 +2429,22 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
         if let Some(entry) = shard.entries.get_mut(&lookup as &dyn CacheKeyRef) {
             entry.value = CachedValue::Live(bogus.into_boxed_slice());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_absent_q_len_for_test(&self, slot: StorageSlot, key: &[u8]) -> usize {
+        let (shard_slot, _) = self.core.shard_for(slot, key);
+        let shard = shard_slot
+            .lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        shard.absent_q.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_index_for_test(&self, slot: StorageSlot, key: &[u8]) -> usize {
+        let fp = hash_slot_key(&self.core.shard_hasher, slot, key);
+        ((fp >> 32) ^ fp) as usize & (L1_NUM_SHARDS - 1)
     }
 }
 
@@ -2661,6 +2751,16 @@ impl<B: FinalizedBackend> ReaderFinalizedHandle<B> {
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.shared.is_poisoned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_absent_q_len_for_test(&self, slot: StorageSlot, key: &[u8]) -> usize {
+        self.shared.shard_absent_q_len_for_test(slot, key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_index_for_test(&self, slot: StorageSlot, key: &[u8]) -> usize {
+        self.shared.shard_index_for_test(slot, key)
     }
 }
 
@@ -4288,5 +4388,214 @@ mod tests {
         assert!(!warm.is_empty());
         assert!(warm.len() <= L1_WARM_CONTRACTS_CAP);
         assert_eq!(warm[0].account, "eosio.token");
+    }
+
+    #[test]
+    fn absent_q_bounded_under_5000_put_delete_toggles_and_evicts_older_absents() {
+        // 512 KiB cache -> ~8 KiB/shard, ~7.2 KiB data budget, 15% negative cap ≈ 1,080 B/shard
+        // (~3-4 absent entries fit in one shard before `enforce_negative_cap` must evict older ones).
+        let cfg = L1CacheConfig::with_capacity_bytes(512 * 1024);
+        let (writer, reader) =
+            CachedFinalizedBackend::new(MemBackend::new(), cfg).into_split_handles();
+
+        let k_hot = kv_key("eosio.token", 1, 1, 1);
+        let target_shard = reader.shard_index_for_test(StorageSlot::KeyValue, &k_hot);
+
+        // Admit `k_hot` directly into `M` as `Absent` (2 misses -> Ghost hit), then `Put` it so
+        // it sits in `M` as `Live`.
+        assert_eq!(reader.get(StorageSlot::KeyValue, &k_hot).unwrap(), None);
+        assert_eq!(reader.get(StorageSlot::KeyValue, &k_hot).unwrap(), None);
+        assert_eq!(reader.stats().absent_entries, 1);
+
+        // Toggle `Put -> Delete` 5,000 times on `k_hot` in `M`.
+        for i in 0..5_000u32 {
+            writer
+                .apply_batch(
+                    &[StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k_hot.clone(),
+                        value: i.to_be_bytes().to_vec(),
+                    }],
+                    None,
+                )
+                .unwrap();
+            assert!(
+                reader.shard_absent_q_len_for_test(StorageSlot::KeyValue, &k_hot) <= 2,
+                "absent_q leaked after Put #{i}"
+            );
+            writer
+                .apply_batch(
+                    &[StorageWriteOp::Delete {
+                        slot: StorageSlot::KeyValue,
+                        key: k_hot.clone(),
+                    }],
+                    None,
+                )
+                .unwrap();
+            assert!(
+                reader.shard_absent_q_len_for_test(StorageSlot::KeyValue, &k_hot) <= 2,
+                "absent_q leaked after Delete #{i}"
+            );
+        }
+        assert_eq!(
+            reader.shard_absent_q_len_for_test(StorageSlot::KeyValue, &k_hot),
+            1
+        );
+        assert_eq!(reader.get(StorageSlot::KeyValue, &k_hot).unwrap(), None);
+        assert_eq!(reader.stats().negative_hits_total, 1);
+
+        // Put `k_hot` back to `Live` in `M`, then admit older absent keys into the EXACT SAME
+        // shard until the negative sub-budget is full.
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: k_hot.clone(),
+                    value: b"live_again".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        let mut same_shard_absents = Vec::new();
+        for pk in 10..10_000u64 {
+            let candidate = kv_key("absent.fill", 1, 1, pk);
+            if reader.shard_index_for_test(StorageSlot::KeyValue, &candidate) == target_shard {
+                // 2 misses -> Ghost hit -> admitted into `M` as `Absent`.
+                assert_eq!(reader.get(StorageSlot::KeyValue, &candidate).unwrap(), None);
+                assert_eq!(reader.get(StorageSlot::KeyValue, &candidate).unwrap(), None);
+                same_shard_absents.push(candidate);
+                if same_shard_absents.len() == 8 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard_absents.len(), 8);
+        let evictions_before = reader.stats().evictions_negative_cap;
+        assert!(evictions_before > 0);
+
+        // Deleting `k_hot` now must cleanly evict an older absent entry from the same shard via
+        // `enforce_negative_cap` (never tripping `skipped_protected` prematurely!) and keep
+        // `k_hot` cached as `Absent`.
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Delete {
+                    slot: StorageSlot::KeyValue,
+                    key: k_hot.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        let st_after = reader.stats();
+        assert!(
+            st_after.evictions_negative_cap > evictions_before,
+            "write_through_delete must evict older absent entries when negative budget is full"
+        );
+        assert!(st_after.resident_bytes <= st_after.capacity_bytes);
+        let neg_hits_before = st_after.negative_hits_total;
+        assert_eq!(reader.get(StorageSlot::KeyValue, &k_hot).unwrap(), None);
+        assert_eq!(reader.stats().negative_hits_total, neg_hits_before + 1);
+    }
+
+    #[test]
+    fn shard_budget_oversize_increments_bypass_oversize() {
+        // 128 KiB total cache -> ~1,984 B/shard, ~1,607 B main_budget_bytes.
+        // Keep `max_entry_bytes` at 64 KiB so a 4 KiB row passes `max_entry_bytes` but exceeds
+        // the per-shard budget in `admit_live`.
+        let cfg = L1CacheConfig::with_capacity_bytes(128 * 1024);
+        assert_eq!(cfg.max_entry_bytes, 64 * 1024);
+        let (writer, reader) =
+            CachedFinalizedBackend::new(MemBackend::new(), cfg).into_split_handles();
+
+        let k = kv_key("eosio.token", 1, 1, 77);
+        let val = vec![0x42; 4096];
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: k.clone(),
+                    value: val.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
+            Some(val.as_slice())
+        );
+        assert_eq!(reader.stats().bypass_oversize, 1);
+        assert_eq!(reader.stats().live_entries, 0);
+
+        let mut got_len = 0usize;
+        assert!(
+            reader
+                .get_with_bytes(StorageSlot::KeyValue, &k, &mut |b| got_len = b.len())
+                .unwrap()
+        );
+        assert_eq!(got_len, val.len());
+        assert_eq!(reader.stats().bypass_oversize, 2);
+        assert_eq!(reader.stats().live_entries, 0);
+    }
+
+    #[test]
+    fn out_of_order_read_scope_drop_removes_exact_frame() {
+        let fault = FaultBackend::new(MemBackend::new());
+        let cfg = L1CacheConfig::with_capacity_bytes(512 * 1024);
+        let (writer, reader) =
+            CachedFinalizedBackend::new(Arc::clone(&fault), cfg).into_split_handles();
+
+        let k = kv_key("eosio", 1, 1, 123);
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: k.clone(),
+                    value: b"gen1".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        // Warm L1 at gen1.
+        assert_eq!(
+            reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
+            Some(b"gen1".as_slice())
+        );
+
+        // Open `outer` at gen1, commit gen2, then open `inner` at gen2 on the same thread.
+        let outer = reader.begin_read_scope().unwrap();
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: k.clone(),
+                    value: b"gen2".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        let inner = reader.begin_read_scope().unwrap();
+
+        // Drop `outer` BEFORE `inner` (out-of-order drop). Only `outer`'s frame must be removed,
+        // leaving `inner`'s frame (`pinned_gen = Some(gen2)`) intact!
+        drop(outer);
+
+        let reads_before = fault.read_calls.load(Ordering::Relaxed);
+        let bypass_before = reader.stats().bypass_mvcc_stale;
+        assert_eq!(
+            reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
+            Some(b"gen2".as_slice())
+        );
+        assert_eq!(
+            fault.read_calls.load(Ordering::Relaxed),
+            reads_before,
+            "inner scope pinned at gen2 must still hit L1 after out-of-order outer drop"
+        );
+        assert_eq!(reader.stats().bypass_mvcc_stale, bypass_before);
+
+        drop(inner);
+        assert!(
+            READ_SCOPE_STACK.with(|cell| cell.borrow().is_empty()),
+            "thread-local read scope stack must be empty after both guards drop"
+        );
     }
 }
