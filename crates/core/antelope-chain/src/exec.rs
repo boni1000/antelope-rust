@@ -10566,6 +10566,444 @@ mod tests {
             assert_eq!(bounded.wasm_cache_evictions(), 7);
         }
     }
+
+    #[test]
+    fn apply_block_accepts_zlib_empty_context_free_data_and_rejects_truncated_checksum() {
+        use crate::authority::well_known_name;
+        use crate::prerecover::{PreRecoveredTx, PreRecoveryPool};
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType,
+            FinalityExtension, KeyWeight, PermissionLevel, SignedTransaction, TransactionHeader,
+            TransactionReceiptTrx, VarUint32,
+        };
+        use antelope_state::ReversibleLimits;
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, DynamicGlobalPropertyRow,
+            GlobalPropertyRow, KeyWeight as StateKeyWeight, PermissionRow, ProtocolStateRow,
+            ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow,
+        };
+
+        let prod_a = well_known_name("proda");
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+
+        let sk_a = PrivateKey::from_k1_bytes([0x11u8; 32]).unwrap();
+        let sk_alice = PrivateKey::from_k1_bytes([0x33u8; 32]).unwrap();
+
+        let fin_sks: Vec<BlsSecretKey> = (1u8..=3)
+            .map(|i| BlsSecretKey::from_seed(&[i.wrapping_mul(19); 32]).unwrap())
+            .collect();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: fin_sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| FinalizerAuthority {
+                    description: format!("fin-{i}"),
+                    weight: 1,
+                    public_key: sk.public_key(),
+                })
+                .collect(),
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256([0x77u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "zlib-cfd-unit".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+
+        let build_controller = || {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: ChainConfig {
+                    max_block_net_usage: 1_048_576,
+                    target_block_net_usage_pct: 1_000,
+                    max_transaction_net_usage: 524_288,
+                    base_per_transaction_net_usage: 12,
+                    net_usage_leeway: 500,
+                    context_free_discount_net_usage_num: 20,
+                    context_free_discount_net_usage_den: 100,
+                    max_block_cpu_usage: 200_000,
+                    target_block_cpu_usage_pct: 1_000,
+                    max_transaction_cpu_usage: 150_000,
+                    min_transaction_cpu_usage: 100,
+                    max_transaction_lifetime: 3_600,
+                    deferred_trx_expiration_window: 600,
+                    max_transaction_delay: 3_888_000,
+                    max_inline_action_size: 524_288,
+                    max_inline_action_depth: 6,
+                    max_authority_depth: 6,
+                    max_action_return_value_size: 256,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            let rl_cfg = ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            };
+            blk.put_resource_limits_config(&rl_cfg).unwrap();
+            let rls = ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            };
+            blk.put_resource_limits_state(&rls).unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+            for (acct, key_opt) in [
+                (EOSIO_ACCOUNT, None),
+                (well_known_name("eosio.prods"), None),
+                (prod_a, Some(sk_a.public_key())),
+                (alice, Some(sk_alice.public_key())),
+                (bob, None),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let state_pk = wire_pubkey_to_state(&pk);
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: state_pk,
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            let bs = gen_hs.to_bootstrap();
+            let mut w = FcWriter::new();
+            false.fc_encode(&mut w).unwrap();
+            true.fc_encode(&mut w).unwrap();
+            bs.block_id.fc_encode(&mut w).unwrap();
+            bs.header.fc_encode(&mut w).unwrap();
+            let feats: Vec<Checksum256> = bs.activated_protocol_features.into_iter().collect();
+            Some(feats).fc_encode(&mut w).unwrap();
+            bs.core.fc_encode(&mut w).unwrap();
+            Some(bs.active_finalizer_policy).fc_encode(&mut w).unwrap();
+            Some(bs.active_proposer_policy).fc_encode(&mut w).unwrap();
+            bs.latest_proposed_proposer_policy
+                .fc_encode(&mut w)
+                .unwrap();
+            bs.latest_pending_proposer_policy.fc_encode(&mut w).unwrap();
+            Vec::<(u32, Option<FinalizerPolicy>)>::new()
+                .fc_encode(&mut w)
+                .unwrap();
+            Option::<(u32, Option<FinalizerPolicy>)>::None
+                .fc_encode(&mut w)
+                .unwrap();
+            Option::<FinalizerPolicy>::None.fc_encode(&mut w).unwrap();
+            bs.finalizer_policy_generation.fc_encode(&mut w).unwrap();
+            bs.last_pending_finalizer_policy_digest
+                .fc_encode(&mut w)
+                .unwrap();
+            bs.last_pending_finalizer_policy_start_timestamp
+                .fc_encode(&mut w)
+                .unwrap();
+            true.fc_encode(&mut w).unwrap();
+            gen_valid.validation_tree.mask.fc_encode(&mut w).unwrap();
+            gen_valid.validation_tree.trees.fc_encode(&mut w).unwrap();
+            gen_valid.validation_mroots.fc_encode(&mut w).unwrap();
+            blk.put_slot(
+                antelope_state::StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                w.into_bytes(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+            SavannaChainController::from_chain_state(spec.clone(), state).unwrap()
+        };
+
+        let mut producer_ctrl = build_controller();
+        let mut peer_ctrl = build_controller();
+        let mut pre_peer_ctrl = build_controller();
+        let mut tamper_ctrl = build_controller();
+
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(sk_a.clone());
+
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: exp_sec,
+                ref_block_num: 100,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: bob,
+                name: well_known_name("ping"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: well_known_name("active"),
+                }],
+                data: b"zlib-empty-cfd".to_vec(),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        // Sign over the zero-CFD digest, compress with zlib, and set `packed_context_free_data`
+        // to the valid 8-byte zlib stream of 0 uncompressed bytes (`78da030000000001`).
+        let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = sk_alice.sign_digest(&digest).unwrap();
+        let mut zlib_empty_cfd_tx = PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::Zlib,
+        )
+        .unwrap();
+        let zlib_zero_bytes = hex::decode("78da030000000001").unwrap();
+        zlib_empty_cfd_tx.packed_context_free_data = zlib_zero_bytes.clone();
+
+        // Produce signed block #101 containing the zlib-empty-CFD tx (matching transaction_mroot & action_mroot).
+        let prod101 = producer_ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(101),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![zlib_empty_cfd_tx.clone()],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce block 101 with zlib empty cfd");
+        assert_eq!(prod101.included_trx_ids.len(), 1);
+        assert!(prod101.rejected_transactions.is_empty());
+
+        let signed_block = SignedBlock::from_fc_bytes(&prod101.raw_signed_block).unwrap();
+        assert_eq!(signed_block.transactions.len(), 1);
+        match &signed_block.transactions[0].trx {
+            TransactionReceiptTrx::Packed(p) => {
+                assert_eq!(p.compression, CompressionType::Zlib);
+                assert_eq!(p.packed_context_free_data, zlib_zero_bytes);
+            }
+            other => panic!("expected Packed transaction receipt, got {other:?}"),
+        }
+
+        // 1. Apply directly through SavannaChainController::apply_block.
+        let outcome = peer_ctrl
+            .apply_block(&prod101.raw_signed_block)
+            .expect("peer apply_block must accept zlib-empty-cfd transaction");
+        assert_eq!(outcome.block_id, prod101.detailed.outcome.block_id);
+        assert_eq!(outcome.action_mroot, prod101.detailed.outcome.action_mroot);
+
+        // 2. Also verify off-thread prerecover + apply_block_detailed_with_hints path.
+        let pre_tx = PreRecoveredTx::recover(chain_id, &spec, &zlib_empty_cfd_tx)
+            .expect("PreRecoveredTx::recover must accept zlib-empty-cfd");
+        assert!(pre_tx.context_free_data().is_empty());
+
+        let pre_block = PreRecoveryPool::new(1)
+            .pre_recover_block_raw(chain_id, &spec, &prod101.raw_signed_block)
+            .expect("pre_recover_block_raw");
+        assert_eq!(pre_block.recovered_count(), 1);
+        let pre_out = pre_peer_ctrl
+            .apply_block_detailed_with_hints(&prod101.raw_signed_block, None, Some(&pre_block))
+            .expect("apply_block_detailed_with_hints must accept zlib-empty-cfd");
+        assert_eq!(pre_out.outcome.block_id, prod101.detailed.outcome.block_id);
+        assert_eq!(
+            pre_out.outcome.action_mroot,
+            prod101.detailed.outcome.action_mroot
+        );
+        assert_eq!(pre_out.strong_digest, prod101.detailed.strong_digest);
+        assert_eq!(pre_out.validation_mroot, prod101.detailed.validation_mroot);
+
+        // 3. Tamper/truncate the zlib Adler-32 checksum (78da0300000000), recompute valid
+        //    transaction_mroot and re-sign header so block validation fails specifically on CFD unpack.
+        let mut tampered_block = signed_block;
+        let tampered_packed = match &mut tampered_block.transactions[0].trx {
+            TransactionReceiptTrx::Packed(p) => {
+                p.packed_context_free_data = hex::decode("78da0300000000").unwrap();
+                (**p).clone()
+            }
+            other => panic!("expected Packed transaction receipt, got {other:?}"),
+        };
+        assert!(
+            PreRecoveredTx::recover(chain_id, &spec, &tampered_packed).is_err(),
+            "PreRecoveredTx::recover must reject truncated zlib checksum"
+        );
+        tampered_block.signed_header.header.transaction_mroot =
+            compute_savanna_transaction_mroot(&tampered_block.transactions, 101).unwrap();
+        let tampered_id = tampered_block.signed_header.header.block_id().unwrap();
+        tampered_block.signed_header.producer_signature = sk_a.sign_digest(&tampered_id).unwrap();
+        let tampered_raw = tampered_block.to_fc_bytes().unwrap();
+
+        let err = tamper_ctrl.apply_block(&tampered_raw).expect_err(
+            "truncated zlib checksum in packed_context_free_data must fail block validation",
+        );
+        assert!(
+            matches!(
+                &err,
+                ChainError::ValidationFailed { reason, .. }
+                    if reason.contains("packed_context_free_data")
+            ),
+            "expected ValidationFailed on packed_context_free_data, got {err:?}"
+        );
+    }
 }
 
 #[cfg(test)]
