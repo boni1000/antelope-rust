@@ -1408,12 +1408,7 @@ async fn resolve_snapshot_input(
             "downloading remote snapshot requires an explicit staging directory (pass --temp-dir / --snapshot-temp-dir, --mdbx-path, or --redb-path)"
         )
     })?;
-    fs::create_dir_all(staging_dir).with_context(|| {
-        format!(
-            "failed creating shadow download staging dir {}",
-            staging_dir.display()
-        )
-    })?;
+    crate::snapshot_staging::prepare(staging_dir)?;
     sweep_stale_shadow_downloads(staging_dir);
 
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -4215,6 +4210,19 @@ mod tests {
         let unrelated = staging_dir.join("keep-operator.txt");
         fs::write(&stale, b"stale").unwrap();
         fs::write(&unrelated, b"keep").unwrap();
+
+        #[cfg(unix)]
+        crate::snapshot_staging::assert_rejected_before_sweep(
+            &stale,
+            resolve_snapshot_input(
+                &url,
+                Some(expected_sha),
+                true,
+                Duration::from_secs(5),
+                Some(&staging_dir),
+            ),
+        )
+        .await;
 
         let (path, guard) = resolve_snapshot_input(
             &url,

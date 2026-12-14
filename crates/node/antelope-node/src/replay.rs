@@ -352,12 +352,7 @@ fn create_replay_staging_file(
     prefix: &str,
     suffix: &str,
 ) -> Result<tempfile::NamedTempFile> {
-    fs::create_dir_all(staging_dir).with_context(|| {
-        format!(
-            "failed creating replay staging directory {}",
-            staging_dir.display()
-        )
-    })?;
+    crate::snapshot_staging::prepare(staging_dir)?;
     sweep_stale_replay_staging_files(staging_dir, prefix);
     tempfile::Builder::new()
         .prefix(prefix)
@@ -779,6 +774,14 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
         )
     })?;
 
+    let suffix = if lower.ends_with(".zst") {
+        ".bin.zst"
+    } else if lower.ends_with(".gz") {
+        ".bin.gz"
+    } else {
+        ".bin"
+    };
+    let mut tmp = create_replay_staging_file(&staging_dir, REPLAY_SNAP_DOWNLOAD_PREFIX, suffix)?;
     let allow_insecure = cfg.allow_insecure_http;
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
@@ -807,14 +810,6 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
         bail!("GET {url} returned HTTP {status}");
     }
 
-    let suffix = if lower.ends_with(".zst") {
-        ".bin.zst"
-    } else if lower.ends_with(".gz") {
-        ".bin.gz"
-    } else {
-        ".bin"
-    };
-    let mut tmp = create_replay_staging_file(&staging_dir, REPLAY_SNAP_DOWNLOAD_PREFIX, suffix)?;
     let mut hasher = Sha256::new();
     {
         let mut writer = BufWriter::new(tmp.as_file_mut());
@@ -1982,6 +1977,12 @@ mod tests {
         let mut cfg_ok = minimal_replay_cfg(url);
         cfg_ok.snapshot_sha256 = Some(expected_sha);
         cfg_ok.temp_dir = Some(root.path().to_path_buf());
+        #[cfg(unix)]
+        crate::snapshot_staging::assert_rejected_before_sweep(
+            &stale_dl,
+            resolve_snapshot_path(&cfg_ok),
+        )
+        .await;
         let (dl_path, dl_guard) = resolve_snapshot_path(&cfg_ok)
             .await
             .expect("download into explicit temp_dir must succeed");

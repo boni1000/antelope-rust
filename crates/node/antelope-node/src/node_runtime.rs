@@ -5358,12 +5358,7 @@ async fn resolve_runtime_snapshot(
             "downloading remote snapshot requires an explicit staging directory (configure [node].snapshot_temp_dir or data_dir)"
         )
     })?;
-    fs::create_dir_all(staging_dir).with_context(|| {
-        format!(
-            "failed creating snapshot download staging dir {}",
-            staging_dir.display()
-        )
-    })?;
+    crate::snapshot_staging::prepare(staging_dir)?;
     sweep_stale_runtime_snapshot_downloads(staging_dir);
 
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -29306,6 +29301,19 @@ mod durability_cadence_tests {
         let unrelated = staging_dir.join("operator-keep.txt");
         fs::write(&stale, b"stale").unwrap();
         fs::write(&unrelated, b"keep").unwrap();
+
+        #[cfg(unix)]
+        crate::snapshot_staging::assert_rejected_before_sweep(
+            &stale,
+            resolve_runtime_snapshot(
+                &url,
+                Some(expected_sha),
+                true,
+                Duration::from_secs(5),
+                Some(&staging_dir),
+            ),
+        )
+        .await;
 
         let (path, guard) = resolve_runtime_snapshot(
             &url,
