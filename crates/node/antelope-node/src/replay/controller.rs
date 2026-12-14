@@ -9,7 +9,7 @@ use antelope_chain::{
 use antelope_primitives::{Checksum256, FcDecode, SignedBlock};
 use antelope_state::{BlockWriteSet, ChainState, FinalizedBackend};
 use antelope_wasm_frontend::WasmConfig;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::{BlockShipDeltas, ReplayConfig, ReplayMetrics, accumulate_block_tx_exec_us};
 
@@ -22,13 +22,12 @@ struct Legacy<B: FinalizedBackend> {
 enum Phase<B: FinalizedBackend> {
     Legacy(Box<Legacy<B>>),
     Savanna(Box<SavannaChainController<B>>),
-    // Handoff consumes the database. On failure the replay must exit, not retry a block.
-    Handoff,
 }
 
 pub(super) struct ReplayController<'a, B: FinalizedBackend> {
     pub(super) cfg: &'a ReplayConfig,
-    phase: Phase<B>,
+    // Handoff consumes the database. A failed transition must not be retried.
+    phase: Option<Phase<B>>,
     need_deltas: bool,
 }
 
@@ -66,7 +65,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         };
         Ok(Self {
             cfg,
-            phase,
+            phase: Some(phase),
             need_deltas,
         })
     }
@@ -81,16 +80,21 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         Phase::Savanna(Box::new(ctrl))
     }
 
-    pub(super) fn state(&self) -> &ChainState<B> {
-        match &self.phase {
-            Phase::Legacy(legacy) => &legacy.state,
-            Phase::Savanna(ctrl) => ctrl.state(),
-            Phase::Handoff => unreachable!("replay exits on handoff failure"),
-        }
+    fn phase(&self) -> Result<&Phase<B>> {
+        self.phase
+            .as_ref()
+            .context("replay stopped during Savanna handoff")
     }
 
-    pub(super) fn head(&self) -> HeadState {
-        match &self.phase {
+    pub(super) fn state(&self) -> Result<&ChainState<B>> {
+        Ok(match self.phase()? {
+            Phase::Legacy(legacy) => &legacy.state,
+            Phase::Savanna(ctrl) => ctrl.state(),
+        })
+    }
+
+    pub(super) fn head(&self) -> Result<HeadState> {
+        Ok(match self.phase()? {
             Phase::Legacy(legacy) => HeadState {
                 block_num: legacy.head.header().block_num(),
                 block_id: legacy.head.block_id(),
@@ -98,12 +102,11 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 last_irreversible_block_num: legacy.head.last_irreversible_block_num(),
             },
             Phase::Savanna(ctrl) => ctrl.head(),
-            Phase::Handoff => unreachable!("replay exits on handoff failure"),
-        }
+        })
     }
 
     pub(super) fn handshake_lib(&self) -> Result<(u32, Checksum256)> {
-        match &self.phase {
+        match self.phase()? {
             Phase::Legacy(legacy) => {
                 // The trusted snapshot root can be ahead of the votes at that height.
                 // Advertise the actual finalized root, without rewriting those votes.
@@ -126,17 +129,16 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 };
                 Ok((lib, id))
             }
-            Phase::Handoff => unreachable!("replay exits on handoff failure"),
         }
     }
 
     pub(super) fn validate_export_head(&self) -> Result<()> {
         // Both controllers stage block_state alongside the matching execution rows.
         // Never overwrite the durable LIB with a reversible head just to export it.
-        let bs = self.state().get_block_state()?.context(
+        let bs = self.state()?.get_block_state()?.context(
             "cannot export a snapshot during the DPoS transition; replay through the first proper Savanna block",
         )?;
-        let head = self.head();
+        let head = self.head()?;
         let id = bs
             .savanna
             .as_ref()
@@ -150,15 +152,20 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         Ok(())
     }
 
-    pub(super) fn apply(&mut self, raw: &[u8], metrics: &mut ReplayMetrics) -> Result<()> {
-        let parent = self.head().block_num;
+    pub(super) fn apply(&mut self, raw: &[u8], metrics: &mut ReplayMetrics) -> Result<HeadState> {
+        let parent = self.head()?.block_num;
         self.apply_inner(raw, metrics)
-            .with_context(|| format!("consensus validation failed after head block #{parent}"))
+            .with_context(|| format!("consensus validation failed after head block #{parent}"))?;
+        self.head()
     }
 
     fn apply_inner(&mut self, raw: &[u8], metrics: &mut ReplayMetrics) -> Result<()> {
         let block = SignedBlock::from_fc_bytes_exact(raw, "replay block")?;
-        match &mut self.phase {
+        match self
+            .phase
+            .as_mut()
+            .context("replay stopped during Savanna handoff")?
+        {
             Phase::Legacy(legacy) => {
                 let (next, traces, deltas) = legacy.head.apply_block_with_history(
                     &mut legacy.state,
@@ -192,9 +199,8 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     return Ok(());
                 }
                 let handoff = next.into_savanna()?;
-                let Phase::Legacy(legacy) = std::mem::replace(&mut self.phase, Phase::Handoff)
-                else {
-                    unreachable!("only legacy replay reaches the handoff")
+                let Some(Phase::Legacy(legacy)) = self.phase.take() else {
+                    bail!("Savanna handoff requires a legacy replay state");
                 };
                 let Legacy { mut state, .. } = *legacy;
                 state.set_capture_last_write_set(false);
@@ -203,7 +209,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     handoff,
                     self.cfg.engine,
                 )?;
-                self.phase = Self::savanna(ctrl, self.cfg, self.need_deltas);
+                self.phase = Some(Self::savanna(ctrl, self.cfg, self.need_deltas));
             }
             Phase::Savanna(ctrl) => {
                 ensure!(
@@ -223,7 +229,6 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 );
                 metrics.qcs_verified += u64::from(out.qc_verified);
             }
-            Phase::Handoff => unreachable!("replay exits on handoff failure"),
         }
         Ok(())
     }

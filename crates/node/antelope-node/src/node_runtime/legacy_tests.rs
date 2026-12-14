@@ -247,6 +247,78 @@ fn transition_fixture(
     Ok((cfg, blocks))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_snapshot_replay_p2p_and_rpc_agree_across_reordered_batches() -> Result<()> {
+    use crate::replay::{ReplayConfig, ReplaySource, run_replay};
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = transition_fixture(tmp.path(), ReplayBackendKind::Mem)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut replay = ReplayConfig {
+        chain_id: cfg.chain_id,
+        spec: cfg.spec.clone(),
+        allow_chain_id_override: false,
+        snapshot: cfg.snapshot.clone().unwrap(),
+        snapshot_sha256: None,
+        allow_insecure_http: true,
+        backend: ReplayBackendKind::Mem,
+        redb_path: None,
+        mdbx_path: None,
+        temp_dir: Some(tmp.path().join("scratch")),
+        snapshot_sort_memory_mb: None,
+        engine: ExecutionTier::Wasmi,
+        source: Some(ReplaySource::P2pPeer(listener.local_addr()?.to_string())),
+        max_blocks: None,
+        end_block: Some(19),
+        export_snapshot: Some(tmp.path().join("p2p.bin")),
+        compare_snapshot: None,
+        strict_code_meta: false,
+        deltas_out: None,
+        verify_ship_deltas: None,
+        json_report: None,
+        timeout: Duration::from_secs(10),
+        max_frame_bytes: 1024 * 1024,
+        sync_batch_size: 2,
+        max_rpc_response_bytes: None,
+        contracts_console: false,
+    };
+    let serve = async {
+        let (mut peer, handshake) = accept_fake_peer(&listener, cfg.chain_id, 4).await;
+        // DPoS votes at the snapshot lag the database root. Advertise the trusted
+        // root, not the earlier vote or a zero hash.
+        assert_eq!(handshake.fork_db_root_num, 15);
+        assert_eq!(handshake.fork_db_root_id, blocks[14].block_id()?);
+        for start in [16, 18] {
+            assert_eq!(expect_sync_request(&mut peer).await, (start, start + 1));
+            for height in [start + 1, start] {
+                send_block(&mut peer, &blocks[height as usize - 1].to_fc_bytes()?).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (p2p, ()) = tokio::try_join!(run_replay(replay.clone()), serve)?;
+    assert_eq!(p2p.head_block_id, blocks[18].block_id()?.to_string());
+    assert_eq!(p2p.blocks_replayed, 4);
+
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let node = NodeRuntime::start(cfg).await?;
+    for block in &blocks[15..19] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    replay.source = Some(ReplaySource::Rpc(format!(
+        "http://{}",
+        node.http_local_addr().unwrap()
+    )));
+    replay.compare_snapshot = replay.export_snapshot.take();
+    let rpc = run_replay(replay).await;
+    node.shutdown();
+    node.wait_stopped().await?;
+    let rpc = rpc?;
+    assert_eq!(rpc.head_block_id, p2p.head_block_id);
+    assert_eq!(rpc.lib_final, p2p.lib_final);
+    Ok(())
+}
+
 async fn reject_successor(node: &NodeRuntimeHandle, block: &SignedBlock) -> Result<()> {
     let head = node.head_state().await?;
     assert_eq!(block.signed_header.header.previous, head.block_id);

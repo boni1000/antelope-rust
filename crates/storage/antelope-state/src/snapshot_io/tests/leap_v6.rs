@@ -39,7 +39,6 @@ fn image(name: &str, rows: u64, tables: &[u8]) -> Vec<u8> {
             let wasm = raw.len() - 11 * 4;
             raw[wasm..wasm + 4].copy_from_slice(&1234u32.to_le_bytes());
             raw.splice(wasm..wasm, [0xde; 12]);
-            raw.extend_from_slice(b"fork");
         }
         section(&mut out, name, 1, &raw);
     }
@@ -83,6 +82,8 @@ fn table(code: u64, count: u32) -> BinWriter {
 
 #[test]
 fn mainnet_checkpoint_and_all_six_groups_survive_spill_restart_and_v8_export() {
+    let key_bytes = std::array::from_fn(|i| (i + 1) as u8);
+    let quad_bytes = 0x3fff_1122_3344_5566_7788_99aa_bbcc_ddeeu128.to_le_bytes();
     let mut w = table(9, 1);
     w.write_u8(1);
     w.write_u64(42);
@@ -99,9 +100,9 @@ fn mainnet_checkpoint_and_all_six_groups_survive_spill_restart_and_v8_export() {
     for secondary in [
         &17u64.to_le_bytes()[..],
         &19u128.to_le_bytes(),
-        &[0x27; 32],
+        &key_bytes,
         &(-0.0f64).to_le_bytes(),
-        &[0x31; 16],
+        &quad_bytes,
     ] {
         w.write_u8(1);
         w.write_u64(42);
@@ -161,7 +162,7 @@ fn mainnet_checkpoint_and_all_six_groups_survive_spill_restart_and_v8_export() {
         state.idx128_find_secondary(1, 2, 3, 19).unwrap(),
         Some((42, 19))
     );
-    let key = Key256::from_le_bytes([0x27; 32]);
+    let key = Key256::from_le_bytes(key_bytes);
     assert_eq!(
         state.idx256_find_secondary(1, 2, 3, key).unwrap(),
         Some((42, key))
@@ -175,7 +176,7 @@ fn mainnet_checkpoint_and_all_six_groups_survive_spill_restart_and_v8_export() {
             .0,
         42
     );
-    let quad = Float128Key::from_bytes([0x31; 16]).unwrap();
+    let quad = Float128Key::from_bytes(quad_bytes).unwrap();
     assert_eq!(
         state.idx_long_double_find_secondary(1, 2, 3, quad).unwrap(),
         Some((42, quad))
@@ -191,7 +192,7 @@ fn mainnet_checkpoint_and_all_six_groups_survive_spill_restart_and_v8_export() {
             sum.standard_sections_loaded,
             sum.trailing_extensions_preserved
         ),
-        (8, 25, 1)
+        (8, 25, 0)
     );
     for slot in StorageSlot::ALL {
         let entries = |backend: &dyn FinalizedBackend| {
@@ -215,6 +216,110 @@ fn mainnet_checkpoint_and_all_six_groups_survive_spill_restart_and_v8_export() {
     }
 }
 
+fn assert_incomplete<B: FinalizedBackend>(state: &ChainState<B>) {
+    assert!(state.has_incomplete_snapshot_load().unwrap());
+    assert!(state.get_finalized_checkpoint().is_err());
+    assert!(
+        state
+            .backend
+            .get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn reject(raw: &[u8], reason: &str) {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let err = state.load_from_v8_snapshot(raw).unwrap_err();
+    assert!(err.to_string().contains(reason), "expected {reason}: {err}");
+    assert_incomplete(&state);
+}
+
+#[test]
+fn cross_run_duplicate_rejects_mdbx_import_even_after_reopen() {
+    let mut w = table(1, 3);
+    w.write_u8(3);
+    for (pk, val) in [(1, b'a'), (2, b'b'), (1, b'c')] {
+        w.write_u64(pk);
+        w.write_u64(7);
+        // Each row alone exceeds a 16 KiB sort run. The two writes to pk=1
+        // can only meet in the merge, not in the in-memory deduplication pass.
+        w.write_bytes(&[val; 20 * 1024]);
+    }
+    w.write_raw(&[0; 5]);
+    let raw = image("contract_tables", 10, w.as_slice());
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db");
+    let err = MdbxBackend::bulk_import_v8_snapshot_into_dir(
+        &db,
+        MdbxOptions::default(),
+        SnapshotInput::Bytes(&raw),
+        SnapshotLoadOptions {
+            sort_memory_bytes: 32 * 1024,
+            temp_dir: Some(tmp.path().join("sort")),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("duplicate storage keys"), "{err}");
+    let reopened =
+        ChainState::open_mdbx(&db, DurabilityMode::Durable, ReversibleLimits::default()).unwrap();
+    assert_incomplete(&reopened);
+}
+
+#[test]
+fn every_mandatory_section_and_exact_singleton_boundary_is_required() {
+    let raw = image("contract_tables", 0, &[]);
+    let (mut reader, _, _) = open_snapshot_stream(SnapshotInput::Bytes(&raw)).unwrap();
+    read_u32_io(&mut reader, "magic").unwrap();
+    read_u32_io(&mut reader, "version").unwrap();
+    read_next_section(&mut reader)
+        .unwrap()
+        .unwrap()
+        .2
+        .read_all_bounded(4)
+        .unwrap();
+    let mut start = reader.bytes_consumed as usize;
+    while let Some((name, rows, mut sec)) = read_next_section(&mut reader).unwrap() {
+        let mut payload = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS).unwrap();
+        let end = sec.stream_offset() as usize;
+        let mut broken = raw[..start].to_vec();
+        broken.extend_from_slice(&raw[end..]);
+        reject(&broken, &format!("missing Leap v6 section '{name}'"));
+        if rows == 1 {
+            for extra in [true, false] {
+                if extra {
+                    payload.push(0xab);
+                } else {
+                    payload.truncate(payload.len() - 2);
+                }
+                broken.truncate(start);
+                section(&mut broken, &name, rows, &payload);
+                broken.extend_from_slice(&raw[end..]);
+                reject(
+                    &broken,
+                    &format!(
+                        "{} {name}",
+                        if extra { "trailing bytes in" } else { "decode" }
+                    ),
+                );
+            }
+        }
+        start = end;
+    }
+}
+
+#[test]
+fn spring_v8_cannot_smuggle_a_grouped_contract_section() {
+    let mut out = Vec::new();
+    minimal_state_with_singletons()
+        .export_to_v8_snapshot_writer(&mut out)
+        .unwrap();
+    out.truncate(out.len() - 8);
+    section(&mut out, "contract_tables", 0, &[]);
+    out.extend_from_slice(&u64::MAX.to_le_bytes());
+    reject(&out, "unexpected Leap contract_tables");
+}
+
 #[test]
 fn incomplete_mixed_and_malformed_tables_never_publish_a_checkpoint() {
     let mut empty = table(1, 0);
@@ -224,11 +329,68 @@ fn incomplete_mixed_and_malformed_tables_never_publish_a_checkpoint() {
     overflow.write_raw(&[0x80, 0x80, 0x80, 0x80, 0x10, 0, 0, 0, 0, 0]);
     let mut short = table(1, 1);
     short.write_raw(&[0; 6]);
+    let mut excess = table(1, 1);
+    excess.write_u8(2);
+    let mut overlong = table(1, 0);
+    overlong.write_raw(&[0x80, 0, 0, 0, 0, 0, 0]);
+    let mut oversized = table(1, 1);
+    oversized.write_u8(1);
+    oversized.write_u64(42);
+    oversized.write_u64(8);
+    oversized.write_varuint32(MAX_SIZE_OF_BYTE_ARRAYS as u32 + 1);
+    let mut conflicting = table(1, 2);
+    conflicting.write_raw(&[0, 2]);
+    for secondary in [9, 10] {
+        conflicting.write_u64(42);
+        conflicting.write_u64(7);
+        conflicting.write_u64(secondary);
+    }
+    conflicting.write_raw(&[0; 4]);
+    for (group, nan) in [
+        (4, &f64::NAN.to_le_bytes()[..]),
+        (
+            5,
+            &0x7fff_8000_0000_0000_0000_0000_0000_0000u128.to_le_bytes()[..],
+        ),
+    ] {
+        let mut w = table(1, 1);
+        w.write_raw(&[0; 5][..group]);
+        w.write_u8(1);
+        w.write_u64(42);
+        w.write_u64(7);
+        w.write_raw(nan);
+        w.write_raw(&[0; 5][group..]);
+        reject(&image("contract_tables", 8, w.as_slice()), "NaN");
+    }
     for (name, rows, data, reason) in [
         (SEC_INDEX64, 0, &[][..], "split table"),
         ("not_contract_tables", 0, &[], "missing Leap"),
         ("contract_tables", 8, zero, "row_count"),
         ("contract_tables", 8, short.as_slice(), "table count"),
+        (
+            "contract_tables",
+            8,
+            excess.as_slice(),
+            "group exceeds table count",
+        ),
+        (
+            "contract_tables",
+            7,
+            overlong.as_slice(),
+            "noncanonical varuint32",
+        ),
+        (
+            "contract_tables",
+            8,
+            oversized.as_slice(),
+            "exceeds MAX_SIZE_OF_BYTE_ARRAYS",
+        ),
+        (
+            "contract_tables",
+            9,
+            conflicting.as_slice(),
+            "duplicate storage keys",
+        ),
         (
             "contract_tables",
             7,
@@ -238,19 +400,14 @@ fn incomplete_mixed_and_malformed_tables_never_publish_a_checkpoint() {
         ("contract_tables", 14, &[zero, zero].concat(), "duplicate"),
         ("contract_tables", 7, &zero[..41], "contract_tables"),
     ] {
-        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
-        let err = state
-            .load_from_v8_snapshot(image(name, rows, data).as_slice())
-            .unwrap_err();
-        assert!(err.to_string().contains(reason), "expected {reason}: {err}");
-        assert!(state.get_finalized_checkpoint().is_err());
-        assert!(
-            state
-                .backend
-                .get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)
-                .unwrap()
-                .is_none()
-        );
-        assert!(state.has_incomplete_snapshot_load().unwrap());
+        reject(&image(name, rows, data), reason);
     }
+}
+
+#[test]
+fn seekable_kv_reader_does_not_wrap_a_length_past_u32() {
+    let mut max = &[0xff, 0xff, 0xff, 0xff, 0x0f][..];
+    assert_eq!(read_varuint32_from_read(&mut max).unwrap(), (u32::MAX, 5));
+    let mut too_large = &[0x80, 0x80, 0x80, 0x80, 0x10][..];
+    assert!(read_varuint32_from_read(&mut too_large).is_err());
 }

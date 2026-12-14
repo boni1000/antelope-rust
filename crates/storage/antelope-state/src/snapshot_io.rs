@@ -347,7 +347,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     .map_err(|e| StateError::Snapshot(format!("decode {SEC_BLOCK_STATE}: {e}")))?;
                     head_block_num = bs.block_num();
-                    let trailing = &raw[encoded_len..];
+                    let trailing = singleton_tail(&raw, encoded_len, leap, SEC_BLOCK_STATE)?;
                     bulk.append_sorted(
                         StorageSlot::BlockState,
                         &SINGLETON_KEY,
@@ -389,7 +389,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         GlobalPropertyRow::decode(&mut r).map(|_| raw.len() - r.remaining())
                     }
                     .map_err(|e| StateError::Snapshot(format!("decode {SEC_GLOBAL_PROP}: {e}")))?;
-                    let trailing = &raw[encoded_len..];
+                    let trailing = singleton_tail(&raw, encoded_len, leap, SEC_GLOBAL_PROP)?;
                     bulk.append_sorted(
                         StorageSlot::GlobalProperty,
                         &SINGLETON_KEY,
@@ -418,7 +418,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         StateError::Snapshot(format!("decode {SEC_PROTOCOL_STATE}: {e}"))
                     })?;
                     let encoded_len = raw.len() - r.remaining();
-                    let trailing = &raw[encoded_len..];
+                    let trailing = singleton_tail(&raw, encoded_len, leap, SEC_PROTOCOL_STATE)?;
                     bulk.append_sorted(
                         StorageSlot::ProtocolState,
                         &SINGLETON_KEY,
@@ -447,7 +447,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         StateError::Snapshot(format!("decode {SEC_DYN_GLOBAL_PROP}: {e}"))
                     })?;
                     let encoded_len = raw.len() - r.remaining();
-                    let trailing = &raw[encoded_len..];
+                    let trailing = singleton_tail(&raw, encoded_len, leap, SEC_DYN_GLOBAL_PROP)?;
                     bulk.append_sorted(
                         StorageSlot::DynamicGlobalProperty,
                         &SINGLETON_KEY,
@@ -476,7 +476,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                         StateError::Snapshot(format!("decode {SEC_RESOURCE_LIMITS_STATE}: {e}"))
                     })?;
                     let encoded_len = raw.len() - r.remaining();
-                    let trailing = &raw[encoded_len..];
+                    let trailing =
+                        singleton_tail(&raw, encoded_len, leap, SEC_RESOURCE_LIMITS_STATE)?;
                     bulk.append_sorted(
                         StorageSlot::ResourceLimitsState,
                         &SINGLETON_KEY,
@@ -505,7 +506,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                         StateError::Snapshot(format!("decode {SEC_RESOURCE_LIMITS_CONFIG}: {e}"))
                     })?;
                     let encoded_len = raw.len() - r.remaining();
-                    let trailing = &raw[encoded_len..];
+                    let trailing =
+                        singleton_tail(&raw, encoded_len, leap, SEC_RESOURCE_LIMITS_CONFIG)?;
                     bulk.append_sorted(
                         StorageSlot::ResourceLimitsConfig,
                         &SINGLETON_KEY,
@@ -2308,6 +2310,23 @@ fn hash_file_sha256(path: &Path) -> Result<[u8; 32], StateError> {
     Ok(hasher.finalize().into())
 }
 
+// Spring v8 preserves fork extensions. Leap v6 has a fixed schema; accepting
+// unexplained bytes could turn a shifted configuration into a valid checkpoint.
+fn singleton_tail<'a>(
+    raw: &'a [u8],
+    encoded_len: usize,
+    leap: bool,
+    name: &str,
+) -> Result<&'a [u8], StateError> {
+    let tail = &raw[encoded_len..];
+    if leap && !tail.is_empty() {
+        return Err(StateError::Snapshot(format!(
+            "unexpected trailing bytes in {name} (Leap v6)"
+        )));
+    }
+    Ok(tail)
+}
+
 fn trail_meta_key(section_name: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(META_TRAIL_PREFIX.len() + section_name.len());
     k.extend_from_slice(META_TRAIL_PREFIX);
@@ -2590,21 +2609,35 @@ fn try_load_kv_seekable_bin(
 }
 
 fn read_varuint32_from_read<R: Read>(r: &mut R) -> Result<(u32, usize), StateError> {
-    let mut val = 0u32;
-    let mut shift = 0u32;
-    let mut b = [0u8; 1];
-    for count in 1..=5 {
+    decode_varuint32("seekable kv row", || {
+        let mut b = [0u8; 1];
         r.read_exact(&mut b)
             .map_err(|e| StateError::Snapshot(format!("read seekable varuint32: {e}")))?;
-        val |= u32::from(b[0] & 0x7f) << shift;
-        if (b[0] & 0x80) == 0 {
+        Ok(b[0])
+    })
+}
+
+#[inline]
+fn decode_varuint32(
+    ctx: &'static str,
+    mut read_byte: impl FnMut() -> Result<u8, StateError>,
+) -> Result<(u32, usize), StateError> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    for count in 1..=5 {
+        let b = read_byte()?;
+        if shift == 28 && b > 0x0f {
+            break;
+        }
+        val |= u32::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
             return Ok((val, count));
         }
         shift += 7;
     }
-    Err(StateError::Snapshot(
-        "malformed varuint32 in seekable kv row".to_owned(),
-    ))
+    Err(StateError::Snapshot(format!(
+        "malformed varuint32 in {ctx}"
+    )))
 }
 
 const fn varuint32_len(mut v: u32) -> u64 {
@@ -3358,22 +3391,7 @@ impl BoundedSectionReader<'_, '_> {
 
     #[inline]
     fn read_varuint32(&mut self, ctx: &'static str) -> Result<u32, StateError> {
-        let mut val = 0u32;
-        let mut shift = 0u32;
-        for _ in 0..5 {
-            let b = self.read_u8(ctx)?;
-            if shift == 28 && b > 0x0f {
-                break;
-            }
-            val |= u32::from(b & 0x7f) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(val);
-            }
-            shift += 7;
-        }
-        Err(StateError::Snapshot(format!(
-            "malformed varuint32 in {ctx}"
-        )))
+        decode_varuint32(ctx, || self.read_u8(ctx)).map(|(val, _)| val)
     }
 
     /// Reads a varuint32-prefixed byte array and appends ONLY the raw bytes (without the length
