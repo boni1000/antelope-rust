@@ -1059,7 +1059,12 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "PATH")]
     pub deltas_out: Option<PathBuf>,
 
-    /// Optional output path to stream per-transaction read/write/scan access logs (NDJSON).
+    /// Optional output path to stream per-transaction contract-table read/write/scan access logs
+    /// (NDJSON, refusing to overwrite existing files or collide with replay inputs/state dirs).
+    /// Logs contract table accesses only (omits native account/permission/code/ABI/RAM/deferred/
+    /// resource state; suitable for workload/parallelism analysis, not a complete conflict graph
+    /// for parallel execution). Secondary-index accesses are logged under the secondary index's
+    /// `table` name with the row's primary key (`pk`).
     #[arg(long, value_name = "PATH")]
     pub tx_access_log: Option<PathBuf>,
 

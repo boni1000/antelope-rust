@@ -1,9 +1,21 @@
 //! Opt-in per-transaction read/write/scan access logging (`--tx-access-log`).
 //!
-//! Captures every primary KV and secondary-index database read, write, table scan, and
-//! executed contract receiver per transaction so offline workload and conflict-graph tools
-//! can analyze block parallelism without altering consensus execution or adding overhead
-//! when disabled.
+//! Captures every primary KV and secondary-index **contract table** read, write, table scan,
+//! and executed contract receiver per transaction without altering consensus execution or
+//! adding overhead when disabled.
+//!
+//! # Scope & Limitations
+//!
+//! - **Contract table accesses only:** This log intentionally omits native chainbase state
+//!   outside contract multi-index tables — including account, permission, code, and ABI rows
+//!   mutated by native `eosio` actions, permission reads during authorization checks, RAM
+//!   usage updates for non-billed payers, deferred-transaction rows, and block-wide elastic
+//!   resource usage. It is suitable for workload and parallelism analysis, **not** a complete
+//!   conflict graph for driving parallel execution.
+//! - **Secondary-index representation:** Secondary-index reads, writes, and scans (`idx64`,
+//!   `idx128`, `idx256`, `idx_double`, `idx_long_double`) are logged under the secondary
+//!   index's own `table` name paired with the row's primary key (`pk`), allowing downstream
+//!   tools to join secondary-index accesses to primary table rows.
 
 use std::collections::BTreeSet;
 

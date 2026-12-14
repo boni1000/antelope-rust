@@ -95,13 +95,14 @@ fn replay_cli_validates_legacy_snapshot_exports_and_hands_off_to_savanna() -> Re
     db.export_to_v8_snapshot_file(&initial)?;
 
     let blocks = root.join("blocks.bin");
+    let scratch = root.join("scratch");
     let replay = |snapshot: &Path| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_antelope-node"));
         cmd.arg("replay")
             .arg("--spec")
             .arg(&spec_path)
             .arg("--temp-dir")
-            .arg(root)
+            .arg(&scratch)
             .arg("--snapshot")
             .arg(snapshot)
             .arg("--blocks-file")
@@ -189,6 +190,14 @@ fn replay_cli_validates_legacy_snapshot_exports_and_hands_off_to_savanna() -> Re
     assert_eq!(history[31].block_id, report.head_block_id);
     assert!(history.iter().all(|block| block.ship_bytes_hex.is_some()));
     assert!(history.iter().any(|block| !block.deltas.is_empty()));
+    // Re-running with the same existing `--tx-access-log` path must fail closed without truncating it.
+    let overwrite_rejected = replay(&initial)
+        .arg("--tx-access-log")
+        .arg(&access_log)
+        .output()?;
+    assert!(!overwrite_rejected.status.success());
+    assert!(String::from_utf8_lossy(&overwrite_rejected.stderr).contains("refusing to overwrite"));
+    assert_eq!(fs::read_to_string(&access_log)?, legacy_access_text);
     // A v6 start must reproduce both the v8 state and each SHiP delta.
     let leap = root.join("genesis-v6.bin");
     fs::write(&leap, leap_genesis(&fs::read(&initial)?)?)?;
