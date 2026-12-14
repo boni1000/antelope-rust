@@ -473,6 +473,8 @@ pub fn sign_r1_compact(
 /// - Truncates input at the first NUL (`0x00`) byte (`StringStream(c.client_json.c_str())`).
 /// - Uses an explicit heap stack (`kParseIterativeFlag`) with no 128-depth recursion limit.
 /// - Does NOT validate UTF-8 on raw bytes outside JSON syntax (passes raw bytes `>= 0x80` through).
+/// - Accepts a lone low-surrogate escape (`\uDC00`..`\uDFFF`) and emits its 3-byte encoding, as
+///   the pinned RapidJSON commit does; only a high surrogate without a low partner is an error.
 /// - Implements the exact `webauthn_json_handler` state machine where first failure wins on
 ///   duplicate keys (e.g. `"type": 123, "type": "webauthn.get"` fails immediately on `123`) and
 ///   top-level keys are matched as C-strings up to any embedded NUL (`"type"s == str`).
@@ -667,6 +669,27 @@ mod webauthn_json {
         Some(v)
     }
 
+    /// Byte-exact port of RapidJSON `UTF8<>::Encode` at the pinned commit (`encodings.h`).
+    /// Unlike `char::encode_utf8` it accepts surrogate code points (`0xD800..=0xDFFF`) and
+    /// writes them as 3-byte sequences, which RapidJSON does for lone low surrogates.
+    fn rapidjson_utf8_encode(out: &mut Vec<u8>, cp: u32) {
+        if cp <= 0x7F {
+            out.push(cp as u8);
+        } else if cp <= 0x7FF {
+            out.push(0xC0 | ((cp >> 6) & 0xFF) as u8);
+            out.push(0x80 | (cp & 0x3F) as u8);
+        } else if cp <= 0xFFFF {
+            out.push(0xE0 | ((cp >> 12) & 0xFF) as u8);
+            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
+            out.push(0x80 | (cp & 0x3F) as u8);
+        } else {
+            out.push(0xF0 | ((cp >> 18) & 0xFF) as u8);
+            out.push(0x80 | ((cp >> 12) & 0x3F) as u8);
+            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
+            out.push(0x80 | (cp & 0x3F) as u8);
+        }
+    }
+
     fn parse_string(src: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         if *pos >= src.len() || src[*pos] != b'"' {
             return None;
@@ -695,7 +718,7 @@ mod webauthn_json {
                         b't' => out.push(b'\t'),
                         b'u' => {
                             let code = parse_hex4(src, pos)?;
-                            let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            let cp = if (0xD800..=0xDBFF).contains(&code) {
                                 // High surrogate must be followed by \uXXXX low surrogate.
                                 if *pos + 2 > src.len()
                                     || src[*pos] != b'\\'
@@ -708,18 +731,18 @@ mod webauthn_json {
                                 if !(0xDC00..=0xDFFF).contains(&low) {
                                     return None;
                                 }
-                                let cp = 0x10000
+                                0x10000
                                     + ((u32::from(code) - 0xD800) << 10)
-                                    + (u32::from(low) - 0xDC00);
-                                char::from_u32(cp)?
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return None;
+                                    + (u32::from(low) - 0xDC00)
                             } else {
-                                char::from_u32(u32::from(code))?
+                                // A lone LOW surrogate (`\uDC00`..`\uDFFF`) is NOT an error at
+                                // the pinned commit (`reader.h:1020-1030` only checks the high
+                                // range); it reaches `UTF8::Encode` and is emitted as the 3-byte
+                                // sequence `ED B0..BF 80..BF`. Later RapidJSON releases reject
+                                // it, but Spring builds against `01950eb7`.
+                                u32::from(code)
                             };
-                            let mut utf8 = [0u8; 4];
-                            let s = ch.encode_utf8(&mut utf8);
-                            out.extend_from_slice(s.as_bytes());
+                            rapidjson_utf8_encode(&mut out, cp);
                         }
                         _ => return None,
                     }
@@ -1935,5 +1958,80 @@ mod prr_regression_tests {
                 "RapidJSON 01950eb7 parity mismatch for number `{num}`: expected {expected}, got {got}"
             );
         }
+    }
+
+    #[test]
+    fn webauthn_json_lone_low_surrogate_matches_spring_rapidjson_01950eb7() {
+        // Parser level. RapidJSON 01950eb7 (`reader.h:1020-1030`) only validates the HIGH
+        // surrogate range, so a lone low surrogate is encoded by `UTF8::Encode` as 3 bytes.
+        let parsed = webauthn_json::parse(br#"{"origin":"https://a\uDC00\uDFFF","x":"\uDC00"}"#)
+            .expect("lone low surrogates parse");
+        assert_eq!(
+            parsed.found_origin,
+            b"https://a\xED\xB0\x80\xED\xBF\xBF".to_vec()
+        );
+        // A lone low surrogate in a top-level key is just an unknown (don't-care) key.
+        assert!(webauthn_json::parse(br#"{"\uDC00":1}"#).is_some());
+        // A high surrogate still needs a low partner, and a valid pair is one 4-byte code point.
+        assert!(webauthn_json::parse(br#"{"x":"\uD800"}"#).is_none());
+        assert!(webauthn_json::parse(br#"{"x":"\uD800A"}"#).is_none());
+        assert!(webauthn_json::parse(br#"{"x":"\uD800\uD800"}"#).is_none());
+        // `esc("0041")` builds the six-character JSON escape for U+0041.
+        let esc = |hex: &str| format!("{}u{hex}", '\\');
+        let high_then_bmp = format!(r#"{{"x":"{}{}"}}"#, esc("D800"), esc("0041"));
+        assert!(webauthn_json::parse(high_then_bmp.as_bytes()).is_none());
+        let pair_json = format!(r#"{{"type":"{}{}"}}"#, esc("D83D"), esc("DE00"));
+        let pair = webauthn_json::parse(pair_json.as_bytes()).expect("surrogate pair");
+        assert_eq!(pair.found_type, vec![0xF0, 0x9F, 0x98, 0x80]);
+        // Non-surrogate escapes keep their UTF-8 encoding.
+        let bmp_json = format!(
+            r#"{{"type":"{}{}{}"}}"#,
+            esc("0041"),
+            esc("00e9"),
+            esc("20ac")
+        );
+        let bmp = webauthn_json::parse(bmp_json.as_bytes()).expect("bmp escapes");
+        assert_eq!(bmp.found_type, vec![0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC]);
+
+        // Signature level. A user who controls a WebAuthn key can put lone low surrogates in
+        // a don't-care member, a nested container and the origin; Spring recovers the key, so
+        // a block carrying this signature must not be refused here.
+        let secret = [0x31u8; 32];
+        let digest = sha256(b"webauthn-lone-low-surrogate");
+        let rpid: &[u8] = b"fctesting.invalid\xED\xB0\x80";
+        let mut auth_data = vec![0u8; 37];
+        auth_data[..32].copy_from_slice(sha256(rpid).as_bytes());
+        auth_data[32] = 0x01;
+        let challenge = base64url::encode(digest.as_bytes());
+        let client_json = format!(
+            r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"https://fctesting.invalid\uDC00","pad":"\uDFFF","nested":[{{"k":"\uDC80"}}]}}"#
+        );
+        let mut preimage = auth_data.clone();
+        preimage.extend_from_slice(sha256(client_json.as_bytes()).as_bytes());
+        let signed_digest = sha256(&preimage);
+        let compact = sign_r1_compact(&secret, &signed_digest).expect("sign webauthn assertion");
+
+        let secret_scalar = <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(&secret));
+        let expected_key = (ProjectivePoint::GENERATOR * secret_scalar)
+            .to_affine()
+            .to_sec1_point(true);
+
+        let wa = WireWebAuthnSignature {
+            compact_signature: compact,
+            auth_data: auth_data.clone(),
+            client_json: client_json.clone().into_bytes(),
+        };
+        let key = recover_webauthn_key(&digest, &wa).expect("Spring accepts lone low surrogates");
+        assert_eq!(key.rpid, rpid.to_vec());
+        assert_eq!(key.user_verification_type, 1);
+        assert_eq!(key.key_data.as_slice(), expected_key.as_bytes());
+
+        // Same assertion through the packed-signature entry point used for transactions.
+        let mut w = FcWriter::new();
+        w.write_raw(&compact);
+        w.write_bytes(&auth_data).unwrap();
+        w.write_raw_string(client_json.as_bytes()).unwrap();
+        let packed_key = recover_webauthn(&digest, &w.into_bytes()).expect("packed recovery");
+        assert_eq!(packed_key, key.to_fc_bytes().unwrap());
     }
 }
