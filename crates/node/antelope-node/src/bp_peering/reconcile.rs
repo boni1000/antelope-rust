@@ -1,5 +1,5 @@
 //! Reconcile authenticated announcements against operator-owned pinned peers and tracked dial tasks.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -63,7 +63,7 @@ struct Connections {
     retiring: Option<(Connection, Instant)>,
     refresh_since: Option<Instant>,
     next_check: Option<Instant>,
-    endpoint_index: usize,
+    retry_order: VecDeque<usize>,
     address_index: usize,
     last_announcement: Option<BpEndpointAnnouncement>,
 }
@@ -96,6 +96,59 @@ fn endpoint_string(addr: &BpEndpointAddr) -> String {
 }
 
 impl Connections {
+    fn new(ann: &BpEndpointAnnouncement) -> Self {
+        // The first dial happens before the first observe. Preserve its progress
+        // when the same announcement is observed on the following tick.
+        Self {
+            last_announcement: Some(ann.clone()),
+            ..Self::default()
+        }
+    }
+
+    fn select_endpoint<'a>(
+        &mut self,
+        ann: &'a BpEndpointAnnouncement,
+        ranked: bool,
+        pinned: &BTreeSet<String>,
+        used: &BTreeSet<[u8; 8]>,
+    ) -> Option<&'a BpEndpoint> {
+        // Freeze only signed endpoint positions (at most eight) for one pass.
+        // DNS resolution, policy and membership checks still run on every try.
+        if self.retry_order.is_empty() {
+            self.retry_order.extend(
+                ann.endpoints
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ep)| ep.transport_flags & 1 != 0)
+                    .map(|(i, _)| i),
+            );
+            if ranked
+                && !self
+                    .retry_order
+                    .iter()
+                    .any(|&i| pinned.contains(&endpoint_string(&ann.endpoints[i].addr)))
+            {
+                prefer_regions(
+                    self.retry_order.make_contiguous(),
+                    &ann.endpoints,
+                    self.primary.as_ref().map(|c| &c.endpoint),
+                    used,
+                );
+            }
+        }
+        ann.endpoints.get(*self.retry_order.front()?)
+    }
+
+    fn advance_endpoint(&mut self) {
+        self.retry_order.pop_front();
+        self.address_index = 0;
+    }
+
+    fn reset_endpoints(&mut self) {
+        self.retry_order.clear();
+        self.address_index = 0;
+    }
+
     fn count(&self) -> usize {
         usize::from(self.primary.is_some())
             + usize::from(self.probe.is_some())
@@ -136,8 +189,7 @@ impl Connections {
         if self.last_announcement.as_ref() != Some(ann) {
             self.last_announcement = Some(ann.clone());
             self.next_check = None;
-            self.endpoint_index = 0;
-            self.address_index = 0;
+            self.reset_endpoints();
             for conn in self
                 .primary
                 .iter()
@@ -182,8 +234,7 @@ impl Connections {
                 let old = self.primary.replace(ready.conn);
                 self.retiring = old.map(|c| (c, now + ready.drain));
                 self.next_check = Some(now + Duration::from_secs(cfg.dns_recheck_interval_secs));
-                self.endpoint_index = 0;
-                self.address_index = 0;
+                self.reset_endpoints();
                 tracing::info!(%producer, "verified healthy outbound BP endpoint");
             }
         }
@@ -256,11 +307,14 @@ fn preferred_producers(
 /// Use private region hints only to break ties within an advertised
 /// priority and role. Keep a working equal-priority endpoint across refreshes.
 fn prefer_regions(
-    eligible: &mut [&BpEndpoint],
+    eligible: &mut [usize],
+    endpoints: &[BpEndpoint],
     current: Option<&BpEndpointAddr>,
     used: &BTreeSet<[u8; 8]>,
 ) {
-    eligible.sort_by_key(|e| {
+    // Stable sort retains signed order within ties.
+    eligible.sort_by_key(|&i| {
+        let e = &endpoints[i];
         let preference = if let Some(endpoint) = current {
             e.addr != *endpoint
         } else {
@@ -351,7 +405,9 @@ pub(crate) async fn reconcile(
             let Some(ann) = announcement(&view, producer, wall) else {
                 continue;
             };
-            let state = sessions.entry(producer).or_default();
+            let state = sessions
+                .entry(producer)
+                .or_insert_with(|| Connections::new(ann));
             if (owned >= cfg.max_dynamic_peers && state.primary.is_none())
                 || (has_overlap && state.primary.is_some())
                 || state.retiring.is_some()
@@ -360,27 +416,11 @@ pub(crate) async fn reconcile(
             {
                 continue;
             }
-            let mut eligible: Vec<_> = ann
-                .endpoints
-                .iter()
-                .filter(|e| e.transport_flags & 1 != 0)
-                .collect();
-            if eligible.is_empty() {
+            let ranked =
+                cfg.rank_by_topology && (state.primary.is_some() || preferred.contains(&producer));
+            let Some(selected) = state.select_endpoint(ann, ranked, &pinned, &regions) else {
                 continue;
-            }
-            if cfg.rank_by_topology
-                && (state.primary.is_some() || preferred.contains(&producer))
-                && !eligible
-                    .iter()
-                    .any(|e| pinned.contains(&endpoint_string(&e.addr)))
-            {
-                prefer_regions(
-                    &mut eligible,
-                    state.primary.as_ref().map(|c| &c.endpoint),
-                    &regions,
-                );
-            }
-            let selected = eligible[state.endpoint_index % eligible.len()];
+            };
             let endpoint = &selected.addr;
             let endpoint_blocks_only = selected.transport_flags & 4 != 0;
             let configured = endpoint_string(endpoint);
@@ -420,8 +460,7 @@ pub(crate) async fn reconcile(
             }
             state.next_check = Some(now + Duration::from_secs(1));
             let Ok(addrs) = resolved else {
-                state.endpoint_index = (state.endpoint_index + 1) % eligible.len();
-                state.address_index = 0;
+                state.advance_endpoint();
                 break;
             };
             // A live socket to a still-approved address need not be replaced because DNS order changed.
@@ -434,8 +473,7 @@ pub(crate) async fn reconcile(
                 }
                 existing.endpoint = endpoint.clone();
                 state.next_check = Some(now + Duration::from_secs(cfg.dns_recheck_interval_secs));
-                state.endpoint_index = 0;
-                state.address_index = 0;
+                state.reset_endpoints();
                 break;
             }
             if state.primary.is_some() && now < next_rotation {
@@ -445,8 +483,7 @@ pub(crate) async fn reconcile(
             let concrete = addrs[state.address_index % addrs.len()];
             state.address_index += 1;
             if state.address_index >= addrs.len() {
-                state.endpoint_index = (state.endpoint_index + 1) % eligible.len();
-                state.address_index = 0;
+                state.advance_endpoint();
             }
             if pinned.contains(&configured)
                 || pinned.contains(&concrete.to_string())
@@ -538,6 +575,119 @@ mod tests {
         );
     }
 
+    fn retry_view() -> View {
+        let producer = Name(1);
+        let mut view = View::default();
+        view.active.insert(producer);
+        view.announcements.insert(
+            producer,
+            BpEndpointAnnouncement {
+                version: 1,
+                producer,
+                seq: 1,
+                issued_at_ms: 1,
+                ttl_ms: 5000,
+                membership_epoch: 1,
+                drain_old_after_ms: 1000,
+                endpoints: [(9010, *b"region-A"), (9011, *b"region-B")]
+                    .into_iter()
+                    .map(|(port, region_hint)| BpEndpoint {
+                        addr: addr(port),
+                        role: BpEndpointRole::Sentry,
+                        priority: 0,
+                        region_hint,
+                        transport_flags: 1,
+                    })
+                    .collect(),
+            },
+        );
+        view
+    }
+
+    #[test]
+    fn endpoint_retry_keeps_order_when_regions_change() {
+        let view = retry_view();
+        let ann = &view.announcements[&Name(1)];
+        let mut state = Connections::new(ann);
+        let next = |state: &mut Connections, region| {
+            let used = BTreeSet::from([region]);
+            let selected = state
+                .select_endpoint(ann, true, &BTreeSet::new(), &used)
+                .unwrap();
+            state.advance_endpoint();
+            selected.addr.clone()
+        };
+        assert_eq!(next(&mut state, *b"region-A"), addr(9011));
+        assert_eq!(next(&mut state, *b"region-B"), addr(9010));
+        // A new pass considers the new regions.
+        assert_eq!(next(&mut state, *b"region-B"), addr(9010));
+        assert_eq!(next(&mut state, *b"region-A"), addr(9011));
+    }
+
+    #[test]
+    fn endpoint_retry_survives_first_observation() {
+        let view = retry_view();
+        let ann = &view.announcements[&Name(1)];
+        let mut state = Connections::new(ann);
+        let pinned = BTreeSet::new();
+        let used = BTreeSet::new();
+        let first = state.select_endpoint(ann, false, &pinned, &used).unwrap();
+        state.advance_endpoint();
+        assert!(state.observe(
+            &view,
+            Name(1),
+            &PeeringConfig::default(),
+            Instant::now(),
+            1000
+        ));
+        assert_ne!(
+            state
+                .select_endpoint(ann, false, &pinned, &used)
+                .unwrap()
+                .addr,
+            first.addr
+        );
+    }
+
+    #[test]
+    fn endpoint_retry_refresh_discards_old_order_and_dns_position() {
+        let mut view = retry_view();
+        let ann = &view.announcements[&Name(1)];
+        let mut state = Connections::new(ann);
+        let pinned = BTreeSet::from([endpoint_string(&addr(9010))]);
+        let used = BTreeSet::from([*b"region-A"]);
+        // A pin keeps the signed order, regardless of the occupied region.
+        assert_eq!(
+            state
+                .select_endpoint(ann, true, &pinned, &used)
+                .unwrap()
+                .addr,
+            addr(9010)
+        );
+        state.advance_endpoint();
+        state.address_index = 1;
+        let ann = view.announcements.get_mut(&Name(1)).unwrap();
+        ann.seq += 1;
+        ann.endpoints.truncate(1);
+        ann.endpoints[0].addr = addr(9020);
+        assert!(state.observe(
+            &view,
+            Name(1),
+            &PeeringConfig::default(),
+            Instant::now(),
+            1000
+        ));
+        assert_eq!(state.address_index, 0);
+        let ann = &view.announcements[&Name(1)];
+        assert_eq!(
+            state
+                .select_endpoint(ann, true, &pinned, &used)
+                .unwrap()
+                .addr,
+            addr(9020)
+        );
+    }
+
     #[test]
     fn region_tiebreak_preserves_author_priority_and_current_primary() {
         let a = BpEndpoint {
@@ -559,13 +709,14 @@ mod tests {
             ..a.clone()
         };
         let used = BTreeSet::from([a.region_hint]);
-        let mut eligible = [&a, &b, &backup];
-        prefer_regions(&mut eligible, None, &used);
-        assert_eq!(eligible, [&b, &a, &backup]);
-        prefer_regions(&mut eligible, Some(&a.addr), &used);
-        assert_eq!(eligible, [&a, &b, &backup]);
-        prefer_regions(&mut eligible, Some(&backup.addr), &used);
-        assert_eq!(eligible, [&a, &b, &backup]);
+        let endpoints = [a, b, backup];
+        let mut eligible = [0, 1, 2];
+        prefer_regions(&mut eligible, &endpoints, None, &used);
+        assert_eq!(eligible, [1, 0, 2]);
+        prefer_regions(&mut eligible, &endpoints, Some(&endpoints[0].addr), &used);
+        assert_eq!(eligible, [0, 1, 2]);
+        prefer_regions(&mut eligible, &endpoints, Some(&endpoints[2].addr), &used);
+        assert_eq!(eligible, [0, 1, 2]);
     }
 
     #[tokio::test]
