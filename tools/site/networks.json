@@ -1,0 +1,274 @@
+[
+  {
+    "slug": "xpr",
+    "name": "XPR (Proton)",
+    "type": "Mainnet",
+    "historical": false,
+    "chain_id": "384da888112027f0321850a169f737c33e53b388aad48b5adace4bab97f437e0",
+    "note": "The September 2026 survey observed legacy DPoS. Verify current consensus rules and run a full replay. The Rust snapshot study used testnet.",
+    "sources": {
+      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts",
+      "Sept. survey": "https://pulsevm.dev/compare/antelope-chains"
+    }
+  },
+  {
+    "slug": "xpr-testnet",
+    "name": "XPR (Proton)",
+    "type": "Testnet",
+    "historical": false,
+    "chain_id": "71ee83bcf52142d61019d95f9cc5427ba6a0d7ff8accd9e2088ae2abeaf3d3dd",
+    "note": "The census parsed all 25 sections of a legacy v8 snapshot at height 419,305,180. A node replay is still needed.",
+    "sources": {
+      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts",
+      "Census": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/spike-01-bytecode-census.md"
+    }
+  },
+  {
+    "slug": "ultra",
+    "name": "Ultra (UOS)",
+    "type": "Mainnet",
+    "historical": false,
+    "chain_id": "a9c481dfbc7d9506dc7e87e9a137c931b0a9303f64fd7a1d08b8230133920097",
+    "note": "Check whether the fork features, extra host functions and custom state seen on Ultra Testnet apply to mainnet.",
+    "sources": {
+      "Ultra": "https://developers.ultra.io/products/chain-api/",
+      "Fork features": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/SPRING-FORK-BACKPORTS.md"
+    }
+  },
+  {
+    "slug": "ultra-testnet",
+    "name": "Ultra (UOS)",
+    "type": "Testnet",
+    "historical": false,
+    "chain_id": "7fc56be645bb76ab9d747b53089f132dcb7681db06f0852cfa03eaf6f7ac80e9",
+    "note": "The census skipped account_free_actions_object and flagged an extra byte in global properties. Both need native handling for state parity.",
+    "sources": {
+      "Ultra": "https://developers.ultra.io/products/chain-api/",
+      "Census": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/spike-01-bytecode-census.md"
+    }
+  },
+  {
+    "slug": "fio",
+    "name": "FIO",
+    "type": "Mainnet",
+    "historical": false,
+    "chain_id": "21dcae42c0182200e93f954a074011f9048a7624c6fe81d3c9541a614a88bd1c",
+    "note": "The FIO handle lookup API needs a get_pub_address handler. Check FIO state and protocol rules separately.",
+    "sources": {
+      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts",
+      "FIO API": "https://dev.fio.net/docs/resolve-fio-handle"
+    }
+  },
+  {
+    "slug": "fio-testnet",
+    "name": "FIO",
+    "type": "Testnet",
+    "historical": false,
+    "chain_id": "b20901380af44ef59c5918439a1f9a41d83669020319a80574b804a5f95cbd7e",
+    "note": "Verify handle resolution and FIO transaction rules against testnet fixtures before a full sync.",
+    "sources": {
+      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts",
+      "FIO API": "https://dev.fio.net/docs/resolve-fio-handle"
+    }
+  },
+  {
+    "slug": "libre",
+    "name": "Libre",
+    "type": "Mainnet",
+    "historical": false,
+    "chain_id": "38b1d7815474d0c60683ecbea321d723e83f5da6ae5f1c1f9fecc69d9ba96465",
+    "note": "The September 2026 survey observed legacy DPoS. Confirm the current feature set and snapshot format with the Rust reader.",
+    "sources": {
+      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts",
+      "Sept. survey": "https://pulsevm.dev/compare/antelope-chains"
+    }
+  },
+  {
+    "slug": "libre-testnet",
+    "name": "Libre",
+    "type": "Testnet",
+    "historical": false,
+    "chain_id": "b64646740308df2ee06c6b72f34c0f7fa066d940e831f752db2006fcc2b78dee",
+    "note": "Check a testnet snapshot and signed blocks before attempting live follow.",
+    "sources": {
+      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts"
+    }
+  },
+  {
+    "slug": "instar",
+    "name": "INSTAR",
+    "type": "Mainnet",
+    "historical": false,
+    "chain_id": "b042025541e25a472bffde2d62edd457b7e70cee943412b1ea0f044f88591664",
+    "note": "The Hyperion directory lists this network. Its current chain rules and service availability need verification.",
+    "sources": {
+      "CAIP-2": "https://namespaces.chainagnostic.org/antelope/caip2",
+      "Hyperion": "https://hyperion.docs.eosrio.io/dev/endpoint/"
+    }
+  },
+  {
+    "slug": "ore",
+    "name": "ORE (AIKON)",
+    "type": "Mainnet",
+    "historical": false,
+    "chain_id": "7900eaca71d5b213d3e1e15d54d98ad235a7a5b8166361be78e672edeeb2b47a",
+    "note": "The Hyperion directory lists this network. Its current chain rules and service availability need verification.",
+    "sources": {
+      "CAIP-2": "https://namespaces.chainagnostic.org/antelope/caip2",
+      "Hyperion": "https://hyperion.docs.eosrio.io/dev/endpoint/"
+    }
+  },
+  {
+    "slug": "coffe",
+    "name": "Coffe",
+    "type": "Mainnet",
+    "historical": false,
+    "note": "Hyperion lists a Coffe endpoint. Confirm its chain ID and current availability before using it as a reference.",
+    "sources": {
+      "Hyperion": "https://hyperion.docs.eosrio.io/dev/endpoint/"
+    }
+  },
+  {
+    "slug": "beos",
+    "name": "BEOS",
+    "type": "Mainnet",
+    "historical": true,
+    "chain_id": "cbef47b0b26d2b8407ec6a6f91284100ec32d288a39d4b4bbd49655f7c484112",
+    "sources": {
+      "Anchor": "https://support.greymass.com/support/solutions/articles/72000449566-list-of-blockchains-supported-by-anchor"
+    }
+  },
+  {
+    "slug": "block-one-testnet",
+    "name": "Block.one",
+    "type": "Testnet",
+    "historical": true,
+    "chain_id": "cf057bbfb72640471fd910bcb67639c22df9f92470936cddc1ade0e2f2e7dc4f",
+    "sources": {
+      "Anchor": "https://support.greymass.com/support/solutions/articles/72000449566-list-of-blockchains-supported-by-anchor"
+    }
+  },
+  {
+    "slug": "beos-testnet",
+    "name": "BEOS",
+    "type": "Testnet",
+    "historical": true,
+    "chain_id": "b912d19a6abd2b1b05611ae5be473355d64d95aeff0c09bedc8c166cd6468fe4",
+    "sources": {
+      "Anchor": "https://support.greymass.com/support/solutions/articles/72000449566-list-of-blockchains-supported-by-anchor"
+    }
+  },
+  {
+    "slug": "jungle-2-testnet",
+    "name": "Jungle 2",
+    "type": "Testnet",
+    "historical": true,
+    "chain_id": "e70aaab8997e1dfce58fbfac80cbbb8fecec7b99cf982a9444273cbc64c41473",
+    "sources": {
+      "Anchor": "https://support.greymass.com/support/solutions/articles/72000449566-list-of-blockchains-supported-by-anchor"
+    }
+  },
+  {
+    "slug": "jungle-3-testnet",
+    "name": "Jungle 3",
+    "type": "Testnet",
+    "historical": true,
+    "chain_id": "2a02a0053e5a8cf73a56ba0fda11e4d92e0238a4a2aa74fccf46d5a910746840",
+    "sources": {
+      "Anchor": "https://support.greymass.com/support/solutions/articles/72000449566-list-of-blockchains-supported-by-anchor"
+    }
+  },
+  {
+    "slug": "worbli",
+    "name": "Worbli",
+    "type": "Mainnet",
+    "historical": true,
+    "chain_id": "73647cde120091e0a4b85bced2f3cfdb3041e266cbbe95cee59b73235a1b3b6f",
+    "sources": {
+      "EOS directory": "https://github.com/cc32d9/eos.apidirectory"
+    }
+  },
+  {
+    "slug": "boscore",
+    "name": "BOSCore",
+    "type": "Mainnet",
+    "historical": true,
+    "chain_id": "d5a3d18fbb3c084e3b1f3fa98c21014b5f3db536cc15d08f9f6479517c6a3d86",
+    "sources": {
+      "EOS directory": "https://github.com/cc32d9/eos.apidirectory"
+    }
+  },
+  {
+    "slug": "meet-one",
+    "name": "MEET.ONE",
+    "type": "Mainnet",
+    "historical": true,
+    "chain_id": "cfe6486a83bad4962f232d48003b1824ab5665c36778141034d75e57b956e422",
+    "sources": {
+      "EOS directory": "https://github.com/cc32d9/eos.apidirectory"
+    }
+  },
+  {
+    "slug": "eos-force",
+    "name": "EOS Force",
+    "type": "Mainnet",
+    "historical": true,
+    "chain_id": "bd61ae3a031e8ef2f97ee3b0e62776d6d30d4833c8f7c1645c657b149151004b",
+    "sources": {
+      "EOS directory": "https://github.com/cc32d9/eos.apidirectory"
+    }
+  },
+  {
+    "slug": "koy",
+    "name": "KOY",
+    "type": "Mainnet",
+    "historical": true,
+    "chain_id": "8a34ec7df1b8cd06ff4a8abbaa7cc50300823350cadc59ab296cb00d104d2b8f",
+    "note": "The Anchor setup guide lists this chain. Verify current network availability and fork rules before testing.",
+    "sources": {
+      "KOY guide": "https://device.report/m/d10c4285f99a241fa1fbf599dcaa1d9231bb89b07008a9098e9ac20a7db35f4e.pdf#page=2"
+    }
+  },
+  {
+    "slug": "koy-testnet",
+    "name": "KOY",
+    "type": "Testnet",
+    "historical": true,
+    "note": "The wallet guide lists a separate testnet. Its full chain ID still needs confirmation.",
+    "sources": {
+      "KOY testnet": "https://device.report/m/d10c4285f99a241fa1fbf599dcaa1d9231bb89b07008a9098e9ac20a7db35f4e.pdf#page=3"
+    }
+  },
+  {
+    "slug": "europechain",
+    "name": "Europechain",
+    "type": "Permissioned",
+    "historical": true,
+    "chain_id": "f778f7d2f124b110e0a71245b310c1d0ac1a0edd21f131c5ecb2e2bc03e8fe2e",
+    "note": "A public permissioned EOSIO network. Verify access requirements and reference software before testing.",
+    "sources": {
+      "DID spec": "https://github.com/Gimly-Blockchain/eosio-did-spec",
+      "Edenia": "https://docs.edenia.com/docs/community-resources/eosio-networks"
+    }
+  },
+  {
+    "slug": "lacchain-eosio",
+    "name": "LACChain EOSIO",
+    "type": "EOSIO",
+    "historical": true,
+    "note": "Edenia listed the EOSIO network in 2022. Confirm a current reference implementation and chain ID.",
+    "sources": {
+      "Edenia": "https://docs.edenia.com/docs/community-resources/eosio-networks"
+    }
+  },
+  {
+    "slug": "voice",
+    "name": "Voice",
+    "type": "EOSIO",
+    "historical": true,
+    "note": "Edenia listed this Block.one social network in 2022. Current chain availability is unconfirmed.",
+    "sources": {
+      "Edenia": "https://docs.edenia.com/docs/community-resources/eosio-networks"
+    }
+  }
+]

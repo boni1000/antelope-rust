@@ -1,0 +1,172 @@
+{
+  "telos": {
+    "name": "Telos",
+    "type": "Mainnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "8f38ec93e435d66e916a38012e371c63baac15b9a7b96e9c3e81d45dc66b573c",
+    "checks": {
+      "snapshot": "verified",
+      "sync": "verified",
+      "parity": "partial",
+      "light": "verified",
+      "production": "unknown"
+    },
+    "note": "An operator synced about 23 million blocks from a snapshot to the network head with disk flushing disabled. Spring matched two samples totaling 40,000 blocks. The light client verified 3,700 blocks.",
+    "sources": {
+      "Sync report": "https://github.com/eosrio/antelope-rust/issues/63",
+      "Light client": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/phase1-light-client.md"
+    }
+  },
+  "vaulta": {
+    "name": "Vaulta (EOS)",
+    "type": "Mainnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "f4970c31c7bbe09a2ad48917c4cdda3edc4f66102e4765c3bf6c0ebea7bf527a",
+    "checks": {
+      "snapshot": "verified",
+      "sync": "verified",
+      "parity": "partial",
+      "light": "verified",
+      "production": "unknown"
+    },
+    "note": "All 25 snapshot sections matched on re-export. A separate live comparison found a WebAuthn RAM mismatch at block 534,512,991. The fix in PR #88 still needs confirmation on that block. The light client verified 1,000 blocks.",
+    "sources": {
+      "Round trip": "https://github.com/eosrio/antelope-rust/issues/66#issuecomment-7672905198",
+      "RAM issue": "https://github.com/eosrio/antelope-rust/issues/84",
+      "Fix #88": "https://github.com/eosrio/antelope-rust/pull/88",
+      "Light client": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/phase1-light-client.md"
+    }
+  },
+  "wax": {
+    "name": "WAX",
+    "type": "Mainnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "0448f70bfee6652cff64e8b93c98ffa43a050f4ceae052972869d5dd3bc21fba",
+    "checks": {
+      "snapshot": "partial",
+      "sync": "unknown",
+      "parity": "unknown",
+      "light": "unknown",
+      "production": "unknown"
+    },
+    "note": "The reader scanned 1,970 contracts from an older v8 snapshot. The public archives sampled in December 2026 offered v6 files, which the reader cannot load. The 25-section replay result belongs to WAX Testnet.",
+    "sources": {
+      "Census": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/phase0-mainnet-bytecode-census.md",
+      "v8 reader": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/storage/antelope-snapshot/src/lib.rs#L355"
+    }
+  },
+  "alcor-testnet": {
+    "name": "Alcor",
+    "type": "Testnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "a9eb3a4fb77af4f96e7ef79845c8680e887345aff5a38ae522840892d2f00617",
+    "checks": {
+      "snapshot": "verified",
+      "sync": "verified",
+      "parity": "partial",
+      "light": "verified",
+      "production": "verified"
+    },
+    "note": "The node produced 3,690 blocks in 123 consecutive rounds. All 36 VM checks matched Spring. The browser can verify headers from a checkpoint or start from a trusted snapshot.",
+    "sources": {
+      "Production": "https://eosrio.github.io/antelope-rust/#production",
+      "VM checks": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/roadmap.md",
+      "Browser": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/light-client.md",
+      "State checks": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/storage.md"
+    }
+  },
+  "wax-testnet": {
+    "name": "WAX",
+    "type": "Testnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "b72af4b80426874fac9b6945463a9d6c3606dd9d0831f056289b25144dc28eed",
+    "checks": {
+      "snapshot": "verified",
+      "sync": "verified",
+      "parity": "verified",
+      "light": "unknown",
+      "production": "unknown"
+    },
+    "note": "Beta.13 replayed 21,564 blocks with finality history disabled. At block 442,213,600 all 25 state sections matched Spring. This comparison covers testnet only.",
+    "sources": {
+      "Comparison": "https://eosrio.github.io/antelope-rust/#wax",
+      "Fix #31": "https://github.com/eosrio/antelope-rust/pull/31"
+    }
+  },
+  "telos-testnet": {
+    "name": "Telos",
+    "type": "Testnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "c25334fb19d4ac65a5426a619efd75d2261491d83e2a194642c41bc42cac3378",
+    "checks": {
+      "snapshot": "verified",
+      "sync": "verified",
+      "parity": "partial",
+      "light": "verified",
+      "production": "unknown"
+    },
+    "note": "The node verified 550 blocks and matched 99 RPC comparisons while catching up. The light client verified 200 live blocks over peer connections. The browser demo uses a recording.",
+    "sources": {
+      "Shadow run": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/phase4-shadow-report.md",
+      "P2P": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/phase1-light-client.md",
+      "Browser": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/light-client.md"
+    }
+  },
+  "jungle4": {
+    "name": "Jungle4",
+    "type": "Testnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "7d4684d8ab224bb4394618fb27f3278cdf1efe92bea4092c34f67bb2bc5e0f75",
+    "checks": {
+      "snapshot": "unknown",
+      "sync": "unknown",
+      "parity": "unknown",
+      "light": "unknown",
+      "production": "unknown"
+    },
+    "note": "PR #86 tested the chain ID from the original genesis settings. That check covers startup only. Long replays from genesis still need memory and disk testing.",
+    "sources": {
+      "Fix #86": "https://github.com/eosrio/antelope-rust/pull/86",
+      "Issue #97": "https://github.com/eosrio/antelope-rust/issues/97"
+    }
+  },
+  "wire-testnet": {
+    "name": "Wire",
+    "type": "Testnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "e579ee527ad568adf12ce82e8c04d77703bc1aa5333cf3a9ac703cde89d6889e",
+    "checks": {
+      "snapshot": "partial",
+      "sync": "blocked",
+      "parity": "unknown",
+      "light": "blocked",
+      "production": "blocked"
+    },
+    "note": "The tools can inspect Wire blocks and import a snapshot with a trusted root. The runtime blocks live synchronization, light verification and production with this profile. Full state comparison remains open.",
+    "sources": {
+      "Runtime": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/node/antelope-node/src/node_runtime.rs#L5804-L5806",
+      "CLI checks": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/node/antelope-node/src/main.rs#L2153-L2218",
+      "Import": "https://github.com/eosrio/antelope-rust/pull/76",
+      "Parity plan": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/specs/wire-sysio-parity.md"
+    }
+  },
+  "pq-devnet": {
+    "name": "Post-quantum",
+    "type": "Devnet",
+    "reviewed": "2026-12-14",
+    "fingerprint": "82784d2f2cca8817fbc10dd2655f1be259b087085c30948181b3fa3ab4d1c5fe",
+    "checks": {
+      "snapshot": "unknown",
+      "sync": "partial",
+      "parity": "unknown",
+      "light": "unknown",
+      "production": "partial"
+    },
+    "note": "Two local nodes produced blocks, exchanged ML-DSA and FN-DSA votes and agreed on finality. These tests cover the isolated devnet only.",
+    "sources": {
+      "Host tests": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/core/antelope-chain/tests/host_vectors.rs",
+      "Finality": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/core/antelope-chain/tests/pqc_authorities_and_finality.rs",
+      "Two nodes": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/node/antelope-node/tests/pqc_savanna_p2p_e2e.rs"
+    }
+  }
+}

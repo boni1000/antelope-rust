@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="only light">
+  <title>Network compatibility — antelope-rust</title>
+  <meta name="description" content="Compare snapshot support, synchronization, state parity, light verification and block production across Antelope Rust networks. Inspect the reports behind each result.">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="stylesheet" href="assets/fonts.css">
+  <link rel="stylesheet" href="assets/landing.css">
+  <link rel="stylesheet" href="assets/compatibility.css">
+  <link rel="alternate" type="application/json" href="compatibility.json">
+  <script defer src="assets/compatibility.js"></script>
+</head>
+<body>
+<div class="page">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a class="brand" href="index.html"><img src="assets/mark.svg" alt="">antelope-rust</a>
+    <div class="out"><a href="docs.html">Docs</a><a class="git" href="https://github.com/eosrio/antelope-rust">GitHub ↗</a></div>
+  </header>
+  <main class="wrap" id="main">
+    <section class="overview">
+      <div>
+        <a class="release mono" href="{{release_url}}"><span></span>{{release_tag}} ↗</a>
+        <h1>Network <i>compatibility</i><span>.</span></h1>
+        <p>See what’s been tested on each network. Open a row for evidence from this release and earlier builds.</p>
+      </div>
+      {{chart}}
+    </section>
+    <section aria-label="Network profiles">
+      <div class="tools" hidden>
+        <div class="filters" role="group" aria-label="Filter profiles">{{filters}}</div>
+        <label class="search">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15 22 22"/></svg>
+          <input type="search" aria-label="Search all networks" placeholder="Find a network" autocomplete="off">
+        </label>
+      </div>
+      <div class="sr" role="status" id="count"></div>
+      <div class="matrix">
+        <table>
+          <caption class="sr">Validation evidence for bundled profiles</caption>
+          <thead><tr><th scope="col">Network</th>{{columns}}</tr></thead>
+          {{rows}}
+        </table>
+        <p id="empty" hidden><span>No matching profile.</span> <button type="button">Clear filters</button></p>
+      </div>
+    </section>
+    <details class="directory" id="directory">
+      <summary>Other networks <small>{{other_count}}</small></summary>
+      <p>These networks have no bundled profile in this release. Historical listings may no longer be active.</p>
+      {{directory}}
+    </details>
+    <div class="method">
+        <details>
+          <summary>How to read the results</summary>
+          <p>Each row shows the latest reviewed evidence for that profile. A release can include tests from earlier builds. A profile alone does not establish that a node is ready to produce blocks.</p>
+          <dl>
+            <dt>Verified</dt><dd>A documented run demonstrated this operation on the named network.</dd>
+            <dt>Partial</dt><dd>Evidence covers a sample, a limited test or only part of the operation.</dd>
+            <dt>Blocked</dt><dd>A known restriction prevents this operation.</dd>
+            <dt>Unverified</dt><dd>There is no matching report, or the profile has changed since review.</dd>
+          </dl>
+          <p>Snapshot checks cover state import. Sync and replay cover processing blocks. State match compares the resulting data with a reference node. Light clients verify headers and finality. Production means signing scheduled blocks.</p>
+        </details>
+        <a href="compatibility.json" download>Download JSON ↓</a>
+    </div>
+    {{history}}
+  </main>
+  <footer class="wrap"><a href="index.html">← Back to antelope-rust</a><a href="specs.html">Chain specifications →</a></footer>
+</div>
+</body>
+</html>

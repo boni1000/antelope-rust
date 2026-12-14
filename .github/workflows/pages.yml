@@ -11,11 +11,19 @@ on:
       - "README.md"
       - "CHANGELOG.md"
       - "tools/build-docs.py"
+      - "tools/network_matrix.py"
+      - "tools/tests/test_network_matrix.py"
       - "tools/site/**"
       - "tools/light-client-demo/**"
       - "packages/antelope-light-client/src/light-stream.js"
       - "crates/tools/antelope-light-wasm/**"
       - ".github/workflows/pages.yml"
+  # Release uses GITHUB_TOKEN, so its own publication may not emit a release trigger.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -30,9 +38,15 @@ concurrency:
 jobs:
   build:
     name: Build landing page, docs and WASM light client
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Always build trusted site code from the default branch. Tags supply data only.
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -70,14 +84,22 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
           node --check assets/sprint.js
+          node --check assets/compatibility.js
       - name: Generate and link-check the site
-        run: python3 tools/build-docs.py --out _site --check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name' > "$RUNNER_TEMP/published-tags"
+          python3 tools/build-docs.py --out _site --check --published-tags "$RUNNER_TEMP/published-tags"
       - name: Verify landing, docs and live WASM demo artifacts
         shell: bash
         run: |
           set -euo pipefail
           test -s _site/index.html
           test -s _site/docs.html
+          test -s _site/compatibility.html
+          test -s _site/compatibility.json
           test -s _site/assets/pq.js
           test -s _site/assets/sprint.js
           test -s _site/assets/springbok.webp

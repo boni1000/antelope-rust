@@ -86,16 +86,19 @@ listen = "127.0.0.1:9090" # read-only operator WebUI (/), SSE (/api/stream), JSO
 | [Deterministic WASM VM & Conformance](./docs/vm-and-conformance.md) | Clean-room `(0,0)` MVP frontend, `wasmi` / `Winch` / OOP `Cranelift` / `lockstep` tiers, SoftFloat 3e C oracle, `197/197` host intrinsics, `antelope-vm-suite` (`33/33` local & `36/36` live Spring parity), and DST/oracle commands. |
 | [APIs, SHiP v1 & Operator Monitor](./docs/apis-and-monitoring.md) | All 28 HTTP/1.1 Chain, Node & opt-in Producer endpoints, RFC 6455 SHiP v1 WebSocket server, embedded Monitor WebUI, and all 28 Prometheus `/metrics` series. |
 | [Roadmap & Verification Status](./docs/roadmap.md) | Phase 0 through Phase 5 completed milestones, open release gates, independent audit references, and licensing/privacy rules. |
+| [Network compatibility](https://eosrio.github.io/antelope-rust/compatibility.html) | Compare profiles, validation reports and changes by release. [Download JSON](https://eosrio.github.io/antelope-rust/compatibility.json) |
 | [Research, Benchmarks & Reports](./docs/research.md) | Index of Phase 0 viability spikes, mainnet bytecode census, Winch/Cranelift/storage benchmarks, light-client, shadow, and production E2E reports. |
 
 ### Build the website locally
 
-The Python generator combines the landing page in `tools/site/`, the [node manual](https://eosrio.github.io/antelope-rust/docs.html), and the light client demo into a single Pages artifact. Guide and report URLs stay at their original paths.
+The Python 3.11+ generator combines the landing page in `tools/site/`, the compatibility matrix, the [node manual](https://eosrio.github.io/antelope-rust/docs.html), and the light client demo into a single Pages artifact. Guide and report URLs stay at their original paths.
 
 ```bash
 python3 tools/build-docs.py --out _site --check
 python3 -m http.server -d _site 8000
 ```
+
+The local preview reads the working tree. Pages reads published tags and rebuilds after each successful release, including betas. See [maintaining the network matrix](./tools/site/README.md) for release history and evidence updates.
 
 For the interactive signature check and live light client, run the following before generating the site. Pages runs both builds. The signature bundle uses Node.js 22 and the public test fixture. The WASM build needs the `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version in `Cargo.lock`.
 
