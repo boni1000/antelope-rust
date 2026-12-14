@@ -19,9 +19,11 @@
 //!     (`L1-01`) MVCC watermark isolation. Range/prefix scans always bypass L1 directly to `inner`,
 //!     and all mutating methods fail closed with [`StateError::InvalidOperation`].
 //! - **Airtight `FM-06` (`L1-01`) MVCC watermark isolation:**
-//!   - Thread-local **LIFO stack** (`Vec<(u64, Option<u64>)>`) pushed in `begin_read_scope()` and
-//!     popped in reverse order strictly BEFORE dropping the inner MVCC `RO` transaction guard,
-//!     preserving exact snapshot isolation across arbitrarily nested `begin_read_scope()` calls.
+//!   - Thread-local **LIFO stack** (`Vec<(u64, u64, Option<u64>)>`) pushed in `begin_read_scope()`
+//!     and popped in reverse order strictly BEFORE dropping the inner MVCC `RO` transaction guard,
+//!     preserving exact snapshot isolation across arbitrarily nested `begin_read_scope()` calls
+//!     (and conservatively invalidating all remaining frames for that cache on any out-of-order
+//!     non-top drop).
 //!   - Monotonic seqlock `commit_gen: AtomicU64` (even = quiescent, odd = write in progress)
 //!     double-checked with `Acquire` before shard read, after shard read, and under the shard write
 //!     lock before miss admission.
@@ -107,25 +109,23 @@ const WARM_SKETCH_DECAY_INTERVAL: Duration = Duration::from_secs(60);
 /// user callbacks.
 const STACK_HIT_COPY_CAP: usize = 1024;
 
-/// Accounted bytes per Ghost FIFO fingerprint (`VecDeque<u64>` slot + `HashSet<u64>` bucket and
-/// load-factor headroom).
-const GHOST_ENTRY_BYTES: usize = 32;
+/// Accounted bytes per Ghost FIFO fingerprint (`VecDeque<u64>` ring headroom + `HashSet<u64>`
+/// bucket and power-of-2 load-factor headroom).
+const GHOST_ENTRY_BYTES: usize = 56;
 
 /// Honest structural byte overhead for a `Live` entry on 64-bit hosts:
-/// `Arc<[u8]>` refcount header (16 B) + allocator rounding for key & value slices (~32 B)
-/// + `HashMap<CacheKey, CacheEntry>` bucket with ~1.375x load-factor headroom
-/// + `VecDeque<(CacheKey, u64)>` queue slot with ~1.375x ring headroom.
+/// `Arc<[u8]>` refcount header (16 B)
+/// + `HashMap<CacheKey, CacheEntry>` bucket with worst-case power-of-2 load headroom (~2.25x)
+/// + `VecDeque<(CacheKey, u64)>` queue slot with worst-case power-of-2 ring headroom (2x).
 const LIVE_ENTRY_OVERHEAD_BYTES: usize = 16
-    + 32
-    + ((std::mem::size_of::<CacheKey>() + std::mem::size_of::<CacheEntry>() + 1) * 11) / 8
-    + (std::mem::size_of::<(CacheKey, u64)>() * 11) / 8;
+    + ((std::mem::size_of::<CacheKey>() + std::mem::size_of::<CacheEntry>() + 1) * 9) / 4
+    + std::mem::size_of::<(CacheKey, u64)>() * 2;
 
 /// Honest structural byte overhead for an `Absent` tombstone entry (no value heap allocation,
 /// plus one `absent_q` ring slot for `O(1)` negative-cap eviction).
 const ABSENT_ENTRY_OVERHEAD_BYTES: usize = 16
-    + 16
-    + ((std::mem::size_of::<CacheKey>() + std::mem::size_of::<CacheEntry>() + 1) * 11) / 8
-    + ((std::mem::size_of::<(CacheKey, u64)>() * 11) / 8) * 2;
+    + ((std::mem::size_of::<CacheKey>() + std::mem::size_of::<CacheEntry>() + 1) * 9) / 4
+    + std::mem::size_of::<(CacheKey, u64)>() * 4;
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -209,8 +209,9 @@ pub struct L1CacheConfig {
     #[serde(default)]
     pub serve_writer_reads: bool,
     /// Phase 1B replay verification mode: when `true`, [`WriterFinalizedHandle`] reads both L1
-    /// and `inner`, compares byte-for-byte, increments `shadow_mismatches_total`, and returns
-    /// `Err(StateError::Backend(...))` on any discrepancy.
+    /// and `inner`, compares byte-for-byte, and on any discrepancy logs an error, increments
+    /// `shadow_mismatches_total`, permanently poisons L1 into bypass mode, and returns `inner`'s
+    /// authoritative value (`Ok(inner_val)`) so block application is never halted.
     #[serde(default)]
     pub shadow_verify: bool,
 }
@@ -710,7 +711,7 @@ impl S3FifoShard {
     fn maybe_compact_queues(&mut self) {
         let live_total = self.entries.len();
         let data_q_total = self.small_q.len().saturating_add(self.main_q.len());
-        if data_q_total > live_total.saturating_mul(2).saturating_add(64) {
+        if data_q_total > live_total.saturating_mul(2).saturating_add(32) {
             let entries = &self.entries;
             self.small_q.retain(|(ck, id)| {
                 entries
@@ -732,13 +733,32 @@ impl S3FifoShard {
             });
         }
         for q in [&mut self.small_q, &mut self.main_q, &mut self.absent_q] {
-            if q.capacity() > q.len().saturating_mul(4).saturating_add(64) {
-                q.shrink_to(q.len().saturating_mul(2).saturating_add(16));
+            if q.is_empty() && q.capacity() > 0 {
+                q.shrink_to_fit();
+            } else if q.capacity() > q.len().saturating_mul(2).saturating_add(8) {
+                let target = q.len().saturating_add(4);
+                q.shrink_to(target);
             }
         }
-        if self.ghost_q.capacity() > self.ghost_q.len().saturating_mul(4).saturating_add(64) {
-            let target = self.ghost_q.len().saturating_mul(2).saturating_add(16);
+        if self.ghost_q.is_empty() && self.ghost_q.capacity() > 0 {
+            self.ghost_q.shrink_to_fit();
+        } else if self.ghost_q.capacity() > self.ghost_q.len().saturating_mul(2).saturating_add(8) {
+            let target = self.ghost_q.len().saturating_add(4);
             self.ghost_q.shrink_to(target);
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        } else if self.entries.capacity() > self.entries.len().saturating_mul(2).saturating_add(8) {
+            let target = self.entries.len().saturating_add(4);
+            self.entries.shrink_to(target);
+        }
+        if self.ghost_set.is_empty() && self.ghost_set.capacity() > 0 {
+            self.ghost_set.shrink_to_fit();
+        } else if self.ghost_set.capacity()
+            > self.ghost_set.len().saturating_mul(2).saturating_add(8)
+        {
+            let target = self.ghost_set.len().saturating_add(4);
+            self.ghost_set.shrink_to(target);
         }
     }
 
@@ -851,6 +871,9 @@ impl S3FifoShard {
                 counts.negative_cap = counts.negative_cap.saturating_add(1);
             }
         }
+        if counts.negative_cap > 0 {
+            self.maybe_compact_queues();
+        }
         self.negative_bytes.saturating_add(reserve_neg) <= self.negative_budget_bytes
     }
 
@@ -890,6 +913,9 @@ impl S3FifoShard {
             if !self.step_evict_small(protect_id, counts) {
                 break;
             }
+        }
+        if counts.small > 0 || counts.main > 0 {
+            self.maybe_compact_queues();
         }
         self.small_bytes.saturating_add(reserve_small) <= self.small_budget_bytes
             && self.main_bytes.saturating_add(reserve_main) <= self.main_budget_bytes
@@ -1416,6 +1442,23 @@ impl L1CacheCore {
         self.poisoned.load(Ordering::Acquire)
     }
 
+    /// Permanently poisons the L1 cache under `write_mu`, guaranteeing `commit_gen` is odd so all
+    /// subsequent reads fail-safe bypass directly to `inner`, and logs `tracing::error!` once.
+    fn poison_now(&self, reason: &str) {
+        let _write_guard = self.lock_write();
+        let was_poisoned = self.poisoned.swap(true, Ordering::SeqCst);
+        if (self.commit_gen.load(Ordering::SeqCst) & 1) == 0 {
+            self.commit_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        if !was_poisoned {
+            tracing::error!(
+                cache_id = self.cache_id,
+                reason,
+                "L1 hot-row cache poisoned; permanently bypassing L1 directly to inner backend"
+            );
+        }
+    }
+
     #[inline]
     fn lock_write(&self) -> MutexGuard<'_, ()> {
         self.write_mu.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1429,16 +1472,21 @@ impl L1CacheCore {
     }
 
     /// Inspects the top-most active `begin_read_scope()` entry for `self.cache_id` on this thread.
+    ///
+    /// During thread-local teardown (`try_with` error), fails closed by returning `Some(None)` so
+    /// lookups conservatively bypass L1 directly to `inner` without panicking.
     #[inline]
     fn current_scope(&self) -> Option<Option<u64>> {
-        READ_SCOPE_STACK.with(|cell| {
-            let stack = cell.borrow();
-            stack
-                .iter()
-                .rev()
-                .find(|(_, id, _)| *id == self.cache_id)
-                .map(|(_, _, pg)| *pg)
-        })
+        READ_SCOPE_STACK
+            .try_with(|cell| {
+                let stack = cell.borrow();
+                stack
+                    .iter()
+                    .rev()
+                    .find(|(_, id, _)| *id == self.cache_id)
+                    .map(|(_, _, pg)| *pg)
+            })
+            .unwrap_or(Some(None))
     }
 
     /// Determines the quiescent `commit_gen` eligible for L1 lookup/admission, or `None` if L1
@@ -1807,23 +1855,38 @@ impl Drop for CommitSeqlockGuard<'_> {
 
 /// RAII read-scope guard ensuring the exact thread-local scope frame (`scope_seq`) is removed
 /// strictly BEFORE dropping the underlying backend's MVCC `RO` transaction guard (`O(1)` in LIFO).
+///
+/// If a guard is dropped out of order (not the top-most frame for `self.cache_id`), the inner
+/// backend's `RO` guard drop may restore an older MVCC snapshot into thread-local storage while
+/// newer scopes remain open on the same thread. Per RFC §2.4 rule 2, all remaining frames for
+/// `self.cache_id` on this thread are conservatively invalidated (`pinned_gen = None`) so they
+/// bypass L1 directly to the inner MVCC transaction and never admit stale bytes at a newer gen.
 struct L1ReadScopeGuard {
     scope_seq: u64,
+    cache_id: u64,
     // Field drop runs strictly AFTER `L1ReadScopeGuard::drop(&mut self)`.
     _inner_guard: Option<Box<dyn Any>>,
 }
 
 impl Drop for L1ReadScopeGuard {
     fn drop(&mut self) {
-        READ_SCOPE_STACK.with(|cell| {
+        if self.scope_seq == 0 {
+            return;
+        }
+        let _ = READ_SCOPE_STACK.try_with(|cell| {
             let mut stack = cell.borrow_mut();
-            if stack
-                .last()
-                .is_some_and(|(seq, _, _)| *seq == self.scope_seq)
-            {
-                stack.pop();
-            } else if let Some(pos) = stack.iter().rposition(|(seq, _, _)| *seq == self.scope_seq) {
+            if let Some(pos) = stack.iter().rposition(|(seq, _, _)| *seq == self.scope_seq) {
+                let is_top_for_cache = !stack[pos + 1..]
+                    .iter()
+                    .any(|(_, id, _)| *id == self.cache_id);
                 stack.remove(pos);
+                if !is_top_for_cache {
+                    for (_, id, pg) in stack.iter_mut() {
+                        if *id == self.cache_id {
+                            *pg = None;
+                        }
+                    }
+                }
             }
         });
     }
@@ -1912,15 +1975,45 @@ enum ShardProbeBytesResult {
 /// Sole owner of an underlying [`FinalizedBackend`] wrapped by a 64-shard S3-FIFO L1 hot-row
 /// cache with strict MVCC watermark isolation (`FM-06` / `L1-01`).
 ///
-/// Intentionally exposes **NO** `inner()` or `into_inner()` accessor so callers cannot bypass
-/// `commit_gen` invalidation or read-scope tracking.
+/// # Exclusive Backend Ownership Invariant
+///
+/// Callers MUST pass an owned concrete backend `B` (such as [`crate::MdbxBackend`],
+/// [`crate::RedbBackend`], or [`crate::MemBackend`]) — **NOT** a shared handle like `Arc<X>`
+/// where another clone is retained outside the cache. Writing around the wrapper would bypass the
+/// `commit_gen` seqlock and violate `FM-06` MVCC watermark isolation.
+///
+/// Intentionally exposes **NO** `inner()` or `into_inner()` accessor so callers cannot obtain an
+/// unguarded handle to `B`:
+///
+/// ```compile_fail,E0599
+/// use antelope_state::{CachedFinalizedBackend, L1CacheConfig, MemBackend};
+///
+/// let cache = CachedFinalizedBackend::new(
+///     MemBackend::new(),
+///     L1CacheConfig::with_capacity_bytes(64 * 1024),
+/// );
+/// let _raw = cache.inner();
+/// ```
+///
+/// ```compile_fail,E0599
+/// use antelope_state::{CachedFinalizedBackend, L1CacheConfig, MemBackend};
+///
+/// let cache = CachedFinalizedBackend::new(
+///     MemBackend::new(),
+///     L1CacheConfig::with_capacity_bytes(64 * 1024),
+/// );
+/// let _raw = cache.into_inner();
+/// ```
 pub struct CachedFinalizedBackend<B: FinalizedBackend> {
     inner: B,
     core: Arc<L1CacheCore>,
 }
 
 impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
-    /// Creates a new [`CachedFinalizedBackend`] owning `inner` exclusively.
+    /// Creates a new [`CachedFinalizedBackend`] taking exclusive ownership of `inner`.
+    ///
+    /// `inner` MUST be an owned concrete backend (e.g. `MdbxBackend`, `RedbBackend`, `MemBackend`)
+    /// with no external `Arc` clones or separate processes writing directly to the underlying store.
     #[must_use]
     pub fn new(inner: B, cfg: L1CacheConfig) -> Arc<Self> {
         Arc::new(Self {
@@ -1986,17 +2079,28 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
         } else {
             None
         };
-        let scope_seq = NEXT_SCOPE_SEQ.with(|seq| {
-            let cur = seq.get();
-            seq.set(cur.wrapping_add(1).max(1));
-            cur
-        });
-        READ_SCOPE_STACK.with(|cell| {
-            cell.borrow_mut()
-                .push((scope_seq, self.core.cache_id, pinned_gen));
-        });
+        let scope_seq = NEXT_SCOPE_SEQ
+            .try_with(|seq| {
+                let cur = seq.get();
+                seq.set(cur.wrapping_add(1).max(1));
+                cur
+            })
+            .unwrap_or(0);
+        let pushed_seq = if scope_seq != 0
+            && READ_SCOPE_STACK
+                .try_with(|cell| {
+                    cell.borrow_mut()
+                        .push((scope_seq, self.core.cache_id, pinned_gen));
+                })
+                .is_ok()
+        {
+            scope_seq
+        } else {
+            0
+        };
         Ok(Some(Box::new(L1ReadScopeGuard {
-            scope_seq,
+            scope_seq: pushed_seq,
+            cache_id: self.core.cache_id,
             _inner_guard: inner_guard,
         })))
     }
@@ -2392,6 +2496,13 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
         slot: StorageSlot,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StateError> {
+        if self.core.is_poisoned() {
+            self.core
+                .metrics
+                .bypass_poisoned
+                .fetch_add(1, Ordering::Relaxed);
+            return self.inner.get(slot, key);
+        }
         let l1_val = self.get_cached(slot, key)?;
         let inner_val = self.inner.get(slot, key)?;
         if l1_val != inner_val {
@@ -2399,16 +2510,11 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                 .metrics
                 .shadow_mismatches
                 .fetch_add(1, Ordering::Relaxed);
-            tracing::error!(
-                cache_id = self.core.cache_id,
-                slot = slot.table_name(),
-                key_len = key.len(),
-                "L1 hot-row cache shadow_verify mismatch between L1 and inner backend"
-            );
-            return Err(StateError::Backend(format!(
-                "L1 cache shadow_verify mismatch in slot {}",
-                slot.table_name()
-            )));
+            self.core.poison_now(&format!(
+                "shadow_verify mismatch in slot {} (key_len={})",
+                slot.table_name(),
+                key.len()
+            ));
         }
         Ok(inner_val)
     }
@@ -2453,6 +2559,20 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
 /// All mutations update/invalidate the shared L1 cache synchronously under the `commit_gen`
 /// seqlock. All reads bypass L1 directly to `inner` by default (`serve_writer_reads = false`) so
 /// consensus execution has zero Phase 1 L1 exposure.
+///
+/// Intentionally does **NOT** implement [`Clone`] to enforce the single-writer invariant at
+/// compile time:
+///
+/// ```compile_fail,E0599
+/// use antelope_state::{CachedFinalizedBackend, L1CacheConfig, MemBackend};
+///
+/// let (writer, _reader) = CachedFinalizedBackend::new(
+///     MemBackend::new(),
+///     L1CacheConfig::with_capacity_bytes(64 * 1024),
+/// )
+/// .into_split_handles();
+/// let _dup = writer.clone();
+/// ```
 pub struct WriterFinalizedHandle<B: FinalizedBackend> {
     shared: Arc<CachedFinalizedBackend<B>>,
 }
@@ -3057,7 +3177,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::backend::{DurabilityMode, MemBackend};
+    use crate::backend::{DurabilityMode, MemBackend, RedbBackend};
     use crate::keys::{encode_primary_row_key, encode_table_key, encode_u64_key};
     use crate::mdbx_backend::MdbxBackend;
     use crate::state::{FinalizedCheckpoint, META_CHECKPOINT_KEY};
@@ -3386,7 +3506,7 @@ mod tests {
         let mut shadow_cfg = L1CacheConfig::with_capacity_bytes(1024 * 1024);
         shadow_cfg.serve_writer_reads = true;
         shadow_cfg.shadow_verify = true;
-        let (w2, _r2) =
+        let (w2, r2) =
             CachedFinalizedBackend::new(MemBackend::new(), shadow_cfg).into_split_handles();
         w2.apply_batch(
             &[StorageWriteOp::Put {
@@ -3407,14 +3527,33 @@ mod tests {
             Some(b"truth".as_slice())
         );
         assert_eq!(w2.stats().shadow_mismatches_total, 0);
+        assert!(!w2.is_poisoned());
 
-        // Inject an artificial L1 corruption and prove shadow_verify fails loudly.
+        // Inject an artificial L1 corruption and prove shadow_verify logs, counts, poisons L1,
+        // and returns inner's authoritative value (`Ok(Some(b"truth"))`) without halting execution.
         w2.corrupt_cached_value_for_test(StorageSlot::KeyValue, &key, b"corrupt".to_vec());
-        let err = w2
-            .get(StorageSlot::KeyValue, &key)
-            .expect_err("shadow_verify must fail loudly on byte mismatch");
-        assert!(matches!(err, StateError::Backend(_)));
+        assert_eq!(
+            w2.get(StorageSlot::KeyValue, &key).unwrap().as_deref(),
+            Some(b"truth".as_slice())
+        );
         assert_eq!(w2.stats().shadow_mismatches_total, 1);
+        assert!(w2.is_poisoned());
+        assert!(w2.stats().poisoned);
+
+        // Subsequent reads through both writer and reader bypass L1 cleanly without incrementing
+        // `shadow_mismatches_total` further.
+        let bypass_before = w2.stats().bypass_poisoned;
+        assert_eq!(
+            w2.get(StorageSlot::KeyValue, &key).unwrap().as_deref(),
+            Some(b"truth".as_slice())
+        );
+        assert_eq!(
+            r2.get(StorageSlot::KeyValue, &key).unwrap().as_deref(),
+            Some(b"truth".as_slice())
+        );
+        let st_after_poison = w2.stats();
+        assert_eq!(st_after_poison.shadow_mismatches_total, 1);
+        assert!(st_after_poison.bypass_poisoned >= bypass_before + 2);
     }
 
     #[test]
@@ -3483,42 +3622,53 @@ mod tests {
     fn g03_mvcc_concurrency_stress_mdbx_16_readers_vs_500_commits() {
         let dir = tempdir().unwrap();
         let mdbx = MdbxBackend::open_or_create(dir.path(), DurabilityMode::NoMetaSync).unwrap();
-        let cfg = L1CacheConfig::with_capacity_bytes(2 * 1024 * 1024);
+        // Tight 128 KiB cache with 256 keys of 256 B each (~145 KiB accounted > ~102 KiB M budget)
+        // so real S3-FIFO evictions fire heavily alongside concurrent MVCC reads and commits.
+        let cfg = L1CacheConfig::with_capacity_bytes(128 * 1024);
         let (writer, reader) = CachedFinalizedBackend::new(mdbx, cfg).into_split_handles();
 
-        const NUM_KEYS: usize = 64;
+        const NUM_KEYS: usize = 256;
+        const VAL_LEN: usize = 256;
         const NUM_COMMITS: u32 = 500;
         const BASE_LIB: u32 = 100;
         const PINNED_READERS: usize = 8;
         const DYNAMIC_READERS: usize = 8;
 
+        let make_val = |lib: u32, idx: usize| -> Vec<u8> {
+            let fill = (lib as u8) ^ (idx as u8);
+            let mut val = vec![fill; VAL_LEN];
+            val[0..4].copy_from_slice(&lib.to_be_bytes());
+            val[4..8].copy_from_slice(&(idx as u32).to_be_bytes());
+            val
+        };
+
         let keys: Vec<Vec<u8>> = (0..NUM_KEYS)
             .map(|i| kv_key("eosio.token", 1, 1, i as u64))
             .collect();
 
-        // Seed block 100 state (`LIB = 100`): every key `i` stores `(100u32, i as u32)`.
+        // Seed block 100 state (`LIB = 100`).
         let mut init_ops = Vec::with_capacity(NUM_KEYS + 1);
         init_ops.push(make_ckpt_op(BASE_LIB));
         for (i, k) in keys.iter().enumerate() {
-            let mut val = [0u8; 8];
-            val[0..4].copy_from_slice(&BASE_LIB.to_be_bytes());
-            val[4..8].copy_from_slice(&(i as u32).to_be_bytes());
             init_ops.push(StorageWriteOp::Put {
                 slot: StorageSlot::KeyValue,
                 key: k.clone(),
-                value: val.to_vec(),
+                value: make_val(BASE_LIB, i),
             });
         }
         writer.apply_batch(&init_ops, None).unwrap();
 
-        // Warm all 64 keys into L1 BEFORE spawning readers.
+        // Warm keys into L1 (3 reads per key so rows promote through Ghost into `M` and force real
+        // evictions once `NUM_KEYS` exceeds the 128 KiB budget).
         for k in &keys {
             assert!(reader.get(StorageSlot::KeyValue, k).unwrap().is_some());
             assert!(reader.get(StorageSlot::KeyValue, k).unwrap().is_some());
+            assert!(reader.get(StorageSlot::KeyValue, k).unwrap().is_some());
         }
-        assert_eq!(reader.stats().live_entries, NUM_KEYS as u64);
+        assert!(reader.stats().live_entries > 0);
+        assert!(reader.stats().evictions_total > 0);
 
-        let pinned_barrier = Arc::new(Barrier::new(PINNED_READERS + 1));
+        let pinned_barrier = Arc::new(Barrier::new(PINNED_READERS + DYNAMIC_READERS + 1));
         let writer_done = Arc::new(AtomicBool::new(false));
         let keys_arc = Arc::new(keys);
         let mut handles = Vec::with_capacity(PINNED_READERS + DYNAMIC_READERS);
@@ -3535,12 +3685,13 @@ mod tests {
                 assert_eq!(wm.lib_block_num, BASE_LIB);
                 bar.wait();
                 let mut checks = 0u64;
-                while !done.load(Ordering::Acquire) || checks < 200 {
+                while !done.load(Ordering::Acquire) || checks < 20 {
                     for (i, k) in ks.iter().enumerate() {
                         let val = r
                             .get(StorageSlot::KeyValue, k)
                             .unwrap()
                             .expect("block 100 row must never disappear inside pinned scope");
+                        assert_eq!(val.len(), VAL_LEN);
                         let seen_lib = u32::from_be_bytes(val[0..4].try_into().unwrap());
                         let seen_idx = u32::from_be_bytes(val[4..8].try_into().unwrap());
                         assert_eq!(
@@ -3548,24 +3699,44 @@ mod tests {
                             "torn read in pinned LIB=100 scope for key {i}: saw LIB {seen_lib}"
                         );
                         assert_eq!(seen_idx, i as u32);
+                        assert_eq!(val[VAL_LEN - 1], (BASE_LIB as u8) ^ (i as u8));
                     }
                     checks += 1;
                 }
             }));
         }
 
-        // 8 dynamic readers continuously opening fresh MVCC scopes and asserting every key in a
-        // scope matches the exact `read_watermark().lib_block_num` (including deletions).
-        for _ in 0..DYNAMIC_READERS {
+        // 8 dynamic readers continuously opening fresh MVCC scopes (before, during, and after
+        // commits) and asserting every key in a scope matches `read_watermark().lib_block_num`.
+        for tid in 0..DYNAMIC_READERS {
             let r = reader.clone();
             let ks = Arc::clone(&keys_arc);
+            let bar = Arc::clone(&pinned_barrier);
             let done = Arc::clone(&writer_done);
             handles.push(thread::spawn(move || {
-                while !done.load(Ordering::Acquire) {
+                // Verify a pinned scope opened BEFORE commits sees BASE_LIB cleanly with L1 hits.
+                {
+                    let _pre_scope = r.begin_read_scope().unwrap();
+                    let wm = r.read_watermark().unwrap();
+                    assert_eq!(wm.lib_block_num, BASE_LIB);
+                    for i in 0..16 {
+                        let val = r.get(StorageSlot::KeyValue, &ks[i]).unwrap().unwrap();
+                        assert_eq!(u32::from_be_bytes(val[0..4].try_into().unwrap()), BASE_LIB);
+                    }
+                }
+                bar.wait();
+                let mut post_commit_pass = false;
+                loop {
+                    let is_done = done.load(Ordering::Acquire);
                     let _scope = r.begin_read_scope().unwrap();
                     let wm = r.read_watermark().unwrap();
                     let lib = wm.lib_block_num;
-                    for (i, k) in ks.iter().enumerate() {
+                    // Read a rotating slice + hot prefix twice per scope to exercise L1 hits,
+                    // admissions, evictions, and concurrent bypasses under contention.
+                    let start = (tid * 32) % NUM_KEYS;
+                    for offset in 0..NUM_KEYS {
+                        let i = (start + offset) % NUM_KEYS;
+                        let k = &ks[i];
                         let expected_deleted = lib > BASE_LIB && (i % 8 == 7) && (lib % 2 == 1);
                         let mut got = None;
                         let found = r
@@ -3582,6 +3753,7 @@ mod tests {
                             let bytes = got.unwrap_or_else(|| {
                                 panic!("torn read: key {i} missing at LIB {lib}")
                             });
+                            assert_eq!(bytes.len(), VAL_LEN);
                             let seen_lib = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
                             let seen_idx = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
                             assert_eq!(
@@ -3589,13 +3761,20 @@ mod tests {
                                 "torn read: key {i} had LIB {seen_lib} inside watermark LIB {lib}"
                             );
                             assert_eq!(seen_idx, i as u32);
+                            assert_eq!(bytes[VAL_LEN - 1], (lib as u8) ^ (i as u8));
                         }
+                    }
+                    if is_done {
+                        if post_commit_pass {
+                            break;
+                        }
+                        post_commit_pass = true;
                     }
                 }
             }));
         }
 
-        // Wait until all 8 LIB=100 readers are pinned before applying 500 commits.
+        // Wait until all 16 readers are initialized before applying 500 commits.
         pinned_barrier.wait();
 
         for step in 1..=NUM_COMMITS {
@@ -3609,13 +3788,10 @@ mod tests {
                         key: k.clone(),
                     });
                 } else {
-                    let mut val = [0u8; 8];
-                    val[0..4].copy_from_slice(&lib.to_be_bytes());
-                    val[4..8].copy_from_slice(&(i as u32).to_be_bytes());
                     batch.push(StorageWriteOp::Put {
                         slot: StorageSlot::KeyValue,
                         key: k.clone(),
-                        value: val.to_vec(),
+                        value: make_val(lib, i),
                     });
                 }
             }
@@ -3632,6 +3808,7 @@ mod tests {
         let final_lib = BASE_LIB + NUM_COMMITS;
         for (i, k) in keys_arc.iter().enumerate() {
             let got = reader.get(StorageSlot::KeyValue, k).unwrap().unwrap();
+            assert_eq!(got.len(), VAL_LEN);
             let seen_lib = u32::from_be_bytes(got[0..4].try_into().unwrap());
             assert_eq!(seen_lib, final_lib, "key {i} must reflect final LIB");
         }
@@ -3639,6 +3816,7 @@ mod tests {
         assert!(!st.poisoned);
         assert!(st.bypass_mvcc_stale > 0);
         assert!(st.hits_total > 0);
+        assert!(st.evictions_total > 0);
         assert!(st.resident_bytes <= st.capacity_bytes);
     }
 
@@ -3648,8 +3826,13 @@ mod tests {
         let (writer, reader) =
             CachedFinalizedBackend::new(MemBackend::new(), cfg).into_split_handles();
 
-        let keys: Arc<Vec<Vec<u8>>> =
-            Arc::new((0..32u64).map(|i| kv_key("eosio", 1, 2, i)).collect());
+        const NUM_KEYS: usize = 32;
+        const NUM_READERS: usize = 16;
+        let keys: Arc<Vec<Vec<u8>>> = Arc::new(
+            (0..NUM_KEYS as u64)
+                .map(|i| kv_key("eosio", 1, 2, i))
+                .collect(),
+        );
         let init_ops: Vec<StorageWriteOp> = keys
             .iter()
             .map(|k| StorageWriteOp::Put {
@@ -3659,32 +3842,48 @@ mod tests {
             })
             .collect();
         writer.apply_batch(&init_ops, None).unwrap();
+        // Warm all 32 keys into L1 (2 reads each -> hit on 2nd read and promotion).
         for k in keys.iter() {
+            assert_eq!(
+                reader.get(StorageSlot::KeyValue, k).unwrap().as_deref(),
+                Some(&0u32.to_be_bytes()[..])
+            );
             assert_eq!(
                 reader.get(StorageSlot::KeyValue, k).unwrap().as_deref(),
                 Some(&0u32.to_be_bytes()[..])
             );
         }
 
+        let start_barrier = Arc::new(Barrier::new(NUM_READERS + 1));
         let done = Arc::new(AtomicBool::new(false));
-        let mut handles = Vec::new();
-        for _ in 0..16 {
+        let mut handles = Vec::with_capacity(NUM_READERS);
+        for _ in 0..NUM_READERS {
             let r = reader.clone();
             let ks = Arc::clone(&keys);
+            let bar = Arc::clone(&start_barrier);
             let d = Arc::clone(&done);
             handles.push(thread::spawn(move || {
+                let mut last_epoch = [0u32; NUM_KEYS];
+                bar.wait();
                 while !d.load(Ordering::Acquire) {
-                    for k in ks.iter() {
+                    for (i, k) in ks.iter().enumerate() {
                         if let Some(val) = r.get(StorageSlot::KeyValue, k).unwrap() {
                             assert_eq!(val.len(), 4);
-                            let epoch = u32::from_be_bytes(val.try_into().unwrap());
-                            assert!(epoch <= 500);
+                            let seen_epoch = u32::from_be_bytes(val.try_into().unwrap());
+                            assert!(seen_epoch <= 500);
+                            assert!(
+                                seen_epoch >= last_epoch[i],
+                                "non-monotonic / stale L1 read on key {i}: saw epoch {seen_epoch} after {}",
+                                last_epoch[i]
+                            );
+                            last_epoch[i] = seen_epoch;
                         }
                     }
                 }
             }));
         }
 
+        start_barrier.wait();
         for epoch in 1..=500u32 {
             let ops: Vec<StorageWriteOp> = keys
                 .iter()
@@ -3716,7 +3915,10 @@ mod tests {
                 Some(&500u32.to_be_bytes()[..])
             );
         }
-        assert!(reader.stats().resident_bytes <= reader.stats().capacity_bytes);
+        let st = reader.stats();
+        assert!(st.hits_total > 0);
+        assert!(st.invalidations_total > 0);
+        assert!(st.resident_bytes <= st.capacity_bytes);
     }
 
     #[test]
@@ -3838,18 +4040,26 @@ mod tests {
         let (writer, reader) = CachedFinalizedBackend::new(mdbx, cfg).into_split_handles();
 
         let k = kv_key("eosio", 1, 1, 9);
+        let k_uncached = kv_key("eosio", 1, 1, 10);
         writer
             .apply_batch(
-                &[StorageWriteOp::Put {
-                    slot: StorageSlot::KeyValue,
-                    key: k.clone(),
-                    value: b"before".to_vec(),
-                }],
+                &[
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k.clone(),
+                        value: b"before".to_vec(),
+                    },
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k_uncached.clone(),
+                        value: b"u_before".to_vec(),
+                    },
+                ],
                 None,
             )
             .unwrap();
 
-        // Warm L1 and open a read scope on the writer thread.
+        // Open a read scope on the writer thread and warm ONLY `k` (leave `k_uncached` uncached).
         let scope = writer.begin_read_scope().unwrap();
         assert_eq!(
             writer.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
@@ -3859,34 +4069,89 @@ mod tests {
             writer.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
             Some(b"before".as_slice())
         );
+        assert_eq!(writer.stats().live_entries, 1);
 
         // Calling `apply_batch` on the SAME thread unpins MDBX's thread-local RO txn and bumps
         // `commit_gen`. Any read while `scope` is still open sees stale `pg != commit_gen` and
-        // bypasses L1 directly to `inner`, observing `"after"` cleanly (never stale `"before"`).
+        // MUST genuinely bypass L1 directly to `inner` (without hitting L1 or admitting new rows).
         writer
             .apply_batch(
-                &[StorageWriteOp::Put {
-                    slot: StorageSlot::KeyValue,
-                    key: k.clone(),
-                    value: b"after".to_vec(),
-                }],
+                &[
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k.clone(),
+                        value: b"after".to_vec(),
+                    },
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k_uncached.clone(),
+                        value: b"u_after".to_vec(),
+                    },
+                ],
                 None,
             )
             .unwrap();
 
+        let st_before = writer.stats();
         assert_eq!(
             writer.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
             Some(b"after".as_slice())
         );
+        let st_after_cached_writer = writer.stats();
+        assert_eq!(
+            st_after_cached_writer.bypass_mvcc_stale,
+            st_before.bypass_mvcc_stale + 1,
+            "stale scope read on cached key via writer must bypass L1"
+        );
+        assert_eq!(
+            st_after_cached_writer.hits_total, st_before.hits_total,
+            "stale scope read must not count as an L1 hit"
+        );
+
+        assert_eq!(
+            writer
+                .get(StorageSlot::KeyValue, &k_uncached)
+                .unwrap()
+                .as_deref(),
+            Some(b"u_after".as_slice())
+        );
+        let st_after_uncached = writer.stats();
+        assert_eq!(
+            st_after_uncached.bypass_mvcc_stale,
+            st_before.bypass_mvcc_stale + 2,
+            "stale scope read on uncached key must bypass L1"
+        );
+        assert_eq!(
+            st_after_uncached.live_entries, 1,
+            "stale scope bypass must not admit uncached key into L1"
+        );
+
         assert_eq!(
             reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
             Some(b"after".as_slice())
         );
+        let st_after_reader = reader.stats();
+        assert_eq!(
+            st_after_reader.bypass_mvcc_stale,
+            st_before.bypass_mvcc_stale + 3
+        );
+        assert_eq!(st_after_reader.hits_total, st_before.hits_total);
+
         drop(scope);
+        // Once the stale scope drops, unpinned reads hit L1 cleanly and admit `k_uncached`.
         assert_eq!(
             reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
             Some(b"after".as_slice())
         );
+        assert_eq!(reader.stats().hits_total, st_before.hits_total + 1);
+        assert_eq!(
+            reader
+                .get(StorageSlot::KeyValue, &k_uncached)
+                .unwrap()
+                .as_deref(),
+            Some(b"u_after".as_slice())
+        );
+        assert_eq!(reader.stats().live_entries, 2);
     }
 
     #[test]
@@ -4042,8 +4307,8 @@ mod tests {
     #[test]
     fn g03_public_one_hit_absent_spray_rejected_and_negative_cap_enforced() {
         let fault = FaultBackend::new(MemBackend::new());
-        // 512 KiB budget across 64 shards (~8 KiB/shard, ~1 KiB negative cap/shard).
-        let cfg = L1CacheConfig::with_capacity_bytes(512 * 1024);
+        // 1 MiB budget across 64 shards (~16 KiB/shard, ~2.2 KiB negative cap/shard).
+        let cfg = L1CacheConfig::with_capacity_bytes(1024 * 1024);
         let (writer, reader) =
             CachedFinalizedBackend::new(Arc::clone(&fault), cfg).into_split_handles();
 
@@ -4100,11 +4365,23 @@ mod tests {
             "1-hit absent spray must not evict hot live rows"
         );
 
-        // Now repeat 20 absent keys twice each -> 2nd miss hits Ghost `G` and admits `Absent` into `M`;
-        // 3rd lookup serves directly from negative L1 cache without hitting `inner`!
-        let repeated_absent: Vec<Vec<u8>> = (0..20u64)
-            .map(|i| kv_key("zero.balance", 1, 1, i))
-            .collect();
+        // Now repeat 20 absent keys in distinct shards twice each -> 2nd miss hits Ghost `G` and
+        // admits `Absent` into `M`; 3rd lookup serves directly from negative L1 cache without
+        // hitting `inner`!
+        let mut used_shards = [false; L1_NUM_SHARDS];
+        let mut repeated_absent = Vec::with_capacity(20);
+        for pk in 0..10_000u64 {
+            let candidate = kv_key("zero.balance", 1, 1, pk);
+            let idx = reader.shard_index_for_test(StorageSlot::KeyValue, &candidate);
+            if !used_shards[idx] {
+                used_shards[idx] = true;
+                repeated_absent.push(candidate);
+                if repeated_absent.len() == 20 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(repeated_absent.len(), 20);
         for k in &repeated_absent {
             assert_eq!(reader.get(StorageSlot::KeyValue, k).unwrap(), None); // 1st miss -> Ghost G
             assert_eq!(reader.get(StorageSlot::KeyValue, k).unwrap(), None); // 2nd miss -> Ghost hit -> M
@@ -4537,65 +4814,178 @@ mod tests {
         assert_eq!(reader.stats().live_entries, 0);
     }
 
-    #[test]
-    fn out_of_order_read_scope_drop_removes_exact_frame() {
-        let fault = FaultBackend::new(MemBackend::new());
+    fn assert_out_of_order_drop_poisons_remaining_scopes<B: FinalizedBackend + 'static>(
+        backend: B,
+    ) {
         let cfg = L1CacheConfig::with_capacity_bytes(512 * 1024);
-        let (writer, reader) =
-            CachedFinalizedBackend::new(Arc::clone(&fault), cfg).into_split_handles();
+        let (writer, reader) = CachedFinalizedBackend::new(backend, cfg).into_split_handles();
 
-        let k = kv_key("eosio", 1, 1, 123);
+        let k_uncached = kv_key("eosio.token", 1, 1, 501);
+        let k_cached = kv_key("eosio.token", 1, 1, 502);
+
+        // Commit gen 2 (`old`), warming ONLY `k_cached` into L1 while leaving `k_uncached` cold.
         writer
             .apply_batch(
-                &[StorageWriteOp::Put {
-                    slot: StorageSlot::KeyValue,
-                    key: k.clone(),
-                    value: b"gen1".to_vec(),
-                }],
+                &[
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k_uncached.clone(),
+                        value: b"old".to_vec(),
+                    },
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::KeyValue,
+                        key: k_cached.clone(),
+                        value: b"old_cached".to_vec(),
+                    },
+                ],
                 None,
             )
             .unwrap();
-        // Warm L1 at gen1.
         assert_eq!(
-            reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
-            Some(b"gen1".as_slice())
+            reader
+                .get(StorageSlot::KeyValue, &k_cached)
+                .unwrap()
+                .as_deref(),
+            Some(b"old_cached".as_slice())
         );
+        assert_eq!(reader.stats().live_entries, 1);
 
-        // Open `outer` at gen1, commit gen2, then open `inner` at gen2 on the same thread.
-        let outer = reader.begin_read_scope().unwrap();
-        writer
-            .apply_batch(
-                &[StorageWriteOp::Put {
-                    slot: StorageSlot::KeyValue,
-                    key: k.clone(),
-                    value: b"gen2".to_vec(),
-                }],
-                None,
-            )
+        // Scope `A` pins gen 2 (`k_uncached = old`, `k_cached = old_cached`) on this thread.
+        let scope_a = reader.begin_read_scope().unwrap();
+
+        // Writer commits gen 4 (`new`) on another thread so this thread's pinned RO txn stays at gen 2.
+        let writer = Arc::new(Mutex::new(writer));
+        {
+            let w = Arc::clone(&writer);
+            let ku = k_uncached.clone();
+            let kc = k_cached.clone();
+            thread::spawn(move || {
+                w.lock()
+                    .unwrap()
+                    .apply_batch(
+                        &[
+                            StorageWriteOp::Put {
+                                slot: StorageSlot::KeyValue,
+                                key: ku,
+                                value: b"new".to_vec(),
+                            },
+                            StorageWriteOp::Put {
+                                slot: StorageSlot::KeyValue,
+                                key: kc,
+                                value: b"new_cached".to_vec(),
+                            },
+                        ],
+                        None,
+                    )
+                    .unwrap();
+            })
+            .join()
             .unwrap();
-        let inner = reader.begin_read_scope().unwrap();
+        }
 
-        // Drop `outer` BEFORE `inner` (out-of-order drop). Only `outer`'s frame must be removed,
-        // leaving `inner`'s frame (`pinned_gen = Some(gen2)`) intact!
-        drop(outer);
+        // Open scopes `B` and `C` pinned at gen 4 on the SAME thread as `A`.
+        let scope_b = reader.begin_read_scope().unwrap();
+        let scope_c = reader.begin_read_scope().unwrap();
 
-        let reads_before = fault.read_calls.load(Ordering::Relaxed);
-        let bypass_before = reader.stats().bypass_mvcc_stale;
+        // Out-of-order drop of `B` (non-top for this cache!):
+        // The underlying backend's `RO` guard restores `A`'s gen 2 snapshot into TLS.
+        // Per RFC §2.4 rule 2, `L1ReadScopeGuard::drop` MUST invalidate `pinned_gen = None` on all
+        // remaining frames (`A` and `C`) so `C` bypasses L1 and NEVER admits `old` at gen 4!
+        drop(scope_b);
+
+        let st_before = reader.stats();
+        let c_val = reader.get(StorageSlot::KeyValue, &k_uncached).unwrap();
         assert_eq!(
-            reader.get(StorageSlot::KeyValue, &k).unwrap().as_deref(),
-            Some(b"gen2".as_slice())
+            c_val.as_deref(),
+            Some(b"old".as_slice()),
+            "inner backend RO guard restored A's gen 2 snapshot on out-of-order drop"
+        );
+        let st_after_uncached = reader.stats();
+        assert_eq!(
+            st_after_uncached.bypass_mvcc_stale,
+            st_before.bypass_mvcc_stale + 1,
+            "C.get(k_uncached) must bypass L1 after non-top drop of B"
         );
         assert_eq!(
-            fault.read_calls.load(Ordering::Relaxed),
-            reads_before,
-            "inner scope pinned at gen2 must still hit L1 after out-of-order outer drop"
+            st_after_uncached.misses_total, st_before.misses_total,
+            "C.get(k_uncached) must bypass before shard lookup"
         );
-        assert_eq!(reader.stats().bypass_mvcc_stale, bypass_before);
+        assert_eq!(
+            st_after_uncached.live_entries, 1,
+            "C.get(k_uncached) must NOT admit stale gen 2 bytes into L1 at gen 4"
+        );
 
-        drop(inner);
+        // Reading `k_cached` inside `C` must ALSO bypass L1 (no torn read mixing gen 4 L1 with gen 2 RO).
+        let c_cached_val = reader.get(StorageSlot::KeyValue, &k_cached).unwrap();
+        assert_eq!(c_cached_val.as_deref(), Some(b"old_cached".as_slice()));
+        let st_after_cached = reader.stats();
+        assert_eq!(
+            st_after_cached.bypass_mvcc_stale,
+            st_before.bypass_mvcc_stale + 2
+        );
+        assert_eq!(st_after_cached.hits_total, st_before.hits_total);
+
+        // An independent reader thread MUST observe `k_uncached = new` (never poisoned with `old`).
+        {
+            let r2 = reader.clone();
+            let ku = k_uncached.clone();
+            let kc = k_cached.clone();
+            thread::spawn(move || {
+                assert_eq!(
+                    r2.get(StorageSlot::KeyValue, &ku).unwrap().as_deref(),
+                    Some(b"new".as_slice())
+                );
+                assert_eq!(
+                    r2.get(StorageSlot::KeyValue, &ku).unwrap().as_deref(),
+                    Some(b"new".as_slice())
+                );
+                assert_eq!(
+                    r2.get(StorageSlot::KeyValue, &kc).unwrap().as_deref(),
+                    Some(b"new_cached".as_slice())
+                );
+            })
+            .join()
+            .unwrap();
+        }
+
+        // Drop `C` and `A` and verify thread-local stack is empty and unpinned reads see `new`.
+        drop(scope_c);
+        drop(scope_a);
         assert!(
-            READ_SCOPE_STACK.with(|cell| cell.borrow().is_empty()),
-            "thread-local read scope stack must be empty after both guards drop"
+            READ_SCOPE_STACK
+                .try_with(|cell| cell.borrow().is_empty())
+                .unwrap_or(false),
+            "thread-local read scope stack must be empty after all guards drop"
         );
+        assert_eq!(
+            reader
+                .get(StorageSlot::KeyValue, &k_uncached)
+                .unwrap()
+                .as_deref(),
+            Some(b"new".as_slice())
+        );
+        assert_eq!(
+            reader
+                .get(StorageSlot::KeyValue, &k_cached)
+                .unwrap()
+                .as_deref(),
+            Some(b"new_cached".as_slice())
+        );
+    }
+
+    #[test]
+    fn g03_out_of_order_read_scope_drop_poisons_remaining_scopes_mdbx() {
+        let dir = tempdir().unwrap();
+        let mdbx = MdbxBackend::open_or_create(dir.path(), DurabilityMode::NoMetaSync).unwrap();
+        assert_out_of_order_drop_poisons_remaining_scopes(mdbx);
+    }
+
+    #[test]
+    fn g03_out_of_order_read_scope_drop_poisons_remaining_scopes_redb() {
+        let dir = tempdir().unwrap();
+        let redb =
+            RedbBackend::open_or_create(dir.path().join("state.redb"), DurabilityMode::Deferred)
+                .unwrap();
+        assert_out_of_order_drop_poisons_remaining_scopes(redb);
     }
 }
