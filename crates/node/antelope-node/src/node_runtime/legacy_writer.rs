@@ -1,6 +1,6 @@
 //! Drive the DPoS phase on the same command channel and provider as its Savanna successor.
 
-use super::legacy_follower::LegacyFollower;
+use super::legacy_follower::{LegacyFollower, LegacyShipConfig, LegacyShipRecorder};
 use super::*;
 
 pub(super) struct LegacyWriter<B: FinalizedBackend> {
@@ -12,21 +12,105 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     snapshot_dir: PathBuf,
     snapshot_interval: Option<u64>,
     applied_since_boot: u64,
+    prepared_ship: PreparedShip,
+    blocks_hybrid_cutoff: Option<u32>,
+}
+
+fn build_legacy_ship_recorder(
+    config: &NodeRuntimeConfig,
+    storage: &NodeStorageConfig,
+    prepared_ship: &PreparedShip,
+    origin: StateOrigin,
+) -> Option<LegacyShipRecorder> {
+    let (archive, _) = prepared_ship.archive.as_ref()?;
+    let has_existing_ship = archive
+        .disk_stats()
+        .is_some_and(|st| st.total_block_count > 0);
+    if origin != StateOrigin::Genesis && !has_existing_ship {
+        return None;
+    }
+    let ship_cfg = LegacyShipConfig {
+        emit_traces: storage.ship_trace_history,
+        emit_deltas: storage.ship_chain_state_history,
+        trace_debug_mode: storage.ship_trace_history_debug_mode,
+        store_raw_block: prepared_ship.ship_store_raw_block,
+        hybrid_cutoff: prepared_ship.ship_hybrid_cutoff,
+        allows_pruned_prefix: config.ship_retain_blocks > 0
+            || storage.ship_max_retained_files.is_some(),
+    };
+    Some(LegacyShipRecorder::new(
+        archive.clone(),
+        ship_cfg,
+        config.spec.clone(),
+    ))
+}
+
+pub(super) fn verify_or_append_block_log(
+    log: &mut BlockLog,
+    entry: &ForkDbEntry,
+    sync: bool,
+) -> Result<()> {
+    if log
+        .last_block_num()
+        .is_some_and(|last| entry.block_num <= last)
+    {
+        if let Some(stored) = log.get_raw_block_by_num(entry.block_num)? {
+            ensure!(
+                stored == entry.raw_signed_block,
+                "existing block log disagrees with legacy replay at #{}",
+                entry.block_num
+            );
+        } else {
+            let stored_id = log.get_block_id_by_num(entry.block_num)?;
+            ensure!(
+                stored_id == Some(entry.block_id),
+                "existing block log disagrees with legacy replay at #{}",
+                entry.block_num
+            );
+        }
+        return Ok(());
+    }
+    log.append_raw_with_sync(
+        entry.block_num,
+        entry.block_id,
+        &entry.raw_signed_block,
+        sync,
+    )?;
+    Ok(())
 }
 
 impl<B: FinalizedBackend> LegacyWriter<B> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         config: &NodeRuntimeConfig,
+        storage: &NodeStorageConfig,
         state: ChainState<B>,
         cache_dir: Option<PathBuf>,
         mut log: BlockLog,
         forks: ForkDbStore,
         base: BlockLogBase,
+        genesis_raw_block: Option<Vec<u8>>,
+        replay_archive: Option<&crate::genesis_replay::archive::GenesisReplayArchive>,
+        prepared_ship: PreparedShip,
+        blocks_hybrid_cutoff: Option<u32>,
         snapshot_dir: PathBuf,
         telemetry: Arc<TelemetryHub>,
         light_cache_blocks: usize,
     ) -> Result<(Self, WriterStartupState)> {
+        if base.origin == StateOrigin::Genesis {
+            let raw_genesis = genesis_raw_block
+                .as_deref()
+                .context("missing legacy genesis block #1 bytes")?;
+            if log.last_block_num().is_none() {
+                log.append_raw_with_sync(base.block_num, base.block_id, raw_genesis, true)?;
+            } else if let Some(stored) = log.get_raw_block_by_num(base.block_num)? {
+                ensure!(
+                    stored == raw_genesis,
+                    "existing block log block #{} disagrees with legacy genesis",
+                    base.block_num
+                );
+            }
+        }
         // Below the checkpoint we have no predecessor signing context. Even a
         // perfectly linked fork_db index cannot authenticate the missing payloads.
         if let Some(last) = log.last_block_num() {
@@ -49,23 +133,121 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 base.block_num
             );
         }
-        let mut follower = LegacyFollower::open(
+        let ship_recorder =
+            build_legacy_ship_recorder(config, storage, &prepared_ship, base.origin);
+        if base.origin == StateOrigin::Genesis
+            && let Some(recorder) = &ship_recorder
+        {
+            let raw_genesis = genesis_raw_block
+                .as_deref()
+                .context("missing legacy genesis block #1 bytes for SHiP")?;
+            recorder.write_genesis(&state, raw_genesis, base.block_id)?;
+        }
+        let mut follower = LegacyFollower::open_with_ship(
             state,
             config.spec.clone(),
             config.engine,
             cache_dir,
             forks,
-            &mut log,
+            ship_recorder,
+            Some(&mut log),
             &mut |log, entry, sync| {
-                log.append_raw_with_sync(
-                    entry.block_num,
-                    entry.block_id,
-                    &entry.raw_signed_block,
-                    sync,
-                )?;
-                Ok(())
+                let Some(log) = log else {
+                    return Ok(());
+                };
+                verify_or_append_block_log(log, entry, sync)
             },
         )?;
+        if let Some(archive) = replay_archive
+            && !follower.ready()
+        {
+            let head_num = follower.head().block_num();
+            let last = archive.last_block_num();
+            let overlap = head_num.min(last);
+            if overlap >= 1 {
+                let archive_raw = archive.read_raw(overlap)?;
+                if let Some(stored_raw) = log.get_raw_block_by_num(overlap)? {
+                    ensure!(
+                        stored_raw == archive_raw,
+                        "archive disagrees with the node's verified history at #{overlap}"
+                    );
+                } else if overlap == head_num {
+                    let archive_id =
+                        SignedBlock::from_fc_bytes_exact(&archive_raw, "Spring archive block")?
+                            .block_id()?;
+                    ensure!(
+                        archive_id == follower.id(),
+                        "archive disagrees with the node's verified history at #{overlap}"
+                    );
+                }
+            }
+            let start_height = head_num.saturating_add(1);
+            if start_height <= last {
+                let started = Instant::now();
+                let mut applied = 0u32;
+                for height in start_height..=last {
+                    if follower.ready() {
+                        break;
+                    }
+                    let raw = archive.read_raw(height)?;
+                    let block = SignedBlock::from_fc_bytes_exact(&raw, "Spring archive block")?;
+                    ensure!(
+                        block.block_num() == height
+                            && block.signed_header.header.previous == follower.id(),
+                        "Spring archive block #{height} does not extend verified head"
+                    );
+                    follower
+                        .push_archive_block(&block, &raw, &mut |entry, sync| {
+                            verify_or_append_block_log(&mut log, entry, sync)
+                        })
+                        .with_context(|| format!("replaying Spring archive block #{height}"))?;
+                    applied += 1;
+                    if height.is_multiple_of(1000) {
+                        tracing::info!(height, last, "replaying Spring archive");
+                    }
+                }
+                follower.flush_archive_batch(&mut |entry, sync| {
+                    verify_or_append_block_log(&mut log, entry, sync)
+                })?;
+                if applied > 0 {
+                    let elapsed = started.elapsed();
+                    let bps = f64::from(applied) / elapsed.as_secs_f64().max(1e-6);
+                    tracing::info!(
+                        replayed_blocks = applied,
+                        head = follower.head().block_num(),
+                        lib = follower.lib().0,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        blocks_per_sec = format_args!("{bps:.1}"),
+                        "finished legacy Spring archive replay batch"
+                    );
+                }
+            }
+        }
+        Self::from_follower(
+            config,
+            follower,
+            log,
+            base,
+            prepared_ship,
+            blocks_hybrid_cutoff,
+            snapshot_dir,
+            telemetry,
+            light_cache_blocks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_follower(
+        config: &NodeRuntimeConfig,
+        mut follower: LegacyFollower<B>,
+        log: BlockLog,
+        base: BlockLogBase,
+        prepared_ship: PreparedShip,
+        blocks_hybrid_cutoff: Option<u32>,
+        snapshot_dir: PathBuf,
+        telemetry: Arc<TelemetryHub>,
+        light_cache_blocks: usize,
+    ) -> Result<(Self, WriterStartupState)> {
         let (lib_block_num, lib_block_id) = follower.lib();
         let initial_head = HeadState {
             block_num: follower.head().block_num(),
@@ -88,7 +270,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             StateOrigin::Snapshot => BootMode::Snapshot {
                 block_num: base.block_num,
             },
-            StateOrigin::Genesis => bail!("legacy follower requires a trusted checkpoint"),
+            StateOrigin::Genesis => BootMode::Genesis {
+                block_num: base.block_num,
+            },
         };
         let provider = Arc::new(RuntimeBlockProvider::new_with_light_cache_capacity(
             config.chain_id,
@@ -98,11 +282,20 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             light_cache_blocks,
         ));
         provider.set_block_log_base(base.block_num);
+        if let Some((archive, _)) = &prepared_ship.archive {
+            let reader = Arc::clone(&provider);
+            archive.set_block_lookup(Some(Arc::new(move |height| {
+                reader.get_raw_block_by_num(height)
+            })));
+        }
         follower.set_gate(Arc::clone(&provider.block_gate));
         let info = Arc::new(RwLock::new(None));
         let startup = WriterStartupState {
             provider: Arc::clone(&provider),
-            ship_archive: None,
+            ship_archive: prepared_ship
+                .archive
+                .as_ref()
+                .map(|(archive, _)| archive.clone()),
             initial_head,
             boot_mode,
             active_chain_id: config.chain_id,
@@ -120,6 +313,8 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             snapshot_dir,
             snapshot_interval: config.snapshot_interval_blocks.filter(|&n| n > 0),
             applied_since_boot: 0,
+            prepared_ship,
+            blocks_hybrid_cutoff,
         };
         writer.publish(None)?;
         writer.telemetry.record_initial_head(
@@ -268,12 +463,29 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         let telemetry = &self.telemetry;
         let changed = !known
             && self.follower.push(&block, &raw, &mut |entry, sync| {
-                provider.append_finalized_to_log_with_sync(
-                    entry.block_num,
-                    entry.block_id,
-                    &entry.raw_signed_block,
-                    sync,
-                )?;
+                if provider.block_log_last_num() >= entry.block_num {
+                    if let Some(stored) = provider.get_raw_block_by_num(entry.block_num) {
+                        ensure!(
+                            stored == entry.raw_signed_block,
+                            "existing block log disagrees with legacy replay at #{}",
+                            entry.block_num
+                        );
+                    } else {
+                        let stored = provider.block_id_for_num(entry.block_num);
+                        ensure!(
+                            stored == Some(entry.block_id),
+                            "existing block log disagrees with legacy replay at #{}",
+                            entry.block_num
+                        );
+                    }
+                } else {
+                    provider.append_finalized_to_log_with_sync(
+                        entry.block_num,
+                        entry.block_id,
+                        &entry.raw_signed_block,
+                        sync,
+                    )?;
+                }
                 provider.retire_logged(entry.block_num, entry.block_id, telemetry);
                 Ok(())
             })?;
@@ -356,8 +568,28 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     pub(super) fn handoff(
         self,
         tier: ExecutionTier,
-    ) -> Result<(SavannaChainController<B>, ForkDbStore)> {
-        self.follower.into_savanna(tier)
+    ) -> Result<(SavannaChainController<B>, ForkDbStore, PreparedShip)> {
+        let (controller, forks) = self.follower.into_savanna(tier)?;
+        Ok((controller, forks, self.prepared_ship))
+    }
+
+    fn verify_hybrid_cutoffs(&mut self) -> Result<()> {
+        self.provider.sync_block_log()?;
+        self.follower.flush()?;
+        let committed_lib = self.follower.lib().0;
+        if let Some(cutoff) = self.blocks_hybrid_cutoff {
+            ensure!(
+                cutoff <= committed_lib,
+                "Hybrid BlockLog cutoff block #{cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+            );
+        }
+        if let Some(cutoff) = self.prepared_ship.ship_hybrid_cutoff {
+            ensure!(
+                cutoff <= committed_lib,
+                "Hybrid SHiP cutoff block #{cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+            );
+        }
+        Ok(())
     }
 
     /// Stop consuming commands at the critical block. Already queued descendants
@@ -395,6 +627,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 }
                 WriterCommand::ExportSnapshotSync { output_path, reply } => {
                     let _ = reply.send(self.export(output_path));
+                }
+                WriterCommand::VerifyHybridCutoffs { reply } => {
+                    let _ = reply.send(self.verify_hybrid_cutoffs());
                 }
                 // Producer RPCs, votes, transaction admission and HA are disabled
                 // before dispatch; a closed caller must never halt peer following.

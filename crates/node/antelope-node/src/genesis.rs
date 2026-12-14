@@ -41,7 +41,7 @@ use antelope_primitives::{
     FcEncode, FcWriter, FinalityExtension, FinalityLeafNode, HeaderExtension,
     IncrementalMerkleTree, KeyWeight, LegacyProducerKey, LegacyProducerSchedule, Name,
     PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule, QcClaim, SavannaValidState,
-    WirePublicKey,
+    SignedBlock, SignedBlockHeader, WirePublicKey, WireSignature,
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
@@ -51,8 +51,8 @@ use antelope_state::types::{
     UsageAccumulator, WasmConfig as StateWasmConfig,
 };
 use antelope_state::{
-    ChainState, FinalizedBackend, ReversibleLimits, SINGLETON_KEY, SnapshotExportSummary,
-    StorageSlot,
+    ChainState, FinalizedBackend, FinalizedCheckpointV2, ReversibleLimits, SINGLETON_KEY,
+    SnapshotExportSummary, StorageSlot,
 };
 use antelope_wasm_frontend::{WasmConfig as FrontendWasmConfig, whitelisted_intrinsics_for_mask};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -1882,6 +1882,56 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Builds Spring's unsigned synthetic block `#1` from a legacy genesis header.
+#[must_use]
+pub fn legacy_genesis_signed_block_from_header(header: BlockHeader) -> SignedBlock {
+    SignedBlock {
+        signed_header: SignedBlockHeader {
+            header,
+            producer_signature: WireSignature::K1([0; 65]),
+        },
+        transactions: Vec::new(),
+        block_extensions: Vec::new(),
+    }
+}
+
+/// Builds Spring's unsigned synthetic block `#1` from a resolved [`LegacySpringGenesisState`].
+#[must_use]
+pub fn legacy_genesis_signed_block(genesis: &LegacySpringGenesisState) -> SignedBlock {
+    legacy_genesis_signed_block_from_header(genesis.header.clone())
+}
+
+/// Seeds the legacy Spring genesis tables, encodes the block `#1` legacy `block_state` and
+/// finalized checkpoint, flushes everything atomically into the finalized backend, and syncs it.
+pub fn seed_legacy_genesis_checkpoint_state<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    spec: &ChainSpec,
+    genesis: &LegacySpringGenesisState,
+) -> Result<()> {
+    let replay = antelope_chain::legacy_dpos::LegacyReplayState::from_genesis(
+        spec.clone(),
+        genesis.header.timestamp,
+        genesis.spring_genesis.initial_key.clone(),
+    )?;
+    ensure!(
+        replay.block_id() == genesis.genesis_block_id,
+        "legacy genesis block ID mismatch"
+    );
+    let block_state_bytes = replay.encode_genesis_checkpoint()?;
+    let block_time_us = spec.timing.slot_to_timestamp_us(genesis.header.timestamp)?;
+    seed_legacy_genesis_chain_state(state, spec, genesis)?;
+    state.put_block_state_raw_staged(block_state_bytes)?;
+    state.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
+        block_num: GENESIS_BLOCK_NUM,
+        block_id: genesis.genesis_block_id.0,
+        block_time_us,
+    })?;
+    state.flush_uncommitted_to_finalized()?;
+    state.sync_backend()?;
+    state.set_committed_lib_block_num(GENESIS_BLOCK_NUM);
     Ok(())
 }
 

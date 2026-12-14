@@ -7,19 +7,263 @@ use std::sync::Arc;
 
 use antelope_chain::{
     ChainError, ExecutionTier, SavannaChainController,
-    exec::LegacyBlockExecutor,
+    exec::{LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::{LegacyDposState, LegacyReplayState},
+    ship::{ShipBlockDeltas, write_ship_genesis_deltas},
     state_wasm_config_to_frontend,
 };
 use antelope_primitives::{BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, SignedBlock};
 use antelope_state::{
     ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
-    FinalizedBackend, StateError,
+    FinalizedBackend, StateError, StateStore,
 };
 use anyhow::{Context, Result, ensure};
 
 use super::{BlockGate, LocalApplyError, UnlinkableBlockError};
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
+use crate::ship_server::{BlockPosition, ShipArchive, ShipBlockRecord};
+use crate::ship_store::ShipStorageFormat;
+use crate::ship_traces::{ShipBlockTraceInputs, pack_block_ship_traces};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LegacyShipConfig {
+    pub emit_traces: bool,
+    pub emit_deltas: bool,
+    pub trace_debug_mode: bool,
+    pub store_raw_block: bool,
+    pub hybrid_cutoff: Option<u32>,
+    pub allows_pruned_prefix: bool,
+}
+
+pub(super) struct LegacyShipRecorder {
+    archive: ShipArchive,
+    cfg: LegacyShipConfig,
+    spec: ChainSpec,
+    pending: VecDeque<ShipBlockRecord>,
+}
+
+impl LegacyShipRecorder {
+    pub(super) fn new(archive: ShipArchive, cfg: LegacyShipConfig, spec: ChainSpec) -> Self {
+        Self {
+            archive,
+            cfg,
+            spec,
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn write_genesis<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        raw_genesis: &[u8],
+        id: Checksum256,
+    ) -> Result<()> {
+        let deltas = self
+            .cfg
+            .emit_deltas
+            .then(|| {
+                let mut bytes = Vec::new();
+                write_ship_genesis_deltas(state, &mut bytes)?;
+                Ok::<_, anyhow::Error>(bytes)
+            })
+            .transpose()?;
+        let record = ShipBlockRecord {
+            block_num: 1,
+            block_id: id,
+            prev_block_id: Some(Checksum256::default()),
+            raw_block: self.cfg.store_raw_block.then(|| raw_genesis.to_vec()),
+            // Synthetic block #1 seeds the database and executes no transactions.
+            traces: self.cfg.emit_traces.then(|| vec![0]),
+            deltas,
+            finality_data: None,
+        };
+        let pos = BlockPosition {
+            block_num: 1,
+            block_id: id,
+        };
+        self.record_block(record, pos)?;
+        self.archive
+            .flush_irreversible(1)
+            .context("flushing legacy genesis SHiP record")?;
+        self.archive
+            .sync_disk()
+            .context("syncing legacy genesis SHiP record")?;
+        Ok(())
+    }
+
+    fn needs_execution_history(&self) -> bool {
+        self.cfg.emit_traces || self.cfg.emit_deltas
+    }
+
+    fn build_record(
+        &self,
+        block: &SignedBlock,
+        raw: &[u8],
+        id: Checksum256,
+        traces: Option<LegacyBlockTraces>,
+        deltas: Option<ShipBlockDeltas>,
+    ) -> Result<ShipBlockRecord> {
+        let header = &block.signed_header.header;
+        let packed_traces = if self.cfg.emit_traces {
+            let traces = traces.context("missing legacy execution traces for SHiP")?;
+            Some(pack_block_ship_traces(
+                &ShipBlockTraceInputs {
+                    block,
+                    block_time_us: self.spec.timing.slot_to_timestamp_us(header.timestamp)?,
+                    prev_block_id: &header.previous,
+                    no_dup_deferred_id_active: traces.no_dup_deferred_id_active,
+                    onblock: traces.onblock_trace.as_ref(),
+                    onblock_extras: traces.onblock_trace_extras.as_ref(),
+                    traces: &traces.transaction_traces,
+                    extras: Some(&traces.ship_trace_extras),
+                    deltas: deltas.as_ref(),
+                },
+                self.cfg.trace_debug_mode,
+            )?)
+        } else {
+            None
+        };
+        let packed_deltas = if self.cfg.emit_deltas {
+            deltas.map(|d| d.to_ship_bytes()).transpose()?
+        } else {
+            None
+        };
+        Ok(ShipBlockRecord {
+            block_num: block.block_num(),
+            block_id: id,
+            prev_block_id: Some(header.previous),
+            raw_block: self.cfg.store_raw_block.then(|| raw.to_vec()),
+            traces: packed_traces,
+            deltas: packed_deltas,
+            finality_data: None,
+        })
+    }
+
+    fn record_block(&self, record: ShipBlockRecord, lib: BlockPosition) -> Result<()> {
+        let head = BlockPosition {
+            block_num: record.block_num,
+            block_id: record.block_id,
+        };
+        let is_spring = self.archive.disk_format() == Some(ShipStorageFormat::Spring);
+        // Spring has no raw-block catalog; finality-only legacy blocks carry no streams.
+        if is_spring
+            && record.raw_block.is_none()
+            && record.traces.is_none()
+            && record.deltas.is_none()
+            && record.finality_data.is_none()
+        {
+            return Ok(());
+        }
+        if let Some(cutoff) = self.cfg.hybrid_cutoff
+            && head.block_num <= cutoff
+        {
+            let stored = self.archive.get_block_id(head.block_num);
+            ensure!(
+                stored == Some(head.block_id),
+                "Hybrid SHiP history at #{} disagrees with legacy replay (stored {:?}, expected {})",
+                head.block_num,
+                stored,
+                head.block_id
+            );
+            return Ok(());
+        }
+        if let Some(stats) = self.archive.disk_stats()
+            && stats.total_block_count > 0
+            && head.block_num <= stats.last_block_num
+        {
+            if self.cfg.allows_pruned_prefix && head.block_num < stats.begin_block_num {
+                return Ok(());
+            }
+            let stored = self.archive.get_block_id(head.block_num);
+            if stored.is_none()
+                && is_spring
+                && !self.cfg.emit_traces
+                && !self.cfg.emit_deltas
+                && record.finality_data.is_none()
+                && head.block_num < stats.begin_block_num
+            {
+                return Ok(());
+            }
+            ensure!(
+                stored == Some(head.block_id),
+                "existing SHiP history is missing block #{} or disagrees with legacy replay",
+                head.block_num
+            );
+            if let Some(existing) = self.archive.get_block(head.block_num)
+                && (!self.cfg.emit_traces || existing.traces.is_some())
+                && (!self.cfg.emit_deltas || existing.deltas.is_some())
+                && (!self.cfg.store_raw_block || existing.raw_block.is_some())
+            {
+                return Ok(());
+            }
+            ensure!(
+                head.block_num == stats.last_block_num
+                    && self
+                        .cfg
+                        .hybrid_cutoff
+                        .is_none_or(|cutoff| head.block_num > cutoff),
+                "existing SHiP history has missing streams at block #{}",
+                head.block_num
+            );
+        }
+        self.archive
+            .try_record_block(record, head, lib)
+            .with_context(|| format!("writing legacy SHiP block #{}", head.block_num))?;
+        Ok(())
+    }
+
+    fn flush_prefix(&mut self, count: usize, lib: BlockPosition, sync: bool) -> Result<()> {
+        for _ in 0..count {
+            let record = self
+                .pending
+                .pop_front()
+                .context("missing staged legacy SHiP block at LIB advancement")?;
+            self.record_block(record, lib)?;
+        }
+        self.archive
+            .flush_irreversible(lib.block_num)
+            .with_context(|| format!("flushing legacy SHiP through #{}", lib.block_num))?;
+        if sync {
+            self.archive
+                .sync_disk()
+                .with_context(|| format!("syncing legacy SHiP through #{}", lib.block_num))?;
+        }
+        Ok(())
+    }
+
+    fn flush_remaining_for_handoff(&mut self, lib: BlockPosition) -> Result<()> {
+        while let Some(record) = self.pending.pop_front() {
+            self.record_block(record, lib)?;
+        }
+        self.archive
+            .flush_irreversible(lib.block_num)
+            .with_context(|| {
+                format!(
+                    "flushing legacy SHiP for Savanna handoff #{}",
+                    lib.block_num
+                )
+            })?;
+        self.archive
+            .sync_disk()
+            .context("syncing legacy SHiP for Savanna handoff")?;
+        Ok(())
+    }
+
+    fn flush_and_sync(&self, lib: u32) -> Result<()> {
+        self.archive
+            .flush_irreversible(lib)
+            .with_context(|| format!("flushing legacy SHiP at #{lib}"))?;
+        self.archive
+            .sync_disk()
+            .context("syncing legacy SHiP store")?;
+        Ok(())
+    }
+}
+
+type ExtendedLegacyState = (
+    LegacyReplayState,
+    Option<(LegacyBlockTraces, Option<ShipBlockDeltas>)>,
+);
 
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
     state: ChainState<B>,
@@ -40,6 +284,7 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     // executed, and it is not held against the sender, so a resend must not pay that
     // cost again. Cleared whenever the selected branch changes.
     refused: RefusedIds,
+    ship: Option<LegacyShipRecorder>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -66,6 +311,9 @@ impl SideBudget {
 }
 
 const MAX_REFUSED_IDS: usize = 1024;
+/// Maximum finalized legacy blocks buffered between durable sync boundaries during offline
+/// archive / block-log replay (strictly BlockLog + SHiP durable before MDBX commit).
+pub(super) const ARCHIVE_REPLAY_SYNC_INTERVAL: u32 = 256;
 
 #[derive(Default)]
 struct RefusedIds {
@@ -104,14 +352,43 @@ fn rank(head: &LegacyReplayState) -> (u32, u32, Checksum256) {
 }
 
 impl<B: FinalizedBackend> LegacyFollower<B> {
+    #[cfg(test)]
     pub(super) fn open(
-        mut state: ChainState<B>,
+        state: ChainState<B>,
         spec: ChainSpec,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
         fork_db: ForkDbStore,
         log: &mut BlockLog,
         before_commit: &mut impl FnMut(&mut BlockLog, &ForkDbEntry, bool) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_with_ship(
+            state,
+            spec,
+            tier,
+            cache_dir,
+            fork_db,
+            None,
+            Some(log),
+            &mut |log, entry, sync| {
+                if let Some(log) = log {
+                    before_commit(log, entry, sync)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_with_ship(
+        mut state: ChainState<B>,
+        spec: ChainSpec,
+        tier: ExecutionTier,
+        cache_dir: Option<PathBuf>,
+        fork_db: ForkDbStore,
+        ship: Option<LegacyShipRecorder>,
+        mut log: Option<&mut BlockLog>,
+        before_commit: &mut impl FnMut(Option<&mut BlockLog>, &ForkDbEntry, bool) -> Result<()>,
     ) -> Result<Self> {
         let anchor = LegacyReplayState::from_chain_state(spec, &mut state)?;
         let gp = state
@@ -129,13 +406,17 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             fork_db,
             side_budget: SideBudget::default(),
             refused: RefusedIds::default(),
+            ship,
             gate: None,
             failed: false,
         };
-        let inserted = follower.replay_log(log)?;
+        let inserted = match log.as_deref() {
+            Some(block_log) => follower.replay_log(block_log)?,
+            None => false,
+        };
         let count = follower.fork_db.len();
-        follower.replay_forks(log)?;
-        follower.finalize(&mut |entry, last| before_commit(log, entry, last))?;
+        follower.replay_forks(log.as_deref())?;
+        follower.finalize(&mut |entry, last| before_commit(log.as_deref_mut(), entry, last))?;
         follower.trim_side_branches(None);
         if inserted || follower.fork_db.len() != count {
             follower.fork_db.persist()?;
@@ -149,6 +430,40 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let count = self.fork_db.len();
         let mut height = self.head().block_num();
         let last = log.last_block_num().unwrap_or(0);
+        let batch_cap = self
+            .state
+            .reversible_limits()
+            .max_in_memory_blocks
+            .clamp(1, ARCHIVE_REPLAY_SYNC_INTERVAL);
+        let mut uncommitted_legacy: u32 = 0;
+        let flush_uncommitted =
+            |follower: &mut Self, count: &mut u32, commit_height: u32| -> Result<()> {
+                if *count == 0 {
+                    return Ok(());
+                }
+                if follower.ship.is_some() {
+                    let lib_id = follower
+                        .at(commit_height)
+                        .context("missing replayed legacy LIB state")?
+                        .block_id();
+                    if let Some(ship) = &mut follower.ship {
+                        ship.flush_prefix(
+                            *count as usize,
+                            BlockPosition {
+                                block_num: commit_height,
+                                block_id: lib_id,
+                            },
+                            true,
+                        )?;
+                    }
+                }
+                follower
+                    .state
+                    .commit_irreversible_with_sync(commit_height, true)?;
+                follower.path.drain(..(*count as usize));
+                *count = 0;
+                Ok(())
+            };
         while height < last && !self.ready() {
             height += 1;
             let raw = log
@@ -160,11 +475,17 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 block.block_num() == height && log.get_block_id_by_num(height)? == Some(id),
                 "finalized block #{height} disagrees with block log index"
             );
-            self.extend(&block)
+            if !block.signed_header.header.is_legacy_block() {
+                // Flush all preceding legacy blocks before entering the signed transition.
+                flush_uncommitted(self, &mut uncommitted_legacy, height - 1)?;
+            }
+            self.extend(&block, &raw)
                 .with_context(|| format!("replaying finalized DPoS block #{height}"))?;
             if self.head().is_legacy_block() {
-                self.state.commit_irreversible_with_sync(height, true)?;
-                self.path.pop_front();
+                uncommitted_legacy += 1;
+                if uncommitted_legacy >= batch_cap {
+                    flush_uncommitted(self, &mut uncommitted_legacy, height)?;
+                }
                 continue;
             }
 
@@ -188,10 +509,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 })?;
             }
         }
+        if uncommitted_legacy > 0 {
+            let tip_height = self.head().block_num();
+            flush_uncommitted(self, &mut uncommitted_legacy, tip_height)?;
+        }
         Ok(self.fork_db.len() != count)
     }
 
-    fn replay_forks(&mut self, log: &BlockLog) -> Result<()> {
+    fn replay_forks(&mut self, log: Option<&BlockLog>) -> Result<()> {
         let fixed = (self.head().block_num(), self.id());
         let mut stale = HashSet::new();
         let mut proper = Vec::new();
@@ -212,7 +537,8 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 }
                 continue;
             }
-            let block = SignedBlock::from_fc_bytes_exact(&entry.raw_signed_block, "fork_db block")?;
+            let raw = entry.raw_signed_block.clone();
+            let block = SignedBlock::from_fc_bytes_exact(&raw, "fork_db block")?;
             ensure!(
                 block.block_id()? == id && block.signed_header.header.previous == entry.previous_id,
                 "fork_db metadata mismatch for {id}"
@@ -227,7 +553,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 stale.insert(id);
                 continue;
             }
-            self.consider(&block, id)
+            self.consider(&block, &raw, id)
                 .with_context(|| format!("replaying DPoS fork_db block {id}"))?;
         }
 
@@ -238,13 +564,16 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             let entry = self.fork_db.get_by_id(id).expect("retained during replay");
             let parent = entry.previous_id;
             let critical = self.head().block_num();
+            let in_log = match log {
+                Some(block_log) if entry.block_num - 1 > critical => {
+                    block_log.get_block_id_by_num(entry.block_num - 1)? == Some(parent)
+                }
+                _ => false,
+            };
             ensure!(
                 self.ready()
                     && entry.block_num > critical
-                    && (parent == self.id()
-                        || proper.binary_search(&parent).is_ok()
-                        || (entry.block_num - 1 > critical
-                            && log.get_block_id_by_num(entry.block_num - 1)? == Some(parent))),
+                    && (parent == self.id() || proper.binary_search(&parent).is_ok() || in_log),
                 "proper Savanna fork_db block {id} does not descend from the critical block"
             );
         }
@@ -266,6 +595,19 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        if self.ship.is_some() {
+            let tip_lib_num = self.tip().last_irreversible_block_num();
+            let tip_lib_id = self
+                .at(tip_lib_num)
+                .context("missing legacy handoff LIB state")?
+                .block_id();
+            if let Some(ship) = &mut self.ship {
+                ship.flush_remaining_for_handoff(BlockPosition {
+                    block_num: tip_lib_num,
+                    block_id: tip_lib_id,
+                })?;
+            }
+        }
         let handoff = self
             .path
             .pop_back()
@@ -335,7 +677,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             previous_id: block.signed_header.header.previous,
             raw_signed_block: packed,
         })?;
-        let changed = match self.consider(block, id) {
+        let changed = match self.consider(block, raw, id) {
             Ok(changed) => changed,
             Err(err) => {
                 self.fork_db.remove(&id);
@@ -363,6 +705,90 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         Ok(changed)
     }
 
+    /// Push one block from an offline Spring archive during genesis bootstrap, batching durable
+    /// `BlockLog` + `SHiP` + MDBX + `fork_db` syncs every `ARCHIVE_REPLAY_SYNC_INTERVAL` finalized
+    /// blocks while strictly preserving BlockLog/SHiP-before-MDBX crash ordering.
+    ///
+    /// Callers MUST invoke [`Self::flush_archive_batch`] after the archive loop finishes (or
+    /// reaches [`Self::ready`]) to durably commit the final partial batch.
+    pub(super) fn push_archive_block(
+        &mut self,
+        block: &SignedBlock,
+        raw: &[u8],
+        before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
+    ) -> Result<bool> {
+        ensure!(
+            !self.failed,
+            "legacy follower requires restart after storage failure"
+        );
+        ensure!(!self.ready(), "critical block requires Savanna handoff");
+        ensure!(
+            !block.is_proper_svnn_block(),
+            "proper Savanna block before critical block"
+        );
+        let id = block.block_id()?;
+        if self.known(&id) {
+            return Ok(false);
+        }
+        let height = block.block_num();
+        ensure!(
+            height > self.logged_transition,
+            "fork conflicts with logged transition"
+        );
+        let packed = block.to_fc_bytes()?;
+        ensure!(
+            packed == raw,
+            "legacy block #{height} does not match wire bytes"
+        );
+        self.fork_db.insert(ForkDbEntry {
+            block_num: height,
+            block_id: id,
+            previous_id: block.signed_header.header.previous,
+            raw_signed_block: packed,
+        })?;
+        let changed = match self.consider(block, raw, id) {
+            Ok(changed) => changed,
+            Err(err) => {
+                self.fork_db.remove(&id);
+                return Err(err);
+            }
+        };
+        self.failed = true;
+        if changed {
+            self.refused.clear();
+            let batch_cap = self
+                .state
+                .reversible_limits()
+                .max_in_memory_blocks
+                .clamp(1, ARCHIVE_REPLAY_SYNC_INTERVAL);
+            let finalizable = self.tip().last_irreversible_block_num() - u32::from(self.ready());
+            if finalizable.saturating_sub(self.lib().0) >= batch_cap {
+                self.finalize(before_commit)?;
+                self.fork_db.persist()?;
+            }
+        }
+        self.failed = false;
+        Ok(changed)
+    }
+
+    /// Durably flushes any remaining finalized blocks and reversible `fork_db` entries after an
+    /// offline archive replay loop completes or reaches Savanna handoff.
+    pub(super) fn flush_archive_batch(
+        &mut self,
+        before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            !self.failed,
+            "legacy follower requires restart after storage failure"
+        );
+        self.failed = true;
+        self.finalize(before_commit)?;
+        self.trim_side_branches(None);
+        self.fork_db.persist()?;
+        self.failed = false;
+        Ok(())
+    }
+
     fn over_budget(height: u32) -> anyhow::Error {
         LocalApplyError(format!(
             "legacy side block #{height} does not fit the side-branch budget"
@@ -370,7 +796,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         .into()
     }
 
-    fn consider(&mut self, block: &SignedBlock, id: Checksum256) -> Result<bool> {
+    fn consider(&mut self, block: &SignedBlock, raw: &[u8], id: Checksum256) -> Result<bool> {
         let parent = block.signed_header.header.previous;
         if parent != self.id() {
             // The fork store also contains not-yet-verified entries during startup.
@@ -393,8 +819,39 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let old = rank(self.tip());
         self.failed = true;
         self.switch_to(parent)?;
-        let result = self.extend(block);
-        if result.is_ok() && rank(self.tip()) > old {
+        let result = self.extend_state(block);
+        let packed = match result {
+            Ok((child, history)) => {
+                let record = if let Some(ship) = &self.ship {
+                    let (traces, deltas) = match history {
+                        Some((traces, deltas)) => (Some(traces), deltas),
+                        None => (None, None),
+                    };
+                    match ship.build_record(block, raw, child.block_id(), traces, deltas) {
+                        Ok(record) => Some(record),
+                        Err(err) => {
+                            let _ = self.state.pop_reversible_block();
+                            self.switch_to(old.2)?;
+                            self.failed = false;
+                            return Err(LocalApplyError(format!(
+                                "failed building legacy SHiP record at #{}: {err:#}",
+                                block.block_num()
+                            ))
+                            .into());
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.path.push_back(child);
+                if let (Some(ship), Some(record)) = (&mut self.ship, record) {
+                    ship.pending.push_back(record);
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        };
+        if packed.is_ok() && rank(self.tip()) > old {
             self.failed = false;
             return Ok(true);
         }
@@ -402,21 +859,51 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         // must also be popped. Both cases restore the old branch from verified bytes.
         self.switch_to(old.2)?;
         self.failed = matches!(
-            result,
+            packed,
             Err(ChainError::State(
                 StateError::Backend(_) | StateError::NoActiveUndoSession
             ))
         );
-        result?;
+        packed?;
         Ok(false)
     }
 
-    fn extend(&mut self, block: &SignedBlock) -> Result<(), ChainError> {
-        let child = self.path.back().expect("durable anchor").apply_block(
-            &mut self.state,
-            &mut self.executor,
-            block,
-        )?;
+    fn extend_state(
+        &mut self,
+        block: &SignedBlock,
+    ) -> std::result::Result<ExtendedLegacyState, ChainError> {
+        let tip = self.path.back().expect("durable anchor");
+        if let Some(ship) = &self.ship
+            && ship.needs_execution_history()
+        {
+            let (child, traces, deltas) = tip.apply_block_with_history(
+                &mut self.state,
+                &mut self.executor,
+                block,
+                ship.cfg.emit_deltas,
+            )?;
+            return Ok((child, Some((traces, deltas))));
+        }
+        let child = tip.apply_block(&mut self.state, &mut self.executor, block)?;
+        Ok((child, None))
+    }
+
+    fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<()> {
+        let (child, history) = self.extend_state(block)?;
+        if let Some(ship) = &mut self.ship {
+            let (traces, deltas) = match history {
+                Some((traces, deltas)) => (Some(traces), deltas),
+                None => (None, None),
+            };
+            let record = match ship.build_record(block, raw, child.block_id(), traces, deltas) {
+                Ok(record) => record,
+                Err(err) => {
+                    let _ = self.state.pop_reversible_block();
+                    return Err(err);
+                }
+            };
+            ship.pending.push_back(record);
+        }
         self.path.push_back(child);
         Ok(())
     }
@@ -446,13 +933,21 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 "legacy undo history disagrees with selected fork"
             );
             let popped = self.path.pop_back().expect("reversible head");
+            if let Some(ship) = &mut self.ship {
+                let _ = ship.pending.pop_back();
+            }
             self.side_parents
                 .insert(expected.1, popped.signing_context());
         }
         for child in suffix.into_iter().rev() {
-            let entry = self.fork_db.get_by_id(&child).expect("connected branch");
-            let block = SignedBlock::from_fc_bytes_exact(&entry.raw_signed_block, "legacy fork")?;
-            self.extend(&block)?;
+            let raw = self
+                .fork_db
+                .get_by_id(&child)
+                .expect("connected branch")
+                .raw_signed_block
+                .clone();
+            let block = SignedBlock::from_fc_bytes_exact(&raw, "legacy fork")?;
+            self.extend(&block, &raw)?;
             self.side_parents.remove(&child);
         }
         Ok(())
@@ -474,6 +969,19 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 .canonical(height)
                 .context("missing legacy block at LIB advancement")?;
             before_commit(entry, height == lib)?;
+        }
+        if self.ship.is_some() {
+            let lib_id = self.at(lib).context("missing legacy LIB state")?.block_id();
+            if let Some(ship) = &mut self.ship {
+                ship.flush_prefix(
+                    (lib - old) as usize,
+                    BlockPosition {
+                        block_num: lib,
+                        block_id: lib_id,
+                    },
+                    true,
+                )?;
+            }
         }
         self.state.commit_irreversible_with_sync(lib, true)?;
         self.path.drain(..(lib - old) as usize);
@@ -598,6 +1106,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             "legacy follower requires restart after storage failure"
         );
         self.failed = true;
+        if let Some(ship) = &self.ship {
+            ship.flush_and_sync(self.lib().0)?;
+        }
         self.state.sync_backend()?;
         self.failed = false;
         Ok(())

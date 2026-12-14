@@ -8,11 +8,16 @@ use antelope_chain::{
     legacy_dpos::LegacyReplayState,
     ship::{ShipBlockDeltas, write_ship_genesis_deltas},
 };
+#[cfg(test)]
 use antelope_finality::SavannaBootstrapState;
-use antelope_primitives::{ChainSpec, Checksum256, SignedBlock};
+#[cfg(test)]
+use antelope_primitives::Checksum256;
+use antelope_primitives::{ChainSpec, SignedBlock};
 use antelope_state::{ChainState, MemBackend, ReversibleLimits};
 use antelope_wasm_frontend::WasmConfig;
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 
 use crate::genesis::{LegacySpringGenesisState, seed_legacy_genesis_chain_state};
 
@@ -29,6 +34,7 @@ enum Phase {
     Legacy(Box<Legacy>),
     Savanna {
         controller: Box<SavannaChainController<Arc<MemBackend>>>,
+        #[cfg(test)]
         critical_height: u32,
     },
     // Moving the verified DPoS state into the proper controller consumes it. A failure
@@ -149,6 +155,7 @@ impl Engine {
         )?;
         self.phase = Phase::Savanna {
             controller: Box::new(controller),
+            #[cfg(test)]
             critical_height: block.block_num(),
         };
         Ok(history)
@@ -163,20 +170,9 @@ impl Engine {
         Ok(bytes)
     }
 
-    pub(super) fn lib(&self) -> u32 {
-        match &self.phase {
-            Phase::Legacy(legacy) => legacy.replay.last_irreversible_block_num(),
-            Phase::Savanna { controller, .. } => controller.committed_lib_block_num(),
-            Phase::HandoffFailed => unreachable!("LIB is only read after successful execution"),
-        }
-    }
-
-    pub(super) fn handoff_failed(&self) -> bool {
-        matches!(self.phase, Phase::HandoffFailed)
-    }
-
     /// Export the finalized database only. The live controller can continue admitting
     /// descendants without losing its reversible execution or finality history.
+    #[cfg(test)]
     pub(super) fn checkpoint(&self, minimum: u32) -> Result<Option<(u32, Checksum256, Vec<u8>)>> {
         let (controller, critical_height) = match &self.phase {
             Phase::Legacy(_) => return Ok(None),
