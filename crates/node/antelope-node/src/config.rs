@@ -9,7 +9,7 @@
 
 pub use crate::topology::{AdvisorConfig, ReportSigner, TopologyConfig};
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use antelope_chain::ExecutionTier;
+use antelope_chain::{
+    DEFAULT_GREYLIST_LIMIT, ExecutionTier, ResourceGreylist, TransactionFilterLists,
+    parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
+};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_state::{ChainbaseTable, StorageSlot};
 use anyhow::{Context, Result, bail};
@@ -290,6 +293,22 @@ pub struct NodeConfigSection {
     /// `durability = "periodic"` (default: `5000` when neither interval is set; `0` disables the
     /// time trigger if `sync_interval_blocks >= 1`).
     pub sync_interval_ms: Option<u64>,
+    /// Spring `actor-whitelist` (local policy only; speculative admission & local production).
+    pub actor_whitelist: Vec<String>,
+    /// Spring `actor-blacklist` (local policy only; speculative admission & local production).
+    pub actor_blacklist: Vec<String>,
+    /// Spring `contract-whitelist` (local policy only; speculative admission & local production).
+    pub contract_whitelist: Vec<String>,
+    /// Spring `contract-blacklist` (local policy only; speculative admission & local production).
+    pub contract_blacklist: Vec<String>,
+    /// Spring `action-blacklist` (`"contract::action"` pairs; local policy only).
+    pub action_blacklist: Vec<String>,
+    /// Spring `key-blacklist` (`EOS...`, `PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`, fork/PQ keys).
+    pub key_blacklist: Vec<String>,
+    /// Spring `resource-greylist` account names (local policy only).
+    pub resource_greylist: Vec<String>,
+    /// Spring `greylist-limit` (`1..=1000`, default `1000`).
+    pub greylist_limit: Option<u32>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -348,8 +367,11 @@ pub struct P2pConfigSection {
     pub tx_isolated_peers: Vec<String>,
 }
 
+/// Environment variable supplying an optional Bearer token for `/v1/producer/*` and `/v1/ha/*`.
+pub const PRODUCER_API_TOKEN_ENV: &str = "ANTELOPE_PRODUCER_API_TOKEN";
+
 /// `[http]` section of an `antelope-node` TOML configuration file.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConfigSection {
     /// Additional browser origin allowed for light stream connections and discovery.
@@ -361,6 +383,12 @@ pub struct HttpConfigSection {
     pub enable_admin_snapshot_api: Option<bool>,
     /// Explicitly enable `/v1/producer/*` control endpoints over HTTP (disabled by default).
     pub enable_producer_api: Option<bool>,
+    /// Explicitly allow `/v1/producer/*` and `/v1/ha/*` over non-loopback `listen` addresses and
+    /// non-loopback peer sockets (default `false`, fail-closed).
+    pub allow_remote_producer_api: Option<bool>,
+    /// Optional Bearer token required on all `/v1/producer/*` and `/v1/ha/*` requests
+    /// (can also be supplied via `ANTELOPE_PRODUCER_API_TOKEN`). Redacted in `Debug`.
+    pub producer_api_token: Option<String>,
     /// Serve `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`;
     /// disabled by default).
     pub enable_account_queries: Option<bool>,
@@ -391,6 +419,40 @@ pub struct HttpConfigSection {
     /// action-proof cache (`GET/POST /v1/chain/get_light_bootstrap`,
     /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `1..=100000`).
     pub light_proof_cache_blocks: Option<usize>,
+}
+
+impl fmt::Debug for HttpConfigSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpConfigSection")
+            .field(
+                "light_stream_allowed_origin",
+                &self.light_stream_allowed_origin,
+            )
+            .field("listen", &self.listen)
+            .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
+            .field("enable_producer_api", &self.enable_producer_api)
+            .field("allow_remote_producer_api", &self.allow_remote_producer_api)
+            .field(
+                "producer_api_token",
+                &self.producer_api_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("enable_account_queries", &self.enable_account_queries)
+            .field("read_only_threads", &self.read_only_threads)
+            .field(
+                "read_only_write_window_time_us",
+                &self.read_only_write_window_time_us,
+            )
+            .field(
+                "read_only_read_window_time_us",
+                &self.read_only_read_window_time_us,
+            )
+            .field("max_response_time_ms", &self.max_response_time_ms)
+            .field("max_scanned_rows", &self.max_scanned_rows)
+            .field("read_mode", &self.read_mode)
+            .field("read_view_concurrency", &self.read_view_concurrency)
+            .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .finish()
+    }
 }
 
 /// Retention setting accepted in `[ship].retain_blocks` (TOML) and `--ship-retain-blocks` (CLI).
@@ -1233,6 +1295,22 @@ pub struct ProducerConfigSection {
     /// Spring `max-transaction-time` in milliseconds for speculative transactions (default `30`;
     /// a negative value means unlimited; `0` is rejected).
     pub max_transaction_time_ms: Option<i32>,
+    /// Spring `actor-whitelist` (local policy only; speculative admission & local production).
+    pub actor_whitelist: Vec<String>,
+    /// Spring `actor-blacklist` (local policy only; speculative admission & local production).
+    pub actor_blacklist: Vec<String>,
+    /// Spring `contract-whitelist` (local policy only; speculative admission & local production).
+    pub contract_whitelist: Vec<String>,
+    /// Spring `contract-blacklist` (local policy only; speculative admission & local production).
+    pub contract_blacklist: Vec<String>,
+    /// Spring `action-blacklist` (`"contract::action"` pairs; local policy only).
+    pub action_blacklist: Vec<String>,
+    /// Spring `key-blacklist` (`EOS...`, `PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`, fork/PQ keys).
+    pub key_blacklist: Vec<String>,
+    /// Spring `resource-greylist` account names (local policy only).
+    pub resource_greylist: Vec<String>,
+    /// Spring `greylist-limit` (`1..=1000`, default `1000`).
+    pub greylist_limit: Option<u32>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -1262,6 +1340,14 @@ impl fmt::Debug for ProducerConfigSection {
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field("actor_whitelist", &self.actor_whitelist)
+            .field("actor_blacklist", &self.actor_blacklist)
+            .field("contract_whitelist", &self.contract_whitelist)
+            .field("contract_blacklist", &self.contract_blacklist)
+            .field("action_blacklist", &self.action_blacklist)
+            .field("key_blacklist", &self.key_blacklist)
+            .field("resource_greylist", &self.resource_greylist)
+            .field("greylist_limit", &self.greylist_limit)
             .finish()
     }
 }
@@ -1410,6 +1496,8 @@ pub struct RunCliOverrides {
     pub safety_file: Option<PathBuf>,
     pub allow_non_durable_safety_store: Option<bool>,
     pub enable_producer_api: Option<bool>,
+    pub allow_remote_producer_api: Option<bool>,
+    pub producer_api_token: Option<String>,
     pub start_paused: Option<bool>,
     pub enable_stale_production: Option<bool>,
     pub max_mempool_trxs: Option<usize>,
@@ -1420,6 +1508,14 @@ pub struct RunCliOverrides {
     pub last_block_time_offset_us: Option<i32>,
     pub enable_account_queries: Option<bool>,
     pub max_transaction_time_ms: Option<i32>,
+    pub actor_whitelist: Vec<String>,
+    pub actor_blacklist: Vec<String>,
+    pub contract_whitelist: Vec<String>,
+    pub contract_blacklist: Vec<String>,
+    pub action_blacklist: Vec<String>,
+    pub key_blacklist: Vec<String>,
+    pub resource_greylist: Vec<String>,
+    pub greylist_limit: Option<u32>,
     pub abi_serializer_max_time_ms: Option<u64>,
     pub read_only_threads: Option<u32>,
     pub read_only_write_window_time_us: Option<u32>,
@@ -1509,6 +1605,11 @@ impl fmt::Debug for RunCliOverrides {
             .field("signature_provider_file", &self.signature_provider_file)
             .field("safety_file", &self.safety_file)
             .field("enable_producer_api", &self.enable_producer_api)
+            .field("allow_remote_producer_api", &self.allow_remote_producer_api)
+            .field(
+                "producer_api_token",
+                &self.producer_api_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
@@ -1522,6 +1623,14 @@ impl fmt::Debug for RunCliOverrides {
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("enable_account_queries", &self.enable_account_queries)
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field("actor_whitelist", &self.actor_whitelist)
+            .field("actor_blacklist", &self.actor_blacklist)
+            .field("contract_whitelist", &self.contract_whitelist)
+            .field("contract_blacklist", &self.contract_blacklist)
+            .field("action_blacklist", &self.action_blacklist)
+            .field("key_blacklist", &self.key_blacklist)
+            .field("resource_greylist", &self.resource_greylist)
+            .field("greylist_limit", &self.greylist_limit)
             .field(
                 "abi_serializer_max_time_ms",
                 &self.abi_serializer_max_time_ms,
@@ -1642,6 +1751,8 @@ pub struct ResolvedRunOptions {
     pub safety_file: Option<PathBuf>,
     pub allow_non_durable_safety_store: bool,
     pub enable_producer_api: bool,
+    pub allow_remote_producer_api: bool,
+    pub producer_api_token: Option<String>,
     pub start_paused: bool,
     pub enable_stale_production: bool,
     pub max_mempool_trxs: usize,
@@ -1657,6 +1768,8 @@ pub struct ResolvedRunOptions {
     pub ha_mesh: Option<HaMeshConfig>,
     pub enable_account_queries: bool,
     pub max_transaction_time_ms: i32,
+    pub filter_lists: TransactionFilterLists,
+    pub resource_greylist: ResourceGreylist,
     /// Spring `abi-serializer-max-time-ms` (`[chain] abi_serializer_max_time_ms`, PRR-045).
     pub abi_serializer_max_time_ms: u64,
     pub read_only_trx: crate::trx_time_limits::ResolvedReadOnlyTrx,
@@ -1851,6 +1964,11 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.allow_non_durable_safety_store,
             )
             .field("enable_producer_api", &self.enable_producer_api)
+            .field("allow_remote_producer_api", &self.allow_remote_producer_api)
+            .field(
+                "producer_api_token",
+                &self.producer_api_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
@@ -1874,6 +1992,8 @@ impl fmt::Debug for ResolvedRunOptions {
             )
             .field("enable_account_queries", &self.enable_account_queries)
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field("filter_lists", &self.filter_lists)
+            .field("resource_greylist", &self.resource_greylist)
             .field(
                 "abi_serializer_max_time_ms",
                 &self.abi_serializer_max_time_ms,
@@ -2321,6 +2441,121 @@ pub fn resolve_run_options(
         "[chain] abi_serializer_max_time_ms must be >= 1 (got {abi_serializer_max_time_ms})"
     );
     let http_listen = cli.http_listen.or(cfg.http.listen);
+    let enable_admin_snapshot_api = cli
+        .enable_admin_snapshot_api
+        .or(cfg.http.enable_admin_snapshot_api)
+        .unwrap_or(false);
+    let enable_producer_api = cli
+        .enable_producer_api
+        .or(cfg.http.enable_producer_api)
+        .unwrap_or(false);
+    let allow_remote_producer_api = cli
+        .allow_remote_producer_api
+        .or(cfg.http.allow_remote_producer_api)
+        .unwrap_or(false);
+    let producer_api_token = cli.producer_api_token.or(cfg.http.producer_api_token);
+    if let Some(ref token) = producer_api_token
+        && (token.is_empty() || token.chars().any(char::is_whitespace))
+    {
+        bail!("[http] producer_api_token must not be empty or contain whitespace");
+    }
+    if (enable_producer_api || enable_admin_snapshot_api)
+        && let Some(addr) = http_listen
+        && !addr.ip().to_canonical().is_loopback()
+        && !allow_remote_producer_api
+    {
+        let flag_name = if enable_producer_api && enable_admin_snapshot_api {
+            "enable_producer_api = true / enable_admin_snapshot_api = true"
+        } else if enable_producer_api {
+            "enable_producer_api = true"
+        } else {
+            "enable_admin_snapshot_api = true"
+        };
+        bail!(
+            "refusing to start with {flag_name} on non-loopback http_listen {addr}: \
+             bind [http].listen to a loopback address (127.0.0.1 / [::1]) or explicitly set \
+             [http].allow_remote_producer_api = true (--allow-remote-producer-api); configure \
+             [http].producer_api_token (or {PRODUCER_API_TOKEN_ENV}) for defense-in-depth behind \
+             reverse proxies"
+        );
+    }
+
+    let parse_name_list = |field: &'static str,
+                           node_items: &[String],
+                           prod_items: &[String],
+                           cli_items: &[String]|
+     -> Result<BTreeSet<Name>> {
+        let mut out = BTreeSet::new();
+        for raw in node_items.iter().chain(prod_items).chain(cli_items) {
+            out.insert(parse_filter_name(field, raw).map_err(|e| anyhow::anyhow!("{e}"))?);
+        }
+        Ok(out)
+    };
+    let mut action_blacklist = BTreeSet::new();
+    for raw in cfg
+        .node
+        .action_blacklist
+        .iter()
+        .chain(&cfg.producer.action_blacklist)
+        .chain(&cli.action_blacklist)
+    {
+        action_blacklist
+            .insert(parse_action_blacklist_entry(raw).map_err(|e| anyhow::anyhow!("{e}"))?);
+    }
+    let mut key_blacklist = BTreeSet::new();
+    for raw in cfg
+        .node
+        .key_blacklist
+        .iter()
+        .chain(&cfg.producer.key_blacklist)
+        .chain(&cli.key_blacklist)
+    {
+        key_blacklist.insert(parse_filter_public_key(raw).map_err(|e| anyhow::anyhow!("{e}"))?);
+    }
+    let filter_lists = TransactionFilterLists {
+        actor_whitelist: parse_name_list(
+            "actor_whitelist",
+            &cfg.node.actor_whitelist,
+            &cfg.producer.actor_whitelist,
+            &cli.actor_whitelist,
+        )?,
+        actor_blacklist: parse_name_list(
+            "actor_blacklist",
+            &cfg.node.actor_blacklist,
+            &cfg.producer.actor_blacklist,
+            &cli.actor_blacklist,
+        )?,
+        contract_whitelist: parse_name_list(
+            "contract_whitelist",
+            &cfg.node.contract_whitelist,
+            &cfg.producer.contract_whitelist,
+            &cli.contract_whitelist,
+        )?,
+        contract_blacklist: parse_name_list(
+            "contract_blacklist",
+            &cfg.node.contract_blacklist,
+            &cfg.producer.contract_blacklist,
+            &cli.contract_blacklist,
+        )?,
+        action_blacklist,
+        key_blacklist,
+    };
+    filter_lists
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid filter list configuration: {e}"))?;
+    let greylist_accounts = parse_name_list(
+        "resource_greylist",
+        &cfg.node.resource_greylist,
+        &cfg.producer.resource_greylist,
+        &cli.resource_greylist,
+    )?;
+    let greylist_limit = cli
+        .greylist_limit
+        .or(cfg.producer.greylist_limit)
+        .or(cfg.node.greylist_limit)
+        .unwrap_or(DEFAULT_GREYLIST_LIMIT);
+    let resource_greylist = ResourceGreylist::new(greylist_accounts, greylist_limit)
+        .map_err(|e| anyhow::anyhow!("invalid resource greylist configuration: {e}"))?;
     let read_only_defaults = crate::trx_time_limits::ReadOnlyTrxOptions::default();
     let read_only_trx = crate::trx_time_limits::ReadOnlyTrxOptions {
         threads: cli.read_only_threads.or(cfg.http.read_only_threads),
@@ -2548,10 +2783,7 @@ pub fn resolve_run_options(
         snapshot_interval_blocks: cli
             .snapshot_interval_blocks
             .or(cfg.snapshots.interval_blocks),
-        enable_admin_snapshot_api: cli
-            .enable_admin_snapshot_api
-            .or(cfg.http.enable_admin_snapshot_api)
-            .unwrap_or(false),
+        enable_admin_snapshot_api,
         timeout_secs,
         max_frame_bytes,
         sync_batch_size,
@@ -2567,10 +2799,9 @@ pub fn resolve_run_options(
             .allow_non_durable_safety_store
             .or(cfg.producer.allow_non_durable_safety_store)
             .unwrap_or(false),
-        enable_producer_api: cli
-            .enable_producer_api
-            .or(cfg.http.enable_producer_api)
-            .unwrap_or(false),
+        enable_producer_api,
+        allow_remote_producer_api,
+        producer_api_token,
         start_paused: cli
             .start_paused
             .or(cfg.producer.start_paused)
@@ -2604,6 +2835,8 @@ pub fn resolve_run_options(
             .or(cfg.http.enable_account_queries)
             .unwrap_or(false),
         max_transaction_time_ms,
+        filter_lists,
+        resource_greylist,
         abi_serializer_max_time_ms,
         read_only_trx,
         http_max_response_time_ms,
@@ -5836,6 +6069,238 @@ durability = "unsafe-fast"
             assert!(
                 NodeConfigFile::from_toml_str(bad_unknown).is_err(),
                 "unknown field must be rejected: {bad_unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn producer_api_remote_exposure_refused_unless_opted_in_and_token_redacted() {
+        // 1. Non-loopback bind (0.0.0.0 and [::]) with enable_producer_api = true MUST fail startup.
+        for addr in ["0.0.0.0:8888", "[::]:8888", "192.0.2.10:8888"] {
+            let toml = format!(
+                r#"
+[chain]
+spec = "specs/vaulta.toml"
+[http]
+listen = "{addr}"
+enable_producer_api = true
+"#
+            );
+            let parsed = NodeConfigFile::from_toml_str(&toml).unwrap();
+            let err = resolve_run_options(Some(parsed), RunCliOverrides::default())
+                .expect_err("non-loopback producer API must fail closed");
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("[http].allow_remote_producer_api = true")
+                    && err_msg.contains("--allow-remote-producer-api")
+                    && err_msg.contains("producer_api_token"),
+                "expected clear error naming TOML/CLI flag and producer_api_token, got: {err_msg}"
+            );
+        }
+
+        // 1b. Non-loopback bind with enable_admin_snapshot_api = true also fails closed at startup.
+        let snap_remote_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[http]
+listen = "0.0.0.0:8888"
+enable_admin_snapshot_api = true
+"#;
+        let parsed = NodeConfigFile::from_toml_str(snap_remote_toml).unwrap();
+        let err_msg = resolve_run_options(Some(parsed), RunCliOverrides::default())
+            .expect_err("non-loopback enable_admin_snapshot_api must fail closed")
+            .to_string();
+        assert!(
+            err_msg.contains("[http].allow_remote_producer_api = true")
+                && err_msg.contains("--allow-remote-producer-api")
+                && err_msg.contains("producer_api_token"),
+            "unexpected admin snapshot startup refusal: {err_msg}"
+        );
+
+        // 2. Loopback binds (127.0.0.1 and [::1]) are allowed without allow_remote_producer_api.
+        for addr in ["127.0.0.1:8888", "[::1]:8888"] {
+            let toml = format!(
+                r#"
+[chain]
+spec = "specs/vaulta.toml"
+[http]
+listen = "{addr}"
+enable_producer_api = true
+"#
+            );
+            let parsed = NodeConfigFile::from_toml_str(&toml).unwrap();
+            let resolved = resolve_run_options(Some(parsed), RunCliOverrides::default())
+                .expect("loopback producer API allowed");
+            assert!(resolved.enable_producer_api);
+            assert!(!resolved.allow_remote_producer_api);
+        }
+
+        // 3. Explicit allow_remote_producer_api = true (TOML or CLI) allows non-loopback bind.
+        let remote_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[http]
+listen = "0.0.0.0:8888"
+enable_producer_api = true
+allow_remote_producer_api = true
+producer_api_token = "super-secret-bp-token-93"
+"#;
+        let parsed = NodeConfigFile::from_toml_str(remote_toml).unwrap();
+        let dbg_http = format!("{:?}", parsed.http);
+        assert!(
+            !dbg_http.contains("super-secret-bp-token-93"),
+            "HttpConfigSection Debug leaked token: {dbg_http}"
+        );
+        assert!(dbg_http.contains("<redacted>"));
+
+        let resolved = resolve_run_options(Some(parsed), RunCliOverrides::default())
+            .expect("explicit remote opt-in allowed");
+        assert!(resolved.allow_remote_producer_api);
+        assert_eq!(
+            resolved.producer_api_token.as_deref(),
+            Some("super-secret-bp-token-93")
+        );
+        let dbg_resolved = format!("{resolved:?}");
+        assert!(
+            !dbg_resolved.contains("super-secret-bp-token-93"),
+            "ResolvedRunOptions Debug leaked token: {dbg_resolved}"
+        );
+
+        // 4. Empty or whitespace-containing tokens are rejected fail-closed.
+        for bad_tok in ["", "   ", "has space", "line\nbreak"] {
+            let parsed = NodeConfigFile::from_toml_str(
+                r#"
+[chain]
+spec = "specs/vaulta.toml"
+[http]
+listen = "127.0.0.1:8888"
+enable_producer_api = true
+"#,
+            )
+            .unwrap();
+            let cli = RunCliOverrides {
+                producer_api_token: Some(bad_tok.to_owned()),
+                ..RunCliOverrides::default()
+            };
+            let dbg_cli = format!("{cli:?}");
+            assert!(!dbg_cli.contains("has space"));
+            let err = resolve_run_options(Some(parsed), cli)
+                .expect_err("empty/whitespace token must be rejected");
+            assert!(err.to_string().contains("producer_api_token"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn filter_lists_and_greylist_parse_merge_and_reject_conflicts() {
+        let eos_key = "EOS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV";
+        let toml = format!(
+            r#"
+[chain]
+spec = "specs/vaulta.toml"
+[node]
+actor_blacklist = ["badactor1"]
+resource_greylist = ["spammer1"]
+[producer]
+actor_blacklist = ["badactor2"]
+contract_blacklist = ["badcontract"]
+action_blacklist = ["eosio.token::transfer"]
+key_blacklist = ["{eos_key}"]
+resource_greylist = ["spammer2"]
+greylist_limit = 50
+"#
+        );
+        let parsed = NodeConfigFile::from_toml_str(&toml).unwrap();
+        let resolved = resolve_run_options(
+            Some(parsed),
+            RunCliOverrides {
+                actor_blacklist: vec!["badactor3".into()],
+                resource_greylist: vec!["spammer3".into()],
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("valid filter lists + greylist");
+
+        assert_eq!(
+            resolved.filter_lists.actor_blacklist,
+            BTreeSet::from([
+                Name::from_str("badactor1").unwrap(),
+                Name::from_str("badactor2").unwrap(),
+                Name::from_str("badactor3").unwrap(),
+            ])
+        );
+        assert_eq!(
+            resolved.filter_lists.contract_blacklist,
+            BTreeSet::from([Name::from_str("badcontract").unwrap()])
+        );
+        assert_eq!(
+            resolved.filter_lists.action_blacklist,
+            BTreeSet::from([(
+                Name::from_str("eosio.token").unwrap(),
+                Name::from_str("transfer").unwrap()
+            )])
+        );
+        assert_eq!(
+            resolved.filter_lists.key_blacklist,
+            BTreeSet::from([parse_filter_public_key(eos_key).unwrap()])
+        );
+        assert_eq!(
+            resolved.resource_greylist.accounts,
+            BTreeSet::from([
+                Name::from_str("spammer1").unwrap(),
+                Name::from_str("spammer2").unwrap(),
+                Name::from_str("spammer3").unwrap(),
+            ])
+        );
+        assert_eq!(resolved.resource_greylist.limit, 50);
+
+        // Simultaneous whitelist + blacklist is permitted (Spring controller.cpp: whitelist wins).
+        let both_lists_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[producer]
+actor_whitelist = ["alice"]
+actor_blacklist = ["bob"]
+contract_whitelist = ["good"]
+contract_blacklist = ["bad"]
+"#;
+        let parsed = NodeConfigFile::from_toml_str(both_lists_toml).unwrap();
+        let resolved_both = resolve_run_options(Some(parsed), RunCliOverrides::default())
+            .expect("Spring permits simultaneous whitelist + blacklist with whitelist precedence");
+        assert_eq!(
+            resolved_both.filter_lists.actor_whitelist,
+            BTreeSet::from([Name::from_str("alice").unwrap()])
+        );
+        assert_eq!(
+            resolved_both.filter_lists.actor_blacklist,
+            BTreeSet::from([Name::from_str("bob").unwrap()])
+        );
+        assert_eq!(
+            resolved_both.filter_lists.contract_whitelist,
+            BTreeSet::from([Name::from_str("good").unwrap()])
+        );
+        assert_eq!(
+            resolved_both.filter_lists.contract_blacklist,
+            BTreeSet::from([Name::from_str("bad").unwrap()])
+        );
+
+        // Out-of-range greylist_limit (0 or 1001) rejected at startup.
+        for bad_limit in [0u32, 1001u32] {
+            let parsed = NodeConfigFile::from_toml_str(
+                r#"
+[chain]
+spec = "specs/vaulta.toml"
+"#,
+            )
+            .unwrap();
+            assert!(
+                resolve_run_options(
+                    Some(parsed),
+                    RunCliOverrides {
+                        greylist_limit: Some(bad_limit),
+                        ..RunCliOverrides::default()
+                    },
+                )
+                .is_err()
             );
         }
     }

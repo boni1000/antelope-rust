@@ -128,6 +128,11 @@ peers = [
 listen = "127.0.0.1:8888"
 enable_admin_snapshot_api = false
 enable_producer_api = false
+# Non-loopback `listen` with `enable_producer_api = true` or `enable_admin_snapshot_api = true` refuses startup unless explicitly enabled below:
+# allow_remote_producer_api = false
+# Optional Bearer token required on all `/v1/producer/*` and `/v1/ha/*` routes (or env `ANTELOPE_PRODUCER_API_TOKEN`).
+# Always block `/v1/producer/*` and `/v1/ha/*` at any same-host reverse proxy (which connects from 127.0.0.1) and set a token:
+# producer_api_token = "replace-with-strong-secret"
 # Opt-in `POST /v1/chain/get_accounts_by_authorizers` backed by off-writer finalized (LIB) index (Spring `enable-account-queries`):
 # enable_account_queries = false
 # Spring `read-only-threads` (defaults to 3 on non-producer API nodes, 0 otherwise; max 128; rejected on producers):
@@ -251,6 +256,16 @@ listen = "127.0.0.1:9090"
 # cpu_effort_percent = 80
 # produce_time_offset_us = 0
 # last_block_time_offset_us = 0
+# Local-policy Spring filter lists & resource greylist (also accepted under `[node]`; applied ONLY to
+# speculative admission & local production, NEVER to peer-received blocks, fork switches, or replay):
+# actor_whitelist = []          # When non-empty, takes precedence over `actor_blacklist`
+# actor_blacklist = []
+# contract_whitelist = []       # When non-empty, takes precedence over `contract_blacklist` (native/code receivers only)
+# contract_blacklist = []
+# action_blacklist = []         # Format: ["contract::action"]
+# key_blacklist = []            # Checked on `eosio::newaccount`/`updateauth` authorities (EOS..., PUB_K1_..., R1/WA/fork/PQ)
+# resource_greylist = []        # Accounts always capped at multiplier `1` (even when `greylist_limit = 1000`)
+# greylist_limit = 1000         # Valid range: 1..=1000; caps non-greylisted accounts when `< 1000`
 
 # [deep_api]
 # Opt-in generic ADEP v1 binary TCP server for pinned-LIB MVCC bulk scanning + gapless live delta streaming.

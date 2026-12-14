@@ -12,7 +12,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use antelope_primitives::{BlockSigningAuthority, Checksum256, WirePublicKey, WireSignature};
+use antelope_primitives::{
+    BlockSigningAuthority, Checksum256, FcDecode, FcEncode, FcReader, WirePublicKey, WireSignature,
+    WireWebAuthnPublicKey,
+};
 use k256::ecdsa::SigningKey as K1SigningKey;
 use p256::ecdsa::SigningKey as R1SigningKey;
 use ripemd::{Digest as RipemdDigest, Ripemd160};
@@ -251,6 +254,93 @@ pub fn format_public_key(key: &WirePublicKey) -> Result<String, CryptoError> {
         _ => Err(CryptoError::InvalidPublicKey {
             reason: "public key type has no canonical PUB_*_ formatting",
         }),
+    }
+}
+
+/// Parses a Spring WebAuthn public key string (`PUB_WA_...`) into [`WirePublicKey::WebAuthn`].
+pub fn parse_webauthn_public_key_str(s: &str) -> Result<WirePublicKey, CryptoError> {
+    let trimmed = s.trim();
+    let rest = trimmed
+        .strip_prefix("PUB_WA_")
+        .ok_or(CryptoError::InvalidPublicKey {
+            reason: "expected PUB_WA_ prefix",
+        })?;
+    let raw = base58_decode(rest)?;
+    if raw.len() <= CHECKSUM_LEN {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "PUB_WA_ payload too short",
+        });
+    }
+    let payload_len = raw.len() - CHECKSUM_LEN;
+    let expected = ripemd160_checksum(&raw[..payload_len], b"WA");
+    if raw[payload_len..] != expected {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "PUB_WA_ RIPEMD-160 checksum mismatch",
+        });
+    }
+    let mut reader = FcReader::new(&raw[..payload_len]);
+    let wa = WireWebAuthnPublicKey::fc_decode(&mut reader).map_err(|_| {
+        CryptoError::InvalidPublicKey {
+            reason: "invalid fc-encoded WebAuthn public key",
+        }
+    })?;
+    if reader.remaining() != 0 {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "trailing bytes in PUB_WA_ public key payload",
+        });
+    }
+    if wa.user_verification_type > 2 {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "invalid WebAuthn user_verification_type (expected 0..=2)",
+        });
+    }
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(&wa.key_data).map_err(|_| {
+        CryptoError::InvalidPublicKey {
+            reason: "invalid compressed P-256 key inside PUB_WA_ public key",
+        }
+    })?;
+    Ok(WirePublicKey::WebAuthn(wa))
+}
+
+/// Formats a [`WireWebAuthnPublicKey`] into canonical Spring `PUB_WA_...` notation.
+pub fn format_webauthn_public_key(wa: &WireWebAuthnPublicKey) -> Result<String, CryptoError> {
+    let fc_bytes = wa
+        .to_fc_bytes()
+        .map_err(|_| CryptoError::InvalidPublicKey {
+            reason: "failed fc-encoding WebAuthn public key",
+        })?;
+    Ok(encode_ripemd_b58("PUB_WA_", &fc_bytes, b"WA"))
+}
+
+/// Parses any Antelope account/authority public key string into its canonical [`WirePublicKey`]:
+/// `EOS...` (normalized to `WirePublicKey::K1`), `PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`,
+/// `PUB_EM_...`, `PUB_ED_...`, and post-quantum `PUB_MLDSA_...`, `PUB_MLDSA65_...`,
+/// `PUB_FNDSA512_...`, `PUB_FNDSA1024_...`, `PUB_LMS_...`.
+pub fn parse_any_public_key_str(s: &str) -> Result<WirePublicKey, CryptoError> {
+    let trimmed = s.trim();
+    if trimmed.starts_with("PUB_WA_") {
+        parse_webauthn_public_key_str(trimmed)
+    } else if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
+        let key = crate::alcor_strings::parse_em_public_key_body(body)?;
+        Ok(WirePublicKey::Em(key))
+    } else if let Some(body) = trimmed.strip_prefix("PUB_ED_") {
+        let key = crate::alcor_strings::parse_ed_body::<32>(body, "ED public key")?;
+        Ok(WirePublicKey::Ed(key))
+    } else {
+        parse_public_key_str(trimmed)
+    }
+}
+
+/// Formats any [`WirePublicKey`] variant into canonical `PUB_*_` notation.
+pub fn format_any_public_key(key: &WirePublicKey) -> Result<String, CryptoError> {
+    match key {
+        WirePublicKey::WebAuthn(wa) => format_webauthn_public_key(wa),
+        WirePublicKey::Em(bytes) => Ok(format!(
+            "PUB_EM_{}",
+            crate::alcor_strings::em_public_key_body(bytes)
+        )),
+        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", crate::alcor_strings::ed_body(bytes))),
+        _ => format_public_key(key),
     }
 }
 
