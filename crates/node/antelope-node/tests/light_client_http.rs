@@ -2605,6 +2605,45 @@ async fn required_pinned_peer_recovers_stale_head_before_private_publication() {
     })
     .await
     .expect("fresh signed tip restores mutually authenticated private publication");
+    // A live source need not re-handshake as it pushes blocks. Advance
+    // beyond the two-block handshake tolerance, then allow fresh pongs.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let block = signed(slot_now());
+        let expected = block.detailed.outcome.block_id;
+        source
+            .apply_raw_block(block.raw_signed_block)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while receiver.head_state().await.unwrap().block_id != expected {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("pinned source must deliver each signed tip");
+    }
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let v: Value = monitor(&receiver)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(v["verified_sessions"], 1, "{v}");
+            if v["healthy_outbound"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a pinned source delivering verified canonical blocks must remain healthy");
     receiver.wait_stopped().await.unwrap();
     source.wait_stopped().await.unwrap();
 }
