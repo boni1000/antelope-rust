@@ -135,6 +135,8 @@ fn milliseconds(us: u64) -> u16 {
 
 // Bounded by SAMPLE_LIMIT. The schedule has at most 64 entries and any
 // authority change clears the window, so one bit per producer suffices.
+const _: () = assert!(wire::MAX_TOPOLOGY_EDGES <= u64::BITS as usize);
+
 struct SeenBlock {
     id: Checksum256,
     received_us: i64,
