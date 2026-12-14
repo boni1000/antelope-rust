@@ -196,10 +196,37 @@ fn signed_replay_rotates_schedules_only_after_irreversibility() {
         }
         let block = signed_block(header.clone(), &history, pending_hash, &signers);
         if height == 17 {
-            let mut malformed = block.clone();
-            malformed.block_extensions[0].data.push(0);
+            // Spring reads block extension payloads with a prefix `fc::raw::unpack`, and the
+            // producer's signature does not cover them: a relay can append bytes or widen the
+            // count prefix. Both variants must apply like the original and restore to the
+            // same checkpoint, which stores the decoded signatures.
+            let authority = &state
+                .scheduled_producer(block.signed_header.header.timestamp)
+                .authority;
+            let clean = state.apply_block(&block, &registry, execution).unwrap();
+            let clean_checkpoint = clean.encode_checkpoint(&block, authority).unwrap();
+            let mut trailing = block.clone();
+            trailing.block_extensions[0]
+                .data
+                .extend_from_slice(&[0, 0xde, 0xad]);
+            let mut non_minimal = block.clone();
+            assert_eq!(non_minimal.block_extensions[0].data[0], 1);
+            non_minimal.block_extensions[0]
+                .data
+                .splice(0..1, [0x81, 0x00]);
+            for variant in [trailing, non_minimal] {
+                let applied = state.apply_block(&variant, &registry, execution).unwrap();
+                assert_eq!(applied.block_id(), clean.block_id());
+                assert_eq!(
+                    applied.encode_checkpoint(&variant, authority).unwrap(),
+                    clean_checkpoint
+                );
+            }
+            // A payload that is too short for its declared count is still refused.
+            let mut truncated = block.clone();
+            truncated.block_extensions[0].data.pop();
             assert!(matches!(
-                state.apply_block(&malformed, &registry, execution),
+                state.apply_block(&truncated, &registry, execution),
                 Err(LegacyDposError::Schedule(ScheduleError::Codec(_)))
             ));
         }

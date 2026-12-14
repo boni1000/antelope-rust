@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use antelope_crypto::sha256;
 use antelope_primitives::{
-    BlockSigningAuthority, FcDecode, FcEncode, FcReader, FcWriter, SignedBlockHeader, WireSignature,
+    AdditionalBlockSignaturesExtension, BlockSigningAuthority, FcDecode, FcEncode, FcReader,
+    FcWriter, SignedBlockHeader, WireSignature,
 };
 
 use super::{
@@ -288,8 +289,13 @@ impl LegacyDposState {
         for digest in self.activated.iter() {
             digest.fc_encode(&mut w)?;
         }
+        // Spring stores the decoded `additional_signatures`, never the extension payload:
+        // that payload may carry a non-minimal count or trailing bytes (see
+        // `schedule::additional_signatures`), so re-encode what was decoded.
         if let Some(extension) = block.block_extensions.first() {
-            w.write_raw(&extension.data);
+            AdditionalBlockSignaturesExtension::from_fc_bytes(&extension.data)?
+                .signatures
+                .fc_encode(&mut w)?;
         } else {
             w.write_varuint32(0);
         }
