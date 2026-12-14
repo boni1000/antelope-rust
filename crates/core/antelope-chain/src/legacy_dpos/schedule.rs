@@ -204,16 +204,14 @@ pub(super) fn additional_signatures(
         if signatures.is_some() {
             return Err(ScheduleError::DuplicateSignaturesExtension);
         }
-        // Spring's reflector rejects empty vectors and repeated signatures.
-        // The validated payload becomes an inline FC vector in the checkpoint. A
-        // prefix decode would let a suffix overwrite the following Savanna tag.
-        signatures = Some(
-            AdditionalBlockSignaturesExtension::from_fc_bytes_exact(
-                &extension.data,
-                "additional block signatures",
-            )?
-            .signatures,
-        );
+        // Spring's reflector rejects empty vectors and repeated signatures. Like every
+        // block extension, the payload is read with a prefix `fc::raw::unpack`
+        // (`types.hpp` `decompose_t::extract`): a non-minimal count prefix and bytes after
+        // the signatures are accepted. Block extensions are outside the producer's
+        // signature, so a relay can add such bytes to a valid block. The checkpoint
+        // re-encodes the decoded signatures instead of copying this payload.
+        signatures =
+            Some(AdditionalBlockSignaturesExtension::from_fc_bytes(&extension.data)?.signatures);
     }
     Ok(signatures.unwrap_or_default())
 }
