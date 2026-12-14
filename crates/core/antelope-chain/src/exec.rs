@@ -1400,6 +1400,7 @@ impl TxPolicyProposals {
 /// Consensus validation and block session commit are the caller's responsibility.
 pub struct LegacyBlockExecutor {
     wasm_cache: PreparedCache,
+    contracts_console: bool,
 }
 
 /// Execution commitments for legacy and transitional block validation.
@@ -1428,7 +1429,13 @@ impl LegacyBlockExecutor {
     ) -> Result<Self, ChainError> {
         Ok(Self {
             wasm_cache: PreparedCache::new(tier, wasm_cfg, cranelift_cache_dir)?,
+            contracts_console: false,
         })
+    }
+
+    /// Enables or disables contract console output capture (`prints*`).
+    pub fn set_contracts_console(&mut self, enabled: bool) {
+        self.contracts_console = enabled;
     }
 
     /// Execute in an open block session without committing it. The caller must pass the
@@ -1487,7 +1494,7 @@ impl LegacyBlockExecutor {
             pending_block_time_us,
             false,
             DEFAULT_VALIDATION_DEADLINE_US,
-            false,
+            self.contracts_console,
         );
         exec_env.legacy_producer_proposals = Some(std::cell::Cell::new(transition));
         let ValidatedBlockBody {

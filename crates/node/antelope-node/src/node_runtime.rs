@@ -247,7 +247,7 @@ pub struct NodeRuntimeConfig {
     pub chain_id: Checksum256,
     /// Allow `chain_id` to differ from `spec.network.chain_id`.
     pub allow_chain_id_override: bool,
-    /// Spring v8 portable snapshot local path or `https://` URL.
+    /// Spring v8 or Leap v6 snapshot local path or `https://` URL.
     ///
     /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `data_dir` or
     /// bootstrapping from `genesis_json`; required on fresh snapshot bootstrap, with `--backend
@@ -345,7 +345,7 @@ pub struct NodeRuntimeConfig {
 /// Describes how [`NodeRuntime`] initialized chain state on startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootMode {
-    /// Bootstrapped fresh state from a Spring v8 portable snapshot.
+    /// Bootstrapped fresh state from a Spring v8 or Leap v6 snapshot.
     Snapshot {
         /// Snapshot head block height.
         block_num: u32,
@@ -6335,7 +6335,7 @@ impl NodeRuntime {
             }
             let _summary = load_res.with_context(|| {
                 format!(
-                    "failed loading Spring v8 snapshot from {} (the partial import is marked by {}; restart with --reset-from-snapshot to import again)",
+                    "failed loading snapshot from {} (the partial import is marked by {}; restart with --reset-from-snapshot to import again)",
                     snap_path.display(),
                     import_marker.path().display()
                 )
@@ -9812,7 +9812,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         )
                     });
                     format!(
-                        "failed loading Spring v8 snapshot from {}{marker_note}",
+                        "failed loading snapshot from {}{marker_note}",
                         snap_path.display()
                     )
                 })?;
@@ -12286,7 +12286,7 @@ fn sync_telemetry_active_schedule<B: FinalizedBackend>(
 /// How the committed chain state was established at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StateOrigin {
-    /// Freshly loaded from a Spring v8 snapshot.
+    /// Freshly loaded from a Spring v8 or Leap v6 snapshot.
     Snapshot,
     /// Freshly bootstrapped from `genesis.json` at block `#1`.
     Genesis,

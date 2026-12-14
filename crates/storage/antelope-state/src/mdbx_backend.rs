@@ -2107,7 +2107,7 @@ impl MdbxBackend {
         })
     }
 
-    /// Exclusively imports a Spring v8 portable snapshot directly into `path` using
+    /// Exclusively imports a Spring v8 or Leap v6 snapshot directly into `path` using
     /// `MDBX_WRITEMAP` + `MDBX_SAFE_NOSYNC` + `MDBX_APPEND` (zero `malloc` shadow pages, zero
     /// `txn_dpl_search`, zero `pwrite` double-copy), then durably syncs (`db.sync(true)`) and
     /// closes the `WriteMap` environment so callers immediately reopen the finished `mdbx.dat`

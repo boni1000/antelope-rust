@@ -31,21 +31,30 @@
 | --- | --- | --- | --- |
 | `spec` | Path | Required | CLI `--spec`. Path to a public chain specification TOML file (e.g. `specs/alcor-testnet.toml`). |
 | `chain_id` | String | From spec | CLI `--chain-id`. Optional 64-char hex chain ID override. |
-| `snapshot` | String | None | CLI `--snapshot`. Local Spring v8 snapshot path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL. Used only on initial bootstrap or with `--reset-from-snapshot` (which preserves SHiP history through the snapshot head and fails closed if the stored block ID at that height disagrees). Mutually exclusive with `genesis_json`. |
+| `snapshot` | String | None | CLI `--snapshot`. Local Spring v8 or Leap v6 snapshot path (`.bin`, `.bin.gz`, `.bin.zst`) or `https://` URL. Used only on initial bootstrap or with `--reset-from-snapshot` (which preserves SHiP history through the snapshot head and fails closed if the stored block ID at that height disagrees). Mutually exclusive with `genesis_json`. |
 | `genesis_json` | Path | None | CLI `--genesis-json`. A plain Spring genesis replays the original chain from block 1. A `"savanna"` section or explicit finalizer keys select Savanna genesis for a new chain. Startup verifies the chain ID against the packed Spring genesis. Mutually exclusive with `snapshot`, `snapshot_sha256`, and `--reset-from-snapshot`. |
 | `genesis_finalizer_keys` | Array of String | `[]` | CLI `--finalizer-key <PUB_BLS_...>` (repeatable). Initial BLS12-381 finalizers for a new Savanna chain, each with weight 1. Omit these keys when replaying an original legacy genesis. |
 | `snapshot_sha256` | String | None | CLI `--snapshot-sha256`. Optional 64-char hex SHA-256 digest pinning `snapshot` (cannot be combined with `genesis_json`). |
 | `allow_insecure_http` | Bool | `false` | CLI `--allow-insecure-http[=true\|false]`. Explicitly allow plain `http://` URLs for `snapshot`. |
 | `abi_serializer_max_time_ms` | Integer (`u64`) | `15` | CLI `--abi-serializer-max-time-ms <MS>`. Per-call ABI (de)serialization deadline in milliseconds for all HTTP API endpoints and Deep API `decode_abi` (Spring `abi-serializer-max-time-ms`; must be `>= 1`, `0` fails startup). |
 
-For a pre-Savanna chain, use `--snapshot` with a trusted **legacy-only Spring v8**
-snapshot, the matching `--spec`, and `--p2p-peer`. The same binary selects the
+For a pre-Savanna chain, use `--snapshot` with a trusted **Leap v6** or
+**legacy-only Spring v8** snapshot, the matching `--spec`, and `--p2p-peer`. The same binary selects the
 legacy DPoS follower from the snapshot, not the network name. Use `mdbx` or `redb`
 to restart without the snapshot. The node saves reversible forks before acknowledging
 blocks and verifies them again on restart. If a nonempty block log ends below the
 legacy checkpoint, restore the matching log or move the old log aside before restart.
 Use a separate data directory for a legacy snapshot; it cannot replace Savanna state,
 even with `--reset-from-snapshot`.
+
+For WAX, use `--spec specs/wax.toml` on mainnet or `--spec specs/wax-testnet.toml`
+on Testnet. Pin the archive with `--snapshot-sha256`. Both `run` and `replay`
+read v6 directly. Allow space for compressed sort runs in `snapshot_temp_dir`:
+v6 interleaves contract data and indexes, even in an uncompressed `.bin`.
+Exports and `--compare-snapshot` references use Spring v8. To normalize a trusted
+v6 archive without fetching blocks, run `antelope-node replay --spec specs/wax.toml
+--snapshot wax.bin.zst --max-blocks 0 --temp-dir scratch --export-snapshot wax-v8.bin`.
+Spring v7 is not supported.
 
 The follower verifies the finalizer policy against the executed `set_finalizers`
 action. Once DPoS makes the first transition block irreversible, the same process
@@ -71,7 +80,7 @@ keys, HA, indexing or WebTransport light proofs on a legacy start.
 | `mdbx_path` | Path | `<data_dir>/state-mdbx` | CLI `--mdbx-path`. Explicit directory path when `backend = "mdbx"`. |
 | `mdbx_max_size_gb` | Integer (`u64`) | `1024` (64-bit) / `1` (32-bit) | TOML-only. Maximum MDBX virtual memory-map ceiling in GiB (`>= 1`). Virtual address space consumes zero RAM or disk until pages are allocated, allowing Vaulta-scale (~150+ GiB) state databases to grow cleanly. |
 | `mdbx_growth_step_mb` | Integer (`u64`) | `64` | TOML-only. Incremental MDBX file growth step in MiB during normal runtime (`>= 1`; must not exceed `mdbx_max_size_gb`). During bulk snapshot import, MDBX progressively ramps growth step up to 2 GiB (on 64-bit, clamped to headroom) and restores it on completion or error. |
-| `snapshot_sort_memory_mb` | Integer (`u64`) | `2048` (64-bit) / `256` (32-bit) | CLI `--snapshot-sort-memory-mb <MB>`. Working-buffer RAM budget in MiB for sorting/bucketing each snapshot section before spilling zstd-compressed radix buckets during bulk Spring v8 snapshot import (`>= 16`; no low artificial cap — raise to e.g. `32768`–`98304` on high-RAM hosts for zero-spill imports). Note: this bounds primary sort/spill working buffers, not total process `MaxRSS` — pipelined bucket preparation (up to 1 draining + 1 preparing), `table_id` rank metadata, seekable `.bin` chunk index tables, and `MDBX_WRITEMAP` OS page-cache resident pages use additional memory. |
+| `snapshot_sort_memory_mb` | Integer (`u64`) | `2048` (64-bit) / `256` (32-bit) | CLI `--snapshot-sort-memory-mb <MB>`. Working-buffer RAM budget in MiB for sorting/bucketing each snapshot section before spilling compressed runs or buckets during import (`>= 16`; no low artificial cap — raise to e.g. `32768`–`98304` on high-RAM hosts for zero-spill imports). Note: this bounds primary sort/spill working buffers, not total process `MaxRSS` — pipelined bucket preparation (up to 1 draining + 1 preparing), `table_id` rank metadata, seekable `.bin` chunk index tables, and `MDBX_WRITEMAP` OS page-cache resident pages use additional memory. |
 | `snapshot_temp_dir` | Path | `<state_dir>/.snapshot-sort-tmp` | TOML-only. Optional dedicated temporary spill directory for external merge sorting of large snapshot sections (unique `0o700` leaf subdirs deleted automatically after each section and on error; stale `antelope-snap-sort-*` dirs from prior crashes are swept on startup). |
 | `timeout_secs` | Integer (`u64`) | `30` | CLI `--timeout-secs`. Per-socket network I/O timeout in seconds (`>= 1`). |
 | `contracts_console` | Bool | `false` | CLI `--contracts-console[=true\|false]`. Capture contract `prints*` debug console output. |
