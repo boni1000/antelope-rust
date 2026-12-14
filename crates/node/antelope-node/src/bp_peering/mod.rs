@@ -3,6 +3,7 @@ pub mod auth;
 pub mod cert_cli;
 pub(crate) mod envelope;
 mod policy;
+mod ranking;
 mod reconcile;
 mod service;
 pub mod transport;

@@ -211,6 +211,8 @@ pub(crate) struct TopologyService {
     ingress: mpsc::SyncSender<Received>,
     relay: broadcast::Sender<Relay>,
     published: RwLock<Arc<Value>>,
+    // Retain the typed graph only for the matching schedule and closed epoch.
+    peering_graph: RwLock<Option<Arc<TopologyMap>>>,
     accepted: AtomicU64,
     dropped: AtomicU64,
     rejected: AtomicU64,
@@ -251,6 +253,7 @@ impl TopologyService {
             samples: Default::default(),
             ingress,
             relay: broadcast::channel(64).0,
+            peering_graph: Default::default(),
             published: RwLock::new(Arc::new(
                 json!({"enabled":true,"status":"awaiting_schedule"}),
             )),
@@ -273,8 +276,22 @@ impl TopologyService {
         if self.schedule.read().unwrap().as_deref() != Some(schedule) {
             let mut active = self.schedule.write().unwrap();
             *self.samples.lock().unwrap() = Measurements::default();
+            *self.peering_graph.write().unwrap() = None;
             *active = Some(Arc::new(schedule.clone()));
         }
+    }
+
+    pub(crate) fn peering_graph(
+        &self,
+        active: &ProducerAuthoritySchedule,
+        now_ms: u64,
+    ) -> Option<Arc<TopologyMap>> {
+        let current = self.schedule.read().unwrap();
+        if current.as_deref()? != active {
+            return None;
+        }
+        let map = self.peering_graph.read().unwrap().clone()?;
+        (map.epoch_id == (now_ms / self.epoch_ms()).checked_sub(2)?).then_some(map)
     }
 
     fn active(&self, name: Name) -> bool {
@@ -702,14 +719,25 @@ impl Worker {
                         svc.block_ms,
                         svc.cfg.epoch_duration_secs,
                     )?;
-                    Ok(json!({
+                    let view = json!({
                         "enabled": true,
                         "epoch": closed,
                         "schedule_version": schedule.version,
                         "block_interval_ms": svc.block_ms,
                         "graph": map,
                         "schedule_advisor": recommendation,
-                    }))
+                    });
+                    // Never republish evidence from a worker tick that raced a
+                    // rotation, even if the new schedule reused the version.
+                    let active = svc.schedule.read().unwrap();
+                    if active
+                        .as_ref()
+                        .zip(self.schedule.as_ref())
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                    {
+                        *svc.peering_graph.write().unwrap() = Some(Arc::new(map));
+                    }
+                    Ok(view)
                 })
                 .unwrap_or_else(
                     |e| json!({"enabled":true,"status":"unavailable","reason":e.to_string()}),
@@ -753,6 +781,7 @@ mod tests {
             samples: Default::default(),
             ingress: mpsc::sync_channel(1).0,
             relay: broadcast::channel(8).0,
+            peering_graph: Default::default(),
             published: RwLock::new(Arc::new(json!({}))),
             accepted: Default::default(),
             dropped: Default::default(),
@@ -1115,6 +1144,25 @@ mod tests {
     }
 
     #[test]
+    fn peering_graph_rejects_stale_epochs_and_same_version_schedule_races() {
+        let svc = service();
+        let schedule = authority(&PrivateKey::from_k1_bytes([0x33; 32]).unwrap());
+        svc.set_schedule(&schedule);
+        let now = EPOCH_MS * 20;
+        let mut worker = Worker::default();
+        worker.replace_schedule(&svc, svc.schedule.read().unwrap().clone().unwrap(), now);
+        worker.tick(&svc, &schedule, None, now);
+        assert_eq!(svc.peering_graph(&schedule, now).unwrap().epoch_id, 18);
+        assert!(svc.peering_graph(&schedule, now + EPOCH_MS).is_none());
+        let rotated = authority(&PrivateKey::from_k1_bytes([0x44; 32]).unwrap());
+        assert!(svc.peering_graph(&rotated, now).is_none());
+        svc.set_schedule(&rotated);
+        worker.tick(&svc, &schedule, None, now + EPOCH_MS);
+        assert!(svc.peering_graph(&rotated, now + EPOCH_MS).is_none());
+        assert!(svc.peering_graph(&schedule, now + EPOCH_MS).is_none());
+    }
+
+    #[test]
     fn config_defaults_to_disabled_observer_and_validates_explicit_signing_and_advice() {
         let mut cfg = TopologyConfig::default();
         assert!(!cfg.enabled);
@@ -1212,6 +1260,7 @@ mod tests {
                 samples: Default::default(),
                 ingress: mpsc::sync_channel(1).0,
                 relay: broadcast::channel(16).0,
+                peering_graph: Default::default(),
                 published: RwLock::new(Arc::new(json!({}))),
                 accepted: Default::default(),
                 dropped: Default::default(),

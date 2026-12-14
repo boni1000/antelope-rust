@@ -49,6 +49,11 @@ pub struct PeeringConfig {
     pub key_rotation_secs: u64,
     pub envelope_ttl_secs: u64,
     pub max_dynamic_peers: usize,
+    /// Prefer corroborated closed-epoch paths when filling a vacant slot.
+    pub rank_by_topology: bool,
+    pub fast_peers: usize,
+    pub diversity_peers: usize,
+    pub max_diversity_rtt_ms: u16,
 }
 
 impl Default for PeeringConfig {
@@ -70,6 +75,10 @@ impl Default for PeeringConfig {
             key_rotation_secs: 86_400,
             envelope_ttl_secs: 86_400,
             max_dynamic_peers: 21,
+            rank_by_topology: false,
+            fast_peers: 4,
+            diversity_peers: 3,
+            max_diversity_rtt_ms: 280,
         }
     }
 }
@@ -126,6 +135,19 @@ impl BpOptions {
             (1..=64).contains(&p.max_dynamic_peers),
             "max_dynamic_peers must be 1..=64"
         );
+        if p.rank_by_topology {
+            ensure!(p.enabled, "rank_by_topology requires BP peering");
+            ensure!(
+                p.fast_peers <= 64
+                    && p.diversity_peers <= 64
+                    && p.fast_peers + p.diversity_peers > 0,
+                "BP topology slot counts must each be 0..=64 and at least one must be positive"
+            );
+            ensure!(
+                (1..u16::MAX).contains(&p.max_diversity_rtt_ms),
+                "invalid max_diversity_rtt_ms"
+            );
+        }
         ensure!(
             (1..=86_400).contains(&p.churn_cooldown_secs),
             "invalid churn_cooldown_secs"
@@ -333,6 +355,38 @@ impl AddressPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_preference_requires_explicit_opt_in_and_bounded_slots() {
+        let mut options = BpOptions::default();
+        assert!(!options.peering.rank_by_topology);
+        options.peering.rank_by_topology = true;
+        assert!(options.validate(None).is_err());
+        options.mode = Mode::Required;
+        options.peering = toml::from_str(
+            r#"
+            enabled = true
+            sentry_cert_path = "test.cert"
+            sentry_peering_key_path = "test.key"
+            rank_by_topology = true
+            max_dynamic_peers = 2
+        "#,
+        )
+        .unwrap();
+        options.validate(None).unwrap();
+        assert_eq!(
+            (options.peering.fast_peers, options.peering.diversity_peers),
+            (4, 3)
+        );
+        options.peering.fast_peers = usize::MAX;
+        assert!(options.validate(None).is_err());
+        options.peering.fast_peers = 0;
+        options.peering.diversity_peers = 0;
+        assert!(options.validate(None).is_err());
+        options.peering.fast_peers = 1;
+        options.peering.max_diversity_rtt_ms = u16::MAX;
+        assert!(options.validate(None).is_err());
+    }
 
     #[test]
     fn default_inert_and_private_exception_never_overrides_deny() {
