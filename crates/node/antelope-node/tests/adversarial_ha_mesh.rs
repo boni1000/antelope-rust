@@ -33,7 +33,8 @@ use antelope_primitives::{
     FinalityExtension, HeaderExtension, KeyWeight, Name, ProducerAuthority,
     ProducerAuthoritySchedule, TimingSpec,
 };
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
+use tokio::sync::Mutex;
 
 /// Standard 500 ms Antelope block timing (epoch 2000-01-01T00:00:00Z).
 const ANTELOPE_500MS_TIMING: HaChainTiming = HaChainTiming {
@@ -41,13 +42,24 @@ const ANTELOPE_500MS_TIMING: HaChainTiming = HaChainTiming {
     block_interval_ms: 500,
 };
 
-async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local addr")
-        .port()
+// Mesh configs need the full peer map before anyone starts. Reserve every port
+// without accepting connections, then release each one just before its node
+// binds. Other fixtures must not allocate ports during this handoff.
+static MESH_START: Mutex<()> = Mutex::const_new(());
+
+fn reserve_port() -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
+fn reserve_mesh_ports(n: usize) -> (Vec<u16>, Vec<TcpSocket>) {
+    (0..n)
+        .map(|_| {
+            let socket = reserve_port();
+            (socket.local_addr().unwrap().port(), socket)
+        })
+        .unzip()
 }
 
 #[test]
@@ -210,7 +222,6 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
     const LEASE_TTL_MS: u64 = 250;
     const ELECTION_TIMEOUT_MS: u64 = 350;
     let tmp = tempfile::tempdir().unwrap();
-    let ports = [free_port().await, free_port().await, free_port().await];
     let ids = ["prod-a", "prod-b", "witness-c"];
     let roles = [
         HaNodeRole::Producer,
@@ -231,6 +242,8 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         keys.push(path);
     }
 
+    let setup = MESH_START.lock().await;
+    let (ports, sockets) = reserve_mesh_ports(ids.len());
     let make_cfg = |idx: usize| HaMeshConfig {
         enabled: true,
         cluster_id: "adversarial-sb04".to_owned(),
@@ -279,17 +292,20 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
     // `prod-b` by `prod-a`), so every primary dial finds a live listener.
     let clock = ManualClock::new(1_000_000);
     let mut started: Vec<Option<_>> = (0..3).map(|_| None).collect();
-    for idx in (0..3).rev() {
+    for (idx, socket) in sockets.into_iter().enumerate().rev() {
         let sf = FileSafetyStore::open_without_dir_sync_for_dev(
             tmp.path().join(format!("{}_safety.dat", ids[idx])),
         )
         .unwrap();
+        let cfg = make_cfg(idx);
+        drop(socket);
         started[idx] = Some(
-            HaMeshService::start_with_clock(make_cfg(idx), sf, Arc::new(clock.clone()))
+            HaMeshService::start_with_clock(cfg, sf, Arc::new(clock.clone()))
                 .await
                 .unwrap(),
         );
     }
+    drop(setup);
     let (handles, mut events): (Vec<HaMeshHandle>, Vec<_>) =
         started.into_iter().map(Option::unwrap).unzip();
     for h in &handles {
@@ -443,7 +459,6 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
 async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivocation_and_survives_node_loss()
  {
     let tmp = tempfile::tempdir().unwrap();
-    let ports = [free_port().await, free_port().await, free_port().await];
     let ids = ["dvt-prod-1", "dvt-prod-2", "dvt-witness-3"];
     let roles = [
         HaNodeRole::Producer,
@@ -472,6 +487,8 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         share_files.push(sp);
     }
 
+    let setup = MESH_START.lock().await;
+    let (ports, sockets) = reserve_mesh_ports(ids.len());
     let make_cfg = |idx: usize| HaMeshConfig {
         enabled: true,
         cluster_id: "dvt-2of3-alcor".to_owned(),
@@ -519,13 +536,16 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
     let wall = ManualClock::new(ANTELOPE_500MS_TIMING.slot_unix_ms(BlockSlot::new(105)));
 
     let mut handles = Vec::new();
-    for (i, id) in ids.iter().enumerate() {
+    for (i, socket) in sockets.into_iter().enumerate() {
+        let id = ids[i];
         let sf = FileSafetyStore::open_without_dir_sync_for_dev(
             tmp.path().join(format!("{id}_safety.dat")),
         )
         .unwrap();
+        let cfg = make_cfg(i);
+        drop(socket);
         let (h, _rx) = HaMeshService::start_with_clocks(
-            make_cfg(i),
+            cfg,
             sf,
             Arc::new(MonotonicClock),
             Arc::new(wall.clone()),
@@ -534,6 +554,7 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         .unwrap();
         handles.push(h);
     }
+    drop(setup);
 
     // 1. Wait for dvt-prod-1 to become Active; witness-3 NEVER has a threshold_signer (cosigner only!).
     assert!(handles[0].threshold_signer().is_some());
@@ -759,10 +780,6 @@ async fn start_producer_mesh(
     wall: &ManualClock,
 ) -> ProducerMesh {
     let tmp = tempfile::tempdir().unwrap();
-    let mut ports = Vec::new();
-    for _ in 0..n {
-        ports.push(free_port().await);
-    }
     let ids: Vec<String> = (0..n).map(|i| format!("prod-{i}")).collect();
     let master_sk = bls_secret_key_from_seed(&[0x3C; 32]).unwrap();
     let shares = split_bls_secret_key(&master_sk, threshold, u16::try_from(n).unwrap()).unwrap();
@@ -779,8 +796,10 @@ async fn start_producer_mesh(
         fs::write(&sp, shares[i].to_json_pretty().unwrap()).unwrap();
         share_files.push(sp);
     }
+    let setup = MESH_START.lock().await;
+    let (ports, sockets) = reserve_mesh_ports(n);
     let mut handles = Vec::new();
-    for idx in 0..n {
+    for (idx, socket) in sockets.into_iter().enumerate() {
         let cfg = HaMeshConfig {
             enabled: true,
             cluster_id: cluster.to_owned(),
@@ -825,6 +844,7 @@ async fn start_producer_mesh(
             tmp.path().join(format!("{}_safety.dat", ids[idx])),
         )
         .unwrap();
+        drop(socket);
         let (h, _rx) = HaMeshService::start_with_clocks(
             cfg,
             sf,
@@ -835,6 +855,7 @@ async fn start_producer_mesh(
         .unwrap();
         handles.push(h);
     }
+    drop(setup);
     let mut ready = false;
     for _ in 0..200 {
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1258,6 +1279,7 @@ async fn threshold_share_without_chain_timing_refuses_to_start() {
     };
     let open =
         || FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
+    let setup = MESH_START.lock().await;
     let err = HaMeshService::start(cfg.clone(), open())
         .await
         .map(|_| ())
@@ -1268,6 +1290,7 @@ async fn threshold_share_without_chain_timing_refuses_to_start() {
     let mut with_timing = cfg;
     with_timing.chain_timing = Some(ANTELOPE_500MS_TIMING);
     let (handle, _rx) = HaMeshService::start(with_timing, open()).await.unwrap();
+    drop(setup);
     let snap = handle.metrics_snapshot();
     let tol = snap.threshold_tolerance.expect("threshold share loaded");
     assert!(!tol.compromise_tolerant);
@@ -1278,16 +1301,6 @@ async fn threshold_share_without_chain_timing_refuses_to_start() {
 #[tokio::test]
 async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing() {
     let tmp = tempfile::tempdir().unwrap();
-    let ports = [free_port().await, free_port().await, free_port().await];
-    // Allocate a separate unused loopback port that is never bound, simulating an inbound
-    // firewall drop (e.g. Windows Firewall) blocking connections to `prod-standby`.
-    let unreachable_standby_port = loop {
-        let candidate = free_port().await;
-        if !ports.contains(&candidate) {
-            break candidate;
-        }
-    };
-
     // Lexicographic ordering guarantees `a-witness < prod-primary < prod-standby`:
     // both `a-witness` and `prod-primary` are primary dialers toward `prod-standby`, while
     // `prod-standby` is the larger-node_id fallback dialer toward both peers.
@@ -1320,6 +1333,11 @@ async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing(
         share_files.push(sp);
     }
 
+    let setup = MESH_START.lock().await;
+    let (ports, sockets) = reserve_mesh_ports(ids.len());
+    // Keep the unreachable address bound but never listen on it.
+    let offline = reserve_port();
+    let unreachable_standby_port = offline.local_addr().unwrap().port();
     let make_cfg = |idx: usize| HaMeshConfig {
         enabled: true,
         cluster_id: "nat-fallback-dvt".to_owned(),
@@ -1367,14 +1385,18 @@ async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing(
     };
 
     let mut handles = Vec::new();
-    for (i, id) in ids.iter().enumerate() {
+    for (i, socket) in sockets.into_iter().enumerate() {
+        let id = ids[i];
         let sf = FileSafetyStore::open_without_dir_sync_for_dev(
             tmp.path().join(format!("{id}_safety.dat")),
         )
         .unwrap();
-        let (h, _rx) = HaMeshService::start(make_cfg(i), sf).await.unwrap();
+        let cfg = make_cfg(i);
+        drop(socket);
+        let (h, _rx) = HaMeshService::start(cfg, sf).await.unwrap();
         handles.push(h);
     }
+    drop(setup);
 
     // 1. Wait for fallback dialing to achieve full 3-of-3 pairwise mesh connectivity on all nodes
     //    and for `prod-primary` (priority 10) to hold the Active lease.
