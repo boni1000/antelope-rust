@@ -49,9 +49,40 @@ use serde_json::Value;
 
 const ADMIN_TOKEN: &str = "alcor-relayer-wan-e2e-admin-token-0123456789abcdef";
 
-fn free_loopback_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
+// MpcNetNode::start binds by address. Serialize committee setup and peer
+// restarts so the other test cannot reserve a port during that handoff.
+static COMMITTEE_START: Mutex<()> = Mutex::new(());
+
+struct ReservedPorts {
+    p2p: TcpListener,
+    http: TcpListener,
+}
+
+impl ReservedPorts {
+    fn start(self, config: NetNodeConfig) -> MpcNetNode {
+        drop(self);
+        MpcNetNode::start(config).unwrap()
+    }
+}
+
+// All peer addresses must be known up front. Keep all six sockets bound
+// until their respective node starts, or the OS can assign a port twice.
+fn reserve_committee(secrets: &[MeshIdentitySecret; 3]) -> ([ReservedPorts; 3], Vec<PeerEntry>) {
+    let bind = || TcpListener::bind("127.0.0.1:0").expect("reserve committee port");
+    let ports = std::array::from_fn(|_| ReservedPorts {
+        p2p: bind(),
+        http: bind(),
+    });
+    let peers = ports
+        .iter()
+        .enumerate()
+        .map(|(i, pair)| PeerEntry {
+            participant_id: (i + 1) as u16,
+            addr: pair.p2p.local_addr().unwrap().to_string(),
+            public_key: secrets[i].public_key().to_prefixed_hex(),
+        })
+        .collect();
+    (ports, peers)
 }
 
 fn http_call(
@@ -818,30 +849,16 @@ fn o1_observer_jump_55k_blocks_enriched_leaf_index_1_mode2_relayer_and_multipair
         action_proof_queries: Vec::new(),
         pushed_responds: Vec::new(),
     }));
+    let startup = COMMITTEE_START.lock().unwrap();
     let (rpc_url, stop_rpc) = spawn_mock_alcor_node(Arc::clone(&mock_state));
 
     // 4. Start a live 3-node encrypted AMPC02 committee anchored at block #100 with
     //    `allow_direct_sign = false` (production Mode 2 proof-gated configuration!).
-    let mut secrets = Vec::new();
-    let mut p2p_addrs = Vec::new();
-    let mut http_addrs = Vec::new();
-    let mut peers = Vec::new();
-    for id in 1u16..=3 {
-        let sk = MeshIdentitySecret::generate().unwrap();
-        let p2p = format!("127.0.0.1:{}", free_loopback_port());
-        let http = format!("127.0.0.1:{}", free_loopback_port());
-        peers.push(PeerEntry {
-            participant_id: id,
-            addr: p2p.clone(),
-            public_key: sk.public_key().to_prefixed_hex(),
-        });
-        secrets.push(sk);
-        p2p_addrs.push(p2p);
-        http_addrs.push(http);
-    }
+    let secrets = std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let (ports, peers) = reserve_committee(&secrets);
 
     let mut nodes = Vec::new();
-    for idx in 0..3 {
+    for (idx, pair) in ports.into_iter().enumerate() {
         let id = (idx + 1) as u16;
         let cfg = NetNodeConfig {
             participant_id: id,
@@ -852,8 +869,8 @@ fn o1_observer_jump_55k_blocks_enriched_leaf_index_1_mode2_relayer_and_multipair
             block_interval_ms: 500,
             require_sign_receipt: false,
             allow_direct_sign: false, // STRICT proof-gated Mode 2!
-            p2p_listen: p2p_addrs[idx].clone(),
-            http_listen: http_addrs[idx].clone(),
+            p2p_listen: peers[idx].addr.clone(),
+            http_listen: pair.http.local_addr().unwrap().to_string(),
             identity_secret: secrets[idx].to_prefixed_hex(),
             vault_path: dir
                 .join(format!("node{id}.vault.json"))
@@ -875,8 +892,13 @@ fn o1_observer_jump_55k_blocks_enriched_leaf_index_1_mode2_relayer_and_multipair
             ceremony_io_timeout_secs: DEFAULT_CEREMONY_IO_TIMEOUT_SECS,
             peers: peers.clone(),
         };
-        nodes.push(MpcNetNode::start(cfg).unwrap());
+        nodes.push(pair.start(cfg));
     }
+    drop(startup);
+    let http_addrs: Vec<_> = nodes
+        .iter()
+        .map(|node| node.http_addr().to_string())
+        .collect();
 
     // Confirm all 3 nodes initialized at anchor block #100.
     for addr in &http_addrs {
@@ -1218,18 +1240,12 @@ fn failed_observe_and_sign_retries_cleanly_and_caches_idempotently_across_nodes(
     };
 
     // Start a 2-of-3 committee on loopback.
-    let secrets: Vec<MeshIdentitySecret> = (0..3)
-        .map(|_| MeshIdentitySecret::generate().unwrap())
-        .collect();
-    let p2p_ports: Vec<u16> = (0..3).map(|_| free_loopback_port()).collect();
-    let http_ports: Vec<u16> = (0..3).map(|_| free_loopback_port()).collect();
-    let peers: Vec<PeerEntry> = (0..3)
-        .map(|i| PeerEntry {
-            participant_id: (i + 1) as u16,
-            addr: format!("127.0.0.1:{}", p2p_ports[i]),
-            public_key: secrets[i].public_key().to_prefixed_hex(),
-        })
-        .collect();
+    let secrets = std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let startup = COMMITTEE_START.lock().unwrap();
+    let (ports, peers) = reserve_committee(&secrets);
+    let http_addrs = ports
+        .each_ref()
+        .map(|pair| pair.http.local_addr().unwrap().to_string());
 
     let make_dev_cfg = |i: usize| NetNodeConfig {
         participant_id: (i + 1) as u16,
@@ -1240,8 +1256,8 @@ fn failed_observe_and_sign_retries_cleanly_and_caches_idempotently_across_nodes(
         block_interval_ms: 500,
         require_sign_receipt: false,
         allow_direct_sign: false,
-        p2p_listen: format!("127.0.0.1:{}", p2p_ports[i]),
-        http_listen: format!("127.0.0.1:{}", http_ports[i]),
+        p2p_listen: peers[i].addr.clone(),
+        http_listen: http_addrs[i].clone(),
         identity_secret: secrets[i].to_prefixed_hex(),
         vault_path: dir
             .join(format!("devnode{}.vault.json", i + 1))
@@ -1264,9 +1280,11 @@ fn failed_observe_and_sign_retries_cleanly_and_caches_idempotently_across_nodes(
         peers: peers.clone(),
     };
 
-    let mut node1 = MpcNetNode::start(make_dev_cfg(0)).unwrap();
-    let mut node2 = MpcNetNode::start(make_dev_cfg(1)).unwrap();
-    let mut node3 = MpcNetNode::start(make_dev_cfg(2)).unwrap();
+    let [first, second, third] = ports;
+    let mut node1 = first.start(make_dev_cfg(0));
+    let mut node2 = second.start(make_dev_cfg(1));
+    let mut node3 = third.start(make_dev_cfg(2));
+    drop(startup);
     let http1 = node1.http_addr().to_string();
 
     let (cd, bd) = http_call(&http1, "POST", "/v1/mpc/dkg", Some("{}"), Some(ADMIN_TOKEN));
@@ -1300,6 +1318,7 @@ fn failed_observe_and_sign_retries_cleanly_and_caches_idempotently_across_nodes(
     let env_json = serde_json::to_string(&dev_env).unwrap();
 
     // 1. Bring BOTH peer 2 and peer 3 offline so quorum cannot be reached -> signing fails!
+    let restart = COMMITTEE_START.lock().unwrap();
     node2.shutdown();
     node3.shutdown();
     let (c_fail, b_fail) = http_call(
@@ -1316,6 +1335,7 @@ fn failed_observe_and_sign_retries_cleanly_and_caches_idempotently_across_nodes(
     //    `in_flight` and did NOT burn `seen_requests`!
     let _ = fs::remove_file(dir.join("devnode2.observer.json"));
     let mut node2 = MpcNetNode::start(make_dev_cfg(1)).unwrap();
+    drop(restart);
     let http2 = node2.http_addr().to_string();
     for b in [&db101, &db102, &db103] {
         let (cs, bs) = http_call(
