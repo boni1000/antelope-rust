@@ -20,6 +20,8 @@ Read `playground://sdk/rust` on the local MCP server for the API that matches yo
 
 ## Reference
 
+- [Network compatibility](https://eosrio.github.io/antelope-rust/compatibility.json) — Released profiles, reviewed checks, evidence links and changes by release.
+
 - [Playground and MCP](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/playground.md) — CLI, tool names and resources. Query tools/list and playground://sdk/rust on the installed server for exact signatures.
 - [WASM execution](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/vm-and-conformance.md) — Validation rules and execution engines.
 - [Chain configuration](https://raw.githubusercontent.com/eosrio/antelope-rust/main/docs/configuration.md) — Network and node settings.

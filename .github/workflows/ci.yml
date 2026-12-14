@@ -9,6 +9,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  website:
+    name: Website and network matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m unittest discover -s tools/tests -p 'test_network_matrix.py'
+      - run: python3 tools/build-docs.py --check
+      - run: node --check tools/site/assets/compatibility.js
+
   fmt:
     name: Format
     runs-on: ubuntu-latest

@@ -1,6 +1,8 @@
 # Rust build outputs
 /target/
 /_site/
+/tools/__pycache__/
+/tools/tests/__pycache__/
 **/*.rs.bk
 *.pdb
 

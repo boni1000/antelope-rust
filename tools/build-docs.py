@@ -10,7 +10,7 @@ into a fast, self-contained GitHub Pages HTML documentation portal with:
   - Automatic internal .md -> .html and repository link resolution + --check link verification
 
 Usage:
-  python3 tools/build-docs.py [--out _site] [--check]
+  python3 tools/build-docs.py [--out _site] [--check] [--published-tags FILE]
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from network_matrix import build_matrix, render_matrix
 
 REPO_URL = "https://github.com/eosrio/antelope-rust"
 REPO_BLOB_BASE = f"{REPO_URL}/blob/main"
@@ -2036,6 +2038,7 @@ def build_sidebar_html(pages: list[DocSpec], current_out: str, root_prefix: str)
     parts.append(
         f'<div class="nav-group"><ul class="nav-list">'
         f'<li><a href="{root_prefix}docs.html"{home_cls}>Overview</a></li>'
+        f'<li><a href="{root_prefix}compatibility.html">Network compatibility</a></li>'
         f'</ul></div>'
     )
 
@@ -2748,7 +2751,8 @@ def inject_architecture_diagrams(body_html: str) -> str:
     )
 
 
-def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
+def build_site(repo_root: Path, out_dir: Path, check_links: bool, published_tags: Path | None = None) -> int:
+    matrix = build_matrix(repo_root, published_tags)
     pages = discover_all_pages(repo_root)
     src_to_out = {p.src: p.out for p in pages}
 
@@ -2792,15 +2796,17 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
     site = repo_root / "tools" / "site"
     shutil.copytree(site / "assets", out_dir / "assets", dirs_exist_ok=True)
     landing = (site / "index.html").read_text(encoding="utf-8")
-    # Use the first dated release, skipping Unreleased and leaving historical
-    # benchmark versions alone. This also works in a shallow Pages checkout.
-    changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = re.search(
-        r"^## \[(\d+\.\d+\.\d+(?:-[\w.-]+)?)\] - \d{4}-\d{2}-\d{2}$", changelog, re.M
-    )
-    if not release:
-        raise ValueError("No dated release found in CHANGELOG.md")
-    landing = landing.replace("{{release_tag}}", "v" + release[1])
+    landing = landing.replace("{{release_tag}}", matrix["release"])
+    compatibility = render_matrix(repo_root, matrix)
+    (out_dir / "compatibility.html").write_text(compatibility, encoding="utf-8")
+    (out_dir / "compatibility.json").write_text(json.dumps(matrix, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    static_site_files.update({"compatibility.html", "compatibility.json"})
+    search_index.append({
+        "title": "Network compatibility", "group": "Reference", "url": "compatibility.html",
+        "summary": "Compare network profiles and validation reports by release.",
+        "headings": ["Network compatibility", "Release history"],
+        "text": " ".join(row["name"] for row in matrix["profiles"] + matrix["other"]),
+    })
     # A Python-only checkout has the static signature examples. Pages builds
     # the optional verifier explicitly and checks the bundle before upload.
     if (site / "assets" / "pq.js").is_file():
@@ -2894,7 +2900,7 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
             if link.startswith(raw_base) and not (repo_root / link.removeprefix(raw_base)).is_file():
                 missing.append(f"llms.txt -> {link}")
         # Cover the hand-authored landing page and navigation as well as Markdown.
-        for name, markup in (("index.html", landing), ("docs.html", home_html)):
+        for name, markup in (("index.html", landing), ("docs.html", home_html), ("compatibility.html", compatibility)):
             ids = set(re.findall(r'\bid="([^"]+)"', markup))
             for href in re.findall(r'\s(?:href|src)="([^"]+)"', markup):
                 if href.startswith(("https:", "http:", "data:", "mailto:")):
@@ -2921,13 +2927,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build antelope-rust static HTML documentation site.")
     parser.add_argument("--out", default="_site", help="Output directory (default: _site)")
     parser.add_argument("--check", action="store_true", help="Verify all internal links resolve")
+    parser.add_argument("--published-tags", type=Path, help="Published release tags, one per line (requires local git tags)")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = Path(args.out)
     if not out_dir.is_absolute():
         out_dir = repo_root / out_dir
-    return build_site(repo_root, out_dir, check_links=args.check)
+    return build_site(repo_root, out_dir, check_links=args.check, published_tags=args.published_tags)
 
 
 if __name__ == "__main__":

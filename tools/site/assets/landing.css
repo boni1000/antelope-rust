@@ -28,6 +28,7 @@ header{border-bottom:1px solid var(--hair)}
 .brand{gap:10px;font-size:clamp(22px,1.68vw,29px);font-weight:760;letter-spacing:-.06em;line-height:1;white-space:nowrap}
 .brand svg{width:1.83em;height:1.83em;flex:none}
 nav,.links{gap:clamp(22px,2.55vw,46px)}
+header>nav{gap:clamp(13px,calc(5vw - 45px),36px);font-size:clamp(14px,1.16vw,17px);white-space:nowrap}
 .out a,.links a{gap:5px}
 .out{gap:clamp(22px,2.05vw,35px)}
 .out .git{gap:9px;padding:9px 17px;border-radius:6px;border:1px solid #87857c;line-height:1.42}
@@ -290,7 +291,7 @@ footer .brand{font-size:21px}
  .terminal .mono,pre{padding:15px}
  pre{line-height:1.64}pre code{font-size:12px}
 }
-@media(max-width:875px){
+@media(max-width:1160px){
  header{display:grid;grid-template-columns:1fr auto auto;gap:18px;height:auto;padding-block:20px;position:relative;z-index:3}
  header>nav{display:none}
  .mobileNav{display:block;border-top:0}
@@ -303,6 +304,8 @@ footer .brand{font-size:21px}
  .mobileNav nav{position:absolute;right:0;top:100%;padding:12px 22px;min-width:210px;display:grid;gap:0;background:var(--paper);border:1px solid var(--hair);box-shadow:0 8px 12px #1c191409}
  .mobileNav nav a{padding:11px 0;font-size:16px}
  .mobileNav nav a+a{border-top:1px solid var(--hair)}
+}
+@media(max-width:875px){
  .hero{grid-template-columns:48% 52%}
  .btn{padding:0 .9em}
  .print .motionControl{bottom:-12%}
