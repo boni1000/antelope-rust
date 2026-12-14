@@ -119,6 +119,18 @@ pub enum ChainError {
         /// Diagnostic failure detail.
         reason: String,
     },
+    /// Account exceeded its subjective or per-transaction CPU limit / failure throttle (`3080004`).
+    ///
+    /// When emitted for subjective billing or failure throttling, this applies ONLY to
+    /// speculative transaction admission and local block production (NEVER peer block validation,
+    /// fork switches, or replay).
+    #[error("tx_cpu_usage_exceeded at height {block_num}: {reason}")]
+    TxCpuUsageExceeded {
+        /// Pending block height.
+        block_num: u32,
+        /// Diagnostic failure detail.
+        reason: String,
+    },
     /// Placeholder stub not yet implemented in the current phase.
     #[error("chain controller operation '{0}' is not yet implemented")]
     Unimplemented(&'static str),

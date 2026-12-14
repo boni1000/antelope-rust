@@ -77,7 +77,10 @@ Always bind `[http].listen` to loopback or behind an authenticated reverse proxy
   - `POST /v1/producer/create_snapshot` — Exports an atomic 25-section Spring v8 snapshot to `[snapshots].dir`.
 - Gated by `[http].enable_producer_api = true`:
   - `POST /v1/producer/pause` / `POST /v1/producer/resume` / `GET /v1/producer/paused`
-  - `GET /v1/producer/get_runtime_options` / `POST /v1/producer/update_runtime_options`
+  - `GET /v1/producer/get_runtime_options` / `POST /v1/producer/update_runtime_options` (including live `subjective_cpu_leeway_us` and `greylist_limit`)
+  - `GET/POST /v1/producer/get_whitelist_blacklist` / `POST /v1/producer/set_whitelist_blacklist`
+  - `GET/POST /v1/producer/get_greylist` / `POST /v1/producer/add_greylist_accounts` / `POST /v1/producer/remove_greylist_accounts`
+  - `GET/POST /v1/producer/get_subjective_billing` / `POST /v1/producer/set_subjective_billing` (inspect/update toggles, exemptions, decay/failure thresholds, and selective `clear_accounts` while preserving unrelated live bills)
   - `POST /v1/producer/schedule_protocol_feature_activations`
   - `POST /v1/producer/pause_finalizer` / `POST /v1/producer/resume_finalizer` (`pause_finalizer` fails closed with HTTP `503` while voting remains paused if a running vote round does not exit within the `2 s` flush timeout — retry before copying or handing off `safety.dat`)
   - `POST /v1/producer/drain` / `GET /v1/producer/drain_status` (stays `armed` with `exit_waiting` set until any running local vote round finishes; cancelling undoes only the pauses that the drain itself set)

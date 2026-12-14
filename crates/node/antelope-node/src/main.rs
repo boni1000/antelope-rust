@@ -1483,6 +1483,49 @@ pub struct RunNodeArgs {
     #[arg(long = "greylist-limit", value_name = "N")]
     pub greylist_limit: Option<u32>,
 
+    /// Spring `disable-subjective-billing`: master kill switch disabling subjective CPU billing
+    /// across all lanes (default: false).
+    #[arg(long = "disable-subjective-billing", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub disable_subjective_billing: Option<bool>,
+
+    /// Spring `disable-subjective-api-billing`: skip subjective failure billing for HTTP API
+    /// pushed transactions (default: true).
+    #[arg(long = "disable-subjective-api-billing", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub disable_subjective_api_billing: Option<bool>,
+
+    /// Spring `disable-subjective-p2p-billing`: skip subjective failure billing for P2P gossiped
+    /// transactions (default: true).
+    #[arg(long = "disable-subjective-p2p-billing", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub disable_subjective_p2p_billing: Option<bool>,
+
+    /// Spring `disable-subjective-account-billing`: exempt accounts from subjective CPU deduction,
+    /// failure charging, and failure-count throttling (repeatable).
+    #[arg(long = "disable-subjective-account-billing", value_name = "ACCOUNT")]
+    pub disable_subjective_account_billing: Vec<String>,
+
+    /// Spring `subjective-cpu-leeway-us` (`>= 0`, default `31000`): subjective CPU leeway in
+    /// microseconds allowed for speculative and produced transaction execution deadlines.
+    #[arg(long = "subjective-cpu-leeway-us", value_name = "US")]
+    pub subjective_cpu_leeway_us: Option<i32>,
+
+    /// Spring `subjective-account-max-failures` (default `3`, `0` disables): verified failure
+    /// threshold per account within the failure window before throttling.
+    #[arg(long = "subjective-account-max-failures", value_name = "N")]
+    pub subjective_account_max_failures: Option<u32>,
+
+    /// Spring `subjective-account-max-failures-window-size` (default `1`, `>= 1`): window size in
+    /// blocks for counting per-account verified failures.
+    #[arg(
+        long = "subjective-account-max-failures-window-size",
+        value_name = "BLOCKS"
+    )]
+    pub subjective_account_max_failures_window_size: Option<u32>,
+
+    /// Spring `subjective-account-decay-time-minutes` (default `1440`, `>= 1`): decay horizon in
+    /// minutes for per-account subjective CPU bills.
+    #[arg(long = "subjective-account-decay-time-minutes", value_name = "MINUTES")]
+    pub subjective_account_decay_time_minutes: Option<u32>,
+
     /// Start block production paused until resumed via `/v1/producer/resume` (default: false).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub start_paused: Option<bool>,
@@ -1730,6 +1773,15 @@ impl RunNodeArgs {
             key_blacklist: self.key_blacklist,
             resource_greylist: self.resource_greylist,
             greylist_limit: self.greylist_limit,
+            disable_subjective_billing: self.disable_subjective_billing,
+            disable_subjective_api_billing: self.disable_subjective_api_billing,
+            disable_subjective_p2p_billing: self.disable_subjective_p2p_billing,
+            disable_subjective_account_billing: self.disable_subjective_account_billing,
+            subjective_cpu_leeway_us: self.subjective_cpu_leeway_us,
+            subjective_account_max_failures: self.subjective_account_max_failures,
+            subjective_account_max_failures_window_size: self
+                .subjective_account_max_failures_window_size,
+            subjective_account_decay_time_minutes: self.subjective_account_decay_time_minutes,
             abi_serializer_max_time_ms: self.abi_serializer_max_time_ms,
             read_only_threads: self.read_only_threads,
             read_only_write_window_time_us: self.read_only_write_window_time_us,
@@ -1830,6 +1882,35 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("key_blacklist", &self.key_blacklist)
             .field("resource_greylist", &self.resource_greylist)
             .field("greylist_limit", &self.greylist_limit)
+            .field(
+                "disable_subjective_billing",
+                &self.disable_subjective_billing,
+            )
+            .field(
+                "disable_subjective_api_billing",
+                &self.disable_subjective_api_billing,
+            )
+            .field(
+                "disable_subjective_p2p_billing",
+                &self.disable_subjective_p2p_billing,
+            )
+            .field(
+                "disable_subjective_account_billing",
+                &self.disable_subjective_account_billing,
+            )
+            .field("subjective_cpu_leeway_us", &self.subjective_cpu_leeway_us)
+            .field(
+                "subjective_account_max_failures",
+                &self.subjective_account_max_failures,
+            )
+            .field(
+                "subjective_account_max_failures_window_size",
+                &self.subjective_account_max_failures_window_size,
+            )
+            .field(
+                "subjective_account_decay_time_minutes",
+                &self.subjective_account_decay_time_minutes,
+            )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
@@ -2441,6 +2522,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         last_block_cpu_effort_percent: opts.cpu_effort_percent,
         produce_time_offset_us: opts.produce_time_offset_us,
         last_block_time_offset_us: opts.last_block_time_offset_us,
+        subjective_cpu_leeway_us: Some(opts.subjective_billing.subjective_cpu_leeway_us),
         greylist_limit: opts.resource_greylist.limit,
         ..ProducerRuntimeOptions::default()
     };
@@ -2459,6 +2541,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         producer_api_token: opts.producer_api_token,
         filter_lists: opts.filter_lists,
         resource_greylist: opts.resource_greylist,
+        subjective_billing: opts.subjective_billing,
         start_paused: opts.start_paused,
         enable_stale_production: opts.enable_stale_production,
         enable_production_loop: true,

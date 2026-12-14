@@ -19,7 +19,9 @@
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 
-use antelope_chain::{AccountQueryInfo, Asset, ChainError, SavannaChainController};
+use antelope_chain::{
+    AccountQueryInfo, AccountResourceLimit, Asset, ChainError, SavannaChainController,
+};
 use antelope_primitives::{BlockSlot, Name, TimingSpec};
 use antelope_state::{ChainState, FinalizedBackend};
 use rs_abieos::AbiHandle;
@@ -90,6 +92,21 @@ pub struct AccountDetails {
     pub eosio_any_linked_actions: Vec<(Name, Name)>,
     /// Raw system contract rows.
     pub system: AccountSystemRows,
+    /// Live local-policy subjective CPU bill (`used` = decayed subjective CPU bill µs,
+    /// matching Spring `chain_plugin.cpp:2459-2461`).
+    pub subjective_cpu_bill_limit: AccountResourceLimit,
+}
+
+/// Default zeroed `subjective_cpu_bill_limit` matching Spring `account_resource_limit{}`.
+#[must_use]
+pub const fn zero_subjective_cpu_bill_limit() -> AccountResourceLimit {
+    AccountResourceLimit {
+        used: 0,
+        available: 0,
+        max: 0,
+        last_usage_update_slot: 0,
+        current_used: 0,
+    }
 }
 
 fn eosio() -> Name {
@@ -213,10 +230,15 @@ pub fn read_account_details<B: FinalizedBackend>(
     };
     let eosio_any_linked_actions = ctrl.get_account_eosio_any_linked_actions(query.account)?;
     let system = read_account_system_rows(ctrl.state(), query.account, query.expected_core_symbol)?;
+    let used =
+        i64::try_from(ctrl.subjective_cpu_bill_for_account(query.account)).unwrap_or(i64::MAX);
+    let mut subjective_cpu_bill_limit = zero_subjective_cpu_bill_limit();
+    subjective_cpu_bill_limit.used = used;
     Ok(Some(AccountDetails {
         info,
         eosio_any_linked_actions,
         system,
+        subjective_cpu_bill_limit,
     }))
 }
 
@@ -258,6 +280,7 @@ pub fn read_account_details_at<B: FinalizedBackend>(
         info,
         eosio_any_linked_actions,
         system,
+        subjective_cpu_bill_limit: zero_subjective_cpu_bill_limit(),
     }))
 }
 
@@ -761,6 +784,7 @@ pub(crate) mod test_fixtures {
             .expect("eosio.any links"),
             system: read_account_system_rows(state, query.account, query.expected_core_symbol)
                 .expect("system rows"),
+            subjective_cpu_bill_limit: zero_subjective_cpu_bill_limit(),
         }
     }
 }
