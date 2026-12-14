@@ -131,7 +131,7 @@ async fn run_child_legacy_genesis_flows(work_root: &Path) -> Result<()> {
     fs::write(&genesis_json, ALCOR_LEGACY_GENESIS_JSON)?;
 
     // 1. Live legacy --genesis-json bootstrap + sync into persistent MDBX + [blocks].dir + [ship].dir
-    let live_cfg = runtime_config(
+    let mut live_cfg = runtime_config(
         work_root.join("live-node"),
         spec.clone(),
         &genesis,
@@ -139,6 +139,7 @@ async fn run_child_legacy_genesis_flows(work_root: &Path) -> Result<()> {
         work_root.join("live-ship"),
         false,
     );
+    live_cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
     let live =
         NodeRuntime::start_with_storage_options(live_cfg, NodeStorageConfig::default()).await?;
     assert_eq!(live.boot_mode(), &BootMode::Genesis { block_num: 1 });

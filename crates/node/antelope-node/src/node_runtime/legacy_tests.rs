@@ -1,3 +1,4 @@
+use super::legacy_follower::LegacyFollower;
 use super::prr050_prr051_p2p_tests::{accept_fake_peer, expect_sync_request, send_block};
 use super::prr052_prr078_runtime_tests::test_config;
 use super::*;
@@ -6,8 +7,9 @@ use crate::genesis::{
     seed_legacy_genesis_chain_state,
 };
 use antelope_chain::{exec::LegacyBlockExecutor, legacy_dpos::LegacyReplayState};
-use antelope_primitives::{FcReader, QuorumCertificateExtension};
+use antelope_primitives::{FcReader, QuorumCertificateExtension, WireSignature};
 use antelope_wasm_frontend::WasmConfig;
+use std::str::FromStr;
 use tokio::net::TcpListener;
 
 fn append_fixture(blocks: &mut Vec<SignedBlock>, bytes: &[u8]) -> Result<()> {
@@ -828,6 +830,7 @@ fn alcor_genesis_fixture(
     cfg.chain_id = genesis.chain_id;
     cfg.snapshot = None;
     cfg.genesis_json = Some(genesis_json);
+    cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
     let mut blocks = Vec::new();
     append_fixture(
         &mut blocks,
@@ -1128,4 +1131,558 @@ async fn legacy_genesis_full_savanna_handoff_preserves_mdbx_blocks_and_ship() ->
     assert_eq!(node.head_state().await?, head);
     node.shutdown();
     node.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_refuses_encrypted_only_p2p_without_covering_archive() -> Result<()> {
+    use crate::genesis_replay::archive::write_alcor_fixture_archive;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, _) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let genesis =
+        resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &cfg.spec, None)?;
+
+    // 1. No archive + encrypted-only P2P must fail fast before seeding state.
+    let err = NodeRuntime::start_with_storage_options(
+        cfg.clone(),
+        NodeStorageConfig {
+            genesis_peer_requires_tls: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("expected encrypted-only P2P without archive to fail")?;
+    assert!(
+        format!("{err:#}").contains("encrypted-only genesis P2P is unavailable"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !cfg.data_dir.join("blocks").exists(),
+        "must fail fast before creating block log"
+    );
+
+    // 2. Short pre-Savanna archive (1..=50) + encrypted-only P2P must also refuse live P2P.
+    let short_archive = tmp.path().join("short-archive");
+    fs::create_dir(&short_archive)?;
+    write_alcor_fixture_archive(&short_archive, &genesis, 50)?;
+    cfg.data_dir = tmp.path().join("short-node");
+    let err = NodeRuntime::start_with_storage_options(
+        cfg.clone(),
+        NodeStorageConfig {
+            genesis_block_log: Some(short_archive),
+            genesis_peer_requires_tls: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("expected short pre-Savanna archive with encrypted-only P2P to fail")?;
+    assert!(
+        format!("{err:#}").contains("encrypted-only genesis P2P is unavailable"),
+        "unexpected error: {err:#}"
+    );
+
+    // 3. Covering archive (1..=100) + encrypted-only P2P reaches Savanna cleanly.
+    let full_archive = tmp.path().join("full-archive");
+    fs::create_dir(&full_archive)?;
+    write_alcor_fixture_archive(&full_archive, &genesis, 100)?;
+    cfg.data_dir = tmp.path().join("full-node");
+    cfg.p2p_listen = None;
+    let node = NodeRuntime::start_with_storage_options(
+        cfg,
+        NodeStorageConfig {
+            genesis_block_log: Some(full_archive),
+            genesis_peer_requires_tls: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(node.head_state().await?.block_num, 100);
+    node.shutdown();
+    node.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_without_peers_or_archive_fails_fast() -> Result<()> {
+    use crate::genesis_replay::archive::write_alcor_fixture_archive;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, _) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let genesis =
+        resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &cfg.spec, None)?;
+    cfg.p2p_listen = None;
+    cfg.p2p_peers.clear();
+
+    // 1. Empty p2p_peers and no p2p_listen and no archive.
+    let err = NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default())
+        .await
+        .err()
+        .context("expected sourceless legacy genesis to fail fast")?;
+    assert!(
+        format!("{err:#}").contains("no source for legacy genesis sync"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. Transactions-only (:trx) peers cannot deliver blocks.
+    cfg.data_dir = tmp.path().join("trx-only");
+    cfg.p2p_peers = vec!["127.0.0.1:9876:trx".to_owned()];
+    let err = NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default())
+        .await
+        .err()
+        .context("expected :trx-only legacy genesis to fail fast")?;
+    assert!(
+        format!("{err:#}").contains("no source for legacy genesis sync"),
+        "unexpected error: {err:#}"
+    );
+
+    // 3. Short pre-Savanna archive (1..=50) without peers or listener.
+    let short_archive = tmp.path().join("short-archive");
+    fs::create_dir(&short_archive)?;
+    write_alcor_fixture_archive(&short_archive, &genesis, 50)?;
+    cfg.data_dir = tmp.path().join("short-no-peers");
+    cfg.p2p_peers.clear();
+    let err = NodeRuntime::start_with_storage_options(
+        cfg,
+        NodeStorageConfig {
+            genesis_block_log: Some(short_archive),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("expected short archive without peers or listener to fail fast")?;
+    assert!(
+        format!("{err:#}").contains("no source for legacy genesis sync"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_hybrid_genesis_archive_interrupt_midway_resumes_cleanly() -> Result<()> {
+    use crate::genesis_replay::archive::write_alcor_fixture_archive;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let genesis =
+        resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &cfg.spec, None)?;
+    let full_archive = tmp.path().join("full-archive");
+    fs::create_dir(&full_archive)?;
+    write_alcor_fixture_archive(&full_archive, &genesis, 100)?;
+
+    // 1. Fresh Hybrid mount with default cutoff computes cutoff=98 upfront from 2-chain QC,
+    //    writes hybrid_cutoff.toml before replay, and completes cleanly to #100.
+    cfg.data_dir = tmp.path().join("hybrid-default");
+    cfg.p2p_listen = None;
+    let hybrid_storage = NodeStorageConfig {
+        blocks_format: BlockLogFormat::Hybrid,
+        blocks_spring_dir: Some(full_archive.clone()),
+        ..Default::default()
+    };
+    let node = NodeRuntime::start_with_storage_options(cfg.clone(), hybrid_storage.clone()).await?;
+    assert_eq!(node.head_state().await?.block_num, 100);
+    assert_eq!(
+        read_blocks_hybrid_cutoff(&cfg.data_dir.join("blocks"))?,
+        Some(98)
+    );
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // 2. Simulate an abrupt crash mid-legacy replay at block #24 on a fresh Hybrid mount
+    //    where hybrid_cutoff.toml (=98) was already written upfront before replay began.
+    cfg.data_dir = tmp.path().join("hybrid-crash-midway");
+    let blocks_dir = cfg.data_dir.join("blocks");
+    let mdbx_dir = persistent_state_path(&cfg).unwrap();
+    fs::create_dir_all(&cfg.data_dir)?;
+    {
+        let mut storage_init = hybrid_storage.clone();
+        storage_init.blocks_hybrid_cutoff_block = Some(98);
+        let bl_cfg = runtime_block_log_config(
+            &blocks_dir,
+            &storage_init,
+            cfg.chain_id,
+            Some(genesis.spring_genesis.to_fc_bytes()?),
+        )?;
+        let _log = BlockLog::open_with_config(&blocks_dir, bl_cfg)?;
+        assert_eq!(read_blocks_hybrid_cutoff(&blocks_dir)?, Some(98));
+
+        let mut state = ChainState::open_mdbx(
+            &mdbx_dir,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )?;
+        crate::genesis::seed_legacy_genesis_checkpoint_state(&mut state, &cfg.spec, &genesis)?;
+        let (fork_db, _) = ForkDbStore::open_or_recover(cfg.data_dir.join("fork_db.dat"))?;
+        let replay_log = BlockLog::open_with_config(
+            &blocks_dir,
+            BlockLogConfig::default().with_read_only(true),
+        )?;
+        let mut follower = LegacyFollower::open_with_ship(
+            state,
+            cfg.spec.clone(),
+            cfg.engine,
+            None,
+            fork_db,
+            None,
+            None,
+            &mut |_, _, _| Ok(()),
+        )?;
+        for block in &blocks[1..25] {
+            let raw = block.to_fc_bytes()?;
+            follower.push(block, &raw, &mut |entry, _| {
+                let stored = replay_log
+                    .get_raw_block_by_num(entry.block_num)?
+                    .context("missing Spring prefix block")?;
+                ensure!(stored == entry.raw_signed_block);
+                Ok(())
+            })?;
+        }
+        assert_eq!(follower.lib().0, 24);
+    }
+
+    // Restart on the interrupted Hybrid directory: must resume from MDBX checkpoint #24
+    // (never bricked, never restarting at #1) and complete through Savanna #100.
+    let resumed =
+        NodeRuntime::start_with_storage_options(cfg.clone(), hybrid_storage.clone()).await?;
+    assert_eq!(
+        resumed.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 24,
+            replayed_fork_db_blocks: 14,
+        }
+    );
+    let head = resumed.head_state().await?;
+    assert_eq!(
+        (head.block_num, head.last_irreversible_block_num),
+        (100, 98)
+    );
+    resumed.shutdown();
+    resumed.wait_stopped().await?;
+
+    // 3. Explicit legacy-range cutoff (=20) with a short archive (1..=25) writes verified blocks
+    //    21..=24 into the NativeV2 tail inside the replay loop, then resumes WITHOUT --genesis-json.
+    let short_archive = tmp.path().join("short-archive-25");
+    fs::create_dir(&short_archive)?;
+    write_alcor_fixture_archive(&short_archive, &genesis, 25)?;
+    cfg.data_dir = tmp.path().join("hybrid-explicit-cutoff");
+    cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
+    let explicit_storage = NodeStorageConfig {
+        blocks_format: BlockLogFormat::Hybrid,
+        blocks_spring_dir: Some(short_archive),
+        blocks_hybrid_cutoff_block: Some(20),
+        ..Default::default()
+    };
+    let partial =
+        NodeRuntime::start_with_storage_options(cfg.clone(), explicit_storage.clone()).await?;
+    assert_eq!(partial.head_state().await?.block_num, 25);
+    assert_eq!(partial.committed_lib_block_num(), 24);
+    assert_eq!(partial.block_log_last_block_num(), 24);
+    partial.shutdown();
+    partial.wait_stopped().await?;
+
+    cfg.genesis_json = None;
+    let continued = NodeRuntime::start_with_storage_options(cfg, explicit_storage).await?;
+    assert_eq!(
+        continued.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 24,
+            replayed_fork_db_blocks: 1,
+        }
+    );
+    for block in &blocks[25..] {
+        continued.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let final_head = continued.head_state().await?;
+    assert_eq!(
+        (final_head.block_num, final_head.last_irreversible_block_num),
+        (100, 98)
+    );
+    continued.shutdown();
+    continued.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_archive_handoff_allows_producer_and_api_config() -> Result<()> {
+    use crate::genesis_replay::archive::write_alcor_fixture_archive;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, _) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let genesis =
+        resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &cfg.spec, None)?;
+    let full_archive = tmp.path().join("full-archive");
+    fs::create_dir(&full_archive)?;
+    write_alcor_fixture_archive(&full_archive, &genesis, 100)?;
+
+    // 1. Covering archive (1..=100) advances directly to Savanna handoff, so producer,
+    //    producer API, irreversible read mode, account queries, and commitment hook all work.
+    cfg.data_dir = tmp.path().join("savanna-producer");
+    cfg.p2p_listen = None;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    cfg.state_commitment_hook = true;
+    let prod_cfg = ProducerNodeConfig {
+        producer_names: vec![Name::from_str("eosio")?],
+        enable_producer_api: true,
+        enable_production_loop: false,
+        http_read_mode: HttpReadMode::Irreversible,
+        enable_account_queries: true,
+        ..Default::default()
+    };
+    let node = NodeRuntime::start_with_producer_and_storage(
+        cfg.clone(),
+        prod_cfg.clone(),
+        NodeStorageConfig {
+            genesis_block_log: Some(full_archive),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(node.head_state().await?.block_num, 100);
+    assert!(node.writer.savanna_head().is_some());
+    assert!(node.account_query_index_stats().is_some());
+    assert!(node.latest_state_commitment().is_some());
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // 2. Short pre-Savanna archive (1..=50) still rejects producer config before entering
+    //    the live legacy follower loop.
+    let short_archive = tmp.path().join("short-archive");
+    fs::create_dir(&short_archive)?;
+    write_alcor_fixture_archive(&short_archive, &genesis, 50)?;
+    cfg.data_dir = tmp.path().join("legacy-producer-rejected");
+    cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
+    let err = NodeRuntime::start_with_producer_and_storage(
+        cfg,
+        prod_cfg,
+        NodeStorageConfig {
+            genesis_block_log: Some(short_archive),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("expected pre-Savanna legacy archive with producer config to fail")?;
+    assert!(
+        format!("{err:#}").contains("legacy DPoS is follower-only"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_p2p_only_supports_hybrid_ship_on_first_boot() -> Result<()> {
+    use crate::genesis_replay::archive::write_alcor_fixture_archive;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut seed_cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Redb)?;
+    let genesis =
+        resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &seed_cfg.spec, None)?;
+    let archive = tmp.path().join("spring-blocks");
+    fs::create_dir(&archive)?;
+    write_alcor_fixture_archive(&archive, &genesis, 100)?;
+
+    // Build a read-only Spring SHiP directory covering #1..=#100.
+    let spring_ship = tmp.path().join("spring-ship");
+    seed_cfg.data_dir = tmp.path().join("seed-node");
+    seed_cfg.p2p_listen = None;
+    seed_cfg.ship_dir = Some(spring_ship.clone());
+    seed_cfg.ship_retain_blocks = 0;
+    seed_cfg.finality_data_history = true;
+    let seed = NodeRuntime::start_with_storage_options(
+        seed_cfg,
+        NodeStorageConfig {
+            genesis_block_log: Some(archive),
+            ship_format: ShipStorageFormat::Spring,
+            ship_trace_history: true,
+            ship_chain_state_history: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(seed.head_state().await?.block_num, 100);
+    seed.shutdown();
+    seed.wait_stopped().await?;
+
+    // Now boot a brand-new P2P-only legacy node (NO genesis_block_log) with Hybrid SHiP
+    // mounted at cutoff=85, apply #2..=#100 live (including a mid-legacy restart at #25),
+    // and verify seamless Hybrid SHiP continuity across the Spring->NativeV2 boundary.
+    let (mut cfg, _) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    cfg.data_dir = tmp.path().join("p2p-hybrid-ship-node");
+    cfg.ship_dir = Some(tmp.path().join("hybrid-ship"));
+    cfg.ship_retain_blocks = 0;
+    cfg.finality_data_history = true;
+    let hybrid_ship_storage = NodeStorageConfig {
+        ship_format: ShipStorageFormat::Hybrid,
+        ship_spring_dir: Some(spring_ship),
+        ship_hybrid_cutoff_block: Some(85),
+        ship_trace_history: true,
+        ship_chain_state_history: true,
+        ..Default::default()
+    };
+
+    let mut node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), hybrid_ship_storage.clone()).await?;
+    assert_eq!(node.boot_mode(), &BootMode::Genesis { block_num: 1 });
+    for block in &blocks[1..25] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // Restart mid-legacy with the same Hybrid SHiP directory and sync through Savanna #100.
+    node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), hybrid_ship_storage.clone()).await?;
+    assert!(matches!(
+        node.boot_mode(),
+        BootMode::Resumed {
+            checkpoint_block_num: 24,
+            ..
+        }
+    ));
+    for block in &blocks[25..] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let head = node.head_state().await?;
+    assert_eq!(
+        (head.block_num, head.last_irreversible_block_num),
+        (100, 98)
+    );
+    let ship = node.ship_archive().context("missing live Hybrid SHiP")?;
+    ship.flush_async().await;
+    let status = ship.status_v1();
+    assert_eq!(status.base.trace_begin_block, 1);
+    assert_eq!(status.base.trace_end_block, 101);
+    assert_eq!(status.base.chain_state_begin_block, 1);
+    assert_eq!(status.base.chain_state_end_block, 101);
+    assert_eq!(status.finality_data_begin_block, 85);
+    assert_eq!(status.finality_data_end_block, 101);
+    for height in [1u32, 24, 84, 85, 86, 100] {
+        let rec = ship
+            .get_block(height)
+            .with_context(|| format!("missing Hybrid SHiP block #{height}"))?;
+        assert_eq!(rec.block_id, blocks[height as usize - 1].block_id()?);
+        assert!(rec.traces.is_some());
+        assert!(rec.deltas.is_some());
+    }
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // Final restart in Savanna enforces cutoff (85) <= committed_lib (98) cleanly.
+    let reopened = NodeRuntime::start_with_storage_options(cfg, hybrid_ship_storage).await?;
+    assert_eq!(reopened.committed_lib_block_num(), 98);
+    reopened.shutdown();
+    reopened.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_block_log_overlap_rejects_mismatched_raw_bytes_same_id() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let blocks_dir = cfg.data_dir.join("blocks");
+    fs::create_dir_all(&cfg.data_dir)?;
+
+    // Pre-populate BlockLog #1..=#5 where block #5 has the exact same BlockHeader (and hence
+    // identical block_id) as canonical Alcor block #5, but a corrupted producer_signature byte.
+    let mut log = BlockLog::open_with_config(&blocks_dir, BlockLogConfig::default())?;
+    for block in &blocks[0..4] {
+        let raw = block.to_fc_bytes()?;
+        log.append_raw_with_sync(block.block_num(), block.block_id()?, &raw, false)?;
+    }
+    let mut forged = blocks[4].clone();
+    let WireSignature::K1(mut sig) = forged.signed_header.producer_signature else {
+        anyhow::bail!("expected K1 signature on Alcor block #5");
+    };
+    sig[10] ^= 0xFF;
+    forged.signed_header.producer_signature = WireSignature::K1(sig);
+    assert_eq!(forged.block_id()?, blocks[4].block_id()?);
+    let forged_raw = forged.to_fc_bytes()?;
+    assert_ne!(forged_raw, blocks[4].to_fc_bytes()?);
+    log.append_raw_with_sync(5, forged.block_id()?, &forged_raw, true)?;
+
+    // Direct check on overlap comparison: identical block_id with different raw bytes must fail.
+    let canonical_raw = blocks[4].to_fc_bytes()?;
+    let canonical_entry = ForkDbEntry {
+        block_num: 5,
+        block_id: blocks[4].block_id()?,
+        previous_id: blocks[4].signed_header.header.previous,
+        raw_signed_block: canonical_raw,
+    };
+    let overlap_err = legacy_writer::verify_or_append_block_log(&mut log, &canonical_entry, false)
+        .err()
+        .context("expected verify_or_append_block_log to reject altered raw bytes with same id")?;
+    assert!(
+        format!("{overlap_err:#}")
+            .contains("existing block log disagrees with legacy replay at #5"),
+        "unexpected overlap error: {overlap_err:#}"
+    );
+    drop(log);
+
+    // Booting from legacy genesis must fail when replaying the forged block #5 from BlockLog
+    // (or via archive overlap) rather than accepting matching block IDs with altered raw bytes.
+    cfg.p2p_listen = Some("127.0.0.1:0".parse()?);
+    let err = NodeRuntime::start_with_storage_options(cfg, NodeStorageConfig::default())
+        .await
+        .err()
+        .context("expected forged raw block bytes at overlap #5 to fail")?;
+    assert!(
+        format!("{err:#}").contains("replaying finalized DPoS block #5")
+            || format!("{err:#}").contains("disagrees"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_archive_replay_batches_commits_and_reports_throughput() -> Result<()> {
+    use crate::genesis_replay::archive::write_alcor_fixture_archive;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, _) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let genesis =
+        resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &cfg.spec, None)?;
+    let archive = tmp.path().join("alcor-archive");
+    fs::create_dir(&archive)?;
+    write_alcor_fixture_archive(&archive, &genesis, 100)?;
+    cfg.p2p_listen = None;
+
+    for (label, with_ship, hybrid) in [
+        ("native-no-ship", false, false),
+        ("native-with-ship", true, false),
+        ("hybrid-no-ship", false, true),
+    ] {
+        cfg.data_dir = tmp.path().join(label);
+        cfg.ship_dir = with_ship.then(|| tmp.path().join(format!("{label}-ship")));
+        cfg.finality_data_history = with_ship;
+        let storage = if hybrid {
+            NodeStorageConfig {
+                blocks_format: BlockLogFormat::Hybrid,
+                blocks_spring_dir: Some(archive.clone()),
+                ..Default::default()
+            }
+        } else {
+            NodeStorageConfig {
+                genesis_block_log: Some(archive.clone()),
+                ..Default::default()
+            }
+        };
+        let started = Instant::now();
+        let node = NodeRuntime::start_with_storage_options(cfg.clone(), storage).await?;
+        let elapsed = started.elapsed();
+        let head = node.head_state().await?;
+        assert_eq!(
+            (head.block_num, head.last_irreversible_block_num),
+            (100, 98)
+        );
+        let bps = 99.0 / elapsed.as_secs_f64().max(1e-6);
+        eprintln!(
+            "[legacy-archive-bench] {label}: 99 blocks in {:.1} ms ({:.1} blocks/s)",
+            elapsed.as_secs_f64() * 1000.0,
+            bps
+        );
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
+    Ok(())
 }

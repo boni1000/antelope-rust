@@ -6274,6 +6274,21 @@ impl NodeRuntime {
             }
         };
 
+        if matches!(
+            bootstrap_source,
+            BootstrapSource::Genesis(GenesisBootstrap::Legacy(_))
+        ) && replay_archive.is_none()
+        {
+            ensure!(
+                !storage_cfg.genesis_peer_requires_tls,
+                "encrypted-only genesis P2P is unavailable; supply a read-only Spring block log"
+            );
+            ensure!(
+                has_block_capable_p2p_peer(&config) || config.p2p_listen.is_some(),
+                "no source for legacy genesis sync: configure --genesis-block-log, at least one block-capable --p2p-peer, or --p2p-listen"
+            );
+        }
+
         if matches!(config.backend, ReplayBackendKind::Mdbx)
             && let BootstrapSource::Snapshot(ref snap_path) = bootstrap_source
         {
@@ -6583,19 +6598,7 @@ impl NodeRuntime {
         let writer_critical_failure = Arc::clone(&critical_failure);
         let (writer_exit_tx, writer_exit_rx) = watch::channel(WriterThreadExit::Running);
 
-        let fresh_hybrid_legacy_genesis = matches!(
-            bootstrap_source,
-            BootstrapSource::Genesis(GenesisBootstrap::Legacy(_))
-        ) && storage_cfg.blocks_format == BlockLogFormat::Hybrid
-            && !blocks_dir.join(BLOCKS_HYBRID_CUTOFF_FILENAME).is_file();
-        let hybrid_genesis_archive = if fresh_hybrid_legacy_genesis {
-            Some(Arc::clone(replay_archive.as_ref().context(
-                "hybrid genesis replay requires a Spring archive",
-            )?))
-        } else {
-            None
-        };
-        let has_replay_archive = replay_archive.is_some();
+        let writer_replay_archive = replay_archive.clone();
 
         // PRR-075: the writer applies every block and runs all contract code, so its stack is
         // sized from the active `wasm_config` (not a fixed 16 MiB). A later governance raise
@@ -6621,8 +6624,7 @@ impl NodeRuntime {
                             bootstrap_source,
                             genesis_bytes_for_block_log,
                             legacy_genesis_interrupted,
-                            has_replay_archive,
-                            hybrid_genesis_archive,
+                            writer_replay_archive,
                             blocks_dir,
                             fork_db_path,
                             snap_dir_for_thread,
@@ -6703,21 +6705,28 @@ impl NodeRuntime {
                 let last = archive.last_block_num();
                 let head = &startup.initial_head;
                 let overlap = head.block_num.min(last);
-                let expected_id = if overlap == head.block_num {
-                    Some(head.block_id)
-                } else {
-                    writer_client.provider.block_id_for_num(overlap)
-                };
-                if let Some(expected_id) = expected_id {
-                    ensure!(
-                        SignedBlock::from_fc_bytes_exact(
-                            &archive.read_raw(overlap)?,
-                            "archive block"
-                        )?
-                        .block_id()?
-                            == expected_id,
-                        "archive disagrees with the node's verified history at #{overlap}"
-                    );
+                if overlap >= 1 {
+                    let archive_raw = archive.read_raw(overlap)?;
+                    if let Some(stored_raw) = writer_client.provider.get_raw_block_by_num(overlap) {
+                        ensure!(
+                            stored_raw == archive_raw,
+                            "archive disagrees with the node's verified history at #{overlap}"
+                        );
+                    } else {
+                        let expected_id = if overlap == head.block_num {
+                            Some(head.block_id)
+                        } else {
+                            writer_client.provider.block_id_for_num(overlap)
+                        };
+                        if let Some(expected_id) = expected_id {
+                            ensure!(
+                                SignedBlock::from_fc_bytes_exact(&archive_raw, "archive block")?
+                                    .block_id()?
+                                    == expected_id,
+                                "archive disagrees with the node's verified history at #{overlap}"
+                            );
+                        }
+                    }
                 }
                 let mut parent = head.block_id;
                 for height in (head.block_num..last).map(|n| n + 1) {
@@ -7798,6 +7807,86 @@ impl Drop for AbortTaskOnDrop {
     }
 }
 
+/// Returns `true` if `config.p2p_peers` contains at least one non-empty, block-capable peer
+/// (i.e., not a transactions-only `:trx` peer).
+fn has_block_capable_p2p_peer(config: &NodeRuntimeConfig) -> bool {
+    config.p2p_peers.iter().any(|peer| {
+        let trimmed = peer.trim();
+        !trimmed.is_empty() && !crate::p2p_server::is_transactions_only_address(trimmed)
+    })
+}
+
+/// Computes a safe default inclusive Hybrid `BlockLog` cutoff upfront from a read-only Spring
+/// archive's tail headers so `hybrid_cutoff.toml` is initialized before legacy replay begins.
+///
+/// For archives extending into Savanna, follows Savanna's 2-chain strong QC rule from the tail
+/// to land on the exact irreversible tip; otherwise falls back to block `#1` (always final).
+fn resolve_default_hybrid_cutoff(
+    archive: &crate::genesis_replay::archive::GenesisReplayArchive,
+) -> Result<u32> {
+    let last = archive.last_block_num();
+    let floor = last.saturating_sub(64).max(1);
+    for height in (floor..=last).rev() {
+        let raw = archive.read_raw(height)?;
+        let block = SignedBlock::from_fc_bytes_exact(&raw, "Spring archive tail block")?;
+        if block.signed_header.header.is_legacy_block() {
+            break;
+        }
+        if let Some(qc1) = extract_qc_from_signed_block(&block)
+            && qc1.is_strong()
+            && qc1.block_num >= 1
+            && qc1.block_num < height
+        {
+            let raw1 = archive.read_raw(qc1.block_num)?;
+            let b1 = SignedBlock::from_fc_bytes_exact(&raw1, "Spring archive certified block")?;
+            if let Some(qc2) = extract_qc_from_signed_block(&b1)
+                && qc2.is_strong()
+                && qc2.block_num >= 1
+                && qc2.block_num < qc1.block_num
+            {
+                return Ok(qc2.block_num);
+            }
+        }
+    }
+    Ok(1)
+}
+
+/// Validates that the runtime configuration is compatible with entering the live legacy DPoS
+/// follower loop (before Savanna handoff).
+fn ensure_legacy_follower_config(
+    config: &NodeRuntimeConfig,
+    producer_cfg: &ProducerNodeConfig,
+    storage_cfg: &NodeStorageConfig,
+    key_store: &LocalKeyStore,
+    ha_threshold_signer: &Option<Arc<dyn antelope_finality::FinalizerVoteSigner>>,
+) -> Result<()> {
+    ensure!(
+        !storage_cfg.genesis_peer_requires_tls,
+        "encrypted-only genesis P2P is unavailable; supply a read-only Spring block log"
+    );
+    ensure!(
+        producer_cfg.producer_names.is_empty()
+            && !producer_cfg.enable_producer_api
+            && key_store.finalizer_key_count() == 0
+            && producer_cfg.ha_mesh.is_none()
+            && ha_threshold_signer.is_none(),
+        "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna"
+    );
+    ensure!(
+        config.http_listen.is_none() || producer_cfg.http_read_mode == HttpReadMode::Head,
+        "legacy DPoS HTTP publication requires head read mode"
+    );
+    ensure!(
+        config.deep_api.is_none()
+            && config.wormdb.is_none()
+            && !config.state_commitment_hook
+            && !producer_cfg.enable_account_queries
+            && producer_cfg.light_webtransport.is_none(),
+        "legacy DPoS follower cannot start indexing or WebTransport light-proof services"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_writer_thread(
     config: NodeRuntimeConfig,
@@ -7808,8 +7897,7 @@ fn run_writer_thread(
     bootstrap_source: BootstrapSource,
     genesis_bytes: Option<Vec<u8>>,
     legacy_genesis_interrupted: bool,
-    has_replay_archive: bool,
-    hybrid_genesis_archive: Option<Arc<crate::genesis_replay::archive::GenesisReplayArchive>>,
+    replay_archive: Option<Arc<crate::genesis_replay::archive::GenesisReplayArchive>>,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
@@ -7850,8 +7938,7 @@ fn run_writer_thread(
                 bootstrap_source,
                 genesis_bytes,
                 legacy_genesis_interrupted,
-                has_replay_archive,
-                hybrid_genesis_archive,
+                replay_archive,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
@@ -7890,8 +7977,7 @@ fn run_writer_thread(
                 bootstrap_source,
                 genesis_bytes,
                 legacy_genesis_interrupted,
-                has_replay_archive,
-                hybrid_genesis_archive,
+                replay_archive,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
@@ -7930,8 +8016,7 @@ fn run_writer_thread(
                 bootstrap_source,
                 genesis_bytes,
                 legacy_genesis_interrupted,
-                has_replay_archive,
-                hybrid_genesis_archive,
+                replay_archive,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
@@ -9636,8 +9721,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     bootstrap_source: BootstrapSource,
     genesis_bytes: Option<Vec<u8>>,
     legacy_genesis_interrupted: bool,
-    has_replay_archive: bool,
-    hybrid_genesis_archive: Option<Arc<crate::genesis_replay::archive::GenesisReplayArchive>>,
+    replay_archive: Option<Arc<crate::genesis_replay::archive::GenesisReplayArchive>>,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
@@ -9954,33 +10038,26 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let mut prepared_ship = None;
         let mut published_chain_info: PublishedChainInfo = Arc::new(RwLock::new(None));
         let mut published_head = PublishedSavannaHead::default();
-        let defer_hybrid_cutoff_check = boot_is_genesis && has_replay_archive;
+        let has_replay_archive = replay_archive.is_some();
+        let is_legacy_state = state
+            .get_block_state()?
+            .is_some_and(|bs| bs.legacy.is_some() && bs.savanna.is_none());
+        let defer_blocks_hybrid_cutoff_check = has_replay_archive;
+        let defer_ship_hybrid_cutoff_check = boot_is_genesis
+            || has_replay_archive
+            || (resumed_checkpoint.is_some() && is_legacy_state);
         // Only an exclusively legacy snapshot/genesis selects this writer. Never fall back
         // to it on a Savanna decode or validation error, including dual-state rows.
-        let mut ctrl = if state
-            .get_block_state()?
-            .is_some_and(|bs| bs.legacy.is_some() && bs.savanna.is_none())
-        {
-            ensure!(
-                producer_cfg.producer_names.is_empty()
-                    && !producer_cfg.enable_producer_api
-                    && key_store.finalizer_key_count() == 0
-                    && producer_cfg.ha_mesh.is_none()
-                    && ha_threshold_signer.is_none(),
-                "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna"
-            );
-            ensure!(
-                config.http_listen.is_none() || producer_cfg.http_read_mode == HttpReadMode::Head,
-                "legacy DPoS HTTP publication requires head read mode"
-            );
-            ensure!(
-                config.deep_api.is_none()
-                    && config.wormdb.is_none()
-                    && !config.state_commitment_hook
-                    && !producer_cfg.enable_account_queries
-                    && producer_cfg.light_webtransport.is_none(),
-                "legacy DPoS follower cannot start indexing or WebTransport light-proof services"
-            );
+        let mut ctrl = if is_legacy_state {
+            if replay_archive.is_none() && resumed_checkpoint.is_none() {
+                ensure_legacy_follower_config(
+                    &config,
+                    &producer_cfg,
+                    &storage_cfg,
+                    &key_store,
+                    &ha_threshold_signer,
+                )?;
+            }
             let anchor = state
                 .get_finalized_checkpoint()?
                 .context("missing legacy snapshot checkpoint")?;
@@ -9995,6 +10072,25 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     StateOrigin::Snapshot
                 },
             };
+            if boot_is_genesis
+                && storage_cfg.blocks_format == BlockLogFormat::Hybrid
+                && !blocks_dir.join(BLOCKS_HYBRID_CUTOFF_FILENAME).is_file()
+            {
+                let archive = replay_archive
+                    .as_ref()
+                    .context("hybrid genesis replay requires a Spring archive")?;
+                if storage_cfg.blocks_hybrid_cutoff_block.is_none() {
+                    storage_cfg.blocks_hybrid_cutoff_block =
+                        Some(resolve_default_hybrid_cutoff(archive)?);
+                }
+            }
+            let (log, cutoff) = open_block_log(
+                &storage_cfg,
+                &mut genesis_bytes,
+                anchor.block_num,
+                defer_blocks_hybrid_cutoff_check,
+            )?;
+            let forks = open_fork_db()?;
             let ship = prepare_runtime_ship(
                 &config,
                 &storage_cfg,
@@ -10002,114 +10098,41 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 anchor.block_num,
                 anchor.block_num,
                 resumed_checkpoint.is_some(),
-                defer_hybrid_cutoff_check,
+                defer_ship_hybrid_cutoff_check,
             )?;
-            let (mut writer, startup, cutoff) = if let Some(archive) = hybrid_genesis_archive {
-                let forks = open_fork_db()?;
-                let ship_recorder = legacy_writer::build_legacy_ship_recorder(
-                    &config,
-                    &storage_cfg,
-                    &ship,
-                    base.origin,
-                );
-                if let Some(recorder) = &ship_recorder {
-                    let raw_genesis = genesis_raw_block
-                        .as_deref()
-                        .context("missing legacy genesis block #1 bytes for SHiP")?;
-                    recorder.write_genesis(&state, raw_genesis, base.block_id)?;
-                }
-                let mut follower = legacy_follower::LegacyFollower::open_with_ship(
-                    state,
-                    config.spec.clone(),
-                    config.engine,
-                    cranelift_cache_dir,
-                    forks,
-                    ship_recorder,
-                    None,
-                    &mut |_, _, _| Ok(()),
-                )?;
-                for height in 2..=archive.last_block_num() {
-                    if follower.ready() {
-                        break;
-                    }
-                    let raw = archive.read_raw(height)?;
-                    let block = SignedBlock::from_fc_bytes_exact(&raw, "Spring archive block")?;
-                    ensure!(
-                        block.block_num() == height
-                            && block.signed_header.header.previous == follower.id(),
-                        "Spring archive block #{height} does not extend verified head"
-                    );
-                    follower
-                        .push(&block, &raw, &mut |_, _| Ok(()))
-                        .with_context(|| format!("replaying Spring archive block #{height}"))?;
-                    if height.is_multiple_of(1000) {
-                        tracing::info!(
-                            height,
-                            last = archive.last_block_num(),
-                            "replaying Spring archive"
-                        );
-                    }
-                }
-                let (lib_num, _) = follower.lib();
-                let resolved_cutoff = storage_cfg
-                    .blocks_hybrid_cutoff_block
-                    .unwrap_or_else(|| lib_num.min(archive.last_block_num()));
-                storage_cfg.blocks_hybrid_cutoff_block = Some(resolved_cutoff);
-                let (mut log, cutoff) = open_block_log(
-                    &storage_cfg,
-                    &mut genesis_bytes,
-                    lib_num,
-                    defer_hybrid_cutoff_check,
-                )?;
-                if resolved_cutoff < lib_num {
-                    for height in resolved_cutoff.saturating_add(1)..=lib_num {
-                        let raw = archive.read_raw(height)?;
-                        let block = SignedBlock::from_fc_bytes_exact(&raw, "Spring archive block")?;
-                        log.append_raw_with_sync(height, block.block_id()?, &raw, false)?;
-                    }
-                    log.sync_all()?;
-                }
-                let (writer, startup) = legacy_writer::LegacyWriter::from_follower(
-                    &config,
-                    follower,
-                    log,
-                    base,
-                    ship,
-                    cutoff,
-                    snapshot_dir.clone(),
-                    Arc::clone(&telemetry),
-                    storage_cfg.light_proof_cache_blocks,
-                )?;
-                (writer, startup, cutoff)
-            } else {
-                let (log, cutoff) = open_block_log(
-                    &storage_cfg,
-                    &mut genesis_bytes,
-                    anchor.block_num,
-                    defer_hybrid_cutoff_check,
-                )?;
-                let forks = open_fork_db()?;
-                let (writer, startup) = legacy_writer::LegacyWriter::start(
-                    &config,
-                    &storage_cfg,
-                    state,
-                    cranelift_cache_dir,
-                    log,
-                    forks,
-                    base,
-                    genesis_raw_block,
-                    ship,
-                    cutoff,
-                    snapshot_dir.clone(),
-                    Arc::clone(&telemetry),
-                    storage_cfg.light_proof_cache_blocks,
-                )?;
-                (writer, startup, cutoff)
-            };
+            let (mut writer, startup) = legacy_writer::LegacyWriter::start(
+                &config,
+                &storage_cfg,
+                state,
+                cranelift_cache_dir,
+                log,
+                forks,
+                base,
+                genesis_raw_block,
+                replay_archive.as_deref(),
+                ship,
+                cutoff,
+                snapshot_dir.clone(),
+                Arc::clone(&telemetry),
+                storage_cfg.light_proof_cache_blocks,
+            )?;
             let provider = Arc::clone(&startup.provider);
             published_chain_info = Arc::clone(&startup.published_chain_info);
             published_head = Arc::clone(&startup.latest_header_state);
             if !writer.ready() {
+                ensure_legacy_follower_config(
+                    &config,
+                    &producer_cfg,
+                    &storage_cfg,
+                    &key_store,
+                    &ha_threshold_signer,
+                )?;
+                if boot_is_genesis {
+                    ensure!(
+                        has_block_capable_p2p_peer(&config) || config.p2p_listen.is_some(),
+                        "no source for legacy genesis sync: configure --genesis-block-log, at least one block-capable --p2p-peer, or --p2p-listen"
+                    );
+                }
                 if ready_tx
                     .take()
                     .expect("first startup")
@@ -10427,7 +10450,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             (None, None)
         };
 
-        let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
+        let producer_names: HashSet<Name> = producer_cfg.producer_names.iter().copied().collect();
         let active_chain_id = ctrl.chain_id();
         let latest_header_state = Arc::new(RwLock::new(Arc::new(ctrl.header_state().clone())));
         let timing = config.spec.timing;
@@ -10436,7 +10459,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             producer_cfg.enable_production_loop && !producer_names.is_empty();
         // PRR-043: wall-clock production follows Spring's `produce-block-offset-ms` schedule,
         // validated against the chain timing (an out-of-range offset is a startup error).
-        let mut runtime_options = producer_cfg.runtime_options;
+        let mut runtime_options = producer_cfg.runtime_options.clone();
         runtime_options.produce_block_offset_ms =
             crate::producer::resolve_startup_produce_block_offset_ms(
                 &timing,
@@ -10742,9 +10765,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         // committed LIB so live forks can never cross into read-only Spring history).
         // When legacy genesis is replaying a Spring archive, `catch_up` verifies cutoffs once
         // the archive tail finishes via `WriterCommand::VerifyHybridCutoffs`.
-        if !(defer_hybrid_cutoff_check && transition_tip.is_some())
-            && (blocks_hybrid_cutoff.is_some() || ship_hybrid_cutoff.is_some())
-        {
+        let check_blocks_hybrid_cutoff =
+            blocks_hybrid_cutoff.is_some() && !defer_blocks_hybrid_cutoff_check;
+        let check_ship_hybrid_cutoff = ship_hybrid_cutoff.is_some()
+            && !defer_blocks_hybrid_cutoff_check
+            && !(defer_ship_hybrid_cutoff_check && transition_tip.is_some());
+        if check_blocks_hybrid_cutoff || check_ship_hybrid_cutoff {
             if ctx.ctrl.head().last_irreversible_block_num
                 > ctx.ctrl.state().committed_lib_block_num()
             {
@@ -10755,13 +10781,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 )?;
             }
             let committed_lib = ctx.ctrl.state().committed_lib_block_num();
-            if let Some(cutoff) = blocks_hybrid_cutoff {
+            if check_blocks_hybrid_cutoff && let Some(cutoff) = blocks_hybrid_cutoff {
                 anyhow::ensure!(
                     cutoff <= committed_lib,
                     "Hybrid BlockLog cutoff block #{cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
                 );
             }
-            if let Some(cutoff) = ship_hybrid_cutoff {
+            if check_ship_hybrid_cutoff && let Some(cutoff) = ship_hybrid_cutoff {
                 anyhow::ensure!(
                     cutoff <= committed_lib,
                     "Hybrid SHiP cutoff block #{cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"

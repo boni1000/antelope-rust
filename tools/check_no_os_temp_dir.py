@@ -62,12 +62,6 @@ ALLOWLIST: Dict[str, Tuple[int, str, str]] = {
         "let os_tmp = std::env::temp_dir();",
         "defensive guard refusing to sweep OS temp dir",
     ),
-    # TEMPORARY: removed when PR 1 (#97) merges.
-    "crates/node/antelope-node/src/genesis_replay/mod.rs": (
-        1,
-        "tempfile::tempdir()",
-        "TEMPORARY: removed when PR 1 (#97) merges",
-    ),
 }
 
 SKIP_DIR_PARTS = {"tests", "examples", "benches"}

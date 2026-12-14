@@ -16,7 +16,7 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     blocks_hybrid_cutoff: Option<u32>,
 }
 
-pub(super) fn build_legacy_ship_recorder(
+fn build_legacy_ship_recorder(
     config: &NodeRuntimeConfig,
     storage: &NodeStorageConfig,
     prepared_ship: &PreparedShip,
@@ -45,6 +45,40 @@ pub(super) fn build_legacy_ship_recorder(
     ))
 }
 
+pub(super) fn verify_or_append_block_log(
+    log: &mut BlockLog,
+    entry: &ForkDbEntry,
+    sync: bool,
+) -> Result<()> {
+    if log
+        .last_block_num()
+        .is_some_and(|last| entry.block_num <= last)
+    {
+        if let Some(stored) = log.get_raw_block_by_num(entry.block_num)? {
+            ensure!(
+                stored == entry.raw_signed_block,
+                "existing block log disagrees with legacy replay at #{}",
+                entry.block_num
+            );
+        } else {
+            let stored_id = log.get_block_id_by_num(entry.block_num)?;
+            ensure!(
+                stored_id == Some(entry.block_id),
+                "existing block log disagrees with legacy replay at #{}",
+                entry.block_num
+            );
+        }
+        return Ok(());
+    }
+    log.append_raw_with_sync(
+        entry.block_num,
+        entry.block_id,
+        &entry.raw_signed_block,
+        sync,
+    )?;
+    Ok(())
+}
+
 impl<B: FinalizedBackend> LegacyWriter<B> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
@@ -56,6 +90,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         forks: ForkDbStore,
         base: BlockLogBase,
         genesis_raw_block: Option<Vec<u8>>,
+        replay_archive: Option<&crate::genesis_replay::archive::GenesisReplayArchive>,
         prepared_ship: PreparedShip,
         blocks_hybrid_cutoff: Option<u32>,
         snapshot_dir: PathBuf,
@@ -108,7 +143,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 .context("missing legacy genesis block #1 bytes for SHiP")?;
             recorder.write_genesis(&state, raw_genesis, base.block_id)?;
         }
-        let follower = LegacyFollower::open_with_ship(
+        let mut follower = LegacyFollower::open_with_ship(
             state,
             config.spec.clone(),
             config.engine,
@@ -120,27 +155,74 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 let Some(log) = log else {
                     return Ok(());
                 };
-                if log
-                    .last_block_num()
-                    .is_some_and(|last| entry.block_num <= last)
-                {
-                    let stored = log.get_block_id_by_num(entry.block_num)?;
-                    ensure!(
-                        stored == Some(entry.block_id),
-                        "block log disagrees with legacy replay at #{}",
-                        entry.block_num
-                    );
-                    return Ok(());
-                }
-                log.append_raw_with_sync(
-                    entry.block_num,
-                    entry.block_id,
-                    &entry.raw_signed_block,
-                    sync,
-                )?;
-                Ok(())
+                verify_or_append_block_log(log, entry, sync)
             },
         )?;
+        if let Some(archive) = replay_archive
+            && !follower.ready()
+        {
+            let head_num = follower.head().block_num();
+            let last = archive.last_block_num();
+            let overlap = head_num.min(last);
+            if overlap >= 1 {
+                let archive_raw = archive.read_raw(overlap)?;
+                if let Some(stored_raw) = log.get_raw_block_by_num(overlap)? {
+                    ensure!(
+                        stored_raw == archive_raw,
+                        "archive disagrees with the node's verified history at #{overlap}"
+                    );
+                } else if overlap == head_num {
+                    let archive_id =
+                        SignedBlock::from_fc_bytes_exact(&archive_raw, "Spring archive block")?
+                            .block_id()?;
+                    ensure!(
+                        archive_id == follower.id(),
+                        "archive disagrees with the node's verified history at #{overlap}"
+                    );
+                }
+            }
+            let start_height = head_num.saturating_add(1);
+            if start_height <= last {
+                let started = Instant::now();
+                let mut applied = 0u32;
+                for height in start_height..=last {
+                    if follower.ready() {
+                        break;
+                    }
+                    let raw = archive.read_raw(height)?;
+                    let block = SignedBlock::from_fc_bytes_exact(&raw, "Spring archive block")?;
+                    ensure!(
+                        block.block_num() == height
+                            && block.signed_header.header.previous == follower.id(),
+                        "Spring archive block #{height} does not extend verified head"
+                    );
+                    follower
+                        .push_archive_block(&block, &raw, &mut |entry, sync| {
+                            verify_or_append_block_log(&mut log, entry, sync)
+                        })
+                        .with_context(|| format!("replaying Spring archive block #{height}"))?;
+                    applied += 1;
+                    if height.is_multiple_of(1000) {
+                        tracing::info!(height, last, "replaying Spring archive");
+                    }
+                }
+                follower.flush_archive_batch(&mut |entry, sync| {
+                    verify_or_append_block_log(&mut log, entry, sync)
+                })?;
+                if applied > 0 {
+                    let elapsed = started.elapsed();
+                    let bps = f64::from(applied) / elapsed.as_secs_f64().max(1e-6);
+                    tracing::info!(
+                        replayed_blocks = applied,
+                        head = follower.head().block_num(),
+                        lib = follower.lib().0,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        blocks_per_sec = format_args!("{bps:.1}"),
+                        "finished legacy Spring archive replay batch"
+                    );
+                }
+            }
+        }
         Self::from_follower(
             config,
             follower,
@@ -155,7 +237,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_follower(
+    fn from_follower(
         config: &NodeRuntimeConfig,
         mut follower: LegacyFollower<B>,
         log: BlockLog,
@@ -382,12 +464,20 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         let changed = !known
             && self.follower.push(&block, &raw, &mut |entry, sync| {
                 if provider.block_log_last_num() >= entry.block_num {
-                    let stored = provider.block_id_for_num(entry.block_num);
-                    ensure!(
-                        stored == Some(entry.block_id),
-                        "block log disagrees with legacy replay at #{}",
-                        entry.block_num
-                    );
+                    if let Some(stored) = provider.get_raw_block_by_num(entry.block_num) {
+                        ensure!(
+                            stored == entry.raw_signed_block,
+                            "existing block log disagrees with legacy replay at #{}",
+                            entry.block_num
+                        );
+                    } else {
+                        let stored = provider.block_id_for_num(entry.block_num);
+                        ensure!(
+                            stored == Some(entry.block_id),
+                            "existing block log disagrees with legacy replay at #{}",
+                            entry.block_num
+                        );
+                    }
                 } else {
                     provider.append_finalized_to_log_with_sync(
                         entry.block_num,
