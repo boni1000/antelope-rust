@@ -72,30 +72,6 @@
     }
   },
   {
-    "slug": "ux-network",
-    "name": "UX Network",
-    "type": "Mainnet",
-    "historical": false,
-    "chain_id": "8fc6dce7942189f842170de953932b1f66693ad3788f766e777b6f9d22335c02",
-    "note": "Verify fork rules and obtain a reference snapshot for an independently checked replay.",
-    "sources": {
-      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts",
-      "Antelope": "https://antelope.io/"
-    }
-  },
-  {
-    "slug": "ux-network-testnet",
-    "name": "UX Network",
-    "type": "Testnet",
-    "historical": false,
-    "chain_id": "5002d6813ffe275d9471a7e3a301eab91c36e8017f9664b8431fbf0e812a0b04",
-    "note": "The registry lists the testnet ID. An active node and a matching snapshot are still needed.",
-    "sources": {
-      "CAIP-2": "https://namespaces.chainagnostic.org/antelope/caip2",
-      "Hyperion": "https://hyperion.docs.eosrio.io/dev/endpoint/"
-    }
-  },
-  {
     "slug": "libre",
     "name": "Libre",
     "type": "Mainnet",
@@ -114,17 +90,6 @@
     "historical": false,
     "chain_id": "b64646740308df2ee06c6b72f34c0f7fa066d940e831f752db2006fcc2b78dee",
     "note": "Check a testnet snapshot and signed blocks before attempting live follow.",
-    "sources": {
-      "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts"
-    }
-  },
-  {
-    "slug": "cryptokylin-testnet",
-    "name": "CryptoKylin",
-    "type": "Testnet",
-    "historical": false,
-    "chain_id": "5fff1dae8dc8e2fc4d5b23b2c7665c97f9e9d8edf2b6485a86ba311c25639191",
-    "note": "Check network availability and a matching genesis before testing.",
     "sources": {
       "WharfKit": "https://github.com/wharfkit/common/blob/2c2f2ada000385c01e816e8294381f215c989638/src/common/chains.ts"
     }
