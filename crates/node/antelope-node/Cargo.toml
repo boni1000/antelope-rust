@@ -52,6 +52,9 @@ wtransport = { version = "0.7.2", default-features = false, features = ["ring", 
 zeroize = "1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 antelope-host.workspace = true
 antelope-wasm-engine.workspace = true

@@ -4,8 +4,8 @@
 Walks every non-test `.rs` file in `crates/` (skipping `tests/`, `examples/`,
 `benches/`, `test(s).rs`, `*_test(s).rs`, and `#[cfg(test)]` items tracked by
 delimiter depth while stripping Rust comments, strings, raw strings, and char
-literals). Rejects any production use of OS temp directory helpers outside the
-explicit allowlist below.
+literals). Rejects production OS temp helpers, literal /tmp paths and direct
+reads of TMPDIR, TMP or TEMP outside the explicit allowlist below.
 """
 
 from __future__ import annotations
@@ -26,7 +26,14 @@ FORBIDDEN_RE = re.compile(
     r"|\.\s*tempfile\s*\("
     r"|\.\s*tempdir\s*\("
 )
-RAW_STR_RE = re.compile(r'(?:b)?r(#*)"')
+# Preserve only these literal categories through the existing cfg(test) filter.
+# No user string contents enter the delimiter scanner.
+TMP_PATH = "\x01"
+TMP_KEY = "\x02"
+TMP_READ_RE = re.compile(
+    r"\b(?:var(?:_os)?|(?:option_)?env\s*!)\s*[\(\[{]\s*&?\s*(" + TMP_KEY + ")"
+)
+RAW_STR_RE = re.compile(r'[bc]?r(#*)"')
 CFG_TEST_RE = re.compile(
     r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]"
 )
@@ -78,8 +85,16 @@ def should_skip_file(path: pathlib.Path) -> bool:
     )
 
 
+def literal_marker(value: str) -> str:
+    if value == "/tmp" or value.startswith("/tmp/"):
+        return TMP_PATH
+    if value in {"TMPDIR", "TMP", "TEMP"}:
+        return TMP_KEY
+    return ""
+
+
 def strip_rust_comments_and_strings(text: str) -> List[Tuple[int, str, str]]:
-    """Return `(lineno, code_without_strings_or_comments, raw_line)` for each line."""
+    """Return line numbers, stripped code with literal markers, and original source."""
     lines = text.splitlines()
     n = len(text)
     i = 0
@@ -113,7 +128,7 @@ def strip_rust_comments_and_strings(text: str) -> List[Tuple[int, str, str]]:
             i += 2
             continue
         # Raw string literal: r"...", r#"..."#, br#"..."#
-        if c in ("r", "b"):
+        if c in ("r", "b", "c"):
             m = RAW_STR_RE.match(text, i)
             if m:
                 hashes = m.group(1)
@@ -122,6 +137,7 @@ def strip_rust_comments_and_strings(text: str) -> List[Tuple[int, str, str]]:
                 end = text.find(end_delim, i)
                 if end == -1:
                     break
+                out_lines[-1].append(literal_marker(text[i:end]))
                 for _ in range(text[i:end].count("\n")):
                     out_lines.append([])
                 i = end + len(end_delim)
@@ -131,6 +147,8 @@ def strip_rust_comments_and_strings(text: str) -> List[Tuple[int, str, str]]:
             if c == "b":
                 i += 1
             i += 1
+            start = i
+            first_line = out_lines[-1]
             while i < n:
                 ch = text[i]
                 if ch == "\\":
@@ -141,6 +159,7 @@ def strip_rust_comments_and_strings(text: str) -> List[Tuple[int, str, str]]:
                 if ch == "\n":
                     out_lines.append([])
                 if ch == '"':
+                    first_line.append(literal_marker(text[start:i]))
                     i += 1
                     break
                 i += 1
@@ -179,7 +198,8 @@ def scan_rust_source(text: str) -> List[Tuple[int, str]]:
     attr_is_non_comma_item: bool | None = None
     attr_angle_depth = 0
     cfg_test_depth: int | None = None
-    hits: List[Tuple[int, str]] = []
+    hits: set[int] = set()
+    prod_lines = []
 
     def clear_attr() -> None:
         nonlocal in_cfg_test_attr, attr_is_non_comma_item, attr_angle_depth
@@ -284,10 +304,16 @@ def scan_rust_source(text: str) -> List[Tuple[int, str]]:
             idx += 1
 
         prod_code = "".join(prod_segments)
-        if prod_code and FORBIDDEN_RE.search(prod_code):
-            hits.append((lineno, raw.strip()))
+        prod_lines.append(prod_code)
+        if TMP_PATH in prod_code or FORBIDDEN_RE.search(prod_code):
+            hits.add(lineno)
 
-    return hits
+    # Calls can span lines or contain comments before the literal key.
+    production = "\n".join(prod_lines)
+    if TMP_KEY in production:
+        for match in TMP_READ_RE.finditer(production):
+            hits.add(1 + production.count("\n", 0, match.start(1)))
+    return [(line, parsed[line - 1][2].strip()) for line in sorted(hits)]
 
 
 def check_repo(repo_root: pathlib.Path) -> List[str]:
@@ -323,6 +349,30 @@ def check_repo(repo_root: pathlib.Path) -> List[str]:
 
 
 def run_self_test() -> None:
+    paths = r'''
+// Path::new("/tmp")
+/* std::env::var("TMPDIR") */
+#[cfg(test)]
+fn only_tests() { use_path("/tmp/x"); env!("TEMP"); }
+#[cfg(test)] const SAMPLE: &str = r"/tmp";
+const SAFE: &str = "/tmpfiles";
+fn other() { log("TEMP"); env::var_os("TEMPERATURE"); log(r#"text "/tmp" }"#); }
+fn production() {
+    let root = "/tmp";
+    let raw = r#"/tmp/part-{x}"#;
+    let bytes = b"/tmp/";
+    let raw_bytes = br"/tmp/data";
+    std::env::var("TMPDIR");
+    env::var_os(
+        /* key */ r"TMP",
+    );
+    env!("TEMP");
+    option_env! { "TMPDIR" }
+    var_os("TEMP");
+}
+'''
+    assert [line for line, _ in scan_rust_source(paths)] == [10, 11, 12, 13, 14, 16, 18, 19, 20]
+
     sample = r'''
 fn early_prod_ok() {
     let _ = "{ not a brace";

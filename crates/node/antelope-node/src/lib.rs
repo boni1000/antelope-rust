@@ -50,6 +50,7 @@ pub mod ship_store;
 pub mod ship_store_spring;
 pub mod ship_traces;
 pub mod snapshot_import_marker;
+mod snapshot_staging;
 pub mod tail_recovery;
 pub mod topology;
 pub mod trx_time_limits;

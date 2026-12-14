@@ -92,6 +92,12 @@ keys, HA, indexing or WebTransport light proofs on a legacy start.
 | `sync_interval_blocks` | Integer (`u32`) | `1000` (in `periodic`) | CLI `--sync-interval-blocks <N>`. Finalized-block interval between unified durable `fsync` barriers when `durability = "periodic"`. Omitting this key keeps the default (`1000`) active even if `sync_interval_ms` is set; setting `0` explicitly disables the block-count trigger (requires `sync_interval_ms >= 1`). |
 | `sync_interval_ms` | Integer (`u64`) | `5000` (in `periodic`) | CLI `--sync-interval-ms <MS>`. Elapsed-time interval in milliseconds between unified durable `fsync` barriers when `durability = "periodic"`, evaluated on block apply (not a wall-clock idle timer). Omitting this key keeps the default (`5000`) active even if `sync_interval_blocks` is set; setting `0` explicitly disables the time trigger (requires `sync_interval_blocks >= 1`). |
 
+#### Snapshot staging permissions
+
+For remote snapshots, the node stages downloads in `.snapshot-downloads` under `[node].snapshot_temp_dir` or, if unset, `[node].data_dir`. Replay uses `.replay-tmp` for downloads and comparison exports. Shadow mode uses `.shadow-downloads`. Pass `--temp-dir` to choose the base for replay or shadow.
+
+On Unix, both the selected base and the staging subdirectory must be real directories owned by the node's effective user. Neither can be writable by the group or others. The node checks before cleaning up stale files and requests mode `0700` for new directories. It leaves existing permissions unchanged. Use a dedicated directory under a trusted parent if your usual storage location is shared.
+
 #### Storage Durability Cadence
 
 On hosts sharing disks with write-heavy services, per-checkpoint and per-chunk `fsync` barriers can stall the chain and SHiP writers on kernel journal commits. Operators of API/SHiP followers or initial catch-up syncs can tune `[node].durability` (with optional equal-or-stricter overrides in `[blocks]` and `[ship]`):
