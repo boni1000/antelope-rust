@@ -3824,7 +3824,12 @@ fn fallback_recompile_does_not_hold_a_transaction_past_its_hard_deadline() {
         match result {
             // Both compiles finished before the deadline.
             Ok(_) => wait /= 2,
-            Err(e) if e.to_string().contains("for its fallback retry") => {
+            // A busy compiler also mentions the fallback retry. Only a wait for
+            // the second compilation actually exercises the deadline bound.
+            Err(e)
+                if e.to_string()
+                    .contains("was being compiled for its fallback retry") =>
+            {
                 interrupted = Some((t0.elapsed(), wait, tx));
                 break;
             }
@@ -3832,11 +3837,12 @@ fn fallback_recompile_does_not_hold_a_transaction_past_its_hard_deadline() {
             Err(e) if e.to_string().contains("compiler busy") => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // The deadline passed before or during the first compile.
+            // The deadline can also expire in the VM between the two compiles.
+            // Keep calibrating. A VM trap alone cannot satisfy the assertion.
             Err(e) => {
                 let reason = e.to_string();
                 assert!(
-                    reason.contains("deadline"),
+                    reason.contains("deadline") || reason.ends_with(": DeadlineExceeded"),
                     "a transaction out of time must fail on its deadline: {reason}"
                 );
                 wait = wait * 3 / 2 + Duration::from_millis(1);
