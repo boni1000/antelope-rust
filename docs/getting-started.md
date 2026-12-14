@@ -79,7 +79,7 @@ listen = "127.0.0.1:9090"
 | --- | --- |
 | `antelope-node run` | Full validating node with P2P client/server, off-thread HTTP Chain API, SHiP v1 WebSocket server, Monitor WebUI, and optional block production / Savanna finalizer voting. |
 | `antelope-node light-client` | Fork-aware Savanna finality light client following a live chain over P2P and verifying every BLS12-381 QC from a v8 snapshot. |
-| `antelope-node replay` | Deterministic block replay from a v8 snapshot (over P2P, RPC, or offline block files) with Layer 4 SHiP delta verification and Layer 5 snapshot diffing. |
+| `antelope-node replay` | Deterministic block replay from a v8 or Leap v6 snapshot (over P2P, RPC, or offline block files) with Layer 4 SHiP delta verification (`--deltas-out`), opt-in streaming per-transaction contract-table read/write/scan logging (`--tx-access-log <PATH>` NDJSON, zero overhead when omitted), and Layer 5 snapshot diffing. `--tx-access-log` refuses to overwrite existing files, logs contract table accesses only (omitting native account/permission/code/ABI/RAM/deferred/resource state — suitable for workload/parallelism analysis, not a complete conflict graph for driving parallel execution), and records secondary-index accesses under the secondary index's `table` name with the row's primary key (`pk`). |
 | `antelope-node shadow` | Follow a live public Savanna chain beside a reference `nodeos` RPC endpoint and continuously cross-check block headers, state queries, and finality. |
 | `antelope-node keygen` | Generate OS CSPRNG keys (`bls` with self-verified Proof of Possession, `k1`, or `r1`) with optional direct append to a provider file. |
 

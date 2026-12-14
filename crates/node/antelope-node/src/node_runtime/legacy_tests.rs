@@ -274,6 +274,7 @@ async fn legacy_snapshot_replay_p2p_and_rpc_agree_across_reordered_batches() -> 
         compare_snapshot: None,
         strict_code_meta: false,
         deltas_out: None,
+        tx_access_log: None,
         verify_ship_deltas: None,
         json_report: None,
         timeout: Duration::from_secs(10),

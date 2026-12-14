@@ -10,13 +10,13 @@
 //! - Layer 5: `antelope-snapshot` (25-section v8 export & canonical comparator) + P2P/RPC/file replay
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use antelope_chain::ExecutionTier;
+use antelope_chain::{ExecutionTier, TxAccessRecord};
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
@@ -145,6 +145,8 @@ pub struct ReplayConfig {
     pub strict_code_meta: bool,
     /// Optional path to emit per-block Layer 4 SHiP deltas (NDJSON).
     pub deltas_out: Option<PathBuf>,
+    /// Optional path to stream per-transaction read/write/scan access logs (NDJSON).
+    pub tx_access_log: Option<PathBuf>,
     /// Optional expected Layer 4 SHiP delta fixture (NDJSON or JSON array) to verify against.
     pub verify_ship_deltas: Option<PathBuf>,
     /// Optional path to emit the machine-readable JSON [`ReplayReport`].
@@ -865,6 +867,14 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
         );
     }
 
+    // Fail fast BEFORE downloading/loading snapshots or opening MDBX/Redb: reject existing
+    // files, replay input/output path collisions, or paths inside replay state directories,
+    // and atomically create the output file with `create_new(true)` (never truncating).
+    let tx_access_writer = match &cfg.tx_access_log {
+        Some(path) => Some(TxAccessLogWriter::validate_and_open(&cfg, path)?),
+        None => None,
+    };
+
     let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg).await?;
 
     match cfg.backend {
@@ -877,7 +887,7 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
                 None => open_scratch_reversible_wal(None)?,
             };
             let state = ChainState::new_in_memory(limits);
-            run_replay_with_state(&cfg, &snapshot_path, state).await
+            run_replay_with_state(&cfg, &snapshot_path, state, tx_access_writer).await
         }
         ReplayBackendKind::Redb => {
             let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
@@ -886,7 +896,7 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(redb_path))?;
             let state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
-            run_replay_with_state(&cfg, &snapshot_path, state).await
+            run_replay_with_state(&cfg, &snapshot_path, state, tx_access_writer).await
         }
         ReplayBackendKind::Mdbx => {
             let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
@@ -909,7 +919,7 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
             })?;
             let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
                 .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
-            run_replay_with_loaded_state(&cfg, state, load_summary, t_load).await
+            run_replay_with_loaded_state(&cfg, state, load_summary, t_load, tx_access_writer).await
         }
     }
 }
@@ -943,6 +953,228 @@ fn replay_snapshot_load_options(
     })
 }
 
+/// Lexically resolves `.` and `..` components on an absolute path without requiring the leaf
+/// to exist, then canonicalizes the deepest existing ancestor so symlink aliases and platform
+/// verbatim prefixes compare consistently across existing inputs and not-yet-created outputs.
+fn normalize_path_for_comparison(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+
+    let mut lexical = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    let mut tail = Vec::new();
+    let mut cur = lexical.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return lexical;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return lexical;
+        };
+        cur = parent;
+    }
+}
+
+fn normalized_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            #[cfg(windows)]
+            {
+                s.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s.into_owned()
+            }
+        })
+        .collect()
+}
+
+fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
+    normalized_components(a) == normalized_components(b)
+}
+
+fn normalized_path_is_inside(path: &Path, dir: &Path) -> bool {
+    let p = normalized_components(path);
+    let d = normalized_components(dir);
+    !d.is_empty() && p.len() >= d.len() && p[..d.len()] == d[..]
+}
+
+struct TxAccessLogWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
+
+impl TxAccessLogWriter {
+    fn validate_and_open(cfg: &ReplayConfig, path: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "--tx-access-log path must not be empty"
+        );
+
+        let target_norm = normalize_path_for_comparison(path);
+
+        // 1. Reject collisions with any other replay input or output path before touching disk.
+        let mut peer_paths: Vec<(&'static str, &Path)> = Vec::new();
+        if !cfg.snapshot.starts_with("http://") && !cfg.snapshot.starts_with("https://") {
+            peer_paths.push(("--snapshot", Path::new(&cfg.snapshot)));
+        }
+        if let Some(ReplaySource::BlocksFile(p)) = &cfg.source {
+            peer_paths.push(("--blocks-file", p.as_path()));
+        }
+        if let Some(p) = &cfg.compare_snapshot {
+            peer_paths.push(("--compare-snapshot", p.as_path()));
+        }
+        if let Some(p) = &cfg.verify_ship_deltas {
+            peer_paths.push(("--verify-ship-deltas", p.as_path()));
+        }
+        if let Some(p) = &cfg.deltas_out {
+            peer_paths.push(("--deltas-out", p.as_path()));
+        }
+        if let Some(p) = &cfg.export_snapshot {
+            peer_paths.push(("--export-snapshot", p.as_path()));
+        }
+        if let Some(p) = &cfg.json_report {
+            peer_paths.push(("--json-report", p.as_path()));
+        }
+        if let Some(p) = &cfg.redb_path {
+            peer_paths.push(("--redb-path", p.as_path()));
+        }
+        for (flag, other) in peer_paths {
+            let other_norm = normalize_path_for_comparison(other);
+            if normalized_paths_equal(&target_norm, &other_norm) {
+                bail!(
+                    "--tx-access-log ({}) must not match {flag} ({})",
+                    path.display(),
+                    other.display()
+                );
+            }
+        }
+
+        // 2. Reject paths inside the replay's MDBX state directory or internal scratch dirs.
+        if let Some(mdbx_dir) = &cfg.mdbx_path {
+            let mdbx_norm = normalize_path_for_comparison(mdbx_dir);
+            if normalized_path_is_inside(&target_norm, &mdbx_norm) {
+                bail!(
+                    "--tx-access-log ({}) must not be placed inside --mdbx-path ({})",
+                    path.display(),
+                    mdbx_dir.display()
+                );
+            }
+        }
+        if let Some(temp_dir) = &cfg.temp_dir {
+            let temp_norm = normalize_path_for_comparison(temp_dir);
+            if normalized_path_is_inside(&target_norm, &temp_norm) {
+                bail!(
+                    "--tx-access-log ({}) must not be placed inside --temp-dir ({})",
+                    path.display(),
+                    temp_dir.display()
+                );
+            }
+        }
+        if let Some(redb_parent) = cfg
+            .redb_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let sort_tmp = redb_parent.join(".snapshot-sort-tmp");
+            let sort_tmp_norm = normalize_path_for_comparison(&sort_tmp);
+            if normalized_path_is_inside(&target_norm, &sort_tmp_norm) {
+                bail!(
+                    "--tx-access-log ({}) must not be placed inside replay scratch directory ({})",
+                    path.display(),
+                    sort_tmp.display()
+                );
+            }
+        }
+
+        // 3. Refuse to overwrite any existing file or symlink (and enforce atomically with
+        //    `create_new(true)` below).
+        if fs::symlink_metadata(path).is_ok() {
+            bail!(
+                "--tx-access-log output file already exists ({}); refusing to overwrite existing files",
+                path.display()
+            );
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed creating parent directory for --tx-access-log {}",
+                    path.display()
+                )
+            })?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "failed creating --tx-access-log output file {} (refusing to overwrite existing files)",
+                    path.display()
+                )
+            })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: BufWriter::new(file),
+        })
+    }
+
+    fn write_records(&mut self, records: &[TxAccessRecord]) -> Result<()> {
+        for rec in records {
+            serde_json::to_writer(&mut self.writer, rec).with_context(|| {
+                format!(
+                    "failed serializing tx access record to {}",
+                    self.path.display()
+                )
+            })?;
+            self.writer.write_all(b"\n").with_context(|| {
+                format!(
+                    "failed writing tx access log newline to {}",
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.writer
+            .flush()
+            .with_context(|| format!("failed flushing --tx-access-log {}", self.path.display()))
+    }
+}
+
 struct ReplayMetrics {
     blocks_replayed: u64,
     txs_applied: u64,
@@ -950,6 +1182,7 @@ struct ReplayMetrics {
     actions_executed: u64,
     qcs_verified: u64,
     emitted_deltas: Vec<BlockShipDeltas>,
+    tx_access_writer: Option<TxAccessLogWriter>,
 }
 
 /// Computes the average actual transaction execution time in microseconds per applied transaction
@@ -992,6 +1225,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     cfg: &ReplayConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
+    tx_access_writer: Option<TxAccessLogWriter>,
 ) -> Result<ReplayReport> {
     let t_load = Instant::now();
     let state_dir = cfg
@@ -1008,7 +1242,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
                 snapshot_path.display()
             )
         })?;
-    run_replay_with_loaded_state(cfg, state, load_summary, t_load).await
+    run_replay_with_loaded_state(cfg, state, load_summary, t_load, tx_access_writer).await
 }
 
 async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
@@ -1016,6 +1250,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     state: ChainState<B>,
     load_summary: antelope_state::SnapshotLoadSummary,
     t_load: Instant,
+    tx_access_writer: Option<TxAccessLogWriter>,
 ) -> Result<ReplayReport> {
     let snapshot_block_num = load_summary
         .head_block_num
@@ -1079,6 +1314,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         actions_executed: 0,
         qcs_verified: 0,
         emitted_deltas: Vec::new(),
+        tx_access_writer,
     };
 
     let t_replay = Instant::now();
@@ -1104,6 +1340,11 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         0.0
     };
     let tx_us_avg = compute_tx_us_avg(metrics.tx_exec_us_total, metrics.txs_applied);
+
+    // Flush streaming `--tx-access-log` output (fail closed on write/flush error).
+    if let Some(writer) = metrics.tx_access_writer.as_mut() {
+        writer.flush()?;
+    }
 
     // Flush finalized backend before snapshot export / report.
     ctrl.state()?.backend().sync()?;
@@ -1754,6 +1995,7 @@ mod tests {
             actions_executed: 0,
             qcs_verified: 0,
             emitted_deltas: Vec::new(),
+            tx_access_writer: None,
         };
 
         // 1,000 empty blocks (e.g. during a slow 1,644s sync): even if block profile reported
@@ -1810,6 +2052,7 @@ mod tests {
             compare_snapshot: None,
             strict_code_meta: false,
             deltas_out: None,
+            tx_access_log: None,
             verify_ship_deltas: None,
             json_report: None,
             timeout: Duration::from_secs(5),
@@ -1939,5 +2182,121 @@ mod tests {
         assert_eq!(os_replay_entries(), before);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tx_access_log_refuses_overwrite_collisions_and_state_or_temp_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let snap = root.path().join("snap.bin");
+        let blocks = root.path().join("blocks.bin");
+        let redb = root.path().join("state.redb");
+        let mdbx_dir = root.path().join("state-mdbx");
+        let temp_dir = root.path().join("scratch");
+        let existing_out = root.path().join("existing-access.ndjson");
+
+        fs::write(&snap, b"sentinel-snapshot-bytes").unwrap();
+        fs::write(&blocks, b"sentinel-blocks-bytes").unwrap();
+        fs::write(&redb, b"sentinel-redb-bytes").unwrap();
+        fs::write(&existing_out, b"do-not-truncate\n").unwrap();
+        fs::create_dir_all(&mdbx_dir).unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // (a) Existing file at `--tx-access-log` fails without modifying or truncating it.
+        let mut cfg_existing = minimal_replay_cfg(snap.display().to_string());
+        cfg_existing.tx_access_log = Some(existing_out.clone());
+        let err = run_replay(cfg_existing)
+            .await
+            .expect_err("existing --tx-access-log must be rejected");
+        assert!(
+            err.to_string().contains("refusing to overwrite"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&existing_out).unwrap(), b"do-not-truncate\n");
+
+        // (b) Path inside `--mdbx-path` (including `..` spelling) fails before creating any file.
+        let mdbx_nested = mdbx_dir.join("sub").join("..").join("access.ndjson");
+        let mut cfg_mdbx = minimal_replay_cfg(snap.display().to_string());
+        cfg_mdbx.backend = ReplayBackendKind::Mdbx;
+        cfg_mdbx.mdbx_path = Some(mdbx_dir.clone());
+        cfg_mdbx.tx_access_log = Some(mdbx_nested);
+        let err = run_replay(cfg_mdbx)
+            .await
+            .expect_err("--tx-access-log inside --mdbx-path must be rejected");
+        assert!(
+            err.to_string().contains("--mdbx-path"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!mdbx_dir.join("access.ndjson").exists());
+
+        // (c) Path inside `--temp-dir` (including `..` spelling) fails before creating any file.
+        let temp_nested = temp_dir.join("sub").join("..").join("access.ndjson");
+        let mut cfg_temp = minimal_replay_cfg(snap.display().to_string());
+        cfg_temp.temp_dir = Some(temp_dir.clone());
+        cfg_temp.tx_access_log = Some(temp_nested);
+        let err = run_replay(cfg_temp)
+            .await
+            .expect_err("--tx-access-log inside --temp-dir must be rejected");
+        assert!(
+            err.to_string().contains("--temp-dir"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!temp_dir.join("access.ndjson").exists());
+
+        // (d) Collisions with `--snapshot`, `--blocks-file`, `--redb-path`, and `--deltas-out`
+        //     (including `..` and relative-vs-absolute spellings) fail before mutating anything.
+        let snap_dotdot = root.path().join("nonexistent").join("..").join("snap.bin");
+        let mut cfg_snap = minimal_replay_cfg(snap.display().to_string());
+        cfg_snap.tx_access_log = Some(snap_dotdot);
+        let err = run_replay(cfg_snap)
+            .await
+            .expect_err("--tx-access-log matching --snapshot via .. must be rejected");
+        assert!(
+            err.to_string().contains("--snapshot"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&snap).unwrap(), b"sentinel-snapshot-bytes");
+
+        let blocks_dotdot = root.path().join(".").join("blocks.bin");
+        let mut cfg_blocks = minimal_replay_cfg(snap.display().to_string());
+        cfg_blocks.source = Some(ReplaySource::BlocksFile(blocks.clone()));
+        cfg_blocks.tx_access_log = Some(blocks_dotdot);
+        let err = run_replay(cfg_blocks)
+            .await
+            .expect_err("--tx-access-log matching --blocks-file must be rejected");
+        assert!(
+            err.to_string().contains("--blocks-file"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&blocks).unwrap(), b"sentinel-blocks-bytes");
+
+        let mut cfg_redb = minimal_replay_cfg(snap.display().to_string());
+        cfg_redb.backend = ReplayBackendKind::Redb;
+        cfg_redb.redb_path = Some(redb.clone());
+        cfg_redb.tx_access_log = Some(root.path().join("x").join("..").join("state.redb"));
+        let err = run_replay(cfg_redb)
+            .await
+            .expect_err("--tx-access-log matching --redb-path must be rejected");
+        assert!(
+            err.to_string().contains("--redb-path"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&redb).unwrap(), b"sentinel-redb-bytes");
+
+        // Relative-vs-absolute collision on a non-existent output path (`--deltas-out`).
+        let cwd = std::env::current_dir().unwrap();
+        let rel_probe = PathBuf::from("nonexistent-replay-collision-check.ndjson");
+        let abs_probe = cwd.join(&rel_probe);
+        assert!(!abs_probe.exists());
+        let mut cfg_rel = minimal_replay_cfg(snap.display().to_string());
+        cfg_rel.deltas_out = Some(abs_probe.clone());
+        cfg_rel.tx_access_log = Some(rel_probe);
+        let err = run_replay(cfg_rel)
+            .await
+            .expect_err("relative vs absolute --tx-access-log / --deltas-out collision must fail");
+        assert!(
+            err.to_string().contains("--deltas-out"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!abs_probe.exists());
     }
 }

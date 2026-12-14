@@ -1,7 +1,7 @@
 //! Single-branch validation shared by all snapshot-forward replay transports.
 
 use antelope_chain::{
-    ChainController, HeadState, SavannaChainController,
+    ChainController, HeadState, SavannaChainController, TxAccessRecord,
     exec::LegacyBlockExecutor,
     legacy_dpos::LegacyReplayState,
     ship::{ShipBlockDeltas, ShipTraceExtras},
@@ -29,6 +29,7 @@ pub(super) struct ReplayController<'a, B: FinalizedBackend> {
     // Handoff consumes the database. A failed transition must not be retried.
     phase: Option<Phase<B>>,
     need_deltas: bool,
+    need_tx_access_log: bool,
 }
 
 impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
@@ -38,6 +39,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         wasm_cfg: &WasmConfig,
     ) -> Result<Self> {
         let need_deltas = cfg.deltas_out.is_some() || cfg.verify_ship_deltas.is_some();
+        let need_tx_access_log = cfg.tx_access_log.is_some();
         let mut spec = cfg.spec.clone();
         // run_replay checked the explicit override and the snapshot chain ID. Legacy
         // transaction authentication, including through handoff, uses the spec's ID.
@@ -52,6 +54,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 .context("failed to initialize legacy DPoS replay from loaded snapshot")?;
             let mut executor = LegacyBlockExecutor::new(cfg.engine, wasm_cfg, None)?;
             executor.set_contracts_console(cfg.contracts_console);
+            executor.set_capture_tx_access_log(need_tx_access_log);
             state.set_capture_last_write_set(need_deltas);
             Phase::Legacy(Box::new(Legacy {
                 head,
@@ -61,12 +64,13 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         } else {
             let ctrl = SavannaChainController::from_chain_state_with_tier(spec, state, cfg.engine)
                 .context("failed to initialize SavannaChainController from loaded snapshot")?;
-            Self::savanna(ctrl, cfg, need_deltas)
+            Self::savanna(ctrl, cfg, need_deltas, need_tx_access_log)
         };
         Ok(Self {
             cfg,
             phase: Some(phase),
             need_deltas,
+            need_tx_access_log,
         })
     }
 
@@ -74,9 +78,11 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         mut ctrl: SavannaChainController<B>,
         cfg: &ReplayConfig,
         need_deltas: bool,
+        need_tx_access_log: bool,
     ) -> Phase<B> {
         ctrl.set_contracts_console(cfg.contracts_console);
         ctrl.set_emit_ship_deltas(need_deltas);
+        ctrl.set_capture_tx_access_log(need_tx_access_log);
         Phase::Savanna(Box::new(ctrl))
     }
 
@@ -188,6 +194,9 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     metrics
                         .record_deltas(&writes, &deltas.context("missing legacy SHiP deltas")?)?;
                 }
+                if self.need_tx_access_log {
+                    metrics.record_tx_access_records(&traces.tx_access_records)?;
+                }
                 metrics.record_execution(
                     block.transactions.len() as u32,
                     next.actions_executed(),
@@ -209,7 +218,12 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     handoff,
                     self.cfg.engine,
                 )?;
-                self.phase = Some(Self::savanna(ctrl, self.cfg, self.need_deltas));
+                self.phase = Some(Self::savanna(
+                    ctrl,
+                    self.cfg,
+                    self.need_deltas,
+                    self.need_tx_access_log,
+                ));
             }
             Phase::Savanna(ctrl) => {
                 ensure!(
@@ -220,6 +234,9 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     ctrl.apply_signed_block_with_sink_and_hints(&block, raw, None, None, None)?;
                 if self.need_deltas {
                     metrics.record_deltas(&out.write_set, &out.ship_deltas)?;
+                }
+                if self.need_tx_access_log {
+                    metrics.record_tx_access_records(&out.tx_access_records)?;
                 }
                 metrics.record_execution(
                     out.outcome.transactions_applied,
@@ -259,6 +276,13 @@ impl ReplayMetrics {
                 writes,
                 Some(&bytes),
             ));
+        Ok(())
+    }
+
+    fn record_tx_access_records(&mut self, records: &[TxAccessRecord]) -> Result<()> {
+        if let Some(writer) = self.tx_access_writer.as_mut() {
+            writer.write_records(records)?;
+        }
         Ok(())
     }
 }
