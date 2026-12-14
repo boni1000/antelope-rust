@@ -238,9 +238,6 @@ const SYSTEM_EOSIO_ACCOUNT: Name = Name::from_raw(Name::encode_unchecked("eosio"
 /// Implicit `onblock` action name (skipped from compact action payload cache to keep idle blocks lean).
 const SYSTEM_ONBLOCK_ACTION: Name = Name::from_raw(Name::encode_unchecked("onblock"));
 
-/// Monotonic counter for temporary snapshot download paths.
-static TMP_DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
-
 /// Full configuration for [`NodeRuntime::start`].
 #[derive(Debug, Clone)]
 pub struct NodeRuntimeConfig {
@@ -5278,11 +5275,41 @@ impl NodeRuntimeHandle {
     }
 }
 
-struct TempSnapshotFile(PathBuf);
+const RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX: &str = "antelope-node-snap-";
+const RUNTIME_SNAPSHOT_DOWNLOAD_DIR_NAME: &str = ".snapshot-downloads";
 
-impl Drop for TempSnapshotFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+struct TempSnapshotFile(#[allow(dead_code)] tempfile::TempPath);
+
+/// Resolves the dedicated operator-mapped staging directory for downloaded runtime snapshots:
+/// `<snapshot_temp_dir>/.snapshot-downloads` when `[node].snapshot_temp_dir` is configured,
+/// else `<data_dir>/.snapshot-downloads`.
+fn runtime_snapshot_download_dir(data_dir: &Path, snapshot_temp_dir: Option<&Path>) -> PathBuf {
+    snapshot_temp_dir
+        .unwrap_or(data_dir)
+        .join(RUNTIME_SNAPSHOT_DOWNLOAD_DIR_NAME)
+}
+
+/// Removes stale regular non-symlink staging files matching `prefix` inside a dedicated
+/// operator-owned staging subdirectory.
+fn sweep_stale_runtime_snapshot_downloads(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -5291,6 +5318,7 @@ async fn resolve_runtime_snapshot(
     expected_sha256: Option<Checksum256>,
     allow_insecure_http: bool,
     timeout: Duration,
+    staging_dir: Option<&Path>,
 ) -> Result<(PathBuf, Option<TempSnapshotFile>)> {
     let lower = snapshot.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -5325,6 +5353,19 @@ async fn resolve_runtime_snapshot(
         );
     }
 
+    let staging_dir = staging_dir.ok_or_else(|| {
+        anyhow!(
+            "downloading remote snapshot requires an explicit staging directory (configure [node].snapshot_temp_dir or data_dir)"
+        )
+    })?;
+    fs::create_dir_all(staging_dir).with_context(|| {
+        format!(
+            "failed creating snapshot download staging dir {}",
+            staging_dir.display()
+        )
+    })?;
+    sweep_stale_runtime_snapshot_downloads(staging_dir);
+
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             attempt.error("too many HTTP redirects")
@@ -5352,19 +5393,26 @@ async fn resolve_runtime_snapshot(
     } else {
         ".bin"
     };
-    let seq = TMP_DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "antelope_node_snap_{}_{seq}{suffix}",
-        std::process::id()
-    ));
-    let guard = TempSnapshotFile(tmp.clone());
-    let mut writer = BufWriter::new(File::create(&tmp)?);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX)
+        .suffix(suffix)
+        .rand_bytes(12)
+        .tempfile_in(staging_dir)
+        .with_context(|| {
+            format!(
+                "failed creating exclusive snapshot download file inside {}",
+                staging_dir.display()
+            )
+        })?;
     let mut hasher = Sha256::new();
-    while let Some(chunk) = resp.chunk().await? {
-        hasher.update(&chunk);
-        writer.write_all(&chunk)?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        while let Some(chunk) = resp.chunk().await? {
+            hasher.update(&chunk);
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
     }
-    writer.flush()?;
 
     if let Some(expected) = expected_sha256 {
         let actual = Checksum256::from_bytes(hasher.finalize().into());
@@ -5372,7 +5420,9 @@ async fn resolve_runtime_snapshot(
             bail!("snapshot SHA-256 mismatch: expected {expected}, actual {actual}");
         }
     }
-    Ok((tmp, Some(guard)))
+    let temp_path = tmp.into_temp_path();
+    let path = temp_path.to_path_buf();
+    Ok((path, Some(TempSnapshotFile(temp_path))))
 }
 
 type SharedSavannaHead = Arc<RwLock<Arc<SavannaBlockHeaderState>>>;
@@ -6207,11 +6257,16 @@ impl NodeRuntime {
                             )
                         }
                     })?;
+                    let download_dir = runtime_snapshot_download_dir(
+                        &config.data_dir,
+                        storage_cfg.snapshot_temp_dir.as_deref(),
+                    );
                     let (path, guard) = resolve_runtime_snapshot(
                         snap_spec,
                         config.snapshot_sha256,
                         config.allow_insecure_http,
                         config.io_timeout,
+                        Some(&download_dir),
                     )
                     .await?;
                     (BootstrapSource::Snapshot(path), guard)
@@ -29142,5 +29197,115 @@ mod durability_cadence_tests {
             .wait_stopped()
             .await
             .expect("stop mixed follower");
+    }
+
+    #[tokio::test]
+    async fn resolve_runtime_snapshot_stages_in_operator_dir_sweeps_stale_and_never_uses_os_tmp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let os_tmp = std::env::temp_dir();
+        let os_snap_entries = || -> BTreeSet<String> {
+            fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| {
+                    n.starts_with(RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX)
+                        || n.starts_with("antelope_node_snap_")
+                })
+                .collect()
+        };
+        let before = os_snap_entries();
+
+        // Start a minimal loopback HTTP server serving deterministic snapshot bytes.
+        let payload = b"synthetic-runtime-snapshot-payload-bytes".to_vec();
+        let expected_sha = Checksum256::from_bytes(Sha256::digest(&payload).into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = serve_payload.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/snap.bin.zst");
+
+        // 1. Missing staging_dir must fail closed and never touch OS temp_dir.
+        let err =
+            resolve_runtime_snapshot(&url, Some(expected_sha), true, Duration::from_secs(5), None)
+                .await
+                .err()
+                .expect("missing staging_dir must fail closed");
+        assert!(
+            err.to_string()
+                .contains("requires an explicit staging directory"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(os_snap_entries(), before);
+
+        // 2. Verify operator directory resolution: `[node].snapshot_temp_dir` takes precedence
+        //    over `<data_dir>/.snapshot-downloads`.
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let custom_snap_tmp = root.path().join("custom-snap-tmp");
+        assert_eq!(
+            runtime_snapshot_download_dir(&data_dir, None),
+            data_dir.join(RUNTIME_SNAPSHOT_DOWNLOAD_DIR_NAME)
+        );
+        let staging_dir = runtime_snapshot_download_dir(&data_dir, Some(&custom_snap_tmp));
+        assert_eq!(
+            staging_dir,
+            custom_snap_tmp.join(RUNTIME_SNAPSHOT_DOWNLOAD_DIR_NAME)
+        );
+
+        // 3. Seed stale staging file + unrelated file; download must sweep stale, keep unrelated,
+        //    stage with unpredictable O_EXCL filename inside staging_dir, and clean up on drop.
+        fs::create_dir_all(&staging_dir).unwrap();
+        let stale = staging_dir.join(format!("{RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX}old-crash.bin"));
+        let unrelated = staging_dir.join("operator-keep.txt");
+        fs::write(&stale, b"stale").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let (path, guard) = resolve_runtime_snapshot(
+            &url,
+            Some(expected_sha),
+            true,
+            Duration::from_secs(5),
+            Some(&staging_dir),
+        )
+        .await
+        .expect("download into operator staging_dir must succeed");
+
+        assert!(!stale.exists(), "stale download file must be swept");
+        assert!(unrelated.exists(), "unrelated file must be preserved");
+        assert_eq!(path.parent(), Some(staging_dir.as_path()));
+        let fname = path.file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with(RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX));
+        assert!(fname.ends_with(".bin.zst"));
+        assert!(
+            fname.len() >= RUNTIME_SNAPSHOT_DOWNLOAD_PREFIX.len() + 12 + ".bin.zst".len(),
+            "staged filename must include random bytes: {fname}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        assert_eq!(os_snap_entries(), before);
+
+        drop(guard);
+        assert!(!path.exists(), "staged snapshot must be removed on drop");
+        server.abort();
     }
 }

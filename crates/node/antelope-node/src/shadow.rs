@@ -40,7 +40,7 @@ use crate::p2p::{
     TimeMessage,
 };
 use crate::replay::ReplayBackendKind;
-use crate::reversible_wal::open_scratch_reversible_wal;
+use crate::reversible_wal::{open_scratch_reversible_wal, open_scratch_reversible_wal_in};
 use crate::rpc::DEFAULT_MAX_RPC_RESPONSE_BYTES;
 
 /// Hard upper bound on buffered out-of-order P2P blocks during shadowing.
@@ -143,6 +143,9 @@ pub struct ShadowConfig {
     pub redb_path: Option<PathBuf>,
     /// Persistent `libmdbx` directory path (required when `backend == ReplayBackendKind::Mdbx`).
     pub mdbx_path: Option<PathBuf>,
+    /// Explicit operator-mapped directory for temporary shadow staging files (HTTP snapshot
+    /// downloads, bulk-sort spill, and `--backend mem` reversible WAL). Never falls back to OS `/tmp`.
+    pub temp_dir: Option<PathBuf>,
     /// WASM execution tier (`wasmi`, `winch`, `cranelift`, or `lockstep`).
     pub engine: ExecutionTier,
     /// Public Antelope P2P peer (`HOST:PORT`) streaming live/catch-up blocks.
@@ -1297,11 +1300,66 @@ async fn cross_check_table_rows_with_moving_head(
     }))
 }
 
-struct TempDownloadGuard(PathBuf);
+const SHADOW_DOWNLOAD_DIR_NAME: &str = ".shadow-downloads";
+const SHADOW_DOWNLOAD_PREFIX: &str = "antelope-shadow-snap-";
 
-impl Drop for TempDownloadGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+struct TempDownloadGuard(#[allow(dead_code)] tempfile::TempPath);
+
+fn shadow_parent_or_dot(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Resolves the dedicated `.shadow-downloads` directory from explicit operator paths:
+/// `--temp-dir` > `--mdbx-path` > `--redb-path` parent. Returns `None` if unconfigured.
+fn resolve_shadow_download_dir(cfg: &ShadowConfig) -> Option<PathBuf> {
+    if let Some(dir) = &cfg.temp_dir {
+        return Some(dir.join(SHADOW_DOWNLOAD_DIR_NAME));
+    }
+    if let Some(dir) = &cfg.mdbx_path {
+        return Some(dir.join(SHADOW_DOWNLOAD_DIR_NAME));
+    }
+    if let Some(redb) = &cfg.redb_path {
+        return Some(shadow_parent_or_dot(redb).join(SHADOW_DOWNLOAD_DIR_NAME));
+    }
+    None
+}
+
+fn resolve_shadow_sort_temp_dir(cfg: &ShadowConfig) -> Option<PathBuf> {
+    if let Some(dir) = &cfg.temp_dir {
+        return Some(dir.join(".snapshot-sort-tmp"));
+    }
+    if let Some(dir) = &cfg.mdbx_path {
+        return Some(dir.join(".snapshot-sort-tmp"));
+    }
+    if let Some(redb) = &cfg.redb_path {
+        return Some(shadow_parent_or_dot(redb).join(".snapshot-sort-tmp"));
+    }
+    None
+}
+
+/// Removes stale regular non-symlink files matching [`SHADOW_DOWNLOAD_PREFIX`] inside our
+/// dedicated `.shadow-downloads` subdirectory.
+fn sweep_stale_shadow_downloads(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(SHADOW_DOWNLOAD_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -1310,6 +1368,7 @@ async fn resolve_snapshot_input(
     expected_sha256: Option<Checksum256>,
     allow_insecure_http: bool,
     timeout: Duration,
+    staging_dir: Option<&Path>,
 ) -> Result<(PathBuf, Option<TempDownloadGuard>)> {
     let lower = snapshot.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -1344,6 +1403,19 @@ async fn resolve_snapshot_input(
         );
     }
 
+    let staging_dir = staging_dir.ok_or_else(|| {
+        anyhow!(
+            "downloading remote snapshot requires an explicit staging directory (pass --temp-dir / --snapshot-temp-dir, --mdbx-path, or --redb-path)"
+        )
+    })?;
+    fs::create_dir_all(staging_dir).with_context(|| {
+        format!(
+            "failed creating shadow download staging dir {}",
+            staging_dir.display()
+        )
+    })?;
+    sweep_stale_shadow_downloads(staging_dir);
+
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             attempt.error("too many HTTP redirects")
@@ -1377,20 +1449,26 @@ async fn resolve_snapshot_input(
     } else {
         ".bin"
     };
-    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "antelope_shadow_snap_{}_{seq}{suffix}",
-        std::process::id()
-    ));
-    let guard = TempDownloadGuard(tmp_path.clone());
-    let file = File::create(&tmp_path)?;
-    let mut writer = BufWriter::new(file);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(SHADOW_DOWNLOAD_PREFIX)
+        .suffix(suffix)
+        .rand_bytes(12)
+        .tempfile_in(staging_dir)
+        .with_context(|| {
+            format!(
+                "failed creating exclusive shadow snapshot download file inside {}",
+                staging_dir.display()
+            )
+        })?;
     let mut hasher = Sha256::new();
-    while let Some(chunk) = resp.chunk().await? {
-        hasher.update(&chunk);
-        writer.write_all(&chunk)?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        while let Some(chunk) = resp.chunk().await? {
+            hasher.update(&chunk);
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
     }
-    writer.flush()?;
 
     if let Some(expected) = expected_sha256 {
         let actual = Checksum256::from_bytes(hasher.finalize().into());
@@ -1398,7 +1476,9 @@ async fn resolve_snapshot_input(
             bail!("snapshot SHA-256 mismatch: expected {expected}, actual {actual}");
         }
     }
-    Ok((tmp_path, Some(guard)))
+    let temp_path = tmp.into_temp_path();
+    let path = temp_path.to_path_buf();
+    Ok((path, Some(TempDownloadGuard(temp_path))))
 }
 
 struct ShadowMetrics {
@@ -1730,19 +1810,24 @@ pub(crate) async fn run_shadow_tuned(
         cfg.reference_rpc, ref_ver, ref_head, ref_lib,
     );
 
+    let download_dir = resolve_shadow_download_dir(&cfg);
     let (snap_path, _snap_guard) = resolve_snapshot_input(
         &cfg.snapshot,
         cfg.snapshot_sha256,
         cfg.allow_insecure_http,
         cfg.timeout,
+        download_dir.as_deref(),
     )
     .await?;
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
             // PRR-052: shadowing follows the live tip indefinitely, so reversible blocks spill to
-            // a private WAL during finality stalls instead of hitting the in-memory cap.
-            let (limits, _wal_guard) = open_scratch_reversible_wal(None)?;
+            // a private WAL inside an explicit operator directory instead of OS `/tmp`.
+            let (limits, _wal_guard) = match cfg.temp_dir.as_deref() {
+                Some(dir) => open_scratch_reversible_wal_in(&dir.join(".reversible-wal"))?,
+                None => open_scratch_reversible_wal(None)?,
+            };
             let state = ChainState::new_in_memory(limits);
             run_shadow_with_state_tuned(
                 &cfg,
@@ -1817,8 +1902,12 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ShadowReport> {
     let t_load = Instant::now();
+    let load_opts = antelope_state::SnapshotLoadOptions {
+        temp_dir: resolve_shadow_sort_temp_dir(cfg),
+        ..antelope_state::SnapshotLoadOptions::default()
+    };
     let load_summary = state
-        .load_from_v8_snapshot(SnapshotInput::Path(snapshot_path))
+        .load_from_v8_snapshot_with_options(SnapshotInput::Path(snapshot_path), load_opts)
         .with_context(|| {
             format!(
                 "failed loading Spring v8 snapshot from {}",
@@ -4007,6 +4096,7 @@ mod tests {
             backend: ReplayBackendKind::Mem,
             redb_path: None,
             mdbx_path: None,
+            temp_dir: Some(dir.path().to_path_buf()),
             engine: ExecutionTier::Wasmi,
             p2p_peer: p2p_addr.to_string(),
             reference_rpc: http_url,
@@ -4057,5 +4147,97 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
         assert_eq!(saved.exit_reason.as_deref(), Some("interrupted"));
         assert_eq!(saved.snapshot_block_num, 458_494_128);
+    }
+
+    #[tokio::test]
+    async fn shadow_snapshot_download_stages_in_operator_dir_sweeps_stale_and_never_uses_os_tmp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let os_tmp = std::env::temp_dir();
+        let os_shadow_entries = || -> std::collections::BTreeSet<String> {
+            fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| {
+                    n.starts_with(SHADOW_DOWNLOAD_PREFIX) || n.starts_with("antelope_shadow_snap_")
+                })
+                .collect()
+        };
+        let before = os_shadow_entries();
+
+        let payload = b"synthetic-shadow-snapshot-payload".to_vec();
+        let expected_sha = Checksum256::from_bytes(Sha256::digest(&payload).into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = serve_payload.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/shadow-snap.bin");
+
+        // 1. Missing staging_dir must fail closed and never touch OS temp_dir.
+        let err =
+            resolve_snapshot_input(&url, Some(expected_sha), true, Duration::from_secs(5), None)
+                .await
+                .err()
+                .expect("missing staging_dir must fail closed");
+        assert!(
+            err.to_string()
+                .contains("requires an explicit staging directory"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(os_shadow_entries(), before);
+
+        // 2. Dedicated `.shadow-downloads` sweeps stale files, preserves unrelated files,
+        //    creates an unpredictable O_EXCL file strictly inside staging_dir, and cleans up.
+        let root = tempfile::tempdir().unwrap();
+        let staging_dir = root.path().join(SHADOW_DOWNLOAD_DIR_NAME);
+        fs::create_dir_all(&staging_dir).unwrap();
+        let stale = staging_dir.join(format!("{SHADOW_DOWNLOAD_PREFIX}stale-prev.bin"));
+        let unrelated = staging_dir.join("keep-operator.txt");
+        fs::write(&stale, b"stale").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let (path, guard) = resolve_snapshot_input(
+            &url,
+            Some(expected_sha),
+            true,
+            Duration::from_secs(5),
+            Some(&staging_dir),
+        )
+        .await
+        .expect("download into shadow staging dir must succeed");
+
+        assert!(!stale.exists(), "stale shadow download must be swept");
+        assert!(unrelated.exists(), "unrelated file must be preserved");
+        assert_eq!(path.parent(), Some(staging_dir.as_path()));
+        let fname = path.file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with(SHADOW_DOWNLOAD_PREFIX));
+        assert!(fname.ends_with(".bin"));
+        assert!(fname.len() >= SHADOW_DOWNLOAD_PREFIX.len() + 12 + ".bin".len());
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        assert_eq!(os_shadow_entries(), before);
+
+        drop(guard);
+        assert!(!path.exists(), "shadow download must be removed on drop");
+        server.abort();
     }
 }

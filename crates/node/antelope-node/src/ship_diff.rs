@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use antelope_primitives::Checksum256;
@@ -42,7 +43,7 @@ use tokio::task::JoinHandle;
 use crate::ship_server::{
     BlockPosition, GetBlocksRequestV0, GetBlocksRequestV1, GetBlocksResultV0, GetBlocksResultV1,
     GetStatusResultV0, GetStatusResultV1, ShipError, ShipLargeBytes, ShipReceivedResult,
-    ShipRequest, ShipResult, ShipWsClient,
+    ShipRequest, ShipResult, ShipSpillFile, ShipWsClient,
 };
 
 /// Default per-endpoint `max_messages_in_flight` credit window.
@@ -57,7 +58,7 @@ pub const DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default maximum accepted reassembled SHiP message size (`64 GiB`). Messages above
 /// [`ShipDiffConfig::max_frame_bytes`] (such as Spring's initial full-state entry, sent as one
-/// fragmented message) are spilled to the OS temp directory and compared from there.
+/// fragmented message) are spilled to [`ShipDiffConfig::spill_dir`] and compared from there.
 pub const DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Default cap on fully-detailed [`BlockDivergence`] entries retained in the report.
@@ -238,6 +239,10 @@ pub struct ShipDiffConfig {
     pub max_frame_bytes: usize,
     /// Maximum accepted reassembled message size (spilled to disk above `max_frame_bytes`).
     pub max_message_bytes: u64,
+    /// Optional explicit operator-mapped directory for oversized WebSocket message spill files
+    /// (stored in `<spill_dir>/.ws-spill`). Required when any incoming message exceeds
+    /// `max_frame_bytes`; never falls back to the OS temp directory.
+    pub spill_dir: Option<PathBuf>,
     /// Cap on fully-detailed divergences kept in the report (counts are always exact).
     pub max_reported_divergences: usize,
 }
@@ -263,6 +268,7 @@ impl ShipDiffConfig {
             timeout: DEFAULT_SHIP_DIFF_TIMEOUT,
             max_frame_bytes: DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES,
             max_message_bytes: DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES,
+            spill_dir: None,
             max_reported_divergences: DEFAULT_SHIP_DIFF_MAX_REPORTED,
         }
     }
@@ -759,6 +765,7 @@ async fn open_endpoint(
     side: ShipDiffSide,
     url: &str,
     cfg: &ShipDiffConfig,
+    ws_spill_dir: Option<&Path>,
 ) -> Result<OpenedEndpoint, ShipDiffError> {
     let endpoint = |source| ShipDiffError::Endpoint { side, source };
     let addr = resolve(side, url).await?;
@@ -767,6 +774,9 @@ async fn open_endpoint(
         .await
         .map_err(endpoint)?;
     client.set_max_message_bytes(cfg.max_message_bytes);
+    if let Some(dir) = ws_spill_dir {
+        client.set_spill_dir(dir);
+    }
     let connect_ms = ms(t0.elapsed());
 
     let t1 = Instant::now();
@@ -1346,9 +1356,33 @@ pub async fn run_ship_diff(cfg: &ShipDiffConfig) -> Result<ShipDiffReport, ShipD
     cfg.validate()?;
     let run_start = Instant::now();
 
+    let ws_spill_dir = match cfg.spill_dir.as_deref() {
+        Some(dir) => {
+            let sub = dir.join(".ws-spill");
+            ShipSpillFile::prepare_dir(&sub).map_err(|e| {
+                ShipDiffError::Config(format!(
+                    "failed preparing SHiP spill dir {}: {e}",
+                    sub.display()
+                ))
+            })?;
+            Some(sub)
+        }
+        None => None,
+    };
+
     let (spring, rust) = tokio::join!(
-        open_endpoint(ShipDiffSide::Spring, &cfg.spring_url, cfg),
-        open_endpoint(ShipDiffSide::Rust, &cfg.rust_url, cfg),
+        open_endpoint(
+            ShipDiffSide::Spring,
+            &cfg.spring_url,
+            cfg,
+            ws_spill_dir.as_deref(),
+        ),
+        open_endpoint(
+            ShipDiffSide::Rust,
+            &cfg.rust_url,
+            cfg,
+            ws_spill_dir.as_deref(),
+        ),
     );
     let (spring, rust) = (spring?, rust?);
 
@@ -2152,9 +2186,11 @@ mod tests {
         let b = serve_streamed(chain(61), d2.path(), &big).await;
         let c = serve_streamed(chain(61), d3.path(), &tampered).await;
 
+        let spill_root = tempfile::tempdir().unwrap();
         let mut cfg = cfg_for(&a, &b);
         // Each 1 MiB fragment fits; the whole message does not and is spilled to disk.
         cfg.max_frame_bytes = 1024 * 1024;
+        cfg.spill_dir = Some(spill_root.path().to_path_buf());
         // The timeout covers a whole reassembled message; leave room for a loaded machine.
         cfg.timeout = Duration::from_secs(60);
         cfg.start = Some(1);
@@ -2167,8 +2203,23 @@ mod tests {
         assert_eq!(report.blocks_identical, 3);
         assert!(report.rust.payload_bytes > 2_500_000);
 
+        // Missing spill_dir must fail closed when a message exceeds max_frame_bytes.
+        let mut cfg_no_spill = cfg_for(&a, &b);
+        cfg_no_spill.max_frame_bytes = 1024 * 1024;
+        cfg_no_spill.timeout = Duration::from_secs(60);
+        cfg_no_spill.start = Some(1);
+        cfg_no_spill.count = Some(3);
+        let err = run_ship_diff(&cfg_no_spill)
+            .await
+            .expect_err("oversized message without spill_dir must fail closed");
+        assert!(
+            err.to_string().contains("no spill directory is configured"),
+            "unexpected error: {err}"
+        );
+
         let mut cfg = cfg_for(&a, &c);
         cfg.max_frame_bytes = 1024 * 1024;
+        cfg.spill_dir = Some(spill_root.path().to_path_buf());
         // The timeout covers a whole reassembled message; leave room for a loaded machine.
         cfg.timeout = Duration::from_secs(60);
         cfg.start = Some(1);
@@ -2195,6 +2246,7 @@ mod tests {
         let mut cfg = cfg_for(&a, &b);
         cfg.max_frame_bytes = 1024 * 1024;
         cfg.max_message_bytes = 2 * 1024 * 1024;
+        cfg.spill_dir = Some(spill_root.path().to_path_buf());
         cfg.start = Some(1);
         cfg.count = Some(3);
         assert!(run_ship_diff(&cfg).await.is_err());

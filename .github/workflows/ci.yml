@@ -184,3 +184,5 @@ jobs:
             exit 1
           fi
           echo "Privacy scan passed cleanly."
+      - name: Forbid production OS temp directory writes
+        run: python3 tools/check_no_os_temp_dir.py --self-test

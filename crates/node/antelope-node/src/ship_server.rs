@@ -4235,6 +4235,8 @@ pub(crate) struct WsFrameReader<R> {
     frag_len: u64,
     /// Spill file of the fragmented message once it outgrew the spill threshold.
     frag_spill: Option<ShipSpillFile>,
+    /// Explicit operator-mapped directory for WebSocket frame spill files (never falls back to OS `/tmp`).
+    spill_dir: Option<std::path::PathBuf>,
 }
 
 impl<R: AsyncRead + Unpin> WsFrameReader<R> {
@@ -4248,7 +4250,12 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
             frag_buf: Vec::new(),
             frag_len: 0,
             frag_spill: None,
+            spill_dir: None,
         }
+    }
+
+    pub(crate) fn set_spill_dir(&mut self, dir: std::path::PathBuf) {
+        self.spill_dir = Some(dir);
     }
 
     pub(crate) async fn read_message(&mut self) -> Result<WsInboundMessage, ShipError> {
@@ -4449,7 +4456,13 @@ impl<R> WsFrameReader<R> {
         if opcode != WS_OP_BINARY || self.frag_buf.len() <= threshold {
             return Ok(());
         }
-        let mut spill = ShipSpillFile::create()?;
+        let Some(dir) = self.spill_dir.as_deref() else {
+            return Err(ShipError::Protocol(
+                "SHiP WebSocket message exceeded spill threshold, but no spill directory is configured (configure spill_dir / --spill-dir)"
+                    .into(),
+            ));
+        };
+        let mut spill = ShipSpillFile::create_in(dir)?;
         spill.append(&self.frag_buf)?;
         self.frag_buf = Vec::new();
         self.frag_spill = Some(spill);
@@ -4457,55 +4470,74 @@ impl<R> WsFrameReader<R> {
     }
 }
 
-/// Monotonic suffix for spill file names.
-static SHIP_SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Filename prefix for SHiP WebSocket spill files inside an explicit operator spill directory.
+pub(crate) const SHIP_SPILL_FILE_PREFIX: &str = "antelope-ship-spill-";
+/// Filename suffix for SHiP WebSocket spill files.
+pub(crate) const SHIP_SPILL_FILE_SUFFIX: &str = ".tmp";
 
-/// A received message kept in a temp file in the OS temp directory because it is larger than
-/// the client's spill threshold (PRR-061). The file is removed on drop.
+/// A received message kept in a spill file inside an explicit operator-configured spill directory
+/// because it is larger than the client's spill threshold (PRR-061). The file is removed on drop.
 #[derive(Debug)]
 pub struct ShipSpillFile {
-    path: std::path::PathBuf,
+    temp_path: tempfile::TempPath,
     writer: Option<std::io::BufWriter<std::fs::File>>,
     len: u64,
 }
 
 impl ShipSpillFile {
-    fn create() -> Result<Self, ShipError> {
-        Self::create_in(&std::env::temp_dir())
+    /// Ensures `dir` exists and sweeps any stale `antelope-ship-spill-*.tmp` regular files left
+    /// behind inside that dedicated spill directory by an earlier crashed process.
+    pub fn prepare_dir(dir: &std::path::Path) -> Result<(), ShipError> {
+        std::fs::create_dir_all(dir)?;
+        Self::sweep_stale_in(dir);
+        Ok(())
     }
 
-    /// Creates a new spill file in `dir`. A name left behind by an earlier process that had
-    /// the same pid is skipped rather than reused or failing the receive.
-    fn create_in(dir: &std::path::Path) -> Result<Self, ShipError> {
-        const ATTEMPTS: u32 = 64;
-        let mut attempt = 0;
-        loop {
-            let n = SHIP_SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!(
-                "antelope-ship-spill-{}-{n}.tmp",
-                std::process::id()
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+    /// Removes stale `antelope-ship-spill-*.tmp` regular non-symlink files inside `dir`.
+    pub fn sweep_stale_in(dir: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(SHIP_SPILL_FILE_PREFIX)
+                || !name_str.ends_with(SHIP_SPILL_FILE_SUFFIX)
             {
-                Ok(file) => {
-                    return Ok(Self {
-                        path,
-                        writer: Some(std::io::BufWriter::with_capacity(1024 * 1024, file)),
-                        len: 0,
-                    });
-                }
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::AlreadyExists
-                        && attempt + 1 < ATTEMPTS =>
-                {
-                    attempt += 1;
-                }
-                Err(err) => return Err(err.into()),
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = std::fs::remove_file(&path);
             }
         }
+    }
+
+    /// Creates a new spill file exclusively (`O_EXCL`, unpredictable CSPRNG name) inside `dir`.
+    fn create_in(dir: &std::path::Path) -> Result<Self, ShipError> {
+        std::fs::create_dir_all(dir)?;
+        let named = tempfile::Builder::new()
+            .prefix(SHIP_SPILL_FILE_PREFIX)
+            .suffix(SHIP_SPILL_FILE_SUFFIX)
+            .rand_bytes(12)
+            .tempfile_in(dir)?;
+        let (file, temp_path) = named.into_parts();
+        Ok(Self {
+            temp_path,
+            writer: Some(std::io::BufWriter::with_capacity(1024 * 1024, file)),
+            len: 0,
+        })
+    }
+
+    /// On-disk path of this spill file inside the configured operator spill directory.
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        self.temp_path.as_ref()
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), ShipError> {
@@ -4542,7 +4574,7 @@ impl ShipSpillFile {
     /// Opens a reader over `len` bytes starting at `offset`.
     pub fn reader_at(&self, offset: u64, len: u64) -> std::io::Result<impl std::io::Read + use<>> {
         use std::io::{Read as _, Seek as _};
-        let mut file = std::fs::File::open(&self.path)?;
+        let mut file = std::fs::File::open(self.path())?;
         file.seek(std::io::SeekFrom::Start(offset))?;
         Ok(std::io::BufReader::with_capacity(
             256 * 1024,
@@ -4553,8 +4585,8 @@ impl ShipSpillFile {
 
 impl Drop for ShipSpillFile {
     fn drop(&mut self) {
+        // Close the write handle before `self.temp_path` unlinks the file on drop (Windows safety).
         self.writer = None;
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -5424,7 +5456,7 @@ fn parse_spilled_blocks_result(
     inline_max: usize,
 ) -> Result<ShipLargeBlocksResult, ShipError> {
     use std::io::{Read as _, Seek as _};
-    let file = std::fs::File::open(&spill.path)?;
+    let file = std::fs::File::open(spill.path())?;
     let mut r = std::io::BufReader::with_capacity(256 * 1024, file);
     let read_u8 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u8, ShipError> {
         let mut b = [0u8; 1];
@@ -5714,6 +5746,21 @@ impl ShipWsClient {
     /// Every single frame stays capped at that per-frame cap.
     pub fn set_max_message_bytes(&mut self, max_message_bytes: u64) {
         self.reader.max_message_bytes = max_message_bytes;
+    }
+
+    /// Configures the explicit operator-mapped directory where oversized fragmented binary
+    /// messages are spilled by [`Self::recv_result_large`]. Does not sweep existing files so
+    /// multiple concurrent clients can share a pre-prepared directory.
+    pub fn set_spill_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        self.reader.set_spill_dir(dir.into());
+    }
+
+    /// Creates `dir`, sweeps stale `antelope-ship-spill-*.tmp` files inside it, and configures it
+    /// as this client's spill directory.
+    pub fn configure_spill_dir(&mut self, dir: &std::path::Path) -> Result<(), ShipError> {
+        ShipSpillFile::prepare_dir(dir)?;
+        self.reader.set_spill_dir(dir.to_path_buf());
+        Ok(())
     }
 
     /// Like [`Self::recv_result`], but a binary message larger than `spill_threshold` bytes is
@@ -8525,11 +8572,14 @@ mod tests {
 
     #[tokio::test]
     async fn prr061_spilling_reader_keeps_fragmented_text_capped_at_max_frame_bytes() {
+        let spill_dir = tempfile::tempdir().expect("spill dir");
+        let spill_sub = spill_dir.path().join(".ws-spill");
         let piece = vec![0x5Au8; 1000];
         for opcode in [WS_OP_TEXT, WS_OP_BINARY] {
             let (mut tx, rx) = tokio::io::duplex(64 * 1024);
             let mut reader = WsFrameReader::new(rx, false, 1024);
             reader.max_message_bytes = 1 << 20;
+            reader.set_spill_dir(spill_sub.clone());
             let mut wire = prr061_ws_frame(false, opcode, &piece);
             wire.extend(prr061_ws_frame(false, WS_OP_CONTINUATION, &piece));
             wire.extend(prr061_ws_frame(true, WS_OP_CONTINUATION, &piece));
@@ -8552,31 +8602,81 @@ mod tests {
                     panic!("binary message spills: {res:?}");
                 };
                 assert_eq!(spill.len(), 3000);
+                assert_eq!(spill.path().parent(), Some(spill_sub.as_path()));
             }
         }
     }
 
-    #[test]
-    fn prr061_spill_file_skips_names_left_by_an_earlier_process() {
-        let dir = tempfile::tempdir().expect("dir");
-        let next = SHIP_SPILL_COUNTER.load(Ordering::Relaxed);
-        for n in next..next + 8 {
-            std::fs::write(
-                dir.path().join(format!(
-                    "antelope-ship-spill-{}-{n}.tmp",
-                    std::process::id()
-                )),
-                b"stale",
-            )
-            .unwrap();
-        }
-        let mut spill = ShipSpillFile::create_in(dir.path()).expect("a fresh name is used");
-        spill.append(b"new").unwrap();
-        spill.finish().unwrap();
-        assert_eq!(spill.len(), 3);
+    #[tokio::test]
+    async fn ship_spill_requires_explicit_dir_sweeps_stale_and_never_uses_os_tmp() {
+        let os_tmp = std::env::temp_dir();
+        let os_spill_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with(SHIP_SPILL_FILE_PREFIX))
+                .collect()
+        };
+        let before = os_spill_entries();
+
+        // 1. Unconfigured spill_dir MUST fail closed without writing to OS temp dir.
+        let piece = vec![0xA5u8; 1000];
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        let mut reader = WsFrameReader::new(rx, false, 1024);
+        reader.max_message_bytes = 1 << 20;
+        let mut wire = prr061_ws_frame(false, WS_OP_BINARY, &piece);
+        wire.extend(prr061_ws_frame(true, WS_OP_CONTINUATION, &piece));
+        tx.write_all(&wire).await.unwrap();
+        let err = reader
+            .read_message_spilling(Some(512))
+            .await
+            .expect_err("spilling without configured spill_dir must fail closed");
+        assert!(
+            err.to_string().contains("no spill directory is configured"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(os_spill_entries(), before);
+
+        // 2. Configured spill_dir sweeps stale `.tmp` files, preserves unrelated files,
+        //    creates unpredictable O_EXCL files inside spill_dir, and cleans up on drop.
+        let root = tempfile::tempdir().expect("dir");
+        let spill_dir = root.path().join(".ws-spill");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let stale = spill_dir.join(format!("{SHIP_SPILL_FILE_PREFIX}stale-old.tmp"));
+        let unrelated = spill_dir.join("keep-other.dat");
+        std::fs::write(&stale, b"stale").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        ShipSpillFile::prepare_dir(&spill_dir).expect("prepare spill dir");
+        assert!(!stale.exists(), "stale spill file must be swept");
+        assert!(unrelated.exists(), "unrelated file must be preserved");
+
+        let mut s1 = ShipSpillFile::create_in(&spill_dir).expect("spill 1");
+        let mut s2 = ShipSpillFile::create_in(&spill_dir).expect("spill 2");
+        assert_ne!(s1.path(), s2.path(), "spill filenames must be distinct");
+        assert_eq!(s1.path().parent(), Some(spill_dir.as_path()));
+        let fname = s1.path().file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with(SHIP_SPILL_FILE_PREFIX));
+        assert!(fname.ends_with(SHIP_SPILL_FILE_SUFFIX));
+        assert!(
+            fname.len() >= SHIP_SPILL_FILE_PREFIX.len() + 12 + SHIP_SPILL_FILE_SUFFIX.len(),
+            "filename must include random suffix: {fname}"
+        );
+        s1.append(b"hello").unwrap();
+        s1.finish().unwrap();
+        s2.append(b"world").unwrap();
+        s2.finish().unwrap();
         let mut back = Vec::new();
-        std::io::Read::read_to_end(&mut spill.reader_at(0, 3).unwrap(), &mut back).unwrap();
-        assert_eq!(back, b"new");
+        std::io::Read::read_to_end(&mut s1.reader_at(0, 5).unwrap(), &mut back).unwrap();
+        assert_eq!(back, b"hello");
+
+        let p1 = s1.path().to_path_buf();
+        drop(s1);
+        drop(s2);
+        assert!(!p1.exists(), "spill file must be removed on drop");
+        assert_eq!(os_spill_entries(), before);
     }
 
     /// A session that ends while its writer is inside a streamed message aborts that writer

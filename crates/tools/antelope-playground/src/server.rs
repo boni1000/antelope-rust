@@ -139,8 +139,19 @@ pub struct PlaygroundRuntime {
 impl PlaygroundRuntime {
     /// Boots a new deterministic sandbox runtime and probes local compiler toolchain capabilities.
     pub fn new(config: SandboxConfig) -> Result<Self> {
+        Self::with_work_dir(config, None)
+    }
+
+    /// Boots a new deterministic sandbox runtime with an optional explicit compiler work directory.
+    pub fn with_work_dir(
+        config: SandboxConfig,
+        work_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         let sandbox = PlaygroundSandbox::new(config)?;
-        let compiler = ContractCompiler::new();
+        let mut compiler = ContractCompiler::new();
+        if let Some(dir) = work_dir {
+            compiler = compiler.with_work_dir(dir);
+        }
         let capabilities = probe_capabilities();
         Ok(Self {
             sandbox,
@@ -587,7 +598,15 @@ pub struct PlaygroundHub {
 impl PlaygroundHub {
     /// Boots a new shared [`PlaygroundHub`] from `config`.
     pub fn new(config: SandboxConfig) -> Result<Self> {
-        let rt = PlaygroundRuntime::new(config)?;
+        Self::with_work_dir(config, None)
+    }
+
+    /// Creates a hub with an optional explicit compiler scratch work directory.
+    pub fn with_work_dir(
+        config: SandboxConfig,
+        work_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let rt = PlaygroundRuntime::with_work_dir(config, work_dir)?;
         let (events_tx, _) = broadcast::channel(ACTIVITY_BROADCAST_CAPACITY);
         Ok(Self {
             runtime: Arc::new(Mutex::new(rt)),

@@ -74,8 +74,10 @@ pub struct SnapshotLoadOptions {
     /// radix buckets / runs to disk (default: `256 MiB` in library default; `2048 MiB` in node
     /// runtime, configurable up to high-RAM 64–128+ GiB hosts for zero-spill imports).
     pub sort_memory_bytes: usize,
-    /// Optional parent directory for temporary external-sort spill files (defaults to
-    /// `std::env::temp_dir()`).
+    /// Optional parent directory for temporary external-sort spill files.
+    ///
+    /// Required whenever a snapshot section exceeds `sort_memory_bytes` and must spill
+    /// to disk (returns an error instead of falling back to the OS temp directory).
     pub temp_dir: Option<PathBuf>,
 }
 
@@ -291,15 +293,11 @@ impl<B: FinalizedBackend> ChainState<B> {
 
         let sort_mem = options.sort_memory_bytes;
         let half_sort_mem = (sort_mem / 2).max(16 * 1024);
-        let temp_base = match options.temp_dir {
-            Some(dir) => {
-                // Sweep stale `antelope-snap-sort-*` dirs left by a prior SIGKILL/crash inside
-                // our dedicated node-owned `snapshot_temp_dir` (never sweeps shared `/tmp`).
-                sweep_stale_sort_dirs(&dir);
-                dir
-            }
-            None => std::env::temp_dir(),
-        };
+        let temp_base: Option<PathBuf> = options.temp_dir.inspect(|dir| {
+            // Sweep stale `antelope-snap-sort-*` dirs left by a prior SIGKILL/crash inside
+            // our dedicated node-owned `snapshot_temp_dir` (never sweeps shared `/tmp`).
+            sweep_stale_sort_dirs(dir);
+        });
         let mut progress = ProgressTracker::new(progress_counters);
 
         let mut bulk = self.backend.begin_bulk_load()?;
@@ -2330,7 +2328,7 @@ fn load_kv_section_radix(
     tid_ranks: Arc<Vec<u32>>,
     num_tid_ranks: u32,
     sort_mem: usize,
-    temp_base: PathBuf,
+    temp_base: Option<PathBuf>,
     scratch: &mut Vec<u8>,
     bulk: &mut dyn BulkLoadWriter,
     progress: &mut ProgressTracker,
@@ -6008,5 +6006,79 @@ mod tests {
                 MdbxBackend::open_or_create(&db_dir, DurabilityMode::NoMetaSync).unwrap();
             assert_all_36_slots_eq(label, &reopened, &skew_ref);
         }
+    }
+
+    #[test]
+    fn bulk_sort_temp_dir_none_fails_closed_and_explicit_dir_sweeps_without_os_tmp() {
+        let raw_snap = build_rich_synthetic_v8_snapshot_bytes();
+        let os_tmp = std::env::temp_dir();
+        let snapshot_os_tmp_sort_entries = || -> BTreeSet<String> {
+            std::fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.starts_with("antelope-snap-sort-"))
+                .collect()
+        };
+
+        // 1. Spilling with `temp_dir: None` MUST fail closed and NEVER write under OS temp dir.
+        let before = snapshot_os_tmp_sort_entries();
+        let mut mem_fail = ChainState::new_in_memory(ReversibleLimits::default());
+        let err = mem_fail
+            .load_from_v8_snapshot_with_options(
+                SnapshotInput::Bytes(&raw_snap),
+                SnapshotLoadOptions {
+                    sort_memory_bytes: 32 * 1024,
+                    temp_dir: None,
+                },
+            )
+            .expect_err("external sort spill with temp_dir: None must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("snapshot bulk import requires an explicit temp_dir"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(
+            snapshot_os_tmp_sort_entries(),
+            before,
+            "failed import must not create any sort dirs in OS temp_dir"
+        );
+
+        // 2. Explicit `temp_dir: Some(...)` sweeps stale sort dirs inside the dedicated dir,
+        //    spills strictly inside it, and leaves zero entries in OS temp_dir.
+        let tmp = TempDir::new().unwrap();
+        let sort_tmp = tmp.path().join("operator-sort-tmp");
+        std::fs::create_dir_all(&sort_tmp).unwrap();
+        let stale_dir = sort_tmp.join("antelope-snap-sort-99999-stale");
+        let unrelated_dir = sort_tmp.join("keep-me-untouched");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("run_000000.bin.zst"), b"stale").unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+
+        let before_ok = snapshot_os_tmp_sort_entries();
+        let mut mem_ok = ChainState::new_in_memory(ReversibleLimits::default());
+        mem_ok
+            .load_from_v8_snapshot_with_options(
+                SnapshotInput::Bytes(&raw_snap),
+                SnapshotLoadOptions {
+                    sort_memory_bytes: 32 * 1024,
+                    temp_dir: Some(sort_tmp.clone()),
+                },
+            )
+            .expect("explicit temp_dir must succeed");
+        assert!(
+            !stale_dir.exists(),
+            "stale antelope-snap-sort-* dir must be swept on startup"
+        );
+        assert!(
+            unrelated_dir.exists(),
+            "unrelated directories inside operator sort temp dir must never be swept"
+        );
+        assert_eq!(
+            snapshot_os_tmp_sort_entries(),
+            before_ok,
+            "explicit temp_dir import must not touch OS temp_dir"
+        );
     }
 }
