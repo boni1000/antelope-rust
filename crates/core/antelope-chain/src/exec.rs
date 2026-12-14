@@ -64,7 +64,9 @@ use crate::host_adapter::{
     ApplyActionParams, ApplyHostBackend, FrameSavepoint, ScheduledHostEvent,
     state_wasm_config_to_frontend,
 };
-use crate::native::{NativeActionCtx, dispatch_native_action_for_spec_and_system};
+use crate::native::{
+    NativeActionCtx, dispatch_native_action_for_spec_and_system, has_native_action_handler,
+};
 use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
 };
@@ -3167,150 +3169,165 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         }
 
         let cfg = load_chain_config(&tx_session)?;
-        let (initial_net_usage, tx_budget_us) = if read_only {
-            validate_referenced_accounts(&tx_session, trx, true, block_num)?;
-            let mut budget = self
-                .read_only_max_transaction_time_us
-                .min(u64::from(cfg.max_transaction_cpu_usage))
-                .min(self.validation_deadline_us);
-            if trx.header.max_cpu_usage_ms > 0 {
-                budget = budget.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
-            }
-            (0, budget.max(1))
-        } else {
-            if self.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
-                return Err(ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!(
-                        "delayed transaction {trx_id} disallowed after DISABLE_DEFERRED_TRXS_STAGE_1"
-                    ),
-                });
-            }
-            validate_transaction_expiration(
-                trx,
-                pending_block_time_us,
-                cfg.max_transaction_lifetime,
-                block_num,
-            )?;
-            validate_transaction_tapos(&tx_session, trx, block_num)?;
-            record_input_transaction(&mut tx_session, &trx_id, trx.header.expiration, block_num)?;
-            validate_referenced_accounts(&tx_session, trx, false, block_num)?;
-
-            // Enforce local-policy Spring filter lists on speculative signed transactions
-            // (never applied to read-only transactions, peer blocks, fork switches, or replay).
-            if !self.filter_lists.is_empty() {
-                check_transaction_top_level_filters(&self.filter_lists, trx, block_num)?;
-            }
-
-            let lookup = StatePermissionLookup(&tx_session);
-            let sync_recovered_keys;
-            let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre
-                && pre.pq_bindings_still_valid(&lookup, cfg.max_authority_depth)
-            {
-                pre.recovered_keys()
-            } else {
-                sync_recovered_keys = resolve_transaction_keys_for_spec(
-                    &lookup,
-                    trx,
-                    &packed_trx.signatures,
-                    &self.chain_id,
-                    context_free_data,
-                    false,
-                    cfg.max_authority_depth,
-                    &self.spec,
-                    block_num,
-                )?;
-                &sync_recovered_keys
-            };
-            if !self.filter_lists.key_blacklist.is_empty() {
-                for key in recovered_keys {
-                    self.filter_lists.check_key_list(key, block_num)?;
+        let (initial_net_usage, tx_budget_us, objective_budget_us, greylist_cpu_cap_us) =
+            if read_only {
+                validate_referenced_accounts(&tx_session, trx, true, block_num)?;
+                let mut budget = self
+                    .read_only_max_transaction_time_us
+                    .min(u64::from(cfg.max_transaction_cpu_usage))
+                    .min(self.validation_deadline_us);
+                if trx.header.max_cpu_usage_ms > 0 {
+                    budget =
+                        budget.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
                 }
-            }
-            let auth_cfg = AuthCheckConfig {
-                max_authority_depth: cfg.max_authority_depth,
-                max_transaction_delay_sec: cfg.max_transaction_delay,
-                provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
-                allow_unused_keys: false,
-                fix_linkauth_restriction_activated: self
-                    .features
-                    .fix_linkauth_restriction_enabled(),
-                block_num,
-            };
-            let sys = self.system_accounts;
-            if dry_run {
-                check_actions_authorization_dry_run_for_system(
-                    &lookup,
-                    &trx.actions,
-                    recovered_keys,
-                    &BTreeSet::new(),
-                    &BTreeSet::new(),
-                    &auth_cfg,
-                    sys,
-                )?;
+                let b = budget.max(1);
+                (0, b, b, None)
             } else {
-                check_actions_authorization_for_system(
-                    &lookup,
-                    &trx.actions,
-                    recovered_keys,
-                    &BTreeSet::new(),
-                    &BTreeSet::new(),
-                    &auth_cfg,
-                    sys,
+                if self.features.disable_deferred_trxs_stage1_enabled()
+                    && trx.header.delay_sec.0 != 0
+                {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "delayed transaction {trx_id} disallowed after DISABLE_DEFERRED_TRXS_STAGE_1"
+                        ),
+                    });
+                }
+                validate_transaction_expiration(
+                    trx,
+                    pending_block_time_us,
+                    cfg.max_transaction_lifetime,
+                    block_num,
                 )?;
-            }
+                validate_transaction_tapos(&tx_session, trx, block_num)?;
+                record_input_transaction(
+                    &mut tx_session,
+                    &trx_id,
+                    trx.header.expiration,
+                    block_num,
+                )?;
+                validate_referenced_accounts(&tx_session, trx, false, block_num)?;
 
-            let net_cfg = NetBillingConfig {
-                base_per_transaction_net_usage: cfg.base_per_transaction_net_usage,
-                context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
-                context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
+                // Enforce local-policy Spring filter lists on speculative signed transactions
+                // (never applied to read-only transactions, peer blocks, fork switches, or replay).
+                if !self.filter_lists.is_empty() {
+                    check_transaction_top_level_filters(&self.filter_lists, trx, block_num)?;
+                }
+
+                let lookup = StatePermissionLookup(&tx_session);
+                let sync_recovered_keys;
+                let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre
+                    && pre.pq_bindings_still_valid(&lookup, cfg.max_authority_depth)
+                {
+                    pre.recovered_keys()
+                } else {
+                    sync_recovered_keys = resolve_transaction_keys_for_spec(
+                        &lookup,
+                        trx,
+                        &packed_trx.signatures,
+                        &self.chain_id,
+                        context_free_data,
+                        false,
+                        cfg.max_authority_depth,
+                        &self.spec,
+                        block_num,
+                    )?;
+                    &sync_recovered_keys
+                };
+                let auth_cfg = AuthCheckConfig {
+                    max_authority_depth: cfg.max_authority_depth,
+                    max_transaction_delay_sec: cfg.max_transaction_delay,
+                    provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
+                    allow_unused_keys: false,
+                    fix_linkauth_restriction_activated: self
+                        .features
+                        .fix_linkauth_restriction_enabled(),
+                    block_num,
+                };
+                let sys = self.system_accounts;
+                if dry_run {
+                    check_actions_authorization_dry_run_for_system(
+                        &lookup,
+                        &trx.actions,
+                        recovered_keys,
+                        &BTreeSet::new(),
+                        &BTreeSet::new(),
+                        &auth_cfg,
+                        sys,
+                    )?;
+                } else {
+                    check_actions_authorization_for_system(
+                        &lookup,
+                        &trx.actions,
+                        recovered_keys,
+                        &BTreeSet::new(),
+                        &BTreeSet::new(),
+                        &auth_cfg,
+                        sys,
+                    )?;
+                }
+
+                let net_cfg = NetBillingConfig {
+                    base_per_transaction_net_usage: cfg.base_per_transaction_net_usage,
+                    context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
+                    context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
+                };
+                let net_usage = calculate_initial_net_usage(packed_trx, trx, &net_cfg, block_num)?;
+
+                // Enforce per-transaction CPU deadline and reject zero-CPU accounts up front (PRR-012):
+                let mut objective_cap = u64::from(cfg.max_transaction_cpu_usage);
+                if trx.header.max_cpu_usage_ms > 0 {
+                    objective_cap = objective_cap
+                        .min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
+                }
+                let (acct_cpu_limit, greylist_cpu_limit) = compute_min_billed_account_cpu_limit(
+                    &tx_session,
+                    &self.features,
+                    trx,
+                    pending_slot.as_u32(),
+                    block_num,
+                    &BTreeMap::new(),
+                    Some(&self.resource_greylist),
+                )?;
+                if acct_cpu_limit < u64::from(cfg.min_transaction_cpu_usage) {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us) is below minimum ({}us)",
+                            cfg.min_transaction_cpu_usage
+                        ),
+                    });
+                }
+                if let Some(gl_cpu) = greylist_cpu_limit
+                    && gl_cpu < u64::from(cfg.min_transaction_cpu_usage)
+                {
+                    return Err(ChainError::GreylistCpuUsageExceeded {
+                        block_num,
+                        reason: format!(
+                            "transaction {trx_id} greylisted account CPU limit ({gl_cpu}us) is below minimum ({}us)",
+                            cfg.min_transaction_cpu_usage
+                        ),
+                    });
+                }
+                let objective_budget = self
+                    .max_speculative_transaction_time_us
+                    .min(objective_cap)
+                    .min(acct_cpu_limit.saturating_add(DEFAULT_SUBJECTIVE_CPU_LEEWAY_US))
+                    .min(self.validation_deadline_us);
+                let effective_acct_cpu =
+                    greylist_cpu_limit.map_or(acct_cpu_limit, |g| acct_cpu_limit.min(g));
+                let budget = self
+                    .max_speculative_transaction_time_us
+                    .min(objective_cap)
+                    .min(effective_acct_cpu.saturating_add(DEFAULT_SUBJECTIVE_CPU_LEEWAY_US))
+                    .min(self.validation_deadline_us);
+                (
+                    net_usage,
+                    budget.max(1),
+                    objective_budget.max(1),
+                    greylist_cpu_limit,
+                )
             };
-            let net_usage = calculate_initial_net_usage(packed_trx, trx, &net_cfg, block_num)?;
-
-            // Enforce per-transaction CPU deadline and reject zero-CPU accounts up front (PRR-012):
-            let mut objective_cap = u64::from(cfg.max_transaction_cpu_usage);
-            if trx.header.max_cpu_usage_ms > 0 {
-                objective_cap =
-                    objective_cap.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
-            }
-            let (acct_cpu_limit, greylist_cpu_limit) = compute_min_billed_account_cpu_limit(
-                &tx_session,
-                &self.features,
-                trx,
-                pending_slot.as_u32(),
-                block_num,
-                &BTreeMap::new(),
-                Some(&self.resource_greylist),
-            )?;
-            if acct_cpu_limit < u64::from(cfg.min_transaction_cpu_usage) {
-                return Err(ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!(
-                        "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us) is below minimum ({}us)",
-                        cfg.min_transaction_cpu_usage
-                    ),
-                });
-            }
-            if let Some(gl_cpu) = greylist_cpu_limit
-                && gl_cpu < u64::from(cfg.min_transaction_cpu_usage)
-            {
-                return Err(ChainError::GreylistCpuUsageExceeded {
-                    block_num,
-                    reason: format!(
-                        "transaction {trx_id} greylisted account CPU limit ({gl_cpu}us) is below minimum ({}us)",
-                        cfg.min_transaction_cpu_usage
-                    ),
-                });
-            }
-            let effective_acct_cpu =
-                greylist_cpu_limit.map_or(acct_cpu_limit, |g| acct_cpu_limit.min(g));
-            let budget = self
-                .max_speculative_transaction_time_us
-                .min(objective_cap)
-                .min(effective_acct_cpu.saturating_add(DEFAULT_SUBJECTIVE_CPU_LEEWAY_US))
-                .min(self.validation_deadline_us);
-            (net_usage, budget.max(1))
-        };
 
         let mut exec_env = BlockExecEnv::new(
             &self.spec,
@@ -3341,7 +3358,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         } else {
             TxCpuBillingMode::SpeculativeSigned {
                 tx_start,
-                max_time_us: tx_budget_us,
+                max_time_us: objective_budget_us,
+                greylist_cpu_cap_us,
             }
         };
 
@@ -5990,19 +6008,49 @@ fn classify_deadline_err(
     block_num: u32,
     reason: String,
 ) -> TxExecError {
-    let err = ChainError::ValidationFailed { block_num, reason };
     if let TxCpuBillingMode::Producing {
         tx_start,
         tx_self_cap_us,
+        greylist_cpu_cap_us,
         ..
     } = billing_mode
     {
         let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
-        if elapsed_us < *tx_self_cap_us {
-            return TxExecError::TransientBudget(err);
+        if elapsed_us >= *tx_self_cap_us {
+            return TxExecError::Permanent(ChainError::ValidationFailed { block_num, reason });
+        }
+        if let Some(gl_cap) = *greylist_cpu_cap_us
+            && elapsed_us >= gl_cap
+        {
+            return TxExecError::Permanent(ChainError::GreylistCpuUsageExceeded {
+                block_num,
+                reason: format!(
+                    "{reason} (elapsed {elapsed_us}us >= greylist CPU limit {gl_cap}us)"
+                ),
+            });
+        }
+        return TxExecError::TransientBudget(ChainError::ValidationFailed { block_num, reason });
+    }
+    if let TxCpuBillingMode::SpeculativeSigned {
+        tx_start,
+        max_time_us,
+        greylist_cpu_cap_us,
+    } = billing_mode
+    {
+        let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
+        if elapsed_us < *max_time_us
+            && let Some(gl_cap) = *greylist_cpu_cap_us
+            && elapsed_us >= gl_cap
+        {
+            return TxExecError::Permanent(ChainError::GreylistCpuUsageExceeded {
+                block_num,
+                reason: format!(
+                    "{reason} (elapsed {elapsed_us}us >= greylist CPU limit {gl_cap}us)"
+                ),
+            });
         }
     }
-    TxExecError::Permanent(err)
+    TxExecError::Permanent(ChainError::ValidationFailed { block_num, reason })
 }
 
 /// Typed transaction execution failure distinguishing deterministic consensus rejections,
@@ -6096,7 +6144,7 @@ impl TransactionNetUsage {
                     account_limit = account_limit.min(available);
                 }
                 if let Some(gl) = active_greylist
-                    && gl.contains(auth.actor)
+                    && let Some(gl_mult) = gl.effective_multiplier_for(auth.actor)
                     && let Some(gl_available) =
                         compute_account_net_limit_with_row_and_greylist_limit(
                             state,
@@ -6104,7 +6152,7 @@ impl TransactionNetUsage {
                             limits,
                             env.pending_slot.as_u32(),
                             env.block_num,
-                            gl.limit,
+                            gl_mult,
                         )?
                 {
                     greylist_account_limit = Some(
@@ -6191,37 +6239,44 @@ enum TxCpuBillingMode<'a> {
     ImplicitOnblock,
     /// Speculative signed admission (`push_transaction`): bill measured CPU (`>= min_cpu_us`) and
     /// validate objective & per-account CPU/NET limits against head state (PRR-012).
-    SpeculativeSigned { tx_start: Instant, max_time_us: u64 },
+    SpeculativeSigned {
+        tx_start: Instant,
+        max_time_us: u64,
+        greylist_cpu_cap_us: Option<u64>,
+    },
     /// Speculative read-only execution: zero CPU/NET billing, bounded by shared `TxDeadline` (PRR-012).
     ReadOnly,
     /// Block production: bill measured CPU (`>= min_cpu_us`), enforcing the transaction's own
-    /// subjective/objective cap (permanent failure) separately from remaining block CPU /
-    /// production deadline (transient deferral, PRR-039).
+    /// subjective/objective cap and greylist cap (permanent failure) separately from remaining
+    /// block CPU / production deadline (transient deferral, PRR-039).
     Producing {
         tx_start: Instant,
         min_cpu_us: u32,
         tx_self_cap_us: u64,
+        greylist_cpu_cap_us: Option<u64>,
         remaining_block_cpu_us: u64,
         production_deadline: Option<Instant>,
     },
 }
 
-/// Checks top-level transaction actors, contracts, and actions against local-policy
-/// [`TransactionFilterLists`] (called ONLY on speculative signed & locally-produced transactions).
+/// Checks top-level transaction actors and actions against local-policy [`TransactionFilterLists`]
+/// (called ONLY on speculative signed & locally-produced transactions).
+///
+/// Matches Spring `apply_context.cpp:86-104`: `check_contract_list` is intentionally NOT called
+/// unconditionally here because Spring only checks contract lists when a native handler exists or
+/// the receiver account has deployed contract code (`code_hash != 0`).
 fn check_transaction_top_level_filters(
     filters: &TransactionFilterLists,
     trx: &Transaction,
     block_num: u32,
 ) -> Result<(), ChainError> {
     for cfa in &trx.context_free_actions {
-        filters.check_contract_list(cfa.account, block_num)?;
         filters.check_action_list(cfa.account, cfa.name, block_num)?;
     }
     for act in &trx.actions {
         for auth in &act.authorization {
             filters.check_actor_list(auth.actor, block_num)?;
         }
-        filters.check_contract_list(act.account, block_num)?;
         filters.check_action_list(act.account, act.name, block_num)?;
     }
     Ok(())
@@ -6260,14 +6315,14 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
             min_avail = min_avail.min(avail);
         }
         if let Some(gl) = active_greylist
-            && gl.contains(acct)
+            && let Some(gl_mult) = gl.effective_multiplier_for(acct)
             && let Some(gl_avail) = compute_account_cpu_limit_with_row_and_greylist_limit(
                 state,
                 acct,
                 row,
                 pending_slot,
                 block_num,
-                gl.limit,
+                gl_mult,
             )?
         {
             min_greylist_avail =
@@ -6556,13 +6611,6 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         )?;
         &sync_recovered_keys
     };
-    if let Some(filters) = env.filter_lists.filter(|fl| !fl.key_blacklist.is_empty()) {
-        for key in recovered_keys {
-            filters
-                .check_key_list(key, env.block_num)
-                .map_err(TxExecError::Permanent)?;
-        }
-    }
     let auth_cfg = AuthCheckConfig {
         max_authority_depth: cfg.max_authority_depth,
         max_transaction_delay_sec: cfg.max_transaction_delay,
@@ -6690,6 +6738,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             tx_start,
             min_cpu_us: cfg.min_transaction_cpu_usage,
             tx_self_cap_us,
+            greylist_cpu_cap_us: greylist_cpu_limit,
             remaining_block_cpu_us,
             production_deadline,
         },
@@ -7147,6 +7196,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
         TxCpuBillingMode::SpeculativeSigned {
             tx_start,
             max_time_us,
+            greylist_cpu_cap_us,
         } => {
             let cfg = env.chain_config(state)?;
             let elapsed_us = tx_deadline.billed_elapsed_us(tx_start);
@@ -7158,6 +7208,18 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                         "speculative transaction {trx_id} exceeded max transaction time ({billed_us}us > {max_time_us}us)"
                     ),
                 }));
+            }
+            if let Some(gl_cap) = greylist_cpu_cap_us
+                && billed_us > gl_cap
+            {
+                return Err(TxExecError::Permanent(
+                    ChainError::GreylistCpuUsageExceeded {
+                        block_num: env.block_num,
+                        reason: format!(
+                            "speculative transaction {trx_id} exceeded greylist CPU limit ({billed_us}us > {gl_cap}us)"
+                        ),
+                    },
+                ));
             }
             let billed_u32 =
                 u32::try_from(billed_us).map_err(|_| ChainError::ValidationFailed {
@@ -7187,6 +7249,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             tx_start,
             min_cpu_us,
             tx_self_cap_us,
+            greylist_cpu_cap_us,
             remaining_block_cpu_us,
             production_deadline,
         } => {
@@ -7199,6 +7262,18 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
                         "transaction {trx_id} exceeded per-transaction CPU limit ({billed_us}us > {tx_self_cap_us}us)"
                     ),
                 }));
+            }
+            if let Some(gl_cap) = greylist_cpu_cap_us
+                && billed_us > gl_cap
+            {
+                return Err(TxExecError::Permanent(
+                    ChainError::GreylistCpuUsageExceeded {
+                        block_num: env.block_num,
+                        reason: format!(
+                            "transaction {trx_id} exceeded greylist CPU limit ({billed_us}us > {gl_cap}us)"
+                        ),
+                    },
+                ));
             }
             if billed_us > remaining_block_cpu_us {
                 return Err(TxExecError::TransientBudget(ChainError::ValidationFailed {
@@ -7630,18 +7705,18 @@ fn execute_action_tree<B: FinalizedBackend>(
             ));
         }
 
-        // Spring `apply_context::exec_one`: enforce local-policy filter lists on speculative
-        // signed & locally-produced actions (including inline actions and notifications),
-        // NEVER on peer-received blocks, replay, implicit `eosio::onblock`, or read-only txs.
-        if let Some(filters) = env.active_filter_lists(billing_mode) {
+        // Spring `apply_context::exec_one`: enforce local-policy actor & action filter lists on
+        // speculative signed & locally-produced actions (including inline actions and
+        // notifications), NEVER on peer-received blocks, replay, implicit `eosio::onblock`, or
+        // read-only txs. Contract list checks run ONLY when a native handler exists or the
+        // receiver has deployed WASM code (`apply_context.cpp:86-104`).
+        let active_filters = env.active_filter_lists(billing_mode);
+        if let Some(filters) = active_filters {
             if idx == 1 {
                 filters
                     .check_actors_list(act.authorization.iter().map(|a| a.actor), env.block_num)
                     .map_err(TxExecError::Permanent)?;
             }
-            filters
-                .check_contract_list(cur_receiver, env.block_num)
-                .map_err(TxExecError::Permanent)?;
             filters
                 .check_action_list(act.account, act.name, env.block_num)
                 .map_err(TxExecError::Permanent)?;
@@ -7666,6 +7741,12 @@ fn execute_action_tree<B: FinalizedBackend>(
         //    validation metadata ONLY for `<system>::setcode` (never on regular token/AMM actions!).
         let system_account = env.system_accounts.system_account;
         let is_native_eosio = cur_receiver == system_account && act.account == system_account;
+        let has_native_handler = has_native_action_handler(env.system_accounts, cur_receiver, act);
+        if has_native_handler && let Some(filters) = active_filters {
+            filters
+                .check_contract_list(cur_receiver, env.block_num)
+                .map_err(TxExecError::Permanent)?;
+        }
         let mut skip_wasm = false;
         let receiver_meta_post_native = if is_native_eosio {
             if read_only && is_read_only_disallowed_native_action(act.name) {
@@ -7743,6 +7824,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                         env.system_accounts,
                         cur_receiver,
                         act,
+                        active_filters,
                     )
                 })?
             } else {
@@ -7760,6 +7842,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     env.system_accounts,
                     cur_receiver,
                     act,
+                    active_filters,
                 )?
             };
             skip_wasm = native_out.skip_wasm;
@@ -7794,6 +7877,11 @@ fn execute_action_tree<B: FinalizedBackend>(
         //    `whitelisted_intrinsics`, resolving both the LRU slot and `needs_savepoint` in a
         //    single lookup so cache hits allocate ZERO WASM bytes and ZERO intrinsic `String`s!
         if !skip_wasm && receiver_meta_post_native.code_hash != [0u8; 32] {
+            if !has_native_handler && let Some(filters) = active_filters {
+                filters
+                    .check_contract_list(cur_receiver, env.block_num)
+                    .map_err(TxExecError::Permanent)?;
+            }
             executed_wasm = true;
             let code_hash = Checksum256::from_bytes(receiver_meta_post_native.code_hash);
             let (cfg, wasm_cfg) = env.global_props(state)?;
@@ -8398,12 +8486,22 @@ mod tests {
             tx_start: start,
             min_cpu_us: 100,
             tx_self_cap_us,
+            greylist_cpu_cap_us: None,
+            remaining_block_cpu_us: 1_000_000,
+            production_deadline: None,
+        };
+        let producing_greylisted = TxCpuBillingMode::Producing {
+            tx_start: start,
+            min_cpu_us: 100,
+            tx_self_cap_us: 1_000_000,
+            greylist_cpu_cap_us: Some(0),
             remaining_block_cpu_us: 1_000_000,
             production_deadline: None,
         };
         let speculative = TxCpuBillingMode::SpeculativeSigned {
             tx_start: start,
             max_time_us: 1_000_000,
+            greylist_cpu_cap_us: None,
         };
         let stopped = || [PrepareMissError::Busy, PrepareMissError::WaitLimit];
         let texts = ["compiler busy: alice is not compiled", "was being compiled"];
@@ -8415,6 +8513,20 @@ mod tests {
                 }
                 _ => panic!("block production must defer the transaction"),
             }
+        }
+        // Greylist CPU cap expiry during block production MUST classify as Permanent
+        // GreylistCpuUsageExceeded (3080008), NEVER TransientBudget (prevents mempool retry loop).
+        match classify_deadline_err(
+            &producing_greylisted,
+            &deadline,
+            7,
+            "greylisted tx deadline exceeded".into(),
+        ) {
+            TxExecError::Permanent(ChainError::GreylistCpuUsageExceeded { .. }) => {}
+            other => panic!(
+                "expected Permanent(GreylistCpuUsageExceeded), got {}",
+                other.into_chain_error()
+            ),
         }
         for stopped in stopped() {
             assert!(matches!(

@@ -87,12 +87,6 @@ impl fmt::Display for FilterListViolation {
 /// Configuration or live-update validation error for filter lists or resource greylist.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FilterListError {
-    /// Both `actor_whitelist` and `actor_blacklist` are simultaneously non-empty.
-    #[error("actor_whitelist and actor_blacklist cannot both be non-empty")]
-    ConflictingActorLists,
-    /// Both `contract_whitelist` and `contract_blacklist` are simultaneously non-empty.
-    #[error("contract_whitelist and contract_blacklist cannot both be non-empty")]
-    ConflictingContractLists,
     /// Invalid Antelope account/action name.
     #[error("invalid Antelope name '{value}' in {field}: {detail}")]
     InvalidName {
@@ -171,6 +165,20 @@ pub struct WhitelistBlacklistUpdate {
     pub key_blacklist: Option<BTreeSet<WirePublicKey>>,
 }
 
+impl WhitelistBlacklistUpdate {
+    /// Returns `true` when no list field was provided in this update.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.actor_whitelist.is_none()
+            && self.actor_blacklist.is_none()
+            && self.contract_whitelist.is_none()
+            && self.contract_blacklist.is_none()
+            && self.action_blacklist.is_none()
+            && self.key_blacklist.is_none()
+    }
+}
+
 impl TransactionFilterLists {
     /// Returns `true` when all six filter lists are empty (zero-overhead fast path).
     #[inline]
@@ -184,16 +192,12 @@ impl TransactionFilterLists {
             && self.key_blacklist.is_empty()
     }
 
-    /// Validates Spring's mutual-exclusion invariants:
-    /// - `actor_whitelist` and `actor_blacklist` cannot both be non-empty.
-    /// - `contract_whitelist` and `contract_blacklist` cannot both be non-empty.
+    /// Validates filter list invariants.
+    ///
+    /// Matches Spring `controller.cpp`: both `*_whitelist` and `*_blacklist` may be non-empty
+    /// simultaneously; when a whitelist is non-empty it takes precedence over the corresponding
+    /// blacklist.
     pub fn validate(&self) -> Result<(), FilterListError> {
-        if !self.actor_whitelist.is_empty() && !self.actor_blacklist.is_empty() {
-            return Err(FilterListError::ConflictingActorLists);
-        }
-        if !self.contract_whitelist.is_empty() && !self.contract_blacklist.is_empty() {
-            return Err(FilterListError::ConflictingContractLists);
-        }
         Ok(())
     }
 
@@ -321,14 +325,16 @@ impl TransactionFilterLists {
 
 /// Spring-compatible local-policy resource greylist and `greylist_limit` (`1..=1000`).
 ///
-/// When `limit < 1000` and a billed account is present in `accounts`, its effective virtual block
-/// CPU/NET limit during speculative admission and local block production is capped at
-/// `min(virtual_limit, max_block_limit * limit)` (Spring `resource_limits.cpp`).
+/// Mirrors Spring `transaction_context.cpp:688-692` and `resource_limits.cpp`:
+/// - Any billed account **in `accounts`** (`resource_greylist`) is capped at multiplier `1`
+///   (strict non-elastic base capacity), **even when `limit == 1000`**.
+/// - Every **other** billed account is capped at `limit` whenever `limit < 1000`, and uncapped
+///   (full elastic capacity) when `limit == 1000`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceGreylist {
-    /// Accounts subject to greylist virtual-limit capping.
+    /// Accounts forced to greylist multiplier `1` (strict base capacity, no elastic burst).
     pub accounts: BTreeSet<Name>,
-    /// Elastic resource multiplier cap for greylisted accounts (`1..=1000`, default `1000`).
+    /// Elastic resource multiplier cap for **non-greylisted** accounts (`1..=1000`, default `1000`).
     pub limit: u32,
 }
 
@@ -353,12 +359,13 @@ impl ResourceGreylist {
         validate_greylist_limit(self.limit)
     }
 
-    /// Returns `true` when greylist throttling can actually cap at least one account
-    /// (`limit < 1000 && !accounts.is_empty()`).
+    /// Returns `true` when greylist throttling can cap at least one account:
+    /// either `accounts` is non-empty (listed accounts capped at `1`) or `limit < 1000`
+    /// (non-listed accounts capped at `limit`).
     #[inline]
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.limit < MAX_GREYLIST_LIMIT && !self.accounts.is_empty()
+        !self.accounts.is_empty() || self.limit < MAX_GREYLIST_LIMIT
     }
 
     /// Returns `true` if `account` is in the greylist set.
@@ -368,14 +375,19 @@ impl ResourceGreylist {
         self.accounts.contains(&account)
     }
 
-    /// Returns the effective greylist multiplier (`self.limit` when greylisted, `1000` otherwise).
+    /// Returns the Spring greylist multiplier cap for `account`:
+    /// - `Some(1)` if `account` is in `self.accounts` (`resource_greylist`), even at default `limit == 1000`.
+    /// - `Some(self.limit)` if `account` is NOT in `self.accounts` and `self.limit < 1000`.
+    /// - `None` if `account` is NOT in `self.accounts` and `self.limit == 1000` (uncapped).
     #[inline]
     #[must_use]
-    pub fn effective_limit_for(&self, account: Name) -> u32 {
+    pub fn effective_multiplier_for(&self, account: Name) -> Option<u32> {
         if self.accounts.contains(&account) {
-            self.limit
+            Some(MIN_GREYLIST_LIMIT)
+        } else if self.limit < MAX_GREYLIST_LIMIT {
+            Some(self.limit)
         } else {
-            MAX_GREYLIST_LIMIT
+            None
         }
     }
 
@@ -479,60 +491,88 @@ mod tests {
     use antelope_primitives::WireWebAuthnPublicKey;
 
     #[test]
-    fn conflict_validation_rejects_simultaneous_whitelist_and_blacklist() {
-        let mut lists = TransactionFilterLists::default();
-        lists
-            .actor_whitelist
-            .insert(Name::from_str("alice").unwrap());
-        lists.actor_blacklist.insert(Name::from_str("bob").unwrap());
-        assert_eq!(
-            lists.validate(),
-            Err(FilterListError::ConflictingActorLists)
-        );
+    fn simultaneous_whitelist_and_blacklist_allowed_with_whitelist_precedence() {
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let carol = Name::from_str("carol").unwrap();
 
         let mut lists = TransactionFilterLists::default();
-        lists
-            .contract_whitelist
-            .insert(Name::from_str("eosio.token").unwrap());
-        lists
-            .contract_blacklist
-            .insert(Name::from_str("badcontract").unwrap());
-        assert_eq!(
-            lists.validate(),
-            Err(FilterListError::ConflictingContractLists)
-        );
+        lists.actor_whitelist.insert(alice);
+        lists.actor_blacklist.insert(alice);
+        lists.actor_blacklist.insert(bob);
+        assert!(lists.validate().is_ok());
+        // Whitelist takes precedence over blacklist (Spring controller.cpp):
+        // alice is allowed even though also in actor_blacklist; carol & bob are denied by whitelist.
+        assert!(lists.check_actor_list(alice, 1).is_ok());
+        assert!(matches!(
+            lists.check_actor_list(bob, 1),
+            Err(ChainError::FilterListRejected {
+                kind: FilterListViolation::ActorWhitelist,
+                ..
+            })
+        ));
+        assert!(matches!(
+            lists.check_actor_list(carol, 1),
+            Err(ChainError::FilterListRejected {
+                kind: FilterListViolation::ActorWhitelist,
+                ..
+            })
+        ));
+
+        let token = Name::from_str("eosio.token").unwrap();
+        let bad = Name::from_str("badcontract").unwrap();
+        lists.contract_whitelist.insert(token);
+        lists.contract_blacklist.insert(token);
+        lists.contract_blacklist.insert(bad);
+        assert!(lists.validate().is_ok());
+        assert!(lists.check_contract_list(token, 1).is_ok());
+        assert!(matches!(
+            lists.check_contract_list(bad, 1),
+            Err(ChainError::FilterListRejected {
+                kind: FilterListViolation::ContractWhitelist,
+                ..
+            })
+        ));
     }
 
     #[test]
-    fn atomic_partial_update_preserves_previous_state_on_conflict() {
+    fn partial_update_preserves_omitted_lists_and_replaces_provided_ones() {
         let alice = Name::from_str("alice").unwrap();
         let bob = Name::from_str("bob").unwrap();
         let mut lists = TransactionFilterLists::default();
         lists.actor_whitelist.insert(alice);
 
-        let err = lists
+        assert!(WhitelistBlacklistUpdate::default().is_empty());
+
+        // Setting actor_blacklist while actor_whitelist is non-empty succeeds (Spring semantics).
+        lists
             .apply_update(WhitelistBlacklistUpdate {
                 actor_blacklist: Some(BTreeSet::from([bob])),
                 contract_blacklist: Some(BTreeSet::from([bob])),
                 ..Default::default()
             })
-            .unwrap_err();
-        assert_eq!(err, FilterListError::ConflictingActorLists);
-        // Neither actor_blacklist nor contract_blacklist was mutated.
+            .unwrap();
         assert_eq!(lists.actor_whitelist, BTreeSet::from([alice]));
-        assert!(lists.actor_blacklist.is_empty());
-        assert!(lists.contract_blacklist.is_empty());
+        assert_eq!(lists.actor_blacklist, BTreeSet::from([bob]));
+        assert_eq!(lists.contract_blacklist, BTreeSet::from([bob]));
 
-        // Clearing actor_whitelist while setting actor_blacklist in the same update succeeds atomically.
+        // Clearing actor_whitelist activates actor_blacklist for bob while leaving contract_blacklist intact.
         lists
             .apply_update(WhitelistBlacklistUpdate {
                 actor_whitelist: Some(BTreeSet::new()),
-                actor_blacklist: Some(BTreeSet::from([bob])),
                 ..Default::default()
             })
             .unwrap();
         assert!(lists.actor_whitelist.is_empty());
-        assert_eq!(lists.actor_blacklist, BTreeSet::from([bob]));
+        assert!(lists.check_actor_list(alice, 1).is_ok());
+        assert!(matches!(
+            lists.check_actor_list(bob, 1),
+            Err(ChainError::FilterListRejected {
+                kind: FilterListViolation::ActorBlacklist,
+                ..
+            })
+        ));
+        assert_eq!(lists.contract_blacklist, BTreeSet::from([bob]));
     }
 
     #[test]
@@ -622,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn greylist_limit_bounds_and_account_ops() {
+    fn greylist_limit_bounds_and_spring_multiplier_semantics() {
         assert!(validate_greylist_limit(0).is_err());
         assert!(validate_greylist_limit(1).is_ok());
         assert!(validate_greylist_limit(1000).is_ok());
@@ -632,18 +672,31 @@ mod tests {
         let bob = Name::from_str("bob").unwrap();
         let mut gl = ResourceGreylist::default();
         assert!(!gl.is_active());
-        gl.add_accounts([alice]);
-        // At default limit=1000, greylist is still inactive.
-        assert!(!gl.is_active());
-        assert_eq!(gl.effective_limit_for(alice), 1_000);
+        assert_eq!(gl.effective_multiplier_for(alice), None);
+        assert_eq!(gl.effective_multiplier_for(bob), None);
 
+        // Listed account gets multiplier 1 EVEN at default greylist_limit=1000; non-listed is uncapped.
+        gl.add_accounts([alice]);
+        assert!(gl.is_active());
+        assert_eq!(gl.effective_multiplier_for(alice), Some(1));
+        assert_eq!(gl.effective_multiplier_for(bob), None);
+
+        // Lowering greylist_limit caps non-listed accounts to `limit`, while listed accounts stay at `1`.
         gl.set_limit(5).unwrap();
         assert!(gl.is_active());
-        assert_eq!(gl.effective_limit_for(alice), 5);
-        assert_eq!(gl.effective_limit_for(bob), 1_000);
+        assert_eq!(gl.effective_multiplier_for(alice), Some(1));
+        assert_eq!(gl.effective_multiplier_for(bob), Some(5));
 
+        // Removing alice leaves greylist active because limit < 1000 caps everyone else at 5.
         gl.remove_accounts([alice]);
+        assert!(gl.is_active());
+        assert_eq!(gl.effective_multiplier_for(alice), Some(5));
+        assert_eq!(gl.effective_multiplier_for(bob), Some(5));
+
+        // Restoring limit=1000 with empty accounts deactivates greylist.
+        gl.set_limit(1_000).unwrap();
         assert!(!gl.is_active());
-        assert_eq!(gl.effective_limit_for(alice), 1_000);
+        assert_eq!(gl.effective_multiplier_for(alice), None);
+        assert_eq!(gl.effective_multiplier_for(bob), None);
     }
 }

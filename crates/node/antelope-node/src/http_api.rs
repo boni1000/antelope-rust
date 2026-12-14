@@ -273,12 +273,19 @@ impl HttpApiConfig {
                 "producer_api_token must not be empty or contain whitespace".into(),
             ));
         }
-        if self.enable_producer_api
+        if (self.enable_producer_api || self.enable_admin_snapshot_api)
             && !self.listen_addr.ip().to_canonical().is_loopback()
             && !self.allow_remote_producer_api
         {
+            let flag_name = if self.enable_producer_api && self.enable_admin_snapshot_api {
+                "enable_producer_api = true / enable_admin_snapshot_api = true"
+            } else if self.enable_producer_api {
+                "enable_producer_api = true"
+            } else {
+                "enable_admin_snapshot_api = true"
+            };
             return Err(HttpApiError::InvalidConfig(format!(
-                "refusing to bind HTTP API on non-loopback {} with enable_producer_api = true: \
+                "refusing to bind HTTP API on non-loopback {} with {flag_name}: \
                  bind [http].listen to loopback or set [http].allow_remote_producer_api = true \
                  (--allow-remote-producer-api); configure [http].producer_api_token \
                  (or ANTELOPE_PRODUCER_API_TOKEN) for defense-in-depth behind reverse proxies",
@@ -5642,6 +5649,17 @@ fn handle_set_whitelist_blacklist(
         serde_json::from_slice(body)
             .map_err(|e| ApiError::BadRequest(format!("invalid whitelist/blacklist JSON: {e}")))?
     };
+    if req.actor_whitelist.is_none()
+        && req.actor_blacklist.is_none()
+        && req.contract_whitelist.is_none()
+        && req.contract_blacklist.is_none()
+        && req.action_blacklist.is_none()
+        && req.key_blacklist.is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "set_whitelist_blacklist requires at least one list field".into(),
+        ));
+    }
 
     let actor_whitelist = match req.actor_whitelist {
         Some(ref v) => Some(parse_name_set_for_api("actor_whitelist", v)?),
@@ -10617,6 +10635,19 @@ mod prr012_prr045_request_context_tests {
         );
         bad_bind.allow_remote_producer_api = true;
         assert!(bad_bind.validate().is_ok());
+
+        // 3b. HttpApiConfig::validate also rejects non-loopback bind with enable_admin_snapshot_api = true.
+        let mut bad_snap_bind = HttpApiConfig::new("0.0.0.0:8888".parse().unwrap());
+        bad_snap_bind.enable_admin_snapshot_api = true;
+        let snap_err = bad_snap_bind.validate().unwrap_err().to_string();
+        assert!(
+            snap_err.contains("[http].allow_remote_producer_api = true")
+                && snap_err.contains("--allow-remote-producer-api")
+                && snap_err.contains("producer_api_token"),
+            "unexpected admin snapshot validate error: {snap_err}"
+        );
+        bad_snap_bind.allow_remote_producer_api = true;
+        assert!(bad_snap_bind.validate().is_ok());
     }
 
     #[test]
@@ -10675,15 +10706,32 @@ mod prr012_prr045_request_context_tests {
         );
         assert_eq!(got["key_blacklist"], json!([eos_key]));
 
-        // Atomic conflict rollback: trying to set actor_blacklist while actor_whitelist is non-empty
-        // AND also changing contract_blacklist MUST fail with 400 and leave ALL lists unchanged!
+        // Empty `{}` or empty body MUST be rejected with 400 (Spring parity).
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_whitelist_blacklist",
+            &json!({}),
+        );
+        assert_eq!(st, 400);
+        let (st, _) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/producer/set_whitelist_blacklist",
+            b"",
+        );
+        assert_eq!(st, 400);
+
+        // Atomic validation rollback: an invalid public key in the same request as another valid
+        // list change MUST fail and leave ALL lists unchanged!
         let (st, _) = post_any(
             &cfg,
             &svc,
             "/v1/producer/set_whitelist_blacklist",
             &json!({
-                "actor_blacklist": ["bob"],
                 "contract_blacklist": [],
+                "key_blacklist": ["NOT_A_VALID_KEY"],
             }),
         );
         assert_eq!(st, 400);
@@ -10696,6 +10744,36 @@ mod prr012_prr045_request_context_tests {
         );
         let after_fail: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(after_fail, got);
+
+        // Spring allows setting both actor_whitelist and actor_blacklist simultaneously (whitelist wins).
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_whitelist_blacklist",
+            &json!({
+                "actor_blacklist": ["bob"],
+            }),
+        );
+        assert_eq!(st, 201);
+        let (_, bytes) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/producer/get_whitelist_blacklist",
+            b"",
+        );
+        let both_lists: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(both_lists["actor_whitelist"], json!(["alice"]));
+        assert_eq!(both_lists["actor_blacklist"], json!(["bob"]));
+
+        // Clear actor_blacklist back so subsequent assertions see clean state.
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_whitelist_blacklist",
+            &json!({ "actor_blacklist": [] }),
+        );
+        assert_eq!(st, 201);
 
         // Partial update omitting actor_whitelist leaves actor_whitelist intact while updating action_blacklist.
         let (st, _) = post_any(

@@ -29,6 +29,7 @@ use crate::authority::{
 };
 use crate::controller::ChainError;
 use crate::features::FeatureSet;
+use crate::filter_lists::TransactionFilterLists;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, chain_newaccount_ram_delta,
     chain_permission_billable_size, get_chain_permission, is_account_privileged,
@@ -197,13 +198,39 @@ fn validate_authority_precondition<B: FinalizedBackend>(
     Ok(())
 }
 
+/// Returns `true` iff `(receiver, act.account, act.name)` has a native system contract handler
+/// (matching Spring `apply_context::exec_one` `find_apply_handler`).
+#[inline]
+#[must_use]
+pub(crate) fn has_native_action_handler(sys: SystemAccounts, receiver: Name, act: &Action) -> bool {
+    if receiver != sys.system_account || act.account != sys.system_account {
+        return false;
+    }
+    let action_name = act.name;
+    action_name == well_known_name("newaccount")
+        || action_name == well_known_name("setcode")
+        || action_name == well_known_name("setabi")
+        || action_name == well_known_name("updateauth")
+        || action_name == well_known_name("deleteauth")
+        || action_name == well_known_name("linkauth")
+        || action_name == well_known_name("unlinkauth")
+        || action_name == well_known_name("canceldelay")
+}
+
 /// Dispatches native `eosio` system contract actions (`eosio_contract.cpp`).
 pub fn dispatch_native_action<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, None, SystemAccounts::eosio_default(), receiver, act)
+    dispatch_native_action_inner(
+        ctx,
+        None,
+        SystemAccounts::eosio_default(),
+        receiver,
+        act,
+        None,
+    )
 }
 
 /// Dispatches native `eosio` system contract actions while strictly enforcing
@@ -220,19 +247,42 @@ pub fn dispatch_native_action_for_spec<B: FinalizedBackend>(
             reason: format!("invalid chain spec identity: {e}"),
         }
     })?;
-    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act)
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act, None)
 }
 
 /// Hot-path variant of [`dispatch_native_action_for_spec`] reusing a pre-resolved
 /// [`SystemAccounts`] without per-action string formatting or name parsing.
+///
+/// `filter_lists` MUST be `Some(...)` ONLY for speculative signed transactions and local block
+/// production (NEVER during peer block validation, fork switches, or replay).
 pub(crate) fn dispatch_native_action_for_spec_and_system<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: &ChainSpec,
     sys: SystemAccounts,
     receiver: Name,
     act: &Action,
+    filter_lists: Option<&TransactionFilterLists>,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act)
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act, filter_lists)
+}
+
+/// Enforces Spring `eosio_contract.cpp:56-60` `check_key_list` on public keys written into
+/// authorities by `eosio::newaccount` / `eosio::updateauth` (local policy only).
+fn check_authority_key_blacklist(
+    filter_lists: Option<&TransactionFilterLists>,
+    auth: &Authority,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let Some(filters) = filter_lists else {
+        return Ok(());
+    };
+    if filters.key_blacklist.is_empty() {
+        return Ok(());
+    }
+    for kw in &auth.keys {
+        filters.check_key_list(&kw.key, block_num)?;
+    }
+    Ok(())
 }
 
 fn validate_authority_keys_policy(
@@ -342,6 +392,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
     sys: SystemAccounts,
     receiver: Name,
     act: &Action,
+    filter_lists: Option<&TransactionFilterLists>,
 ) -> Result<NativeDispatchOutcome, ChainError> {
     if receiver != sys.system_account || act.account != sys.system_account {
         return Ok(NativeDispatchOutcome::default());
@@ -349,7 +400,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
 
     let action_name = act.name;
     if action_name == well_known_name("newaccount") {
-        let deltas = apply_newaccount(ctx, spec, sys, act)?;
+        let deltas = apply_newaccount(ctx, spec, sys, act, filter_lists)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -371,7 +422,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
             ram_deltas: deltas,
         })
     } else if action_name == well_known_name("updateauth") {
-        let deltas = apply_updateauth(ctx, spec, sys, act)?;
+        let deltas = apply_updateauth(ctx, spec, sys, act, filter_lists)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -415,6 +466,7 @@ fn apply_newaccount<B: FinalizedBackend>(
     spec: Option<&ChainSpec>,
     sys: SystemAccounts,
     act: &Action,
+    filter_lists: Option<&TransactionFilterLists>,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
     let creator =
@@ -430,6 +482,8 @@ fn apply_newaccount<B: FinalizedBackend>(
     validate_authority(&active, ctx.block_num)?;
     validate_authority_keys_policy(&owner, spec, ctx.features, ctx.block_num)?;
     validate_authority_keys_policy(&active, spec, ctx.features, ctx.block_num)?;
+    check_authority_key_blacklist(filter_lists, &owner, ctx.block_num)?;
+    check_authority_key_blacklist(filter_lists, &active, ctx.block_num)?;
 
     let name_str = name.to_string();
     if name.is_empty() || name_str.len() > 12 {
@@ -671,6 +725,7 @@ fn apply_updateauth<B: FinalizedBackend>(
     spec: Option<&ChainSpec>,
     sys: SystemAccounts,
     act: &Action,
+    filter_lists: Option<&TransactionFilterLists>,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account =
@@ -697,6 +752,7 @@ fn apply_updateauth<B: FinalizedBackend>(
     }
     validate_authority(&auth, ctx.block_num)?;
     validate_authority_keys_policy(&auth, spec, ctx.features, ctx.block_num)?;
+    check_authority_key_blacklist(filter_lists, &auth, ctx.block_num)?;
 
     let owner = well_known_name("owner");
     let active = well_known_name("active");

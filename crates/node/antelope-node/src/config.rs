@@ -2441,6 +2441,10 @@ pub fn resolve_run_options(
         "[chain] abi_serializer_max_time_ms must be >= 1 (got {abi_serializer_max_time_ms})"
     );
     let http_listen = cli.http_listen.or(cfg.http.listen);
+    let enable_admin_snapshot_api = cli
+        .enable_admin_snapshot_api
+        .or(cfg.http.enable_admin_snapshot_api)
+        .unwrap_or(false);
     let enable_producer_api = cli
         .enable_producer_api
         .or(cfg.http.enable_producer_api)
@@ -2455,13 +2459,20 @@ pub fn resolve_run_options(
     {
         bail!("[http] producer_api_token must not be empty or contain whitespace");
     }
-    if enable_producer_api
+    if (enable_producer_api || enable_admin_snapshot_api)
         && let Some(addr) = http_listen
         && !addr.ip().to_canonical().is_loopback()
         && !allow_remote_producer_api
     {
+        let flag_name = if enable_producer_api && enable_admin_snapshot_api {
+            "enable_producer_api = true / enable_admin_snapshot_api = true"
+        } else if enable_producer_api {
+            "enable_producer_api = true"
+        } else {
+            "enable_admin_snapshot_api = true"
+        };
         bail!(
-            "refusing to start with enable_producer_api = true on non-loopback http_listen {addr}: \
+            "refusing to start with {flag_name} on non-loopback http_listen {addr}: \
              bind [http].listen to a loopback address (127.0.0.1 / [::1]) or explicitly set \
              [http].allow_remote_producer_api = true (--allow-remote-producer-api); configure \
              [http].producer_api_token (or {PRODUCER_API_TOKEN_ENV}) for defense-in-depth behind \
@@ -2772,10 +2783,7 @@ pub fn resolve_run_options(
         snapshot_interval_blocks: cli
             .snapshot_interval_blocks
             .or(cfg.snapshots.interval_blocks),
-        enable_admin_snapshot_api: cli
-            .enable_admin_snapshot_api
-            .or(cfg.http.enable_admin_snapshot_api)
-            .unwrap_or(false),
+        enable_admin_snapshot_api,
         timeout_secs,
         max_frame_bytes,
         sync_batch_size,
@@ -6090,6 +6098,25 @@ enable_producer_api = true
             );
         }
 
+        // 1b. Non-loopback bind with enable_admin_snapshot_api = true also fails closed at startup.
+        let snap_remote_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[http]
+listen = "0.0.0.0:8888"
+enable_admin_snapshot_api = true
+"#;
+        let parsed = NodeConfigFile::from_toml_str(snap_remote_toml).unwrap();
+        let err_msg = resolve_run_options(Some(parsed), RunCliOverrides::default())
+            .expect_err("non-loopback enable_admin_snapshot_api must fail closed")
+            .to_string();
+        assert!(
+            err_msg.contains("[http].allow_remote_producer_api = true")
+                && err_msg.contains("--allow-remote-producer-api")
+                && err_msg.contains("producer_api_token"),
+            "unexpected admin snapshot startup refusal: {err_msg}"
+        );
+
         // 2. Loopback binds (127.0.0.1 and [::1]) are allowed without allow_remote_producer_api.
         for addr in ["127.0.0.1:8888", "[::1]:8888"] {
             let toml = format!(
@@ -6226,27 +6253,35 @@ greylist_limit = 50
         );
         assert_eq!(resolved.resource_greylist.limit, 50);
 
-        // Conflicting actor_whitelist + actor_blacklist rejected at startup.
-        let conflict_toml = r#"
+        // Simultaneous whitelist + blacklist is permitted (Spring controller.cpp: whitelist wins).
+        let both_lists_toml = r#"
 [chain]
 spec = "specs/vaulta.toml"
 [producer]
 actor_whitelist = ["alice"]
 actor_blacklist = ["bob"]
-"#;
-        let parsed = NodeConfigFile::from_toml_str(conflict_toml).unwrap();
-        assert!(resolve_run_options(Some(parsed), RunCliOverrides::default()).is_err());
-
-        // Conflicting contract_whitelist + contract_blacklist rejected at startup.
-        let contract_conflict_toml = r#"
-[chain]
-spec = "specs/vaulta.toml"
-[producer]
 contract_whitelist = ["good"]
 contract_blacklist = ["bad"]
 "#;
-        let parsed = NodeConfigFile::from_toml_str(contract_conflict_toml).unwrap();
-        assert!(resolve_run_options(Some(parsed), RunCliOverrides::default()).is_err());
+        let parsed = NodeConfigFile::from_toml_str(both_lists_toml).unwrap();
+        let resolved_both = resolve_run_options(Some(parsed), RunCliOverrides::default())
+            .expect("Spring permits simultaneous whitelist + blacklist with whitelist precedence");
+        assert_eq!(
+            resolved_both.filter_lists.actor_whitelist,
+            BTreeSet::from([Name::from_str("alice").unwrap()])
+        );
+        assert_eq!(
+            resolved_both.filter_lists.actor_blacklist,
+            BTreeSet::from([Name::from_str("bob").unwrap()])
+        );
+        assert_eq!(
+            resolved_both.filter_lists.contract_whitelist,
+            BTreeSet::from([Name::from_str("good").unwrap()])
+        );
+        assert_eq!(
+            resolved_both.filter_lists.contract_blacklist,
+            BTreeSet::from([Name::from_str("bad").unwrap()])
+        );
 
         // Out-of-range greylist_limit (0 or 1001) rejected at startup.
         for bad_limit in [0u32, 1001u32] {

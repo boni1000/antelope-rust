@@ -1116,12 +1116,12 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 net_limit = net_limit.min(acct_net);
 
                 if let Some(gl) = active_greylist
-                    && gl.contains(acct)
+                    && let Some(gl_mult) = gl.effective_multiplier_for(acct)
                 {
                     let gl_virtual = effective_virtual_block_limit(
                         rls.virtual_net_limit,
                         rc.net_limit_parameters.max,
-                        gl.limit,
+                        gl_mult,
                     );
                     let gl_max_user_use =
                         (window_size * gl_virtual * u128::from(net_weight as u64))
@@ -1191,12 +1191,12 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                     cpu_limit = cpu_limit.min(acct_cpu);
 
                     if let Some(gl) = active_greylist
-                        && gl.contains(acct)
+                        && let Some(gl_mult) = gl.effective_multiplier_for(acct)
                     {
                         let gl_virtual = effective_virtual_block_limit(
                             rls.virtual_cpu_limit,
                             rc.cpu_limit_parameters.max,
-                            gl.limit,
+                            gl_mult,
                         );
                         let gl_max_user_use =
                             (window_size * gl_virtual * u128::from(cpu_weight as u64))
@@ -1271,14 +1271,14 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             net_limit = net_limit.min(acct_net);
         }
         if let Some(gl) = active_greylist
-            && gl.contains(acct)
+            && let Some(gl_mult) = gl.effective_multiplier_for(acct)
             && let Some(gl_net) = compute_account_net_limit_with_row_and_greylist_limit(
                 state,
                 acct,
                 limits,
                 pending_slot,
                 block_num,
-                gl.limit,
+                gl_mult,
             )?
             && rounded_net_usage > gl_net
         {
@@ -1325,14 +1325,14 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 cpu_limit = cpu_limit.min(acct_cpu);
             }
             if let Some(gl) = active_greylist
-                && gl.contains(acct)
+                && let Some(gl_mult) = gl.effective_multiplier_for(acct)
                 && let Some(gl_cpu) = compute_account_cpu_limit_with_row_and_greylist_limit(
                     state,
                     acct,
                     limits,
                     pending_slot,
                     block_num,
-                    gl.limit,
+                    gl_mult,
                 )?
                 && billed_cpu_us > gl_cpu
             {

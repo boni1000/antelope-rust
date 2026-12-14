@@ -3,17 +3,24 @@
 //!
 //! 1. All 6 filter list types (actor whitelist/blacklist, contract whitelist/blacklist,
 //!    action blacklist, key blacklist including `EOS...` <-> `PUB_K1_...` canonicalization)
-//!    enforce Spring's exact precedence and error variants during speculative execution and
-//!    local block production.
-//! 2. Resource greylist throttling enforces Spring's `min(virtual_limit, max_block_limit *
-//!    greylist_limit)` cap for both CPU (`GreylistCpuUsageExceeded`) and NET
-//!    (`GreylistNetUsageExceeded`) at `greylist_limit < 1000`, while `greylist_limit == 1000`
-//!    or non-greylisted accounts remain unaffected.
-//! 3. **Consensus Safety Invariant:** A peer-received block containing transactions from
-//!    blacklisted actors, contracts, actions, keys, and greylisted accounts STILL validates
-//!    and commits cleanly via `apply_block_detailed` with identical `action_mroot`, while
-//!    the exact same transactions are rejected via `push_transaction_speculative` and local
-//!    `produce_block`.
+//!    enforce Spring's exact semantics during speculative execution and local block production:
+//!    - Simultaneous whitelist + blacklist is allowed, with non-empty whitelist taking precedence.
+//!    - `contract_whitelist` / `contract_blacklist` apply ONLY to native handlers and receivers
+//!      with deployed WASM code (`apply_context.cpp:86-104`), so codeless notification receivers
+//!      (`require_recipient`) are NOT rejected.
+//!    - `key_blacklist` applies to public keys written into authorities by `eosio::newaccount`
+//!      and `eosio::updateauth` (`eosio_contract.cpp:56-60`), NOT to recovered signing keys.
+//! 2. Resource greylist throttling enforces Spring's exact multiplier model
+//!    (`transaction_context.cpp:688-692`, `resource_limits.cpp`):
+//!    - Accounts in `resource_greylist` are always capped at multiplier `1` (even when
+//!      `greylist_limit == 1000`).
+//!    - Every other account is capped at `greylist_limit` whenever `greylist_limit < 1000`.
+//!    - Exceeding the cap fails permanently with `GreylistNetUsageExceeded` (`3080007`) /
+//!      `GreylistCpuUsageExceeded` (`3080008`).
+//! 3. **Consensus Safety Invariant:** Peer-received blocks, fork switches, and block-log replay
+//!    containing transactions from blacklisted actors, contracts, actions, authority keys, and
+//!    greylisted accounts STILL validate and commit cleanly with identical `action_mroot`, while
+//!    blocks produced under local policy also apply cleanly on policy-free peers.
 //! 4. **Read Isolation:** Read-only transactions (`push_transaction_speculative(..., true)`)
 //!    and `get_account_info` are unaffected by filter lists and resource greylisting.
 
@@ -22,13 +29,13 @@ use std::str::FromStr;
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, ChainError, ChainPermissionRow,
-    EOSIO_ACCOUNT, FilterListViolation, ProduceBlockRequest, ProtocolFeature, ResourceGreylist,
-    SavannaChainController, TransactionFilterLists, WhitelistBlacklistUpdate,
-    parse_filter_public_key, put_chain_permission, well_known_name,
+    EOSIO_ACCOUNT, FilterListViolation, PermissionLevelWeight, ProduceBlockRequest,
+    ProtocolFeature, ResourceGreylist, SavannaChainController, TransactionFilterLists,
+    WhitelistBlacklistUpdate, parse_filter_public_key, put_chain_permission, well_known_name,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed,
-    format_any_public_key, format_ecdsa_public_key,
+    format_any_public_key, format_ecdsa_public_key, sha256,
 };
 use antelope_finality::{FinalityCore, FinalizerAuthority, FinalizerPolicy, SavannaBootstrapState};
 use antelope_primitives::codec::{FcEncode, FcWriter};
@@ -42,8 +49,8 @@ use antelope_primitives::{
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
-    DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow, Ratio,
-    ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    CodeRow, DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow,
+    Ratio, ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
     UsageAccumulator, WasmConfig as StateWasmConfig,
 };
 use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
@@ -119,10 +126,98 @@ fn single_key_auth(pk: WirePublicKey) -> Authority {
     }
 }
 
+fn key_plus_eosio_code_auth(pk: WirePublicKey, code_account: Name) -> Authority {
+    Authority {
+        threshold: 1,
+        keys: vec![KeyWeight { key: pk, weight: 1 }],
+        accounts: vec![PermissionLevelWeight {
+            permission: PermissionLevel {
+                actor: code_account,
+                permission: well_known_name("eosio.code"),
+            },
+            weight: 1,
+        }],
+        waits: vec![],
+    }
+}
+
+fn deploy_wat(state: &mut ChainState<MemBackend>, account: Name, wat_src: &str, block_num: u32) {
+    let wasm = wat::parse_str(wat_src).expect("valid WAT");
+    let hash = *sha256(&wasm).as_bytes();
+    state
+        .put_code(&CodeRow {
+            code_hash: hash,
+            code: wasm,
+            code_ref_count: 1,
+            first_block_used: block_num,
+            vm_type: 0,
+            vm_version: 0,
+        })
+        .unwrap();
+    let mut meta = state
+        .get_account_metadata(account.as_u64())
+        .unwrap()
+        .expect("account metadata seeded");
+    meta.code_hash = hash;
+    meta.code_sequence = 1;
+    state.put_account_metadata(&meta).unwrap();
+}
+
+const NOOP_CONTRACT_WAT: &str = r#"
+(module
+  (func (export "apply") (param i64 i64 i64))
+)
+"#;
+
+fn token_notifier_wat() -> String {
+    let transfer_act = n("transfer").as_u64() as i64;
+    let notify_coded_act = n("notifycoded").as_u64() as i64;
+    let relay_act = n("relay").as_u64() as i64;
+    let alice = n("alice").as_u64() as i64;
+    let bob = n("bob").as_u64() as i64;
+    let badcontract = n("badcontract").as_u64() as i64;
+    format!(
+        r#"
+(module
+  (import "env" "require_recipient" (func $require_recipient (param i64)))
+  (import "env" "action_data_size" (func $action_data_size (result i32)))
+  (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
+  (import "env" "send_inline" (func $send_inline (param i32 i32)))
+  (memory (export "memory") 1)
+  (func (export "apply") (param $receiver i64) (param $code i64) (param $action i64)
+    (local $sz i32)
+    (if (i64.eq (local.get $action) (i64.const {transfer_act}))
+      (then
+        (call $require_recipient (i64.const {alice}))
+        (call $require_recipient (i64.const {bob}))
+        (return)
+      )
+    )
+    (if (i64.eq (local.get $action) (i64.const {notify_coded_act}))
+      (then
+        (call $require_recipient (i64.const {badcontract}))
+        (return)
+      )
+    )
+    (if (i64.eq (local.get $action) (i64.const {relay_act}))
+      (then
+        (local.set $sz (call $action_data_size))
+        (drop (call $read_action_data (i32.const 0) (local.get $sz)))
+        (call $send_inline (i32.const 0) (local.get $sz))
+        (return)
+      )
+    )
+  )
+)
+"#
+    )
+}
+
 fn seed_account(
     state: &mut ChainState<MemBackend>,
     name: Name,
     pk: &WirePublicKey,
+    delegate_code: Option<Name>,
     privileged: bool,
     net_weight: i64,
     cpu_weight: i64,
@@ -167,6 +262,10 @@ fn seed_account(
     state
         .put_permission_usage(name.as_u64(), well_known_name("owner").as_u64(), 0)
         .unwrap();
+    let active_auth = match delegate_code {
+        Some(code_acct) => key_plus_eosio_code_auth(pk.clone(), code_acct),
+        None => single_key_auth(pk.clone()),
+    };
     put_chain_permission(
         state,
         &ChainPermissionRow {
@@ -175,7 +274,7 @@ fn seed_account(
             parent: well_known_name("owner").as_u64(),
             last_updated: 0,
             last_used: 0,
-            auth: single_key_auth(pk.clone()),
+            auth: active_auth,
         },
     )
     .unwrap();
@@ -203,7 +302,7 @@ fn seed_account(
                 value_ex: 0,
                 consumed: 0,
             },
-            ram_usage: 0,
+            ram_usage: 4096,
         })
         .unwrap();
 }
@@ -299,6 +398,8 @@ struct TestCluster {
     bob_sk: PrivateKey,
     greylist_cpu_sk: PrivateKey,
     greylist_net_sk: PrivateKey,
+    other_cpu_sk: PrivateKey,
+    blacklisted_target_sk: PrivateKey,
     peer_ctrl: SavannaChainController<MemBackend>,
     local_ctrl: SavannaChainController<MemBackend>,
 }
@@ -316,6 +417,8 @@ impl TestCluster {
         let greylist_cpu_sk = PrivateKey::K1(deterministic_scalar(4));
         let greylist_net_sk = PrivateKey::K1(deterministic_scalar(5));
         let contract_sk = PrivateKey::K1(deterministic_scalar(6));
+        let other_cpu_sk = PrivateKey::K1(deterministic_scalar(7));
+        let blacklisted_target_sk = PrivateKey::K1(deterministic_scalar(8));
 
         let mut producer_signer = LocalKeyStore::new();
         producer_signer.insert_block_key(prod_sk);
@@ -345,24 +448,80 @@ impl TestCluster {
             }],
         };
 
-        let accounts: Vec<(Name, WirePublicKey, bool, i64, i64)> = vec![
-            (EOSIO_ACCOUNT, prod_pk.clone(), true, -1, -1),
-            (n("eosio.prods"), prod_pk.clone(), false, -1, -1),
-            (n("proda"), prod_pk, false, -1, -1),
-            (n("alice"), alice_sk.public_key(), false, -1, -1),
-            (n("bob"), bob_sk.public_key(), false, -1, -1),
+        let token_acct = n("eosio.token");
+        let accounts: Vec<(Name, WirePublicKey, Option<Name>, bool, i64, i64)> = vec![
+            (EOSIO_ACCOUNT, prod_pk.clone(), None, true, -1, -1),
+            (n("eosio.prods"), prod_pk.clone(), None, false, -1, -1),
+            (n("proda"), prod_pk, None, false, -1, -1),
+            // Codeless user accounts (delegate eosio.token@eosio.code for inline tests)
+            (
+                n("alice"),
+                alice_sk.public_key(),
+                Some(token_acct),
+                false,
+                -1,
+                -1,
+            ),
+            (
+                n("bob"),
+                bob_sk.public_key(),
+                Some(token_acct),
+                false,
+                -1,
+                -1,
+            ),
             // Greylist CPU victim: cpu_weight = 100 / 100_000_000_000 so:
-            // - Objective (`virtual_cpu_limit = 200_000 * 1000`): avail = 34_560 us (plenty even in debug)
-            // - Greylisted at `limit = 1` (`cap = 200_000`): avail = 34 us (< min 100 us, REJECTED!)
-            (n("glcpuacct"), greylist_cpu_sk.public_key(), false, -1, 100),
+            // - Objective (`virtual_cpu_limit = 200_000 * 1000`): avail = 34_560 us
+            // - Multiplier 1 (`cap = 200_000`): avail = 34 us (< min 100 us, REJECTED!)
+            (
+                n("glcpuacct"),
+                greylist_cpu_sk.public_key(),
+                None,
+                false,
+                -1,
+                100,
+            ),
+            // Identical weight non-greylisted peer to test `greylist_limit < 1000` vs `resource_greylist`
+            (
+                n("othercpuacct"),
+                other_cpu_sk.public_key(),
+                None,
+                false,
+                -1,
+                100,
+            ),
             // Greylist NET victim: tiny NET weight (10 / 100_000_000_000) so:
             // - Objective (`virtual_net_limit = 1_048_576 * 1000`): avail = 18_119 bytes (PASSES)
-            // - Greylisted at `limit = 1` (`cap = 1_048_576`): avail = 18 bytes (< tx net ~120 bytes, REJECTED!)
-            (n("glnetacct"), greylist_net_sk.public_key(), false, 10, -1),
-            (n("goodcontract"), contract_sk.public_key(), false, -1, -1),
-            (n("badcontract"), contract_sk.public_key(), false, -1, -1),
+            // - Multiplier 1 (`cap = 1_048_576`): avail = 18 bytes (< tx net ~120 bytes, REJECTED!)
+            (
+                n("glnetacct"),
+                greylist_net_sk.public_key(),
+                None,
+                false,
+                10,
+                -1,
+            ),
+            // Contracts with deployed WASM code
+            (token_acct, contract_sk.public_key(), None, false, -1, -1),
+            (
+                n("goodcontract"),
+                contract_sk.public_key(),
+                None,
+                false,
+                -1,
+                -1,
+            ),
+            (
+                n("badcontract"),
+                contract_sk.public_key(),
+                None,
+                false,
+                -1,
+                -1,
+            ),
         ];
 
+        let token_wat = token_notifier_wat();
         let build_one = || -> (SavannaChainController<MemBackend>, Checksum256) {
             let chain_id = spec.network.chain_id;
             let fin_policy_digest = active_finalizer_policy.digest().unwrap();
@@ -536,9 +695,25 @@ impl TestCluster {
                 )
                 .unwrap();
 
-            for (acct, pk, priv_flag, net_w, cpu_w) in &accounts {
-                seed_account(&mut state, *acct, pk, *priv_flag, *net_w, *cpu_w);
+            for (acct, pk, delegate, priv_flag, net_w, cpu_w) in &accounts {
+                seed_account(&mut state, *acct, pk, *delegate, *priv_flag, *net_w, *cpu_w);
             }
+            // Deploy WASM code ONLY on contract accounts (`eosio.token`, `goodcontract`, `badcontract`);
+            // leave user accounts (`alice`, `bob`, etc.) strictly codeless (`code_hash == 0`).
+            deploy_wat(&mut state, token_acct, &token_wat, genesis_block_num);
+            deploy_wat(
+                &mut state,
+                n("goodcontract"),
+                NOOP_CONTRACT_WAT,
+                genesis_block_num,
+            );
+            deploy_wat(
+                &mut state,
+                n("badcontract"),
+                NOOP_CONTRACT_WAT,
+                genesis_block_num,
+            );
+
             let blk = state.open_block_session().unwrap();
             blk.commit_block(genesis_block_num, genesis_id).unwrap();
             state
@@ -563,18 +738,18 @@ impl TestCluster {
             bob_sk,
             greylist_cpu_sk,
             greylist_net_sk,
+            other_cpu_sk,
+            blacklisted_target_sk,
             peer_ctrl,
             local_ctrl,
         }
     }
 
-    fn sign_tx(
+    fn sign_action(
         &self,
-        actor: Name,
-        contract: Name,
-        action: Name,
+        action: Action,
         sk: &PrivateKey,
-        nonce: u8,
+        exp_offset_sec: u32,
     ) -> PackedTransaction {
         let tapos_prefix =
             u32::from_le_bytes(self.genesis_id.as_bytes()[8..12].try_into().unwrap());
@@ -584,7 +759,7 @@ impl TestCluster {
             .slot_to_timestamp_us(self.genesis_slot)
             .unwrap()
             / 1_000_000)
-            + 600) as u32;
+            + i64::from(exp_offset_sec)) as u32;
         let trx = Transaction {
             header: TransactionHeader {
                 expiration: exp_sec,
@@ -595,15 +770,7 @@ impl TestCluster {
                 delay_sec: VarUint32(0),
             },
             context_free_actions: vec![],
-            actions: vec![Action {
-                account: contract,
-                name: action,
-                authorization: vec![PermissionLevel {
-                    actor,
-                    permission: well_known_name("active"),
-                }],
-                data: vec![nonce, 0xAA, 0xBB],
-            }],
+            actions: vec![action],
             transaction_extensions: vec![],
         };
         let digest = trx.sig_digest(&self.spec.network.chain_id, &[]).unwrap();
@@ -614,6 +781,111 @@ impl TestCluster {
             context_free_data: vec![],
         };
         PackedTransaction::from_signed_transaction(&stx, CompressionType::None).unwrap()
+    }
+
+    fn sign_tx(
+        &self,
+        actor: Name,
+        contract: Name,
+        action: Name,
+        sk: &PrivateKey,
+        nonce: u8,
+    ) -> PackedTransaction {
+        self.sign_action(
+            Action {
+                account: contract,
+                name: action,
+                authorization: vec![PermissionLevel {
+                    actor,
+                    permission: well_known_name("active"),
+                }],
+                data: vec![nonce, 0xAA, 0xBB],
+            },
+            sk,
+            600,
+        )
+    }
+
+    fn sign_newaccount(
+        &self,
+        creator: Name,
+        new_name: Name,
+        owner_pk: WirePublicKey,
+        active_pk: WirePublicKey,
+        creator_sk: &PrivateKey,
+        exp_offset_sec: u32,
+    ) -> PackedTransaction {
+        let mut w = FcWriter::new();
+        creator.fc_encode(&mut w).unwrap();
+        new_name.fc_encode(&mut w).unwrap();
+        single_key_auth(owner_pk).fc_encode(&mut w).unwrap();
+        single_key_auth(active_pk).fc_encode(&mut w).unwrap();
+        self.sign_action(
+            Action {
+                account: EOSIO_ACCOUNT,
+                name: well_known_name("newaccount"),
+                authorization: vec![PermissionLevel {
+                    actor: creator,
+                    permission: well_known_name("active"),
+                }],
+                data: w.into_bytes(),
+            },
+            creator_sk,
+            exp_offset_sec,
+        )
+    }
+
+    fn sign_updateauth(
+        &self,
+        account: Name,
+        permission: Name,
+        parent: Name,
+        new_pk: WirePublicKey,
+        signer_sk: &PrivateKey,
+        exp_offset_sec: u32,
+    ) -> PackedTransaction {
+        let mut w = FcWriter::new();
+        account.fc_encode(&mut w).unwrap();
+        permission.fc_encode(&mut w).unwrap();
+        parent.fc_encode(&mut w).unwrap();
+        single_key_auth(new_pk).fc_encode(&mut w).unwrap();
+        self.sign_action(
+            Action {
+                account: EOSIO_ACCOUNT,
+                name: well_known_name("updateauth"),
+                authorization: vec![PermissionLevel {
+                    actor: account,
+                    permission: well_known_name("active"),
+                }],
+                data: w.into_bytes(),
+            },
+            signer_sk,
+            exp_offset_sec,
+        )
+    }
+
+    fn sign_relay_inline(
+        &self,
+        outer_actor: Name,
+        outer_sk: &PrivateKey,
+        inline_action: Action,
+        exp_offset_sec: u32,
+    ) -> PackedTransaction {
+        let mut w = FcWriter::new();
+        inline_action.fc_encode(&mut w).unwrap();
+        self.sign_action(
+            Action {
+                account: n("eosio.token"),
+                name: n("relay"),
+                authorization: vec![PermissionLevel {
+                    actor: outer_actor,
+                    permission: well_known_name("active"),
+                }],
+                data: w.into_bytes(),
+            },
+            outer_sk,
+            exp_offset_sec,
+        )
     }
 
     fn read_only_tx(&self, contract: Name, action: Name) -> PackedTransaction {
@@ -654,7 +926,7 @@ impl TestCluster {
 }
 
 #[test]
-fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively() {
+fn all_six_filter_lists_key_blacklist_on_authorities_and_read_only_bypass() {
     let mut c = TestCluster::new();
     let alice_tx = c.sign_tx(n("alice"), n("goodcontract"), n("ping"), &c.alice_sk, 1);
     let bob_tx = c.sign_tx(n("bob"), n("goodcontract"), n("ping"), &c.bob_sk, 2);
@@ -669,13 +941,15 @@ fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively()
         .push_transaction_speculative(&bob_tx, false)
         .unwrap();
 
-    // 1. actor_whitelist
+    // 1. actor_whitelist + simultaneous actor_blacklist (Spring: whitelist takes precedence)
     c.local_ctrl
         .set_filter_lists(TransactionFilterLists {
             actor_whitelist: BTreeSet::from([n("alice")]),
+            actor_blacklist: BTreeSet::from([n("alice"), n("bob")]),
             ..Default::default()
         })
         .unwrap();
+    // alice is allowed because actor_whitelist takes precedence over actor_blacklist!
     c.local_ctrl
         .push_transaction_speculative(&alice_tx, false)
         .unwrap();
@@ -691,7 +965,7 @@ fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively()
         }
     ));
 
-    // 2. actor_blacklist (atomic swap clearing actor_whitelist)
+    // 2. actor_blacklist (clearing actor_whitelist activates actor_blacklist)
     c.local_ctrl
         .update_filter_lists(WhitelistBlacklistUpdate {
             actor_whitelist: Some(BTreeSet::new()),
@@ -714,10 +988,11 @@ fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively()
         }
     ));
 
-    // 3. contract_whitelist
+    // 3. contract_whitelist + simultaneous contract_blacklist (whitelist wins on coded contracts)
     c.local_ctrl
         .set_filter_lists(TransactionFilterLists {
             contract_whitelist: BTreeSet::from([n("goodcontract")]),
+            contract_blacklist: BTreeSet::from([n("goodcontract"), n("badcontract")]),
             ..Default::default()
         })
         .unwrap();
@@ -780,25 +1055,70 @@ fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively()
         }
     ));
 
-    // 6. key_blacklist (insert parsed PUB_K1_ string and also verify legacy EOS... canonicalization)
-    let bob_pk = c.bob_sk.public_key();
-    let bob_pub_k1 = format_ecdsa_public_key(&bob_pk).unwrap();
-    let bob_parsed = parse_filter_public_key(&bob_pub_k1).unwrap();
-    assert_eq!(bob_parsed, bob_pk);
-    assert_eq!(format_any_public_key(&bob_parsed).unwrap(), bob_pub_k1);
+    // 6. key_blacklist (Spring eosio_contract.cpp:56-60):
+    //    Checked on public keys written into authorities by `eosio::newaccount` / `eosio::updateauth`,
+    //    NEVER on recovered signing keys! Also verify legacy EOS... <-> PUB_K1_... canonicalization.
+    let bad_pk = c.blacklisted_target_sk.public_key();
+    let bad_pub_k1 = format_ecdsa_public_key(&bad_pk).unwrap();
+    let bad_parsed = parse_filter_public_key(&bad_pub_k1).unwrap();
+    assert_eq!(bad_parsed, bad_pk);
+    assert_eq!(format_any_public_key(&bad_parsed).unwrap(), bad_pub_k1);
+
+    let eos_genesis_str = "EOS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV";
+    let eos_genesis_pk = parse_filter_public_key(eos_genesis_str).unwrap();
 
     c.local_ctrl
         .set_filter_lists(TransactionFilterLists {
-            key_blacklist: BTreeSet::from([bob_parsed]),
+            key_blacklist: BTreeSet::from([
+                c.bob_sk.public_key(),
+                bad_parsed,
+                eos_genesis_pk.clone(),
+            ]),
             ..Default::default()
         })
         .unwrap();
+
+    // Signing an ordinary transaction WITH bob's blacklisted key MUST STILL SUCCEED!
     c.local_ctrl
-        .push_transaction_speculative(&alice_tx, false)
-        .unwrap();
+        .push_transaction_speculative(&bob_tx, false)
+        .expect("Spring key_blacklist must NOT reject recovered signing keys");
+
+    // `eosio::newaccount` writing a blacklisted key into `owner` or `active` MUST be rejected!
+    let newacct_bad_owner = c.sign_newaccount(
+        n("alice"),
+        n("newacct1"),
+        bad_pk.clone(),
+        c.alice_sk.public_key(),
+        &c.alice_sk,
+        610,
+    );
     let err = c
         .local_ctrl
-        .push_transaction_speculative(&bob_tx, false)
+        .push_transaction_speculative(&newacct_bad_owner, false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ChainError::FilterListRejected {
+                kind: FilterListViolation::KeyBlacklist,
+                ..
+            }
+        ),
+        "expected KeyBlacklist on newaccount owner, got {err:?}"
+    );
+
+    // Canonicalization: key added in `EOS...` form blocks writing the identical key in `newaccount`!
+    let newacct_bad_active_eos = c.sign_newaccount(
+        n("alice"),
+        n("newacct2"),
+        c.alice_sk.public_key(),
+        eos_genesis_pk,
+        &c.alice_sk,
+        611,
+    );
+    let err = c
+        .local_ctrl
+        .push_transaction_speculative(&newacct_bad_active_eos, false)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -807,6 +1127,43 @@ fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively()
             ..
         }
     ));
+
+    // `eosio::updateauth` writing a blacklisted key into `active` MUST be rejected!
+    let updateauth_bad = c.sign_updateauth(
+        n("alice"),
+        well_known_name("active"),
+        well_known_name("owner"),
+        bad_pk,
+        &c.alice_sk,
+        612,
+    );
+    let err = c
+        .local_ctrl
+        .push_transaction_speculative(&updateauth_bad, false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ChainError::FilterListRejected {
+                kind: FilterListViolation::KeyBlacklist,
+                ..
+            }
+        ),
+        "expected KeyBlacklist on updateauth, got {err:?}"
+    );
+
+    // Non-blacklisted key in `newaccount` and `updateauth` succeeds cleanly!
+    let newacct_ok = c.sign_newaccount(
+        n("alice"),
+        n("newacct3"),
+        c.alice_sk.public_key(),
+        c.alice_sk.public_key(),
+        &c.alice_sk,
+        613,
+    );
+    c.local_ctrl
+        .push_transaction_speculative(&newacct_ok, false)
+        .unwrap();
 
     // Read-only transactions bypass filter lists cleanly (read isolation).
     c.local_ctrl
@@ -823,7 +1180,173 @@ fn all_six_filter_lists_and_legacy_key_canonicalization_enforced_speculatively()
 }
 
 #[test]
-fn resource_greylist_throttles_cpu_and_net_only_below_limit_1000() {
+fn contract_whitelist_allows_codeless_notifications_and_checks_coded_and_inline_actions() {
+    let mut c = TestCluster::new();
+
+    // Whitelist ONLY `eosio` and `eosio.token` (alice, bob, goodcontract, badcontract NOT listed).
+    c.local_ctrl
+        .set_filter_lists(TransactionFilterLists {
+            contract_whitelist: BTreeSet::from([EOSIO_ACCOUNT, n("eosio.token")]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. `eosio.token::transfer` calls `require_recipient(alice)` and `require_recipient(bob)`.
+    //    Because `alice` and `bob` have NO deployed code (`code_hash == 0`), Spring MUST ACCEPT this!
+    let transfer_tx = c.sign_tx(n("alice"), n("eosio.token"), n("transfer"), &c.alice_sk, 31);
+    let trace = c
+        .local_ctrl
+        .push_transaction_speculative(&transfer_tx, false)
+        .expect("codeless require_recipient notifications MUST pass contract_whitelist");
+    assert_eq!(
+        trace.action_traces.len(),
+        3,
+        "expected eosio.token + alice + bob notification traces"
+    );
+
+    // 2. `eosio.token::notifycoded` calls `require_recipient(badcontract)`, where `badcontract`
+    //    HAS deployed WASM code and is NOT on `contract_whitelist` -> MUST REJECT (3130003)!
+    let notify_coded_tx = c.sign_tx(
+        n("alice"),
+        n("eosio.token"),
+        n("notifycoded"),
+        &c.alice_sk,
+        32,
+    );
+    let err = c
+        .local_ctrl
+        .push_transaction_speculative(&notify_coded_tx, false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ChainError::FilterListRejected {
+                kind: FilterListViolation::ContractWhitelist,
+                ..
+            }
+        ),
+        "coded notification receiver not on whitelist must fail with ContractWhitelist, got {err:?}"
+    );
+
+    // Adding `badcontract` to `contract_whitelist` allows `notifycoded` to succeed.
+    c.local_ctrl
+        .update_filter_lists(WhitelistBlacklistUpdate {
+            contract_whitelist: Some(BTreeSet::from([
+                EOSIO_ACCOUNT,
+                n("eosio.token"),
+                n("badcontract"),
+            ])),
+            ..Default::default()
+        })
+        .unwrap();
+    c.local_ctrl
+        .push_transaction_speculative(&notify_coded_tx, false)
+        .unwrap();
+
+    // 3. Inline action (`send_inline`) from `eosio.token::relay`:
+    //    - Inline to coded `goodcontract` (NOT on contract_whitelist) -> ContractWhitelist!
+    let inline_to_good = c.sign_relay_inline(
+        n("alice"),
+        &c.alice_sk,
+        Action {
+            account: n("goodcontract"),
+            name: n("ping"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: well_known_name("active"),
+            }],
+            data: vec![1, 2],
+        },
+        620,
+    );
+    let err = c
+        .local_ctrl
+        .push_transaction_speculative(&inline_to_good, false)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ChainError::FilterListRejected {
+            kind: FilterListViolation::ContractWhitelist,
+            ..
+        }
+    ));
+
+    //    - Allow `goodcontract`, blacklist actor `bob` and action `goodcontract::blocked`:
+    c.local_ctrl
+        .set_filter_lists(TransactionFilterLists {
+            contract_whitelist: BTreeSet::from([
+                EOSIO_ACCOUNT,
+                n("eosio.token"),
+                n("goodcontract"),
+            ]),
+            actor_blacklist: BTreeSet::from([n("bob")]),
+            action_blacklist: BTreeSet::from([(n("goodcontract"), n("blocked"))]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Allowed inline action passes!
+    c.local_ctrl
+        .push_transaction_speculative(&inline_to_good, false)
+        .unwrap();
+
+    // Inline action carrying blacklisted action `goodcontract::blocked` is rejected!
+    let inline_blocked_act = c.sign_relay_inline(
+        n("alice"),
+        &c.alice_sk,
+        Action {
+            account: n("goodcontract"),
+            name: n("blocked"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: well_known_name("active"),
+            }],
+            data: vec![3, 4],
+        },
+        621,
+    );
+    let err = c
+        .local_ctrl
+        .push_transaction_speculative(&inline_blocked_act, false)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ChainError::FilterListRejected {
+            kind: FilterListViolation::ActionBlacklist,
+            ..
+        }
+    ));
+
+    // Inline action authorized by blacklisted actor `bob` (outer action authorized by `alice`!) is rejected!
+    let inline_blocked_actor = c.sign_relay_inline(
+        n("alice"),
+        &c.alice_sk,
+        Action {
+            account: n("goodcontract"),
+            name: n("ping"),
+            authorization: vec![PermissionLevel {
+                actor: n("bob"),
+                permission: well_known_name("active"),
+            }],
+            data: vec![5, 6],
+        },
+        622,
+    );
+    let err = c
+        .local_ctrl
+        .push_transaction_speculative(&inline_blocked_actor, false)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ChainError::FilterListRejected {
+            kind: FilterListViolation::ActorBlacklist,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn resource_greylist_spring_semantics_default_limit_and_global_limit_cap() {
     let mut c = TestCluster::new();
     let cpu_tx = c.sign_tx(
         n("glcpuacct"),
@@ -832,34 +1355,45 @@ fn resource_greylist_throttles_cpu_and_net_only_below_limit_1000() {
         &c.greylist_cpu_sk,
         10,
     );
+    let other_cpu_tx = c.sign_tx(
+        n("othercpuacct"),
+        n("goodcontract"),
+        n("ping"),
+        &c.other_cpu_sk,
+        11,
+    );
     let net_tx = c.sign_tx(
         n("glnetacct"),
         n("goodcontract"),
         n("ping"),
         &c.greylist_net_sk,
-        11,
+        12,
     );
-    let normal_tx = c.sign_tx(n("alice"), n("goodcontract"), n("ping"), &c.alice_sk, 12);
 
-    // Default greylist_limit = 1000: even greylisted accounts pass using full elastic capacity.
-    c.local_ctrl
-        .add_greylist_accounts([n("glcpuacct"), n("glnetacct")]);
+    // Baseline: empty resource_greylist + default greylist_limit = 1000 -> all pass via elastic capacity.
     c.local_ctrl
         .push_transaction_speculative(&cpu_tx, false)
+        .unwrap();
+    c.local_ctrl
+        .push_transaction_speculative(&other_cpu_tx, false)
         .unwrap();
     c.local_ctrl
         .push_transaction_speculative(&net_tx, false)
         .unwrap();
 
-    // Lower greylist_limit to 1: greylisted accounts lose elastic burst and are rejected!
-    c.local_ctrl.set_greylist_limit(1).unwrap();
+    // Case A (Spring transaction_context.cpp:688-692):
+    // Adding accounts to `resource_greylist` with DEFAULT `greylist_limit == 1000` caps ONLY listed
+    // accounts at multiplier `1`, while non-listed accounts remain uncapped!
+    assert_eq!(c.local_ctrl.resource_greylist().limit, 1_000);
+    c.local_ctrl
+        .add_greylist_accounts([n("glcpuacct"), n("glnetacct")]);
     let err_cpu = c
         .local_ctrl
         .push_transaction_speculative(&cpu_tx, false)
         .unwrap_err();
     assert!(
         matches!(err_cpu, ChainError::GreylistCpuUsageExceeded { .. }),
-        "expected GreylistCpuUsageExceeded, got {err_cpu:?}"
+        "listed account at default greylist_limit=1000 must fail with GreylistCpuUsageExceeded, got {err_cpu:?}"
     );
     let err_net = c
         .local_ctrl
@@ -867,13 +1401,12 @@ fn resource_greylist_throttles_cpu_and_net_only_below_limit_1000() {
         .unwrap_err();
     assert!(
         matches!(err_net, ChainError::GreylistNetUsageExceeded { .. }),
-        "expected GreylistNetUsageExceeded, got {err_net:?}"
+        "listed account at default greylist_limit=1000 must fail with GreylistNetUsageExceeded, got {err_net:?}"
     );
-
-    // Non-greylisted account is unaffected.
+    // Identical-weight non-listed `othercpuacct` MUST STILL PASS!
     c.local_ctrl
-        .push_transaction_speculative(&normal_tx, false)
-        .unwrap();
+        .push_transaction_speculative(&other_cpu_tx, false)
+        .expect("non-listed account must remain uncapped at greylist_limit=1000");
 
     // Read-only account query reports objective limits (unaffected by local greylist).
     let info_greylisted = c
@@ -889,11 +1422,36 @@ fn resource_greylist_throttles_cpu_and_net_only_below_limit_1000() {
     assert_eq!(info_greylisted.cpu_limit, info_peer.cpu_limit);
     assert_eq!(info_greylisted.net_limit, info_peer.net_limit);
 
-    // Removing accounts from greylist restores admission immediately.
+    // Case B (Spring transaction_context.cpp:688-692):
+    // Empty `resource_greylist` with `greylist_limit = 1` (< 1000) caps ALL non-listed accounts to `1`!
     c.local_ctrl
         .remove_greylist_accounts([n("glcpuacct"), n("glnetacct")]);
+    assert!(c.local_ctrl.resource_greylist().accounts.is_empty());
+    c.local_ctrl.set_greylist_limit(1).unwrap();
+    let err_other_cpu = c
+        .local_ctrl
+        .push_transaction_speculative(&other_cpu_tx, false)
+        .unwrap_err();
+    assert!(
+        matches!(err_other_cpu, ChainError::GreylistCpuUsageExceeded { .. }),
+        "non-listed account with greylist_limit=1 must fail with GreylistCpuUsageExceeded, got {err_other_cpu:?}"
+    );
+    let err_net_global = c
+        .local_ctrl
+        .push_transaction_speculative(&net_tx, false)
+        .unwrap_err();
+    assert!(
+        matches!(err_net_global, ChainError::GreylistNetUsageExceeded { .. }),
+        "non-listed account with greylist_limit=1 must fail with GreylistNetUsageExceeded, got {err_net_global:?}"
+    );
+
+    // Restoring `greylist_limit = 1000` with empty `resource_greylist` restores full admission.
+    c.local_ctrl.set_greylist_limit(1_000).unwrap();
     c.local_ctrl
         .push_transaction_speculative(&cpu_tx, false)
+        .unwrap();
+    c.local_ctrl
+        .push_transaction_speculative(&other_cpu_tx, false)
         .unwrap();
     c.local_ctrl
         .push_transaction_speculative(&net_tx, false)
@@ -901,17 +1459,26 @@ fn resource_greylist_throttles_cpu_and_net_only_below_limit_1000() {
 }
 
 #[test]
-fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_cleanly() {
+fn consensus_safety_peer_block_and_local_policy_block_apply_cleanly_across_nodes() {
     let mut c = TestCluster::new();
 
-    // Build 5 transactions that violate local policy:
+    // Build 6 transactions that violate local policy:
     // 1. blacklisted actor ("bob")
     let tx_bad_actor = c.sign_tx(n("bob"), n("goodcontract"), n("ping"), &c.bob_sk, 21);
-    // 2. blacklisted contract ("badcontract")
+    // 2. blacklisted coded contract ("badcontract")
     let tx_bad_contract = c.sign_tx(n("alice"), n("badcontract"), n("ping"), &c.alice_sk, 22);
     // 3. blacklisted action ("goodcontract::blocked")
     let tx_bad_action = c.sign_tx(n("alice"), n("goodcontract"), n("blocked"), &c.alice_sk, 23);
-    // 4. greylisted CPU account ("glcpuacct")
+    // 4. `eosio::newaccount` writing a blacklisted key into authority
+    let tx_bad_key = c.sign_newaccount(
+        n("alice"),
+        n("blkkeyacct"),
+        c.blacklisted_target_sk.public_key(),
+        c.blacklisted_target_sk.public_key(),
+        &c.alice_sk,
+        630,
+    );
+    // 5. greylisted CPU account ("glcpuacct", on resource_greylist at default limit=1000)
     let tx_gl_cpu = c.sign_tx(
         n("glcpuacct"),
         n("goodcontract"),
@@ -919,7 +1486,7 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
         &c.greylist_cpu_sk,
         24,
     );
-    // 5. greylisted NET account ("glnetacct")
+    // 6. greylisted NET account ("glnetacct", on resource_greylist at default limit=1000)
     let tx_gl_net = c.sign_tx(
         n("glnetacct"),
         n("goodcontract"),
@@ -930,53 +1497,41 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
     // Plus 1 normal allowed transaction ("alice" -> "goodcontract::ping")
     let tx_allowed = c.sign_tx(n("alice"), n("goodcontract"), n("ping"), &c.alice_sk, 26);
 
-    // Configure strict local policies on `local_ctrl` (including key_blacklist on bob's key too).
+    // Configure strict local policies on `local_ctrl` (note greylist_limit stays at default 1000!).
     c.local_ctrl
         .set_filter_lists(TransactionFilterLists {
             actor_blacklist: BTreeSet::from([n("bob")]),
             contract_blacklist: BTreeSet::from([n("badcontract")]),
             action_blacklist: BTreeSet::from([(n("goodcontract"), n("blocked"))]),
-            key_blacklist: BTreeSet::from([c.bob_sk.public_key()]),
+            key_blacklist: BTreeSet::from([c.blacklisted_target_sk.public_key()]),
             ..Default::default()
         })
         .unwrap();
     c.local_ctrl
-        .set_resource_greylist(
-            ResourceGreylist::new(BTreeSet::from([n("glcpuacct"), n("glnetacct")]), 1).unwrap(),
-        )
-        .unwrap();
+        .add_greylist_accounts([n("glcpuacct"), n("glnetacct")]);
 
-    // A. Speculative admission on `local_ctrl` rejects all 5 violating transactions.
-    assert!(
-        c.local_ctrl
-            .push_transaction_speculative(&tx_bad_actor, false)
-            .is_err()
-    );
-    assert!(
-        c.local_ctrl
-            .push_transaction_speculative(&tx_bad_contract, false)
-            .is_err()
-    );
-    assert!(
-        c.local_ctrl
-            .push_transaction_speculative(&tx_bad_action, false)
-            .is_err()
-    );
-    assert!(
-        c.local_ctrl
-            .push_transaction_speculative(&tx_gl_cpu, false)
-            .is_err()
-    );
-    assert!(
-        c.local_ctrl
-            .push_transaction_speculative(&tx_gl_net, false)
-            .is_err()
-    );
+    // A. Speculative admission on `local_ctrl` rejects all 6 violating transactions.
+    for (label, tx) in [
+        ("bad_actor", &tx_bad_actor),
+        ("bad_contract", &tx_bad_contract),
+        ("bad_action", &tx_bad_action),
+        ("bad_key", &tx_bad_key),
+        ("gl_cpu", &tx_gl_cpu),
+        ("gl_net", &tx_gl_net),
+    ] {
+        assert!(
+            c.local_ctrl
+                .push_transaction_speculative(tx, false)
+                .is_err(),
+            "expected speculative rejection for {label}"
+        );
+    }
     c.local_ctrl
         .push_transaction_speculative(&tx_allowed, false)
         .unwrap();
 
-    // B. Local block production on `local_ctrl` rejects all 5 violating transactions and includes ONLY `tx_allowed`.
+    // B. Local block production on `local_ctrl` rejects all 6 violating transactions permanently
+    //    and includes ONLY `tx_allowed`.
     let slot1 = BlockSlot::new(c.genesis_slot.as_u32() + 1);
     let local_produced = c
         .local_ctrl
@@ -990,6 +1545,7 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
                     tx_bad_actor.clone(),
                     tx_bad_contract.clone(),
                     tx_bad_action.clone(),
+                    tx_bad_key.clone(),
                     tx_gl_cpu.clone(),
                     tx_gl_net.clone(),
                     tx_allowed.clone(),
@@ -1004,7 +1560,7 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
         )
         .unwrap();
     assert_eq!(local_produced.included_trx_ids.len(), 1);
-    assert_eq!(local_produced.rejected_transactions.len(), 5);
+    assert_eq!(local_produced.rejected_transactions.len(), 6);
     assert!(
         local_produced
             .rejected_transactions
@@ -1013,12 +1569,23 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
         "filter list and greylist rejections must be marked permanent"
     );
 
-    // Roll `local_ctrl` back to genesis so both `peer_ctrl` and `local_ctrl` sit at the exact same parent block!
-    let popped = c.local_ctrl.pop_head_block().unwrap();
-    assert!(popped.is_some());
+    // B2. Block produced under strict local policy applies cleanly on policy-free `peer_ctrl`!
+    let peer_applied_local = c
+        .peer_ctrl
+        .apply_block_detailed(&local_produced.raw_signed_block)
+        .expect("block produced under local policy must apply cleanly on policy-free peer");
+    assert_eq!(
+        peer_applied_local.outcome.action_mroot,
+        local_produced.detailed.outcome.action_mroot
+    );
+    assert_eq!(peer_applied_local.outcome.transactions_applied, 1);
+
+    // Roll BOTH controllers back to genesis for the reverse direction test!
+    assert!(c.local_ctrl.pop_head_block().unwrap().is_some());
+    assert!(c.peer_ctrl.pop_head_block().unwrap().is_some());
     assert_eq!(c.local_ctrl.head().block_id, c.peer_ctrl.head().block_id);
 
-    // C. Peer node WITHOUT blacklists/greylist produces a block containing ALL 6 transactions!
+    // C. Peer node WITHOUT blacklists/greylist produces a block containing ALL 7 transactions!
     let peer_produced = c
         .peer_ctrl
         .produce_block(
@@ -1031,6 +1598,7 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
                     tx_bad_actor,
                     tx_bad_contract,
                     tx_bad_action,
+                    tx_bad_key,
                     tx_gl_cpu,
                     tx_gl_net,
                     tx_allowed,
@@ -1046,8 +1614,8 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
         .unwrap();
     assert_eq!(
         peer_produced.included_trx_ids.len(),
-        6,
-        "peer without blacklists must include all 6 transactions; rejected={:?}",
+        7,
+        "peer without blacklists must include all 7 transactions; rejected={:?}",
         peer_produced.rejected_transactions
     );
     assert!(peer_produced.rejected_transactions.is_empty());
@@ -1066,5 +1634,144 @@ fn consensus_safety_peer_block_with_blacklisted_and_greylisted_txs_applies_clean
         applied.outcome.action_mroot,
         peer_produced.detailed.outcome.action_mroot
     );
-    assert_eq!(applied.outcome.transactions_applied, 6);
+    assert_eq!(applied.outcome.transactions_applied, 7);
+}
+
+#[test]
+fn consensus_safety_fork_switch_and_replay_bypass_local_filters_and_greylist() {
+    let mut c = TestCluster::new();
+
+    // Configure strict filter lists AND global `greylist_limit = 1` on `local_ctrl`.
+    c.local_ctrl
+        .set_filter_lists(TransactionFilterLists {
+            actor_whitelist: BTreeSet::from([n("alice")]),
+            contract_whitelist: BTreeSet::from([EOSIO_ACCOUNT, n("goodcontract")]),
+            action_blacklist: BTreeSet::from([(n("goodcontract"), n("blocked"))]),
+            key_blacklist: BTreeSet::from([c.blacklisted_target_sk.public_key()]),
+            ..Default::default()
+        })
+        .unwrap();
+    c.local_ctrl
+        .set_resource_greylist(ResourceGreylist::new(BTreeSet::from([n("glcpuacct")]), 1).unwrap())
+        .unwrap();
+
+    // 1. Local node builds a 1-block fork at slot+1 containing only an allowed tx.
+    let slot1 = BlockSlot::new(c.genesis_slot.as_u32() + 1);
+    let tx_local_only = c.sign_tx(n("alice"), n("goodcontract"), n("ping"), &c.alice_sk, 40);
+    let _local_fork_b1 = c
+        .local_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: slot1,
+                expected_producer: Some(n("proda")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_local_only],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &c.producer_signer,
+            None,
+        )
+        .unwrap();
+    assert_eq!(c.local_ctrl.head().block_num, c.genesis_block_num + 1);
+
+    // 2. Competing policy-free peer builds a 2-block longer fork (slot+2 -> slot+3) packed with
+    //    transactions that violate EVERY local policy on `local_ctrl`.
+    let slot2 = BlockSlot::new(c.genesis_slot.as_u32() + 2);
+    let slot3 = BlockSlot::new(c.genesis_slot.as_u32() + 3);
+    let tx_fork_b1_actor = c.sign_tx(n("bob"), n("badcontract"), n("ping"), &c.bob_sk, 41);
+    let tx_fork_b1_cpu = c.sign_tx(
+        n("othercpuacct"),
+        n("goodcontract"),
+        n("blocked"),
+        &c.other_cpu_sk,
+        42,
+    );
+    let peer_fork_b1 = c
+        .peer_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: slot2,
+                expected_producer: Some(n("proda")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_fork_b1_actor, tx_fork_b1_cpu],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &c.producer_signer,
+            None,
+        )
+        .unwrap();
+    assert_eq!(peer_fork_b1.included_trx_ids.len(), 2);
+
+    let tx_fork_b2_updateauth = c.sign_updateauth(
+        n("bob"),
+        well_known_name("active"),
+        well_known_name("owner"),
+        c.blacklisted_target_sk.public_key(),
+        &c.bob_sk,
+        640,
+    );
+    let tx_fork_b2_gl_net = c.sign_tx(
+        n("glnetacct"),
+        n("badcontract"),
+        n("ping"),
+        &c.greylist_net_sk,
+        43,
+    );
+    let peer_fork_b2 = c
+        .peer_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: slot3,
+                expected_producer: Some(n("proda")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_fork_b2_updateauth, tx_fork_b2_gl_net],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &c.producer_signer,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        peer_fork_b2.included_trx_ids.len(),
+        2,
+        "peer_fork_b2 rejected: {:?}",
+        peer_fork_b2.rejected_transactions
+    );
+
+    // 3. Fork-switch on `local_ctrl` (pop local fork block and replay peer's 2-block branch)
+    //    while strict filter lists and greylist remain active!
+    assert!(c.local_ctrl.pop_head_block().unwrap().is_some());
+    assert_eq!(c.local_ctrl.head().block_num, c.genesis_block_num);
+
+    let applied_b1 = c
+        .local_ctrl
+        .apply_block_detailed(&peer_fork_b1.raw_signed_block)
+        .expect("fork-switch block 1 must bypass local filters & greylist");
+    let applied_b2 = c
+        .local_ctrl
+        .apply_block_detailed(&peer_fork_b2.raw_signed_block)
+        .expect("fork-switch block 2 must bypass local filters & greylist");
+
+    assert_eq!(
+        applied_b1.outcome.action_mroot,
+        peer_fork_b1.detailed.outcome.action_mroot
+    );
+    assert_eq!(
+        applied_b2.outcome.action_mroot,
+        peer_fork_b2.detailed.outcome.action_mroot
+    );
+    assert_eq!(c.local_ctrl.head().block_id, c.peer_ctrl.head().block_id);
+    assert_eq!(c.local_ctrl.head().block_num, c.genesis_block_num + 2);
 }
