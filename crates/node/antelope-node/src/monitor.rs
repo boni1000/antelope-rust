@@ -518,6 +518,10 @@ pub struct MonitorSnapshot {
     /// on Prometheus `/metrics` when that mode is on.
     #[serde(skip_serializing)]
     pub read_view: Option<crate::read_view::ReadViewStatsSnapshot>,
+    /// Finalized-state L1 hot-row cache telemetry (`[storage].hot_row_cache_mb > 0`), exported on
+    /// both `/api/snapshot` and Prometheus `/metrics`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l1_cache: Option<antelope_state::L1CacheStats>,
     /// Scheduled-transaction SHiP traces written without a `partial_transaction` (PRR-059).
     #[serde(skip_serializing)]
     pub ship_trace_partial_unavailable_total: u64,
@@ -682,6 +686,7 @@ struct TelemetryInner {
     api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
     account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
     read_view: Option<Arc<crate::read_view::ReadViewMetrics>>,
+    l1_cache: Option<antelope_state::L1CacheStatsHandle>,
     critical_failure: Option<CriticalFailureView>,
     ship_archive: Option<ShipArchive>,
 }
@@ -822,6 +827,7 @@ impl TelemetryHub {
                 api_queue: None,
                 account_query_index: None,
                 read_view: None,
+                l1_cache: None,
                 critical_failure: None,
                 ship_archive: None,
             }),
@@ -1092,6 +1098,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.read_view = Some(metrics);
+    }
+
+    /// Attaches the finalized-state L1 hot-row cache telemetry handle so `/api/snapshot` and
+    /// Prometheus `/metrics` export `antelope_state_l1_*` series.
+    pub fn attach_l1_cache_stats(&self, handle: antelope_state::L1CacheStatsHandle) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.l1_cache = Some(handle);
     }
 
     /// Attaches the node's SHiP archive so Prometheus `/metrics` exports its writer progress
@@ -2114,6 +2130,7 @@ impl TelemetryHub {
             api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
             account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
             read_view: g.read_view.as_ref().map(|m| m.snapshot()),
+            l1_cache: g.l1_cache.as_ref().map(|h| h.stats()),
             ship_trace_partial_unavailable_total:
                 crate::ship_traces::ship_trace_partial_unavailable_total(),
             critical_failure: g.critical_failure.clone(),
@@ -2683,6 +2700,128 @@ fn render_read_view_metrics(
     let _ = writeln!(out, "{name}{{result=\"deadline\"}} {}", s.deadline);
 }
 
+/// Renders finalized-state L1 hot-row cache metrics (`antelope_state_l1_*`).
+fn render_l1_cache_metrics(out: &mut String, s: &antelope_state::L1CacheStats) {
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_hits_total Positive finalized-state row hits served from L1 RAM cache by storage slot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_hits_total counter");
+    for (slot, val) in &s.hits_by_slot {
+        let _ = writeln!(out, "antelope_state_l1_hits_total{{slot=\"{slot}\"}} {val}");
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_negative_hits_total Bounded-negative (Absent) hits served from L1 RAM cache by storage slot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_negative_hits_total counter");
+    for (slot, val) in &s.negative_hits_by_slot {
+        let _ = writeln!(
+            out,
+            "antelope_state_l1_negative_hits_total{{slot=\"{slot}\"}} {val}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_misses_total Finalized-state L1 cache misses forwarded to the inner backend by storage slot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_misses_total counter");
+    for (slot, val) in &s.misses_by_slot {
+        let _ = writeln!(
+            out,
+            "antelope_state_l1_misses_total{{slot=\"{slot}\"}} {val}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_bypasses_total Finalized-state reads that bypassed the L1 cache by reason."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_bypasses_total counter");
+    for (reason, val) in [
+        ("mvcc_stale", s.bypass_mvcc_stale),
+        ("scan", s.bypass_scan),
+        ("oversize", s.bypass_oversize),
+        ("bulk", s.bypass_bulk),
+        ("slot_excluded", s.bypass_slot_excluded),
+        ("poisoned", s.bypass_poisoned),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_state_l1_bypasses_total{{reason=\"{reason}\"}} {val}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_evictions_total S3-FIFO L1 cache evictions by queue."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_evictions_total counter");
+    for (queue, val) in [
+        ("small", s.evictions_small),
+        ("main", s.evictions_main),
+        ("negative_cap", s.evictions_negative_cap),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_state_l1_evictions_total{{queue=\"{queue}\"}} {val}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_invalidations_total Synchronous L1 cache write-through updates, deletes, and purges by operation."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_invalidations_total counter");
+    for (op, val) in [
+        ("put_update", s.invalidations_put_update),
+        ("delete", s.invalidations_delete),
+        ("clear_all", s.invalidations_clear_all),
+        ("error_purge", s.invalidations_error_purge),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_state_l1_invalidations_total{{op=\"{op}\"}} {val}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_resident_bytes Current accounted L1 cache resident bytes (data + overhead + ghost + warm-contract sketch)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_resident_bytes gauge");
+    let _ = writeln!(out, "antelope_state_l1_resident_bytes {}", s.resident_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_capacity_bytes Configured hard L1 hot-row cache byte budget."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_capacity_bytes gauge");
+    let _ = writeln!(out, "antelope_state_l1_capacity_bytes {}", s.capacity_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_entries Current resident L1 cache entry count by kind (live, absent, ghost)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_entries gauge");
+    for (kind, val) in [
+        ("live", s.live_entries),
+        ("absent", s.absent_entries),
+        ("ghost", s.ghost_entries),
+    ] {
+        let _ = writeln!(out, "antelope_state_l1_entries{{kind=\"{kind}\"}} {val}");
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_l1_poisoned 1 when a mid-commit panic permanently locked the L1 cache into fail-safe bypass mode, 0 otherwise."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_l1_poisoned gauge");
+    let _ = writeln!(out, "antelope_state_l1_poisoned {}", u8::from(s.poisoned));
+}
+
 /// Renders the `get_accounts_by_authorizers` index series (PRR-044).
 fn render_account_query_index_metrics(
     out: &mut String,
@@ -3003,6 +3142,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(view) = s.read_view {
         render_read_view_metrics(&mut out, &view, s.head_block_num);
+    }
+    if let Some(ref l1) = s.l1_cache {
+        render_l1_cache_metrics(&mut out, l1);
     }
 
     let _ = writeln!(
@@ -6360,5 +6502,94 @@ mod prr045_read_view_metrics_tests {
         assert!(out.contains("antelope_read_view_budget_stops_total 1"));
         assert!(out.contains("antelope_read_view_requests_total{result=\"deadline\"} 3"));
         assert!(out.contains("antelope_read_view_requests_total{result=\"unavailable\"} 1"));
+    }
+
+    #[test]
+    fn phase1_l1_hot_row_cache_metrics_and_snapshot_export() {
+        use antelope_state::{
+            CachedFinalizedBackend, FinalizedBackend, L1CacheConfig, MemBackend, StorageSlot,
+            StorageWriteOp, encode_primary_row_key,
+        };
+
+        let hub = TelemetryHub::new(test_init());
+
+        // When L1 cache is disabled (not attached), neither `/api/snapshot` nor `/metrics` emits it.
+        let snap_off = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert!(snap_off.l1_cache.is_none());
+        let json_off = serde_json::to_string(&snap_off).unwrap();
+        assert!(!json_off.contains("l1_cache"));
+        let prom_off = render_prometheus_metrics(&snap_off);
+        assert!(!prom_off.contains("antelope_state_l1_"));
+
+        // Attach a live L1 cache, exercise hits/misses/bypasses/invalidations, and verify all
+        // 10 Prometheus series + `/api/snapshot` JSON payload.
+        let cache = CachedFinalizedBackend::new(
+            MemBackend::new(),
+            L1CacheConfig::with_capacity_bytes(512 * 1024),
+        );
+        let stats_handle = cache.stats_handle();
+        let (writer, reader) = cache.into_split_handles();
+        hub.attach_l1_cache_stats(stats_handle);
+
+        let key = encode_primary_row_key(1, 2, 3, 4).to_vec();
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: key.clone(),
+                    value: b"row_v1".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(reader.get(StorageSlot::KeyValue, &key).unwrap().is_some()); // miss + admit
+        assert!(reader.get(StorageSlot::KeyValue, &key).unwrap().is_some()); // hit
+        assert!(reader.get(StorageSlot::Code, b"wasm").unwrap().is_none()); // slot_excluded bypass
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: key.clone(),
+                    value: b"row_v2".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        let snap_on = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let l1 = snap_on.l1_cache.as_ref().expect("l1_cache in snapshot");
+        assert_eq!(l1.hits_total, 1);
+        assert_eq!(l1.misses_total, 1);
+        assert_eq!(l1.bypass_slot_excluded, 1);
+        assert_eq!(l1.invalidations_put_update, 1);
+        assert!(!l1.poisoned);
+        let json_on = serde_json::to_string(&snap_on).unwrap();
+        assert!(json_on.contains("\"l1_cache\""));
+
+        let prom_on = render_prometheus_metrics(&snap_on);
+        for metric in [
+            "antelope_state_l1_hits_total{slot=\"key_value\"} 1",
+            "antelope_state_l1_negative_hits_total{slot=\"key_value\"} 0",
+            "antelope_state_l1_misses_total{slot=\"key_value\"} 1",
+            "antelope_state_l1_bypasses_total{reason=\"slot_excluded\"} 1",
+            "antelope_state_l1_evictions_total{queue=\"small\"} 0",
+            "antelope_state_l1_invalidations_total{op=\"put_update\"} 1",
+            "antelope_state_l1_resident_bytes ",
+            "antelope_state_l1_capacity_bytes 524288",
+            "antelope_state_l1_entries{kind=\"live\"} 1",
+            "antelope_state_l1_poisoned 0",
+        ] {
+            assert!(
+                prom_on.contains(metric),
+                "missing metric `{metric}` in Prometheus output:\n{prom_on}"
+            );
+        }
+
+        // Also verify `antelope_state_l1_poisoned 1` rendering when poisoned.
+        let mut poisoned_stats = l1.clone();
+        poisoned_stats.poisoned = true;
+        let mut out = String::new();
+        render_l1_cache_metrics(&mut out, &poisoned_stats);
+        assert!(out.contains("antelope_state_l1_poisoned 1"), "{out}");
     }
 }

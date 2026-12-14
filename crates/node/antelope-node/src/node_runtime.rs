@@ -60,9 +60,10 @@ use antelope_primitives::{
 #[cfg(test)]
 use antelope_state::DurabilityMode;
 use antelope_state::{
-    BlockWriteSet, ChainState, FinalizedBackend, MdbxBackend, MdbxOptions, MemBackend, RedbBackend,
+    BlockWriteSet, CachedFinalizedBackend, ChainState, FinalizedBackend, L1CacheConfig,
+    L1CacheStats, L1CacheStatsHandle, MdbxBackend, MdbxOptions, MemBackend, RedbBackend,
     ReversibleLimits, RollingSha256CommitmentHook, SnapshotInput, StateCommitmentHook, StateError,
-    StateStore, get_finalized_account_abi,
+    StateStore, WriterFinalizedHandle, get_finalized_account_abi,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
@@ -4574,6 +4575,8 @@ pub struct NodeRuntimeHandle {
     /// PRR-044: the `get_accounts_by_authorizers` index and its seeder thread.
     account_query_index: Option<Arc<AccountQueryIndex>>,
     account_query_seeder: Option<AccountQuerySeeder>,
+    /// Finalized-state L1 hot-row cache telemetry handle when `[storage].hot_row_cache_mb > 0`.
+    l1_cache_stats: Option<L1CacheStatsHandle>,
     finalizer_worker: Option<FinalizerWorkerProbe>,
     /// PRR-069 local vote gossip task. It holds the gossip hub (and through it the chain
     /// provider and its block log lock) until the chain writer and its finalizer worker drop
@@ -5153,6 +5156,13 @@ impl NodeRuntimeHandle {
         self.account_query_index.as_ref().map(|index| index.stats())
     }
 
+    /// Finalized-state L1 hot-row cache statistics snapshot, or `None` when disabled
+    /// (`[storage].hot_row_cache_mb == 0`).
+    #[must_use]
+    pub fn l1_cache_stats(&self) -> Option<L1CacheStats> {
+        self.l1_cache_stats.as_ref().map(L1CacheStatsHandle::stats)
+    }
+
     /// Signals graceful shutdown to all networking tasks, servers, and the chain writer.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -5516,13 +5526,28 @@ enum OpenedChainState {
         state: Box<ChainState<Arc<MemBackend>>>,
         shared_backend: Arc<dyn FinalizedBackend>,
     },
+    MemCached {
+        state: Box<ChainState<WriterFinalizedHandle<MemBackend>>>,
+        shared_backend: Arc<dyn FinalizedBackend>,
+        l1_stats: L1CacheStatsHandle,
+    },
     Redb {
         state: Box<ChainState<Arc<RedbBackend>>>,
         shared_backend: Arc<dyn FinalizedBackend>,
     },
+    RedbCached {
+        state: Box<ChainState<WriterFinalizedHandle<RedbBackend>>>,
+        shared_backend: Arc<dyn FinalizedBackend>,
+        l1_stats: L1CacheStatsHandle,
+    },
     Mdbx {
         state: Box<ChainState<Arc<MdbxBackend>>>,
         shared_backend: Arc<dyn FinalizedBackend>,
+    },
+    MdbxCached {
+        state: Box<ChainState<WriterFinalizedHandle<MdbxBackend>>>,
+        shared_backend: Arc<dyn FinalizedBackend>,
+        l1_stats: L1CacheStatsHandle,
     },
 }
 
@@ -5530,8 +5555,32 @@ impl OpenedChainState {
     fn shared_backend(&self) -> Arc<dyn FinalizedBackend> {
         match self {
             Self::Mem { shared_backend, .. }
+            | Self::MemCached { shared_backend, .. }
             | Self::Redb { shared_backend, .. }
-            | Self::Mdbx { shared_backend, .. } => Arc::clone(shared_backend),
+            | Self::RedbCached { shared_backend, .. }
+            | Self::Mdbx { shared_backend, .. }
+            | Self::MdbxCached { shared_backend, .. } => Arc::clone(shared_backend),
+        }
+    }
+
+    fn l1_cache_stats(&self) -> Option<L1CacheStatsHandle> {
+        match self {
+            Self::MemCached { l1_stats, .. }
+            | Self::RedbCached { l1_stats, .. }
+            | Self::MdbxCached { l1_stats, .. } => Some(l1_stats.clone()),
+            Self::Mem { .. } | Self::Redb { .. } | Self::Mdbx { .. } => None,
+        }
+    }
+
+    fn has_savanna_block_state(&self) -> Result<bool> {
+        match self {
+            Self::Mdbx { state, .. } => Ok(state
+                .get_block_state()?
+                .is_some_and(|bs| bs.savanna.is_some())),
+            Self::MdbxCached { state, .. } => Ok(state
+                .get_block_state()?
+                .is_some_and(|bs| bs.savanna.is_some())),
+            _ => Ok(false),
         }
     }
 
@@ -5539,8 +5588,11 @@ impl OpenedChainState {
     fn active_wasm_config(&self) -> Result<Option<antelope_wasm_frontend::WasmConfig>> {
         match self {
             Self::Mem { state, .. } => crate::exec_stack::active_wasm_config(state),
+            Self::MemCached { state, .. } => crate::exec_stack::active_wasm_config(state),
             Self::Redb { state, .. } => crate::exec_stack::active_wasm_config(state),
+            Self::RedbCached { state, .. } => crate::exec_stack::active_wasm_config(state),
             Self::Mdbx { state, .. } => crate::exec_stack::active_wasm_config(state),
+            Self::MdbxCached { state, .. } => crate::exec_stack::active_wasm_config(state),
         }
     }
 
@@ -5674,6 +5726,7 @@ fn open_and_probe_state(
         wal_settings,
         MdbxOptions::default(),
         NodeDurabilityConfig::default(),
+        None,
     )
 }
 
@@ -5682,10 +5735,11 @@ fn open_and_probe_state_with_options(
     wal_settings: &ReversibleWalSettings,
     mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
+    l1_cache_cfg: Option<L1CacheConfig>,
 ) -> Result<(OpenedChainState, ResumeDecision, ReversibleWalGuard)> {
     let (limits, wal_guard) = open_node_reversible_wal(wal_settings)?;
     let (opened, decision) =
-        open_and_probe_state_with_limits(config, limits, mdbx_options, durability)?;
+        open_and_probe_state_with_limits(config, limits, mdbx_options, durability, l1_cache_cfg)?;
     Ok((opened, decision, wal_guard))
 }
 
@@ -5694,18 +5748,33 @@ fn open_and_probe_state_with_limits(
     limits: ReversibleLimits,
     mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
+    l1_cache_cfg: Option<L1CacheConfig>,
 ) -> Result<(OpenedChainState, ResumeDecision)> {
     match config.backend {
         ReplayBackendKind::Mem => {
-            let backend = Arc::new(MemBackend::new());
-            let shared_backend: Arc<dyn FinalizedBackend> =
-                Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-            let state = ChainState::with_backend(backend, limits);
-            Ok((
+            let opened = if let Some(l1_cfg) = l1_cache_cfg {
+                let cached = CachedFinalizedBackend::new(MemBackend::new(), l1_cfg);
+                let l1_stats = cached.stats_handle();
+                let (writer, reader) = cached.into_split_handles();
+                let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
+                let state = ChainState::with_backend(writer, limits);
+                OpenedChainState::MemCached {
+                    state: Box::new(state),
+                    shared_backend,
+                    l1_stats,
+                }
+            } else {
+                let backend = Arc::new(MemBackend::new());
+                let shared_backend: Arc<dyn FinalizedBackend> =
+                    Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+                let state = ChainState::with_backend(backend, limits);
                 OpenedChainState::Mem {
                     state: Box::new(state),
                     shared_backend,
-                },
+                }
+            };
+            Ok((
+                opened,
                 ResumeDecision::BootstrapFromSnapshot {
                     legacy_upgrade: false,
                 },
@@ -5718,30 +5787,54 @@ fn open_and_probe_state_with_limits(
                 .unwrap_or_else(|| config.data_dir.join("state.redb"));
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
-            let backend = Arc::new(
+            let raw_backend =
                 RedbBackend::open_or_create(&path, durability.state_redb_durability())
-                    .with_context(|| format!("failed opening redb state at {}", path.display()))?,
-            );
-            let shared_backend: Arc<dyn FinalizedBackend> =
-                Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-            let state = ChainState::with_backend(backend, limits);
-            // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
-            // the marker file is gone; checked before anything reads the partial store.
-            ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
-            let decision = inspect_persisted_state(
-                &state,
-                config.chain_id,
-                true,
-                config.reset_from_snapshot,
-                &path.display().to_string(),
-            )?;
-            Ok((
-                OpenedChainState::Redb {
-                    state: Box::new(state),
-                    shared_backend,
-                },
-                decision,
-            ))
+                    .with_context(|| format!("failed opening redb state at {}", path.display()))?;
+            if let Some(l1_cfg) = l1_cache_cfg {
+                let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
+                let l1_stats = cached.stats_handle();
+                let (writer, reader) = cached.into_split_handles();
+                let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
+                let state = ChainState::with_backend(writer, limits);
+                ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                let decision = inspect_persisted_state(
+                    &state,
+                    config.chain_id,
+                    true,
+                    config.reset_from_snapshot,
+                    &path.display().to_string(),
+                )?;
+                Ok((
+                    OpenedChainState::RedbCached {
+                        state: Box::new(state),
+                        shared_backend,
+                        l1_stats,
+                    },
+                    decision,
+                ))
+            } else {
+                let backend = Arc::new(raw_backend);
+                let shared_backend: Arc<dyn FinalizedBackend> =
+                    Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+                let state = ChainState::with_backend(backend, limits);
+                // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
+                // the marker file is gone; checked before anything reads the partial store.
+                ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                let decision = inspect_persisted_state(
+                    &state,
+                    config.chain_id,
+                    true,
+                    config.reset_from_snapshot,
+                    &path.display().to_string(),
+                )?;
+                Ok((
+                    OpenedChainState::Redb {
+                        state: Box::new(state),
+                        shared_backend,
+                    },
+                    decision,
+                ))
+            }
         }
         ReplayBackendKind::Mdbx => {
             let path = config
@@ -5750,34 +5843,57 @@ fn open_and_probe_state_with_limits(
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
-            let backend = Arc::new(
-                MdbxBackend::open_or_create_with_options(
-                    &path,
-                    durability.state_mdbx_durability(),
-                    mdbx_options,
-                )
-                .with_context(|| format!("failed opening mdbx state at {}", path.display()))?,
-            );
-            let shared_backend: Arc<dyn FinalizedBackend> =
-                Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-            let state = ChainState::with_backend(backend, limits);
-            // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
-            // the marker file is gone; checked before anything reads the partial store.
-            ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
-            let decision = inspect_persisted_state(
-                &state,
-                config.chain_id,
-                true,
-                config.reset_from_snapshot,
-                &path.display().to_string(),
-            )?;
-            Ok((
-                OpenedChainState::Mdbx {
-                    state: Box::new(state),
-                    shared_backend,
-                },
-                decision,
-            ))
+            let raw_backend = MdbxBackend::open_or_create_with_options(
+                &path,
+                durability.state_mdbx_durability(),
+                mdbx_options,
+            )
+            .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            if let Some(l1_cfg) = l1_cache_cfg {
+                let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
+                let l1_stats = cached.stats_handle();
+                let (writer, reader) = cached.into_split_handles();
+                let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
+                let state = ChainState::with_backend(writer, limits);
+                ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                let decision = inspect_persisted_state(
+                    &state,
+                    config.chain_id,
+                    true,
+                    config.reset_from_snapshot,
+                    &path.display().to_string(),
+                )?;
+                Ok((
+                    OpenedChainState::MdbxCached {
+                        state: Box::new(state),
+                        shared_backend,
+                        l1_stats,
+                    },
+                    decision,
+                ))
+            } else {
+                let backend = Arc::new(raw_backend);
+                let shared_backend: Arc<dyn FinalizedBackend> =
+                    Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+                let state = ChainState::with_backend(backend, limits);
+                // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
+                // the marker file is gone; checked before anything reads the partial store.
+                ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                let decision = inspect_persisted_state(
+                    &state,
+                    config.chain_id,
+                    true,
+                    config.reset_from_snapshot,
+                    &path.display().to_string(),
+                )?;
+                Ok((
+                    OpenedChainState::Mdbx {
+                        state: Box::new(state),
+                        shared_backend,
+                    },
+                    decision,
+                ))
+            }
         }
     }
 }
@@ -6130,7 +6246,13 @@ impl NodeRuntime {
         let is_producer_or_finalizer = !producer_cfg.producer_names.is_empty()
             || !producer_cfg.signature_providers.is_empty()
             || producer_cfg.signature_provider_file.is_some()
-            || producer_cfg.ha_mesh.as_ref().is_some_and(|h| h.enabled);
+            || producer_cfg.ha_mesh.as_ref().is_some_and(|h| h.enabled)
+            || key_store.finalizer_key_count() > 0;
+        let l1_cache_cfg = storage_cfg.l1_cache_config()?;
+        crate::config::ensure_l1_cache_not_enabled_on_producer(
+            storage_cfg.hot_row_cache_mb,
+            is_producer_or_finalizer,
+        )?;
         storage_cfg
             .durability
             .warn_if_producer_relaxed(is_producer_or_finalizer);
@@ -6142,10 +6264,20 @@ impl NodeRuntime {
                 "configured relaxed storage durability cadence (clean shutdown and Savanna safety.dat SB-04 remain strictly durable)"
             );
         }
+        if let Some(ref l1_cfg) = l1_cache_cfg {
+            tracing::info!(
+                hot_row_cache_mb = storage_cfg.hot_row_cache_mb,
+                capacity_bytes = l1_cfg.capacity_bytes,
+                max_entry_bytes = l1_cfg.max_entry_bytes,
+                negative_pct = l1_cfg.negative_pct,
+                "enabled Phase 1 read-tier 64-shard S3-FIFO L1 hot-row cache (writer consensus reads bypass L1)"
+            );
+        }
 
         let mdbx_options = storage_cfg.mdbx_options()?;
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let state_durability = storage_cfg.durability;
+        let l1_cache_open = l1_cache_cfg.clone();
         let (mut opened_state, resume_decision, mut reversible_wal_guard) =
             tokio::task::spawn_blocking(move || {
                 open_and_probe_state_with_options(
@@ -6153,6 +6285,7 @@ impl NodeRuntime {
                     &wal_settings,
                     mdbx_options,
                     state_durability,
+                    l1_cache_open,
                 )
             })
             .await
@@ -6261,11 +6394,7 @@ impl NodeRuntime {
             && let BootstrapSource::Snapshot(ref snap_path) = bootstrap_source
         {
             // Preserve Savanna downgrade protection BEFORE closing or clearing persisted state.
-            if let OpenedChainState::Mdbx { ref state, .. } = opened_state
-                && state
-                    .get_block_state()?
-                    .is_some_and(|bs| bs.savanna.is_some())
-            {
+            if opened_state.has_savanna_block_state()? {
                 crate::bootstrap::load_snapshot_bootstrap(snap_path).context(
                     "refusing to replace Savanna state without a valid Savanna snapshot; use a separate data directory for legacy DPoS",
                 )?;
@@ -6322,38 +6451,58 @@ impl NodeRuntime {
             // before spawning readers/servers.
             let wal_settings_reopen = storage_cfg.reversible_wal_settings(&config.data_dir);
             let reopen_mdbx_durability = state_durability.state_mdbx_durability();
+            let reopen_l1_cfg = l1_cache_cfg.clone();
             let (reopened_state, reopened_wal_guard) =
                 tokio::task::spawn_blocking(move || -> Result<_> {
                     let (limits, wal_guard) = open_node_reversible_wal(&wal_settings_reopen)?;
-                    let backend = Arc::new(
-                        MdbxBackend::open_or_create_with_options(
-                            &mdbx_path,
-                            reopen_mdbx_durability,
-                            mdbx_options,
-                        )
-                        .with_context(|| {
-                            format!("failed reopening mdbx state at {}", mdbx_path.display())
-                        })?,
-                    );
-                    let shared: Arc<dyn FinalizedBackend> =
-                        Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-                    let state = ChainState::with_backend(backend, limits);
-                    anyhow::ensure!(
-                        !state
-                            .has_incomplete_snapshot_load()
-                            .context("failed checking snapshot load sentinel after bulk import")?,
-                        "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
-                    );
-                    state
-                        .sync_backend()
-                        .context("failed syncing state after snapshot bulk import")?;
-                    Ok((
+                    let raw_backend = MdbxBackend::open_or_create_with_options(
+                        &mdbx_path,
+                        reopen_mdbx_durability,
+                        mdbx_options,
+                    )
+                    .with_context(|| {
+                        format!("failed reopening mdbx state at {}", mdbx_path.display())
+                    })?;
+                    let opened = if let Some(l1_cfg) = reopen_l1_cfg {
+                        let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
+                        let l1_stats = cached.stats_handle();
+                        let (writer, reader) = cached.into_split_handles();
+                        let shared: Arc<dyn FinalizedBackend> = Arc::new(reader);
+                        let state = ChainState::with_backend(writer, limits);
+                        anyhow::ensure!(
+                            !state
+                                .has_incomplete_snapshot_load()
+                                .context("failed checking snapshot load sentinel after bulk import")?,
+                            "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
+                        );
+                        state
+                            .sync_backend()
+                            .context("failed syncing state after snapshot bulk import")?;
+                        OpenedChainState::MdbxCached {
+                            state: Box::new(state),
+                            shared_backend: shared,
+                            l1_stats,
+                        }
+                    } else {
+                        let backend = Arc::new(raw_backend);
+                        let shared: Arc<dyn FinalizedBackend> =
+                            Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+                        let state = ChainState::with_backend(backend, limits);
+                        anyhow::ensure!(
+                            !state
+                                .has_incomplete_snapshot_load()
+                                .context("failed checking snapshot load sentinel after bulk import")?,
+                            "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
+                        );
+                        state
+                            .sync_backend()
+                            .context("failed syncing state after snapshot bulk import")?;
                         OpenedChainState::Mdbx {
                             state: Box::new(state),
                             shared_backend: shared,
-                        },
-                        wal_guard,
-                    ))
+                        }
+                    };
+                    Ok((opened, wal_guard))
                 })
                 .await
                 .map_err(|e| anyhow!("state reopen task panicked: {e}"))??;
@@ -6371,6 +6520,7 @@ impl NodeRuntime {
             bootstrap_source = BootstrapSource::PreloadedSnapshot;
         }
 
+        let l1_cache_stats = opened_state.l1_cache_stats();
         let state_path_for_telemetry = persistent_state_path(&config);
         let boot_label_placeholder = match &bootstrap_source {
             BootstrapSource::Resumed => format!("resumed {}", config.backend.as_str()),
@@ -6406,6 +6556,9 @@ impl NodeRuntime {
                 .collect(),
             finalizer_keys_count,
         });
+        if let Some(ref l1_stats) = l1_cache_stats {
+            telemetry.attach_l1_cache_stats(l1_stats.clone());
+        }
         producer_cfg.bp.validate(config.p2p_listen)?;
         anyhow::ensure!(
             !producer_cfg.bp.peering.rank_by_topology || producer_cfg.topology.enabled,
@@ -7757,6 +7910,7 @@ impl NodeRuntime {
             writer_execution_stack_bytes: startup.execution_stack_bytes,
             account_query_index,
             account_query_seeder,
+            l1_cache_stats,
             finalizer_worker: startup.finalizer_worker,
             local_vote_gossip_task: local_vote_gossip_task.into_inner(),
             vote_workers,
@@ -7938,6 +8092,47 @@ fn run_writer_thread(
                 critical_failure,
             );
         }
+        OpenedChainState::MemCached {
+            state,
+            shared_backend,
+            l1_stats,
+        } => {
+            drop(shared_backend);
+            drop(l1_stats);
+            run_writer_loop(
+                config,
+                producer_cfg,
+                storage_cfg,
+                key_store,
+                bootstrap_source,
+                genesis_bytes,
+                legacy_genesis_interrupted,
+                replay_archive,
+                blocks_dir,
+                fork_db_path,
+                snapshot_dir,
+                gossip,
+                local_vote_tx,
+                telemetry,
+                fast_path_counters,
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+                commitment_blocks_committed,
+                account_query_index,
+                drain_trigger_tx,
+                ha_gate,
+                ha_safety_store,
+                ha_threshold_signer,
+                ha_block_index,
+                ha_handoff_ready_tx,
+                *state,
+                cmd_rx,
+                api_queue,
+                ready_tx,
+                critical_failure,
+            );
+        }
         OpenedChainState::Redb {
             state,
             shared_backend,
@@ -7977,11 +8172,93 @@ fn run_writer_thread(
                 critical_failure,
             );
         }
+        OpenedChainState::RedbCached {
+            state,
+            shared_backend,
+            l1_stats,
+        } => {
+            drop(shared_backend);
+            drop(l1_stats);
+            run_writer_loop(
+                config,
+                producer_cfg,
+                storage_cfg,
+                key_store,
+                bootstrap_source,
+                genesis_bytes,
+                legacy_genesis_interrupted,
+                replay_archive,
+                blocks_dir,
+                fork_db_path,
+                snapshot_dir,
+                gossip,
+                local_vote_tx,
+                telemetry,
+                fast_path_counters,
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+                commitment_blocks_committed,
+                account_query_index,
+                drain_trigger_tx,
+                ha_gate,
+                ha_safety_store,
+                ha_threshold_signer,
+                ha_block_index,
+                ha_handoff_ready_tx,
+                *state,
+                cmd_rx,
+                api_queue,
+                ready_tx,
+                critical_failure,
+            );
+        }
         OpenedChainState::Mdbx {
             state,
             shared_backend,
         } => {
             drop(shared_backend);
+            run_writer_loop(
+                config,
+                producer_cfg,
+                storage_cfg,
+                key_store,
+                bootstrap_source,
+                genesis_bytes,
+                legacy_genesis_interrupted,
+                replay_archive,
+                blocks_dir,
+                fork_db_path,
+                snapshot_dir,
+                gossip,
+                local_vote_tx,
+                telemetry,
+                fast_path_counters,
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+                commitment_blocks_committed,
+                account_query_index,
+                drain_trigger_tx,
+                ha_gate,
+                ha_safety_store,
+                ha_threshold_signer,
+                ha_block_index,
+                ha_handoff_ready_tx,
+                *state,
+                cmd_rx,
+                api_queue,
+                ready_tx,
+                critical_failure,
+            );
+        }
+        OpenedChainState::MdbxCached {
+            state,
+            shared_backend,
+            l1_stats,
+        } => {
+            drop(shared_backend);
+            drop(l1_stats);
             run_writer_loop(
                 config,
                 producer_cfg,
@@ -29307,5 +29584,115 @@ mod durability_cadence_tests {
         drop(guard);
         assert!(!path.exists(), "staged snapshot must be removed on drop");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_refuses_l1_hot_row_cache_when_producer_or_finalizer_configured() {
+        use std::str::FromStr;
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_config(root.path().join("data"), ReplayBackendKind::Mdbx);
+        let storage = NodeStorageConfig {
+            hot_row_cache_mb: 64,
+            ..Default::default()
+        };
+        let mut prod = ProducerNodeConfig::default();
+        prod.producer_names
+            .push(Name::from_str("alice").expect("valid name"));
+
+        let err = NodeRuntime::start_with_producer_and_storage(cfg, prod, storage)
+            .await
+            .err()
+            .expect("runtime must refuse L1 cache on producer node");
+        assert!(
+            err.to_string().contains("read-tier only"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn open_and_probe_state_wires_split_l1_handles_and_preserves_zero_overhead_default() {
+        use antelope_state::{StorageSlot, StorageWriteOp, encode_primary_row_key};
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_config(root.path().join("mdbx-off"), ReplayBackendKind::Mdbx);
+        let wal = NodeStorageConfig::default().reversible_wal_settings(&cfg.data_dir);
+
+        // Disabled (`None`): raw Mdbx variant, no L1 wrapper allocated.
+        let (opened_off, _, _wal_guard_off) = open_and_probe_state_with_options(
+            &cfg,
+            &wal,
+            MdbxOptions::default(),
+            NodeDurabilityConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(opened_off, OpenedChainState::Mdbx { .. }));
+        assert!(opened_off.l1_cache_stats().is_none());
+        drop(opened_off);
+
+        // Enabled (`Some`): MdbxCached variant with split writer + reader handles.
+        let cfg_on = test_config(root.path().join("mdbx-on"), ReplayBackendKind::Mdbx);
+        let wal_on = NodeStorageConfig::default().reversible_wal_settings(&cfg_on.data_dir);
+        let (opened_on, _, _wal_guard_on) = open_and_probe_state_with_options(
+            &cfg_on,
+            &wal_on,
+            MdbxOptions::default(),
+            NodeDurabilityConfig::default(),
+            Some(L1CacheConfig::with_capacity_bytes(512 * 1024)),
+        )
+        .unwrap();
+        let l1_stats = opened_on
+            .l1_cache_stats()
+            .expect("cached variant exposes L1 stats handle");
+        let shared_reader = opened_on.shared_backend();
+        let OpenedChainState::MdbxCached { state, .. } = opened_on else {
+            panic!("expected OpenedChainState::MdbxCached");
+        };
+
+        let key = encode_primary_row_key(1, 2, 3, 4).to_vec();
+        state
+            .backend()
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: key.clone(),
+                    value: b"cached_row".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        // Writer read bypasses L1 (0 misses/hits).
+        assert_eq!(
+            state
+                .backend()
+                .get(StorageSlot::KeyValue, &key)
+                .unwrap()
+                .as_deref(),
+            Some(b"cached_row".as_slice())
+        );
+        assert_eq!(l1_stats.stats().misses_total, 0);
+        // Reader handle serves through L1 (miss then hit) and refuses writes.
+        assert_eq!(
+            shared_reader
+                .get(StorageSlot::KeyValue, &key)
+                .unwrap()
+                .as_deref(),
+            Some(b"cached_row".as_slice())
+        );
+        assert_eq!(
+            shared_reader
+                .get(StorageSlot::KeyValue, &key)
+                .unwrap()
+                .as_deref(),
+            Some(b"cached_row".as_slice())
+        );
+        assert_eq!(l1_stats.stats().misses_total, 1);
+        assert_eq!(l1_stats.stats().hits_total, 1);
+        assert!(shared_reader.clear_all().is_err());
     }
 }

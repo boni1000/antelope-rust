@@ -1644,6 +1644,20 @@ pub struct RunNodeArgs {
     /// `periodic`, or `none`; inherits `--durability` / `[node].durability` when omitted).
     #[arg(long, value_name = "MODE")]
     pub ship_durability: Option<antelope_node::durability::DurabilityCadence>,
+
+    /// Hard RAM budget in MiB for the scan-resistant S3-FIFO L1 hot-row cache over finalized
+    /// read-only state (`0` = disabled; Phase 1 is read-tier only and refused on producers/finalizers).
+    #[arg(long, value_name = "MB")]
+    pub hot_row_cache_mb: Option<u64>,
+
+    /// Maximum `key.len() + value.len()` in bytes eligible for L1 hot-row caching (default: 65536).
+    #[arg(long, value_name = "BYTES")]
+    pub hot_row_cache_max_entry_bytes: Option<usize>,
+
+    /// Maximum percentage (`0..=50`, default: 15) of L1 hot-row cache data budget reserved for
+    /// Ghost-gated negative (`Absent`) entries (`0` disables negative caching).
+    #[arg(long, value_name = "PCT")]
+    pub hot_row_cache_negative_pct: Option<u8>,
 }
 
 impl RunNodeArgs {
@@ -1775,6 +1789,9 @@ impl RunNodeArgs {
             sync_interval_ms: self.sync_interval_ms,
             blocks_durability: self.blocks_durability,
             ship_durability: self.ship_durability,
+            hot_row_cache_mb: self.hot_row_cache_mb,
+            hot_row_cache_max_entry_bytes: self.hot_row_cache_max_entry_bytes,
+            hot_row_cache_negative_pct: self.hot_row_cache_negative_pct,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -1921,6 +1938,15 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("log_max_files", &self.log_max_files)
             .field("status_interval_secs", &self.status_interval_secs)
             .field("log_produced_blocks", &self.log_produced_blocks)
+            .field("hot_row_cache_mb", &self.hot_row_cache_mb)
+            .field(
+                "hot_row_cache_max_entry_bytes",
+                &self.hot_row_cache_max_entry_bytes,
+            )
+            .field(
+                "hot_row_cache_negative_pct",
+                &self.hot_row_cache_negative_pct,
+            )
             .finish()
     }
 }

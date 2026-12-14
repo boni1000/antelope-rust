@@ -26,7 +26,10 @@ use antelope_chain::{
     parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
 };
 use antelope_primitives::{ChainSpec, Checksum256, Name};
-use antelope_state::{ChainbaseTable, StorageSlot};
+use antelope_state::{
+    ChainbaseTable, DEFAULT_L1_MAX_ENTRY_BYTES, DEFAULT_L1_NEGATIVE_PCT, L1CacheConfig,
+    MAX_L1_NEGATIVE_PCT, StorageSlot,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, de};
 
@@ -796,7 +799,25 @@ pub struct ShipConfigSection {
     pub sync_interval_ms: Option<u64>,
 }
 
-/// Multi-format `[blocks]` and `[ship]` runtime storage configuration consumed by
+/// Default L1 hot-row cache budget in MiB (`0` = disabled, zero wrapper allocation / zero overhead).
+pub const DEFAULT_HOT_ROW_CACHE_MB: u64 = 0;
+
+/// `[storage]` section of an `antelope-node` TOML configuration file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfigSection {
+    /// Byte budget in MiB for the scan-resistant 64-shard S3-FIFO L1 hot-row cache over
+    /// finalized read-only state (`0` = disabled, zero overhead). Phase 1 is read-tier only and
+    /// is refused at startup when producer or Savanna finalizer signing is configured.
+    pub hot_row_cache_mb: Option<u64>,
+    /// Maximum `key.len() + value.len()` in bytes eligible for L1 caching (default `65536` = 64 KiB).
+    pub hot_row_cache_max_entry_bytes: Option<usize>,
+    /// Maximum percentage (`0..=50`, default `15`) of the L1 shard data budget usable for
+    /// Ghost-gated negative (`Absent`) entries (`0` disables negative caching).
+    pub hot_row_cache_negative_pct: Option<u8>,
+}
+
+/// Multi-format `[blocks]`, `[ship]`, and `[storage]` runtime storage configuration consumed by
 /// [`crate::node_runtime::NodeRuntime::start_with_storage_options`] and
 /// [`crate::node_runtime::NodeRuntime::start_with_producer_and_storage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -886,6 +907,12 @@ pub struct NodeStorageConfig {
     /// Resolved filesystem `fsync` durability policy for node state/`fork_db`, block log, and SHiP.
     /// Savanna `FileSafetyStore` (`safety.dat`, `SB-04`) is NEVER relaxed by this setting.
     pub durability: NodeDurabilityConfig,
+    /// Hard RAM budget in MiB for the read-tier S3-FIFO L1 hot-row cache (`0` = disabled).
+    pub hot_row_cache_mb: u64,
+    /// Maximum `key.len() + value.len()` in bytes eligible for L1 caching (default `65536`).
+    pub hot_row_cache_max_entry_bytes: usize,
+    /// Maximum percentage (`0..=50`, default `15`) of shard data budget usable for negative entries.
+    pub hot_row_cache_negative_pct: u8,
 }
 
 impl Default for NodeStorageConfig {
@@ -928,6 +955,9 @@ impl Default for NodeStorageConfig {
             snapshot_sort_memory_mb: DEFAULT_SNAPSHOT_SORT_MEMORY_MB,
             snapshot_temp_dir: None,
             durability: NodeDurabilityConfig::default(),
+            hot_row_cache_mb: DEFAULT_HOT_ROW_CACHE_MB,
+            hot_row_cache_max_entry_bytes: DEFAULT_L1_MAX_ENTRY_BYTES,
+            hot_row_cache_negative_pct: DEFAULT_L1_NEGATIVE_PCT,
         }
     }
 }
@@ -1010,6 +1040,72 @@ impl NodeStorageConfig {
             temp_dir: Some(temp_dir),
         })
     }
+
+    /// Validates `[storage]` L1 hot-row cache settings and returns `Ok(None)` when disabled
+    /// (`hot_row_cache_mb == 0`, zero overhead `FM-02`), or `Ok(Some(L1CacheConfig))` when enabled.
+    pub fn l1_cache_config(&self) -> Result<Option<L1CacheConfig>> {
+        validate_l1_cache_options(
+            self.hot_row_cache_mb,
+            self.hot_row_cache_max_entry_bytes,
+            self.hot_row_cache_negative_pct,
+        )
+    }
+}
+
+/// Validates `[storage]` L1 hot-row cache knobs and converts MiB into a validated [`L1CacheConfig`].
+pub fn validate_l1_cache_options(
+    hot_row_cache_mb: u64,
+    max_entry_bytes: usize,
+    negative_pct: u8,
+) -> Result<Option<L1CacheConfig>> {
+    anyhow::ensure!(
+        max_entry_bytes >= 1,
+        "[storage].hot_row_cache_max_entry_bytes must be >= 1 (got {max_entry_bytes})"
+    );
+    anyhow::ensure!(
+        negative_pct <= MAX_L1_NEGATIVE_PCT,
+        "[storage].hot_row_cache_negative_pct ({negative_pct}) must be in 0..={MAX_L1_NEGATIVE_PCT}"
+    );
+    if hot_row_cache_mb == 0 {
+        return Ok(None);
+    }
+    let cap_u64 = hot_row_cache_mb.checked_mul(1024 * 1024).ok_or_else(|| {
+        anyhow::anyhow!("[storage].hot_row_cache_mb ({hot_row_cache_mb}) overflows u64")
+    })?;
+    let capacity_bytes = usize::try_from(cap_u64)
+        .ok()
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "[storage].hot_row_cache_mb ({hot_row_cache_mb}) exceeds addressable memory on this platform"
+            )
+        })?;
+    let cfg = L1CacheConfig {
+        capacity_bytes,
+        max_entry_bytes,
+        negative_pct,
+        serve_writer_reads: false,
+        shadow_verify: false,
+    };
+    cfg.validate()
+        .map_err(|e| anyhow::anyhow!("invalid [storage] L1 hot-row cache config: {e}"))?;
+    Ok(Some(cfg))
+}
+
+/// Fail-closed Phase 1 guardrail refusing `[storage].hot_row_cache_mb > 0` on block producer or
+/// Savanna finalizer nodes until Phase 1B consensus promotion completes.
+pub fn ensure_l1_cache_not_enabled_on_producer(
+    hot_row_cache_mb: u64,
+    is_producer_or_finalizer: bool,
+) -> Result<()> {
+    if hot_row_cache_mb > 0 && is_producer_or_finalizer {
+        bail!(
+            "refusing to start with [storage].hot_row_cache_mb = {hot_row_cache_mb} while block \
+             producer or Savanna finalizer signing is enabled: Phase 1 L1 hot-row cache is \
+             read-tier only (off-producer) until Phase 1B consensus promotion completes"
+        );
+    }
+    Ok(())
 }
 
 fn validate_mdbx_geometry_mb(max_size_gb: u64, growth_step_mb: u64) -> Result<(usize, usize)> {
@@ -1425,6 +1521,8 @@ pub struct NodeConfigFile {
     pub chain: ChainConfigSection,
     /// Core node runtime storage and execution configuration.
     pub node: NodeConfigSection,
+    /// Optional finalized-state L1 hot-row cache configuration (`[storage]`).
+    pub storage: StorageConfigSection,
     /// Multi-format block-log storage (`NativeV1`, `NativeV2`, `Spring`, `Hybrid`) configuration.
     pub blocks: BlocksConfigSection,
     /// Optional signed telemetry and read-only producer schedule recommendations.
@@ -1610,6 +1708,9 @@ pub struct RunCliOverrides {
     pub sync_interval_ms: Option<u64>,
     pub blocks_durability: Option<DurabilityCadence>,
     pub ship_durability: Option<DurabilityCadence>,
+    pub hot_row_cache_mb: Option<u64>,
+    pub hot_row_cache_max_entry_bytes: Option<usize>,
+    pub hot_row_cache_negative_pct: Option<u8>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1763,6 +1864,15 @@ impl fmt::Debug for RunCliOverrides {
             .field("sync_interval_ms", &self.sync_interval_ms)
             .field("blocks_durability", &self.blocks_durability)
             .field("ship_durability", &self.ship_durability)
+            .field("hot_row_cache_mb", &self.hot_row_cache_mb)
+            .field(
+                "hot_row_cache_max_entry_bytes",
+                &self.hot_row_cache_max_entry_bytes,
+            )
+            .field(
+                "hot_row_cache_negative_pct",
+                &self.hot_row_cache_negative_pct,
+            )
             .finish()
     }
 }
@@ -1910,6 +2020,12 @@ pub struct ResolvedRunOptions {
     pub log_produced_blocks: ProducedBlockLogMode,
     /// Resolved filesystem `fsync` durability policies for `[node]`, `[blocks]`, and `[ship]`.
     pub durability: NodeDurabilityConfig,
+    /// `[storage] hot_row_cache_mb` (`0` = disabled).
+    pub hot_row_cache_mb: u64,
+    /// `[storage] hot_row_cache_max_entry_bytes` (default `65536`).
+    pub hot_row_cache_max_entry_bytes: usize,
+    /// `[storage] hot_row_cache_negative_pct` (`0..=50`, default `15`).
+    pub hot_row_cache_negative_pct: u8,
 }
 
 impl ResolvedRunOptions {
@@ -1955,6 +2071,9 @@ impl ResolvedRunOptions {
             snapshot_sort_memory_mb: self.snapshot_sort_memory_mb,
             snapshot_temp_dir: self.snapshot_temp_dir.clone(),
             durability: self.durability,
+            hot_row_cache_mb: self.hot_row_cache_mb,
+            hot_row_cache_max_entry_bytes: self.hot_row_cache_max_entry_bytes,
+            hot_row_cache_negative_pct: self.hot_row_cache_negative_pct,
         }
     }
 
@@ -2121,6 +2240,15 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("status_interval_secs", &self.status_interval_secs)
             .field("log_produced_blocks", &self.log_produced_blocks)
             .field("durability", &self.durability)
+            .field("hot_row_cache_mb", &self.hot_row_cache_mb)
+            .field(
+                "hot_row_cache_max_entry_bytes",
+                &self.hot_row_cache_max_entry_bytes,
+            )
+            .field(
+                "hot_row_cache_negative_pct",
+                &self.hot_row_cache_negative_pct,
+            )
             .finish()
     }
 }
@@ -2819,6 +2947,25 @@ pub fn resolve_run_options(
     };
     durability.validate()?;
 
+    let hot_row_cache_mb = cli
+        .hot_row_cache_mb
+        .or(cfg.storage.hot_row_cache_mb)
+        .unwrap_or(DEFAULT_HOT_ROW_CACHE_MB);
+    let hot_row_cache_max_entry_bytes = cli
+        .hot_row_cache_max_entry_bytes
+        .or(cfg.storage.hot_row_cache_max_entry_bytes)
+        .unwrap_or(DEFAULT_L1_MAX_ENTRY_BYTES);
+    let hot_row_cache_negative_pct = cli
+        .hot_row_cache_negative_pct
+        .or(cfg.storage.hot_row_cache_negative_pct)
+        .unwrap_or(DEFAULT_L1_NEGATIVE_PCT);
+    let _ = validate_l1_cache_options(
+        hot_row_cache_mb,
+        hot_row_cache_max_entry_bytes,
+        hot_row_cache_negative_pct,
+    )?;
+    ensure_l1_cache_not_enabled_on_producer(hot_row_cache_mb, is_producer_or_finalizer)?;
+
     cfg.topology.validate()?;
     let bp = crate::bp_peering::BpOptions {
         mode: cfg.p2p.bp_auth_mode,
@@ -3039,6 +3186,9 @@ pub fn resolve_run_options(
                 .unwrap_or_else(|| ProducedBlockLogMode::default_for(resolved_fmt))
         },
         durability,
+        hot_row_cache_mb,
+        hot_row_cache_max_entry_bytes,
+        hot_row_cache_negative_pct,
     })
 }
 
@@ -6561,5 +6711,166 @@ spec = "specs/vaulta.toml"
             .unwrap();
             assert!(resolve_run_options(Some(parsed), bad_cli).is_err());
         }
+    }
+
+    #[test]
+    fn storage_l1_hot_row_cache_defaults_overrides_validation_and_bp_guard() {
+        let base_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+"#;
+        // 1. Default is disabled (`0` = zero overhead, `l1_cache_config() == None`).
+        let parsed = NodeConfigFile::from_toml_str(base_toml).unwrap();
+        let default = resolve_run_options(Some(parsed), RunCliOverrides::default()).unwrap();
+        assert_eq!(default.hot_row_cache_mb, 0);
+        assert_eq!(default.hot_row_cache_max_entry_bytes, 65_536);
+        assert_eq!(default.hot_row_cache_negative_pct, 15);
+        assert!(
+            default
+                .storage_config()
+                .l1_cache_config()
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. `[storage]` section parses and CLI overrides take precedence.
+        let with_storage = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+hot_row_cache_mb = 256
+hot_row_cache_max_entry_bytes = 32768
+hot_row_cache_negative_pct = 20
+"#;
+        let parsed = NodeConfigFile::from_toml_str(with_storage).unwrap();
+        let resolved = resolve_run_options(
+            Some(parsed.clone()),
+            RunCliOverrides {
+                hot_row_cache_mb: Some(512),
+                hot_row_cache_negative_pct: Some(10),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.hot_row_cache_mb, 512);
+        assert_eq!(resolved.hot_row_cache_max_entry_bytes, 32_768);
+        assert_eq!(resolved.hot_row_cache_negative_pct, 10);
+        let l1_cfg = resolved
+            .storage_config()
+            .l1_cache_config()
+            .unwrap()
+            .expect("enabled L1 cache config");
+        assert_eq!(l1_cfg.capacity_bytes, 512 * 1024 * 1024);
+        assert_eq!(l1_cfg.max_entry_bytes, 32_768);
+        assert_eq!(l1_cfg.negative_pct, 10);
+        assert!(!l1_cfg.serve_writer_reads);
+        assert!(!l1_cfg.shadow_verify);
+
+        // 3. Unknown field in `[storage]` is rejected (`deny_unknown_fields`).
+        let bad_field = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+hot_row_cache_mbs = 128
+"#;
+        assert!(NodeConfigFile::from_toml_str(bad_field).is_err());
+
+        // 4. Bounds validation: negative_pct > 50 or max_entry_bytes == 0 rejected.
+        assert!(
+            resolve_run_options(
+                Some(parsed.clone()),
+                RunCliOverrides {
+                    hot_row_cache_negative_pct: Some(51),
+                    ..RunCliOverrides::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_run_options(
+                Some(parsed),
+                RunCliOverrides {
+                    hot_row_cache_max_entry_bytes: Some(0),
+                    ..RunCliOverrides::default()
+                },
+            )
+            .is_err()
+        );
+
+        // 5. Fail-closed BP/finalizer guardrail: refuse `hot_row_cache_mb > 0` whenever
+        //    producer names, signature providers, signature_provider_file, or `[ha_mesh]` are set.
+        let bp_name_err = resolve_run_options(
+            Some(
+                NodeConfigFile::from_toml_str(
+                    r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+hot_row_cache_mb = 128
+
+[producer]
+names = ["alice"]
+"#,
+                )
+                .unwrap(),
+            ),
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            bp_name_err.to_string().contains("read-tier only"),
+            "unexpected error: {bp_name_err}"
+        );
+
+        let sig_prov_err = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(with_storage).unwrap()),
+            RunCliOverrides {
+                signature_providers: vec!["PUB_BLS_dummy=KEY:PVT_BLS_dummy".into()],
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            sig_prov_err.to_string().contains("Phase 1B"),
+            "unexpected error: {sig_prov_err}"
+        );
+
+        let sig_file_err = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(with_storage).unwrap()),
+            RunCliOverrides {
+                signature_provider_file: Some(PathBuf::from("keys.txt")),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            sig_file_err.to_string().contains("read-tier only"),
+            "unexpected error: {sig_file_err}"
+        );
+
+        // Disabled (`hot_row_cache_mb = 0`) remains 100% allowed on producers/finalizers!
+        let bp_disabled = resolve_run_options(
+            Some(
+                NodeConfigFile::from_toml_str(
+                    r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+hot_row_cache_mb = 0
+
+[producer]
+names = ["alice"]
+"#,
+                )
+                .unwrap(),
+            ),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(bp_disabled.hot_row_cache_mb, 0);
     }
 }
