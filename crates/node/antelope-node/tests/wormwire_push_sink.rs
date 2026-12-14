@@ -25,7 +25,7 @@ use antelope_state::{
     encode_table_key, encode_u64_key,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -130,6 +130,14 @@ impl MockWormServer {
         let listener = TcpListener::bind(bind_addr)
             .await
             .expect("bind loopback mock WormWire listener");
+        Self::from_listener(listener, cfg, shared_state)
+    }
+
+    fn from_listener(
+        listener: TcpListener,
+        cfg: MockServerConfig,
+        shared_state: Option<Arc<Mutex<MockWormState>>>,
+    ) -> Self {
         let addr = listener.local_addr().expect("mock listener local_addr");
         let state = shared_state.unwrap_or_else(|| Arc::new(Mutex::new(MockWormState::default())));
         let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<()>(16);
@@ -2354,12 +2362,48 @@ fn row_key(prefix: &str, code: u64, primary_key: u64) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A loopback port with nothing listening (yet).
-async fn unused_loopback_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr
+/// Bind without listening so connections fail during the outage, while
+/// parallel tests cannot claim the endpoint and receive this worker's queue.
+struct OfflineServer(TcpSocket);
+
+impl OfflineServer {
+    fn reserve() -> Self {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        Self(socket)
+    }
+
+    fn endpoint(&self) -> String {
+        self.0.local_addr().unwrap().to_string()
+    }
+
+    fn start(
+        self,
+        cfg: MockServerConfig,
+        state: Option<Arc<Mutex<MockWormState>>>,
+    ) -> MockWormServer {
+        MockWormServer::from_listener(self.0.listen(1024).unwrap(), cfg, state)
+    }
+}
+
+#[tokio::test]
+async fn offline_endpoint_stays_reserved_until_recovery() {
+    let offline = OfflineServer::reserve();
+    let addr = offline.0.local_addr().unwrap();
+    // A bound socket can time out instead of returning connection refused.
+    let dial = tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await;
+    assert!(
+        !matches!(dial, Ok(Ok(_))),
+        "offline socket accepted a connection"
+    );
+    assert!(
+        TcpListener::bind(addr).await.is_err(),
+        "another test could claim the outage endpoint"
+    );
+    let server = offline.start(MockServerConfig::default(), None);
+    assert_eq!(server.addr, addr);
+    TcpStream::connect(addr).await.unwrap();
+    server.stop().await;
 }
 
 fn stored_gap_marker(state: &Arc<Mutex<MockWormState>>, prefix: &str) -> Option<WormDbGapMarker> {
@@ -2401,10 +2445,10 @@ fn fast_reconnect_cfg(endpoint: String) -> WormDbPushConfig {
 
 #[tokio::test]
 async fn queue_overflow_latches_gap_and_halts_kv() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         queue_capacity: 4,
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
     let stats = handle.stats();
@@ -2427,7 +2471,7 @@ async fn queue_overflow_latches_gap_and_halts_kv() {
     assert_eq!(snap.events_dropped, 16);
 
     // WormDB comes back: the four pre-gap blocks are delivered, then the marker, then nothing.
-    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    let server = offline.start(MockServerConfig::default(), None);
     wait_until(Duration::from_secs(5), || {
         stored_gap_marker(&server.state, "antelope:").is_some()
     })
@@ -2454,11 +2498,11 @@ async fn queue_overflow_latches_gap_and_halts_kv() {
 
 #[tokio::test]
 async fn disconnected_worker_drains_rx_within_byte_budget() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         // Far below the outage backlog: only draining while disconnected avoids a gap.
         queue_capacity: 8,
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
     let stats = handle.stats();
@@ -2482,7 +2526,7 @@ async fn disconnected_worker_drains_rx_within_byte_budget() {
         "the backlog is charged to the byte budget"
     );
 
-    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    let server = offline.start(MockServerConfig::default(), None);
     wait_until(Duration::from_secs(10), || {
         stats.snapshot().blocks_pushed == u64::from(BLOCKS)
     })
@@ -2502,10 +2546,10 @@ async fn disconnected_worker_drains_rx_within_byte_budget() {
 
 #[tokio::test]
 async fn queue_byte_budget_latches_queue_bytes_gap() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         queue_max_bytes: 4_096,
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
     let stats = handle.stats();
@@ -2524,12 +2568,12 @@ async fn queue_byte_budget_latches_queue_bytes_gap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overflow_block_waits_for_space_before_latching() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         queue_max_bytes: 2_048,
         overflow: WormDbOverflowPolicy::Block,
         block_timeout_ms: 150,
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
     let sender = handle.sender().expect("sender");
@@ -3261,11 +3305,11 @@ async fn gate_at_byte_budget_still_admits_lib_advance_in_continue_mode() {
 
 #[tokio::test]
 async fn continue_mode_outage_drops_count_as_one_gap() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         queue_max_bytes: 8 * 1024,
         on_gap: Some(WormDbGapPolicy::Continue),
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
     let stats = handle.stats();
@@ -3295,7 +3339,7 @@ async fn continue_mode_outage_drops_count_as_one_gap() {
     );
     assert_eq!(during.gap_first_missing_block, first_missing);
 
-    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    let server = offline.start(MockServerConfig::default(), None);
     wait_until(Duration::from_secs(10), || {
         let snap = stats.snapshot();
         snap.blocks_pushed == u64::from(first_missing - 1) && snap.queued_bytes == 0
@@ -3319,12 +3363,12 @@ async fn continue_mode_outage_drops_count_as_one_gap() {
 
 #[tokio::test]
 async fn continue_mode_outage_bounds_and_coalesces_lib_advances() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let queue_max_bytes = 8 * 1024;
     let cfg = WormDbPushConfig {
         queue_max_bytes,
         on_gap: Some(WormDbGapPolicy::Continue),
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
     let stats = handle.stats();
@@ -3363,7 +3407,7 @@ async fn continue_mode_outage_bounds_and_coalesces_lib_advances() {
     assert_eq!(during.gaps_total, 1);
     assert_eq!(during.drops.queue_bytes, 1);
 
-    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    let server = offline.start(MockServerConfig::default(), None);
     wait_until(Duration::from_secs(10), || {
         let snap = stats.snapshot();
         snap.blocks_pushed == u64::from(last_block)
@@ -3398,12 +3442,12 @@ async fn continue_mode_outage_bounds_and_coalesces_lib_advances() {
 async fn control_events_past_the_headroom_are_dropped_as_queue_bytes() {
     // The worker never runs while the reverts are enqueued, so nothing is released: control
     // events may exceed the block budget only by the fixed headroom.
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let queue_max_bytes = 4 * 1024;
     let cfg = WormDbPushConfig {
         queue_max_bytes,
         on_gap: Some(WormDbGapPolicy::Continue),
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
     let stats = handle.stats();
@@ -3447,11 +3491,11 @@ async fn revert_too_large_for_headroom_is_enqueued_without_its_restore_list() {
     // The worker never runs while these are enqueued. A revert whose core restore list does not
     // fit the control headroom is still enqueued, without the list (the undo journal rolls the
     // block back), instead of being dropped as a queue-bytes gap.
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let queue_max_bytes = 4 * 1024;
     let cfg = WormDbPushConfig {
         queue_max_bytes,
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
     let stats = handle.stats();
@@ -3470,10 +3514,10 @@ async fn revert_too_large_for_headroom_is_enqueued_without_its_restore_list() {
 
 #[tokio::test]
 async fn continue_mode_marker_keeps_last_good_block_of_rejection() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         on_gap: Some(WormDbGapPolicy::Continue),
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
     let stats = handle.stats();
@@ -3490,15 +3534,13 @@ async fn continue_mode_marker_keeps_last_good_block_of_rejection() {
     assert!(handle.try_enqueue(chained(12, vec![kv_row(0x10, 12, b"twelve")])));
     let_worker_go_idle().await;
 
-    let server = MockWormServer::start_on(
-        addr,
+    let server = offline.start(
         MockServerConfig {
             reject_set_key_containing: Some(b"action:11:".to_vec()),
             ..MockServerConfig::default()
         },
         None,
-    )
-    .await;
+    );
     wait_until(Duration::from_secs(5), || {
         !stored_gaps_list(&server.state, "antelope:").is_empty()
             && stats.snapshot().queued_bytes == 0
@@ -3520,10 +3562,10 @@ async fn continue_mode_marker_keeps_last_good_block_of_rejection() {
 
 #[tokio::test]
 async fn rejected_event_in_burst_halts_before_later_events_of_that_burst() {
-    let addr = unused_loopback_addr().await;
+    let offline = OfflineServer::reserve();
     let cfg = WormDbPushConfig {
         queue_max_bytes: 4_096,
-        ..fast_reconnect_cfg(addr.to_string())
+        ..fast_reconnect_cfg(offline.endpoint())
     };
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
     let stats = handle.stats();
@@ -3543,15 +3585,13 @@ async fn rejected_event_in_burst_halts_before_later_events_of_that_burst() {
     assert!(!handle.try_enqueue(chained(13, vec![kv_row(0x10, 13, &[0x13; 4_000])])));
     assert_eq!(stats.snapshot().gap_first_missing_block, 13);
 
-    let server = MockWormServer::start_on(
-        addr,
+    let server = offline.start(
         MockServerConfig {
             reject_set_key_containing: Some(b"action:11:".to_vec()),
             ..MockServerConfig::default()
         },
         None,
-    )
-    .await;
+    );
     wait_until(Duration::from_secs(5), || {
         stored_gap_marker(&server.state, "antelope:").is_some()
     })
@@ -3809,8 +3849,8 @@ async fn kv_revert_prefers_core_restore_preimages_and_applies_filters() {
 async fn kv_revert_chained_blocks_use_local_preimages() {
     let r_key = full_key(&rel_row(0x91, 1));
     // Everything is queued while WormDB is down, so the four events go out as one burst.
-    let addr = unused_loopback_addr().await;
-    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(addr.to_string())).expect("spawn");
+    let offline = OfflineServer::reserve();
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(offline.endpoint())).expect("spawn");
     let stats = handle.stats();
     assert!(handle.try_enqueue(chained(20, vec![kv_row(0x91, 1, b"b1")])));
     assert!(handle.try_enqueue(chained(21, vec![kv_row(0x91, 1, b"b2")])));
@@ -3818,8 +3858,7 @@ async fn kv_revert_chained_blocks_use_local_preimages() {
     assert!(handle.try_enqueue(reverted(20, block_id(20), block_id(19), Vec::new())));
 
     let state = seeded_state(&[(std::str::from_utf8(&r_key).unwrap(), b"b0".to_vec())]);
-    let server =
-        MockWormServer::start_on(addr, MockServerConfig::default(), Some(Arc::clone(&state))).await;
+    let server = offline.start(MockServerConfig::default(), Some(Arc::clone(&state)));
     wait_until(Duration::from_secs(5), || {
         stats.snapshot().reverts_pushed == 2
     })
