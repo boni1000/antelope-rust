@@ -2,6 +2,7 @@
 
 use std::{fs, path::Path, process::Command};
 
+use antelope_chain::TxAccessRecord;
 use antelope_node::{
     genesis::{resolve_legacy_spring_genesis, seed_legacy_genesis_checkpoint_state},
     replay::{ReplayReport, read_ship_deltas_file, write_binary_blocks_file},
@@ -123,13 +124,16 @@ fn replay_cli_validates_legacy_snapshot_exports_and_hands_off_to_savanna() -> Re
     write_binary_blocks_file(&blocks, &legacy[1..])?;
     let checkpoint = root.join("legacy-33.bin");
     let deltas = root.join("legacy.ndjson");
+    let access_log = root.join("nested").join("legacy-access.ndjson");
     let report = run(
         replay(&initial)
             .arg("--contracts-console")
             .arg("--export-snapshot")
             .arg(&checkpoint)
             .arg("--deltas-out")
-            .arg(&deltas),
+            .arg(&deltas)
+            .arg("--tx-access-log")
+            .arg(&access_log),
         &root.join("legacy.json"),
     )?;
     assert_eq!(report.snapshot_block_num, 1);
@@ -143,6 +147,43 @@ fn replay_cli_validates_legacy_snapshot_exports_and_hands_off_to_savanna() -> Re
         report.head_block_id,
         "00000021316290fa0b1ae8fed9939748186eb2d7e089628ecb41585c2fa7b2c5"
     );
+    let legacy_access_text = fs::read_to_string(&access_log)?;
+    let legacy_access_records: Vec<TxAccessRecord> = legacy_access_text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let expected_legacy_txs: Vec<(u32, u32, String, String)> = legacy[1..]
+        .iter()
+        .flat_map(|raw| {
+            let blk = SignedBlock::from_fc_bytes(raw).expect("decode legacy fixture block");
+            let bn = blk.block_num();
+            blk.transactions
+                .into_iter()
+                .enumerate()
+                .map(move |(idx, r)| {
+                    let trx_id = match r.trx {
+                        antelope_primitives::TransactionReceiptTrx::Packed(p) => {
+                            p.unpack_transaction().unwrap().id().unwrap().to_string()
+                        }
+                        antelope_primitives::TransactionReceiptTrx::Id(id) => id.to_string(),
+                    };
+                    let status = antelope_chain::transaction_status_str(r.header.status).to_owned();
+                    (bn, idx as u32, trx_id, status)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(legacy_access_records.len(), report.txs_applied as usize);
+    assert_eq!(legacy_access_records.len(), expected_legacy_txs.len());
+    for (rec, (bn, tx_idx, trx_id, status)) in
+        legacy_access_records.iter().zip(expected_legacy_txs.iter())
+    {
+        assert_eq!(rec.block_num, *bn);
+        assert_eq!(rec.tx_index, *tx_idx);
+        assert_eq!(rec.trx_id, *trx_id);
+        assert_eq!(rec.status, *status);
+        assert!(!rec.contracts.is_empty());
+    }
     let history = read_ship_deltas_file(&deltas)?;
     assert_eq!(history.len(), 32);
     assert_eq!(history[31].block_id, report.head_block_id);
@@ -174,8 +215,13 @@ fn replay_cli_validates_legacy_snapshot_exports_and_hands_off_to_savanna() -> Re
     assert!(String::from_utf8_lossy(&premature.stderr).contains("first proper Savanna block"));
     assert!(!output.exists());
 
+    let transition_access_log = root.join("transition-access.ndjson");
     let report = run(
-        replay(&checkpoint).arg("--export-snapshot").arg(&output),
+        replay(&checkpoint)
+            .arg("--export-snapshot")
+            .arg(&output)
+            .arg("--tx-access-log")
+            .arg(&transition_access_log),
         &root.join("savanna.json"),
     )?;
     assert_eq!(report.snapshot_block_num, 33);
@@ -186,5 +232,16 @@ fn replay_cli_validates_legacy_snapshot_exports_and_hands_off_to_savanna() -> Re
         report.head_block_id,
         "000000567be185fa3659a7eb779d17b92158a1bc71b7e40b14c227033e0a625c"
     );
+    let transition_access_text = fs::read_to_string(&transition_access_log)?;
+    let transition_access_records: Vec<TxAccessRecord> = transition_access_text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(transition_access_records.len(), report.txs_applied as usize);
+    for rec in &transition_access_records {
+        assert!(rec.block_num >= 34 && rec.block_num <= 86);
+        assert!(!rec.trx_id.is_empty());
+        assert_eq!(rec.status, "executed");
+    }
     Ok(())
 }

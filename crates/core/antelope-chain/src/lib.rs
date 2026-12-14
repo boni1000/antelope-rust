@@ -4,6 +4,7 @@
 //! Layer 4 crate sitting above Layer 1 (`antelope-primitives`, `antelope-crypto`),
 //! Layer 2 (`antelope-state`, `antelope-snapshot`), and Layer 4 peer (`antelope-finality`).
 
+pub mod access_log;
 pub mod authority;
 pub mod controller;
 pub mod deep_hooks;
@@ -20,6 +21,7 @@ pub mod state_adapter;
 pub mod subjective_billing;
 pub mod trx;
 
+pub use access_log::{TxAccessCollector, TxAccessRecord, transaction_status_str};
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
     MAX_PQ_SIG_VERIFICATIONS_PER_TX, PermissionLevelWeight, PermissionLookup, PermissionRecord,

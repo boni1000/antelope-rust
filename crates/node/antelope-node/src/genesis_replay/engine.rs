@@ -136,6 +136,7 @@ impl Engine {
                         no_dup_deferred_id_active: controller
                             .features()
                             .no_duplicate_deferred_id_enabled(),
+                        tx_access_records: out.tx_access_records,
                     },
                     deltas: emit_deltas.then_some(out.ship_deltas),
                     finality_data: Some(out.finality_data),

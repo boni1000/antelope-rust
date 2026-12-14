@@ -1059,6 +1059,10 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "PATH")]
     pub deltas_out: Option<PathBuf>,
 
+    /// Optional output path to stream per-transaction read/write/scan access logs (NDJSON).
+    #[arg(long, value_name = "PATH")]
+    pub tx_access_log: Option<PathBuf>,
+
     /// Optional expected Layer 4 SHiP delta fixture path (NDJSON or JSON array; exits non-zero on any diff).
     #[arg(long, value_name = "PATH")]
     pub verify_ship_deltas: Option<PathBuf>,
@@ -2276,6 +2280,7 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         compare_snapshot: args.compare_snapshot,
         strict_code_meta: args.strict_code_meta,
         deltas_out: args.deltas_out,
+        tx_access_log: args.tx_access_log,
         verify_ship_deltas: args.verify_ship_deltas,
         json_report: args.json_report,
         timeout: Duration::from_secs(args.timeout_secs),
@@ -4233,6 +4238,8 @@ mod tests {
             "--strict-code-meta",
             "--deltas-out",
             "deltas.ndjson",
+            "--tx-access-log",
+            "tx_access.ndjson",
             "--verify-ship-deltas",
             "expected_deltas.ndjson",
             "--json-report",
@@ -4254,6 +4261,7 @@ mod tests {
                 assert_eq!(args.compare_snapshot, Some(PathBuf::from("expected.bin")));
                 assert!(args.strict_code_meta);
                 assert_eq!(args.deltas_out, Some(PathBuf::from("deltas.ndjson")));
+                assert_eq!(args.tx_access_log, Some(PathBuf::from("tx_access.ndjson")));
                 assert_eq!(
                     args.verify_ship_deltas,
                     Some(PathBuf::from("expected_deltas.ndjson"))

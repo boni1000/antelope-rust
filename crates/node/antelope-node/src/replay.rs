@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use antelope_chain::ExecutionTier;
+use antelope_chain::{ExecutionTier, TxAccessRecord};
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
@@ -145,6 +145,8 @@ pub struct ReplayConfig {
     pub strict_code_meta: bool,
     /// Optional path to emit per-block Layer 4 SHiP deltas (NDJSON).
     pub deltas_out: Option<PathBuf>,
+    /// Optional path to stream per-transaction read/write/scan access logs (NDJSON).
+    pub tx_access_log: Option<PathBuf>,
     /// Optional expected Layer 4 SHiP delta fixture (NDJSON or JSON array) to verify against.
     pub verify_ship_deltas: Option<PathBuf>,
     /// Optional path to emit the machine-readable JSON [`ReplayReport`].
@@ -943,6 +945,60 @@ fn replay_snapshot_load_options(
     })
 }
 
+struct TxAccessLogWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
+
+impl TxAccessLogWriter {
+    fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed creating parent directory for --tx-access-log {}",
+                    path.display()
+                )
+            })?;
+        }
+        let file = File::create(path).with_context(|| {
+            format!(
+                "failed creating --tx-access-log output file {}",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: BufWriter::new(file),
+        })
+    }
+
+    fn write_records(&mut self, records: &[TxAccessRecord]) -> Result<()> {
+        for rec in records {
+            serde_json::to_writer(&mut self.writer, rec).with_context(|| {
+                format!(
+                    "failed serializing tx access record to {}",
+                    self.path.display()
+                )
+            })?;
+            self.writer.write_all(b"\n").with_context(|| {
+                format!(
+                    "failed writing tx access log newline to {}",
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.writer
+            .flush()
+            .with_context(|| format!("failed flushing --tx-access-log {}", self.path.display()))
+    }
+}
+
 struct ReplayMetrics {
     blocks_replayed: u64,
     txs_applied: u64,
@@ -950,6 +1006,7 @@ struct ReplayMetrics {
     actions_executed: u64,
     qcs_verified: u64,
     emitted_deltas: Vec<BlockShipDeltas>,
+    tx_access_writer: Option<TxAccessLogWriter>,
 }
 
 /// Computes the average actual transaction execution time in microseconds per applied transaction
@@ -1072,6 +1129,11 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         );
     }
 
+    let tx_access_writer = match &cfg.tx_access_log {
+        Some(path) => Some(TxAccessLogWriter::open(path)?),
+        None => None,
+    };
+
     let mut metrics = ReplayMetrics {
         blocks_replayed: 0,
         txs_applied: 0,
@@ -1079,6 +1141,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         actions_executed: 0,
         qcs_verified: 0,
         emitted_deltas: Vec::new(),
+        tx_access_writer,
     };
 
     let t_replay = Instant::now();
@@ -1104,6 +1167,11 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         0.0
     };
     let tx_us_avg = compute_tx_us_avg(metrics.tx_exec_us_total, metrics.txs_applied);
+
+    // Flush streaming `--tx-access-log` output (fail closed on write/flush error).
+    if let Some(writer) = metrics.tx_access_writer.as_mut() {
+        writer.flush()?;
+    }
 
     // Flush finalized backend before snapshot export / report.
     ctrl.state()?.backend().sync()?;
@@ -1754,6 +1822,7 @@ mod tests {
             actions_executed: 0,
             qcs_verified: 0,
             emitted_deltas: Vec::new(),
+            tx_access_writer: None,
         };
 
         // 1,000 empty blocks (e.g. during a slow 1,644s sync): even if block profile reported
@@ -1810,6 +1879,7 @@ mod tests {
             compare_snapshot: None,
             strict_code_meta: false,
             deltas_out: None,
+            tx_access_log: None,
             verify_ship_deltas: None,
             json_report: None,
             timeout: Duration::from_secs(5),

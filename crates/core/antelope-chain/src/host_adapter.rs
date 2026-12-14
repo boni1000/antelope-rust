@@ -21,6 +21,7 @@ use antelope_state::ram::RamDeltaList;
 use antelope_state::state::{ChainState, StackRamDeltas};
 use antelope_state::types::{self as storage, ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
+use crate::access_log::TxAccessCollector;
 #[cfg(test)]
 use crate::authority::well_known_name;
 use crate::authority::{
@@ -818,6 +819,7 @@ impl FrameSavepoint {
 pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     state: &'a mut ChainState<B>,
     tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
+    access_log: Option<&'a mut TxAccessCollector>,
     tx: TransactionHostContext<'a>,
     action: Option<ActionHostContext<'a>>,
     frame: ExecutionFrame<'a>,
@@ -1043,6 +1045,14 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Attaches an optional per-transaction read/write/scan collector (`--tx-access-log`).
+    /// When `None` (the default), DB host calls incur zero heap allocations and zero recording.
+    #[must_use]
+    pub fn with_access_log(mut self, access_log: Option<&'a mut TxAccessCollector>) -> Self {
+        self.access_log = access_log;
+        self
+    }
+
     /// Returns `true` iff executing inside a speculative block.
     #[must_use]
     pub const fn is_speculative_block(&self) -> bool {
@@ -1067,6 +1077,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         Self {
             state,
             tx_pending_limits,
+            access_log: None,
             tx,
             action: None,
             frame: ExecutionFrame {
@@ -1219,6 +1230,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         Self {
             state,
             tx_pending_limits: None,
+            access_log: None,
             tx: TransactionHostContext {
                 features: params.features,
                 system_accounts: SystemAccounts::eosio_default(),
@@ -2489,6 +2501,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         self.on_table_store((code, s, t), FAMILY_KV, tab.payer, tab.count);
         let itr = self.frame.caches.as_mut().kv.add((code, s, t, id));
         self.record_stack_ram_deltas(deltas)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_write(code, s, t, id);
+        }
         Ok(itr)
     }
 
@@ -2507,7 +2522,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .state
             .kv_update_fast(code, scope, table, pk, payer.as_u64(), data)
             .map_err(state_err)?;
-        self.record_stack_ram_deltas(deltas)
+        self.record_stack_ram_deltas(deltas)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_write(code, scope, table, pk);
+        }
+        Ok(())
     }
 
     fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
@@ -2548,7 +2567,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .map_err(state_err)?;
         self.frame
             .record_erase(FAMILY_KV, (code, scope, table, pk), remaining_tab.is_none());
-        self.record_stack_ram_deltas(deltas)
+        self.record_stack_ram_deltas(deltas)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_write(code, scope, table, pk);
+        }
+        Ok(())
     }
 
     fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
@@ -2614,6 +2637,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .kv
             .get(iterator)
             .map_err(state_err)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(code, scope, table);
+        }
         let Some(next_pk) = self
             .state
             .kv_upperbound_pk_into_buf(
@@ -2635,6 +2661,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .map_err(state_err)?;
             return Ok((ei, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(code, scope, table, next_pk);
+        }
         self.frame.last_kv_key = Some((code, scope, table, next_pk));
         let itr = self
             .frame
@@ -2666,6 +2695,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     )));
                 }
             };
+            if let Some(log) = self.access_log.as_deref_mut() {
+                log.record_table_scan(tab.0, tab.1, tab.2);
+            }
             let Some(last_pk) = self
                 .state
                 .kv_last_pk_into_buf(
@@ -2679,6 +2711,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 self.frame.last_kv_key = None;
                 return Ok((-1, None));
             };
+            if let Some(log) = self.access_log.as_deref_mut() {
+                log.record_read(tab.0, tab.1, tab.2, last_pk);
+            }
             self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, last_pk));
             let itr = self
                 .frame
@@ -2695,6 +2730,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .kv
             .get(iterator)
             .map_err(state_err)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(code, scope, table);
+        }
         let Some(prev_pk) = self
             .state
             .kv_previous_pk_into_buf(
@@ -2709,6 +2747,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             self.frame.last_kv_key = None;
             return Ok((-1, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(code, scope, table, prev_pk);
+        }
         self.frame.last_kv_key = Some((code, scope, table, prev_pk));
         let itr = self
             .frame
@@ -2727,6 +2768,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(tab.0, tab.1, tab.2, id);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok(-1);
         }
@@ -2760,6 +2804,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok(-1);
         }
@@ -2774,6 +2821,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             )
             .map_err(state_err)?
         {
+            if let Some(log) = self.access_log.as_deref_mut() {
+                log.record_read(tab.0, tab.1, tab.2, pk);
+            }
             self.on_table_known_present(tab, FAMILY_KV);
             self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
             return Ok(self.frame.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
@@ -2793,6 +2843,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok(-1);
         }
@@ -2807,6 +2860,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             )
             .map_err(state_err)?
         {
+            if let Some(log) = self.access_log.as_deref_mut() {
+                log.record_read(tab.0, tab.1, tab.2, pk);
+            }
             self.on_table_known_present(tab, FAMILY_KV);
             self.frame.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
             return Ok(self.frame.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
@@ -2820,6 +2876,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn db_end_i64(&mut self, code: Name, scope: Name, table: Name) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         Ok(self.table_end_itr_if_exists(tab, FAMILY_KV)?.unwrap_or(-1))
     }
 
@@ -2878,6 +2937,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .put(kind, (code, s, t, id), secondary);
         let itr = family_cache_mut(self.frame.caches.as_mut(), family).add((code, s, t, id));
         self.record_stack_ram_deltas(deltas)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_write(code, s, t, id);
+        }
         Ok(itr)
     }
 
@@ -2956,7 +3018,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .map_err(state_err)?,
         };
         self.frame.sec_key_cache.put(kind, row, secondary);
-        self.record_stack_ram_deltas(deltas)
+        self.record_stack_ram_deltas(deltas)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_write(row.0, row.1, row.2, row.3);
+        }
+        Ok(())
     }
 
     fn db_sec_remove(&mut self, kind: DbSecondaryKind, iterator: i32) -> Result<(), HostError> {
@@ -3002,7 +3068,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .map_err(state_err)?;
         self.frame
             .record_erase(family, row, remaining_tab.is_none());
-        self.record_stack_ram_deltas(deltas)
+        self.record_stack_ram_deltas(deltas)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_write(row.0, row.1, row.2, row.3);
+        }
+        Ok(())
     }
 
     fn db_sec_find_primary(
@@ -3015,6 +3085,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     ) -> Result<(i32, Option<DbSecondaryKey>), HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
         let family = sec_kind_family(kind);
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(tab.0, tab.1, tab.2, primary);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
@@ -3089,6 +3162,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
@@ -3140,6 +3216,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             };
             return Ok((end_itr, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(tab.0, tab.1, tab.2, pk);
+        }
         self.on_table_known_present(tab, family);
         self.frame
             .sec_key_cache
@@ -3175,6 +3254,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
@@ -3221,6 +3303,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             };
             return Ok((end_itr, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(tab.0, tab.1, tab.2, pk);
+        }
         self.on_table_known_present(tab, family);
         self.frame
             .sec_key_cache
@@ -3256,6 +3341,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         if self.frame.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
         }
@@ -3302,6 +3390,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             };
             return Ok((end_itr, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(tab.0, tab.1, tab.2, pk);
+        }
         self.on_table_known_present(tab, family);
         self.frame
             .sec_key_cache
@@ -3319,6 +3410,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(tab.0, tab.1, tab.2);
+        }
         Ok(self
             .table_end_itr_if_exists(tab, sec_kind_family(kind))?
             .unwrap_or(-1))
@@ -3336,6 +3430,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let row = family_cache_ref(self.frame.caches.as_ref(), family)
             .get(iterator)
             .map_err(state_err)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(row.0, row.1, row.2);
+        }
         let cur_sec = self.resolve_secondary_key(kind, row)?;
         let next: Option<(u64, DbSecondaryKey)> = match cur_sec {
             DbSecondaryKey::Idx64(v) => self
@@ -3383,6 +3480,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .map_err(state_err)?;
             return Ok((ei, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(row.0, row.1, row.2, next_pk);
+        }
         self.frame
             .sec_key_cache
             .put(kind, (row.0, row.1, row.2, next_pk), next_sec);
@@ -3412,6 +3512,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     )));
                 }
             };
+            if let Some(log) = self.access_log.as_deref_mut() {
+                log.record_table_scan(tab.0, tab.1, tab.2);
+            }
             let last: Option<(u64, DbSecondaryKey)> = match kind {
                 DbSecondaryKind::Idx64 => self
                     .state
@@ -3447,6 +3550,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             let Some((pk, sec)) = last else {
                 return Ok((-1, None));
             };
+            if let Some(log) = self.access_log.as_deref_mut() {
+                log.record_read(tab.0, tab.1, tab.2, pk);
+            }
             self.frame
                 .sec_key_cache
                 .put(kind, (tab.0, tab.1, tab.2, pk), sec);
@@ -3458,6 +3564,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let row = family_cache_ref(self.frame.caches.as_ref(), family)
             .get(iterator)
             .map_err(state_err)?;
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_table_scan(row.0, row.1, row.2);
+        }
         let cur_sec = self.resolve_secondary_key(kind, row)?;
         let prev: Option<(u64, DbSecondaryKey)> = match cur_sec {
             DbSecondaryKey::Idx64(v) => self
@@ -3502,6 +3611,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let Some((prev_pk, prev_sec)) = prev else {
             return Ok((-1, None));
         };
+        if let Some(log) = self.access_log.as_deref_mut() {
+            log.record_read(row.0, row.1, row.2, prev_pk);
+        }
         self.frame
             .sec_key_cache
             .put(kind, (row.0, row.1, row.2, prev_pk), prev_sec);

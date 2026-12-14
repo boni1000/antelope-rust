@@ -49,6 +49,7 @@ use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
 use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedModule};
 use serde::{Deserialize, Serialize};
 
+use crate::access_log::{TxAccessCollector, TxAccessRecord};
 use crate::authority::{
     AuthCheckConfig, DeferredTxLookupRecord, EOSIO_ACCOUNT, PermissionLookup, PermissionRecord,
     SystemAccounts, check_actions_authorization_dry_run_for_system,
@@ -433,6 +434,9 @@ pub struct DetailedBlockOutcome {
     pub write_set: BlockWriteSet,
     /// Non-consensus per-phase execution timing profile for operator monitoring/profiling.
     pub profile: BlockExecutionProfile,
+    /// Per-transaction database access records aligned 1:1 with `block.transactions` when
+    /// `capture_tx_access_log` is enabled (empty when disabled).
+    pub tx_access_records: Vec<TxAccessRecord>,
 }
 
 /// WebAssembly execution tier selected for [`SavannaChainController`].
@@ -1365,6 +1369,7 @@ impl TxPolicyProposals {
 pub struct LegacyBlockExecutor {
     wasm_cache: PreparedCache,
     contracts_console: bool,
+    capture_tx_access_log: bool,
 }
 
 /// Execution commitments for legacy and transitional block validation.
@@ -1383,6 +1388,7 @@ pub struct LegacyBlockTraces {
     pub transaction_traces: Vec<TransactionTrace>,
     pub ship_trace_extras: Vec<ShipTraceExtras>,
     pub no_dup_deferred_id_active: bool,
+    pub tx_access_records: Vec<TxAccessRecord>,
 }
 
 impl LegacyBlockExecutor {
@@ -1394,12 +1400,25 @@ impl LegacyBlockExecutor {
         Ok(Self {
             wasm_cache: PreparedCache::new(tier, wasm_cfg, cranelift_cache_dir)?,
             contracts_console: false,
+            capture_tx_access_log: false,
         })
     }
 
     /// Enables or disables contract console output capture (`prints*`).
     pub fn set_contracts_console(&mut self, enabled: bool) {
         self.contracts_console = enabled;
+    }
+
+    /// Enables or disables per-transaction read/write/scan access-log capture
+    /// (`--tx-access-log`, default `false`).
+    pub fn set_capture_tx_access_log(&mut self, enabled: bool) {
+        self.capture_tx_access_log = enabled;
+    }
+
+    /// Returns whether per-transaction access-log capture is enabled.
+    #[must_use]
+    pub const fn capture_tx_access_log(&self) -> bool {
+        self.capture_tx_access_log
     }
 
     /// Execute in an open block session without committing it. The caller must pass the
@@ -1468,6 +1487,7 @@ impl LegacyBlockExecutor {
             onblock_trace_extras,
             transaction_traces,
             ship_trace_extras,
+            tx_access_records,
             ..
         } = execute_validated_block_body(
             blk,
@@ -1479,6 +1499,7 @@ impl LegacyBlockExecutor {
             &header.previous,
             None,
             false,
+            self.capture_tx_access_log,
         )?;
         Ok(LegacyBlockExecution {
             actions_executed: block_action_receipt_digests.legacy.len() as u32,
@@ -1497,6 +1518,7 @@ impl LegacyBlockExecutor {
                 transaction_traces,
                 ship_trace_extras,
                 no_dup_deferred_id_active: exec_env.features.no_duplicate_deferred_id_enabled(),
+                tx_access_records,
             },
         })
     }
@@ -1526,6 +1548,7 @@ struct ValidatedBlockBody {
     onblock_trace_extras: Option<ShipTraceExtras>,
     transaction_traces: Vec<TransactionTrace>,
     ship_trace_extras: Vec<ShipTraceExtras>,
+    tx_access_records: Vec<TxAccessRecord>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1539,6 +1562,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     prev_block_id: &Checksum256,
     pre_recovered: Option<&PreRecoveredBlock>,
     block_pre_matched: bool,
+    capture_tx_access_log: bool,
 ) -> Result<ValidatedBlockBody, ChainError> {
     let block_num = exec_env.block_num;
     let pending_slot = exec_env.pending_slot;
@@ -1579,6 +1603,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
             // `transaction_context.cpp:243-263`): never fail consensus validation on local wall clock.
             TxDeadline::unbounded(),
             TxCpuBillingMode::ImplicitOnblock,
+            None,
         ) {
             Ok((trace, digests, proposals, tx_pending_limits, _)) => {
                 tx_session.squash()?;
@@ -1613,23 +1638,31 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     // 7. Execute every transaction in `block.transactions` inside nested Level 2/3 undo sessions.
     let mut transaction_traces = Vec::with_capacity(block.transactions.len());
     let mut ship_trace_extras = Vec::with_capacity(block.transactions.len());
+    let mut tx_access_records = if capture_tx_access_log {
+        Vec::with_capacity(block.transactions.len())
+    } else {
+        Vec::new()
+    };
     for (tx_idx, receipt) in block.transactions.iter().enumerate() {
         match &receipt.trx {
             TransactionReceiptTrx::Packed(packed) => {
                 let tx_t0 = Instant::now();
                 let mut tx_session = blk.begin_transaction()?;
-                let (trace, digests, proposals, tx_pending_limits, input_ram_delta) =
-                    execute_packed_input_transaction(
-                        &mut tx_session,
-                        wasm_cache,
-                        exec_env,
-                        chain_id,
-                        packed,
-                        tx_idx,
-                        pre_recovered,
-                        block_pre_matched,
-                        &receipt.header,
-                    )?;
+                let (
+                    (trace, digests, proposals, tx_pending_limits, input_ram_delta),
+                    access_record,
+                ) = execute_packed_input_transaction(
+                    &mut tx_session,
+                    wasm_cache,
+                    exec_env,
+                    chain_id,
+                    packed,
+                    tx_idx,
+                    pre_recovered,
+                    block_pre_matched,
+                    &receipt.header,
+                    capture_tx_access_log,
+                )?;
                 tx_session.squash()?;
                 exec_env.merge_pending_limits(tx_pending_limits);
                 exec_env.merge_validated_proposals(blk, &mut block_proposals, proposals)?;
@@ -1640,6 +1673,9 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     ship_extras_for_success(&trace, tx_t0.elapsed(), None, input_ram_delta);
                 transaction_traces.push(trace);
                 ship_trace_extras.push(extras);
+                if let Some(record) = access_record {
+                    tx_access_records.push(record);
+                }
             }
             TransactionReceiptTrx::Id(trx_id) => {
                 // Exact Spring `push_scheduled_transaction` (`controller.cpp:2685-3029`,
@@ -1714,6 +1750,18 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         elapsed_us: sched_t0.elapsed().as_micros() as i64,
                         ..ShipTraceExtras::default()
                     });
+                    if capture_tx_access_log {
+                        tx_access_records.push(TxAccessCollector::new().into_record(
+                            block_num,
+                            tx_idx as u32,
+                            *trx_id,
+                            receipt.header.status,
+                            receipt.header.cpu_usage_us,
+                            receipt.header.net_usage_words.0,
+                            trx.first_authorizer(),
+                            &[],
+                        ));
+                    }
                     continue;
                 }
 
@@ -1746,6 +1794,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     scheduled_cpu_us,
                 );
                 let mut inner = sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
+                let mut body_access_collector = capture_tx_access_log.then(TxAccessCollector::new);
                 let body_result = if body_over_cpu_cap {
                     Err(TxExecError::Permanent(ChainError::ValidationFailed {
                         block_num,
@@ -1771,6 +1820,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         },
                         Some(gto.published),
                         None,
+                        body_access_collector.as_mut(),
                     )
                 };
                 match body_result {
@@ -1802,6 +1852,22 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         );
                         transaction_traces.push(trace);
                         ship_trace_extras.push(extras);
+                        if let Some(collector) = body_access_collector {
+                            let billed = collect_billed_accounts(
+                                &trx,
+                                next_features_ref.only_bill_first_authorizer_enabled(),
+                            );
+                            tx_access_records.push(collector.into_record(
+                                block_num,
+                                tx_idx as u32,
+                                *trx_id,
+                                receipt.header.status,
+                                receipt.header.cpu_usage_us,
+                                receipt.header.net_usage_words.0,
+                                trx.first_authorizer(),
+                                &billed,
+                            ));
+                        }
                     }
                     Err(TxExecError::NonDeterministic(e))
                     | Err(TxExecError::TransientBudget(e)) => {
@@ -1860,6 +1926,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
 
                             let mut onerror_sess =
                                 sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
+                            let mut onerror_access_collector =
+                                capture_tx_access_log.then(TxAccessCollector::new);
                             // The onerror transaction goes through the same `init`
                             // check with its own header (`controller.cpp:2729`).
                             let onerror_result = if scheduled_cpu_bill_exceeds_transaction_cap(
@@ -1893,6 +1961,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                     },
                                     Some(gto.published),
                                     Some(sender_name),
+                                    onerror_access_collector.as_mut(),
                                 )
                             };
                             match onerror_result {
@@ -1931,6 +2000,22 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                         Some(Box::new((failed_trace, failed_extras)));
                                     transaction_traces.push(err_trace);
                                     ship_trace_extras.push(extras);
+                                    if let Some(collector) = onerror_access_collector {
+                                        let billed = collect_billed_accounts(
+                                            &etrx,
+                                            next_features_ref.only_bill_first_authorizer_enabled(),
+                                        );
+                                        tx_access_records.push(collector.into_record(
+                                            block_num,
+                                            tx_idx as u32,
+                                            *trx_id,
+                                            receipt.header.status,
+                                            receipt.header.cpu_usage_us,
+                                            receipt.header.net_usage_words.0,
+                                            etrx.first_authorizer(),
+                                            &billed,
+                                        ));
+                                    }
                                     continue;
                                 }
                                 Err(TxExecError::NonDeterministic(e))
@@ -2010,11 +2095,32 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                             elapsed_us: sched_t0.elapsed().as_micros() as i64,
                             ..ShipTraceExtras::default()
                         });
+                        if capture_tx_access_log {
+                            tx_access_records.push(TxAccessCollector::new().into_record(
+                                block_num,
+                                tx_idx as u32,
+                                *trx_id,
+                                receipt.header.status,
+                                receipt.header.cpu_usage_us,
+                                receipt.header.net_usage_words.0,
+                                trx.first_authorizer(),
+                                &billed_accounts,
+                            ));
+                        }
                     }
                 }
             }
         }
     }
+
+    debug_assert_eq!(
+        tx_access_records.len(),
+        if capture_tx_access_log {
+            block.transactions.len()
+        } else {
+            0
+        }
+    );
 
     // 8. Finalize pending account limits (PRR-002), sync elastic block parameters (PRR-018),
     //    and advance elastic block resource usage (`controller.cpp:3438-3450`).
@@ -2032,6 +2138,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
         onblock_trace_extras,
         transaction_traces,
         ship_trace_extras,
+        tx_access_records,
     })
 }
 
@@ -2055,6 +2162,7 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     wasm_cache: PreparedCache,
     contracts_console: bool,
     emit_ship_deltas: bool,
+    capture_tx_access_log: bool,
     defer_lib_commit: bool,
     validation_deadline_us: u64,
     max_speculative_transaction_time_us: u64,
@@ -2218,6 +2326,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             wasm_cache,
             contracts_console: false,
             emit_ship_deltas: true,
+            capture_tx_access_log: false,
             defer_lib_commit: false,
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
             max_speculative_transaction_time_us: DEFAULT_SPECULATIVE_TRX_TIME_US,
@@ -2387,6 +2496,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// unnecessary SHiP delta serialization on heavy blocks).
     pub fn set_emit_ship_deltas(&mut self, enabled: bool) {
         self.emit_ship_deltas = enabled;
+    }
+
+    /// Enables or disables per-transaction read/write/scan access-log capture
+    /// (`--tx-access-log`, default `false`). When disabled, zero allocations and zero
+    /// extra work occur on DB host calls.
+    pub fn set_capture_tx_access_log(&mut self, enabled: bool) {
+        self.capture_tx_access_log = enabled;
+    }
+
+    /// Returns whether per-transaction access-log capture is enabled.
+    #[must_use]
+    pub const fn capture_tx_access_log(&self) -> bool {
+        self.capture_tx_access_log
     }
 
     /// Installs a post-quantum Savanna [`PqFinalizerPolicy`] anchored at the current controller
@@ -3532,6 +3654,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             initial_net_usage,
             tx_deadline,
             billing_mode,
+            None,
         );
         let (trace, _digests, _proposals, _tx_pending_limits, _) = match exec_res {
             Ok(out) => out,
@@ -3987,6 +4110,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             onblock_trace_extras,
             transaction_traces,
             ship_trace_extras,
+            tx_access_records,
         } = execute_validated_block_body(
             &mut blk,
             &mut self.wasm_cache,
@@ -3997,6 +4121,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &prev_block_id,
             pre_recovered,
             block_pre_matched,
+            self.capture_tx_access_log,
         )?;
 
         // 8b. Verify incoming Savanna header policy diffs match executed transaction proposals
@@ -4271,6 +4396,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             ship_deltas,
             write_set,
             profile,
+            tx_access_records,
         })
     }
 
@@ -4709,6 +4835,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 0,
                 TxDeadline::unbounded(),
                 TxCpuBillingMode::ImplicitOnblock,
+                None,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits, _)) => {
                     tx_session.squash()?;
@@ -5302,6 +5429,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 ship_deltas,
                 write_set,
                 profile,
+                tx_access_records: Vec::new(),
             },
             included_trx_ids,
             rejected_transactions,
@@ -6757,7 +6885,8 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     pre_recovered: Option<&PreRecoveredBlock>,
     block_pre_matched: bool,
     expected_receipt: &TransactionReceiptHeader,
-) -> Result<ExecutedTxOutput, ChainError> {
+    capture_tx_access_log: bool,
+) -> Result<(ExecutedTxOutput, Option<TxAccessRecord>), ChainError> {
     // Cryptographically verify any supplied `PreRecoveredTx` against `(chain_id, spec, packed_trx_sha256)`.
     // When `block_pre_matched` is true, `apply_parsed_block_inner` already verified exact structural
     // equality of `block.transactions`, avoiding a redundant per-tx SHA-256 while still verifying
@@ -6870,7 +6999,8 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     };
     let initial_net_usage = calculate_initial_net_usage(packed, trx, &net_cfg, env.block_num)?;
 
-    execute_transaction_body(
+    let mut collector = capture_tx_access_log.then(TxAccessCollector::new);
+    let out = execute_transaction_body(
         state,
         wasm_cache,
         env,
@@ -6885,8 +7015,24 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         // consensus validity never depends on local wall-clock speed.
         TxDeadline::unbounded(),
         TxCpuBillingMode::ValidateReceipt(expected_receipt),
+        collector.as_mut(),
     )
-    .map_err(TxExecError::into_chain_error)
+    .map_err(TxExecError::into_chain_error)?;
+    let access_record = collector.map(|c| {
+        let billed =
+            collect_billed_accounts(trx, env.features.only_bill_first_authorizer_enabled());
+        c.into_record(
+            env.block_num,
+            tx_index as u32,
+            trx_id,
+            expected_receipt.status,
+            expected_receipt.cpu_usage_us,
+            expected_receipt.net_usage_words.0,
+            trx.first_authorizer(),
+            &billed,
+        )
+    });
+    Ok((out, access_record))
 }
 
 /// Failure outcome surfaced from [`execute_packed_input_transaction_producing`] carrying the
@@ -7225,6 +7371,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             remaining_block_cpu_us,
             production_deadline,
         },
+        None,
     )
     .map_err(|err| make_fail(err, authorization_verified, min_cpu_us))
 }
@@ -7433,6 +7580,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
     initial_net_usage: u64,
     tx_deadline: TxDeadline,
     billing_mode: TxCpuBillingMode<'_>,
+    access_log: Option<&mut TxAccessCollector>,
 ) -> Result<ExecutedTxOutput, TxExecError> {
     execute_transaction_body_with_overrides(
         state,
@@ -7449,6 +7597,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
         billing_mode,
         None,
         None,
+        access_log,
     )
 }
 
@@ -7468,6 +7617,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     billing_mode: TxCpuBillingMode<'_>,
     publication_time_us_override: Option<i64>,
     initial_receiver_override: Option<Name>,
+    mut access_log: Option<&mut TxAccessCollector>,
 ) -> Result<ExecutedTxOutput, TxExecError> {
     let trx_id = match precomputed_trx_id {
         Some(id) => id,
@@ -7548,6 +7698,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             &mut proposals,
             &mut net_usage,
             &mut tx_pending_limits,
+            access_log.as_deref_mut(),
         )?;
     }
 
@@ -7580,6 +7731,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             &mut proposals,
             &mut net_usage,
             &mut tx_pending_limits,
+            access_log.as_deref_mut(),
         )?;
     }
 
@@ -7945,6 +8097,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     allow_modern_profile: bool,
     invocation: &ApplyInvocation,
     was_hit: bool,
+    access_log: Option<&mut TxAccessCollector>,
 ) -> Result<(ExecutionOutcome, crate::host_adapter::ApplyHostOutputs), ChainError> {
     let pinned = wasm_cache.pin_cached_slot(
         slot_idx,
@@ -7995,7 +8148,8 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     .with_custom_intrinsics(&env.spec.extensions.custom_intrinsics)
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)
-    .with_pending_limits_cell(tx_pending_limits, &env.block_pending_limits);
+    .with_pending_limits_cell(tx_pending_limits, &env.block_pending_limits)
+    .with_access_log(access_log);
     let backend = match packed_trx_id {
         Some(id) => backend.with_enclosing_transaction_id(id),
         None => backend,
@@ -8050,6 +8204,7 @@ fn execute_action_tree<B: FinalizedBackend>(
     proposals: &mut TxPolicyProposals,
     net_usage: &mut TransactionNetUsage,
     tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
+    mut access_log: Option<&mut TxAccessCollector>,
 ) -> Result<(), TxExecError> {
     // Spring uses packed_trx.id() for the generation context. A legacy
     // replacement may retain a receipt ID different from its current bytes.
@@ -8196,6 +8351,9 @@ fn execute_action_tree<B: FinalizedBackend>(
         let (cur_receiver, cur_ordinal, cur_creator, cur_closest_unnotified, cur_sender) =
             notified_queue.get(idx);
         idx += 1;
+        if let Some(log) = access_log.as_deref_mut() {
+            log.record_contract(cur_receiver.as_u64());
+        }
 
         if tx_deadline.is_expired() {
             return Err(classify_deadline_err(
@@ -8497,6 +8655,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     allow_modern_profile,
                     &invocation,
                     was_hit,
+                    access_log.as_deref_mut(),
                 );
                 match res {
                     Ok(pair) => pair,
@@ -8612,6 +8771,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     allow_modern_profile,
                     &retry_invocation,
                     true,
+                    access_log.as_deref_mut(),
                 )
                 .map_err(TxExecError::NonDeterministic)?
             } else {
@@ -8895,6 +9055,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 proposals,
                 net_usage,
                 tx_pending_limits,
+                access_log.as_deref_mut(),
             )?;
         }
         for (inl_act, inl_sender, inl_ordinal, inl_creator, inl_closest_unnotified) in inline_queue
@@ -8925,6 +9086,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 proposals,
                 net_usage,
                 tx_pending_limits,
+                access_log.as_deref_mut(),
             )?;
         }
     }
@@ -10730,6 +10892,504 @@ mod tests {
             ),
             "expected ValidationFailed on packed_context_free_data, got {err:?}"
         );
+    }
+
+    #[test]
+    fn tx_access_log_captures_primary_secondary_scans_contracts_and_respects_toggle() {
+        use crate::authority::well_known_name;
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType,
+            FinalityExtension, KeyWeight, PermissionLevel, SignedTransaction, TransactionHeader,
+            VarUint32,
+        };
+        use antelope_state::ReversibleLimits;
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, CodeRow,
+            DynamicGlobalPropertyRow, GlobalPropertyRow, KeyWeight as StateKeyWeight,
+            PermissionRow, ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
+        };
+
+        let prod_a = well_known_name("proda");
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let dex = well_known_name("dex");
+        let items = well_known_name("items");
+        let orders = well_known_name("orders");
+        let act_seed = well_known_name("seed");
+        let act_mutate = well_known_name("mutate");
+
+        // Action `seed`: stores KV rows (10, 20) in `items` and idx64 rows (100->500, 200->700) in `orders`.
+        // Action `mutate`: exercises db_find_i64 (hit 10 + miss 999), db_lowerbound_i64 (15 -> hit 20),
+        // db_update_i64 (10), db_remove_i64 (20), db_idx64_find_primary (hit 100 + miss 888),
+        // db_idx64_lowerbound (600 -> hit 200), and require_recipient(bob).
+        let wat_src = format!(
+            r#"(module
+                (import "env" "db_store_i64" (func $db_store (param i64 i64 i64 i64 i32 i32) (result i32)))
+                (import "env" "db_update_i64" (func $db_update (param i32 i64 i32 i32)))
+                (import "env" "db_remove_i64" (func $db_remove (param i32)))
+                (import "env" "db_find_i64" (func $db_find (param i64 i64 i64 i64) (result i32)))
+                (import "env" "db_lowerbound_i64" (func $db_lb (param i64 i64 i64 i64) (result i32)))
+                (import "env" "db_idx64_store" (func $idx_store (param i64 i64 i64 i64 i32) (result i32)))
+                (import "env" "db_idx64_find_primary" (func $idx_find_pk (param i64 i64 i64 i32 i64) (result i32)))
+                (import "env" "db_idx64_lowerbound" (func $idx_lb (param i64 i64 i64 i32 i32) (result i32)))
+                (import "env" "require_recipient" (func $req_rec (param i64)))
+                (memory (export "memory") 1)
+                (func (export "apply") (param $receiver i64) (param $code i64) (param $action i64)
+                    (local $itr10 i32)
+                    (local $itr20 i32)
+                    (i32.store (i32.const 0) (i32.const 305419896))
+                    (if (i64.eq (local.get $action) (i64.const {seed}))
+                        (then
+                            (drop (call $db_store (local.get $receiver) (i64.const {items}) (local.get $receiver) (i64.const 10) (i32.const 0) (i32.const 4)))
+                            (drop (call $db_store (local.get $receiver) (i64.const {items}) (local.get $receiver) (i64.const 20) (i32.const 0) (i32.const 4)))
+                            (i64.store (i32.const 16) (i64.const 500))
+                            (drop (call $idx_store (local.get $receiver) (i64.const {orders}) (local.get $receiver) (i64.const 100) (i32.const 16)))
+                            (i64.store (i32.const 24) (i64.const 700))
+                            (drop (call $idx_store (local.get $receiver) (i64.const {orders}) (local.get $receiver) (i64.const 200) (i32.const 24)))
+                        )
+                    )
+                    (if (i64.eq (local.get $action) (i64.const {mutate}))
+                        (then
+                            (local.set $itr10 (call $db_find (local.get $receiver) (local.get $receiver) (i64.const {items}) (i64.const 10)))
+                            (drop (call $db_find (local.get $receiver) (local.get $receiver) (i64.const {items}) (i64.const 999)))
+                            (local.set $itr20 (call $db_lb (local.get $receiver) (local.get $receiver) (i64.const {items}) (i64.const 15)))
+                            (call $db_update (local.get $itr10) (local.get $receiver) (i32.const 0) (i32.const 4))
+                            (call $db_remove (local.get $itr20))
+                            (drop (call $idx_find_pk (local.get $receiver) (local.get $receiver) (i64.const {orders}) (i32.const 32) (i64.const 100)))
+                            (drop (call $idx_find_pk (local.get $receiver) (local.get $receiver) (i64.const {orders}) (i32.const 32) (i64.const 888)))
+                            (i64.store (i32.const 40) (i64.const 600))
+                            (drop (call $idx_lb (local.get $receiver) (local.get $receiver) (i64.const {orders}) (i32.const 40) (i32.const 48)))
+                            (call $req_rec (i64.const {bob}))
+                        )
+                    )
+                )
+            )"#,
+            seed = act_seed.as_u64() as i64,
+            mutate = act_mutate.as_u64() as i64,
+            items = items.as_u64() as i64,
+            orders = orders.as_u64() as i64,
+            bob = bob.as_u64() as i64,
+        );
+        let dex_wasm = wat::parse_str(&wat_src).expect("valid WAT");
+        let dex_hash = antelope_crypto::sha256(&dex_wasm);
+
+        let sk_a = PrivateKey::from_k1_bytes([0x11u8; 32]).unwrap();
+        let sk_alice = PrivateKey::from_k1_bytes([0x33u8; 32]).unwrap();
+        let fin_sk = BlsSecretKey::from_seed(&[0x5Au8; 32]).unwrap();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-0".to_owned(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256([0x77u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "access-log-unit".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_controller = || {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: default_chain_config(),
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            let rl_cfg = ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            };
+            blk.put_resource_limits_config(&rl_cfg).unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+
+            for (acct, key_opt, code_opt) in [
+                (EOSIO_ACCOUNT, None, None),
+                (well_known_name("eosio.prods"), None, None),
+                (prod_a, Some(sk_a.public_key()), None),
+                (alice, Some(sk_alice.public_key()), None),
+                (bob, None, None),
+                (dex, None, Some((dex_wasm.as_slice(), dex_hash))),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                let (code_hash, code_seq) = match code_opt {
+                    Some((bytes, hash)) => {
+                        blk.put_code(&CodeRow {
+                            code_hash: *hash.as_bytes(),
+                            vm_type: 0,
+                            vm_version: 0,
+                            code: bytes.to_vec(),
+                            code_ref_count: 1,
+                            first_block_used: 100,
+                        })
+                        .unwrap();
+                        (*hash.as_bytes(), 1u64)
+                    }
+                    None => ([0u8; 32], 0u64),
+                };
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: code_seq,
+                    abi_sequence: 0,
+                    code_hash,
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let state_pk = wire_pubkey_to_state(&pk);
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: state_pk,
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                antelope_state::StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+            SavannaChainController::from_chain_state(spec.clone(), state).unwrap()
+        };
+
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(sk_a.clone());
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let mk_tx = |act_name: Name| {
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: exp_sec,
+                    ref_block_num: 100,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: dex,
+                    name: act_name,
+                    authorization: vec![PermissionLevel {
+                        actor: alice,
+                        permission: well_known_name("active"),
+                    }],
+                    data: Vec::new(),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let id = trx.id().unwrap();
+            let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+            let sig = sk_alice.sign_digest(&digest).unwrap();
+            let packed = PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap();
+            (id, packed)
+        };
+
+        let (seed_id, seed_tx) = mk_tx(act_seed);
+        let (mutate_id, mutate_tx) = mk_tx(act_mutate);
+
+        let mut producer = build_controller();
+        let prod101 = producer
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(101),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![seed_tx, mutate_tx],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .unwrap();
+        assert_eq!(prod101.signed_block.transactions.len(), 2);
+
+        // 1. Default capture_tx_access_log == false emits zero records.
+        let mut validator_off = build_controller();
+        assert!(!validator_off.capture_tx_access_log());
+        let out_off = validator_off
+            .apply_block_detailed(&prod101.raw_signed_block)
+            .unwrap();
+        assert!(out_off.tx_access_records.is_empty());
+
+        // 2. Opt-in capture_tx_access_log == true captures exact reads/writes/scans/contracts.
+        let mut validator_on = build_controller();
+        validator_on.set_capture_tx_access_log(true);
+        assert!(validator_on.capture_tx_access_log());
+        let out_on = validator_on
+            .apply_block_detailed(&prod101.raw_signed_block)
+            .unwrap();
+        assert_eq!(out_on.tx_access_records.len(), 2);
+
+        let r0 = &out_on.tx_access_records[0];
+        assert_eq!(r0.block_num, 101);
+        assert_eq!(r0.tx_index, 0);
+        assert_eq!(r0.trx_id, seed_id.to_string());
+        assert_eq!(r0.status, "executed");
+        assert_eq!(
+            r0.cpu_usage_us,
+            out_on.transaction_traces[0].receipt.unwrap().cpu_usage_us
+        );
+        assert!(r0.cpu_usage_us > 0);
+        assert_eq!(
+            r0.net_usage_words,
+            out_on.transaction_traces[0]
+                .receipt
+                .unwrap()
+                .net_usage_words
+                .0
+        );
+        assert_eq!(r0.first_authorizer, "alice");
+        assert_eq!(r0.billed_accounts, vec!["alice".to_owned()]);
+        assert_eq!(r0.contracts, vec!["dex".to_owned()]);
+        assert!(r0.reads.is_empty());
+        assert!(r0.table_scans.is_empty());
+        assert_eq!(
+            r0.writes,
+            vec![
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 10),
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 20),
+                ("dex".to_owned(), "dex".to_owned(), "orders".to_owned(), 100),
+                ("dex".to_owned(), "dex".to_owned(), "orders".to_owned(), 200),
+            ]
+        );
+
+        let r1 = &out_on.tx_access_records[1];
+        assert_eq!(r1.block_num, 101);
+        assert_eq!(r1.tx_index, 1);
+        assert_eq!(r1.trx_id, mutate_id.to_string());
+        assert_eq!(r1.status, "executed");
+        assert_eq!(
+            r1.cpu_usage_us,
+            out_on.transaction_traces[1].receipt.unwrap().cpu_usage_us
+        );
+        assert_eq!(r1.first_authorizer, "alice");
+        assert_eq!(r1.billed_accounts, vec!["alice".to_owned()]);
+        assert_eq!(r1.contracts, vec!["bob".to_owned(), "dex".to_owned()]);
+        assert_eq!(
+            r1.reads,
+            vec![
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 10),
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 20),
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 999),
+                ("dex".to_owned(), "dex".to_owned(), "orders".to_owned(), 100),
+                ("dex".to_owned(), "dex".to_owned(), "orders".to_owned(), 200),
+                ("dex".to_owned(), "dex".to_owned(), "orders".to_owned(), 888),
+            ]
+        );
+        assert_eq!(
+            r1.writes,
+            vec![
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 10),
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned(), 20),
+            ]
+        );
+        assert_eq!(
+            r1.table_scans,
+            vec![
+                ("dex".to_owned(), "dex".to_owned(), "items".to_owned()),
+                ("dex".to_owned(), "dex".to_owned(), "orders".to_owned()),
+            ]
+        );
+
+        // Verify JSON round-trip matches the exact NDJSON wire schema.
+        let json = serde_json::to_string(r1).unwrap();
+        let decoded: TxAccessRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(&decoded, r1);
     }
 }
 
