@@ -2277,6 +2277,36 @@ fn render_ship_durability_metrics(out: &mut String, p: &ShipWriterProgress) {
     }
 }
 
+/// Keep the export independent of any private details later added to the JSON route.
+fn render_bp_peering_metrics(out: &mut String, snapshot: &serde_json::Value) {
+    for key in [
+        "verified_sessions",
+        "block_sync_only_sessions",
+        "dynamic_peers",
+        "healthy_outbound",
+        "announcements",
+        "known_recipient_keys",
+        "encrypted_peering",
+        "authority_fresh",
+    ] {
+        if let Some(value) = snapshot[key]
+            .as_u64()
+            .or_else(|| snapshot[key].as_bool().map(u64::from))
+        {
+            let _ = writeln!(
+                out,
+                "# TYPE antelope_bp_peering_{key} gauge\nantelope_bp_peering_{key} {value}"
+            );
+        }
+    }
+    if let Some(accepted) = snapshot["accepted_envelopes"].as_u64() {
+        let _ = writeln!(
+            out,
+            "# TYPE antelope_bp_peering_accepted_envelopes_total counter\nantelope_bp_peering_accepted_envelopes_total {accepted}"
+        );
+    }
+}
+
 /// Renders the P2P resource-guard series (PRR-050 inbound byte budget, PRR-051 outbound
 /// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
 /// off-writer vote verification).
@@ -4403,6 +4433,9 @@ async fn handle_monitor_conn(
             if let Some(service) = telemetry.topology.get() {
                 service.write_metrics(&mut body);
             }
+            if let Some(bp) = telemetry.bp_peering.get() {
+                render_bp_peering_metrics(&mut body, &bp.snapshot());
+            }
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -5055,6 +5088,33 @@ mod tests {
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn bp_metrics_export_only_aggregate_fields_and_keep_zeroes() {
+        let mut out = String::new();
+        render_bp_peering_metrics(&mut out, &serde_json::json!({"enabled":false}));
+        assert!(out.is_empty());
+        render_bp_peering_metrics(
+            &mut out,
+            &serde_json::json!({
+                "verified_sessions":3, "healthy_outbound":1, "dynamic_peers":0,
+                "encrypted_peering":true, "authority_fresh":false, "accepted_envelopes":8,
+                "endpoint":"private.example:9000", "membership_epoch":77, "key": "sensitive",
+            }),
+        );
+        assert!(out.contains("antelope_bp_peering_verified_sessions 3\n"));
+        assert!(out.contains("antelope_bp_peering_dynamic_peers 0\n"));
+        assert!(out.contains("antelope_bp_peering_encrypted_peering 1\n"));
+        assert!(out.contains("antelope_bp_peering_authority_fresh 0\n"));
+        assert!(out.contains("antelope_bp_peering_accepted_envelopes_total counter\n"));
+        assert!(out.contains("antelope_bp_peering_accepted_envelopes_total 8\n"));
+        assert_eq!(out.lines().count(), 12);
+        assert!(
+            !out.contains("private")
+                && !out.contains("sensitive")
+                && !out.contains("membership_epoch")
+        );
     }
 
     #[test]

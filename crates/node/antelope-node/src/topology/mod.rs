@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod graph;
+mod metrics;
 pub mod wire;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -40,6 +41,8 @@ pub struct TopologyConfig {
     pub enabled: bool,
     pub epoch_duration_secs: u32,
     pub gossip_ttl: u8,
+    /// Opt in to per-pair Prometheus series (quadratic in schedule size).
+    pub export_edge_metrics: bool,
     pub sign_with: ReportSigner,
     pub reporter: Option<Name>,
     pub schedule_optimizer: AdvisorConfig,
@@ -52,6 +55,7 @@ impl Default for TopologyConfig {
             enabled: false,
             epoch_duration_secs: 120,
             gossip_ttl: 6,
+            export_edge_metrics: false,
             sign_with: ReportSigner::None,
             reporter: None,
             schedule_optimizer: AdvisorConfig::default(),
@@ -292,6 +296,7 @@ impl TopologyService {
     pub(crate) fn write_metrics(&self, body: &mut String) {
         use std::fmt::Write;
         let view = self.published.read().unwrap().clone();
+        metrics::write_graph(body, &view, self.cfg.export_edge_metrics);
         for (metric, value) in [
             ("epoch_id", view["epoch"].as_u64()),
             (
