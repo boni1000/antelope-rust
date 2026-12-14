@@ -3,9 +3,8 @@
 
 Walks every non-test `.rs` file in `crates/` (skipping `tests/`, `examples/`,
 `benches/`, `test(s).rs`, `*_test(s).rs`, and `#[cfg(test)]` items tracked by
-brace depth while stripping Rust comments, strings, raw strings, and char
-literals). Rejects any production use of `env::temp_dir`, `tempfile::tempdir`,
-`TempDir::new(`, `NamedTempFile::new(`, or `tempfile::tempfile(` outside the
+delimiter depth while stripping Rust comments, strings, raw strings, and char
+literals). Rejects any production use of OS temp directory helpers outside the
 explicit allowlist below.
 """
 
@@ -20,14 +19,38 @@ from typing import Dict, List, Tuple
 FORBIDDEN_RE = re.compile(
     r"\benv::temp_dir\b"
     r"|\btempfile::tempdir\s*\("
+    r"|\btempfile::tempfile\s*\("
+    r"|\btempfile::spooled_tempfile\s*\("
     r"|\bTempDir::new\s*\("
     r"|\bNamedTempFile::new\s*\("
-    r"|\btempfile::tempfile\s*\("
+    r"|\.\s*tempfile\s*\("
+    r"|\.\s*tempdir\s*\("
 )
 RAW_STR_RE = re.compile(r'(?:b)?r(#*)"')
 CFG_TEST_RE = re.compile(
     r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]"
 )
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# Keywords introducing Rust items that always terminate on `{ ... }` or `;`
+# (never on a bare `,` such as inside generics or `where` clauses).
+NON_COMMA_ITEM_KEYWORDS = {
+    "mod",
+    "fn",
+    "async",
+    "unsafe",
+    "extern",
+    "impl",
+    "trait",
+    "struct",
+    "enum",
+    "union",
+    "type",
+    "static",
+    "const",
+    "use",
+    "macro_rules",
+}
 
 # Explicit, narrow production allowlist:
 #   relative_posix_path -> (max_allowed_hits, required_substring, reason)
@@ -132,7 +155,6 @@ def strip_rust_comments_and_strings(text: str) -> List[Tuple[int, str, str]]:
         if c == "'" or (c == "b" and i + 1 < n and text[i + 1] == "'"):
             start = i + 1 if c == "b" else i
             if start + 1 < n and text[start + 1] == "\\":
-                # Escaped char literal such as '\'', '\\', '\n', '\x7f', '\u{7b}'
                 j = start + 2
                 while j < n and text[j] != "'" and text[j] != "\n":
                     j += 1
@@ -155,9 +177,21 @@ def scan_rust_source(text: str) -> List[Tuple[int, str]]:
     """Return `(lineno, raw_line)` for forbidden OS temp dir hits in non-test code."""
     parsed = strip_rust_comments_and_strings(text)
     brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+
     in_cfg_test_attr = False
+    attr_depths: Tuple[int, int, int] = (0, 0, 0)
+    attr_is_non_comma_item: bool | None = None
+    attr_angle_depth = 0
     cfg_test_depth: int | None = None
     hits: List[Tuple[int, str]] = []
+
+    def clear_attr() -> None:
+        nonlocal in_cfg_test_attr, attr_is_non_comma_item, attr_angle_depth
+        in_cfg_test_attr = False
+        attr_is_non_comma_item = None
+        attr_angle_depth = 0
 
     for lineno, code, raw in parsed:
         prod_segments: List[str] = []
@@ -167,21 +201,90 @@ def scan_rust_source(text: str) -> List[Tuple[int, str]]:
             if cfg_test_depth is None and code[idx] == "#":
                 m = CFG_TEST_RE.match(code, idx)
                 if m:
-                    in_cfg_test_attr = True
+                    if not in_cfg_test_attr:
+                        in_cfg_test_attr = True
+                        attr_depths = (brace_depth, paren_depth, bracket_depth)
+                        attr_is_non_comma_item = None
+                        attr_angle_depth = 0
                     idx = m.end()
                     continue
+
             ch = code[idx]
+            at_attr_depth = (
+                in_cfg_test_attr
+                and (brace_depth, paren_depth, bracket_depth) == attr_depths
+            )
+
+            # Classify whether the annotated construct is a non-comma item (fn/mod/impl/...)
+            # vs a field/variant/expression/argument that can terminate on `,`.
+            if at_attr_depth and attr_is_non_comma_item is None:
+                if ch.isspace() or ch == "#":
+                    # Whitespace or a subsequent stacked attribute `#[...]`
+                    idx += 1
+                    continue
+                if ch.isalpha() or ch == "_":
+                    m_id = IDENT_RE.match(code, idx)
+                    assert m_id is not None
+                    ident = m_id.group(0)
+                    if ident == "pub":
+                        # Visibility modifier may precede either a `fn`/`struct` or a struct field.
+                        idx = m_id.end()
+                        continue
+                    attr_is_non_comma_item = ident in NON_COMMA_ITEM_KEYWORDS
+                    idx = m_id.end()
+                    continue
+
             if ch == "{":
-                if in_cfg_test_attr and cfg_test_depth is None:
+                if at_attr_depth and cfg_test_depth is None:
                     cfg_test_depth = brace_depth
-                    in_cfg_test_attr = False
+                    clear_attr()
                 brace_depth += 1
+                if cfg_test_depth is None and not in_cfg_test_attr:
+                    prod_segments.append(ch)
             elif ch == "}":
                 brace_depth = max(0, brace_depth - 1)
                 if cfg_test_depth is not None and brace_depth == cfg_test_depth:
                     cfg_test_depth = None
-            elif ch == ";" and in_cfg_test_attr and cfg_test_depth is None:
-                in_cfg_test_attr = False
+                elif in_cfg_test_attr and brace_depth < attr_depths[0]:
+                    # Enclosing struct/enum/block ended (e.g. last field with no trailing comma).
+                    clear_attr()
+                if cfg_test_depth is None and not in_cfg_test_attr:
+                    prod_segments.append(ch)
+            elif ch == "(":
+                paren_depth += 1
+                if cfg_test_depth is None and not in_cfg_test_attr:
+                    prod_segments.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                if in_cfg_test_attr and paren_depth < attr_depths[1]:
+                    clear_attr()
+                if cfg_test_depth is None and not in_cfg_test_attr:
+                    prod_segments.append(ch)
+            elif ch == "[":
+                bracket_depth += 1
+                if cfg_test_depth is None and not in_cfg_test_attr:
+                    prod_segments.append(ch)
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+                if in_cfg_test_attr and bracket_depth < attr_depths[2]:
+                    clear_attr()
+                if cfg_test_depth is None and not in_cfg_test_attr:
+                    prod_segments.append(ch)
+            elif at_attr_depth and ch == "<":
+                attr_angle_depth += 1
+            elif at_attr_depth and ch == ">":
+                prev = code[idx - 1] if idx > 0 else ""
+                if prev not in ("-", "=") and attr_angle_depth > 0:
+                    attr_angle_depth -= 1
+            elif at_attr_depth and ch == ";":
+                clear_attr()
+            elif (
+                at_attr_depth
+                and ch == ","
+                and attr_angle_depth == 0
+                and attr_is_non_comma_item is not True
+            ):
+                clear_attr()
             elif cfg_test_depth is None and not in_cfg_test_attr:
                 prod_segments.append(ch)
             idx += 1
@@ -232,6 +335,55 @@ fn early_prod_ok() {
     let _ = '{';
 }
 
+// 1. Struct field with #[cfg(test)] + trailing comma and generic commas must NOT swallow impl!
+struct Catalog {
+    #[cfg(test)]
+    fail_append_at: Option<Result<u32, String>>,
+}
+
+impl Catalog {
+    fn prod_after_cfg_field_comma() {
+        let _ = std::env::temp_dir();
+    }
+}
+
+// 2. Struct field with #[cfg(test)] and NO trailing comma before `}` must NOT swallow impl!
+struct NoTrailingComma {
+    #[cfg(test)]
+    pub hook: Option<u32>
+}
+
+impl NoTrailingComma {
+    fn prod_after_cfg_field_no_comma() {
+        let _ = tempfile::Builder::new().prefix("x").tempfile();
+    }
+}
+
+// 3. Struct literal field with #[cfg(test)] must NOT swallow subsequent production code!
+fn construct_with_cfg_field() {
+    let _s = Catalog {
+        #[cfg(test)]
+        fail_append_at: None,
+    };
+    let _ = tempfile::Builder::new().prefix("y").tempdir();
+}
+
+// 4. Array-type `;` and generic/where `,` in #[cfg(test)] fn signature must NOT break cfg(test)!
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_helper_with_array_and_where<A, B>(buf: [u8; 4], _a: A, _b: B)
+where
+    A: Clone,
+    B: Copy,
+{
+    let _ = buf;
+    let _ = std::env::temp_dir();
+    let _ = tempfile::tempdir();
+    let _ = tempfile::Builder::new().tempfile();
+    let _ = tempfile::Builder::new().tempdir();
+    let _ = tempfile::spooled_tempfile(1024);
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 mod early_tests {
@@ -246,22 +398,31 @@ mod early_tests {
 #[cfg(test)]
 mod external_tests;
 
-// Production code AFTER an early #[cfg(test)] module MUST still be checked!
+// 5. Production code AFTER an early #[cfg(test)] module MUST still be checked!
 fn late_prod_bad() {
     let _a = std::env::temp_dir();
     let _b = tempfile::tempdir();
     let _c = TempDir::new();
     let _d = NamedTempFile::new();
-    let _ok = tempfile::Builder::new().tempfile_in("explicit");
+    let _e = tempfile::spooled_tempfile(64);
+    // Allowed explicit-directory APIs:
+    let _ok1 = tempfile::Builder::new().tempfile_in("explicit");
+    let _ok2 = tempfile::Builder::new().tempdir_in("explicit");
+    let _ok3 = tempfile::NamedTempFile::new_in("explicit");
 }
 '''
     hits = scan_rust_source(sample)
     hit_lines = [raw for _, raw in hits]
-    assert len(hits) == 4, f"expected 4 hits after #[cfg(test)] block, got {hits}"
+    assert len(hits) == 8, f"expected 8 production hits, got {len(hits)}: {hits}"
     assert any("std::env::temp_dir()" in h for h in hit_lines)
+    assert any('.tempfile()' in h for h in hit_lines)
+    assert any('.tempdir()' in h for h in hit_lines)
     assert any("tempfile::tempdir()" in h for h in hit_lines)
     assert any("TempDir::new()" in h for h in hit_lines)
     assert any("NamedTempFile::new()" in h for h in hit_lines)
+    assert any("tempfile::spooled_tempfile(64)" in h for h in hit_lines)
+    assert not any("spooled_tempfile(1024)" in h for h in hit_lines)
+    assert not any("tempfile_in" in h or "tempdir_in" in h or "new_in" in h for h in hit_lines)
 
 
 def main() -> int:
