@@ -15,7 +15,7 @@
 //! worker pool via `tokio::task::spawn_blocking` — **never** on the single-threaded
 //! consensus/state-writer thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
@@ -27,10 +27,12 @@ use antelope_chain::{
     AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, AccountsByAuthorizersCursor,
     AccountsByAuthorizersRequest, AccountsByAuthorizersResult, ActionTrace, Asset,
     AuthorizerAccountFilter, AuthorizerKind, ChainError, ChainInfoSnapshot, CurrencyStats,
-    DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_PRODUCERS_LIMIT,
-    MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi,
-    TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest, TransactionTrace,
-    parse_index_position, symbol_code_to_u64,
+    DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT, FilterListViolation, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT,
+    MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult,
+    RawCodeAndAbi, TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest,
+    TransactionFilterLists, TransactionTrace, WhitelistBlacklistUpdate,
+    parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key, parse_index_position,
+    symbol_code_to_u64,
 };
 use antelope_crypto::{
     BlsPublicKey, BlsSignature, SavannaMerkleProof, alcor_strings, bls_public_key_to_str,
@@ -119,7 +121,7 @@ const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
 const LIGHT_STREAM_INFO_PATH: &str = "/v1/chain/get_light_stream_info";
 
 /// Configuration for [`HttpApiServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpApiConfig {
     /// Local TCP bind address (e.g. `127.0.0.1:8888` or `127.0.0.1:0` in tests).
     pub listen_addr: SocketAddr,
@@ -138,8 +140,16 @@ pub struct HttpApiConfig {
     /// Enables `POST /v1/producer/create_snapshot` (`201 Created`). Disabled (`false` -> `403`) by default.
     pub enable_admin_snapshot_api: bool,
     /// Enables `/v1/producer/{pause,resume,paused,get_runtime_options,update_runtime_options,
-    /// schedule_protocol_feature_activations}`. Disabled (`false` -> `403`) by default.
+    /// schedule_protocol_feature_activations,get_whitelist_blacklist,set_whitelist_blacklist,
+    /// get_greylist,add_greylist_accounts,remove_greylist_accounts}` and `/v1/ha/*`.
+    /// Disabled (`false` -> `403`) by default.
     pub enable_producer_api: bool,
+    /// Explicitly allow `/v1/producer/*` and `/v1/ha/*` on non-loopback `listen_addr` bindings
+    /// and non-loopback peer sockets. Disabled (`false`, fail-closed) by default.
+    pub allow_remote_producer_api: bool,
+    /// Optional Bearer token required on all `/v1/producer/*` and `/v1/ha/*` requests.
+    /// Redacted in `Debug` output and never logged.
+    pub producer_api_token: Option<String>,
     /// Serves `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`).
     /// Disabled by default: the route is then an unknown endpoint (`404`) and is not listed in
     /// `/v1/node/get_supported_apis` (PRR-044).
@@ -206,6 +216,8 @@ impl HttpApiConfig {
             max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
             enable_admin_snapshot_api: false,
             enable_producer_api: false,
+            allow_remote_producer_api: false,
+            producer_api_token: None,
             enable_account_queries: false,
             read_only_trx_enabled: true,
             abi_serializer_max_time_ms: Some(DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
@@ -254,7 +266,66 @@ impl HttpApiConfig {
                 "cors_origin must not contain CR/LF characters".into(),
             ));
         }
+        if let Some(token) = &self.producer_api_token
+            && (token.is_empty() || token.chars().any(char::is_whitespace))
+        {
+            return Err(HttpApiError::InvalidConfig(
+                "producer_api_token must not be empty or contain whitespace".into(),
+            ));
+        }
+        if self.enable_producer_api
+            && !self.listen_addr.ip().to_canonical().is_loopback()
+            && !self.allow_remote_producer_api
+        {
+            return Err(HttpApiError::InvalidConfig(format!(
+                "refusing to bind HTTP API on non-loopback {} with enable_producer_api = true: \
+                 bind [http].listen to loopback or set [http].allow_remote_producer_api = true \
+                 (--allow-remote-producer-api); configure [http].producer_api_token \
+                 (or ANTELOPE_PRODUCER_API_TOKEN) for defense-in-depth behind reverse proxies",
+                self.listen_addr
+            )));
+        }
         Ok(())
+    }
+}
+
+impl fmt::Debug for HttpApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpApiConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_header_bytes", &self.max_header_bytes)
+            .field("request_timeout", &self.request_timeout)
+            .field("keep_alive_timeout", &self.keep_alive_timeout)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_table_rows_limit", &self.max_table_rows_limit)
+            .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
+            .field("enable_producer_api", &self.enable_producer_api)
+            .field("allow_remote_producer_api", &self.allow_remote_producer_api)
+            .field(
+                "producer_api_token",
+                &self.producer_api_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("enable_account_queries", &self.enable_account_queries)
+            .field("read_only_trx_enabled", &self.read_only_trx_enabled)
+            .field(
+                "abi_serializer_max_time_ms",
+                &self.abi_serializer_max_time_ms,
+            )
+            .field("max_response_time", &self.max_response_time)
+            .field("cors_origin", &self.cors_origin)
+            .field(
+                "light_stream_allowed_origin",
+                &self.light_stream_allowed_origin,
+            )
+            .field("light_webtransport_url", &self.light_webtransport_url)
+            .field("server_version", &self.server_version)
+            .field("server_version_string", &self.server_version_string)
+            .field(
+                "server_full_version_string",
+                &self.server_full_version_string,
+            )
+            .finish()
     }
 }
 
@@ -484,6 +555,10 @@ pub enum SpringRpcError {
     TxCpuUsageExceeded(String),
     /// `3080006` (`deadline_exception`, HTTP `408`) — HTTP request or transaction execution deadline exceeded.
     DeadlineException(String),
+    /// `3080007` (`greylist_net_usage_exceeded`, HTTP `500`) — transaction NET usage exceeded greylisted account limit.
+    GreylistNetUsageExceeded(String),
+    /// `3080008` (`greylist_cpu_usage_exceeded`, HTTP `500`) — transaction CPU usage exceeded greylisted account limit.
+    GreylistCpuUsageExceeded(String),
     /// `3090001` (`tx_duplicate_sig`, HTTP `500`) — duplicate signature included in transaction.
     TxDuplicateSig(String),
     /// `3090002` (`tx_irrelevant_sig`, HTTP `500`) — irrelevant unused signature included in transaction.
@@ -499,6 +574,18 @@ pub enum SpringRpcError {
     UnsupportedFeature(String),
     /// `3110000` (`plugin_exception`, HTTP `403`) — disabled or forbidden admin/producer API route.
     PluginException(String),
+    /// `3130001` (`actor_whitelist_exception`, HTTP `500`) — authorizing actor is not on the actor whitelist.
+    ActorWhitelistException(String),
+    /// `3130002` (`actor_blacklist_exception`, HTTP `500`) — authorizing actor is on the actor blacklist.
+    ActorBlacklistException(String),
+    /// `3130003` (`contract_whitelist_exception`, HTTP `500`) — contract to execute is not on the contract whitelist.
+    ContractWhitelistException(String),
+    /// `3130004` (`contract_blacklist_exception`, HTTP `500`) — contract to execute is on the contract blacklist.
+    ContractBlacklistException(String),
+    /// `3130005` (`action_blacklist_exception`, HTTP `500`) — action to execute is on the action blacklist.
+    ActionBlacklistException(String),
+    /// `3130006` (`key_blacklist_exception`, HTTP `500`) — public key in authority is on the key blacklist.
+    KeyBlacklistException(String),
     /// `3200006` (`invalid_http_request`, HTTP `400`/`404`/`405`/`413`/`431`) — HTTP framing, unknown route, wrong method, or size limit error.
     InvalidHttpRequest {
         /// Exact HTTP status code (`400`, `404`, `405`, `413`, `431`).
@@ -551,6 +638,8 @@ impl SpringRpcError {
             Self::TxNetUsageExceeded(_) => 3_080_002,
             Self::TxCpuUsageExceeded(_) => 3_080_004,
             Self::DeadlineException(_) => 3_080_006,
+            Self::GreylistNetUsageExceeded(_) => 3_080_007,
+            Self::GreylistCpuUsageExceeded(_) => 3_080_008,
             Self::TxDuplicateSig(_) => 3_090_001,
             Self::TxIrrelevantSig(_) => 3_090_002,
             Self::UnsatisfiedAuthorization(_) => 3_090_003,
@@ -558,6 +647,12 @@ impl SpringRpcError {
             Self::UnknownBlockException(_) => 3_100_002,
             Self::UnsupportedFeature(_) => 3_100_008,
             Self::PluginException(_) => 3_110_000,
+            Self::ActorWhitelistException(_) => 3_130_001,
+            Self::ActorBlacklistException(_) => 3_130_002,
+            Self::ContractWhitelistException(_) => 3_130_003,
+            Self::ContractBlacklistException(_) => 3_130_004,
+            Self::ActionBlacklistException(_) => 3_130_005,
+            Self::KeyBlacklistException(_) => 3_130_006,
             Self::InvalidHttpRequest { .. } => 3_200_006,
             Self::ActionProofDetailsOmitted(_) => 3_990_001,
         }
@@ -600,6 +695,8 @@ impl SpringRpcError {
             Self::TxNetUsageExceeded(_) => "tx_net_usage_exceeded",
             Self::TxCpuUsageExceeded(_) => "tx_cpu_usage_exceeded",
             Self::DeadlineException(_) => "deadline_exception",
+            Self::GreylistNetUsageExceeded(_) => "greylist_net_usage_exceeded",
+            Self::GreylistCpuUsageExceeded(_) => "greylist_cpu_usage_exceeded",
             Self::TxDuplicateSig(_) => "tx_duplicate_sig",
             Self::TxIrrelevantSig(_) => "tx_irrelevant_sig",
             Self::UnsatisfiedAuthorization(_) => "unsatisfied_authorization",
@@ -607,6 +704,12 @@ impl SpringRpcError {
             Self::UnknownBlockException(_) => "unknown_block_exception",
             Self::UnsupportedFeature(_) => "unsupported_feature",
             Self::PluginException(_) => "plugin_exception",
+            Self::ActorWhitelistException(_) => "actor_whitelist_exception",
+            Self::ActorBlacklistException(_) => "actor_blacklist_exception",
+            Self::ContractWhitelistException(_) => "contract_whitelist_exception",
+            Self::ContractBlacklistException(_) => "contract_blacklist_exception",
+            Self::ActionBlacklistException(_) => "action_blacklist_exception",
+            Self::KeyBlacklistException(_) => "key_blacklist_exception",
             Self::InvalidHttpRequest { .. } => "invalid_http_request",
             Self::ActionProofDetailsOmitted(_) => "action_proof_details_omitted",
         }
@@ -657,6 +760,12 @@ impl SpringRpcError {
                 "Transaction exceeded the current CPU usage limit imposed on the transaction"
             }
             Self::DeadlineException(_) => "Transaction took too long",
+            Self::GreylistNetUsageExceeded(_) => {
+                "Transaction net usage is too high for greylisted account"
+            }
+            Self::GreylistCpuUsageExceeded(_) => {
+                "Transaction cpu usage is too high for greylisted account"
+            }
             Self::TxDuplicateSig(_) => "Duplicate signature included",
             Self::TxIrrelevantSig(_) => "Irrelevant signature included",
             Self::UnsatisfiedAuthorization(_) => {
@@ -666,6 +775,16 @@ impl SpringRpcError {
             Self::UnknownBlockException(_) => "Unknown block",
             Self::UnsupportedFeature(_) => "Feature is currently unsupported",
             Self::PluginException(_) => "Plugin exception",
+            Self::ActorWhitelistException(_) => {
+                "Authorizing actor of transaction is not on the whitelist"
+            }
+            Self::ActorBlacklistException(_) => {
+                "Authorizing actor of transaction is on the blacklist"
+            }
+            Self::ContractWhitelistException(_) => "Contract to execute is not on the whitelist",
+            Self::ContractBlacklistException(_) => "Contract to execute is on the blacklist",
+            Self::ActionBlacklistException(_) => "Action to execute is on the blacklist",
+            Self::KeyBlacklistException(_) => "Public key in authority is on the blacklist",
             Self::InvalidHttpRequest { .. } => "invalid http request",
             Self::ActionProofDetailsOmitted(_) => "Action proof details omitted",
         }
@@ -714,10 +833,18 @@ impl SpringRpcError {
             | Self::RamUsageExceeded(_)
             | Self::TxNetUsageExceeded(_)
             | Self::TxCpuUsageExceeded(_)
+            | Self::GreylistNetUsageExceeded(_)
+            | Self::GreylistCpuUsageExceeded(_)
             | Self::TxDuplicateSig(_)
             | Self::TxIrrelevantSig(_)
             | Self::IrrelevantAuthException(_)
-            | Self::UnsupportedFeature(_) => 500,
+            | Self::UnsupportedFeature(_)
+            | Self::ActorWhitelistException(_)
+            | Self::ActorBlacklistException(_)
+            | Self::ContractWhitelistException(_)
+            | Self::ContractBlacklistException(_)
+            | Self::ActionBlacklistException(_)
+            | Self::KeyBlacklistException(_) => 500,
         }
     }
 
@@ -767,6 +894,8 @@ impl SpringRpcError {
             | Self::TxNetUsageExceeded(m)
             | Self::TxCpuUsageExceeded(m)
             | Self::DeadlineException(m)
+            | Self::GreylistNetUsageExceeded(m)
+            | Self::GreylistCpuUsageExceeded(m)
             | Self::TxDuplicateSig(m)
             | Self::TxIrrelevantSig(m)
             | Self::UnsatisfiedAuthorization(m)
@@ -774,6 +903,12 @@ impl SpringRpcError {
             | Self::UnknownBlockException(m)
             | Self::UnsupportedFeature(m)
             | Self::PluginException(m)
+            | Self::ActorWhitelistException(m)
+            | Self::ActorBlacklistException(m)
+            | Self::ContractWhitelistException(m)
+            | Self::ContractBlacklistException(m)
+            | Self::ActionBlacklistException(m)
+            | Self::KeyBlacklistException(m)
             | Self::InvalidHttpRequest { detail: m, .. }
             | Self::ActionProofDetailsOmitted(m)
             | Self::ServiceUnavailable(m) => m.as_str(),
@@ -804,6 +939,30 @@ impl SpringRpcError {
         match err {
             ChainError::Spec(msg) => classify_chain_spec_error(msg),
             ChainError::ValidationFailed { reason, .. } => classify_chain_validation_error(reason),
+            ChainError::FilterListRejected { kind, detail, .. } => match kind {
+                FilterListViolation::ActorWhitelist => {
+                    Self::ActorWhitelistException(detail.clone())
+                }
+                FilterListViolation::ActorBlacklist => {
+                    Self::ActorBlacklistException(detail.clone())
+                }
+                FilterListViolation::ContractWhitelist => {
+                    Self::ContractWhitelistException(detail.clone())
+                }
+                FilterListViolation::ContractBlacklist => {
+                    Self::ContractBlacklistException(detail.clone())
+                }
+                FilterListViolation::ActionBlacklist => {
+                    Self::ActionBlacklistException(detail.clone())
+                }
+                FilterListViolation::KeyBlacklist => Self::KeyBlacklistException(detail.clone()),
+            },
+            ChainError::GreylistNetUsageExceeded { reason, .. } => {
+                Self::GreylistNetUsageExceeded(reason.clone())
+            }
+            ChainError::GreylistCpuUsageExceeded { reason, .. } => {
+                Self::GreylistCpuUsageExceeded(reason.clone())
+            }
             ChainError::UnknownParent {
                 block_num,
                 previous,
@@ -1813,6 +1972,44 @@ pub trait ChainApiService: Send + Sync + 'static {
         ))
     }
 
+    /// Returns the active local-policy filter lists (`GET/POST /v1/producer/get_whitelist_blacklist`).
+    fn producer_get_whitelist_blacklist(&self) -> Result<TransactionFilterLists, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Atomically updates one or more local-policy filter lists (`POST /v1/producer/set_whitelist_blacklist`).
+    fn producer_set_whitelist_blacklist(
+        &self,
+        _update: &WhitelistBlacklistUpdate,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Returns the active local-policy resource greylist accounts (`GET/POST /v1/producer/get_greylist`).
+    fn producer_get_greylist(&self) -> Result<BTreeSet<Name>, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Adds accounts to the local-policy resource greylist (`POST /v1/producer/add_greylist_accounts`).
+    fn producer_add_greylist_accounts(&self, _accounts: &[Name]) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Removes accounts from the local-policy resource greylist (`POST /v1/producer/remove_greylist_accounts`).
+    fn producer_remove_greylist_accounts(&self, _accounts: &[Name]) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
     /// Inspects live `[ha_mesh]` quorum, role, lease, and FSI replication status (`GET /v1/ha/status`).
     fn ha_status(&self) -> Result<HaMeshStatus, ApiError> {
         Err(ApiError::Forbidden(
@@ -1944,12 +2141,12 @@ async fn run_accept_loop(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
                         let conn_state = Arc::clone(&state);
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, conn_state, conn_shutdown).await;
+                            handle_connection(stream, peer_addr, conn_state, conn_shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -1975,6 +2172,7 @@ struct HttpRequest {
     light_stream: Option<crate::light_stream::Upgrade>,
     method: String,
     path: String,
+    authorization: Option<String>,
     body: Vec<u8>,
     keep_alive: bool,
 }
@@ -2227,6 +2425,7 @@ async fn read_http_request(
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     let mut expect_continue = false;
+    let mut authorization: Option<String> = None;
     let mut header_count = 0usize;
 
     for line in lines {
@@ -2289,6 +2488,13 @@ async fn read_http_request(
             }
         } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
             expect_continue = true;
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                return Err(ReadRequestError::BadRequest(
+                    "duplicate Authorization headers".into(),
+                ));
+            }
+            authorization = Some(val.to_owned());
         }
     }
 
@@ -2414,6 +2620,7 @@ async fn read_http_request(
             light_stream,
             method: method.to_owned(),
             path: path.to_owned(),
+            authorization,
             body,
             keep_alive,
         },
@@ -2506,6 +2713,7 @@ const fn http_reason_phrase(status: u16) -> &'static str {
 
 async fn handle_connection(
     stream: TcpStream,
+    peer_addr: SocketAddr,
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -2739,6 +2947,7 @@ async fn handle_connection(
         let dispatch_state = Arc::clone(&state);
         let method = req.method;
         let path = req.path;
+        let authorization = req.authorization;
         let body = req.body;
         let keep_alive = req.keep_alive;
         let path_for_err = path.clone();
@@ -2756,9 +2965,11 @@ async fn handle_connection(
                 deadline,
                 cancel: Arc::clone(&worker_cancel),
             });
-            dispatch_http_request_with_cancel(
+            dispatch_http_request_with_context(
                 &dispatch_state.config,
                 dispatch_state.service.as_ref(),
+                peer_addr,
+                authorization.as_deref(),
                 &method,
                 &path,
                 &body,
@@ -2856,10 +3067,114 @@ fn dispatch_http_request(
     dispatch_http_request_with_cancel(config, service, method, path, body, &AtomicBool::new(false))
 }
 
-/// Routes one request. `cancel` is set by the connection task once the request has timed out.
+#[cfg(test)]
 fn dispatch_http_request_with_cancel(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    cancel: &AtomicBool,
+) -> (u16, Vec<u8>) {
+    dispatch_http_request_with_context(
+        config,
+        service,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        None,
+        method,
+        path,
+        body,
+        cancel,
+    )
+}
+
+#[cfg(test)]
+fn dispatch_http_request_with_peer(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    peer_addr: SocketAddr,
+    authorization: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    dispatch_http_request_with_context(
+        config,
+        service,
+        peer_addr,
+        authorization,
+        method,
+        path,
+        body,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Returns `true` for privileged control-plane routes gated behind loopback / Bearer auth.
+#[inline]
+fn is_producer_or_ha_route(normalized_path: &str) -> bool {
+    normalized_path.starts_with("/v1/producer/") || normalized_path.starts_with("/v1/ha/")
+}
+
+/// Constant-time comparison of two secret tokens via SHA-256 digest XOR fold so neither
+/// token contents nor token length leak through timing side channels.
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = sha256(provided.as_bytes());
+    let b = sha256(expected.as_bytes());
+    let mut diff = 0u8;
+    for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Enforces socket-level loopback isolation (NEVER trusting `X-Forwarded-For`) and optional
+/// constant-time `Authorization: Bearer <token>` authentication on all `/v1/producer/*` and
+/// `/v1/ha/*` routes.
+fn enforce_producer_api_access(
+    config: &HttpApiConfig,
+    peer_addr: SocketAddr,
+    authorization: Option<&str>,
+    route: &str,
+) -> Result<(), ApiError> {
+    if !peer_addr.ip().to_canonical().is_loopback() && !config.allow_remote_producer_api {
+        return Err(ApiError::Forbidden(format!(
+            "{route} is restricted to loopback peers (set allow_remote_producer_api = true to override)"
+        )));
+    }
+    if let Some(expected) = config.producer_api_token.as_deref() {
+        let Some(raw_auth) = authorization else {
+            return Err(ApiError::Unauthorized(format!(
+                "{route} requires Authorization: Bearer token"
+            )));
+        };
+        let Some((scheme, token)) = raw_auth.split_once(' ') else {
+            return Err(ApiError::Unauthorized(format!(
+                "{route} requires Authorization: Bearer token"
+            )));
+        };
+        let token = token.trim();
+        if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+            return Err(ApiError::Unauthorized(format!(
+                "{route} requires Authorization: Bearer token"
+            )));
+        }
+        if !constant_time_token_eq(token, expected) {
+            return Err(ApiError::Forbidden(format!(
+                "{route} rejected invalid Bearer token"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Routes one request. `cancel` is set by the connection task once the request has timed out.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_http_request_with_context(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    peer_addr: SocketAddr,
+    authorization: Option<&str>,
     method: &str,
     path: &str,
     body: &[u8],
@@ -2881,6 +3196,13 @@ fn dispatch_http_request_with_cancel(
         }
         .to_spring_response(method_tag);
         return (status, encode_json_bytes(&err));
+    }
+
+    if is_producer_or_ha_route(normalized)
+        && let Err(err) = enforce_producer_api_access(config, peer_addr, authorization, normalized)
+    {
+        let (status, spring_err) = err.to_spring_response(method_tag);
+        return (status, encode_json_bytes(&spring_err));
     }
 
     let result: Result<(u16, Value), ApiError> = match normalized {
@@ -3123,6 +3445,61 @@ fn dispatch_http_request_with_cancel(
                         .map(|v| (200, v))
                         .map_err(|e| ApiError::Internal(e.to_string()))
                 })
+            }
+        }
+        "/v1/producer/get_whitelist_blacklist" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/get_whitelist_blacklist is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else {
+                handle_get_whitelist_blacklist(service)
+            }
+        }
+        "/v1/producer/set_whitelist_blacklist" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/set_whitelist_blacklist is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_set_whitelist_blacklist(service, body)
+            }
+        }
+        "/v1/producer/get_greylist" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/get_greylist is disabled (enable_producer_api = false)".into(),
+                ))
+            } else {
+                handle_get_greylist(service)
+            }
+        }
+        "/v1/producer/add_greylist_accounts" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/add_greylist_accounts is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_add_greylist_accounts(service, body)
+            }
+        }
+        "/v1/producer/remove_greylist_accounts" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/remove_greylist_accounts is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_remove_greylist_accounts(service, body)
             }
         }
         "/v1/ha/status" => {
@@ -3402,6 +3779,11 @@ fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool
             "/v1/producer/resume_finalizer",
             "/v1/producer/drain",
             "/v1/producer/drain_status",
+            "/v1/producer/get_whitelist_blacklist",
+            "/v1/producer/set_whitelist_blacklist",
+            "/v1/producer/get_greylist",
+            "/v1/producer/add_greylist_accounts",
+            "/v1/producer/remove_greylist_accounts",
             "/v1/ha/status",
             "/v1/ha/handoff",
         ]);
@@ -5175,6 +5557,197 @@ fn handle_update_runtime_options(
             .map_err(|e| ApiError::BadRequest(format!("invalid runtime options JSON: {e}")))?
     };
     service.producer_update_runtime_options(&update)?;
+    Ok((201, json!({ "result": "ok" })))
+}
+
+fn handle_get_whitelist_blacklist(service: &dyn ChainApiService) -> Result<(u16, Value), ApiError> {
+    let lists = service.producer_get_whitelist_blacklist()?;
+    let actor_whitelist: Vec<String> = lists
+        .actor_whitelist
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let actor_blacklist: Vec<String> = lists
+        .actor_blacklist
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let contract_whitelist: Vec<String> = lists
+        .contract_whitelist
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let contract_blacklist: Vec<String> = lists
+        .contract_blacklist
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let action_blacklist: Vec<[String; 2]> = lists
+        .action_blacklist
+        .iter()
+        .map(|(code, act)| [code.to_string(), act.to_string()])
+        .collect();
+    let mut key_blacklist = Vec::with_capacity(lists.key_blacklist.len());
+    for key in &lists.key_blacklist {
+        key_blacklist.push(format_wire_public_key(key)?);
+    }
+    Ok((
+        200,
+        json!({
+            "actor_whitelist": actor_whitelist,
+            "actor_blacklist": actor_blacklist,
+            "contract_whitelist": contract_whitelist,
+            "contract_blacklist": contract_blacklist,
+            "action_blacklist": action_blacklist,
+            "key_blacklist": key_blacklist,
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ActionBlacklistJsonEntry {
+    Pair([String; 2]),
+    ColonSpec(String),
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SetWhitelistBlacklistRequest {
+    actor_whitelist: Option<Vec<String>>,
+    actor_blacklist: Option<Vec<String>>,
+    contract_whitelist: Option<Vec<String>>,
+    contract_blacklist: Option<Vec<String>>,
+    action_blacklist: Option<Vec<ActionBlacklistJsonEntry>>,
+    key_blacklist: Option<Vec<String>>,
+}
+
+fn parse_name_set_for_api(field: &'static str, raw: &[String]) -> Result<BTreeSet<Name>, ApiError> {
+    let mut out = BTreeSet::new();
+    for entry in raw {
+        let name = parse_filter_name(field, entry)
+            .map_err(|e| ApiError::Spring(SpringRpcError::NameTypeException(e.to_string())))?;
+        out.insert(name);
+    }
+    Ok(out)
+}
+
+fn handle_set_whitelist_blacklist(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let req: SetWhitelistBlacklistRequest = if body.is_empty() {
+        SetWhitelistBlacklistRequest::default()
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid whitelist/blacklist JSON: {e}")))?
+    };
+
+    let actor_whitelist = match req.actor_whitelist {
+        Some(ref v) => Some(parse_name_set_for_api("actor_whitelist", v)?),
+        None => None,
+    };
+    let actor_blacklist = match req.actor_blacklist {
+        Some(ref v) => Some(parse_name_set_for_api("actor_blacklist", v)?),
+        None => None,
+    };
+    let contract_whitelist = match req.contract_whitelist {
+        Some(ref v) => Some(parse_name_set_for_api("contract_whitelist", v)?),
+        None => None,
+    };
+    let contract_blacklist = match req.contract_blacklist {
+        Some(ref v) => Some(parse_name_set_for_api("contract_blacklist", v)?),
+        None => None,
+    };
+    let action_blacklist = match req.action_blacklist {
+        Some(entries) => {
+            let mut set = BTreeSet::new();
+            for entry in entries {
+                let pair = match entry {
+                    ActionBlacklistJsonEntry::Pair([code_s, act_s]) => {
+                        let code = parse_filter_name("action_blacklist", &code_s).map_err(|e| {
+                            ApiError::Spring(SpringRpcError::NameTypeException(e.to_string()))
+                        })?;
+                        let act = parse_filter_name("action_blacklist", &act_s).map_err(|e| {
+                            ApiError::Spring(SpringRpcError::NameTypeException(e.to_string()))
+                        })?;
+                        (code, act)
+                    }
+                    ActionBlacklistJsonEntry::ColonSpec(spec) => {
+                        parse_action_blacklist_entry(&spec)
+                            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                    }
+                };
+                set.insert(pair);
+            }
+            Some(set)
+        }
+        None => None,
+    };
+    let key_blacklist = match req.key_blacklist {
+        Some(entries) => {
+            let mut set = BTreeSet::new();
+            for raw in entries {
+                let key = parse_filter_public_key(&raw).map_err(|e| {
+                    ApiError::Spring(SpringRpcError::PublicKeyTypeException(e.to_string()))
+                })?;
+                set.insert(key);
+            }
+            Some(set)
+        }
+        None => None,
+    };
+
+    let update = WhitelistBlacklistUpdate {
+        actor_whitelist,
+        actor_blacklist,
+        contract_whitelist,
+        contract_blacklist,
+        action_blacklist,
+        key_blacklist,
+    };
+    service.producer_set_whitelist_blacklist(&update)?;
+    Ok((201, json!({ "result": "ok" })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GreylistAccountsRequest {
+    accounts: Vec<String>,
+}
+
+fn handle_get_greylist(service: &dyn ChainApiService) -> Result<(u16, Value), ApiError> {
+    let accounts: Vec<String> = service
+        .producer_get_greylist()?
+        .into_iter()
+        .map(|n| n.to_string())
+        .collect();
+    Ok((200, json!({ "accounts": accounts })))
+}
+
+fn handle_add_greylist_accounts(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let req: GreylistAccountsRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid greylist accounts JSON: {e}")))?;
+    let accounts: Vec<Name> = parse_name_set_for_api("accounts", &req.accounts)?
+        .into_iter()
+        .collect();
+    service.producer_add_greylist_accounts(&accounts)?;
+    Ok((201, json!({ "result": "ok" })))
+}
+
+fn handle_remove_greylist_accounts(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let req: GreylistAccountsRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid greylist accounts JSON: {e}")))?;
+    let accounts: Vec<Name> = parse_name_set_for_api("accounts", &req.accounts)?
+        .into_iter()
+        .collect();
+    service.producer_remove_greylist_accounts(&accounts)?;
     Ok((201, json!({ "result": "ok" })))
 }
 
@@ -9695,5 +10268,652 @@ mod prr012_prr045_request_context_tests {
                 .iter()
                 .any(|v| v == "/v1/chain/compute_transaction")
         );
+    }
+
+    struct FilterAndGreylistService {
+        filter_lists: std::sync::Mutex<TransactionFilterLists>,
+        greylist: std::sync::Mutex<BTreeSet<Name>>,
+        runtime_options: std::sync::Mutex<ProducerRuntimeOptions>,
+    }
+
+    impl Default for FilterAndGreylistService {
+        fn default() -> Self {
+            Self {
+                filter_lists: std::sync::Mutex::new(TransactionFilterLists::default()),
+                greylist: std::sync::Mutex::new(BTreeSet::new()),
+                runtime_options: std::sync::Mutex::new(ProducerRuntimeOptions::default()),
+            }
+        }
+    }
+
+    impl ChainApiService for FilterAndGreylistService {
+        fn timing_spec(&self) -> TimingSpec {
+            TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            }
+        }
+
+        fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+            Ok(ChainInfoSnapshot {
+                chain_id: Checksum256::ZERO,
+                head_block_num: 1,
+                last_irreversible_block_num: 1,
+                last_irreversible_block_id: Checksum256::ZERO,
+                head_block_id: Checksum256::ZERO,
+                head_block_slot: BlockSlot::new(1),
+                head_block_time_us: 946_684_800_000_000,
+                head_block_producer: n("eosio"),
+                virtual_block_cpu_limit: 200_000,
+                virtual_block_net_limit: 1_048_576,
+                block_cpu_limit: 200_000,
+                block_net_limit: 1_048_576,
+                fork_db_head_block_num: 1,
+                fork_db_head_block_id: Checksum256::ZERO,
+                earliest_available_block_num: 1,
+                last_irreversible_block_time_us: Some(946_684_800_000_000),
+                total_cpu_weight: 0,
+                total_net_weight: 0,
+            })
+        }
+
+        fn get_signed_block(&self, _lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+            unsupported()
+        }
+
+        fn get_account(&self, _account: Name) -> Result<AccountQueryInfo, ApiError> {
+            unsupported()
+        }
+
+        fn get_abi_bytes(&self, _account: Name) -> Result<Vec<u8>, ApiError> {
+            Ok(Vec::new())
+        }
+
+        fn get_code_hash(&self, _account: Name) -> Result<Checksum256, ApiError> {
+            unsupported()
+        }
+
+        fn get_raw_code_and_abi(&self, _account: Name) -> Result<RawCodeAndAbi, ApiError> {
+            unsupported()
+        }
+
+        fn get_table_rows_raw(
+            &self,
+            _req: &TableRowsRequest,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            unsupported()
+        }
+
+        fn get_currency_balance(
+            &self,
+            _code: Name,
+            _account: Name,
+            _symbol_filter: Option<&str>,
+        ) -> Result<Vec<Asset>, ApiError> {
+            unsupported()
+        }
+
+        fn get_currency_stats(
+            &self,
+            _code: Name,
+            _symbol: &str,
+        ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+            unsupported()
+        }
+
+        fn get_producers_raw(
+            &self,
+            _req: &ProducersQueryRequest,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            unsupported()
+        }
+
+        fn get_required_keys(
+            &self,
+            _trx: &Transaction,
+            _available_keys: &[WirePublicKey],
+        ) -> Result<Vec<WirePublicKey>, ApiError> {
+            unsupported()
+        }
+
+        fn push_transaction(
+            &self,
+            _packed_trx: &PackedTransaction,
+            _read_only: bool,
+        ) -> Result<TransactionTrace, ApiError> {
+            unsupported()
+        }
+
+        fn producer_paused(&self) -> Result<bool, ApiError> {
+            Ok(false)
+        }
+
+        fn producer_get_runtime_options(&self) -> Result<ProducerRuntimeOptions, ApiError> {
+            Ok(self.runtime_options.lock().unwrap().clone())
+        }
+
+        fn producer_update_runtime_options(
+            &self,
+            update: &ProducerRuntimeOptionsUpdate,
+        ) -> Result<(), ApiError> {
+            self.runtime_options
+                .lock()
+                .unwrap()
+                .apply_update(update, &self.timing_spec())
+                .map_err(|e| ApiError::BadRequest(e.to_string()))
+        }
+
+        fn producer_get_whitelist_blacklist(&self) -> Result<TransactionFilterLists, ApiError> {
+            Ok(self.filter_lists.lock().unwrap().clone())
+        }
+
+        fn producer_set_whitelist_blacklist(
+            &self,
+            update: &WhitelistBlacklistUpdate,
+        ) -> Result<(), ApiError> {
+            self.filter_lists
+                .lock()
+                .unwrap()
+                .apply_update(update.clone())
+                .map_err(|e| ApiError::BadRequest(e.to_string()))
+        }
+
+        fn producer_get_greylist(&self) -> Result<BTreeSet<Name>, ApiError> {
+            Ok(self.greylist.lock().unwrap().clone())
+        }
+
+        fn producer_add_greylist_accounts(&self, accounts: &[Name]) -> Result<(), ApiError> {
+            self.greylist
+                .lock()
+                .unwrap()
+                .extend(accounts.iter().copied());
+            Ok(())
+        }
+
+        fn producer_remove_greylist_accounts(&self, accounts: &[Name]) -> Result<(), ApiError> {
+            let mut gl = self.greylist.lock().unwrap();
+            for a in accounts {
+                gl.remove(a);
+            }
+            Ok(())
+        }
+
+        fn ha_status(&self) -> Result<HaMeshStatus, ApiError> {
+            Ok(HaMeshStatus {
+                enabled: true,
+                cluster_id: "test".into(),
+                node_id: "node1".into(),
+                static_role: crate::ha_mesh::HaNodeRole::Producer,
+                state: crate::ha_mesh::HaRoleState::Active,
+                epoch: 1,
+                leader_id: Some("node1".into()),
+                quorum_size: 2,
+                connected_voting_nodes: 3,
+                signing_allowed: true,
+                lease_remaining_ms: 900,
+                fsi_sync_mode: crate::ha_mesh::FsiSyncMode::Quorum,
+                fsi_seq: 1,
+                threshold_bls_enabled: false,
+                threshold_share_index: None,
+                threshold_group_public_key: None,
+                pending_handoff_target: None,
+                peers: vec![],
+                lease_safety_margin_ms: 150,
+                lease_anchor_age_ms: Some(50),
+                heartbeats_refused: 0,
+                threshold_compromise_tolerant: false,
+                threshold_validating_cosigner: true,
+                threshold_crash_tolerance: Some(1),
+                cosign_requests_rejected: 0,
+                fsi_merges_rejected: 0,
+            })
+        }
+    }
+
+    fn post_any(
+        cfg: &HttpApiConfig,
+        svc: &dyn ChainApiService,
+        path: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        let body = serde_json::to_vec(body).unwrap();
+        let (status, bytes) = dispatch_http_request(cfg, svc, "POST", path, &body);
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[test]
+    fn producer_and_ha_routes_enforce_loopback_and_bearer_token_while_chain_stays_open() {
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+
+        let loopback: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.5:54321".parse().unwrap();
+
+        // 1. Non-loopback peer receives 403 on ALL /v1/producer/* and /v1/ha/* routes,
+        //    while /v1/chain/get_info stays 200 OK.
+        for (method, path) in [
+            ("GET", "/v1/producer/paused"),
+            ("GET", "/v1/producer/get_whitelist_blacklist"),
+            ("POST", "/v1/producer/set_whitelist_blacklist"),
+            ("GET", "/v1/producer/get_greylist"),
+            ("POST", "/v1/producer/add_greylist_accounts"),
+            ("POST", "/v1/producer/remove_greylist_accounts"),
+            ("GET", "/v1/ha/status"),
+            ("POST", "/v1/ha/handoff"),
+        ] {
+            let (st, _) =
+                dispatch_http_request_with_peer(&cfg, &svc, remote, None, method, path, b"{}");
+            assert_eq!(st, 403, "remote peer must get 403 on {path}");
+        }
+        let (st, _) = dispatch_http_request_with_peer(
+            &cfg,
+            &svc,
+            remote,
+            None,
+            "GET",
+            "/v1/chain/get_info",
+            b"",
+        );
+        assert_eq!(st, 200, "/v1/chain/* must stay unaffected for remote peers");
+
+        // Loopback peer succeeds when no token is configured.
+        let (st, _) = dispatch_http_request_with_peer(
+            &cfg,
+            &svc,
+            loopback,
+            None,
+            "GET",
+            "/v1/producer/get_whitelist_blacklist",
+            b"",
+        );
+        assert_eq!(st, 200);
+        let (st, _) = dispatch_http_request_with_peer(
+            &cfg,
+            &svc,
+            loopback,
+            None,
+            "GET",
+            "/v1/ha/status",
+            b"",
+        );
+        assert_eq!(st, 200);
+
+        // 2. Bearer token enforcement on /v1/producer/* AND /v1/ha/* + Debug redaction.
+        cfg.allow_remote_producer_api = true;
+        cfg.producer_api_token = Some("top-secret-bp-token-93".into());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("top-secret-bp-token-93"));
+        assert!(dbg.contains("<redacted>"));
+
+        for path in [
+            "/v1/producer/get_whitelist_blacklist",
+            "/v1/producer/get_greylist",
+            "/v1/ha/status",
+        ] {
+            // Missing header -> 401
+            let (st, _) =
+                dispatch_http_request_with_peer(&cfg, &svc, remote, None, "GET", path, b"");
+            assert_eq!(st, 401, "missing token must get 401 on {path}");
+            // Non-Bearer scheme -> 401
+            let (st, _) = dispatch_http_request_with_peer(
+                &cfg,
+                &svc,
+                remote,
+                Some("Basic dXNlcjpwYXNz"),
+                "GET",
+                path,
+                b"",
+            );
+            assert_eq!(st, 401, "wrong scheme must get 401 on {path}");
+            // Wrong token -> 403
+            let (st, _) = dispatch_http_request_with_peer(
+                &cfg,
+                &svc,
+                remote,
+                Some("Bearer wrong-token"),
+                "GET",
+                path,
+                b"",
+            );
+            assert_eq!(st, 403, "wrong token must get 403 on {path}");
+            // Correct token -> 200
+            let (st, _) = dispatch_http_request_with_peer(
+                &cfg,
+                &svc,
+                remote,
+                Some("Bearer top-secret-bp-token-93"),
+                "GET",
+                path,
+                b"",
+            );
+            assert_eq!(st, 200, "matching token must succeed on {path}");
+        }
+        // /v1/chain/* still requires no Bearer token.
+        let (st, _) = dispatch_http_request_with_peer(
+            &cfg,
+            &svc,
+            remote,
+            None,
+            "GET",
+            "/v1/chain/get_info",
+            b"",
+        );
+        assert_eq!(st, 200);
+
+        // 3. HttpApiConfig::validate rejects non-loopback bind without allow_remote_producer_api.
+        let mut bad_bind = HttpApiConfig::new("0.0.0.0:8888".parse().unwrap());
+        bad_bind.enable_producer_api = true;
+        let validate_err = bad_bind.validate().unwrap_err().to_string();
+        assert!(
+            validate_err.contains("[http].allow_remote_producer_api = true")
+                && validate_err.contains("--allow-remote-producer-api")
+                && validate_err.contains("producer_api_token"),
+            "unexpected HttpApiConfig::validate error: {validate_err}"
+        );
+        bad_bind.allow_remote_producer_api = true;
+        assert!(bad_bind.validate().is_ok());
+    }
+
+    #[test]
+    fn live_whitelist_blacklist_greylist_and_runtime_options_atomic_updates() {
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+
+        // Supported APIs include all 5 new endpoints.
+        let apis = handle_get_supported_apis(&cfg, false);
+        let list = apis["apis"].as_array().unwrap();
+        for ep in [
+            "/v1/producer/get_whitelist_blacklist",
+            "/v1/producer/set_whitelist_blacklist",
+            "/v1/producer/get_greylist",
+            "/v1/producer/add_greylist_accounts",
+            "/v1/producer/remove_greylist_accounts",
+        ] {
+            assert!(
+                list.iter().any(|v| v == ep),
+                "missing {ep} in supported apis"
+            );
+        }
+
+        // Set initial actor_whitelist, contract_blacklist, action_blacklist (pair shape), and key_blacklist (EOS form).
+        let eos_key = "EOS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV";
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_whitelist_blacklist",
+            &json!({
+                "actor_whitelist": ["alice"],
+                "contract_blacklist": ["badcontract"],
+                "action_blacklist": [["eosio.token", "transfer"]],
+                "key_blacklist": [eos_key],
+            }),
+        );
+        assert_eq!(st, 201);
+
+        let (st, bytes) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/producer/get_whitelist_blacklist",
+            b"",
+        );
+        assert_eq!(st, 200);
+        let got: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(got["actor_whitelist"], json!(["alice"]));
+        assert_eq!(got["actor_blacklist"], json!([]));
+        assert_eq!(got["contract_whitelist"], json!([]));
+        assert_eq!(got["contract_blacklist"], json!(["badcontract"]));
+        assert_eq!(
+            got["action_blacklist"],
+            json!([["eosio.token", "transfer"]])
+        );
+        assert_eq!(got["key_blacklist"], json!([eos_key]));
+
+        // Atomic conflict rollback: trying to set actor_blacklist while actor_whitelist is non-empty
+        // AND also changing contract_blacklist MUST fail with 400 and leave ALL lists unchanged!
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_whitelist_blacklist",
+            &json!({
+                "actor_blacklist": ["bob"],
+                "contract_blacklist": [],
+            }),
+        );
+        assert_eq!(st, 400);
+        let (_, bytes) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/producer/get_whitelist_blacklist",
+            b"",
+        );
+        let after_fail: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after_fail, got);
+
+        // Partial update omitting actor_whitelist leaves actor_whitelist intact while updating action_blacklist.
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_whitelist_blacklist",
+            &json!({
+                "action_blacklist": [["eosio.token", "issue"]],
+            }),
+        );
+        assert_eq!(st, 201);
+        let (_, bytes) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/producer/get_whitelist_blacklist",
+            b"",
+        );
+        let after_partial: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after_partial["actor_whitelist"], json!(["alice"]));
+        assert_eq!(
+            after_partial["action_blacklist"],
+            json!([["eosio.token", "issue"]])
+        );
+
+        // Greylist add / get / remove + update_runtime_options greylist_limit.
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/add_greylist_accounts",
+            &json!({ "accounts": ["spam2", "spam1"] }),
+        );
+        assert_eq!(st, 201);
+        let (st, bytes) =
+            dispatch_http_request(&cfg, &svc, "POST", "/v1/producer/get_greylist", b"");
+        assert_eq!(st, 200);
+        let gl: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(gl["accounts"], json!(["spam1", "spam2"]));
+
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/remove_greylist_accounts",
+            &json!({ "accounts": ["spam1"] }),
+        );
+        assert_eq!(st, 201);
+        let (_, bytes) =
+            dispatch_http_request(&cfg, &svc, "POST", "/v1/producer/get_greylist", b"");
+        let gl: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(gl["accounts"], json!(["spam2"]));
+
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/update_runtime_options",
+            &json!({ "greylist_limit": 25 }),
+        );
+        assert_eq!(st, 201);
+        let (_, bytes) =
+            dispatch_http_request(&cfg, &svc, "POST", "/v1/producer/get_runtime_options", b"");
+        let opts: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(opts["greylist_limit"], 25);
+
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/update_runtime_options",
+            &json!({ "greylist_limit": 0 }),
+        );
+        assert_eq!(st, 400);
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/update_runtime_options",
+            &json!({ "greylist_limit": 1001 }),
+        );
+        assert_eq!(st, 400);
+    }
+
+    #[test]
+    fn spring_rpc_error_codes_for_filter_lists_and_greylist() {
+        let cases = [
+            (
+                ChainError::FilterListRejected {
+                    block_num: 10,
+                    kind: FilterListViolation::ActorWhitelist,
+                    detail: "actor not whitelisted".into(),
+                },
+                3_130_001,
+                "actor_whitelist_exception",
+            ),
+            (
+                ChainError::FilterListRejected {
+                    block_num: 10,
+                    kind: FilterListViolation::ActorBlacklist,
+                    detail: "actor blacklisted".into(),
+                },
+                3_130_002,
+                "actor_blacklist_exception",
+            ),
+            (
+                ChainError::FilterListRejected {
+                    block_num: 10,
+                    kind: FilterListViolation::ContractWhitelist,
+                    detail: "contract not whitelisted".into(),
+                },
+                3_130_003,
+                "contract_whitelist_exception",
+            ),
+            (
+                ChainError::FilterListRejected {
+                    block_num: 10,
+                    kind: FilterListViolation::ContractBlacklist,
+                    detail: "contract blacklisted".into(),
+                },
+                3_130_004,
+                "contract_blacklist_exception",
+            ),
+            (
+                ChainError::FilterListRejected {
+                    block_num: 10,
+                    kind: FilterListViolation::ActionBlacklist,
+                    detail: "action blacklisted".into(),
+                },
+                3_130_005,
+                "action_blacklist_exception",
+            ),
+            (
+                ChainError::FilterListRejected {
+                    block_num: 10,
+                    kind: FilterListViolation::KeyBlacklist,
+                    detail: "key blacklisted".into(),
+                },
+                3_130_006,
+                "key_blacklist_exception",
+            ),
+            (
+                ChainError::GreylistNetUsageExceeded {
+                    block_num: 10,
+                    reason: "greylist net exceeded".into(),
+                },
+                3_080_007,
+                "greylist_net_usage_exceeded",
+            ),
+            (
+                ChainError::GreylistCpuUsageExceeded {
+                    block_num: 10,
+                    reason: "greylist cpu exceeded".into(),
+                },
+                3_080_008,
+                "greylist_cpu_usage_exceeded",
+            ),
+        ];
+        for (err, expected_code, expected_name) in cases {
+            let mapped = SpringRpcError::from_chain_error(&err);
+            assert_eq!(mapped.fc_code(), expected_code);
+            assert_eq!(mapped.name(), expected_name);
+            assert_eq!(mapped.http_status(), 500);
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_producer_api_enforces_bearer_token_and_rejects_duplicate_authorization_headers() {
+        let svc = Arc::new(FilterAndGreylistService::default());
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.enable_producer_api = true;
+        cfg.producer_api_token = Some("tcp-bp-secret-93".into());
+        let handle = HttpApiServer::bind(cfg, svc).await.expect("bind");
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // /v1/chain/get_info stays accessible without a token.
+        let r = client
+            .get(format!("{base}/v1/chain/get_info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        // /v1/producer/get_whitelist_blacklist & /v1/ha/status require Bearer token.
+        for path in ["/v1/producer/get_whitelist_blacklist", "/v1/ha/status"] {
+            let r = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), 401);
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("Authorization", "Bearer wrong")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403);
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("Authorization", "Bearer tcp-bp-secret-93")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+        }
+
+        // Duplicate Authorization headers fail closed with 400 Bad Request over raw TCP.
+        let mut raw = TcpStream::connect(handle.local_addr()).await.unwrap();
+        raw.write_all(
+            b"GET /v1/producer/get_whitelist_blacklist HTTP/1.1\r\n\
+              Host: 127.0.0.1\r\n\
+              Authorization: Bearer tcp-bp-secret-93\r\n\
+              Authorization: Bearer other\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        raw.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 "),
+            "expected 400, got: {resp}"
+        );
+
+        handle.wait_stopped().await.unwrap();
     }
 }

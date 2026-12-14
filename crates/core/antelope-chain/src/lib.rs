@@ -9,6 +9,7 @@ pub mod controller;
 pub mod deep_hooks;
 pub mod exec;
 pub mod features;
+pub mod filter_lists;
 pub mod host_adapter;
 pub mod legacy_dpos;
 pub mod native;
@@ -47,6 +48,12 @@ pub use features::{
     ALCOR_MLDSA_VERIFY_FEATURE_ID, FeatureError, FeatureRecognitionStatus, FeatureSet,
     MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID,
     WireProtocolFeature, alcor_mldsa_verify_feature_digest,
+};
+pub use filter_lists::{
+    DEFAULT_GREYLIST_LIMIT, FilterListError, FilterListViolation, MAX_GREYLIST_LIMIT,
+    MIN_GREYLIST_LIMIT, ResourceGreylist, TransactionFilterLists, WhitelistBlacklistUpdate,
+    parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
+    validate_greylist_limit,
 };
 pub use host_adapter::{
     ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, FrameOutcome, FrameOutputs,

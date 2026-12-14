@@ -1431,9 +1431,57 @@ pub struct RunNodeArgs {
     pub allow_non_durable_safety_store: Option<bool>,
 
     /// Explicitly enable `/v1/producer/{pause,resume,paused,get_runtime_options,
-    /// update_runtime_options,schedule_protocol_feature_activations}` over HTTP (default: false).
+    /// update_runtime_options,schedule_protocol_feature_activations,get_whitelist_blacklist,
+    /// set_whitelist_blacklist,get_greylist,add_greylist_accounts,remove_greylist_accounts}`
+    /// over HTTP (default: false).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub enable_producer_api: Option<bool>,
+
+    /// Explicitly allow `/v1/producer/*` and `/v1/ha/*` when `--http-listen` binds a non-loopback
+    /// address or when requests arrive from non-loopback peer sockets (default: false, fail-closed).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub allow_remote_producer_api: Option<bool>,
+
+    /// Spring `actor-whitelist`: allow only these authorizing actors in speculative admission and
+    /// local block production (repeatable; mutually exclusive with `--actor-blacklist`).
+    #[arg(long = "actor-whitelist", value_name = "ACCOUNT")]
+    pub actor_whitelist: Vec<String>,
+
+    /// Spring `actor-blacklist`: reject these authorizing actors in speculative admission and
+    /// local block production (repeatable; mutually exclusive with `--actor-whitelist`).
+    #[arg(long = "actor-blacklist", value_name = "ACCOUNT")]
+    pub actor_blacklist: Vec<String>,
+
+    /// Spring `contract-whitelist`: allow only these contracts in speculative admission and
+    /// local block production (repeatable; mutually exclusive with `--contract-blacklist`).
+    #[arg(long = "contract-whitelist", value_name = "ACCOUNT")]
+    pub contract_whitelist: Vec<String>,
+
+    /// Spring `contract-blacklist`: reject these contracts in speculative admission and
+    /// local block production (repeatable; mutually exclusive with `--contract-whitelist`).
+    #[arg(long = "contract-blacklist", value_name = "ACCOUNT")]
+    pub contract_blacklist: Vec<String>,
+
+    /// Spring `action-blacklist`: reject `"CONTRACT::ACTION"` pairs in speculative admission and
+    /// local block production (repeatable).
+    #[arg(long = "action-blacklist", value_name = "CONTRACT::ACTION")]
+    pub action_blacklist: Vec<String>,
+
+    /// Spring `key-blacklist`: reject transactions signed by these public keys in speculative
+    /// admission and local block production (repeatable; `EOS...`, `PUB_K1_...`, `PUB_R1_...`,
+    /// `PUB_WA_...`, fork/PQ keys).
+    #[arg(long = "key-blacklist", value_name = "PUBLIC_KEY")]
+    pub key_blacklist: Vec<String>,
+
+    /// Spring `resource-greylist`: accounts subject to `greylist-limit` throttling during
+    /// speculative admission and local block production (repeatable).
+    #[arg(long = "resource-greylist", value_name = "ACCOUNT")]
+    pub resource_greylist: Vec<String>,
+
+    /// Spring `greylist-limit` (`1..=1000`, default `1000`): elastic resource multiplier ceiling
+    /// for accounts in `resource-greylist`.
+    #[arg(long = "greylist-limit", value_name = "N")]
+    pub greylist_limit: Option<u32>,
 
     /// Start block production paused until resumed via `/v1/producer/resume` (default: false).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -1662,6 +1710,8 @@ impl RunNodeArgs {
             safety_file: self.safety_file,
             allow_non_durable_safety_store: self.allow_non_durable_safety_store,
             enable_producer_api: self.enable_producer_api,
+            allow_remote_producer_api: self.allow_remote_producer_api,
+            producer_api_token: std::env::var(antelope_node::config::PRODUCER_API_TOKEN_ENV).ok(),
             start_paused: self.start_paused,
             enable_stale_production: self.enable_stale_production,
             max_mempool_trxs: self.max_mempool_trxs,
@@ -1672,6 +1722,14 @@ impl RunNodeArgs {
             last_block_time_offset_us: self.last_block_time_offset_us,
             enable_account_queries: self.enable_account_queries,
             max_transaction_time_ms: self.max_transaction_time_ms,
+            actor_whitelist: self.actor_whitelist,
+            actor_blacklist: self.actor_blacklist,
+            contract_whitelist: self.contract_whitelist,
+            contract_blacklist: self.contract_blacklist,
+            action_blacklist: self.action_blacklist,
+            key_blacklist: self.key_blacklist,
+            resource_greylist: self.resource_greylist,
+            greylist_limit: self.greylist_limit,
             abi_serializer_max_time_ms: self.abi_serializer_max_time_ms,
             read_only_threads: self.read_only_threads,
             read_only_write_window_time_us: self.read_only_write_window_time_us,
@@ -1763,6 +1821,15 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("signature_provider_file", &self.signature_provider_file)
             .field("safety_file", &self.safety_file)
             .field("enable_producer_api", &self.enable_producer_api)
+            .field("allow_remote_producer_api", &self.allow_remote_producer_api)
+            .field("actor_whitelist", &self.actor_whitelist)
+            .field("actor_blacklist", &self.actor_blacklist)
+            .field("contract_whitelist", &self.contract_whitelist)
+            .field("contract_blacklist", &self.contract_blacklist)
+            .field("action_blacklist", &self.action_blacklist)
+            .field("key_blacklist", &self.key_blacklist)
+            .field("resource_greylist", &self.resource_greylist)
+            .field("greylist_limit", &self.greylist_limit)
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
@@ -2374,6 +2441,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         last_block_cpu_effort_percent: opts.cpu_effort_percent,
         produce_time_offset_us: opts.produce_time_offset_us,
         last_block_time_offset_us: opts.last_block_time_offset_us,
+        greylist_limit: opts.resource_greylist.limit,
         ..ProducerRuntimeOptions::default()
     };
 
@@ -2387,6 +2455,10 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         safety_file: opts.safety_file,
         allow_non_durable_safety_store: opts.allow_non_durable_safety_store,
         enable_producer_api: opts.enable_producer_api,
+        allow_remote_producer_api: opts.allow_remote_producer_api,
+        producer_api_token: opts.producer_api_token,
+        filter_lists: opts.filter_lists,
+        resource_greylist: opts.resource_greylist,
         start_paused: opts.start_paused,
         enable_stale_production: opts.enable_stale_production,
         enable_production_loop: true,

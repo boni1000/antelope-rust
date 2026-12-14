@@ -133,6 +133,7 @@ pub use schnorr::{
 };
 pub use signer::{
     BlockSigner, LocalKeyStore, PrivateKey, SignatureProviderEntry, base58_decode, base58_encode,
-    format_ecdsa_public_key, format_public_key, parse_ecdsa_public_key_str, parse_public_key_str,
-    parse_signature_provider, parse_signature_provider_lines,
+    format_any_public_key, format_ecdsa_public_key, format_public_key, format_webauthn_public_key,
+    parse_any_public_key_str, parse_ecdsa_public_key_str, parse_public_key_str,
+    parse_signature_provider, parse_signature_provider_lines, parse_webauthn_public_key_str,
 };

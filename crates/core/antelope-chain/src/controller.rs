@@ -84,6 +84,41 @@ pub enum ChainError {
         /// Diagnostic failure description.
         reason: String,
     },
+    /// Local-policy actor/contract/action/key filter list rejection (`3130001..=3130006`).
+    ///
+    /// Only emitted during speculative transaction admission and local block production;
+    /// NEVER emitted during peer block validation, fork switches, or replay.
+    #[error("transaction filter list rejected at height {block_num}: {kind}: {detail}")]
+    FilterListRejected {
+        /// Pending block height.
+        block_num: u32,
+        /// Exact Spring whitelist/blacklist exception category.
+        kind: crate::filter_lists::FilterListViolation,
+        /// Diagnostic failure detail.
+        detail: String,
+    },
+    /// Greylisted account exceeded its capped virtual NET budget (`3080007`).
+    ///
+    /// Only emitted during speculative transaction admission and local block production;
+    /// NEVER emitted during peer block validation, fork switches, or replay.
+    #[error("greylist net usage exceeded at height {block_num}: {reason}")]
+    GreylistNetUsageExceeded {
+        /// Pending block height.
+        block_num: u32,
+        /// Diagnostic failure detail.
+        reason: String,
+    },
+    /// Greylisted account exceeded its capped virtual CPU budget (`3080008`).
+    ///
+    /// Only emitted during speculative transaction admission and local block production;
+    /// NEVER emitted during peer block validation, fork switches, or replay.
+    #[error("greylist cpu usage exceeded at height {block_num}: {reason}")]
+    GreylistCpuUsageExceeded {
+        /// Pending block height.
+        block_num: u32,
+        /// Diagnostic failure detail.
+        reason: String,
+    },
     /// Placeholder stub not yet implemented in the current phase.
     #[error("chain controller operation '{0}' is not yet implemented")]
     Unimplemented(&'static str),

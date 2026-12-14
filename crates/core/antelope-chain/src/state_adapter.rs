@@ -26,6 +26,7 @@ use crate::authority::{
     WaitWeight, well_known_name,
 };
 use crate::controller::ChainError;
+use crate::filter_lists::{MAX_GREYLIST_LIMIT, ResourceGreylist};
 
 /// Exact Spring `config::rate_limiting_precision = 1_000_000` (`config.hpp:57`).
 pub const RATE_LIMITING_PRECISION: u64 = 1_000_000;
@@ -790,6 +791,23 @@ pub fn compute_account_cpu_limit<B: FinalizedBackend>(
     compute_account_cpu_limit_with_row(state, account, limits, pending_slot, block_num)
 }
 
+/// Effective virtual block resource limit matching Spring
+/// `resource_limits_manager::get_virtual_block_{cpu,net}_limit(greylist_limit)`:
+/// `min(virtual_limit, max_block_limit * greylist_limit)`.
+#[inline]
+fn effective_virtual_block_limit(
+    virtual_limit: u64,
+    max_block_limit: u64,
+    greylist_limit: u32,
+) -> u128 {
+    let virtual_u128 = u128::from(virtual_limit);
+    if greylist_limit >= MAX_GREYLIST_LIMIT {
+        return virtual_u128;
+    }
+    let cap = u128::from(max_block_limit).saturating_mul(u128::from(greylist_limit));
+    virtual_u128.min(cap)
+}
+
 /// Pending-aware variant of [`compute_account_cpu_limit`] accepting an already-resolved
 /// (pending-first) `ResourceLimitsRow` (PRR-002 / PRR-012 / PRR-039).
 pub fn compute_account_cpu_limit_with_row<B: FinalizedBackend>(
@@ -798,6 +816,26 @@ pub fn compute_account_cpu_limit_with_row<B: FinalizedBackend>(
     limits: Option<antelope_state::types::ResourceLimitsRow>,
     pending_slot: u32,
     block_num: u32,
+) -> Result<Option<u64>, ChainError> {
+    compute_account_cpu_limit_with_row_and_greylist_limit(
+        state,
+        account,
+        limits,
+        pending_slot,
+        block_num,
+        MAX_GREYLIST_LIMIT,
+    )
+}
+
+/// Pending-aware variant of [`compute_account_cpu_limit`] applying Spring's `greylist_limit`
+/// multiplier (`1..=1000`) to `virtual_cpu_limit` (`resource_limits.cpp:440-495`).
+pub fn compute_account_cpu_limit_with_row_and_greylist_limit<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    limits: Option<antelope_state::types::ResourceLimitsRow>,
+    pending_slot: u32,
+    block_num: u32,
+    greylist_limit: u32,
 ) -> Result<Option<u64>, ChainError> {
     let (Some(rls), Some(rl_cfg)) = (
         state.get_resource_limits_state()?,
@@ -821,7 +859,12 @@ pub fn compute_account_cpu_limit_with_row<B: FinalizedBackend>(
         usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
     }
 
-    let virtual_capacity = window_size * u128::from(rls.virtual_cpu_limit);
+    let eff_virtual = effective_virtual_block_limit(
+        rls.virtual_cpu_limit,
+        rl_cfg.cpu_limit_parameters.max,
+        greylist_limit,
+    );
+    let virtual_capacity = window_size * eff_virtual;
     let max_user_use =
         (virtual_capacity * u128::from(cpu_weight as u64)) / u128::from(rls.total_cpu_weight);
     let used_in_window =
@@ -855,6 +898,26 @@ pub fn compute_account_net_limit_with_row<B: FinalizedBackend>(
     pending_slot: u32,
     block_num: u32,
 ) -> Result<Option<u64>, ChainError> {
+    compute_account_net_limit_with_row_and_greylist_limit(
+        state,
+        account,
+        limits,
+        pending_slot,
+        block_num,
+        MAX_GREYLIST_LIMIT,
+    )
+}
+
+/// Pending-aware variant of [`compute_account_net_limit`] applying Spring's `greylist_limit`
+/// multiplier (`1..=1000`) to `virtual_net_limit` (`resource_limits.cpp:502-556`).
+pub fn compute_account_net_limit_with_row_and_greylist_limit<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    limits: Option<antelope_state::types::ResourceLimitsRow>,
+    pending_slot: u32,
+    block_num: u32,
+    greylist_limit: u32,
+) -> Result<Option<u64>, ChainError> {
     let (Some(rls), Some(rl_cfg)) = (
         state.get_resource_limits_state()?,
         state.get_resource_limits_config()?,
@@ -877,7 +940,12 @@ pub fn compute_account_net_limit_with_row<B: FinalizedBackend>(
         usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
     }
 
-    let virtual_capacity = window_size * u128::from(rls.virtual_net_limit);
+    let eff_virtual = effective_virtual_block_limit(
+        rls.virtual_net_limit,
+        rl_cfg.net_limit_parameters.max,
+        greylist_limit,
+    );
+    let virtual_capacity = window_size * eff_virtual;
     let max_user_use =
         (virtual_capacity * u128::from(net_weight as u64)) / u128::from(rls.total_net_weight);
     let used_in_window =
@@ -998,7 +1066,9 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
     rounded_net_usage: u64,
     pending_slot: u32,
     block_num: u32,
+    greylist: Option<&ResourceGreylist>,
 ) -> Result<(), ChainError> {
+    let active_greylist = greylist.filter(|gl| gl.is_active());
     let mut rls_opt = state.get_resource_limits_state()?;
     let (block_net_limit, block_cpu_limit) = match (rls_opt.as_ref(), rl_cfg) {
         (Some(rls), Some(rc)) => (
@@ -1019,12 +1089,13 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         let limits = get_rl_limits(state, acct.as_u64())?;
         let usage_opt = state.get_resource_usage(acct.as_u64())?;
 
-        // 1. Objective NET limit check
+        // 1. Objective NET limit check (plus optional speculative/producing greylist cap)
         let mut net_limit = block_net_limit.min(u64::from(cfg.max_transaction_net_usage));
         if trx.header.max_net_usage_words.0 > 0 {
             let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
             net_limit = net_limit.min(trx_net_limit);
         }
+        let mut greylist_net_limit: Option<u64> = None;
         if let (Some(rls), Some(rc)) = (rls_opt.as_ref(), rl_cfg) {
             let net_weight = limits.map_or(-1, |l| l.net_weight);
             let window_u32 = rc.account_net_usage_average_window;
@@ -1034,15 +1105,32 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 if pending_slot > acc.last_ordinal {
                     usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
                 }
+                let used_in_window = (u128::from(acc.value_ex) * window_size)
+                    .div_ceil(u128::from(RATE_LIMITING_PRECISION));
                 let virtual_capacity = window_size * u128::from(rls.virtual_net_limit);
                 let max_user_use = (virtual_capacity * u128::from(net_weight as u64))
                     / u128::from(rls.total_net_weight);
-                let used_in_window = (u128::from(acc.value_ex) * window_size)
-                    .div_ceil(u128::from(RATE_LIMITING_PRECISION));
                 let acct_net = max_user_use
                     .saturating_sub(used_in_window)
                     .min(i64::MAX as u128) as u64;
                 net_limit = net_limit.min(acct_net);
+
+                if let Some(gl) = active_greylist
+                    && gl.contains(acct)
+                {
+                    let gl_virtual = effective_virtual_block_limit(
+                        rls.virtual_net_limit,
+                        rc.net_limit_parameters.max,
+                        gl.limit,
+                    );
+                    let gl_max_user_use =
+                        (window_size * gl_virtual * u128::from(net_weight as u64))
+                            / u128::from(rls.total_net_weight);
+                    let gl_acct_net = gl_max_user_use
+                        .saturating_sub(used_in_window)
+                        .min(i64::MAX as u128) as u64;
+                    greylist_net_limit = Some(gl_acct_net);
+                }
             }
         }
         if rounded_net_usage > net_limit {
@@ -1050,6 +1138,16 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                 block_num,
                 reason: format!(
                     "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
+                ),
+            });
+        }
+        if let Some(gl_net) = greylist_net_limit
+            && rounded_net_usage > gl_net
+        {
+            return Err(ChainError::GreylistNetUsageExceeded {
+                block_num,
+                reason: format!(
+                    "transaction net usage ({rounded_net_usage} bytes) exceeds greylist limit ({gl_net} bytes) for account '{acct}'"
                 ),
             });
         }
@@ -1065,13 +1163,14 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             });
         }
 
-        // 3. Objective CPU limit check
+        // 3. Objective CPU limit check (plus optional speculative/producing greylist cap)
         if billed_cpu_us > 0 {
             let mut cpu_limit = block_cpu_limit.min(u64::from(cfg.max_transaction_cpu_usage));
             if trx.header.max_cpu_usage_ms > 0 {
                 let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
                 cpu_limit = cpu_limit.min(trx_cpu_limit);
             }
+            let mut greylist_cpu_limit: Option<u64> = None;
             if let (Some(rls), Some(rc)) = (rls_opt.as_ref(), rl_cfg) {
                 let cpu_weight = limits.map_or(-1, |l| l.cpu_weight);
                 let window_u32 = rc.account_cpu_usage_average_window;
@@ -1081,15 +1180,32 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                     if pending_slot > acc.last_ordinal {
                         usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
                     }
+                    let used_in_window = (u128::from(acc.value_ex) * window_size)
+                        .div_ceil(u128::from(RATE_LIMITING_PRECISION));
                     let virtual_capacity = window_size * u128::from(rls.virtual_cpu_limit);
                     let max_user_use = (virtual_capacity * u128::from(cpu_weight as u64))
                         / u128::from(rls.total_cpu_weight);
-                    let used_in_window = (u128::from(acc.value_ex) * window_size)
-                        .div_ceil(u128::from(RATE_LIMITING_PRECISION));
                     let acct_cpu = max_user_use
                         .saturating_sub(used_in_window)
                         .min(i64::MAX as u128) as u64;
                     cpu_limit = cpu_limit.min(acct_cpu);
+
+                    if let Some(gl) = active_greylist
+                        && gl.contains(acct)
+                    {
+                        let gl_virtual = effective_virtual_block_limit(
+                            rls.virtual_cpu_limit,
+                            rc.cpu_limit_parameters.max,
+                            gl.limit,
+                        );
+                        let gl_max_user_use =
+                            (window_size * gl_virtual * u128::from(cpu_weight as u64))
+                                / u128::from(rls.total_cpu_weight);
+                        let gl_acct_cpu = gl_max_user_use
+                            .saturating_sub(used_in_window)
+                            .min(i64::MAX as u128) as u64;
+                        greylist_cpu_limit = Some(gl_acct_cpu);
+                    }
                 }
             }
             if billed_cpu_us > cpu_limit {
@@ -1097,6 +1213,16 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
                     block_num,
                     reason: format!(
                         "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
+                    ),
+                });
+            }
+            if let Some(gl_cpu) = greylist_cpu_limit
+                && billed_cpu_us > gl_cpu
+            {
+                return Err(ChainError::GreylistCpuUsageExceeded {
+                    block_num,
+                    reason: format!(
+                        "billed CPU time ({billed_cpu_us} us) exceeds greylist limit ({gl_cpu} us) for account '{acct}'"
                     ),
                 });
             }
@@ -1136,6 +1262,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
         net_limit = net_limit.min(trx_net_limit);
     }
+    let mut greylist_net_exceeded: Option<(Name, u64)> = None;
     for &acct in billed_accounts {
         let limits = get_rl_limits(state, acct.as_u64())?;
         if let Some(acct_net) =
@@ -1143,12 +1270,34 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
         {
             net_limit = net_limit.min(acct_net);
         }
+        if let Some(gl) = active_greylist
+            && gl.contains(acct)
+            && let Some(gl_net) = compute_account_net_limit_with_row_and_greylist_limit(
+                state,
+                acct,
+                limits,
+                pending_slot,
+                block_num,
+                gl.limit,
+            )?
+            && rounded_net_usage > gl_net
+        {
+            greylist_net_exceeded.get_or_insert((acct, gl_net));
+        }
     }
     if rounded_net_usage > net_limit {
         return Err(ChainError::ValidationFailed {
             block_num,
             reason: format!(
                 "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
+            ),
+        });
+    }
+    if let Some((acct, gl_net)) = greylist_net_exceeded {
+        return Err(ChainError::GreylistNetUsageExceeded {
+            block_num,
+            reason: format!(
+                "transaction net usage ({rounded_net_usage} bytes) exceeds greylist limit ({gl_net} bytes) for account '{acct}'"
             ),
         });
     }
@@ -1167,6 +1316,7 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
             cpu_limit = cpu_limit.min(trx_cpu_limit);
         }
+        let mut greylist_cpu_exceeded: Option<(Name, u64)> = None;
         for &acct in billed_accounts {
             let limits = get_rl_limits(state, acct.as_u64())?;
             if let Some(acct_cpu) =
@@ -1174,12 +1324,34 @@ pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend
             {
                 cpu_limit = cpu_limit.min(acct_cpu);
             }
+            if let Some(gl) = active_greylist
+                && gl.contains(acct)
+                && let Some(gl_cpu) = compute_account_cpu_limit_with_row_and_greylist_limit(
+                    state,
+                    acct,
+                    limits,
+                    pending_slot,
+                    block_num,
+                    gl.limit,
+                )?
+                && billed_cpu_us > gl_cpu
+            {
+                greylist_cpu_exceeded.get_or_insert((acct, gl_cpu));
+            }
         }
         if billed_cpu_us > cpu_limit {
             return Err(ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
+                ),
+            });
+        }
+        if let Some((acct, gl_cpu)) = greylist_cpu_exceeded {
+            return Err(ChainError::GreylistCpuUsageExceeded {
+                block_num,
+                reason: format!(
+                    "billed CPU time ({billed_cpu_us} us) exceeds greylist limit ({gl_cpu} us) for account '{acct}'"
                 ),
             });
         }

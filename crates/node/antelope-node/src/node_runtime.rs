@@ -38,12 +38,13 @@ use antelope_chain::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, ActionTrace,
     Asset, BlockApplyOutcome, BlockExecutionProfile, BlockFinalityData, ChainController,
     ChainError, ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats,
-    CurrencyStatsBudgetedResult, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome,
-    ExecutionTier, HeadState, PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool,
-    ProduceBlockRequest, ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult,
-    QueryBudget, RawCodeAndAbi, SavannaChainController, ShipBlockDeltas, ShipTraceExtras,
-    SpeculativeTrxOptions, TableRowsRawResult, TableRowsRequest, TransactionTrace,
-    speculative_advance_header_state,
+    CurrencyStatsBudgetedResult, DEFAULT_GREYLIST_LIMIT, DeepBlockEvent, DeepEventSink,
+    DetailedBlockOutcome, ExecutionTier, HeadState, PreRecoveredBlock, PreRecoveredTx,
+    PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome, ProducersQueryRequest,
+    ProducersQueryResult, QueryBudget, RawCodeAndAbi, SavannaChainController, ShipBlockDeltas,
+    ShipTraceExtras, SpeculativeTrxOptions, TableRowsRawResult, TableRowsRequest,
+    TransactionFilterLists, TransactionTrace, WhitelistBlacklistUpdate,
+    speculative_advance_header_state, validate_greylist_limit,
 };
 use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
 use antelope_finality::{
@@ -1747,6 +1748,24 @@ enum WriterCommand {
     ProducerDrainStatusSync {
         now_slot: Option<BlockSlot>,
         reply: std_mpsc::SyncSender<ProducerDrainStatus>,
+    },
+    ProducerGetWhitelistBlacklistSync {
+        reply: std_mpsc::SyncSender<TransactionFilterLists>,
+    },
+    ProducerSetWhitelistBlacklistSync {
+        update: WhitelistBlacklistUpdate,
+        reply: std_mpsc::SyncSender<Result<()>>,
+    },
+    ProducerGetGreylistSync {
+        reply: std_mpsc::SyncSender<BTreeSet<Name>>,
+    },
+    ProducerAddGreylistAccountsSync {
+        accounts: Vec<Name>,
+        reply: std_mpsc::SyncSender<()>,
+    },
+    ProducerRemoveGreylistAccountsSync {
+        accounts: Vec<Name>,
+        reply: std_mpsc::SyncSender<()>,
     },
     HeadState {
         reply: oneshot::Sender<HeadState>,
@@ -4065,6 +4084,64 @@ impl ChainApiService for RuntimeChainApiService {
         })
     }
 
+    fn producer_get_whitelist_blacklist(&self) -> Result<TransactionFilterLists, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerGetWhitelistBlacklistSync { reply })
+    }
+
+    fn producer_set_whitelist_blacklist(
+        &self,
+        update: &WhitelistBlacklistUpdate,
+    ) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerSetWhitelistBlacklistSync {
+            update: update.clone(),
+            reply,
+        })?
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+    }
+
+    fn producer_get_greylist(&self) -> Result<BTreeSet<Name>, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerGetGreylistSync { reply })
+    }
+
+    fn producer_add_greylist_accounts(&self, accounts: &[Name]) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerAddGreylistAccountsSync {
+            accounts: accounts.to_vec(),
+            reply,
+        })
+    }
+
+    fn producer_remove_greylist_accounts(&self, accounts: &[Name]) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerRemoveGreylistAccountsSync {
+            accounts: accounts.to_vec(),
+            reply,
+        })
+    }
+
     fn ha_status(&self) -> Result<HaMeshStatus, ApiError> {
         if !self.allow_producer_api {
             return Err(ApiError::Forbidden(
@@ -5854,6 +5931,25 @@ impl NodeRuntime {
             producer_cfg.runtime_options.max_transaction_time,
         )
         .map_err(|e| anyhow!("invalid producer runtime options: {e}"))?;
+        producer_cfg
+            .filter_lists
+            .validate()
+            .map_err(|e| anyhow!("invalid filter list configuration: {e}"))?;
+        producer_cfg
+            .resource_greylist
+            .validate()
+            .map_err(|e| anyhow!("invalid resource greylist configuration: {e}"))?;
+        validate_greylist_limit(producer_cfg.runtime_options.greylist_limit)
+            .map_err(|e| anyhow!("invalid producer runtime options: {e}"))?;
+        if producer_cfg.runtime_options.greylist_limit != producer_cfg.resource_greylist.limit {
+            if producer_cfg.runtime_options.greylist_limit != DEFAULT_GREYLIST_LIMIT
+                && producer_cfg.resource_greylist.limit == DEFAULT_GREYLIST_LIMIT
+            {
+                producer_cfg.resource_greylist.limit = producer_cfg.runtime_options.greylist_limit;
+            } else {
+                producer_cfg.runtime_options.greylist_limit = producer_cfg.resource_greylist.limit;
+            }
+        }
         // PRR-045: Spring `http-max-response-time-ms` and the whole-scope scan cap.
         crate::http_api::validate_http_max_response_time_ms(producer_cfg.http_max_response_time_ms)
             .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
@@ -7127,6 +7223,8 @@ impl NodeRuntime {
                 .and_then(crate::light_webtransport::Listener::certificate_sha256);
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
             http_cfg.enable_producer_api = allow_producer_api;
+            http_cfg.allow_remote_producer_api = producer_cfg.allow_remote_producer_api;
+            http_cfg.producer_api_token = producer_cfg.producer_api_token.clone();
             http_cfg.enable_account_queries = enable_account_queries;
             http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
@@ -9017,6 +9115,16 @@ fn update_producer_runtime_options<B: FinalizedBackend>(
             ctx.runtime_options.max_transaction_time,
         );
     }
+    if update.greylist_limit.is_some() {
+        ctx.ctrl
+            .set_greylist_limit(ctx.runtime_options.greylist_limit)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tracing::info!(
+            greylist_limit = ctx.runtime_options.greylist_limit,
+            "PROD   greylist_limit set to {}",
+            ctx.runtime_options.greylist_limit
+        );
+    }
     if update.produce_block_offset_ms.is_some() {
         tracing::info!(
             produce_block_offset_ms = ctx.runtime_options.produce_block_offset_ms,
@@ -10206,6 +10314,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             max_trx_ms,
             &read_only_trx,
         );
+        ctx.ctrl
+            .set_filter_lists(producer_cfg.filter_lists.clone())
+            .map_err(|e| anyhow!("failed applying startup filter lists: {e}"))?;
+        ctx.ctrl
+            .set_resource_greylist(producer_cfg.resource_greylist.clone())
+            .map_err(|e| anyhow!("failed applying startup resource greylist: {e}"))?;
         tracing::info!(
             max_transaction_time_ms = max_trx_ms,
             read_only_enabled = read_only_trx.enabled(),
@@ -10669,6 +10783,27 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             WriterCommand::ProducerDrainStatusSync { now_slot, reply } => {
                 let status = build_producer_drain_status(&ctx, now_slot);
                 let _ = reply.send(status);
+            }
+            WriterCommand::ProducerGetWhitelistBlacklistSync { reply } => {
+                let _ = reply.send(ctx.ctrl.filter_lists().clone());
+            }
+            WriterCommand::ProducerSetWhitelistBlacklistSync { update, reply } => {
+                let res = ctx
+                    .ctrl
+                    .update_filter_lists(update)
+                    .map_err(|e| anyhow::anyhow!(e));
+                let _ = reply.send(res);
+            }
+            WriterCommand::ProducerGetGreylistSync { reply } => {
+                let _ = reply.send(ctx.ctrl.resource_greylist().accounts.clone());
+            }
+            WriterCommand::ProducerAddGreylistAccountsSync { accounts, reply } => {
+                ctx.ctrl.add_greylist_accounts(accounts);
+                let _ = reply.send(());
+            }
+            WriterCommand::ProducerRemoveGreylistAccountsSync { accounts, reply } => {
+                ctx.ctrl.remove_greylist_accounts(accounts);
+                let _ = reply.send(());
             }
             WriterCommand::HaApplyRole { active, reason } => {
                 // The HA role now owns production and voting: a drain cancel must not change

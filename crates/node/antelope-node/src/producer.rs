@@ -124,8 +124,22 @@ pub struct ProducerNodeConfig {
     /// not support directory `fsync` (such as Windows dev/test runs). Default `false`.
     pub allow_non_durable_safety_store: bool,
     /// Explicitly enable `/v1/producer/{pause,resume,paused,get_runtime_options,
-    /// update_runtime_options,schedule_protocol_feature_activations}` over HTTP. Default `false`.
+    /// update_runtime_options,schedule_protocol_feature_activations,get_whitelist_blacklist,
+    /// set_whitelist_blacklist,get_greylist,add_greylist_accounts,remove_greylist_accounts}`
+    /// over HTTP. Default `false`.
     pub enable_producer_api: bool,
+    /// Explicitly allow `/v1/producer/*` and `/v1/ha/*` over non-loopback `http_listen` bindings
+    /// and non-loopback peer sockets. Default `false` (fail-closed).
+    pub allow_remote_producer_api: bool,
+    /// Optional Bearer token required on all `/v1/producer/*` and `/v1/ha/*` requests.
+    /// Redacted in `Debug` output and never logged.
+    pub producer_api_token: Option<String>,
+    /// Initial Spring-compatible local-policy actor/contract/action/key filter lists
+    /// (applied only to speculative transaction admission and local block production).
+    pub filter_lists: antelope_chain::TransactionFilterLists,
+    /// Initial Spring-compatible local-policy resource greylist and `greylist_limit`
+    /// (applied only to speculative transaction admission and local block production).
+    pub resource_greylist: antelope_chain::ResourceGreylist,
     /// Start block production paused (can be resumed via `/v1/producer/resume` or handle).
     pub start_paused: bool,
     /// Allow block production even when the local chain head is stale or trailing peers
@@ -207,6 +221,13 @@ impl fmt::Debug for ProducerNodeConfig {
                 &self.allow_non_durable_safety_store,
             )
             .field("enable_producer_api", &self.enable_producer_api)
+            .field("allow_remote_producer_api", &self.allow_remote_producer_api)
+            .field(
+                "producer_api_token",
+                &self.producer_api_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("filter_lists", &self.filter_lists)
+            .field("resource_greylist", &self.resource_greylist)
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("enable_production_loop", &self.enable_production_loop)
@@ -250,6 +271,10 @@ impl Default for ProducerNodeConfig {
             safety_file: None,
             allow_non_durable_safety_store: false,
             enable_producer_api: false,
+            allow_remote_producer_api: false,
+            producer_api_token: None,
+            filter_lists: antelope_chain::TransactionFilterLists::default(),
+            resource_greylist: antelope_chain::ResourceGreylist::default(),
             start_paused: false,
             enable_stale_production: false,
             enable_production_loop: true,
@@ -303,8 +328,9 @@ pub struct ProducerRuntimeOptions {
     /// (Spring's value when no leeway is configured). Updates are accepted and ignored.
     #[serde(default)]
     pub subjective_cpu_leeway_us: Option<i32>,
-    /// Spring `greylist_limit`, reported for response-shape parity: always Spring's chain
-    /// default (`1000`, no greylisting). Updates are accepted and ignored.
+    /// Spring `greylist_limit` (`1..=1000`, default `1000` = no greylisting): caps the virtual
+    /// block CPU/NET multiplier for accounts on `resource_greylist` during speculative admission
+    /// and local block production.
     #[serde(default = "default_greylist_limit")]
     pub greylist_limit: u32,
 }
@@ -352,7 +378,7 @@ pub struct ProducerRuntimeOptionsUpdate {
     pub produce_block_offset_ms: Option<i32>,
     /// Spring `subjective_cpu_leeway_us`: accepted for Spring clients, ignored with a warning.
     pub subjective_cpu_leeway_us: Option<i32>,
-    /// Spring `greylist_limit`: accepted for Spring clients, ignored with a warning.
+    /// Updated Spring `greylist_limit` (`1..=1000`, validated atomically).
     pub greylist_limit: Option<u32>,
     /// Deprecated `produce_time_offset_us` (stored, no effect; logs a warning).
     pub produce_time_offset_us: Option<i32>,
@@ -395,13 +421,10 @@ impl ProducerRuntimeOptionsUpdate {
     /// Spring runtime option keys present in this update that this node accepts but ignores.
     #[must_use]
     pub fn ignored_spring_keys(&self) -> Vec<&'static str> {
-        [
-            (
-                "subjective_cpu_leeway_us",
-                self.subjective_cpu_leeway_us.is_some(),
-            ),
-            ("greylist_limit", self.greylist_limit.is_some()),
-        ]
+        [(
+            "subjective_cpu_leeway_us",
+            self.subjective_cpu_leeway_us.is_some(),
+        )]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
         .collect()
@@ -461,6 +484,10 @@ impl ProducerRuntimeOptions {
                 "last_block_cpu_effort_percent must be in 1..=100"
             );
             next.last_block_cpu_effort_percent = v;
+        }
+        if let Some(v) = update.greylist_limit {
+            antelope_chain::validate_greylist_limit(v).map_err(|e| anyhow::anyhow!(e))?;
+            next.greylist_limit = v;
         }
         *self = next;
         let deprecated = update.deprecated_keys();
@@ -5442,12 +5469,34 @@ mod prr043_step6_tests {
         .expect("Spring runtime_options payload");
         assert_eq!(
             spring.ignored_spring_keys(),
-            vec!["subjective_cpu_leeway_us", "greylist_limit"]
+            vec!["subjective_cpu_leeway_us"]
         );
         assert!(spring.deprecated_keys().is_empty());
         let mut opts = ProducerRuntimeOptions::default();
         opts.apply_update(&spring, &t).unwrap();
         assert_eq!(opts, ProducerRuntimeOptions::default());
+
+        // `greylist_limit` accepts `1..=1000` and rejects `0` / `> 1000` atomically.
+        opts.apply_update(&update(r#"{"greylist_limit":25}"#).unwrap(), &t)
+            .unwrap();
+        assert_eq!(opts.greylist_limit, 25);
+        assert!(
+            opts.apply_update(
+                &update(r#"{"greylist_limit":0,"max_transaction_time":50}"#).unwrap(),
+                &t,
+            )
+            .is_err()
+        );
+        assert_eq!(opts.greylist_limit, 25);
+        assert_eq!(
+            opts.max_transaction_time,
+            ProducerRuntimeOptions::default().max_transaction_time
+        );
+        assert!(
+            opts.apply_update(&update(r#"{"greylist_limit":1001}"#).unwrap(), &t)
+                .is_err()
+        );
+        assert_eq!(opts.greylist_limit, 25);
 
         assert!(update(r#"{"produce_block_offset":300}"#).is_err());
 
