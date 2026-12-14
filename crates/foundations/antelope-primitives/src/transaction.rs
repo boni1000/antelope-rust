@@ -648,6 +648,9 @@ impl PackedTransaction {
             CompressionType::None => self.packed_context_free_data.clone(),
             CompressionType::Zlib => zlib_decompress_bounded(&self.packed_context_free_data)?,
         };
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
         let wrapped = Vec::<FcBytes>::from_fc_bytes(&raw)?;
         Ok(wrapped.into_iter().map(|b| b.0).collect())
     }
@@ -2021,5 +2024,130 @@ mod tests {
             Transaction::from_fc_bytes(&too_many_trx.to_fc_bytes().unwrap()),
             Err(CodecError::ArrayTooLarge { len }) if len == MAX_TRANSACTION_EXTENSIONS + 1
         ));
+    }
+
+    #[test]
+    fn zlib_empty_context_free_data_matches_spring_parity() {
+        let act = Action {
+            account: Name::from_str("eosio.token").expect("name"),
+            name: Name::from_str("transfer").expect("name"),
+            authorization: vec![PermissionLevel {
+                actor: Name::from_str("alice").expect("name"),
+                permission: Name::from_str("active").expect("name"),
+            }],
+            data: vec![1, 2, 3, 4],
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_764_617_413,
+                ref_block_num: 0x0e6b,
+                ref_block_prefix: 0xa0be_a8ab,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![act],
+            transaction_extensions: Vec::new(),
+        };
+        let raw_trx = trx.to_fc_bytes().expect("encode trx");
+        let comp_trx = zlib_compress_bytes(&raw_trx).expect("compress trx");
+        let sigs = vec![WireSignature::K1([0x11u8; 65])];
+
+        // 1. Valid zlib stream of 0 uncompressed bytes (8 bytes: 78da030000000001).
+        let zlib_zero_bytes = hex::decode("78da030000000001").expect("hex");
+        assert_eq!(zlib_zero_bytes.len(), 8);
+        let packed_zlib_zero = PackedTransaction {
+            signatures: sigs.clone(),
+            compression: CompressionType::Zlib,
+            packed_context_free_data: zlib_zero_bytes.clone(),
+            packed_trx: comp_trx.clone(),
+        };
+        let unpacked_zero = packed_zlib_zero
+            .unpack_context_free_data()
+            .expect("zlib stream of 0 bytes must unpack to empty Vec");
+        assert!(unpacked_zero.is_empty());
+
+        // 2. Valid zlib stream of 0x00 (FC-encoded empty vector<bytes>).
+        let zlib_empty_vec = hex::decode("789c63000000010001").expect("hex");
+        let packed_zlib_empty_vec = PackedTransaction {
+            signatures: sigs.clone(),
+            compression: CompressionType::Zlib,
+            packed_context_free_data: zlib_empty_vec,
+            packed_trx: comp_trx.clone(),
+        };
+        let unpacked_empty_vec = packed_zlib_empty_vec
+            .unpack_context_free_data()
+            .expect("zlib stream of 0x00 must unpack to empty Vec");
+        assert!(unpacked_empty_vec.is_empty());
+
+        // 3. Signing digest matches CompressionType::None with empty packed_context_free_data.
+        let chain_id = Checksum256([0x55u8; 32]);
+        let packed_none_empty = PackedTransaction {
+            signatures: sigs.clone(),
+            compression: CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx: raw_trx,
+        };
+        let unpacked_none = packed_none_empty
+            .unpack_context_free_data()
+            .expect("none empty cfd");
+        assert!(unpacked_none.is_empty());
+        assert_eq!(
+            trx.sig_digest(&chain_id, &unpacked_zero)
+                .expect("zlib zero sig_digest"),
+            trx.sig_digest(&chain_id, &unpacked_none)
+                .expect("none empty sig_digest")
+        );
+
+        // 4. packed_digest() and prunable_size() still commit to the original 8 compressed bytes,
+        //    NOT to empty bytes.
+        let packed_zlib_raw_empty = PackedTransaction {
+            signatures: sigs.clone(),
+            compression: CompressionType::Zlib,
+            packed_context_free_data: Vec::new(),
+            packed_trx: comp_trx.clone(),
+        };
+        assert_ne!(
+            packed_zlib_zero.packed_digest().expect("digest 8B"),
+            packed_zlib_raw_empty.packed_digest().expect("digest 0B")
+        );
+        let mut prun_w = FcWriter::new();
+        packed_zlib_zero.signatures.fc_encode(&mut prun_w).unwrap();
+        prun_w.write_bytes(&zlib_zero_bytes).unwrap();
+        let mut enc_w = FcWriter::new();
+        packed_zlib_zero.compression.fc_encode(&mut enc_w).unwrap();
+        enc_w.write_bytes(&packed_zlib_zero.packed_trx).unwrap();
+        sha256_bytes(&prun_w.into_bytes())
+            .fc_encode(&mut enc_w)
+            .unwrap();
+        assert_eq!(
+            packed_zlib_zero.packed_digest().expect("digest 8B"),
+            sha256_bytes(&enc_w.into_bytes())
+        );
+
+        let expected_sig_bytes = sigs.to_fc_bytes().unwrap().len() as u32;
+        assert_eq!(
+            packed_zlib_zero.prunable_size().expect("prunable 8B"),
+            expected_sig_bytes + 8
+        );
+        assert_eq!(
+            packed_zlib_raw_empty.prunable_size().expect("prunable 0B"),
+            expected_sig_bytes
+        );
+
+        // 5. Truncating the zlib Adler-32 checksum must still return Err.
+        for bad_hex in ["78da0300000000", "78da0300"] {
+            let truncated = PackedTransaction {
+                signatures: sigs.clone(),
+                compression: CompressionType::Zlib,
+                packed_context_free_data: hex::decode(bad_hex).expect("hex"),
+                packed_trx: comp_trx.clone(),
+            };
+            assert!(
+                truncated.unpack_context_free_data().is_err(),
+                "truncated zlib checksum ({bad_hex}) must return Err"
+            );
+        }
     }
 }
