@@ -222,6 +222,7 @@ Set `enabled = true` on a full node to receive, verify and relay signed topology
 | --- | --- | --- | --- |
 | `enabled` | Bool | `false` | Advertise and negotiate topology gossip. |
 | `epoch_duration_secs` | Integer | `120` | Reporting epoch in seconds, from `60` to `300`. Use the same duration across participating nodes so their UTC epoch numbers agree. |
+| `export_edge_metrics` | Bool | `false` | Export p50 and p95 RTT gauges for corroborated producer pairs on the [monitor](./apis-and-monitoring.md#topology-and-bp-peering). |
 | `gossip_ttl` | Integer | `6` | Starting hop limit for local reports, from `1` to `8`. A receiving peer can record a report at TTL 1. Further relay requires a higher TTL. |
 | `sign_with` | String | `"none"` | Use `"none"` for an observer. Use `"producer_block_key"` to publish reports from a node already configured with the producer’s signing keys. |
 | `reporter` | Producer name | Unset | Required for `"producer_block_key"`. The name must appear in the current active schedule and the configured signer must satisfy its weighted authority. |

@@ -117,9 +117,21 @@ Zero-dependency, single-binary read-only operator dashboard served directly from
 | `/api/stream` | SSE (`text/event-stream`) | 1 Hz live telemetry stream powering the dashboard. |
 | `/api/snapshot` | JSON | Full point-in-time telemetry snapshot (head/LIB, percentiles, schedule health, peers, storage, Savanna votes, producer gates/watermarks, recent blocks, top contract actions, and critical failure if any). |
 | `/healthz` | JSON | Returns `200 {"ok":true}`, or `503 {"ok":false,"critical_failure":{"thread":...,"message":...}}` once a critical runtime thread (`antelope-chain-writer`, `antelope-ship-writer`, `antelope-ship-compactor`, `antelope-finalizer`) has failed. |
+| `/v1/monitor/topology` | JSON | Opt-in signed reports, closed-epoch producer graph and schedule advice. |
+| `/v1/monitor/bp_peering` | JSON | Aggregate session health, membership freshness and encrypted announcement counts. |
 | `/metrics` | Prometheus text | Scrapable Prometheus exposition format (`0.0.4`). |
 
 ### Prometheus Metrics Reference (`/metrics`)
+
+#### Topology and BP peering
+
+When topology is enabled, `antelope_topology_fresh_coverage_bps`, `antelope_topology_anomalies_active{kind="triangle"}`, `antelope_topology_apply_p99_us{producer}`, `antelope_topology_cpu_skew_x100{producer}` and `antelope_topology_vote_participation_bps{finalizer}` describe the closed graph. `antelope_topology_schedule_improvement_bps` is the signed change in total cost relative to the current schedule. Positive values mean a saving.
+
+`antelope_topology_vote_latency_p50_ms{finalizer}` and `antelope_topology_block_prop_p95_ms{producer}` use the lower median of each active reporter’s latest signed percentile for that producer. They preserve the direction of the observation. Missing measurements are omitted. To export RTTs for each corroborated pair, set `export_edge_metrics = true` under `[topology]`. The two `antelope_topology_edge_rtt_{p50,p95}_ms` gauges use one canonical `src`, `dst` ordering per pair and default to off.
+
+The `antelope_bp_peering_` series appear when the BP service is running. Watch `authority_fresh` and `block_sync_only_sessions` alongside `verified_sessions`, `healthy_outbound` and `dynamic_peers`. The remaining series report `encrypted_peering`, `known_recipient_keys`, `announcements` and the cumulative `accepted_envelopes_total`. They contain no private addresses, keys or session labels.
+
+#### Node metrics
 
 - **Chain, Finality & Health:**
   `antelope_head_block_num`, `antelope_lib_block_num`, `antelope_committed_lib_block_num`, `antelope_finality_lag_blocks`, `antelope_block_age_seconds`, `antelope_blocks_applied_total`, `antelope_blocks_per_sec`, `antelope_transactions_applied_total`, `antelope_actions_executed_total`, `antelope_fork_switches_total`, `antelope_strong_qcs_total`, `antelope_weak_qcs_total`, `antelope_critical_failure`, `antelope_tls_hybrid_pq_enabled`
