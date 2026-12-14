@@ -16666,6 +16666,37 @@ pub(crate) struct LocalApplyError(pub(crate) String);
 #[error("{0}")]
 pub(crate) struct PostCommitSideEffectError(pub(crate) String);
 
+/// Per-connection evidence for a BP whose last handshake trails live block
+/// delivery. Only the writer can confirm a newly accepted canonical tip.
+#[derive(Default)]
+struct BpDeliveredTip(std::sync::Mutex<Option<Checksum256>>);
+
+impl BpDeliveredTip {
+    fn tip(&self) -> std::sync::MutexGuard<'_, Option<Checksum256>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record(&self, newly_applied: bool, applied: Checksum256, canonical: Checksum256) {
+        if newly_applied && applied == canonical {
+            *self.tip() = Some(applied);
+        }
+    }
+
+    fn clear(&self) {
+        *self.tip() = None;
+    }
+
+    fn nearby(&self, advertised: u32, head: ChainHeadInfo) -> bool {
+        // Preserve the existing advertised-head gate. Only bridge an older
+        // advertisement when this connection delivered our exact current tip.
+        advertised != 0
+            && (head.head_block_num.abs_diff(advertised) <= 2
+                || (advertised < head.head_block_num && *self.tip() == Some(head.head_block_id)))
+    }
+}
+
 /// Moves an outbound sync session's cursor after block `bnum` (`applied_block_id`) was accepted.
 /// While recovering, a block added to the peer's side branch (`outcome_block_id != applied_block_id`,
 /// even if it shares the exact height of our old minority head) only advances the cursor; once that
@@ -16716,6 +16747,36 @@ mod sync_cursor_tests {
 
     fn id(tag: u8) -> Checksum256 {
         Checksum256::from_bytes([tag; 32])
+    }
+
+    #[test]
+    fn bp_health_only_bridges_an_old_advertisement_with_our_exact_delivered_tip() {
+        let tip = super::BpDeliveredTip::default();
+        let head = super::ChainHeadInfo {
+            head_block_num: 105,
+            head_block_id: id(5),
+            ..Default::default()
+        };
+        assert!(tip.nearby(103, head));
+        assert!(!tip.nearby(102, head));
+        // A duplicate or side branch cannot supply the missing evidence.
+        tip.record(false, id(5), id(5));
+        tip.record(true, id(7), id(5));
+        assert!(!tip.nearby(102, head));
+        tip.record(true, id(5), id(5));
+        assert!(tip.nearby(102, head));
+        assert!(!tip.nearby(0, head));
+        assert!(!tip.nearby(108, head));
+        assert!(!tip.nearby(
+            102,
+            super::ChainHeadInfo {
+                head_block_id: id(6),
+                ..head
+            }
+        ));
+        assert!(!super::BpDeliveredTip::default().nearby(102, head));
+        tip.clear();
+        assert!(!tip.nearby(102, head));
     }
 
     #[test]
@@ -17279,6 +17340,10 @@ async fn run_outbound_p2p_session(
     let apply_peer_addr = peer_addr.to_owned();
     let apply_registry = Arc::clone(peer_registry);
     let apply_peer_control = vote_control.clone();
+    let bp_tip = bp_link
+        .producer()
+        .map(|_| Arc::new(BpDeliveredTip::default()));
+    let applied_bp_tip = bp_tip.clone();
     let apply_blocks_connection = Arc::clone(&blocks_connection);
     let mut apply_shutdown = shutdown_rx.clone();
     let apply_task = tokio::spawn(async move {
@@ -17443,6 +17508,13 @@ async fn run_outbound_p2p_session(
                         None => {}
                         Some(Ok(res)) => {
                             apply_peer_control.note_block_validated(bnum);
+                            if let Some(tip) = &applied_bp_tip {
+                                tip.record(
+                                    res.newly_applied,
+                                    res.applied_block_id,
+                                    res.outcome.block_id,
+                                );
+                            }
                             block_status.accepted();
                             cancelled_hi = 0;
                             if res.newly_applied {
@@ -17489,6 +17561,13 @@ async fn run_outbound_p2p_session(
                                     }
                                     BufferedBlockApply::Applied(Ok(r_res)) => {
                                         apply_peer_control.note_block_validated(pnum);
+                                        if let Some(tip) = &applied_bp_tip {
+                                            tip.record(
+                                                r_res.newly_applied,
+                                                r_res.applied_block_id,
+                                                r_res.outcome.block_id,
+                                            );
+                                        }
                                         block_status.accepted();
                                         cancelled_hi = 0;
                                         if r_res.newly_applied {
@@ -18161,6 +18240,9 @@ async fn run_outbound_p2p_session(
                     break Err(anyhow!("BP session identity changed"));
                 }
                 peer_advertised_head = hs.fork_db_head_num;
+                if let Some(tip) = &bp_tip {
+                    tip.clear();
+                }
                 vote_control.set_peer_head(hs.fork_db_head_num);
                 if !outbound_node_guard.rebind(hs.node_id) {
                     break Err(anyhow!(
@@ -18279,15 +18361,10 @@ async fn run_outbound_p2p_session(
                     // Pong matching our keepalive ping -> record live RTT, do NOT bounce back.
                     if let Some(elapsed_us) = pending_ping_org.finish(&tm) {
                         telemetry.peer_rtt(peer_addr, elapsed_us / 1_000);
-                        if bp_link.producer().is_some() {
-                            let nearby = peer_advertised_head > 0
-                                && writer
-                                    .provider
-                                    .head_info()
-                                    .head_block_num
-                                    .abs_diff(peer_advertised_head)
-                                    <= 2;
-                            bp_link.set_healthy(nearby);
+                        if let Some(tip) = &bp_tip {
+                            bp_link.set_healthy(
+                                tip.nearby(peer_advertised_head, writer.provider.head_info()),
+                            );
                         }
 
                         if let (Some(service), Some(label)) = (&topology_service, topology_label) {
@@ -18298,6 +18375,9 @@ async fn run_outbound_p2p_session(
             }
             NetMessage::ChainSize(cs) => {
                 peer_advertised_head = cs.head_num;
+                if let Some(tip) = &bp_tip {
+                    tip.clear();
+                }
                 vote_control.note_peer_ahead(cs.head_num);
                 let _ = apply_tx
                     .send(OutboundApplyItem::PeerHeadUpdated {
