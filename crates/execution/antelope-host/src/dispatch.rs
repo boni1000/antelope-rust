@@ -18,10 +18,6 @@ use crate::registry::{
     FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
     lookup_crypto_extension, lookup_intrinsic_id,
 };
-use crate::wire_abi::{
-    HostAbiProfile, WIRE_ALLOWED_SPRING_IDS, dispatch_wire_blake2b_256, lookup_wire_only_intrinsic,
-    validate_wire_byte_span, validate_wire_kv_read_buffers, write_wire_u32_le,
-};
 
 /// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
 const MAX_ASSERT_MESSAGE: usize = 1024;
@@ -31,33 +27,16 @@ pub struct HostRuntime<B: HostBackend> {
     backend: B,
     exit_code: Option<i32>,
     modern_crypto_v1_override: Option<bool>,
-    abi_profile: HostAbiProfile,
 }
 
 impl<B: HostBackend> HostRuntime<B> {
-    /// Wraps `backend` in a fresh [`HostRuntime`] for one `apply()` invocation (defaulting to
-    /// [`HostAbiProfile::Spring`]).
+    /// Wraps `backend` in a fresh [`HostRuntime`] for one `apply()` invocation.
     pub const fn new(backend: B) -> Self {
         Self {
             backend,
             exit_code: None,
             modern_crypto_v1_override: None,
-            abi_profile: HostAbiProfile::Spring,
         }
-    }
-
-    /// Selects the runtime Host ABI profile (`Spring` vs `WireSysioV1`).
-    #[must_use]
-    pub const fn with_abi_profile(mut self, abi_profile: HostAbiProfile) -> Self {
-        self.abi_profile = abi_profile;
-        self
-    }
-
-    /// Returns the active [`HostAbiProfile`] for this runtime.
-    #[inline]
-    #[must_use]
-    pub const fn abi_profile(&self) -> HostAbiProfile {
-        self.abi_profile
     }
 
     /// Explicitly enables or disables [`crate::ActivationGate::ModernCryptoV1`]
@@ -103,17 +82,6 @@ impl<B: HostBackend> HostRuntime<B> {
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
-        if self.abi_profile == HostAbiProfile::WireSysioV1 {
-            if let Some(meta) = lookup_wire_only_intrinsic(symbol) {
-                return self.dispatch_wire_only(meta, args, linear_memory);
-            }
-            if let Some(id) = lookup_intrinsic_id(symbol) {
-                return self.dispatch_id(id, args, linear_memory);
-            }
-            return Err(HostError::UnknownIntrinsic {
-                symbol: symbol.to_owned(),
-            });
-        }
         if let Some(id) = lookup_intrinsic_id(symbol) {
             return self.dispatch_id(id, args, linear_memory);
         }
@@ -123,332 +91,6 @@ impl<B: HostBackend> HostRuntime<B> {
         Err(HostError::UnknownIntrinsic {
             symbol: symbol.to_owned(),
         })
-    }
-
-    #[inline(never)]
-    fn dispatch_wire_only(
-        &mut self,
-        meta: &'static HostIntrinsic,
-        args: &[u64],
-        linear_memory: Option<&mut [u8]>,
-    ) -> Result<Option<u64>, HostError> {
-        // Precondition 1: check wall-clock transaction deadline.
-        self.backend
-            .check_deadline()
-            .map_err(|_| HostError::DeadlineExceeded)?;
-
-        // Precondition 2: context-free / privileged guards (`sys-vm.cpp:452-552`).
-        if self.backend.is_context_free() && !meta.context_free_allowed {
-            return Err(HostError::ContextFreeViolation { name: meta.name });
-        }
-        if meta.context_free_only && !self.backend.is_context_free() {
-            return Err(HostError::ContextFreeViolation { name: meta.name });
-        }
-        if meta.privileged_only && !self.backend.is_privileged_receiver() {
-            return Err(HostError::PrivilegedRequired {
-                receiver: self.backend.receiver(),
-                name: meta.name,
-            });
-        }
-
-        let mut empty = [];
-        let (view, mem): (LinearMemoryView, &mut [u8]) = match linear_memory {
-            Some(slice) => (
-                LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
-                slice,
-            ),
-            None => (LinearMemoryView::no_memory(), &mut empty),
-        };
-
-        match meta.name {
-            // =================================================================
-            // Wire Context-Free System API (`cf_system.cpp:10-55`)
-            // =================================================================
-            "sysio_assert" => {
-                let cond = (args[0] as u32) != 0;
-                let cstr = GuardPageSemantics::validate_cstr(
-                    mem,
-                    view.has_memory_section,
-                    args[1] as u32,
-                )?;
-                if !cond {
-                    let truncated = &cstr[..cstr.len().min(MAX_ASSERT_MESSAGE)];
-                    return Err(HostError::AssertionFailed {
-                        message: String::from_utf8_lossy(truncated).into_owned(),
-                    });
-                }
-                Ok(None)
-            }
-            "sysio_assert_message" => {
-                let cond = (args[0] as u32) != 0;
-                let msg_r = validate_wire_byte_span(view, args[1] as u32, args[2] as u32)?;
-                if !cond {
-                    let raw = &mem[msg_r];
-                    let truncated = &raw[..raw.len().min(MAX_ASSERT_MESSAGE)];
-                    return Err(HostError::AssertionFailed {
-                        message: String::from_utf8_lossy(truncated).into_owned(),
-                    });
-                }
-                Ok(None)
-            }
-            "sysio_assert_code" => {
-                let cond = (args[0] as u32) != 0;
-                if !cond {
-                    return Err(HostError::AssertionCode { code: args[1] });
-                }
-                Ok(None)
-            }
-            "sysio_exit" => {
-                let code = args[0] as i32;
-                self.exit_code = Some(code);
-                Err(HostError::Execution {
-                    reason: format!("sysio_exit({code})"),
-                })
-            }
-
-            // =================================================================
-            // Wire Crypto (`crypto.cpp:267-281`)
-            // =================================================================
-            "blake2b_256" => {
-                let rc = dispatch_wire_blake2b_256(args, mem, view, &self.backend)?;
-                Ok(Some(u64::from(rc as u32)))
-            }
-
-            // =================================================================
-            // Wire State Readers (`system.cpp:28-30`, `permission.cpp:77-109`)
-            // =================================================================
-            "get_ram_usage" => {
-                let usage = self.backend.get_ram_usage(Name::from_raw(args[0]))?;
-                Ok(Some(usage as u64))
-            }
-            "get_permission_lower_bound" => {
-                let account = Name::from_raw(args[0]);
-                let permission = Name::from_raw(args[1]);
-                let buf_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let res = self.backend.get_permission_lower_bound(
-                    account,
-                    permission,
-                    &mut mem[buf_r],
-                )?;
-                Ok(Some(u64::from(res as u32)))
-            }
-
-            // =================================================================
-            // Wire KV Primary Operations (`kv_database.cpp:14-28`)
-            // =================================================================
-            "kv_set" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation { op: "kv_set" });
-                }
-                let table_id = args[0] as u32;
-                let payer = Name::from_raw(args[1]);
-                let key_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let val_r = validate_wire_byte_span(view, args[4] as u32, args[5] as u32)?;
-                let delta = self
-                    .backend
-                    .kv_set(table_id, payer, &mem[key_r], &mem[val_r])?;
-                Ok(Some(delta as u64))
-            }
-            "kv_get" => {
-                let table_id = args[0] as u32;
-                let code = Name::from_raw(args[1]);
-                let key_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let val_r = validate_wire_byte_span(view, args[4] as u32, args[5] as u32)?;
-                // `kv_get` uses `REGISTER_ALIGNED_HOST_FUNCTION` (overlapping key/value spans are
-                // legal in Wire C++), so copy key bytes before taking a mutable slice of `mem`.
-                let key_copy = mem[key_r].to_vec();
-                let res = self
-                    .backend
-                    .kv_get(table_id, code, &key_copy, &mut mem[val_r])?;
-                Ok(Some(u64::from(res as u32)))
-            }
-            "kv_erase" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation { op: "kv_erase" });
-                }
-                let table_id = args[0] as u32;
-                let key_r = validate_wire_byte_span(view, args[1] as u32, args[2] as u32)?;
-                let delta = self.backend.kv_erase(table_id, &mem[key_r])?;
-                Ok(Some(delta as u64))
-            }
-            "kv_contains" => {
-                let table_id = args[0] as u32;
-                let code = Name::from_raw(args[1]);
-                let key_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let res = self.backend.kv_contains(table_id, code, &mem[key_r])?;
-                Ok(Some(u64::from(res as u32)))
-            }
-
-            // =================================================================
-            // Wire KV Primary Iterators (`kv_database.cpp:31-67`)
-            // =================================================================
-            "kv_it_create" => {
-                let table_id = args[0] as u32;
-                let code = Name::from_raw(args[1]);
-                let prefix_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let handle = self.backend.kv_it_create(table_id, code, &mem[prefix_r])?;
-                Ok(Some(u64::from(handle)))
-            }
-            "kv_it_destroy" => {
-                self.backend.kv_it_destroy(args[0] as u32)?;
-                Ok(None)
-            }
-            "kv_it_status" => {
-                let status = self.backend.kv_it_status(args[0] as u32)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_it_next" => {
-                let status = self.backend.kv_it_next(args[0] as u32)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_it_prev" => {
-                let status = self.backend.kv_it_prev(args[0] as u32)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_it_lower_bound" => {
-                let handle = args[0] as u32;
-                let key_r = validate_wire_byte_span(view, args[1] as u32, args[2] as u32)?;
-                let status = self.backend.kv_it_lower_bound(handle, &mem[key_r])?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_it_key" => {
-                let handle = args[0] as u32;
-                let offset = args[1] as u32;
-                let (dest_r, actual_r) = validate_wire_kv_read_buffers(
-                    view,
-                    args[2] as u32,
-                    args[3] as u32,
-                    args[4] as u32,
-                )?;
-                let (status, actual_size) =
-                    self.backend.kv_it_key(handle, offset, &mut mem[dest_r])?;
-                write_wire_u32_le(mem, actual_r, actual_size)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_it_value" => {
-                let handle = args[0] as u32;
-                let offset = args[1] as u32;
-                let (dest_r, actual_r) = validate_wire_kv_read_buffers(
-                    view,
-                    args[2] as u32,
-                    args[3] as u32,
-                    args[4] as u32,
-                )?;
-                let (status, actual_size) =
-                    self.backend.kv_it_value(handle, offset, &mut mem[dest_r])?;
-                write_wire_u32_le(mem, actual_r, actual_size)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-
-            // =================================================================
-            // Wire KV Secondary Index Operations (`kv_database.cpp:70-122`)
-            // =================================================================
-            "kv_idx_store" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation { op: "kv_idx_store" });
-                }
-                let payer = Name::from_raw(args[0]);
-                let table_id = args[1] as u32;
-                let pri_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let sec_r = validate_wire_byte_span(view, args[4] as u32, args[5] as u32)?;
-                self.backend
-                    .kv_idx_store(payer, table_id, &mem[pri_r], &mem[sec_r])?;
-                Ok(None)
-            }
-            "kv_idx_remove" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation {
-                        op: "kv_idx_remove",
-                    });
-                }
-                let table_id = args[0] as u32;
-                let pri_r = validate_wire_byte_span(view, args[1] as u32, args[2] as u32)?;
-                let sec_r = validate_wire_byte_span(view, args[3] as u32, args[4] as u32)?;
-                self.backend
-                    .kv_idx_remove(table_id, &mem[pri_r], &mem[sec_r])?;
-                Ok(None)
-            }
-            "kv_idx_update" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation {
-                        op: "kv_idx_update",
-                    });
-                }
-                let payer = Name::from_raw(args[0]);
-                let table_id = args[1] as u32;
-                let pri_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let old_sec_r = validate_wire_byte_span(view, args[4] as u32, args[5] as u32)?;
-                let new_sec_r = validate_wire_byte_span(view, args[6] as u32, args[7] as u32)?;
-                self.backend.kv_idx_update(
-                    payer,
-                    table_id,
-                    &mem[pri_r],
-                    &mem[old_sec_r],
-                    &mem[new_sec_r],
-                )?;
-                Ok(None)
-            }
-            "kv_idx_find_secondary" => {
-                let code = Name::from_raw(args[0]);
-                let table_id = args[1] as u32;
-                let sec_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let handle = self
-                    .backend
-                    .kv_idx_find_secondary(code, table_id, &mem[sec_r])?;
-                Ok(Some(u64::from(handle as u32)))
-            }
-            "kv_idx_lower_bound" => {
-                let code = Name::from_raw(args[0]);
-                let table_id = args[1] as u32;
-                let sec_r = validate_wire_byte_span(view, args[2] as u32, args[3] as u32)?;
-                let handle = self
-                    .backend
-                    .kv_idx_lower_bound(code, table_id, &mem[sec_r])?;
-                Ok(Some(u64::from(handle as u32)))
-            }
-            "kv_idx_next" => {
-                let status = self.backend.kv_idx_next(args[0] as u32)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_idx_prev" => {
-                let status = self.backend.kv_idx_prev(args[0] as u32)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_idx_key" => {
-                let handle = args[0] as u32;
-                let offset = args[1] as u32;
-                let (dest_r, actual_r) = validate_wire_kv_read_buffers(
-                    view,
-                    args[2] as u32,
-                    args[3] as u32,
-                    args[4] as u32,
-                )?;
-                let (status, actual_size) =
-                    self.backend.kv_idx_key(handle, offset, &mut mem[dest_r])?;
-                write_wire_u32_le(mem, actual_r, actual_size)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_idx_primary_key" => {
-                let handle = args[0] as u32;
-                let offset = args[1] as u32;
-                let (dest_r, actual_r) = validate_wire_kv_read_buffers(
-                    view,
-                    args[2] as u32,
-                    args[3] as u32,
-                    args[4] as u32,
-                )?;
-                let (status, actual_size) =
-                    self.backend
-                        .kv_idx_primary_key(handle, offset, &mut mem[dest_r])?;
-                write_wire_u32_le(mem, actual_r, actual_size)?;
-                Ok(Some(u64::from(status as u32)))
-            }
-            "kv_idx_destroy" => {
-                self.backend.kv_idx_destroy(args[0] as u32)?;
-                Ok(None)
-            }
-            _ => Err(HostError::UnimplementedIntrinsic { name: meta.name }),
-        }
     }
 
     #[inline(never)]
@@ -525,13 +167,6 @@ impl<B: HostBackend> HostRuntime<B> {
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
-        if self.abi_profile == HostAbiProfile::WireSysioV1
-            && !WIRE_ALLOWED_SPRING_IDS[id.as_usize()]
-        {
-            return Err(HostError::UnknownIntrinsic {
-                symbol: id.name().to_owned(),
-            });
-        }
         // Precondition 1: check wall-clock transaction deadline
         self.backend
             .check_deadline()

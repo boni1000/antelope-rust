@@ -13,7 +13,6 @@ pub mod header_state;
 pub mod qc;
 pub mod quorum;
 pub mod safety;
-pub mod sysio;
 pub mod voting;
 
 pub use commitments::SavannaCommitmentContext;
@@ -57,7 +56,6 @@ pub use safety::{
     encode_safety_file_v1, encode_safety_file_v2, merge_safety_info_monotonic,
     validate_pq_monotonicity,
 };
-pub use sysio::{SysioFinalityDigests, SysioGenesis};
 pub use voting::{
     BlsSecretKey, FinalizerVoteSigner, SavannaFinalityEngine, VoteEvaluation, VoteMessage,
     bls_sign_vote, decide_vote_for_core,

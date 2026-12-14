@@ -153,7 +153,7 @@ use crate::producer::{
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
-    query_activated_protocol_features_for_profile, query_consensus_parameters_for_profile,
+    query_activated_protocol_features, query_consensus_parameters,
     query_finalizer_info_from_bootstrap, query_finalizer_info_from_state,
     query_producer_schedule_from_bootstrap, query_producer_schedule_from_state,
     query_table_by_scope,
@@ -3806,10 +3806,7 @@ impl ChainApiService for RuntimeChainApiService {
 
     fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
         if let Some(view) = &self.read_view {
-            let profile = view.protocol_profile();
-            return self.in_view(view, |scope, _| {
-                query_consensus_parameters_for_profile(scope.state, profile)
-            });
+            return self.in_view(view, |scope, _| query_consensus_parameters(scope.state));
         }
         self.call_api(|reply| WriterApiJob::GetConsensusParameters { reply })?
     }
@@ -3819,9 +3816,8 @@ impl ChainApiService for RuntimeChainApiService {
         req: &ActivatedProtocolFeaturesRequest,
     ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
         if let Some(view) = &self.read_view {
-            let profile = view.protocol_profile();
             return self.in_view(view, |scope, _| {
-                query_activated_protocol_features_for_profile(scope.state, req, profile)
+                query_activated_protocol_features(scope.state, req)
             });
         }
         self.call_api(|reply| WriterApiJob::GetActivatedProtocolFeatures { req: *req, reply })?
@@ -5693,21 +5689,6 @@ fn open_and_probe_state_with_options(
     Ok((opened, decision, wal_guard))
 }
 
-/// Composes protocol-profile MDBX invariants (e.g. Wire's 16 KiB creation page size and
-/// `3,084 B` minimum `max_key_size`) onto operator-configured `[node]` MDBX geometry without
-/// discarding `mdbx_max_size_gb` / `mdbx_growth_step_mb`.
-fn compose_profile_mdbx_options(
-    profile: antelope_primitives::ProtocolProfile,
-    mut base: MdbxOptions,
-) -> MdbxOptions {
-    if profile == antelope_primitives::ProtocolProfile::WireSysioV1 {
-        let wire = MdbxOptions::for_wire_profile();
-        base.page_size = wire.page_size;
-        base.min_max_key_size_bytes = wire.min_max_key_size_bytes;
-    }
-    base
-}
-
 fn open_and_probe_state_with_limits(
     config: &NodeRuntimeConfig,
     limits: ReversibleLimits,
@@ -5769,8 +5750,6 @@ fn open_and_probe_state_with_limits(
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
-            let mdbx_options =
-                compose_profile_mdbx_options(config.spec.extensions.profile, mdbx_options);
             let backend = Arc::new(
                 MdbxBackend::open_or_create_with_options(
                     &path,
@@ -5853,9 +5832,6 @@ impl NodeRuntime {
             .spec
             .validate()
             .context("invalid chain specification")?;
-        if !config.spec.extensions.profile.is_spring() {
-            bail!("Wire block codec selected; cannot open Spring state or peer sessions");
-        }
         if config.genesis_json.is_some() && config.snapshot.is_some() {
             bail!(
                 "--genesis-json / [chain].genesis_json is mutually exclusive with --snapshot / [chain].snapshot"
@@ -6167,10 +6143,7 @@ impl NodeRuntime {
             );
         }
 
-        let mdbx_options = compose_profile_mdbx_options(
-            config.spec.extensions.profile,
-            storage_cfg.mdbx_options()?,
-        );
+        let mdbx_options = storage_cfg.mdbx_options()?;
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let state_durability = storage_cfg.durability;
         let (mut opened_state, resume_decision, mut reversible_wal_guard) =
@@ -7375,8 +7348,7 @@ impl NodeRuntime {
                         config.spec.timing,
                         headers,
                     )
-                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?
-                    .with_protocol_profile(config.spec.extensions.profile);
+                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
                     telemetry.attach_read_view_metrics(view.metrics());
                     Some(Arc::new(view))
                 }
@@ -12120,18 +12092,12 @@ fn run_api_job<B: FinalizedBackend>(
             let _ = reply.send(Ok(Ok(query_finalizer_info_from_bootstrap(&boot))));
         }
         WriterApiJob::GetConsensusParameters { reply } => {
-            let profile = ctx.ctrl.spec().extensions.profile;
-            let _ = reply.send(Ok(query_consensus_parameters_for_profile(
-                ctx.ctrl.state(),
-                profile,
-            )));
+            let _ = reply.send(Ok(query_consensus_parameters(ctx.ctrl.state())));
         }
         WriterApiJob::GetActivatedProtocolFeatures { req, reply } => {
-            let profile = ctx.ctrl.spec().extensions.profile;
-            let _ = reply.send(Ok(query_activated_protocol_features_for_profile(
+            let _ = reply.send(Ok(query_activated_protocol_features(
                 ctx.ctrl.state(),
                 &req,
-                profile,
             )));
         }
         WriterApiJob::GetCurrencyBalance {
@@ -28576,99 +28542,6 @@ mod local_vote_gossip_stop_tests {
                 .unwrap_or_else(|err| panic!("cycle {cycle}: reopen block log: {err:?}"));
             drop(log);
         }
-    }
-
-    #[test]
-    fn wire_profile_open_chain_state_uses_16kib_mdbx_pages_and_rejects_4kib_db() {
-        let tmp = TempDir::new().expect("temp dir");
-        let chain_id = Checksum256([0x42; 32]);
-        let wire_spec = ChainSpec::from_toml_str(&format!(
-            r#"
-[network]
-name = "wire-test"
-chain_id = "{chain_id}"
-
-[timing]
-block_interval_ms = 500
-epoch_ms = 1735689600000
-blocks_per_round = 12
-
-[identity]
-system_account = "sysio"
-system_account_prefix = "sysio."
-default_key_prefix = "SYS"
-
-[extensions]
-profile = "wire_sysio_v1"
-key_types = ["K1", "R1", "WA", "EM", "ED", "BLS"]
-"#
-        ))
-        .expect("valid wire spec");
-
-        // 1. Fresh Wire-profile startup creates a 16 KiB MDBX database (`R1`).
-        let wire_dir = tmp.path().join("wire-fresh");
-        let mut wire_cfg = test_config(wire_dir.clone(), ReplayBackendKind::Mdbx);
-        wire_cfg.chain_id = chain_id;
-        wire_cfg.spec = wire_spec.clone();
-        let (opened, _decision) = open_and_probe_state_with_limits(
-            &wire_cfg,
-            ReversibleLimits::default(),
-            MdbxOptions::default(),
-            NodeDurabilityConfig::default(),
-        )
-        .expect("open fresh wire MDBX");
-        drop(opened);
-
-        let wire_db = MdbxBackend::open_or_create_with_options(
-            wire_dir.join("state-mdbx"),
-            DurabilityMode::NoMetaSync,
-            MdbxOptions::for_wire_profile(),
-        )
-        .expect("reopen wire MDBX");
-        assert_eq!(
-            wire_db.page_size().expect("page size") as usize,
-            antelope_state::WIRE_MDBX_PAGE_SIZE_BYTES
-        );
-        assert!(
-            wire_db.max_key_size().expect("max key size")
-                >= antelope_state::WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES
-        );
-        drop(wire_db);
-
-        // 2. Wire-profile startup MUST reject an existing 4 KiB MDBX database (`R2`).
-        let small_dir = tmp.path().join("wire-4kib");
-        let small_mdbx_path = small_dir.join("state-mdbx");
-        {
-            let opts_4k = MdbxOptions {
-                page_size: Some(4096),
-                min_max_key_size_bytes: None,
-                ..MdbxOptions::default()
-            };
-            let db_4k = MdbxBackend::open_or_create_with_options(
-                &small_mdbx_path,
-                DurabilityMode::NoMetaSync,
-                opts_4k,
-            )
-            .expect("create 4 KiB MDBX");
-            assert_eq!(db_4k.page_size().expect("4k page size"), 4096);
-        }
-        let mut bad_cfg = test_config(small_dir, ReplayBackendKind::Mdbx);
-        bad_cfg.chain_id = chain_id;
-        bad_cfg.spec = wire_spec;
-        let err = match open_and_probe_state_with_limits(
-            &bad_cfg,
-            ReversibleLimits::default(),
-            MdbxOptions::default(),
-            NodeDurabilityConfig::default(),
-        ) {
-            Ok(_) => panic!("Wire-profile open_and_probe_state_with_limits must reject 4 KiB MDBX"),
-            Err(err) => err,
-        };
-        let err_msg = format!("{err:#}");
-        assert!(
-            err_msg.contains("max_key_size") && err_msg.contains("3084"),
-            "unexpected 4 KiB rejection error: {err_msg}"
-        );
     }
 }
 

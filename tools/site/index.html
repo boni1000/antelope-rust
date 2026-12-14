@@ -371,7 +371,6 @@
     <input type="radio" name="chain" id="c-wax" checked><label for="c-wax">WAX</label>
     <input type="radio" name="chain" id="c-alcor"><label for="c-alcor">Alcor</label>
     <input type="radio" name="chain" id="c-fio"><label for="c-fio">FIO</label>
-    <input type="radio" name="chain" id="c-wire"><label for="c-wire">Wire</label>
   </fieldset>
   <div class="examples" aria-live="polite">
     <article class="wax">
@@ -380,7 +379,7 @@
       <p>The WAX spec lets contracts call a Rust function to check RSA signatures. We tested it with two signed messages from the <a target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/docs/wax-rsa.md">WAX Testnet random number service</a>.</p>
       <a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/specs/wax-testnet.toml">View the WAX spec ↗</a>
       <div class="punch">
-        <div class="mono">wax-testnet.toml <span>01 / 04</span></div>
+        <div class="mono">wax-testnet.toml <span>01 / 03</span></div>
         <code><b>[extensions]</b>
 custom_intrinsics = [
   "verify_rsa_sha256_sig"
@@ -394,7 +393,7 @@ custom_intrinsics = [
       <p>Alcor schedules 30 blocks per producer at 200 ms each. WAX schedules 12 at 500 ms. The same node binary gives each producer six seconds on either network.</p>
       <a class="link" target="_blank" rel="noopener noreferrer" href="https://github.com/eosrio/antelope-rust/blob/05341048399d7c9acbbc6b5fdacbb834580cab28/specs/alcor-testnet.toml">View the Alcor spec ↗</a>
       <div class="punch">
-        <div class="mono">alcor-testnet.toml <span>02 / 04</span></div>
+        <div class="mono">alcor-testnet.toml <span>02 / 03</span></div>
         <code><b>[timing]</b>
 block_interval_ms = 200
 epoch_ms = 1735689600000
@@ -408,7 +407,7 @@ blocks_per_round = 30</code>
       <p>FIO maps a handle to a public address for a specific chain and token. The Rust node would need a new API handler to look up that mapping in FIO’s tables.</p>
       <a class="link" target="_blank" rel="noopener noreferrer" href="https://dev.fio.net/docs/resolve-fio-handle">Explore the FIO API ↗</a>
       <div class="punch">
-        <div class="mono">FIO API example <span>03 / 04</span></div>
+        <div class="mono">FIO API example <span>03 / 03</span></div>
         <code><b>/v1/chain/get_pub_address</b>
 {
   "fio_address": "alice@demo",
@@ -416,21 +415,6 @@ blocks_per_round = 30</code>
   "token_code": "USDC"
 }</code>
         <svg aria-hidden="true" viewBox="0 0 168 17" preserveAspectRatio="none"><path d="M0 2h168" stroke-dasharray="2 2 2 10 2 2 2 2 2 14 2 2 2 18 2 10 2 6 2 6 2 2 2 18 2 6 2 18 2 18"/><path d="M0 8h168" stroke-dasharray="2 18 2 10 2 2 2 10 2 6 2 18 2 10 2 14 2 10 2 6 2 6 2 18 2 10 2 18 2 18"/><path d="M0 14h168" stroke-dasharray="2 2 2 2 2 14 2 14 2 18 2 18 2 2 2 10 2 10 2 18 2 14 2 10 2 18 2 2 2 2"/></svg>
-      </div>
-    </article>
-    <article class="wire">
-      <div class="mono">Wire Testnet · Bundled spec</div>
-      <h3>Read a Wire block</h3>
-      <p>Wire uses <code>sysio</code> and its own key types. The testnet profile lets you capture peer blocks and check transaction roots with <code>blocks inspect</code>. Full node replay remains a separate milestone.</p>
-      <a class="link" href="specs.html#collecting-wire-blocks">Collect Wire blocks →</a>
-      <div class="punch">
-        <div class="mono">wire-testnet.toml <span>04 / 04</span></div>
-        <code><b>[identity]</b>
-system_account = "sysio"
-
-<b>[extensions]</b>
-profile = "wire_sysio_v1"</code>
-        <svg aria-hidden="true" viewBox="0 0 168 17" preserveAspectRatio="none"><path d="M0 2h168" stroke-dasharray="2 18 2 6 2 10 2 2 2 6 2 2 2 10 2 10 2 18 2 10 2 10 2 18 2 10 2 18 2 18"/><path d="M0 8h168" stroke-dasharray="2 18 2 10 2 14 2 10 2 6 2 10 2 6 2 6 2 10 2 10 2 10 2 10 2 2 2 2 2 14"/><path d="M0 14h168" stroke-dasharray="2 6 2 18 2 2 2 2 2 2 2 18 2 2 2 2 2 6 2 10 2 2 2 14 2 10 2 6 2 14"/></svg>
       </div>
     </article>
   </div>

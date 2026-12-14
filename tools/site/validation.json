@@ -130,26 +130,6 @@
       "Issue #97": "https://github.com/eosrio/antelope-rust/issues/97"
     }
   },
-  "wire-testnet": {
-    "name": "Wire",
-    "type": "Testnet",
-    "reviewed": "2026-12-14",
-    "fingerprint": "e579ee527ad568adf12ce82e8c04d77703bc1aa5333cf3a9ac703cde89d6889e",
-    "checks": {
-      "snapshot": "partial",
-      "sync": "blocked",
-      "parity": "unknown",
-      "light": "blocked",
-      "production": "blocked"
-    },
-    "note": "The tools can inspect Wire blocks and import a snapshot with a trusted root. The runtime blocks live synchronization, light verification and production with this profile. Full state comparison remains open.",
-    "sources": {
-      "Runtime": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/node/antelope-node/src/node_runtime.rs#L5804-L5806",
-      "CLI checks": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/node/antelope-node/src/main.rs#L2153-L2218",
-      "Import": "https://github.com/eosrio/antelope-rust/pull/76",
-      "Parity plan": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/specs/wire-sysio-parity.md"
-    }
-  },
   "pq-devnet": {
     "name": "Post-quantum",
     "type": "Devnet",

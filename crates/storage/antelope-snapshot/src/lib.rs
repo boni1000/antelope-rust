@@ -15,7 +15,6 @@
 pub mod comparator;
 pub mod digest;
 pub mod stream;
-pub mod wire_v1;
 pub mod writer;
 
 use antelope_primitives::Checksum256;
@@ -31,19 +30,6 @@ pub use comparator::{
 pub use stream::{
     OwnedSnapshotSource, SnapshotAuthority, SnapshotKeyWeight, SnapshotPermissionRow,
     SnapshotSource,
-};
-pub use wire_v1::{
-    SnapshotFormat, WIRE_BLOCK_SUMMARY_COUNT, WIRE_CONTAINER_VERSION, WIRE_FOOTER_SIZE,
-    WIRE_HEADER_SIZE, WIRE_MAX_KV_KEY_BYTES, WIRE_MAX_KV_VALUE_BYTES, WIRE_MAX_SECTIONS,
-    WIRE_MIN_FILE_SIZE, WIRE_SCHEMA_VERSION, WIRE_SNAPSHOT_MAGIC, WireAccountMetadataRow,
-    WireAccountRow, WireActivatedProtocolFeature, WireAuthority, WireBlockRef, WireBlockStateRow,
-    WireBlockSummaryRow, WireChainConfig, WireChainSnapshotHeader, WireCodeRow,
-    WireContractRootRow, WireDynamicGlobalPropertyRow, WireElasticLimitParameters,
-    WireFinalityCore, WireGlobalPropertyRow, WireKvIndexRow, WireKvRow, WirePermissionLinkRow,
-    WirePermissionRow, WireProtocolStateRow, WireQcLink, WireRatio, WireResourceLimitsConfigRow,
-    WireResourceLimitsStateRow, WireResourcePendingRow, WireResourceRow, WireSectionIndexEntry,
-    WireSnapshotSection, WireTransactionDedupRow, WireUsageAccumulator, WireV1ReadOptions,
-    WireV1SnapshotReader, WireV1SnapshotSummary, WireV1SnapshotWriter, WireWasmConfig,
 };
 pub use writer::{
     RoundTripOptions, RoundTripReport, SectionRoundTripResult, SeekableSectionWriter,

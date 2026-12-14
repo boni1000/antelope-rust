@@ -16,11 +16,9 @@ use antelope_primitives::{
 use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::{ActionIteratorCaches, EndIteratorTarget, TableIteratorCache};
-use antelope_state::keys::{Float64Key, Float128Key, Key256, encode_permission_key};
-use antelope_state::kv::{KvError, KvIteratorContext};
+use antelope_state::keys::{Float64Key, Float128Key, Key256};
 use antelope_state::ram::RamDeltaList;
 use antelope_state::state::{ChainState, StackRamDeltas};
-use antelope_state::tables::StorageSlot;
 use antelope_state::types::{self as storage, ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
 #[cfg(test)]
@@ -35,7 +33,7 @@ use crate::features::FeatureSet;
 use crate::features::ProtocolFeature;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
-    apply_blockchain_parameters_v0, decode_chain_permission_bytes, encode_blockchain_parameters_v0,
+    apply_blockchain_parameters_v0, encode_blockchain_parameters_v0,
     get_chain_permission_without_usage, is_account_privileged, validate_chain_config_v0,
     validate_packed_chain_config,
 };
@@ -219,15 +217,6 @@ impl<B: FinalizedBackend> PermissionLookup for CachedStatePermissionLookup<'_, B
 fn state_err(err: antelope_state::StateError) -> HostError {
     HostError::Database {
         reason: err.to_string(),
-    }
-}
-
-fn kv_err(err: KvError) -> HostError {
-    match err {
-        KvError::ReadOnly { op } => HostError::ReadOnlyViolation { op },
-        other => HostError::Database {
-            reason: other.to_string(),
-        },
     }
 }
 
@@ -645,8 +634,6 @@ pub(crate) struct ExecutionFrame<'a> {
     table_cache: InlineTableCache,
     last_kv_key: Option<KvRowKey>,
     sec_key_cache: InlineSecKeyCache,
-    /// Per-action Wire `sysio` KV iterator context (lazily initialized only on Wire KV calls).
-    wire_kv_ctx: Option<KvIteratorContext>,
 }
 
 impl ExecutionFrame<'_> {
@@ -1104,7 +1091,6 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 table_cache: InlineTableCache::new(),
                 last_kv_key: None,
                 sec_key_cache: InlineSecKeyCache::new(),
-                wire_kv_ctx: None,
             },
         }
     }
@@ -1296,7 +1282,6 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 table_cache: InlineTableCache::new(),
                 last_kv_key: None,
                 sec_key_cache: InlineSecKeyCache::new(),
-                wire_kv_ctx: None,
             },
         }
     }
@@ -2039,11 +2024,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: format!("send_deferred failed to unpack transaction: {e}"),
             }
         })?;
-        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
-            return Err(HostError::UnknownIntrinsic {
-                symbol: "send_deferred".to_owned(),
-            });
-        }
         if self.tx.features.disable_deferred_trxs_stage1_enabled() {
             return Ok(());
         }
@@ -2053,11 +2033,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn cancel_deferred(&mut self, sender_id: u128) -> Result<bool, HostError> {
         let _ = self.action_ctx("cancel_deferred")?;
-        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
-            return Err(HostError::UnknownIntrinsic {
-                symbol: "cancel_deferred".to_owned(),
-            });
-        }
         if self.tx.features.disable_deferred_trxs_stage1_enabled() {
             return Ok(false);
         }
@@ -2254,20 +2229,13 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn get_blockchain_parameters_packed(&self) -> Result<Vec<u8>, HostError> {
-        let mut gp = self
+        let gp = self
             .state
             .get_global_property()
             .map_err(state_err)?
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
-            return packed_parameters::get_wire_v0(
-                self.state,
-                self.tx.features,
-                &mut gp.configuration,
-            );
-        }
         encode_blockchain_parameters_v0(&gp.configuration).map_err(|e| HostError::Execution {
             reason: e.to_string(),
         })
@@ -2275,9 +2243,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn set_blockchain_parameters_packed(&mut self, packed: &[u8]) -> Result<(), HostError> {
         self.require_writable("set_blockchain_parameters_packed")?;
-        if self.tx.features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1 {
-            return self.apply_packed_parameters(packed, packed_parameters::Layout::WireV0);
-        }
         let mut gp = self
             .state
             .get_global_property()
@@ -2310,7 +2275,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "global_property_object missing".into(),
             })?;
         packed_parameters::get(
-            self.state,
             self.tx.features,
             &mut gp.configuration,
             packed_parameter_ids,
@@ -2319,7 +2283,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn set_parameters_packed(&mut self, packed_parameters: &[u8]) -> Result<(), HostError> {
         self.require_writable("set_parameters_packed")?;
-        self.apply_packed_parameters(packed_parameters, packed_parameters::Layout::Selected)
+        self.apply_packed_parameters(packed_parameters)
     }
 
     fn get_wasm_parameters_packed(&self, _max_version: u32) -> Result<Vec<u8>, HostError> {
@@ -3545,427 +3509,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .add((row.0, row.1, row.2, prev_pk));
         Ok((itr, Some(prev_pk)))
     }
-
-    // =========================================================================
-    // Wire `sysio` v1 State Readers & 22 KV Database Operations
-    // =========================================================================
-
-    fn get_ram_usage(&self, account: Name) -> Result<i64, HostError> {
-        let usage = self
-            .state
-            .get_resource_usage(account.as_u64())
-            .map_err(state_err)?
-            .ok_or_else(|| HostError::Execution {
-                reason: format!("resource usage for account {account} not found"),
-            })?;
-        i64::try_from(usage.ram_usage).map_err(|_| HostError::Execution {
-            reason: format!("ram_usage overflow for account {account}"),
-        })
-    }
-
-    fn get_permission_lower_bound(
-        &self,
-        account: Name,
-        permission: Name,
-        buf: &mut [u8],
-    ) -> Result<i32, HostError> {
-        let seek = encode_permission_key(account.as_u64(), permission.as_u64());
-        let owner_prefix = account.as_u64().to_be_bytes();
-        let packed_opt: Option<Result<Vec<u8>, HostError>> = self
-            .state
-            .with_lower_bound_slot(StorageSlot::Permission, &seek, |k, v| {
-                if k.len() != 16 || k[..8] != owner_prefix {
-                    return Ok(None);
-                }
-                let row = match decode_chain_permission_bytes(v) {
-                    Ok(row) => row,
-                    Err(e) => {
-                        return Ok(Some(Err(HostError::Execution {
-                            reason: e.to_string(),
-                        })));
-                    }
-                };
-                if row.owner != account.as_u64() {
-                    return Ok(None);
-                }
-                let mut w = FcWriter::new();
-                let enc_err = |e: antelope_primitives::CodecError| HostError::Execution {
-                    reason: format!("pack permission_lower_bound: {e}"),
-                };
-                if let Err(e) = Name::from_raw(row.name)
-                    .fc_encode(&mut w)
-                    .and_then(|()| Name::from_raw(row.parent).fc_encode(&mut w))
-                    .and_then(|()| row.last_updated.fc_encode(&mut w))
-                    .and_then(|()| row.auth.fc_encode(&mut w))
-                {
-                    return Ok(Some(Err(enc_err(e))));
-                }
-                Ok(Some(Ok(w.into_bytes())))
-            })
-            .map_err(state_err)?
-            .flatten();
-
-        let Some(packed_res) = packed_opt else {
-            return Ok(-1);
-        };
-        let packed = packed_res?;
-        let copy_len = buf.len().min(packed.len());
-        if copy_len > 0 {
-            buf[..copy_len].copy_from_slice(&packed[..copy_len]);
-        }
-        i32::try_from(packed.len()).map_err(|_| HostError::Execution {
-            reason: "serialized permission exceeds i32::MAX".to_owned(),
-        })
-    }
-
-    fn kv_set(
-        &mut self,
-        table_id: u32,
-        payer: Name,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<i64, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let res = {
-            let ctx = self
-                .frame
-                .wire_kv_ctx
-                .as_mut()
-                .expect("wire_kv_ctx initialized");
-            ctx.kv_set(self.state, table_id, payer.as_u64(), key, value)
-                .map_err(kv_err)?
-        };
-        self.record_stack_ram_deltas(res.ram_deltas)?;
-        Ok(res.ram_return_delta)
-    }
-
-    fn kv_get(
-        &self,
-        table_id: u32,
-        code: Name,
-        key: &[u8],
-        out: &mut [u8],
-    ) -> Result<i32, HostError> {
-        if let Some(ctx) = self.frame.wire_kv_ctx.as_ref() {
-            ctx.kv_get(self.state, table_id, code.as_u64(), key, out)
-                .map_err(kv_err)
-        } else {
-            let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
-            let ctx =
-                KvIteratorContext::new(self.frame.receiver.as_u64(), self.frame.read_only, limits)
-                    .map_err(kv_err)?;
-            ctx.kv_get(self.state, table_id, code.as_u64(), key, out)
-                .map_err(kv_err)
-        }
-    }
-
-    fn kv_erase(&mut self, table_id: u32, key: &[u8]) -> Result<i64, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let res = {
-            let ctx = self
-                .frame
-                .wire_kv_ctx
-                .as_mut()
-                .expect("wire_kv_ctx initialized");
-            ctx.kv_erase(self.state, table_id, key).map_err(kv_err)?
-        };
-        self.record_stack_ram_deltas(res.ram_deltas)?;
-        Ok(res.ram_return_delta)
-    }
-
-    fn kv_contains(&self, table_id: u32, code: Name, key: &[u8]) -> Result<i32, HostError> {
-        if let Some(ctx) = self.frame.wire_kv_ctx.as_ref() {
-            ctx.kv_contains(self.state, table_id, code.as_u64(), key)
-                .map_err(kv_err)
-        } else {
-            let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
-            let ctx =
-                KvIteratorContext::new(self.frame.receiver.as_u64(), self.frame.read_only, limits)
-                    .map_err(kv_err)?;
-            ctx.kv_contains(self.state, table_id, code.as_u64(), key)
-                .map_err(kv_err)
-        }
-    }
-
-    fn kv_it_create(&mut self, table_id: u32, code: Name, prefix: &[u8]) -> Result<u32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_it_create(self.state, table_id, code.as_u64(), prefix)
-            .map_err(kv_err)
-    }
-
-    fn kv_it_destroy(&mut self, handle: u32) -> Result<(), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_it_destroy(handle).map_err(kv_err)
-    }
-
-    fn kv_it_status(&mut self, handle: u32) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_ref()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_it_status(handle).map(|s| s.as_i32()).map_err(kv_err)
-    }
-
-    fn kv_it_next(&mut self, handle: u32) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_it_next(self.state, handle)
-            .map(|s| s.as_i32())
-            .map_err(kv_err)
-    }
-
-    fn kv_it_prev(&mut self, handle: u32) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_it_prev(self.state, handle)
-            .map(|s| s.as_i32())
-            .map_err(kv_err)
-    }
-
-    fn kv_it_lower_bound(&mut self, handle: u32, key: &[u8]) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_it_lower_bound(self.state, handle, key)
-            .map(|s| s.as_i32())
-            .map_err(kv_err)
-    }
-
-    fn kv_it_key(
-        &mut self,
-        handle: u32,
-        offset: u32,
-        dest: &mut [u8],
-    ) -> Result<(i32, u32), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        let res = ctx
-            .kv_it_key(self.state, handle, offset, dest)
-            .map_err(kv_err)?;
-        Ok((res.status.as_i32(), res.actual_size))
-    }
-
-    fn kv_it_value(
-        &mut self,
-        handle: u32,
-        offset: u32,
-        dest: &mut [u8],
-    ) -> Result<(i32, u32), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        let res = ctx
-            .kv_it_value(self.state, handle, offset, dest)
-            .map_err(kv_err)?;
-        Ok((res.status.as_i32(), res.actual_size))
-    }
-
-    fn kv_idx_store(
-        &mut self,
-        payer: Name,
-        table_id: u32,
-        pri_key: &[u8],
-        sec_key: &[u8],
-    ) -> Result<(), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let deltas = {
-            let ctx = self
-                .frame
-                .wire_kv_ctx
-                .as_mut()
-                .expect("wire_kv_ctx initialized");
-            ctx.kv_idx_store(self.state, payer.as_u64(), table_id, pri_key, sec_key)
-                .map_err(kv_err)?
-        };
-        self.record_stack_ram_deltas(deltas)
-    }
-
-    fn kv_idx_remove(
-        &mut self,
-        table_id: u32,
-        pri_key: &[u8],
-        sec_key: &[u8],
-    ) -> Result<(), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let deltas = {
-            let ctx = self
-                .frame
-                .wire_kv_ctx
-                .as_mut()
-                .expect("wire_kv_ctx initialized");
-            ctx.kv_idx_remove(self.state, table_id, pri_key, sec_key)
-                .map_err(kv_err)?
-        };
-        self.record_stack_ram_deltas(deltas)
-    }
-
-    fn kv_idx_update(
-        &mut self,
-        payer: Name,
-        table_id: u32,
-        pri_key: &[u8],
-        old_sec_key: &[u8],
-        new_sec_key: &[u8],
-    ) -> Result<(), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let deltas = {
-            let ctx = self
-                .frame
-                .wire_kv_ctx
-                .as_mut()
-                .expect("wire_kv_ctx initialized");
-            ctx.kv_idx_update(
-                self.state,
-                payer.as_u64(),
-                table_id,
-                pri_key,
-                old_sec_key,
-                new_sec_key,
-            )
-            .map_err(kv_err)?
-        };
-        self.record_stack_ram_deltas(deltas)
-    }
-
-    fn kv_idx_find_secondary(
-        &mut self,
-        code: Name,
-        table_id: u32,
-        sec_key: &[u8],
-    ) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_idx_find_secondary(self.state, code.as_u64(), table_id, sec_key)
-            .map_err(kv_err)
-    }
-
-    fn kv_idx_lower_bound(
-        &mut self,
-        code: Name,
-        table_id: u32,
-        sec_key: &[u8],
-    ) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_idx_lower_bound(self.state, code.as_u64(), table_id, sec_key)
-            .map_err(kv_err)
-    }
-
-    fn kv_idx_next(&mut self, handle: u32) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_idx_next(self.state, handle)
-            .map(|s| s.as_i32())
-            .map_err(kv_err)
-    }
-
-    fn kv_idx_prev(&mut self, handle: u32) -> Result<i32, HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_idx_prev(self.state, handle)
-            .map(|s| s.as_i32())
-            .map_err(kv_err)
-    }
-
-    fn kv_idx_key(
-        &mut self,
-        handle: u32,
-        offset: u32,
-        dest: &mut [u8],
-    ) -> Result<(i32, u32), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        let res = ctx
-            .kv_idx_key(self.state, handle, offset, dest)
-            .map_err(kv_err)?;
-        Ok((res.status.as_i32(), res.actual_size))
-    }
-
-    fn kv_idx_primary_key(
-        &mut self,
-        handle: u32,
-        offset: u32,
-        dest: &mut [u8],
-    ) -> Result<(i32, u32), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        let res = ctx
-            .kv_idx_primary_key(self.state, handle, offset, dest)
-            .map_err(kv_err)?;
-        Ok((res.status.as_i32(), res.actual_size))
-    }
-
-    fn kv_idx_destroy(&mut self, handle: u32) -> Result<(), HostError> {
-        self.ensure_wire_kv_ctx()?;
-        let ctx = self
-            .frame
-            .wire_kv_ctx
-            .as_mut()
-            .expect("wire_kv_ctx initialized");
-        ctx.kv_idx_destroy(handle).map_err(kv_err)
-    }
 }
 
 impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
-    fn apply_packed_parameters(
-        &mut self,
-        packed_parameters: &[u8],
-        layout: packed_parameters::Layout,
-    ) -> Result<(), HostError> {
+    fn apply_packed_parameters(&mut self, packed_parameters: &[u8]) -> Result<(), HostError> {
         let mut gp = self
             .state
             .get_global_property()
@@ -3973,40 +3520,13 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        let wire_kv_limits = packed_parameters::apply(
-            self.state,
-            self.tx.features,
-            &mut gp.configuration,
-            packed_parameters,
-            layout,
-        )?;
-        validate_packed_chain_config(
-            &gp.configuration,
-            self.tx.block_num,
-            self.tx.features.profile(),
-        )
-        .map_err(|e| HostError::Execution {
-            reason: e.to_string(),
-        })?;
-        if let Some(limits) = wire_kv_limits {
-            limits.validate().map_err(kv_err)?;
-            self.state.put_wire_kv_limits(&limits).map_err(state_err)?;
-            if let Some(ctx) = self.frame.wire_kv_ctx.as_mut() {
-                ctx.update_limits(limits).map_err(kv_err)?;
+        packed_parameters::apply(self.tx.features, &mut gp.configuration, packed_parameters)?;
+        validate_packed_chain_config(&gp.configuration, self.tx.block_num).map_err(|e| {
+            HostError::Execution {
+                reason: e.to_string(),
             }
-        }
+        })?;
         self.state.put_global_property(&gp).map_err(state_err)
-    }
-
-    fn ensure_wire_kv_ctx(&mut self) -> Result<(), HostError> {
-        if self.frame.wire_kv_ctx.is_none() {
-            let limits = self.state.get_wire_kv_limits().map_err(state_err)?;
-            let ctx =
-                KvIteratorContext::new(self.frame.receiver.as_u64(), self.frame.read_only, limits)
-                    .map_err(kv_err)?;
-            self.frame.wire_kv_ctx = Some(ctx);
-        }
-        Ok(())
     }
     #[inline]
     fn resolve_secondary_key(
@@ -4326,26 +3846,13 @@ mod tests {
     }
 
     // Independently hand-packed FC vectors: varuint count, then (varuint id, LE value).
-    // Wire-Network/wire-sysio@6508c9e8 chain_config.hpp:19-39,195-252.
-    const WIRE_PARAMS: &str = concat!(
-        "13 00 0000100001000000 01 e8030000 02 00000800 03 f4010000 04 14000000 ",
-        "05 64000000 06 400d0300 07 d0070000 08 f0490200 09 65000000 0a 100e0000 ",
-        "0b 80510100 0c 00000100 0d 0700 0e 0600 0f 00100000 10 00020000 ",
-        "11 01000400 12 01020000",
-    );
     const SPRING_PARAMS: &str = concat!(
         "12 00 0000100001000000 01 e8030000 02 00000800 03 0c000000 04 f4010000 ",
         "05 14000000 06 64000000 07 400d0300 08 d0070000 09 f0490200 0a 65000000 ",
         "0b 100e0000 0c 58020000 0d 80510100 0e 00000100 0f 0700 10 0600 11 00100000",
     );
 
-    // Whole-struct FC encodings of the same named fields. Wire has no Spring
-    // base/deferred window; Spring v0 has no return size or KV limits.
-    const WIRE_V0: &str = concat!(
-        "0000100001000000 e8030000 00000800 f4010000 14000000 64000000 400d0300 ",
-        "d0070000 f0490200 65000000 100e0000 80510100 00000100 0700 0600 ",
-        "00100000 00020000 01000400 01020000",
-    );
+    // Whole-struct FC encoding of the same named fields. Spring v0 has no return size.
     const SPRING_V0: &str = concat!(
         "0000100001000000 e8030000 00000800 0c000000 f4010000 14000000 64000000 ",
         "400d0300 d0070000 f0490200 65000000 100e0000 58020000 80510100 00000100 0700 0600",
@@ -4374,17 +3881,8 @@ mod tests {
         }
     }
 
-    fn expected_limits() -> antelope_state::kv::KvLimits {
-        antelope_state::kv::KvLimits {
-            max_key_size: 512,
-            max_value_size: 262_145,
-            max_secondary_key_size: 513,
-            ..Default::default()
-        }
-    }
-
     #[test]
-    fn packed_parameters_whole_config_matches_profile_and_updates_live_limits() {
+    fn packed_parameters_whole_config_matches_spring_v0() {
         let trx = dummy_trx();
         let act = Action {
             account: well_known_name("alice"),
@@ -4392,90 +3890,53 @@ mod tests {
             authorization: vec![],
             data: vec![],
         };
-        for (features, fixture, len) in [
-            (FeatureSet::wire_empty(), WIRE_V0, 76),
-            (FeatureSet::empty(), SPRING_V0, 68),
-        ] {
-            let wire = features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1;
-            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
-            let mut expected = expected_config();
-            let mut cfg = storage::ChainConfig::default();
-            if wire {
-                cfg.base_per_transaction_net_usage = 12;
-                cfg.deferred_trx_expiration_window = 600;
-            } else {
-                // Spring's legacy getter/setter must not expose or overwrite this value.
-                cfg.max_action_return_value_size = 333;
-                expected.max_action_return_value_size = 333;
-            }
-            state
-                .put_global_property(&storage::GlobalPropertyRow {
-                    proposed_schedule_block_num: None,
-                    proposed_schedule: Default::default(),
-                    configuration: cfg,
-                    chain_id: [0; 32],
-                    wasm_configuration: Default::default(),
-                })
-                .unwrap();
-            let mut host =
-                ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, act.account));
-            if wire {
-                host.ensure_wire_kv_ctx().unwrap();
-            }
-            let packed = hex::decode(fixture.replace(' ', "")).unwrap();
-            assert_eq!(packed.len(), len);
-            host.set_blockchain_parameters_packed(&packed).unwrap();
-            assert_eq!(
-                host.state
-                    .get_global_property()
-                    .unwrap()
-                    .unwrap()
-                    .configuration,
-                expected
-            );
-            assert_eq!(host.get_blockchain_parameters_packed().unwrap(), packed);
-            let limits = if wire {
-                expected_limits()
-            } else {
-                Default::default()
-            };
-            assert_eq!(host.state.get_wire_kv_limits().unwrap(), limits);
-            if wire {
-                assert_eq!(*host.frame.wire_kv_ctx.as_ref().unwrap().limits(), limits);
-                let selected = hex::decode(WIRE_PARAMS.replace(' ', "")).unwrap();
-                let ids: Vec<_> = std::iter::once(19).chain(0..19).collect();
-                assert_eq!(host.get_parameters_packed(&ids).unwrap(), selected);
-            }
-            let mut bad = packed.clone();
-            bad[8..12].copy_from_slice(&1234u32.to_le_bytes());
-            assert!(
-                host.set_blockchain_parameters_packed(&bad[..len - 1])
-                    .is_err()
-            );
-            // Invalid last field after a valid change: zero secondary limit or authority depth.
-            bad[len - if wire { 4 } else { 2 }..].fill(0);
-            assert!(host.set_blockchain_parameters_packed(&bad).is_err());
-            assert_eq!(host.get_blockchain_parameters_packed().unwrap(), packed);
-            assert_eq!(host.state.get_wire_kv_limits().unwrap(), limits);
-            if wire {
-                assert_eq!(*host.frame.wire_kv_ctx.as_ref().unwrap().limits(), limits);
-                let mut boundary = packed.clone();
-                boundary[12..16].copy_from_slice(&10240u32.to_le_bytes());
-                host.set_blockchain_parameters_packed(&boundary).unwrap();
-                assert_eq!(host.get_blockchain_parameters_packed().unwrap(), boundary);
-                boundary[12..16].fill(0);
-                assert!(
-                    host.set_blockchain_parameters_packed(&boundary)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("10240")
-                );
-            }
-        }
+        let features = FeatureSet::empty();
+        let len = 68;
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut expected = expected_config();
+        // Spring's legacy getter/setter must not expose or overwrite this value.
+        let cfg = storage::ChainConfig {
+            max_action_return_value_size: 333,
+            ..Default::default()
+        };
+        expected.max_action_return_value_size = 333;
+        state
+            .put_global_property(&storage::GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: cfg,
+                chain_id: [0; 32],
+                wasm_configuration: Default::default(),
+            })
+            .unwrap();
+        let mut host =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, act.account));
+        let packed = hex::decode(SPRING_V0.replace(' ', "")).unwrap();
+        assert_eq!(packed.len(), len);
+        host.set_blockchain_parameters_packed(&packed).unwrap();
+        assert_eq!(
+            host.state
+                .get_global_property()
+                .unwrap()
+                .unwrap()
+                .configuration,
+            expected
+        );
+        assert_eq!(host.get_blockchain_parameters_packed().unwrap(), packed);
+        let mut bad = packed.clone();
+        bad[8..12].copy_from_slice(&1234u32.to_le_bytes());
+        assert!(
+            host.set_blockchain_parameters_packed(&bad[..len - 1])
+                .is_err()
+        );
+        // Invalid last field after a valid change: zero authority depth.
+        bad[len - 2..].fill(0);
+        assert!(host.set_blockchain_parameters_packed(&bad).is_err());
+        assert_eq!(host.get_blockchain_parameters_packed().unwrap(), packed);
     }
 
     #[test]
-    fn packed_parameters_match_named_fields_and_profile_bytes() {
+    fn packed_parameters_match_named_fields_and_spring_bytes() {
         let expected = expected_config();
         let trx = dummy_trx();
         let act = Action {
@@ -4484,97 +3945,64 @@ mod tests {
             authorization: vec![],
             data: vec![],
         };
-        for (features, fixture, count) in [
-            (FeatureSet::wire_empty(), WIRE_PARAMS, 19u8),
-            (FeatureSet::all_savanna_active(1), SPRING_PARAMS, 18),
-        ] {
-            let wire = features.profile() == antelope_primitives::ProtocolProfile::WireSysioV1;
-            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
-            let mut cfg = storage::ChainConfig::default();
-            if wire {
-                // Imported Spring compatibility fields must survive Wire changes untouched.
-                cfg.base_per_transaction_net_usage = 12;
-                cfg.deferred_trx_expiration_window = 600;
-            }
-            state
-                .put_global_property(&storage::GlobalPropertyRow {
-                    proposed_schedule_block_num: None,
-                    proposed_schedule: Default::default(),
-                    configuration: cfg,
-                    chain_id: [0; 32],
-                    wasm_configuration: Default::default(),
-                })
-                .unwrap();
-            let mut host =
-                ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, act.account));
-            let packed = hex::decode(fixture.replace(' ', "")).unwrap();
-            host.set_parameters_packed(&packed).unwrap();
-            let cfg = || {
+        let features = FeatureSet::all_savanna_active(1);
+        let count = 18u8;
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        state
+            .put_global_property(&storage::GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: storage::ChainConfig::default(),
+                chain_id: [0; 32],
+                wasm_configuration: Default::default(),
+            })
+            .unwrap();
+        let mut host =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, act.account));
+        let packed = hex::decode(SPRING_PARAMS.replace(' ', "")).unwrap();
+        host.set_parameters_packed(&packed).unwrap();
+        let cfg = || {
+            host.state
+                .get_global_property()
+                .unwrap()
+                .unwrap()
+                .configuration
+        };
+        assert_eq!(cfg(), expected);
+        let ids: Vec<_> = std::iter::once(count).chain(0..count).collect();
+        assert_eq!(host.get_parameters_packed(&ids).unwrap(), packed);
+        for id in count..=21 {
+            assert!(host.get_parameters_packed(&[1, id]).is_err());
+            // A valid change precedes the bad id and must not be kept.
+            let mut update = vec![2, 1, 0xd2, 4, 0, 0];
+            update.extend([id, 1, 0, 0, 0]);
+            assert!(host.set_parameters_packed(&update).is_err());
+            assert_eq!(
                 host.state
                     .get_global_property()
                     .unwrap()
                     .unwrap()
-                    .configuration
-            };
-            assert_eq!(cfg(), expected);
-            let kv = if wire {
-                expected_limits()
-            } else {
-                Default::default()
-            };
-            assert_eq!(host.state.get_wire_kv_limits().unwrap(), kv);
-            let ids: Vec<_> = std::iter::once(count).chain(0..count).collect();
-            assert_eq!(host.get_parameters_packed(&ids).unwrap(), packed);
-            for id in count..=21 {
-                assert!(host.get_parameters_packed(&[1, id]).is_err());
-                // A valid common change and (on Wire) a KV change precede the bad id.
-                let mut update = vec![2, 1, 0xd2, 4, 0, 0];
-                if wire {
-                    update[0] = 3;
-                    update.extend([16, 128, 0, 0, 0]);
-                }
-                update.extend([id, 1, 0, 0, 0]);
-                assert!(host.set_parameters_packed(&update).is_err());
-                assert_eq!(
-                    host.state
-                        .get_global_property()
-                        .unwrap()
-                        .unwrap()
-                        .configuration,
-                    expected
-                );
-                assert_eq!(host.state.get_wire_kv_limits().unwrap(), kv);
-            }
-            assert!(host.get_parameters_packed(&[2, 1, 1]).is_err());
-            assert!(
-                host.set_parameters_packed(&[2, 1, 10, 0, 0, 0, 1, 20, 0, 0, 0])
-                    .is_err()
+                    .configuration,
+                expected
             );
-            // Wire's 10 KiB minimum is absolute; Spring adds the 12-byte base.
-            assert!(host.set_parameters_packed(&[1, 2, 255, 39, 0, 0]).is_err());
-            assert_eq!(
-                host.set_parameters_packed(&[1, 2, 0, 40, 0, 0]).is_ok(),
-                wire
-            );
-            if wire {
-                assert_eq!(
-                    host.get_parameters_packed(&[2, 17, 15]).unwrap(),
-                    [2, 17, 1, 0, 4, 0, 15, 0, 16, 0, 0]
-                );
-            } else {
-                let inactive = FeatureSet::empty();
-                let mut pre_activation = ApplyHostBackend::new(
-                    &mut state,
-                    dummy_params(&inactive, &act, &trx, act.account),
-                );
-                assert!(pre_activation.get_parameters_packed(&[1, 17]).is_err());
-                assert!(
-                    pre_activation
-                        .set_parameters_packed(&[1, 17, 0, 1, 0, 0])
-                        .is_err()
-                );
-            }
         }
+        assert!(host.get_parameters_packed(&[2, 1, 1]).is_err());
+        assert!(
+            host.set_parameters_packed(&[2, 1, 10, 0, 0, 0, 1, 20, 0, 0, 0])
+                .is_err()
+        );
+        // Spring's 10 KiB minimum is measured above the 12-byte base.
+        assert!(host.set_parameters_packed(&[1, 2, 255, 39, 0, 0]).is_err());
+        assert!(host.set_parameters_packed(&[1, 2, 0, 40, 0, 0]).is_err());
+        let inactive = FeatureSet::empty();
+        let mut pre_activation =
+            ApplyHostBackend::new(&mut state, dummy_params(&inactive, &act, &trx, act.account));
+        assert!(pre_activation.get_parameters_packed(&[1, 17]).is_err());
+        assert!(
+            pre_activation
+                .set_parameters_packed(&[1, 17, 0, 1, 0, 0])
+                .is_err()
+        );
     }
 
     #[test]

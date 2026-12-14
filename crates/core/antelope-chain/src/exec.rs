@@ -20,7 +20,7 @@ use antelope_finality::{
     SavannaBootstrapState, VerifiedPqQcProof, VerifiedQcProof, verify_pq_qc_with_proof,
     verify_qc_with_proof,
 };
-use antelope_host::{HostAbiProfile, HostRuntime, validate_wire_wasm_setcode_imports};
+use antelope_host::HostRuntime;
 use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader,
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
@@ -488,7 +488,7 @@ impl core::str::FromStr for ExecutionTier {
     }
 }
 
-type PreparedModuleKey = (Checksum256, u8, u8, HostAbiProfile);
+type PreparedModuleKey = (Checksum256, u8, u8);
 
 enum EngineBackend {
     Wasmi {
@@ -675,7 +675,6 @@ impl EngineBackend {
 #[allow(clippy::too_many_arguments)]
 fn validate_and_rewrite_for_abi(
     frontend: &WasmFrontend,
-    abi_profile: HostAbiProfile,
     profile: ProfileId,
     code_hash: Checksum256,
     raw_wasm: &[u8],
@@ -685,42 +684,20 @@ fn validate_and_rewrite_for_abi(
     block_num: u32,
     err_prefix: &str,
 ) -> Result<antelope_wasm_frontend::RewrittenModule, ChainError> {
-    match abi_profile {
-        HostAbiProfile::Spring => frontend
-            .validate_and_rewrite_for_profile(
-                profile,
-                code_hash,
-                raw_wasm,
-                ValidationMode::Apply,
-                wasm_cfg,
-                whitelisted,
-                custom_intrinsics,
-            )
-            .map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: format!("{err_prefix} for {code_hash}: {e}"),
-            }),
-        HostAbiProfile::WireSysioV1 => {
-            validate_wire_wasm_setcode_imports(raw_wasm, u32::MAX).map_err(|e| {
-                ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!("{err_prefix} (wire ABI imports) for {code_hash}: {e}"),
-                }
-            })?;
-            frontend
-                .validate_and_rewrite_with_external_import_check(
-                    profile,
-                    code_hash,
-                    raw_wasm,
-                    ValidationMode::Apply,
-                    wasm_cfg,
-                )
-                .map_err(|e| ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!("{err_prefix} for {code_hash}: {e}"),
-                })
-        }
-    }
+    frontend
+        .validate_and_rewrite_for_profile(
+            profile,
+            code_hash,
+            raw_wasm,
+            ValidationMode::Apply,
+            wasm_cfg,
+            whitelisted,
+            custom_intrinsics,
+        )
+        .map_err(|e| ChainError::ValidationFailed {
+            block_num,
+            reason: format!("{err_prefix} for {code_hash}: {e}"),
+        })
 }
 
 struct PreparedCache {
@@ -872,13 +849,12 @@ impl PreparedCache {
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
-        abi_profile: HostAbiProfile,
         wasm_cfg: &WasmConfig,
     ) -> Option<(usize, bool)> {
         if *wasm_cfg != self.active_wasm_cfg {
             return None;
         }
-        let key = (code_hash, vm_type, vm_version, abi_profile);
+        let key = (code_hash, vm_type, vm_version);
         match &self.backend {
             EngineBackend::Wasmi { modules, .. } => {
                 modules.lookup_slot(&key).map(|(slot, _)| (slot, false))
@@ -900,7 +876,6 @@ impl PreparedCache {
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
-        abi_profile: HostAbiProfile,
         raw_wasm: &[u8],
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
@@ -912,7 +887,6 @@ impl PreparedCache {
             code_hash,
             vm_type,
             vm_version,
-            abi_profile,
             raw_wasm,
             wasm_cfg,
             whitelisted,
@@ -932,7 +906,7 @@ impl PreparedCache {
         }
     }
 
-    /// Prepares & inserts `(code_hash, vm_type, vm_version, abi_profile)` on a cache miss (no execution),
+    /// Prepares & inserts `(code_hash, vm_type, vm_version)` on a cache miss (no execution),
     /// evicting the least-recently-used module if at capacity, and returns
     /// `(lru_slot, needs_negative_grow_savepoint)`.
     ///
@@ -945,7 +919,6 @@ impl PreparedCache {
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
-        abi_profile: HostAbiProfile,
         raw_wasm: &[u8],
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
@@ -955,7 +928,6 @@ impl PreparedCache {
         wait_until: Option<Instant>,
     ) -> Result<(usize, bool), PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
-        let allow_modern_profile = allow_modern_profile && abi_profile == HostAbiProfile::Spring;
         let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
         if !valid_profile {
             return Err(ChainError::ValidationFailed {
@@ -965,7 +937,7 @@ impl PreparedCache {
             .into());
         }
         self.ensure_wasm_config(wasm_cfg)?;
-        let key = (code_hash, vm_type, vm_version, abi_profile);
+        let key = (code_hash, vm_type, vm_version);
         match &mut self.backend {
             EngineBackend::Wasmi {
                 frontend,
@@ -978,7 +950,6 @@ impl PreparedCache {
                 let c_t0 = Instant::now();
                 let rewritten = validate_and_rewrite_for_abi(
                     frontend,
-                    abi_profile,
                     profile,
                     code_hash,
                     raw_wasm,
@@ -1013,7 +984,6 @@ impl PreparedCache {
                 let c_t0 = Instant::now();
                 let rewritten = validate_and_rewrite_for_abi(
                     frontend,
-                    abi_profile,
                     profile,
                     code_hash,
                     raw_wasm,
@@ -1067,7 +1037,6 @@ impl PreparedCache {
                 let c_t0 = Instant::now();
                 let wasmi_rewritten = validate_and_rewrite_for_abi(
                     wasmi_frontend,
-                    abi_profile,
                     profile,
                     code_hash,
                     raw_wasm,
@@ -1079,7 +1048,6 @@ impl PreparedCache {
                 )?;
                 let wasmtime_rewritten = validate_and_rewrite_for_abi(
                     wasmtime_frontend,
-                    abi_profile,
                     profile,
                     code_hash,
                     raw_wasm,
@@ -1127,7 +1095,6 @@ impl PreparedCache {
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
-        abi_profile: HostAbiProfile,
         raw_wasm: &[u8],
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
@@ -1136,7 +1103,7 @@ impl PreparedCache {
         wait_until: Option<Instant>,
     ) -> Result<usize, PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
-        let key = (code_hash, vm_type, vm_version, abi_profile);
+        let key = (code_hash, vm_type, vm_version);
         if let EngineBackend::Wasmtime {
             engine, modules, ..
         } = &mut self.backend
@@ -1144,7 +1111,6 @@ impl PreparedCache {
             let sw_frontend = WasmFrontend::for_in_module_softfloat();
             let rewritten = validate_and_rewrite_for_abi(
                 &sw_frontend,
-                abi_profile,
                 profile,
                 code_hash,
                 raw_wasm,
@@ -1183,7 +1149,7 @@ impl PreparedCache {
         Ok(LRU_NONE)
     }
 
-    /// Pins an already-cached `(code_hash, vm_type, vm_version, abi_profile)` module via its pre-resolved
+    /// Pins an already-cached `(code_hash, vm_type, vm_version)` module via its pre-resolved
     /// LRU slot (O(1) MRU promotion, zero second hash lookup) and returns a [`PinnedModule`]
     /// handle that holds no borrow of `self` during execution (Appendix A.5, invariant B8).
     #[allow(clippy::too_many_arguments)]
@@ -1193,13 +1159,11 @@ impl PreparedCache {
         code_hash: Checksum256,
         vm_type: u8,
         vm_version: u8,
-        abi_profile: HostAbiProfile,
         allow_modern_profile: bool,
         block_num: u32,
         was_hit: bool,
     ) -> Result<PinnedModule, ChainError> {
         let profile = ProfileId::new(vm_type, vm_version);
-        let allow_modern_profile = allow_modern_profile && abi_profile == HostAbiProfile::Spring;
         let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
         if !valid_profile {
             return Err(ChainError::ValidationFailed {
@@ -1210,7 +1174,7 @@ impl PreparedCache {
         if was_hit {
             self.hits = self.hits.saturating_add(1);
         }
-        let key = (code_hash, vm_type, vm_version, abi_profile);
+        let key = (code_hash, vm_type, vm_version);
         let tier_name = self.tier.as_str();
         match &mut self.backend {
             EngineBackend::Wasmi {
@@ -2202,23 +2166,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .as_ref()
                 .is_some_and(|ps| !ps.activated_protocol_features.is_empty());
 
-        let mut features = if spec.extensions.profile == ProtocolProfile::WireSysioV1 {
-            // Wire starts Savanna with zero activated protocol features and NEVER aliases Spring's
-            // builtin feature set (`specs/wire-sysio-parity.md:44, 82`).
-            let mut fs = FeatureSet::for_profile(ProtocolProfile::WireSysioV1);
-            if let Some(ps) = &ps_opt {
-                for f in &ps.activated_protocol_features {
-                    fs.activate_digest_at(
-                        Checksum256::from_bytes(f.feature_digest),
-                        f.activation_block_num,
-                    );
-                }
-            }
-            for &digest in header_state.activated_protocol_features() {
-                fs.activate_digest_at(digest, header_state.block_num());
-            }
-            fs
-        } else if has_explicit_activations || !allow_implicit_snapshot_features {
+        let mut features = if has_explicit_activations || !allow_implicit_snapshot_features {
             let mut fs = FeatureSet::empty();
             if let Some(ps) = &ps_opt {
                 for f in &ps.activated_protocol_features {
@@ -7998,13 +7946,11 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     invocation: &ApplyInvocation,
     was_hit: bool,
 ) -> Result<(ExecutionOutcome, crate::host_adapter::ApplyHostOutputs), ChainError> {
-    let abi_profile = HostAbiProfile::from_chain_spec(env.spec);
     let pinned = wasm_cache.pin_cached_slot(
         slot_idx,
         code_hash,
         vm_type,
         vm_version,
-        abi_profile,
         allow_modern_profile,
         env.block_num,
         was_hit,
@@ -8062,7 +8008,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         Some(flag) => backend.with_cancel_flag(flag),
         None => backend,
     };
-    let mut runtime = HostRuntime::new(backend).with_abi_profile(abi_profile);
+    let mut runtime = HostRuntime::new(backend);
     let e_t0 = Instant::now();
     let res = pinned.execute(
         invocation,
@@ -8318,55 +8264,25 @@ fn execute_action_tree<B: FinalizedBackend>(
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
                 let custom_intrinsics_refs = env.effective_custom_intrinsics();
                 let setcode_profile = peek_setcode_profile(act, system_account);
-                let abi_profile = HostAbiProfile::from_chain_spec(env.spec);
                 env.ensure_whitelisted_intrinsics(state)?;
                 env.with_cached_whitelisted_intrinsics(|wl_refs| {
                     let validator = |code: &[u8]| -> Result<(), ChainError> {
                         let hash = antelope_crypto::sha256(code);
-                        match abi_profile {
-                            HostAbiProfile::Spring => WasmFrontend::for_wasmi()
-                                .validate_for_profile(
-                                    setcode_profile,
-                                    hash,
-                                    code,
-                                    ValidationMode::Setcode,
-                                    &wasm_cfg_for_setcode,
-                                    wl_refs,
-                                    &custom_intrinsics_refs,
-                                )
-                                .map(|_| ())
-                                .map_err(|e| ChainError::ValidationFailed {
-                                    block_num: env.block_num,
-                                    reason: format!("setcode WASM validation failed: {e}"),
-                                }),
-                            HostAbiProfile::WireSysioV1 => {
-                                validate_wire_wasm_setcode_imports(
-                                    code,
-                                    wasm_cfg_for_setcode.max_section_elements,
-                                )
-                                .map_err(|e| {
-                                    ChainError::ValidationFailed {
-                                        block_num: env.block_num,
-                                        reason: format!(
-                                            "setcode wire WASM import validation failed: {e}"
-                                        ),
-                                    }
-                                })?;
-                                WasmFrontend::for_wasmi()
-                                    .validate_with_external_import_check(
-                                        setcode_profile,
-                                        hash,
-                                        code,
-                                        ValidationMode::Setcode,
-                                        &wasm_cfg_for_setcode,
-                                    )
-                                    .map(|_| ())
-                                    .map_err(|e| ChainError::ValidationFailed {
-                                        block_num: env.block_num,
-                                        reason: format!("setcode WASM validation failed: {e}"),
-                                    })
-                            }
-                        }
+                        WasmFrontend::for_wasmi()
+                            .validate_for_profile(
+                                setcode_profile,
+                                hash,
+                                code,
+                                ValidationMode::Setcode,
+                                &wasm_cfg_for_setcode,
+                                wl_refs,
+                                &custom_intrinsics_refs,
+                            )
+                            .map(|_| ())
+                            .map_err(|e| ChainError::ValidationFailed {
+                                block_num: env.block_num,
+                                reason: format!("setcode WASM validation failed: {e}"),
+                            })
                     };
                     let mut native_ctx = NativeActionCtx {
                         state,
@@ -8444,14 +8360,12 @@ fn execute_action_tree<B: FinalizedBackend>(
             let code_hash = Checksum256::from_bytes(receiver_meta_post_native.code_hash);
             let (cfg, wasm_cfg) = env.global_props(state)?;
             let allow_modern_profile = env.allow_modern_profile;
-            let abi_profile = HostAbiProfile::from_chain_spec(env.spec);
 
             let (slot_idx, needs_savepoint, was_hit) = if let Some((slot, savepoint)) = wasm_cache
                 .lookup_cached_slot(
                     code_hash,
                     receiver_meta_post_native.vm_type,
                     receiver_meta_post_native.vm_version,
-                    abi_profile,
                     &wasm_cfg,
                 ) {
                 (slot, savepoint, true)
@@ -8491,7 +8405,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                             code_hash,
                             receiver_meta_post_native.vm_type,
                             receiver_meta_post_native.vm_version,
-                            abi_profile,
                             &code_row.code,
                             &wasm_cfg,
                             wl_refs,
@@ -8627,7 +8540,6 @@ fn execute_action_tree<B: FinalizedBackend>(
                             code_hash,
                             receiver_meta_post_native.vm_type,
                             receiver_meta_post_native.vm_version,
-                            abi_profile,
                             &code_row.code,
                             &wasm_cfg,
                             wl_refs,
@@ -9169,191 +9081,6 @@ mod tests {
                 Some(cache_dir.as_path())
             );
         }
-    }
-
-    #[test]
-    fn prepared_cache_isolates_spring_and_wire_abi_profiles_for_identical_wasm_bytes() {
-        std::thread::Builder::new()
-            .name("wire-prepared-cache-isolation".into())
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| {
-                let cfg = WasmConfig::SPRING_DEFAULT;
-                let shared_wasm = wat::parse_str(
-                    r#"(module
-                        (import "env" "action_data_size" (func $ads (result i32)))
-                        (memory (export "memory") 1)
-                        (func (export "apply") (param i64 i64 i64)
-                            (drop (call $ads)))
-                    )"#,
-                )
-                .expect("parse shared wasm");
-                let spring_only_wasm = wat::parse_str(
-                    r#"(module
-                        (import "env" "eosio_assert" (func $ea (param i32 i32)))
-                        (memory (export "memory") 1)
-                        (func (export "apply") (param i64 i64 i64)
-                            (call $ea (i32.const 1) (i32.const 0)))
-                    )"#,
-                )
-                .expect("parse spring-only wasm");
-                let wire_only_wasm = wat::parse_str(
-                    r#"(module
-                        (import "env" "sysio_assert" (func $sa (param i32 i32)))
-                        (memory (export "memory") 1)
-                        (func (export "apply") (param i64 i64 i64)
-                            (call $sa (i32.const 1) (i32.const 0)))
-                    )"#,
-                )
-                .expect("parse wire-only wasm");
-
-                let shared_hash = antelope_crypto::sha256(&shared_wasm);
-                let spring_hash = antelope_crypto::sha256(&spring_only_wasm);
-                let wire_hash = antelope_crypto::sha256(&wire_only_wasm);
-
-                for tier in [
-                    ExecutionTier::Wasmi,
-                    ExecutionTier::Winch,
-                    ExecutionTier::Cranelift,
-                ] {
-                    let mut cache = PreparedCache::new(tier, &cfg, None).expect("init cache");
-
-                    // 1. Identical shared WASM bytes cached under Spring MUST be a cache miss
-                    //    under WireSysioV1 (distinct `(hash, 0, 0, HostAbiProfile)` cache keys).
-                    let (spring_slot, _) = cache
-                        .prepare_on_miss(
-                            shared_hash,
-                            0,
-                            0,
-                            HostAbiProfile::Spring,
-                            &shared_wasm,
-                            &cfg,
-                            &[],
-                            &[],
-                            false,
-                            1,
-                        )
-                        .expect("prepare shared under Spring");
-                    assert!(
-                        cache
-                            .lookup_cached_slot(shared_hash, 0, 0, HostAbiProfile::Spring, &cfg)
-                            .is_some(),
-                        "{tier:?}: Spring lookup must hit"
-                    );
-                    assert!(
-                        cache
-                            .lookup_cached_slot(
-                                shared_hash,
-                                0,
-                                0,
-                                HostAbiProfile::WireSysioV1,
-                                &cfg
-                            )
-                            .is_none(),
-                        "{tier:?}: Wire lookup must NOT reuse Spring cache entry"
-                    );
-                    let (wire_slot, _) = cache
-                        .prepare_on_miss(
-                            shared_hash,
-                            0,
-                            0,
-                            HostAbiProfile::WireSysioV1,
-                            &shared_wasm,
-                            &cfg,
-                            &[],
-                            &[],
-                            false,
-                            1,
-                        )
-                        .expect("prepare shared under Wire");
-                    assert_ne!(spring_slot, wire_slot);
-                    assert_eq!(cache.stats().cached_modules, 2);
-
-                    // 2. Spring-only module cached under Spring MUST miss & fail under Wire.
-                    cache
-                        .prepare_on_miss(
-                            spring_hash,
-                            0,
-                            0,
-                            HostAbiProfile::Spring,
-                            &spring_only_wasm,
-                            &cfg,
-                            &[],
-                            &[],
-                            false,
-                            1,
-                        )
-                        .expect("prepare spring-only under Spring");
-                    assert!(
-                        cache
-                            .lookup_cached_slot(
-                                spring_hash,
-                                0,
-                                0,
-                                HostAbiProfile::WireSysioV1,
-                                &cfg
-                            )
-                            .is_none()
-                    );
-                    assert!(
-                        cache
-                            .prepare_on_miss(
-                                spring_hash,
-                                0,
-                                0,
-                                HostAbiProfile::WireSysioV1,
-                                &spring_only_wasm,
-                                &cfg,
-                                &[],
-                                &[],
-                                false,
-                                1,
-                            )
-                            .is_err(),
-                        "{tier:?}: Wire must reject eosio_assert even when cached under Spring"
-                    );
-
-                    // 3. Wire-only module cached under Wire MUST miss & fail under Spring.
-                    cache
-                        .prepare_on_miss(
-                            wire_hash,
-                            0,
-                            0,
-                            HostAbiProfile::WireSysioV1,
-                            &wire_only_wasm,
-                            &cfg,
-                            &[],
-                            &[],
-                            false,
-                            1,
-                        )
-                        .expect("prepare wire-only under Wire");
-                    assert!(
-                        cache
-                            .lookup_cached_slot(wire_hash, 0, 0, HostAbiProfile::Spring, &cfg)
-                            .is_none()
-                    );
-                    assert!(
-                        cache
-                            .prepare_on_miss(
-                                wire_hash,
-                                0,
-                                0,
-                                HostAbiProfile::Spring,
-                                &wire_only_wasm,
-                                &cfg,
-                                &[],
-                                &[],
-                                false,
-                                1,
-                            )
-                            .is_err(),
-                        "{tier:?}: Spring must reject sysio_assert even when cached under Wire"
-                    );
-                }
-            })
-            .expect("spawn thread")
-            .join()
-            .expect("thread panicked");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Savanna commitments shared by the native Spring and Wire header codecs.
+//! Savanna commitments for Spring block headers.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
