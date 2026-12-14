@@ -697,7 +697,6 @@ pub fn resolve_legacy_spring_genesis(
     spec: &ChainSpec,
     explicit_chain_id: Option<Checksum256>,
 ) -> Result<LegacySpringGenesisState> {
-    spec.require_spring_profile()?;
     spec.validate().context("invalid chain specification")?;
     let document: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(json).context("plain Spring genesis.json must be an object")?;
@@ -862,7 +861,6 @@ pub fn load_and_resolve_genesis(
     spec: &ChainSpec,
     finalizer_key_overrides: &[String],
 ) -> Result<ResolvedGenesis> {
-    spec.require_spring_profile()?;
     let path = path.as_ref();
     let contents = fs::read_to_string(path)
         .with_context(|| format!("failed reading genesis.json from {}", path.display()))?;
@@ -877,7 +875,6 @@ pub fn parse_and_resolve_genesis_str(
     spec: &ChainSpec,
     finalizer_key_overrides: &[String],
 ) -> Result<ResolvedGenesis> {
-    spec.require_spring_profile()?;
     spec.validate().context("invalid chain specification")?;
     let parsed: GenesisJson =
         serde_json::from_str(json_str).context("invalid genesis.json schema")?;
@@ -896,7 +893,6 @@ pub fn resolve_genesis(
     spec: &ChainSpec,
     finalizer_key_overrides: &[String],
 ) -> Result<ResolvedGenesis> {
-    spec.require_spring_profile()?;
     spec.validate().context("invalid chain specification")?;
 
     // 1. Parse and validate the 3 standard Spring genesis fields.
@@ -1671,7 +1667,6 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     genesis: &ResolvedGenesis,
 ) -> Result<()> {
-    genesis.spec.require_spring_profile()?;
     let raw_bs = encode_v8_block_state_bytes(&genesis.header_state, &genesis.valid_state)?;
     state.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)?;
     seed_genesis_globals(
@@ -1797,7 +1792,6 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
     spec: &ChainSpec,
     genesis: &LegacySpringGenesisState,
 ) -> Result<()> {
-    spec.require_spring_profile()?;
     ensure!(
         genesis.chain_id == spec.network.chain_id,
         "legacy genesis chain ID mismatch"
@@ -3128,44 +3122,6 @@ mod tests {
                 "key_types={key_types:?}"
             );
         }
-    }
-
-    #[test]
-    fn spring_genesis_entrypoints_reject_wire_sysio_v1_spec() {
-        let wire_spec =
-            ChainSpec::from_toml_str(include_str!("../../../../specs/wire-testnet.toml")).unwrap();
-        let (_, k1_str) = det_k1(0x55);
-        let bls_pk = det_bls(0x56);
-        let savanna_doc = format!(
-            r#"{{
-                "initial_timestamp": "2026-12-10T00:00:00.000",
-                "initial_key": "{k1_str}",
-                "savanna": {{
-                    "initial_finalizers": [{{ "public_key": "{bls_pk}" }}]
-                }}
-            }}"#
-        );
-
-        assert!(
-            parse_and_resolve_genesis_str(&savanna_doc, &wire_spec, &[]).is_err(),
-            "Savanna Spring genesis parser must reject wire_sysio_v1 spec"
-        );
-        assert!(
-            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &wire_spec, None)
-                .is_err(),
-            "legacy Spring genesis parser must reject wire_sysio_v1 spec"
-        );
-
-        let alcor_spec =
-            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml")).unwrap();
-        let legacy =
-            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &alcor_spec, None)
-                .unwrap();
-        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
-        assert!(
-            seed_legacy_genesis_chain_state(&mut state, &wire_spec, &legacy).is_err(),
-            "seed_legacy_genesis_chain_state must keep the #59 Spring-only entry guard intact"
-        );
     }
 
     const JUNGLE4_LEGACY_GENESIS_JSON: &str = r#"{

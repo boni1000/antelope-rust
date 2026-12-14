@@ -850,7 +850,6 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
 /// see [`crate::exec_stack`]); the `antelope-node` binary provides one, and a smaller
 /// thread is reported with a warning once the snapshot's `wasm_config` is known.
 pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
-    cfg.spec.require_spring_profile()?;
     cfg.spec.validate().context("invalid chain specification")?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,

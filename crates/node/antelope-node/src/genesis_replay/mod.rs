@@ -31,7 +31,6 @@ pub struct ShipBackfillOptions {
 /// Verify and execute blocks #1 through the inclusive stop block, with no network or node state.
 /// The input must be a finalized block log. The fresh output contains a sealed native-v2 pair.
 pub fn backfill_ship(options: ShipBackfillOptions) -> Result<()> {
-    options.spec.require_spring_profile()?;
     std::thread::Builder::new()
         .name("ship-backfill".into())
         .stack_size(crate::exec_stack::execution_thread_stack_bytes_for(None))

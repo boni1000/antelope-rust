@@ -8,7 +8,6 @@ pub(crate) mod bulk_sort;
 pub mod deep_pipeline;
 pub mod iterators;
 pub mod keys;
-pub mod kv;
 pub mod mdbx_backend;
 pub mod ram;
 pub mod reversible;
@@ -63,32 +62,20 @@ pub use keys::{
     encode_tid_idx128_key, encode_tid_idx256_key, encode_tid_primary_key, encode_tx_expiration_key,
     encode_u64_key,
 };
-pub use kv::{
-    KV_DEFAULT_MAX_ITERATORS, KV_DEFAULT_MAX_KEY_SIZE, KV_DEFAULT_MAX_SECONDARY_KEY_SIZE,
-    KV_DEFAULT_MAX_VALUE_SIZE, KV_HANDLE_RESERVED_MASK, KV_HANDLE_SLOT_INDEX_MASK,
-    KV_HARD_MAX_ITERATORS, KV_HARD_MAX_KEY_SIZE, KV_HARD_MAX_SECONDARY_KEY_SIZE,
-    KV_HARD_MAX_VALUE_SIZE, KV_MAX_TABLE_ID, KV_SECONDARY_HANDLE_TAG, KvEraseResult, KvError,
-    KvIteratorContext, KvIteratorStatus, KvLimits, KvReadSliceResult, KvSetResult,
-    WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES, WireKvIndexRow, WireKvRow, byte_successor,
-    checked_table_id, decode_wire_kv_index_key, decode_wire_kv_key, decode_wire_kv_value,
-    encode_wire_kv_index_key, encode_wire_kv_index_sec_prefix, encode_wire_kv_key,
-    encode_wire_kv_value,
-};
-pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats, WIRE_MDBX_PAGE_SIZE_BYTES};
+pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
 pub use ram::{
     BILLABLE_ALIGNMENT, BILLABLE_SIZE_GENERATED_TRANSACTION, BILLABLE_SIZE_INDEX_DOUBLE,
     BILLABLE_SIZE_INDEX_LONG_DOUBLE, BILLABLE_SIZE_INDEX64, BILLABLE_SIZE_INDEX128,
     BILLABLE_SIZE_INDEX256, BILLABLE_SIZE_KEY_VALUE, BILLABLE_SIZE_KEY_WEIGHT,
     BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LEVEL_WEIGHT, BILLABLE_SIZE_PERMISSION_LINK,
     BILLABLE_SIZE_SHARED_AUTHORITY, BILLABLE_SIZE_TABLE_ID, BILLABLE_SIZE_WAIT_WEIGHT,
-    BILLABLE_SIZE_WIRE_KV_INDEX_OBJECT, BILLABLE_SIZE_WIRE_KV_OBJECT,
     FIXED_OVERHEAD_SHARED_VECTOR_RAM_BYTES, OVERHEAD_PER_ACCOUNT_RAM_BYTES,
     OVERHEAD_PER_ROW_PER_INDEX_RAM_BYTES, RamDelta, RamDeltaList, SETCODE_RAM_BYTES_MULTIPLIER,
     SecondaryIndexKind, align_billable_size, authority_billable_size, generated_trx_billable_size,
     kv_remove_deltas, kv_store_deltas, kv_update_deltas, newaccount_ram_delta,
     permission_billable_size, public_key_pack_size, secondary_remove_deltas,
     secondary_store_deltas, secondary_update_deltas, setabi_ram_delta, setcode_ram_delta,
-    shared_public_key_billable_size, wire_kv_index_object_ram, wire_kv_object_ram,
+    shared_public_key_billable_size,
 };
 pub use reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
@@ -100,8 +87,8 @@ pub use snapshot_io::{
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
     KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY,
-    META_SNAPSHOT_LOADING_KEY, META_WIRE_KV_LIMITS_KEY, OrderedTableDiff, SecondaryIndexRecord,
-    StackRamDeltas, StateUndoSession,
+    META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord, StackRamDeltas,
+    StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,

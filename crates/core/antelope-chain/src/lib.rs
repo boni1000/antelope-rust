@@ -48,7 +48,7 @@ pub use features::{
     ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX,
     ALCOR_MLDSA_VERIFY_FEATURE_ID, FeatureError, FeatureRecognitionStatus, FeatureSet,
     MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID,
-    WireProtocolFeature, alcor_mldsa_verify_feature_digest,
+    alcor_mldsa_verify_feature_digest,
 };
 pub use filter_lists::{
     DEFAULT_GREYLIST_LIMIT, FilterListError, FilterListViolation, MAX_GREYLIST_LIMIT,

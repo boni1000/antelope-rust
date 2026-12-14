@@ -26,7 +26,6 @@ use crate::backend::{
     BulkLoadWriter, DurabilityMode, FinalizedBackend, MvccScanPage, MvccWatermark,
     SCAN_PAGE_INITIAL_CAP_MAX, SlotScanVisitor, SlotVisitor, StorageWriteOp, decode_watermark_pair,
 };
-use crate::kv::WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES;
 use crate::snapshot_io::{SnapshotInput, SnapshotLoadOptions, SnapshotLoadSummary};
 use crate::state::{ChainState, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY};
 use crate::store::{KeyValuePair, ReversibleLimits, StateError};
@@ -52,14 +51,8 @@ const DEFAULT_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024;
 /// Default maximum simultaneous MVCC readers (`126` standard MDBX reader-table slots).
 const DEFAULT_MAX_READERS: u32 = 126;
 
-/// Default maximum named tables (`64 >= NUM_STORAGE_SLOTS (36)`).
+/// Default maximum named tables (`64 >= NUM_STORAGE_SLOTS (34)`).
 const DEFAULT_MAX_TABLES: u64 = 64;
-
-/// Recommended creation page size for Wire-profile MDBX environments (`16 KiB`,
-/// `BRANCH_NODE_MAX ≈ 8,172 B`), ensuring worst-case Wire `kv_index_object` keys
-/// (1,024 B all-zero `sec_key` + 1,024 B `pri_key` = `3,084 B` escaped) fit comfortably
-/// within MDBX B+tree branch nodes on both Linux and Windows.
-pub const WIRE_MDBX_PAGE_SIZE_BYTES: usize = 16 * 1024;
 
 /// Configuration options for opening an [`MdbxBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,8 +72,8 @@ pub struct MdbxOptions {
     /// when opening an existing `mdbx.dat`, which always keeps its on-disk page size.
     pub page_size: Option<usize>,
     /// Optional minimum MDBX `max_key_size()` required on open (`None` = no extra check).
-    /// When set (e.g. via [`MdbxOptions::for_wire_profile`]), opening an environment whose
-    /// page size cannot store keys of at least this length fails loudly at open time.
+    /// When set, opening an environment whose page size cannot store keys of at least this
+    /// length fails loudly at open time.
     pub min_max_key_size_bytes: Option<usize>,
     /// Optional `MDBX_opt_txn_dp_limit` dirty-page-list threshold override applied after open
     /// (`None` = libmdbx default).
@@ -98,20 +91,6 @@ impl Default for MdbxOptions {
             page_size: None,
             min_max_key_size_bytes: None,
             txn_dp_limit: None,
-        }
-    }
-}
-
-impl MdbxOptions {
-    /// Returns MDBX options tuned for Wire-profile chains (`16 KiB` page size on creation and
-    /// open-time enforcement that `max_key_size() >= WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES`
-    /// (`3,084 B`), failing loudly if opened against an undersized 4 KiB database).
-    #[must_use]
-    pub fn for_wire_profile() -> Self {
-        Self {
-            page_size: Some(WIRE_MDBX_PAGE_SIZE_BYTES),
-            min_max_key_size_bytes: Some(WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES),
-            ..Self::default()
         }
     }
 }
@@ -2094,7 +2073,7 @@ impl MdbxBackend {
             if actual_max_key_size < required_max_key_size {
                 let actual_page_size = env.page_size().unwrap_or(0);
                 return Err(StateError::Backend(format!(
-                    "mdbx environment '{}' has max_key_size={actual_max_key_size} B (page_size={actual_page_size} B), which is below required minimum {required_max_key_size} B; recreate the database with a larger page size (e.g. MdbxOptions::for_wire_profile())",
+                    "mdbx environment '{}' has max_key_size={actual_max_key_size} B (page_size={actual_page_size} B), which is below required minimum {required_max_key_size} B; recreate the database with a larger page size",
                     dir_path.display()
                 )));
             }
@@ -3171,6 +3150,64 @@ mod tests {
         assert!(reopened.kv_get(10, 10, 100, 2).unwrap().is_none());
     }
 
+    /// Databases created by earlier releases also hold two empty tables for storage slots 34
+    /// and 35, which are now reserved. Their presence must not stop a node opening its state.
+    #[test]
+    fn chain_state_opens_a_database_that_still_holds_the_reserved_slot_tables() {
+        use antelope_primitives::Checksum256;
+
+        use crate::state::ChainState;
+        use crate::store::{ReversibleLimits, StateStore};
+
+        let tmp = TempDir::new().unwrap();
+        {
+            let mut state = ChainState::open_mdbx(
+                tmp.path(),
+                DurabilityMode::Durable,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            let mut blk = state.open_block_session().unwrap();
+            blk.kv_store(10, 10, 100, 1, 1, b"before").unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+            state.commit_irreversible(1).unwrap();
+        }
+        {
+            let db = libmdbx::Database::<libmdbx::NoWriteMap>::open_with_options(
+                tmp.path(),
+                DatabaseOptions {
+                    max_tables: Some(64),
+                    ..DatabaseOptions::default()
+                },
+            )
+            .unwrap();
+            let rw = db.begin_rw_txn().unwrap();
+            for name in ["wire_kv", "wire_kv_index"] {
+                rw.create_table(Some(name), libmdbx::TableFlags::empty())
+                    .unwrap();
+            }
+            rw.commit().unwrap();
+        }
+        let mut reopened = ChainState::open_mdbx(
+            tmp.path(),
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.kv_get(10, 10, 100, 1).unwrap().unwrap().value,
+            b"before"
+        );
+        let mut blk = reopened.open_block_session().unwrap();
+        blk.kv_store(10, 10, 100, 1, 2, b"after").unwrap();
+        blk.commit_block(2, Checksum256::from([2u8; 32])).unwrap();
+        reopened.commit_irreversible(2).unwrap();
+        assert_eq!(
+            reopened.kv_get(10, 10, 100, 2).unwrap().unwrap().value,
+            b"after"
+        );
+    }
+
     fn find_local_snapshot(chain_substr: &str) -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -3467,7 +3504,7 @@ mod tests {
     }
 
     #[test]
-    fn mdbx_default_1tb_geometry_wire_profile_and_append_order_enforcement() {
+    fn mdbx_default_1tb_geometry_custom_page_size_and_append_order_enforcement() {
         let default_opts = MdbxOptions::default();
         #[cfg(target_pointer_width = "64")]
         assert_eq!(default_opts.max_size_bytes, 1024 * 1024 * 1024 * 1024);
@@ -3492,25 +3529,23 @@ mod tests {
         assert_eq!(upper, 1024 * 1024 * 1024 * 1024);
         assert_eq!(db.txn_dp_limit_raw().unwrap(), 65_536);
 
-        // 2. `MdbxOptions::for_wire_profile()` preserves 16 KiB page size and 3,084 B key floor.
-        let tmp_wire = TempDir::new().unwrap();
-        let wire_opts = MdbxOptions::for_wire_profile();
-        assert_eq!(wire_opts.page_size, Some(WIRE_MDBX_PAGE_SIZE_BYTES));
-        assert_eq!(
-            wire_opts.min_max_key_size_bytes,
-            Some(WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES)
-        );
-        let wire_db = MdbxBackend::open_or_create_with_options(
-            tmp_wire.path(),
+        // 2. A custom creation page size and a minimum key-size floor are honoured on open.
+        const PAGE_16K: usize = 16 * 1024;
+        const KEY_FLOOR: usize = 3_084;
+        let tmp_big = TempDir::new().unwrap();
+        let big_opts = MdbxOptions {
+            page_size: Some(PAGE_16K),
+            min_max_key_size_bytes: Some(KEY_FLOOR),
+            ..MdbxOptions::default()
+        };
+        let big_db = MdbxBackend::open_or_create_with_options(
+            tmp_big.path(),
             DurabilityMode::NoMetaSync,
-            wire_opts,
+            big_opts,
         )
         .unwrap();
-        assert_eq!(
-            wire_db.page_size().unwrap() as usize,
-            WIRE_MDBX_PAGE_SIZE_BYTES
-        );
-        assert!(wire_db.max_key_size().unwrap() >= WIRE_KV_MAX_ENCODED_INDEX_KEY_BYTES);
+        assert_eq!(big_db.page_size().unwrap() as usize, PAGE_16K);
+        assert!(big_db.max_key_size().unwrap() >= KEY_FLOOR);
 
         // 3. `MDBX_APPEND` genuinely enforces strictly ascending keys, zeroes
         //    `MDBX_opt_sync_bytes` / `MDBX_opt_sync_period` during bulk load, and restores

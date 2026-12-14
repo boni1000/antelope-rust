@@ -57,7 +57,6 @@ use antelope_node::ship_diff::{
 use antelope_node::ship_store::{
     ShipRepairOptions, ShipStorageFormat, ShipStreamMask, repair_ship_store,
 };
-use antelope_node::wire_snapshot_import::{WireSnapshotImportRequest, import_wire_v1_snapshot};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -209,11 +208,9 @@ pub struct BlocksArgs {
 /// Subcommands under `antelope-node blocks`.
 #[derive(Debug, Subcommand)]
 pub enum BlocksCommands {
-    /// Sync signed blocks using the protocol selected by the chain spec.
-    Sync(antelope_node::nodeop::SyncArgs),
     /// Decode one unframed FC signed block and check the transaction root (not producer signatures or QCs).
     Inspect {
-        /// Select the codec before reading the block.
+        /// Chain spec of the network the block belongs to.
         #[arg(long, alias = "spec")]
         chain_spec: PathBuf,
         /// Binary FC signed block without P2P or block-log framing.
@@ -853,52 +850,6 @@ pub enum SnapshotCommands {
     Sign(SnapshotSignArgs),
     /// Verify a snapshot or release artifact against a detached ML-DSA-87 manifest (fails closed).
     Verify(SnapshotVerifyArgs),
-    /// Import a WIRE v1 / BLAKE3 snapshot into a 16 KiB Wire-profile MDBX state store using an
-    /// explicit operator-supplied `--expected-snapshot-root` trust anchor.
-    ImportWire(SnapshotImportWireArgs),
-}
-
-/// CLI arguments for `antelope-node snapshot import-wire`.
-#[derive(Debug, Args)]
-pub struct SnapshotImportWireArgs {
-    /// Path to the Wire-profile ChainSpec TOML (`extensions.profile = "wire_sysio_v1"`).
-    #[arg(long, alias = "spec", value_name = "PATH")]
-    pub chain_spec: PathBuf,
-
-    /// Path to the WIRE v1 binary snapshot file.
-    #[arg(long, value_name = "PATH")]
-    pub snapshot: PathBuf,
-
-    /// Mandatory operator-supplied 64-hex BLAKE3 snapshot root hash trust anchor.
-    ///
-    /// Unanchored imports are refused: WIRE v1 footer hashes prove internal integrity only,
-    /// not authenticity.
-    #[arg(long, value_name = "HEX")]
-    pub expected_snapshot_root: String,
-
-    /// Node data directory (state is written to `<data-dir>/state-mdbx` unless `--mdbx-path` is set).
-    #[arg(long, default_value = "data", value_name = "DIR")]
-    pub data_dir: PathBuf,
-
-    /// Optional explicit MDBX directory path (overrides `<data-dir>/state-mdbx`).
-    #[arg(long, value_name = "DIR")]
-    pub mdbx_path: Option<PathBuf>,
-
-    /// Expect `sysio::chain::contract_root_object` section (Merkle root processor enabled).
-    #[arg(long, default_value_t = false)]
-    pub expect_contract_roots: bool,
-
-    /// Allow fewer than 65,536 `block_summary_object` rows (dev/test synthetic snapshots only).
-    #[arg(long, default_value_t = false)]
-    pub allow_partial_block_summaries: bool,
-
-    /// Wipe any existing state store or interrupted import marker before importing.
-    #[arg(long, default_value_t = false)]
-    pub reset_from_snapshot: bool,
-
-    /// Emit machine-readable JSON import report on stdout.
-    #[arg(long, default_value_t = false)]
-    pub json: bool,
 }
 
 /// CLI arguments for `antelope-node snapshot sign`.
@@ -2216,7 +2167,6 @@ async fn run_light_client(args: LightClientArgs) -> Result<()> {
 fn load_spring_spec(path: &std::path::Path) -> Result<ChainSpec> {
     let spec = ChainSpec::from_toml_file(path)
         .with_context(|| format!("failed to load chain spec from {}", path.display()))?;
-    spec.require_spring_profile()?;
     Ok(spec)
 }
 
@@ -2229,20 +2179,6 @@ fn run_scaffold(cli: Cli) -> Result<()> {
     let spec = ChainSpec::from_toml_file(&chain_spec)
         .with_context(|| format!("failed to load chain spec from {}", chain_spec.display()))?;
 
-    if !spec.extensions.profile.is_spring() {
-        anyhow::ensure!(
-            cli.validate_only && cli.snapshot.is_none() && cli.mode == NodeMode::Validate,
-            "Wire supports only --validate-only here; use blocks inspect or blocks sync"
-        );
-        println!(
-            "antelope-node: network={} chain_id={} profile={:?} system_account={} (spec only)",
-            spec.network.name,
-            spec.network.chain_id,
-            spec.extensions.profile,
-            spec.identity.system_account
-        );
-        return Ok(());
-    }
     let bft_reference = QuorumThresholds::standard_bft(21)
         .context("failed to compute reference 21-finalizer BFT quorum thresholds")?;
 
@@ -3126,40 +3062,6 @@ fn run_snapshot_cmd(args: SnapshotArgs) -> Result<()> {
             }
             Ok(())
         }
-        SnapshotCommands::ImportWire(import_args) => {
-            let spec = ChainSpec::from_toml_file(&import_args.chain_spec).with_context(|| {
-                format!(
-                    "failed to load chain spec from {}",
-                    import_args.chain_spec.display()
-                )
-            })?;
-            let state_path = import_args
-                .mdbx_path
-                .unwrap_or_else(|| import_args.data_dir.join("state-mdbx"));
-            let report = import_wire_v1_snapshot(&WireSnapshotImportRequest {
-                spec,
-                snapshot_path: import_args.snapshot,
-                state_path,
-                expected_snapshot_root: Some(import_args.expected_snapshot_root),
-                expect_contract_roots: import_args.expect_contract_roots,
-                require_full_block_summaries: !import_args.allow_partial_block_summaries,
-                reset_from_snapshot: import_args.reset_from_snapshot,
-            })?;
-            if import_args.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("schema_version: {}", report.schema_version);
-                println!("root_hash: {}", report.root_hash);
-                println!("chain_id: {}", report.chain_id);
-                println!("head_block_num: {}", report.head_block_num);
-                println!("head_block_id: {}", report.head_block_id);
-                println!("section_count: {}", report.section_count);
-                println!("total_rows: {}", report.total_rows);
-                println!("state_path: {}", report.state_path);
-                println!("mdbx_page_size_bytes: {}", report.mdbx_page_size_bytes);
-            }
-            Ok(())
-        }
     }
 }
 
@@ -3286,7 +3188,6 @@ fn format_repack_summary(
 
 async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
     match args.command {
-        BlocksCommands::Sync(args) => antelope_node::nodeop::sync(args).await,
         BlocksCommands::Inspect { chain_spec, input } => {
             use std::io::Read as _;
             let spec = ChainSpec::from_toml_file(&chain_spec).with_context(|| {
@@ -3299,8 +3200,14 @@ async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
                 .take(limit as u64 + 1)
                 .read_to_end(&mut bytes)?;
             anyhow::ensure!(bytes.len() <= limit, "block exceeds {limit} bytes");
-            let block = spec.decode_signed_block(&bytes)?;
-            block.verify_transaction_mroot()?;
+            let block = <antelope_primitives::SignedBlock as antelope_primitives::FcDecode>::from_fc_bytes_exact(
+                &bytes,
+                "signed block",
+            )?;
+            anyhow::ensure!(
+                block.compute_transaction_mroot()? == block.signed_header.header.transaction_mroot,
+                "transaction root does not match signed header"
+            );
             println!(
                 "{}",
                 serde_json::json!({
@@ -3311,8 +3218,8 @@ async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
                     "system_account": spec.identity.system_account.to_string(),
                     "block_num": block.block_num(),
                     "id": block.block_id()?.to_string(),
-                    "transactions": block.transaction_count(),
-                    "transaction_mroot": block.transaction_mroot().to_string(),
+                    "transactions": block.transactions.len(),
+                    "transaction_mroot": block.signed_header.header.transaction_mroot.to_string(),
                 })
             );
             Ok(())
@@ -5510,53 +5417,5 @@ default_key_prefix = "EOS"
             panic!("expected Run");
         };
         assert!(reset_args.resolve().is_err());
-    }
-
-    #[test]
-    fn snapshot_import_wire_cli_requires_expected_snapshot_root_trust_anchor() {
-        // Missing --expected-snapshot-root MUST be rejected by CLI parsing.
-        assert!(
-            Cli::try_parse_from([
-                "antelope-node",
-                "snapshot",
-                "import-wire",
-                "--chain-spec",
-                "wire.toml",
-                "--snapshot",
-                "wire.bin",
-            ])
-            .is_err(),
-            "CLI must reject unanchored WIRE v1 snapshot import"
-        );
-
-        let root_hex = "a".repeat(64);
-        let parsed = Cli::try_parse_from([
-            "antelope-node",
-            "snapshot",
-            "import-wire",
-            "--spec",
-            "wire.toml",
-            "--snapshot",
-            "wire.bin",
-            "--expected-snapshot-root",
-            &root_hex,
-            "--data-dir",
-            "/tmp/wire-data",
-            "--reset-from-snapshot",
-            "--json",
-        ])
-        .expect("valid snapshot import-wire CLI args");
-        let Some(Commands::Snapshot(snap_args)) = parsed.command else {
-            panic!("expected Snapshot command");
-        };
-        let SnapshotCommands::ImportWire(args) = snap_args.command else {
-            panic!("expected ImportWire subcommand");
-        };
-        assert_eq!(args.chain_spec, PathBuf::from("wire.toml"));
-        assert_eq!(args.snapshot, PathBuf::from("wire.bin"));
-        assert_eq!(args.expected_snapshot_root, root_hex);
-        assert_eq!(args.data_dir, PathBuf::from("/tmp/wire-data"));
-        assert!(args.reset_from_snapshot);
-        assert!(args.json);
     }
 }

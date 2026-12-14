@@ -85,32 +85,6 @@ pub const BILLABLE_SIZE_PERMISSION: u64 = align_billable_size(
     (BILLABLE_SIZE_SHARED_AUTHORITY + 64) + 5 * OVERHEAD_PER_ROW_PER_INDEX_RAM_BYTES,
 );
 
-/// Wire `billable_size_v<kv_object> = align(48 + 2 * 32) = 112`
-/// (`Wire-Network/wire-sysio@6508c9e8`, `kv_table_objects.hpp:194-203`).
-pub const BILLABLE_SIZE_WIRE_KV_OBJECT: u64 =
-    align_billable_size(48 + OVERHEAD_PER_ROW_PER_INDEX_RAM_BYTES * 2);
-
-/// Wire `billable_size_v<kv_index_object> = align(48 + 2 * 32) = 112`
-/// (`Wire-Network/wire-sysio@6508c9e8`, `kv_table_objects.hpp:205-214`).
-pub const BILLABLE_SIZE_WIRE_KV_INDEX_OBJECT: u64 =
-    align_billable_size(48 + OVERHEAD_PER_ROW_PER_INDEX_RAM_BYTES * 2);
-
-/// Computes exact Wire RAM bytes for a primary `kv_object` (`apply_context.cpp:37-42`):
-/// `key_len + value_len + billable_size_v<kv_object>`.
-#[inline]
-#[must_use]
-pub const fn wire_kv_object_ram(key_len: usize, value_len: usize) -> i64 {
-    (key_len as i64) + (value_len as i64) + (BILLABLE_SIZE_WIRE_KV_OBJECT as i64)
-}
-
-/// Computes exact Wire RAM bytes for a secondary `kv_index_object` (`apply_context.cpp:49-55`):
-/// `sec_key_len + pri_key_len + billable_size_v<kv_index_object>`.
-#[inline]
-#[must_use]
-pub const fn wire_kv_index_object_ram(sec_key_len: usize, pri_key_len: usize) -> i64 {
-    (sec_key_len as i64) + (pri_key_len as i64) + (BILLABLE_SIZE_WIRE_KV_INDEX_OBJECT as i64)
-}
-
 /// Secondary index family identifier for RAM billing and table operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SecondaryIndexKind {

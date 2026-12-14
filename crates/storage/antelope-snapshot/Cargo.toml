@@ -16,7 +16,6 @@ path = "src/bin/antelope-snapshot-diff.rs"
 [dependencies]
 antelope-primitives.workspace = true
 antelope-state.workspace = true
-blake3.workspace = true
 clap.workspace = true
 flate2 = "1"
 hex.workspace = true

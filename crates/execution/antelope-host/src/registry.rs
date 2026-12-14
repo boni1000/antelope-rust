@@ -54,9 +54,6 @@ pub enum ActivationGate {
     ModernCryptoV2,
     /// Legacy RSA PKCS#1 v1.5 extension enabled by ChainSpec custom_intrinsics.
     RsaSha256Verify,
-    /// Wire `sysio` v1 runtime profile (`Wire-Network/wire-sysio@6508c9e8`).
-    /// Never included in Spring's 197-entry table [`HOST_INTRINSICS`].
-    WireSysioV1,
 }
 
 impl ActivationGate {
@@ -99,8 +96,6 @@ pub enum IntrinsicCategory {
     BlsPrimitives,
     PostQuantumCrypto,
     ModernCrypto,
-    /// Wire `sysio` KV database API (`kv_*` and `kv_idx_*`).
-    KvDatabase,
 }
 
 /// Metadata entry for a single contract-callable `env.*` host function.

@@ -28,7 +28,6 @@ pub mod mesh_auth;
 pub mod mldsa;
 pub mod schnorr;
 pub mod signer;
-pub mod sysio;
 
 pub use bls::{
     BLS_PRIVATE_KEY_PREFIX, BLS_PUBLIC_KEY_PREFIX, BLS_SIGNATURE_PREFIX, SPRING_BLS_POP_DST,

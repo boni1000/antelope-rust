@@ -276,7 +276,6 @@ impl ForkAwareLightClient {
         chain_id: Checksum256,
         spec: ChainSpec,
     ) -> Result<Self> {
-        spec.require_spring_profile()?;
         let head_id = initial_state.block_id();
         let best_lib = initial_state.last_final_block_num();
         let mut branches = BTreeMap::new();
@@ -796,7 +795,6 @@ pub async fn run_with_options(
     cfg: LightClientConfig,
     opts: LightClientRunOptions,
 ) -> Result<LightClientReport> {
-    cfg.spec.require_spring_profile()?;
     if cfg.peer.is_none() && cfg.rpc_url.is_none() {
         bail!("must supply --peer <HOST:PORT> or --rpc-url <URL>");
     }

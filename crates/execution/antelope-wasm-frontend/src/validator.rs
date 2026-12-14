@@ -489,8 +489,7 @@ pub fn validate_legacy_module(
 
 /// Validates a WebAssembly 1.0 MVP contract module against all W3C MVP rules, `WasmConfig`
 /// limits, and `apply(i64, i64, i64) -> ()` export requirements while delegating `"env"`
-/// import allowlist & signature verification to the caller (used for non-Spring profiles such
-/// as `HostAbiProfile::WireSysioV1` after `validate_wire_wasm_setcode_imports` passes).
+/// import allowlist & signature verification to the caller.
 pub fn validate_module_with_external_import_check(
     profile: ProfileId,
     code_hash: Checksum256,

@@ -663,7 +663,7 @@ impl WasmFrontend {
 
     /// Validates raw contract WASM against all W3C MVP rules, `WasmConfig` limits, and
     /// `apply(i64, i64, i64) -> ()` export requirements, delegating `"env"` import allowlist
-    /// & signature validation to the caller (e.g. Wire `sysio` v1's 115-entry validator).
+    /// & signature validation to the caller.
     pub fn validate_with_external_import_check(
         &self,
         profile_id: ProfileId,

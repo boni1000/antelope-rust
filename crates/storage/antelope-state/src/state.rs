@@ -62,12 +62,6 @@ pub const META_CHECKPOINT_V2_KEY: &[u8] = b"ckpt:v2";
 /// Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
 pub const META_SNAPSHOT_LOADING_KEY: &[u8] = b"snap_loading:v1";
 
-/// Active Wire `sysio` KV limits (`max_key_size`, `max_value_size`, `max_secondary_key_size`
-/// encoded as 12 little-endian bytes) stored in [`StorageSlot::SnapshotMeta`].
-///
-/// Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
-pub const META_WIRE_KV_LIMITS_KEY: &[u8] = b"wire_kv_limits:v1";
-
 /// Atomic finalized state checkpoint committed in the same backend transaction as
 /// `StorageSlot::BlockState` and all 25 chainbase tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3721,48 +3715,6 @@ impl<B: FinalizedBackend> ChainState<B> {
         FinalizedCheckpoint::decode(&raw)
             .map(Some)
             .ok_or_else(|| StateError::Snapshot("corrupt finalized checkpoint metadata".to_owned()))
-    }
-
-    /// Reads the active Wire KV limits (`max_key_size`, `max_value_size`,
-    /// `max_secondary_key_size`, `max_iterators`) from state, defaulting to
-    /// [`crate::kv::KvLimits::wire_defaults`] (`256 B` / `256 KiB` / `256 B` / `1,024`) when unset.
-    pub fn get_wire_kv_limits(&self) -> Result<crate::kv::KvLimits, StateError> {
-        let Some(raw) = self.get_slot(StorageSlot::SnapshotMeta, META_WIRE_KV_LIMITS_KEY)? else {
-            return Ok(crate::kv::KvLimits::wire_defaults());
-        };
-        if raw.len() != 12 {
-            return Err(StateError::InvalidOperation(format!(
-                "corrupt wire_kv_limits metadata: expected 12 bytes, got {}",
-                raw.len()
-            )));
-        }
-        let limits = crate::kv::KvLimits {
-            max_key_size: u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes")),
-            max_value_size: u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes")),
-            max_secondary_key_size: u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes")),
-            max_iterators: crate::kv::KV_DEFAULT_MAX_ITERATORS,
-        };
-        limits.validate().map_err(|e| {
-            StateError::InvalidOperation(format!("invalid wire_kv_limits in state: {e}"))
-        })?;
-        Ok(limits)
-    }
-
-    /// Persists active Wire KV limits into [`StorageSlot::SnapshotMeta`] inside the active
-    /// undo/transaction session after validating all bounds against consensus hard ceilings.
-    pub fn put_wire_kv_limits(&mut self, limits: &crate::kv::KvLimits) -> Result<(), StateError> {
-        limits
-            .validate()
-            .map_err(|e| StateError::InvalidOperation(format!("invalid wire_kv_limits: {e}")))?;
-        let mut raw = Vec::with_capacity(12);
-        raw.extend_from_slice(&limits.max_key_size.to_le_bytes());
-        raw.extend_from_slice(&limits.max_value_size.to_le_bytes());
-        raw.extend_from_slice(&limits.max_secondary_key_size.to_le_bytes());
-        self.put_slot(
-            StorageSlot::SnapshotMeta,
-            META_WIRE_KV_LIMITS_KEY.to_vec(),
-            raw,
-        )
     }
 
     /// Reads the current merged (`live_overlay ∪ backend`) [`FinalizedCheckpoint`].

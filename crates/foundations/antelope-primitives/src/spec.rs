@@ -44,23 +44,18 @@ pub enum SpecError {
         /// Reason the identity configuration is invalid.
         reason: String,
     },
-    /// The profile fixes the FC variant order and protocol registry.
-    #[error("wire_sysio_v1 requires K1,R1,WA,EM,ED,BLS in order and cannot mix Spring extensions")]
-    ConflictingProfile,
-    /// A Spring-only operation was requested for a different protocol.
-    #[error("this operation requires the Spring profile")]
-    SpringRequired,
 }
 
 /// Selects a coherent wire protocol. Never infer it from a network name or a peer.
+///
+/// This build supports only the Spring family. A chain spec naming any other profile fails to
+/// parse, so a node never processes a non-Spring chain under Spring rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolProfile {
-    /// Existing Spring and compatible fork codecs.
+    /// Spring and compatible fork codecs.
     #[default]
     Spring,
-    /// Native Savanna headers, per-action receipts and inline QCs.
-    WireSysioV1,
 }
 
 /// Public network identity metadata (`[network]`).
@@ -77,11 +72,11 @@ pub struct NetworkSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentitySpec {
-    /// Privileged system account name (e.g. `"eosio"`, `"sysio"`).
+    /// Privileged system account name (`"eosio"`).
     pub system_account: Name,
-    /// Privileged account name prefix (e.g. `"eosio."`, `"sysio."`).
+    /// Privileged account name prefix (`"eosio."`).
     pub system_account_prefix: String,
-    /// Default legacy/public key display prefix (e.g. `"EOS"`, `"PUB_"`, `"SYS"`).
+    /// Default legacy/public key display prefix (e.g. `"EOS"`, `"PUB_"`).
     pub default_key_prefix: String,
 }
 
@@ -94,27 +89,27 @@ impl IdentitySpec {
             .map_err(|_| SpecError::InvalidDerivedSystemName { name: candidate })
     }
 
-    /// Derives the active-producers virtual account (`eosio.prods` / `sysio.prods`).
+    /// Derives the active-producers virtual account (`eosio.prods`).
     pub fn prods_account(&self) -> Result<Name, SpecError> {
         self.derived_system_name("prods")
     }
 
-    /// Derives the null system account (`eosio.null` / `sysio.null`).
+    /// Derives the null system account (`eosio.null`).
     pub fn null_account(&self) -> Result<Name, SpecError> {
         self.derived_system_name("null")
     }
 
-    /// Derives the wildcard permission name (`eosio.any` / `sysio.any`).
+    /// Derives the wildcard permission name (`eosio.any`).
     pub fn any_permission(&self) -> Result<Name, SpecError> {
         self.derived_system_name("any")
     }
 
-    /// Derives the inline-code virtual permission name (`eosio.code` / `sysio.code`).
+    /// Derives the inline-code virtual permission name (`eosio.code`).
     pub fn code_permission(&self) -> Result<Name, SpecError> {
         self.derived_system_name("code")
     }
 
-    /// Derives the read-only-actions system account (`eosio.roa` / `sysio.roa`).
+    /// Derives the read-only-actions system account (`eosio.roa`).
     pub fn roa_account(&self) -> Result<Name, SpecError> {
         self.derived_system_name("roa")
     }
@@ -207,15 +202,6 @@ pub struct ChainSpec {
 }
 
 impl ChainSpec {
-    /// Reject non-Spring protocols before opening Spring state or processing input.
-    pub fn require_spring_profile(&self) -> Result<(), SpecError> {
-        if self.extensions.profile.is_spring() {
-            Ok(())
-        } else {
-            Err(SpecError::SpringRequired)
-        }
-    }
-
     /// Parses a [`ChainSpec`] from a TOML string and validates its invariants.
     pub fn from_toml_str(input: &str) -> Result<Self, SpecError> {
         let spec: Self = toml::from_str(input)?;
@@ -266,7 +252,6 @@ impl ChainSpec {
         }
         let (profile_account, profile_prefix) = match self.extensions.profile {
             ProtocolProfile::Spring => ("eosio", "eosio."),
-            ProtocolProfile::WireSysioV1 => ("sysio", "sysio."),
         };
         if self.identity.system_account.to_string() != profile_account
             || self.identity.system_account_prefix != profile_prefix
@@ -287,13 +272,6 @@ impl ChainSpec {
             return Err(SpecError::EmptyField {
                 field: "identity.default_key_prefix",
             });
-        }
-        if self.extensions.profile == ProtocolProfile::WireSysioV1
-            && (self.extensions.key_types != ["K1", "R1", "WA", "EM", "ED", "BLS"]
-                || !self.extensions.custom_features.is_empty()
-                || !self.extensions.custom_intrinsics.is_empty())
-        {
-            return Err(SpecError::ConflictingProfile);
         }
         Ok(())
     }

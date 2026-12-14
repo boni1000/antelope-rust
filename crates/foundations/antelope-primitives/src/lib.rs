@@ -12,9 +12,7 @@ pub mod bls_wire;
 pub mod checksum;
 pub mod codec;
 pub mod name;
-pub mod profile;
 pub mod spec;
-pub mod sysio;
 pub mod time;
 pub mod transaction;
 
@@ -41,7 +39,6 @@ pub use codec::{
     MAX_TRANSACTION_EXTENSIONS, VarInt32, VarUint32, varuint32_encoded_len,
 };
 pub use name::{Name, NameError};
-pub use profile::{DecodedBlock, DecodedHeader};
 pub use spec::{ChainSpec, ForkExtensions, IdentitySpec, NetworkSpec, ProtocolProfile, SpecError};
 pub use time::{BlockSlot, TimeError, TimingSpec};
 pub use transaction::{

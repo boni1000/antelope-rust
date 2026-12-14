@@ -509,9 +509,9 @@ footer .brand{font-size:21px}
 .choices :focus-visible+label{outline:2px solid var(--burnt);outline-offset:2px}
 .examples{display:grid;grid-template-columns:100%;margin-top:30px}
 .examples article{grid-area:1/1;visibility:hidden}
-.chains:has(#c-wax:checked) .wax,.chains:has(#c-alcor:checked) .alcor,.chains:has(#c-fio:checked) .fio,.chains:has(#c-wire:checked) .wire{visibility:visible;--plate:flex}
+.chains:has(#c-wax:checked) .wax,.chains:has(#c-alcor:checked) .alcor,.chains:has(#c-fio:checked) .fio{visibility:visible;--plate:flex}
 .examples .mono{color:var(--burnt);font-size:12px}
-.fio>.mono,.wire>.mono{color:var(--dim)}
+.fio>.mono{color:var(--dim)}
 .examples h3{margin:11px 0 9px}
 .examples .link{margin-top:17px;font-size:15px}
 .deck,.punch{position:absolute;width:45%;right:2%;top:50%;aspect-ratio:1.5;translate:0 -50%;border-radius:6px}

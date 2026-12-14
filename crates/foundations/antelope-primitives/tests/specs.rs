@@ -41,12 +41,6 @@ fn parses_all_public_chain_specs() {
             200u64,
             30u32,
         ),
-        (
-            "wire-testnet.toml",
-            "9ccd94e823fda51363bd4265ad618a909c4985c445078c79f8d030fe9697b71d",
-            500u64,
-            12u32,
-        ),
     ];
 
     for (filename, chain_id, interval_ms, blocks_per_round) in expected {
@@ -55,11 +49,7 @@ fn parses_all_public_chain_specs() {
             .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
         assert_eq!(spec.network.chain_id.to_string(), chain_id, "{filename}");
         assert_eq!(spec.timing.block_interval_ms, interval_ms, "{filename}");
-        assert_eq!(
-            spec.extensions.profile.is_spring(),
-            filename != "wire-testnet.toml",
-            "{filename}"
-        );
+        assert!(spec.extensions.profile.is_spring(), "{filename}");
         assert_eq!(spec.timing.blocks_per_round, blocks_per_round, "{filename}");
 
         // Sanity-check slot round-trip under each chain's timing spec.
@@ -79,17 +69,31 @@ fn parses_all_public_chain_specs() {
 }
 
 #[test]
-fn rejects_misspelled_or_misplaced_profile_instead_of_defaulting_to_spring() {
-    let wire = include_str!("../../../../specs/wire-testnet.toml");
-    let profile = r#"profile = "wire_sysio_v1""#;
-    let without_profile = wire.replace(profile, "");
+fn rejects_unsupported_misspelled_or_misplaced_profile_instead_of_defaulting_to_spring() {
+    let base = include_str!("../../../../specs/vaulta.toml");
+    let spring = base.replace("[extensions]", "[extensions]\nprofile = \"spring\"");
+    assert!(
+        ChainSpec::from_toml_str(&spring)
+            .expect("explicit spring profile")
+            .extensions
+            .profile
+            .is_spring()
+    );
+    for other in ["wire_sysio_v1", "ultra_v1", "Spring", ""] {
+        let named = base.replace(
+            "[extensions]",
+            &format!("[extensions]\nprofile = \"{other}\""),
+        );
+        assert!(ChainSpec::from_toml_str(&named).is_err(), "{other}");
+    }
+    let profile = r#"profile = "spring""#;
     for invalid in [
-        wire.replace("profile =", "profiel ="),
-        wire.replace("[extensions]", "[extension]"),
-        format!("{profile}\n{without_profile}"),
-        without_profile.replace("[network]", &format!("[network]\n{profile}")),
-        without_profile.replace("[timing]", &format!("[timing]\n{profile}")),
-        without_profile.replace("[identity]", &format!("[identity]\n{profile}")),
+        spring.replace("profile =", "profiel ="),
+        spring.replace("[extensions]", "[extension]"),
+        format!("{profile}\n{base}"),
+        base.replace("[network]", &format!("[network]\n{profile}")),
+        base.replace("[timing]", &format!("[timing]\n{profile}")),
+        base.replace("[identity]", &format!("[identity]\n{profile}")),
     ] {
         assert!(ChainSpec::from_toml_str(&invalid).is_err(), "{invalid}");
     }
