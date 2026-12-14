@@ -2,7 +2,7 @@
   "$schema": "host-vectors.schema.json",
   "activation": {
     "kind": "genesis",
-    "note": "available from genesis on chains whose specification lists it (specs/pq-devnet.toml); no protocol feature"
+    "note": "available from genesis on chains whose specification lists it (specs/pq-devnet.toml); no protocol feature; experimental/testnet-only until NIST publishes an official FIPS 206 draft"
   },
   "args": [
     {
@@ -1427,7 +1427,7 @@
   "sources": {
     "fndsa-crate": {
       "kind": "observed",
-      "ref": "deterministic draft FIPS 206 vectors generated with fn-dsa 0.4.0 via antelope-crypto (zero secret material stored); to be confirmed against a second FIPS 206 implementation"
+      "ref": "fn-dsa 0.4.0, pre-draft best guess (deterministic vectors generated via antelope-crypto, zero secret material stored); experimental/testnet-only until NIST publishes an official FIPS 206 draft"
     },
     "host-rule": {
       "kind": "rule",
