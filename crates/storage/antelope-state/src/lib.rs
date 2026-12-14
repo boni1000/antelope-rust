@@ -8,6 +8,7 @@ pub(crate) mod bulk_sort;
 pub mod deep_pipeline;
 pub mod iterators;
 pub mod keys;
+pub mod l1_cache;
 pub mod mdbx_backend;
 pub mod ram;
 pub mod reversible;
@@ -61,6 +62,12 @@ pub use keys::{
     encode_tid_idx_double_key, encode_tid_idx_long_double_key, encode_tid_idx64_key,
     encode_tid_idx128_key, encode_tid_idx256_key, encode_tid_primary_key, encode_tx_expiration_key,
     encode_u64_key,
+};
+pub use l1_cache::{
+    CACHEABLE_SLOTS, CachedFinalizedBackend, DEFAULT_L1_MAX_ENTRY_BYTES, DEFAULT_L1_NEGATIVE_PCT,
+    L1_NUM_SHARDS, L1_WARM_CONTRACTS_CAP, L1CacheConfig, L1CacheStats, L1CacheStatsHandle,
+    MAX_L1_NEGATIVE_PCT, ReaderFinalizedHandle, WarmContractEntry, WriterFinalizedHandle,
+    is_slot_cacheable,
 };
 pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
 pub use ram::{

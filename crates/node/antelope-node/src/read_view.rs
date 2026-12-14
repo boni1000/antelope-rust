@@ -1532,4 +1532,72 @@ mod tests {
         assert!(res.rows.is_empty());
         assert_eq!(res.more, Name::from_raw(1).to_string());
     }
+
+    #[test]
+    fn read_view_over_l1_reader_handle_preserves_mvcc_isolation_and_caches_hits() {
+        use antelope_state::{CachedFinalizedBackend, L1CacheConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw_mdbx = MdbxBackend::open_or_create(
+            dir.path().join("state-mdbx"),
+            antelope_state::DurabilityMode::Durable,
+        )
+        .expect("open mdbx");
+        let cache =
+            CachedFinalizedBackend::new(raw_mdbx, L1CacheConfig::with_capacity_bytes(512 * 1024));
+        let stats_handle = cache.stats_handle();
+        let (writer, reader) = cache.into_split_handles();
+        commit(&writer, 10, b"block10");
+
+        let reader_arc: Arc<dyn FinalizedBackend> = Arc::new(reader);
+        let rv = Arc::new(view(reader_arc, 4));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Warm L1 across two read_view scopes at block 10.
+        for _ in 0..2 {
+            let (wm_num, val) = rv
+                .with_view(far(), &cancel, |scope| {
+                    Ok((scope.watermark.lib_block_num, row(scope.state)))
+                })
+                .expect("read block 10");
+            assert_eq!(wm_num, 10);
+            assert_eq!(val, b"block10");
+        }
+        assert!(stats_handle.stats().hits_total >= 1);
+
+        // Pin one reader inside `with_view` at block 10 while writer commits block 11.
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+        let (advance_tx, advance_rx) = std::sync::mpsc::channel();
+        let rv_bg = Arc::clone(&rv);
+        let cancel_bg = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            rv_bg
+                .with_view(far(), &cancel_bg, |scope| {
+                    assert_eq!(scope.watermark.lib_block_num, 10);
+                    assert_eq!(row(scope.state), b"block10");
+                    pinned_tx.send(()).unwrap();
+                    advance_rx.recv().unwrap();
+                    // Writer already committed block 11 into MDBX + L1: this pinned scope must
+                    // STILL observe block 10 via MVCC bypass!
+                    assert_eq!(row(scope.state), b"block10");
+                    Ok(())
+                })
+                .expect("pinned read view")
+        });
+
+        pinned_rx.recv().unwrap();
+        commit(&writer, 11, b"block11");
+        advance_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        // New read_view scope observes block 11 cleanly.
+        let (wm_num, val) = rv
+            .with_view(far(), &cancel, |scope| {
+                Ok((scope.watermark.lib_block_num, row(scope.state)))
+            })
+            .expect("read block 11");
+        assert_eq!(wm_num, 11);
+        assert_eq!(val, b"block11");
+        assert!(stats_handle.stats().bypass_mvcc_stale >= 1);
+    }
 }
