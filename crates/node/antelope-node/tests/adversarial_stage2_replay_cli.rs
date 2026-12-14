@@ -134,6 +134,7 @@ fn replay_cli_offline_golden_fixture_export_compare_json_report_and_1_byte_flip_
     let mem_export = ws.path("post_130_mem.bin");
     let mem_deltas = ws.path("deltas_129_130.ndjson");
     let mem_report_path = ws.path("report_mem.json");
+    let replay_tmp = ws.path("replay_tmp");
 
     // -------------------------------------------------------------------------
     // 1. Run `antelope-node replay` on `mem` backend with JSON golden blocks,
@@ -150,6 +151,8 @@ fn replay_cli_offline_golden_fixture_export_compare_json_report_and_1_byte_flip_
             blocks_json_path.to_str().unwrap(),
             "--backend",
             "mem",
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--export-snapshot",
             mem_export.to_str().unwrap(),
             "--deltas-out",
@@ -292,6 +295,8 @@ fn replay_cli_offline_golden_fixture_export_compare_json_report_and_1_byte_flip_
             bin_blocks_path.to_str().unwrap(),
             "--backend",
             "mem",
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--compare-snapshot",
             tampered_snap_path.to_str().unwrap(),
             "--json-report",
@@ -373,6 +378,8 @@ fn replay_cli_offline_golden_fixture_export_compare_json_report_and_1_byte_flip_
             bin_blocks_path.to_str().unwrap(),
             "--backend",
             "mem",
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--verify-ship-deltas",
             tampered_deltas_path.to_str().unwrap(),
             "--json-report",
@@ -454,6 +461,7 @@ fn replay_cli_rejects_insecure_http_bad_sha256_wrong_chain_id_and_enforces_max_b
 
     // 4. `--max-blocks 1` stops cleanly at block #458,494,129, AND comparing height #458,494,129
     //    against the full #458,494,130 snapshot MUST exit non-zero!
+    let replay_tmp = ws.path("replay_tmp");
     let snap_130 = ws.path("snap_130.bin");
     let out_full = Command::new(node_bin())
         .args([
@@ -464,6 +472,8 @@ fn replay_cli_rejects_insecure_http_bad_sha256_wrong_chain_id_and_enforces_max_b
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_json_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--export-snapshot",
             snap_130.to_str().unwrap(),
         ])
@@ -481,6 +491,8 @@ fn replay_cli_rejects_insecure_http_bad_sha256_wrong_chain_id_and_enforces_max_b
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_json_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--max-blocks",
             "1",
             "--json-report",
@@ -502,6 +514,8 @@ fn replay_cli_rejects_insecure_http_bad_sha256_wrong_chain_id_and_enforces_max_b
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_json_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--max-blocks",
             "1",
             "--compare-snapshot",

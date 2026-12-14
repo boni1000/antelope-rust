@@ -14,7 +14,6 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{ChainController, ExecutionTier, SavannaChainController};
@@ -30,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
-use crate::reversible_wal::open_scratch_reversible_wal;
+use crate::reversible_wal::{open_scratch_reversible_wal, open_scratch_reversible_wal_in};
 use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
 
 /// Magic header for compact binary offline block-log files (`[ABLG\x01]` followed by
@@ -43,8 +42,12 @@ const MAX_OFFLINE_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 /// Hard upper bound on buffered out-of-order blocks during P2P sync.
 const MAX_P2P_PENDING_BLOCKS: usize = 2_048;
 
-/// Monotonic counter ensuring unique temporary file names across concurrent tests.
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Dedicated subdirectory under an explicit operator directory for temporary replay staging files.
+const REPLAY_TMP_DIR_NAME: &str = ".replay-tmp";
+/// Prefix for temporary downloaded snapshot files inside `.replay-tmp`.
+const REPLAY_SNAP_DOWNLOAD_PREFIX: &str = "antelope-replay-snap-";
+/// Prefix for temporary exported comparison snapshots inside `.replay-tmp`.
+const REPLAY_COMPARE_EXPORT_PREFIX: &str = "antelope-replay-compare-";
 
 /// Finalized storage backend selection for `antelope-node replay`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -116,6 +119,10 @@ pub struct ReplayConfig {
     pub redb_path: Option<PathBuf>,
     /// Persistent `libmdbx` directory path (required when `backend == ReplayBackendKind::Mdbx`).
     pub mdbx_path: Option<PathBuf>,
+    /// Explicit operator-mapped directory for temporary replay staging files (HTTP snapshot
+    /// downloads, temporary `--compare-snapshot` exports, bulk-sort spill, and `--backend mem`
+    /// reversible WAL). Never falls back to the OS temp directory.
+    pub temp_dir: Option<PathBuf>,
     /// Optional RAM budget in MiB for sorting snapshot sections during import (default: `2048` on
     /// 64-bit, `256` on 32-bit; validated `>= 16`).
     pub snapshot_sort_memory_mb: Option<u64>,
@@ -281,23 +288,88 @@ pub struct ReplayReport {
 }
 
 /// RAII cleanup guard removing temporary files on normal return or error.
-struct TempFileGuard(PathBuf);
+struct TempFileGuard(tempfile::TempPath);
 
 impl TempFileGuard {
-    fn unique_path(prefix: &str, suffix: &str) -> PathBuf {
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("{prefix}_{}_{seq}{suffix}", std::process::id()))
-    }
-
     fn path(&self) -> &Path {
-        &self.0
+        self.0.as_ref()
     }
 }
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+fn parent_dir_or_dot(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Resolves the dedicated `.replay-tmp` staging directory from explicit operator paths:
+/// `--temp-dir` > `--mdbx-path` > `--redb-path` parent > (optional) `--compare-snapshot` parent.
+/// Returns `None` if no explicit directory is configured (never falls back to OS `/tmp`).
+fn resolve_replay_staging_dir(cfg: &ReplayConfig, allow_compare_parent: bool) -> Option<PathBuf> {
+    if let Some(dir) = &cfg.temp_dir {
+        return Some(dir.join(REPLAY_TMP_DIR_NAME));
     }
+    if let Some(dir) = &cfg.mdbx_path {
+        return Some(dir.join(REPLAY_TMP_DIR_NAME));
+    }
+    if let Some(redb) = &cfg.redb_path {
+        return Some(parent_dir_or_dot(redb).join(REPLAY_TMP_DIR_NAME));
+    }
+    if allow_compare_parent && let Some(compare) = &cfg.compare_snapshot {
+        return Some(parent_dir_or_dot(compare).join(REPLAY_TMP_DIR_NAME));
+    }
+    None
+}
+
+/// Sweeps stale regular non-symlink staging files matching `prefix` inside our dedicated
+/// `.replay-tmp` subdirectory (never sweeps a shared parent or OS temp dir).
+fn sweep_stale_replay_staging_files(staging_dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Ensures `staging_dir` exists, sweeps stale files matching `prefix`, and creates a fresh
+/// exclusive (`O_EXCL`, unpredictable 12-byte random suffix) temporary file inside `staging_dir`.
+fn create_replay_staging_file(
+    staging_dir: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> Result<tempfile::NamedTempFile> {
+    fs::create_dir_all(staging_dir).with_context(|| {
+        format!(
+            "failed creating replay staging directory {}",
+            staging_dir.display()
+        )
+    })?;
+    sweep_stale_replay_staging_files(staging_dir, prefix);
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(suffix)
+        .rand_bytes(12)
+        .tempfile_in(staging_dir)
+        .with_context(|| {
+            format!(
+                "failed creating exclusive replay staging file inside {}",
+                staging_dir.display()
+            )
+        })
 }
 
 /// Writes raw `fc::raw`-encoded `SignedBlock` payloads into the compact binary offline
@@ -701,6 +773,12 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
         );
     }
 
+    let staging_dir = resolve_replay_staging_dir(cfg, false).ok_or_else(|| {
+        anyhow!(
+            "downloading remote snapshot requires an explicit staging directory (pass --temp-dir / --snapshot-temp-dir, --mdbx-path, or --redb-path)"
+        )
+    })?;
+
     let allow_insecure = cfg.allow_insecure_http;
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
@@ -736,21 +814,20 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
     } else {
         ".bin"
     };
-    let guard = TempFileGuard(TempFileGuard::unique_path("antelope_replay_snap", suffix));
-    let out_file = File::create(guard.path())
-        .with_context(|| format!("create temporary snapshot file {}", guard.path().display()))?;
-    let mut writer = BufWriter::new(out_file);
+    let mut tmp = create_replay_staging_file(&staging_dir, REPLAY_SNAP_DOWNLOAD_PREFIX, suffix)?;
     let mut hasher = Sha256::new();
-
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .with_context(|| format!("reading snapshot stream from {url}"))?
     {
-        hasher.update(&chunk);
-        writer.write_all(&chunk)?;
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .with_context(|| format!("reading snapshot stream from {url}"))?
+        {
+            hasher.update(&chunk);
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
     }
-    writer.flush()?;
 
     if let Some(expected) = cfg.snapshot_sha256 {
         let digest: [u8; 32] = hasher.finalize().into();
@@ -760,6 +837,7 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
         }
     }
 
+    let guard = TempFileGuard(tmp.into_temp_path());
     Ok((guard.path().to_path_buf(), Some(guard)))
 }
 
@@ -796,8 +874,12 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
     match cfg.backend {
         ReplayBackendKind::Mem => {
             // PRR-052: long replays must survive historical finality stalls, so reversible
-            // blocks spill to a private WAL instead of hitting the in-memory cap.
-            let (limits, _wal_guard) = open_scratch_reversible_wal(None)?;
+            // blocks spill to a private WAL under an explicit operator directory instead of
+            // falling back to OS `/tmp` or hitting the in-memory cap.
+            let (limits, _wal_guard) = match cfg.temp_dir.as_deref() {
+                Some(dir) => open_scratch_reversible_wal_in(&dir.join(".reversible-wal"))?,
+                None => open_scratch_reversible_wal(None)?,
+            };
             let state = ChainState::new_in_memory(limits);
             run_replay_with_state(&cfg, &snapshot_path, state).await
         }
@@ -854,7 +936,11 @@ fn replay_snapshot_load_options(
             .ok_or_else(|| anyhow!("--snapshot-sort-memory-mb ({sort_mb}) overflows u64"))?,
     )
     .map_err(|_| anyhow!("--snapshot-sort-memory-mb ({sort_mb}) exceeds platform memory"))?;
-    let temp_dir = state_dir.map(|d| d.join(".snapshot-sort-tmp"));
+    let temp_dir = cfg
+        .temp_dir
+        .as_deref()
+        .map(|d| d.join(".snapshot-sort-tmp"))
+        .or_else(|| state_dir.map(|d| d.join(".snapshot-sort-tmp")));
     Ok(antelope_state::SnapshotLoadOptions {
         sort_memory_bytes,
         temp_dir,
@@ -1073,25 +1159,31 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         exported_snapshot_sha256 = Some(exp.uncompressed_sha256.to_string());
         Some(out_path.clone())
     } else if cfg.compare_snapshot.is_some() {
-        let guard = TempFileGuard(TempFileGuard::unique_path(
-            "antelope_replay_compare",
-            ".bin",
-        ));
+        let staging_dir = resolve_replay_staging_dir(cfg, true).ok_or_else(|| {
+            anyhow!(
+                "--compare-snapshot temporary export requires an explicit staging directory (pass --temp-dir / --snapshot-temp-dir, --mdbx-path, or --redb-path)"
+            )
+        })?;
+        let mut tmp =
+            create_replay_staging_file(&staging_dir, REPLAY_COMPARE_EXPORT_PREFIX, ".bin")?;
         let bs_bytes = ctrl
             .encode_v8_block_state_bytes()
             .context("failed encoding post-replay v8 block_state")?;
         ctrl.state_mut()
             .set_block_state_raw(bs_bytes)
             .context("failed persisting post-replay v8 block_state")?;
-        let _exp = ctrl
-            .state()
-            .export_to_v8_snapshot_file(guard.path())
-            .with_context(|| {
-                format!(
-                    "failed exporting temporary v8 snapshot to {}",
-                    guard.path().display()
-                )
-            })?;
+        let tmp_display = tmp.path().display().to_string();
+        {
+            let mut writer = BufWriter::new(tmp.as_file_mut());
+            let _exp = ctrl
+                .state()
+                .export_to_v8_snapshot_writer(&mut writer)
+                .with_context(|| {
+                    format!("failed exporting temporary v8 snapshot to {tmp_display}")
+                })?;
+            writer.flush()?;
+        }
+        let guard = TempFileGuard(tmp.into_temp_path());
         let p = guard.path().to_path_buf();
         tmp_export_guard = Some(guard);
         Some(p)
@@ -1663,44 +1755,46 @@ mod tests {
 
     #[test]
     fn binary_blocks_file_roundtrip_and_bounds() {
-        let guard = TempFileGuard(TempFileGuard::unique_path("antelope_test_blks", ".bin"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("antelope_test_blks.bin");
         let sample = vec![vec![0xDE, 0xAD, 0xBE, 0xEF], vec![1, 2, 3, 4, 5]];
-        write_binary_blocks_file(guard.path(), &sample).expect("write binary blocks");
-        let loaded = read_blocks_file(guard.path()).expect("read binary blocks");
+        write_binary_blocks_file(&path, &sample).expect("write binary blocks");
+        let loaded = read_blocks_file(&path).expect("read binary blocks");
         assert_eq!(loaded, sample);
     }
 
     #[test]
     fn reads_golden_json_array_and_jsonl_block_formats() {
+        let dir = tempfile::tempdir().unwrap();
         // 1. JSON array
-        let g1 = TempFileGuard(TempFileGuard::unique_path("antelope_test_arr", ".json"));
-        fs::write(g1.path(), r#"["aabbcc", "0102"]"#).unwrap();
+        let p1 = dir.path().join("antelope_test_arr.json");
+        fs::write(&p1, r#"["aabbcc", "0102"]"#).unwrap();
         assert_eq!(
-            read_blocks_file(g1.path()).unwrap(),
+            read_blocks_file(&p1).unwrap(),
             vec![vec![0xaa, 0xbb, 0xcc], vec![0x01, 0x02]]
         );
 
         // 2. Golden numbered keys sorted numerically
-        let g2 = TempFileGuard(TempFileGuard::unique_path("antelope_test_gold", ".json"));
+        let p2 = dir.path().join("antelope_test_gold.json");
         fs::write(
-            g2.path(),
+            &p2,
             r#"{"block_10_hex":"0a0b","block_2_hex":"0203","chain":"test"}"#,
         )
         .unwrap();
         assert_eq!(
-            read_blocks_file(g2.path()).unwrap(),
+            read_blocks_file(&p2).unwrap(),
             vec![vec![0x02, 0x03], vec![0x0a, 0x0b]]
         );
 
         // 3. JSONL
-        let g3 = TempFileGuard(TempFileGuard::unique_path("antelope_test_jsonl", ".jsonl"));
+        let p3 = dir.path().join("antelope_test_jsonl.jsonl");
         fs::write(
-            g3.path(),
+            &p3,
             "{\"block_num\":1,\"signed_block_hex\":\"ff00\"}\n{\"block_num\":2,\"signed_block_hex\":\"ee11\"}\n",
         )
         .unwrap();
         assert_eq!(
-            read_blocks_file(g3.path()).unwrap(),
+            read_blocks_file(&p3).unwrap(),
             vec![vec![0xff, 0x00], vec![0xee, 0x11]]
         );
     }
@@ -1777,5 +1871,154 @@ mod tests {
             compute_tx_us_avg(metrics.tx_exec_us_total, metrics.txs_applied),
             400.0
         );
+    }
+
+    fn minimal_replay_cfg(snapshot: String) -> ReplayConfig {
+        let spec_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs/telos-testnet.toml");
+        let spec = ChainSpec::from_toml_file(&spec_path).expect("load telos-testnet spec");
+        ReplayConfig {
+            chain_id: spec.network.chain_id,
+            spec,
+            allow_chain_id_override: false,
+            snapshot,
+            snapshot_sha256: None,
+            allow_insecure_http: true,
+            backend: ReplayBackendKind::Mem,
+            redb_path: None,
+            mdbx_path: None,
+            temp_dir: None,
+            snapshot_sort_memory_mb: None,
+            engine: ExecutionTier::Wasmi,
+            source: None,
+            max_blocks: Some(0),
+            end_block: None,
+            export_snapshot: None,
+            compare_snapshot: None,
+            strict_code_meta: false,
+            deltas_out: None,
+            verify_ship_deltas: None,
+            json_report: None,
+            timeout: Duration::from_secs(5),
+            max_frame_bytes: 1024 * 1024,
+            sync_batch_size: DEFAULT_SYNC_BATCH_SIZE,
+            max_rpc_response_bytes: None,
+            contracts_console: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_snapshot_download_and_compare_staging_never_use_os_tmp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let os_tmp = std::env::temp_dir();
+        let os_replay_entries = || -> BTreeSet<String> {
+            fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| {
+                    n.starts_with(REPLAY_SNAP_DOWNLOAD_PREFIX)
+                        || n.starts_with(REPLAY_COMPARE_EXPORT_PREFIX)
+                        || n.starts_with("antelope_replay_")
+                })
+                .collect()
+        };
+        let before = os_replay_entries();
+
+        let payload = b"synthetic-replay-snapshot-bytes".to_vec();
+        let expected_sha = Checksum256::from_bytes(Sha256::digest(&payload).into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = serve_payload.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/snap.bin.gz");
+
+        // 1. Missing staging directory fails closed and never writes under OS temp_dir.
+        let mut cfg_missing = minimal_replay_cfg(url.clone());
+        cfg_missing.snapshot_sha256 = Some(expected_sha);
+        let err = resolve_snapshot_path(&cfg_missing)
+            .await
+            .err()
+            .expect("missing staging dir must fail closed");
+        assert!(
+            err.to_string()
+                .contains("requires an explicit staging directory"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(os_replay_entries(), before);
+
+        // 2. Explicit --temp-dir stages inside <temp_dir>/.replay-tmp, sweeps stale files,
+        //    preserves unrelated files, uses unpredictable O_EXCL filenames, and cleans up.
+        let root = tempfile::tempdir().unwrap();
+        let staging_dir = root.path().join(REPLAY_TMP_DIR_NAME);
+        fs::create_dir_all(&staging_dir).unwrap();
+        let stale_dl = staging_dir.join(format!("{REPLAY_SNAP_DOWNLOAD_PREFIX}stale.bin.gz"));
+        let stale_cmp = staging_dir.join(format!("{REPLAY_COMPARE_EXPORT_PREFIX}stale.bin"));
+        let unrelated = staging_dir.join("keep-note.txt");
+        fs::write(&stale_dl, b"stale").unwrap();
+        fs::write(&stale_cmp, b"stale-cmp").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let mut cfg_ok = minimal_replay_cfg(url);
+        cfg_ok.snapshot_sha256 = Some(expected_sha);
+        cfg_ok.temp_dir = Some(root.path().to_path_buf());
+        let (dl_path, dl_guard) = resolve_snapshot_path(&cfg_ok)
+            .await
+            .expect("download into explicit temp_dir must succeed");
+        assert!(!stale_dl.exists(), "stale replay download must be swept");
+        assert!(unrelated.exists(), "unrelated file must be preserved");
+        assert_eq!(dl_path.parent(), Some(staging_dir.as_path()));
+        let dl_name = dl_path.file_name().unwrap().to_str().unwrap();
+        assert!(dl_name.starts_with(REPLAY_SNAP_DOWNLOAD_PREFIX));
+        assert!(dl_name.ends_with(".bin.gz"));
+        assert!(dl_name.len() >= REPLAY_SNAP_DOWNLOAD_PREFIX.len() + 12 + ".bin.gz".len());
+        assert_eq!(fs::read(&dl_path).unwrap(), payload);
+        drop(dl_guard);
+        assert!(
+            !dl_path.exists(),
+            "downloaded snapshot must be removed on drop"
+        );
+
+        // 3. Compare-snapshot temporary export staging falls back to compare_snapshot parent
+        //    when no temp_dir/state_dir is set, sweeps stale compare files, and uses O_EXCL.
+        let mut cfg_cmp = minimal_replay_cfg("local.bin".to_owned());
+        cfg_cmp.compare_snapshot = Some(root.path().join("expected.bin"));
+        let cmp_dir = resolve_replay_staging_dir(&cfg_cmp, true).expect("compare staging dir");
+        assert_eq!(cmp_dir, staging_dir);
+        let cmp_tmp =
+            create_replay_staging_file(&cmp_dir, REPLAY_COMPARE_EXPORT_PREFIX, ".bin").unwrap();
+        assert!(!stale_cmp.exists(), "stale compare export must be swept");
+        assert!(unrelated.exists());
+        let cmp_path = cmp_tmp.path().to_path_buf();
+        let cmp_name = cmp_path.file_name().unwrap().to_str().unwrap();
+        assert!(cmp_name.starts_with(REPLAY_COMPARE_EXPORT_PREFIX));
+        assert!(cmp_name.ends_with(".bin"));
+        assert!(cmp_name.len() >= REPLAY_COMPARE_EXPORT_PREFIX.len() + 12 + ".bin".len());
+        let guard = TempFileGuard(cmp_tmp.into_temp_path());
+        drop(guard);
+        assert!(!cmp_path.exists());
+        assert_eq!(os_replay_entries(), before);
+
+        server.abort();
     }
 }

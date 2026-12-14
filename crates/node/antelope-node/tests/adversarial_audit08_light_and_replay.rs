@@ -361,6 +361,7 @@ fn audit08_replay_cli_strict_code_meta_flag_and_json_report_transparency() {
 
     let exported_snap = ws.path("exported_130.bin");
     let report_default_path = ws.path("report_default.json");
+    let replay_tmp = ws.path("replay_tmp");
 
     // 1. Default invocation (NO `--strict-code-meta`): MUST report `"strict_code_meta": false`.
     let out_default = Command::new(node_bin())
@@ -372,6 +373,8 @@ fn audit08_replay_cli_strict_code_meta_flag_and_json_report_transparency() {
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--export-snapshot",
             exported_snap.to_str().unwrap(),
             "--json-report",
@@ -403,6 +406,8 @@ fn audit08_replay_cli_strict_code_meta_flag_and_json_report_transparency() {
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--compare-snapshot",
             exported_snap.to_str().unwrap(),
             "--strict-code-meta",
@@ -459,6 +464,8 @@ fn audit08_replay_cli_strict_code_meta_flag_and_json_report_transparency() {
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--compare-snapshot",
             meta_tampered_snap.to_str().unwrap(),
             "--json-report",
@@ -486,6 +493,8 @@ fn audit08_replay_cli_strict_code_meta_flag_and_json_report_transparency() {
             snap_path.to_str().unwrap(),
             "--blocks-file",
             blocks_path.to_str().unwrap(),
+            "--temp-dir",
+            replay_tmp.to_str().unwrap(),
             "--compare-snapshot",
             meta_tampered_snap.to_str().unwrap(),
             "--strict-code-meta",

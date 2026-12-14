@@ -991,6 +991,7 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
         backend: ReplayBackendKind::Mem,
         redb_path: None,
         mdbx_path: None,
+        temp_dir: Some(tmp.path().to_path_buf()),
         engine: ExecutionTier::Wasmi,
         p2p_peer: p2p_addr.to_string(),
         reference_rpc: http_base.clone(),

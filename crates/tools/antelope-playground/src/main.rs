@@ -103,6 +103,9 @@ enum Commands {
             value_parser = clap::value_parser!(u64).range(1..=30_000)
         )]
         max_transaction_time_ms: u64,
+        /// Optional explicit directory for transient contract compiler scratch files.
+        #[arg(long, value_name = "DIR", env = "ANTELOPE_PLAYGROUND_WORK_DIR")]
+        work_dir: Option<PathBuf>,
         #[command(flatten)]
         access: HttpAccessArgs,
     },
@@ -128,6 +131,9 @@ enum Commands {
             value_parser = clap::value_parser!(u64).range(1..=30_000)
         )]
         max_transaction_time_ms: u64,
+        /// Optional explicit directory for transient contract compiler scratch files.
+        #[arg(long, value_name = "DIR", env = "ANTELOPE_PLAYGROUND_WORK_DIR")]
+        work_dir: Option<PathBuf>,
         #[command(flatten)]
         access: HttpAccessArgs,
     },
@@ -145,6 +151,9 @@ enum Commands {
         /// Optional output path to write the validated `.wasm` binary bytes.
         #[arg(long, value_name = "PATH")]
         out_wasm: Option<PathBuf>,
+        /// Optional explicit directory for transient contract compiler scratch files.
+        #[arg(long, value_name = "DIR", env = "ANTELOPE_PLAYGROUND_WORK_DIR")]
+        work_dir: Option<PathBuf>,
         /// Emit machine-readable JSON compilation output instead of human text.
         #[arg(long)]
         json: bool,
@@ -156,6 +165,9 @@ enum Commands {
         /// WASM execution tier (`winch`, `wasmi`, or `lockstep`).
         #[arg(long, default_value = "winch")]
         engine: String,
+        /// Optional explicit directory for transient contract compiler scratch files.
+        #[arg(long, value_name = "DIR", env = "ANTELOPE_PLAYGROUND_WORK_DIR")]
+        work_dir: Option<PathBuf>,
         /// Emit machine-readable JSON report instead of human narrative.
         #[arg(long)]
         json: bool,
@@ -183,29 +195,36 @@ async fn run_cli(cli: Cli) -> Result<()> {
             engine,
             block_interval_ms,
             max_transaction_time_ms,
+            work_dir,
             access,
         } => {
             let config = sandbox_config(&engine, block_interval_ms, max_transaction_time_ms)?;
-            cmd_serve(listen, config, &access).await
+            cmd_serve(listen, config, work_dir, &access).await
         }
         Commands::Mcp {
             engine,
             ui_listen,
             block_interval_ms,
             max_transaction_time_ms,
+            work_dir,
             access,
         } => {
             let config = sandbox_config(&engine, block_interval_ms, max_transaction_time_ms)?;
-            cmd_mcp(config, ui_listen, &access).await
+            cmd_mcp(config, ui_listen, work_dir, &access).await
         }
         Commands::Compile {
             frontend,
             input,
             abi,
             out_wasm,
+            work_dir,
             json,
-        } => cmd_compile(&frontend, input, abi, out_wasm, json),
-        Commands::Demo { engine, json } => cmd_demo(&engine, json).await,
+        } => cmd_compile(&frontend, input, abi, out_wasm, work_dir, json),
+        Commands::Demo {
+            engine,
+            work_dir,
+            json,
+        } => cmd_demo(&engine, work_dir, json).await,
     }
 }
 
@@ -226,9 +245,10 @@ fn sandbox_config(
 async fn cmd_serve(
     listen: SocketAddr,
     config: SandboxConfig,
+    work_dir: Option<PathBuf>,
     access: &HttpAccessArgs,
 ) -> Result<()> {
-    let hub = PlaygroundHub::new(config)?;
+    let hub = PlaygroundHub::with_work_dir(config, work_dir)?;
     let status = hub.status().await?;
     let handle = PlaygroundServer::bind(access.server_config(listen), hub).await?;
     let bound = handle.local_addr();
@@ -261,9 +281,10 @@ async fn cmd_serve(
 async fn cmd_mcp(
     config: SandboxConfig,
     ui_listen: Option<SocketAddr>,
+    work_dir: Option<PathBuf>,
     access: &HttpAccessArgs,
 ) -> Result<()> {
-    let hub = PlaygroundHub::new(config)?;
+    let hub = PlaygroundHub::with_work_dir(config, work_dir)?;
 
     let ui_handle = if let Some(addr) = ui_listen {
         let h = PlaygroundServer::bind(access.server_config(addr), hub.clone()).await?;
@@ -294,6 +315,7 @@ fn cmd_compile(
     input: PathBuf,
     abi: Option<PathBuf>,
     out_wasm: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
     json_output: bool,
 ) -> Result<()> {
     let frontend = parse_frontend(frontend_raw)?;
@@ -324,7 +346,10 @@ fn cmd_compile(
         .unwrap_or("contract")
         .to_owned();
 
-    let compiler = ContractCompiler::new();
+    let mut compiler = ContractCompiler::new();
+    if let Some(dir) = work_dir {
+        compiler = compiler.with_work_dir(dir);
+    }
     let req = CompileRequest {
         name: contract_name,
         frontend,
@@ -401,12 +426,15 @@ fn cmd_compile(
     }
 }
 
-async fn cmd_demo(engine: &str, json_output: bool) -> Result<()> {
+async fn cmd_demo(engine: &str, work_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
     let tier = parse_execution_tier(engine)?;
-    let hub = PlaygroundHub::new(SandboxConfig {
-        execution_tier: tier,
-        ..SandboxConfig::default()
-    })?;
+    let hub = PlaygroundHub::with_work_dir(
+        SandboxConfig {
+            execution_tier: tier,
+            ..SandboxConfig::default()
+        },
+        work_dir,
+    )?;
 
     let report = hub.run_vault_audit_demo("cli").await?;
 

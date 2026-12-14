@@ -33,6 +33,7 @@ rs_abieos = { git = "https://github.com/eosrio/rs-abieos", rev = "6c055321e55095
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 tracing.workspace = true
@@ -40,7 +41,6 @@ wat.workspace = true
 
 [dev-dependencies]
 antelope-mpc = { path = "../antelope-mpc" }
-tempfile = "3"
 
 [lints]
 workspace = true

@@ -312,6 +312,17 @@ fn random_temp_suffix_hex() -> String {
     hex
 }
 
+/// Returns `temp_base` or fails closed with an actionable error when external sorting needs to
+/// spill to disk without an explicit operator-configured directory (never falls back to OS `/tmp`).
+fn require_temp_base(temp_base: Option<&Path>) -> Result<&Path, StateError> {
+    temp_base.ok_or_else(|| {
+        StateError::Snapshot(
+            "snapshot bulk import requires an explicit temp_dir (configure [node].snapshot_temp_dir or pass temp_dir)"
+                .to_owned(),
+        )
+    })
+}
+
 /// Sweeps stale `antelope-snap-sort-*` subdirectories left behind by a prior `SIGKILL`/power loss
 /// inside a dedicated node-owned `snapshot_temp_dir` (e.g. `<state_dir>/.snapshot-sort-tmp`).
 ///
@@ -748,7 +759,7 @@ pub(crate) struct SlotSorter {
     run_dir: Option<TempRunDir>,
     runs: Vec<SpilledRun>,
     run_budget: usize,
-    temp_base: PathBuf,
+    temp_base: Option<PathBuf>,
     next_run_id: usize,
     next_seq: u64,
     rows_pushed: u64,
@@ -761,8 +772,8 @@ pub(crate) struct SlotSorter {
 
 impl SlotSorter {
     /// Creates a new sorter with total RAM budget `sort_memory_bytes` (split in half for
-    /// double-buffered asynchronous spilling) and spill directory parent `temp_base`.
-    pub(crate) fn new(sort_memory_bytes: usize, temp_base: PathBuf) -> Self {
+    /// double-buffered asynchronous spilling) and optional spill directory parent `temp_base`.
+    pub(crate) fn new(sort_memory_bytes: usize, temp_base: Option<PathBuf>) -> Self {
         let run_budget = (sort_memory_bytes / 2).max(MIN_RUN_BUDGET_BYTES);
         Self {
             active: SortArena::new(),
@@ -822,7 +833,8 @@ impl SlotSorter {
 
     fn ensure_run_dir(&mut self) -> Result<&TempRunDir, StateError> {
         if self.run_dir.is_none() {
-            self.run_dir = Some(TempRunDir::create_in(&self.temp_base)?);
+            let base = require_temp_base(self.temp_base.as_deref())?;
+            self.run_dir = Some(TempRunDir::create_in(base)?);
         }
         Ok(self.run_dir.as_ref().expect("run_dir initialized"))
     }
@@ -1441,7 +1453,7 @@ pub(crate) struct KvRadixBucketer {
     tid_ranks: Arc<Vec<u32>>,
     num_ranks: u32,
     sort_memory_bytes: usize,
-    temp_base: PathBuf,
+    temp_base: Option<PathBuf>,
     run_dir: Option<TempRunDir>,
     rows_pushed: u64,
     // In-RAM staging (used until total exceeds `sort_memory_bytes`) OR per-subchunk staging when bucketed.
@@ -1464,7 +1476,7 @@ impl KvRadixBucketer {
         tid_ranks: Arc<Vec<u32>>,
         num_ranks: u32,
         sort_memory_bytes: usize,
-        temp_base: PathBuf,
+        temp_base: Option<PathBuf>,
     ) -> Self {
         Self {
             tid_ranks,
@@ -1593,7 +1605,8 @@ impl KvRadixBucketer {
     fn transition_to_buckets(&mut self) -> Result<(), StateError> {
         let num_buckets = choose_radix_bucket_count(self.sort_memory_bytes);
         if self.run_dir.is_none() {
-            self.run_dir = Some(TempRunDir::create_in(&self.temp_base)?);
+            let base = require_temp_base(self.temp_base.as_deref())?;
+            self.run_dir = Some(TempRunDir::create_in(base)?);
         }
         let mut files = KvBucketFiles {
             writers: (0..num_buckets).map(|_| None).collect(),
@@ -1690,7 +1703,7 @@ impl KvRadixBucketer {
                 prepared,
                 table_id_map,
                 self.sort_memory_bytes,
-                &self.temp_base,
+                self.temp_base.as_deref(),
                 bulk,
                 &mut merged,
                 &mut deduped,
@@ -1748,7 +1761,7 @@ impl KvRadixBucketer {
                         prepared,
                         table_id_map,
                         self.sort_memory_bytes,
-                        &self.temp_base,
+                        self.temp_base.as_deref(),
                         bulk,
                         &mut merged,
                         &mut deduped,
@@ -1958,7 +1971,7 @@ fn emit_prepared_kv_bucket<F>(
     prepared: PreparedKvBucket,
     table_id_map: &[(u64, u64, u64)],
     sort_memory_bytes: usize,
-    temp_base: &Path,
+    temp_base: Option<&Path>,
     bulk: &mut dyn BulkLoadWriter,
     merged: &mut u64,
     deduped: &mut u64,
@@ -2046,7 +2059,8 @@ where
         PreparedKvBucket::Skewed { path } => {
             // Extreme skew fallback: stream bucket file through bounded-RAM external `SlotSorter`
             // so peak RAM stays strictly <= `sort_memory_bytes` even if 1 single `tid` owns 100%!
-            let mut sorter = SlotSorter::new(sort_memory_bytes, temp_base.to_path_buf());
+            let base = require_temp_base(temp_base)?;
+            let mut sorter = SlotSorter::new(sort_memory_bytes, Some(base.to_path_buf()));
             let mut reader = open_zstd_bucket_reader(&path)?;
             let mut hdr = [0u8; 33];
             let mut payload: Vec<u8> = Vec::new();
@@ -2992,7 +3006,7 @@ pub(crate) struct IndexBucketer<E: CompactIndexEntry> {
     num_ranks: u32,
     sort_memory_bytes: usize,
     max_in_ram_rows: usize,
-    temp_base: PathBuf,
+    temp_base: Option<PathBuf>,
     run_dir: Option<TempRunDir>,
     rows_pushed: u64,
     entries: Vec<E>,
@@ -3014,7 +3028,7 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
         tid_ranks: Arc<Vec<u32>>,
         num_ranks: u32,
         sort_memory_bytes: usize,
-        temp_base: PathBuf,
+        temp_base: Option<PathBuf>,
     ) -> Self {
         let sort_mem = sort_memory_bytes.max(MIN_RUN_BUDGET_BYTES * 2);
         // Account for `Vec<E>` + two `Vec<u32>` permutation arrays + merge scratch (~12 B/row).
@@ -3132,7 +3146,8 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
     fn transition_to_buckets(&mut self) -> Result<(), StateError> {
         let num_buckets = choose_radix_bucket_count(self.sort_memory_bytes);
         if self.run_dir.is_none() {
-            self.run_dir = Some(TempRunDir::create_in(&self.temp_base)?);
+            let base = require_temp_base(self.temp_base.as_deref())?;
+            self.run_dir = Some(TempRunDir::create_in(base)?);
         }
         let mut files = IdxBucketFiles {
             writers: (0..num_buckets).map(|_| None).collect(),
@@ -3296,18 +3311,20 @@ impl<E: CompactIndexEntry> IndexBucketer<E> {
                     }
                 }
                 Ok(PreparedIdxBucket::Skewed { path, tid_counts }) => {
-                    let res = drain_skewed_idx_bucket::<E, _>(
-                        path,
-                        tid_counts,
-                        table_id_map,
-                        &self.tid_ranks,
-                        self.sort_memory_bytes,
-                        self.max_in_ram_rows,
-                        &self.temp_base,
-                        bulk,
-                        &mut acct,
-                        &mut on_row,
-                    );
+                    let res = require_temp_base(self.temp_base.as_deref()).and_then(|base| {
+                        drain_skewed_idx_bucket::<E, _>(
+                            path,
+                            tid_counts,
+                            table_id_map,
+                            &self.tid_ranks,
+                            self.sort_memory_bytes,
+                            self.max_in_ram_rows,
+                            base,
+                            bulk,
+                            &mut acct,
+                            &mut on_row,
+                        )
+                    });
                     if let Err(e) = res {
                         drain_err = Some(e);
                         break;
@@ -4129,7 +4146,7 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
     } else {
         Some(SlotSorter::new(
             (sort_memory_bytes / 2).max(MIN_RUN_BUDGET_BYTES * 2),
-            temp_base.to_path_buf(),
+            Some(temp_base.to_path_buf()),
         ))
     };
 
@@ -4312,7 +4329,8 @@ fn drain_giant_singleton_tid_index<E: CompactIndexEntry, F: FnMut(u64)>(
             Ok(PreparedSecSub::Skewed { path, count }) => {
                 // Adversarial 100% identical top-byte skew fallback -> external `SlotSorter`.
                 let res = (|| -> Result<(), StateError> {
-                    let mut sorter = SlotSorter::new(sort_memory_bytes, temp_base.to_path_buf());
+                    let mut sorter =
+                        SlotSorter::new(sort_memory_bytes, Some(temp_base.to_path_buf()));
                     let mut r = open_zstd_bucket_reader(&path)?;
                     let mut row_bytes = vec![0u8; E::WIRE_BYTES];
                     for _ in 0..count {
@@ -4371,7 +4389,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
 
         // 1. Pre-sorted fast path (in RAM, zero spills).
-        let mut presorted = SlotSorter::new(4 * 1024 * 1024, tmp.path().to_path_buf());
+        let mut presorted = SlotSorter::new(4 * 1024 * 1024, Some(tmp.path().to_path_buf()));
         for i in 0..500u32 {
             presorted
                 .push(&i.to_be_bytes(), format!("v{i}").as_bytes())
@@ -4392,7 +4410,7 @@ mod tests {
         // 2. Unsorted + duplicate keys across many forced external runs (32 KiB total -> 16 KiB/run)
         //    AND multi-pass merge (>128 runs when needed).
         let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut external = SlotSorter::new(32 * 1024, tmp.path().to_path_buf());
+        let mut external = SlotSorter::new(32 * 1024, Some(tmp.path().to_path_buf()));
         let mut rng: u64 = 0xdead_beef_cafe_babe;
         for seq in 0..25_000u64 {
             rng = rng
@@ -4436,7 +4454,7 @@ mod tests {
     fn slot_sorter_parallel_in_ram_sort_matches_btreemap_with_duplicates() {
         let tmp = TempDir::new().unwrap();
         let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut sorter = SlotSorter::new(64 * 1024 * 1024, tmp.path().to_path_buf());
+        let mut sorter = SlotSorter::new(64 * 1024 * 1024, Some(tmp.path().to_path_buf()));
         let mut rng: u64 = 0x1234_5678_9abc_def0;
         for seq in 0..40_000u64 {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -4460,7 +4478,7 @@ mod tests {
     fn slot_sorter_drop_cleans_up_temp_dir_on_early_abort() {
         let tmp = TempDir::new().unwrap();
         {
-            let mut sorter = SlotSorter::new(32 * 1024, tmp.path().to_path_buf());
+            let mut sorter = SlotSorter::new(32 * 1024, Some(tmp.path().to_path_buf()));
             for i in 0..5_000u64 {
                 sorter.push(&i.to_le_bytes(), &[0xAB; 64]).unwrap();
             }
@@ -4504,7 +4522,7 @@ mod tests {
             Arc::clone(&tid_ranks),
             num_ranks,
             512 * 1024 * 1024, // stays in RAM -> exercises 256-way MSB radix secondary path!
-            sort_tmp.clone(),
+            Some(sort_tmp.clone()),
         );
         let mut mem_ops: Vec<StorageWriteOp> = Vec::new();
         let mut rng: u64 = 0x517c_c1b7_2722_0a95;
@@ -4615,7 +4633,7 @@ mod tests {
             Arc::clone(&tid_ranks),
             num_ranks,
             512 * 1024 * 1024,
-            sort_tmp,
+            Some(sort_tmp),
         );
         let push_dbl = |bucketer: &mut IndexBucketer<IdxDoubleEntry>,
                         ops: &mut Vec<StorageWriteOp>,
@@ -4772,7 +4790,7 @@ mod tests {
 
         // 1. Corrupting a spilled SlotSorter run to drop rows (valid empty zstd frame) MUST fail
         //    closed via row-count accounting instead of silently completing with missing rows!
-        let mut sorter = SlotSorter::new(32 * 1024, tmp.path().to_path_buf());
+        let mut sorter = SlotSorter::new(32 * 1024, Some(tmp.path().to_path_buf()));
         for i in (0..4_000u64).rev() {
             sorter.push(&i.to_be_bytes(), &[0x5Au8; 32]).unwrap();
         }
