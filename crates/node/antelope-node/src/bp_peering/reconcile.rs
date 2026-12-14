@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::Service;
-use super::envelope::{BpEndpointAddr, BpEndpointAnnouncement};
+use super::envelope::{BpEndpoint, BpEndpointAddr, BpEndpointAnnouncement};
 use super::policy::{AddressPolicy, PeeringConfig};
 
 /// A coherent view of the current membership and the authenticated session/announcement cache.
@@ -209,8 +209,70 @@ fn start_drain(service: &Service, producer: Name, state: &Connections) {
     });
 }
 
+/// Preserve round-robin retries within a stable ordering. A ranked host
+/// that fails DNS or the probation gate must not monopolize all future dials.
+fn dial_order(active: &BTreeSet<Name>, preferred: &[Name], last: Name) -> Vec<Name> {
+    let mut ordered: Vec<_> = active.iter().copied().collect();
+    if preferred.is_empty() {
+        let split = ordered.partition_point(|name| *name <= last);
+        ordered.rotate_left(split);
+    } else {
+        ordered.sort_by_cached_key(|n| preferred.iter().position(|p| p == n).unwrap_or(usize::MAX));
+        if let Some(i) = ordered.iter().position(|name| *name == last) {
+            ordered.rotate_left(i + 1);
+        }
+    }
+    ordered
+}
+
+fn preferred_producers(
+    view: &View,
+    pinned: &BTreeSet<String>,
+    cfg: &PeeringConfig,
+    wall: u64,
+    local: Name,
+    graph: &crate::topology::graph::TopologyMap,
+) -> Vec<Name> {
+    let covered = view
+        .healthy
+        .iter()
+        .filter_map(|(n, addr)| pinned.contains(addr).then_some(*n))
+        .collect();
+    let candidates = view
+        .active
+        .iter()
+        .copied()
+        .filter(|n| {
+            announcement(view, *n, wall).is_some_and(|a| {
+                a.endpoints.iter().any(|ep| {
+                    ep.transport_flags & 1 != 0 && !pinned.contains(&endpoint_string(&ep.addr))
+                })
+            })
+        })
+        .collect();
+    super::ranking::preferred(graph, local, &candidates, &covered, cfg)
+}
+
+/// Use private region hints only to break ties within an advertised
+/// priority and role. Keep a working equal-priority endpoint across refreshes.
+fn prefer_regions(
+    eligible: &mut [&BpEndpoint],
+    current: Option<&BpEndpointAddr>,
+    used: &BTreeSet<[u8; 8]>,
+) {
+    eligible.sort_by_key(|e| {
+        let preference = if let Some(endpoint) = current {
+            e.addr != *endpoint
+        } else {
+            e.region_hint == [0; 8] || used.contains(&e.region_hint)
+        };
+        (e.priority, e.role, preference)
+    });
+}
+
 pub(crate) async fn reconcile(
     service: Arc<Service>,
+    topology: Option<Arc<crate::topology::TopologyService>>,
     pinned: Vec<String>,
     mut shutdown: watch::Receiver<bool>,
     spawn: impl Fn(String, Option<Name>, bool, watch::Receiver<bool>) -> JoinHandle<()>
@@ -262,10 +324,24 @@ pub(crate) async fn reconcile(
         }
         let owned = sessions.values().filter(|s| s.count() > 0).count();
         let has_overlap = sessions.values().any(|s| s.retiring.is_some());
-        let mut ordered = view.active.iter().copied().collect::<Vec<_>>();
-        let split = ordered.partition_point(|name| *name <= last_selected);
-        ordered.rotate_left(split);
-        for producer in ordered {
+        let preferred = topology
+            .as_ref()
+            .filter(|_| cfg.rank_by_topology && owned < cfg.max_dynamic_peers)
+            .and_then(|t| service.ranking_context(t, wall))
+            .map(|(local, graph)| preferred_producers(&view, &pinned, cfg, wall, local, &graph))
+            .unwrap_or_default();
+        let mut regions = BTreeSet::new();
+        if !preferred.is_empty() {
+            for (&name, state) in &sessions {
+                if let Some(primary) = &state.primary
+                    && let Some(ann) = announcement(&view, name, wall)
+                    && let Some(e) = ann.endpoints.iter().find(|e| e.addr == primary.endpoint)
+                {
+                    regions.insert(e.region_hint);
+                }
+            }
+        }
+        for producer in dial_order(&view.active, &preferred, last_selected) {
             if service.fork_hold() {
                 continue 'ticks;
             }
@@ -284,13 +360,25 @@ pub(crate) async fn reconcile(
             {
                 continue;
             }
-            let eligible: Vec<_> = ann
+            let mut eligible: Vec<_> = ann
                 .endpoints
                 .iter()
                 .filter(|e| e.transport_flags & 1 != 0)
                 .collect();
             if eligible.is_empty() {
                 continue;
+            }
+            if cfg.rank_by_topology
+                && (state.primary.is_some() || preferred.contains(&producer))
+                && !eligible
+                    .iter()
+                    .any(|e| pinned.contains(&endpoint_string(&e.addr)))
+            {
+                prefer_regions(
+                    &mut eligible,
+                    state.primary.as_ref().map(|c| &c.endpoint),
+                    &regions,
+                );
             }
             let selected = eligible[state.endpoint_index % eligible.len()];
             let endpoint = &selected.addr;
@@ -406,7 +494,7 @@ pub(crate) async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bp_peering::envelope::{BpEndpoint, BpEndpointRole};
+    use crate::bp_peering::envelope::BpEndpointRole;
 
     fn addr(port: u16) -> BpEndpointAddr {
         BpEndpointAddr::Ipv4 {
@@ -430,6 +518,54 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn preferred_order_rotates_after_failure_and_preserves_unranked_fallback() {
+        let names = BTreeSet::from([Name(1), Name(2), Name(3), Name(4)]);
+        let preferred = [Name(3), Name(2)];
+        assert_eq!(
+            dial_order(&names, &preferred, Name::EMPTY),
+            [Name(3), Name(2), Name(1), Name(4)]
+        );
+        assert_eq!(
+            dial_order(&names, &preferred, Name(3)),
+            [Name(2), Name(1), Name(4), Name(3)]
+        );
+        assert_eq!(
+            dial_order(&names, &[], Name(1)),
+            [Name(2), Name(3), Name(4), Name(1)]
+        );
+    }
+
+    #[test]
+    fn region_tiebreak_preserves_author_priority_and_current_primary() {
+        let a = BpEndpoint {
+            addr: addr(9010),
+            role: BpEndpointRole::Sentry,
+            priority: 0,
+            region_hint: *b"region-A",
+            transport_flags: 1,
+        };
+        let b = BpEndpoint {
+            addr: addr(9011),
+            region_hint: *b"region-B",
+            ..a.clone()
+        };
+        let backup = BpEndpoint {
+            addr: addr(9012),
+            priority: 1,
+            region_hint: *b"region-C",
+            ..a.clone()
+        };
+        let used = BTreeSet::from([a.region_hint]);
+        let mut eligible = [&a, &b, &backup];
+        prefer_regions(&mut eligible, None, &used);
+        assert_eq!(eligible, [&b, &a, &backup]);
+        prefer_regions(&mut eligible, Some(&a.addr), &used);
+        assert_eq!(eligible, [&a, &b, &backup]);
+        prefer_regions(&mut eligible, Some(&backup.addr), &used);
+        assert_eq!(eligible, [&a, &b, &backup]);
     }
 
     #[tokio::test]

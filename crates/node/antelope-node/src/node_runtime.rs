@@ -6434,6 +6434,10 @@ impl NodeRuntime {
             finalizer_keys_count,
         });
         producer_cfg.bp.validate(config.p2p_listen)?;
+        anyhow::ensure!(
+            !producer_cfg.bp.peering.rank_by_topology || producer_cfg.topology.enabled,
+            "rank_by_topology requires [topology].enabled"
+        );
         let bp = if producer_cfg.bp.mode != crate::bp_peering::transport::Mode::Off
             || producer_cfg.bp.listen.is_some()
         {
@@ -7566,6 +7570,7 @@ impl NodeRuntime {
                 }
                 background_tasks.push(tokio::spawn(crate::bp_peering::reconcile(
                     service,
+                    telemetry.topology.get().cloned(),
                     config.p2p_peers.clone(),
                     shutdown_rx.clone(),
                     spawn,

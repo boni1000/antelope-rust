@@ -202,6 +202,9 @@ Under `[p2p.bp_peering]`, enable encrypted announcements and dynamic connections
 | `allow_private_cidrs`, `deny_cidrs` | empty | Allow specified LAN ranges or exclude address ranges from dynamic dials. Deny rules take precedence. DNS names are checked after resolution and on each reconnect. |
 | `deny_producers` | empty | Exclude the listed producer account names from BP peering. |
 | `bp_mesh_tx_policy` | `"validated_only"` | Use `"blocks_and_votes_only"` to suppress transaction relay on authenticated BP links. |
+| `rank_by_topology` | `false` | Prefer measured paths for vacant slots. Requires both encrypted BP peering and `[topology].enabled`. |
+| `fast_peers`, `diversity_peers` | 4, 3 | Preferred low-cost and path-diverse peers, each 0–64. At least one count must be positive when ranking is on. The dynamic cap always wins. |
+| `max_diversity_rtt_ms` | 280 | Maximum local median RTT for a diversity choice (1–65,534 ms). |
 | `max_dynamic_peers` | 21 | Maximum producers with managed connections (1–64). A migration temporarily overlaps two connections for one producer. |
 | `churn_cooldown_secs` | 600 | Minimum time between successful dynamic rotations (1–86,400 seconds). |
 | `migration_verify_timeout_secs` | 30 | Allow 1–300 seconds for a candidate to authenticate, answer a matched keepalive and demonstrate chain health. |
@@ -209,6 +212,10 @@ Under `[p2p.bp_peering]`, enable encrypted announcements and dynamic connections
 | `dns_recheck_interval_secs` | 300 | Refresh the preferred destination of a healthy connection (1–86,400 seconds). |
 | `endpoint_refresh_grace_secs` | 600 | Maximum time to keep a healthy, authorized primary while waiting for a decryptable endpoint refresh (0–86,400 seconds). The last signed endpoint lease must still be valid. An authenticated withdrawal or schedule exit releases the connection immediately. The previous TOML name `schedule_exit_grace_secs` is accepted. |
 | `key_rotation_secs`, `envelope_ttl_secs` | 86,400 each | Rotation of ephemeral X25519 peering keys and lifetime of announcements (1–604,800 seconds each). Certificate expiration can shorten publication lifetime. |
+
+With ranking enabled, the node consults the latest closed topology graph for its active schedule. The local BP needs corroborated paths, so an observer with no bilateral measurements keeps the normal round-robin order. Preference requires a fresh report, at most two blocks of head lag, loss below 2%, a known propagation sample and no triangle anomaly on the candidate. Lower median RTT, tail spread, block propagation time and loss improve the fast score. A subsequent diversity choice maximizes the minimum measured RTT to the preferred set and known healthy pinned producers. Missing links cannot establish diversity. Producer names break score ties.
+
+The reconciler tries remaining producers in turn if preferred dials fail. Only authenticated, locally decrypted announcements can supply destinations. Private region hints can break ties between sentries with equal priority and role. A change in score does not evict a healthy connection. Operator pins, address policy, health checks and migration limits still apply.
 
 For rotation on Unix, update the TOML credential paths or advertised endpoints, then send `SIGHUP` to the running node that loaded that file. A new credential must name the same producer, satisfy a current authority and advance its certificate sequence. The node checks the new key and certificate before replacing the running identity. Restart to change listeners, filters or connection policy. A recipient dials the highest-priority eligible endpoint, checks the expected producer and connection health, then drains its previous managed session. An unsuccessful address migration leaves the working primary available. When a signed update requires blocks-and-votes-only on the **same socket address**, the node closes the existing managed session and reconnects with that restriction before resuming traffic.
 

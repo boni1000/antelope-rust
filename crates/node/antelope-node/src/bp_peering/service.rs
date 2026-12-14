@@ -1306,6 +1306,20 @@ impl Service {
     pub(super) fn fork_hold(&self) -> bool {
         self.membership.borrow().held_at(Instant::now(), now_ms())
     }
+    pub(super) fn ranking_context(
+        &self,
+        topology: &crate::topology::TopologyService,
+        wall: u64,
+    ) -> Option<(Name, Arc<crate::topology::graph::TopologyMap>)> {
+        let membership = self.membership.borrow().clone();
+        let local = self.admission.borrow().identity.producer;
+        if !membership.fresh_at(wall) {
+            return None;
+        }
+        let graph = topology.peering_graph(&membership.active, wall)?;
+        (graph.chain_id == self.chain).then_some((local, graph))
+    }
+
     pub(super) fn reconcile_view_if_ready(&self) -> Option<View> {
         let m = self.membership.borrow().clone();
         if m.held_at(Instant::now(), now_ms()) {
