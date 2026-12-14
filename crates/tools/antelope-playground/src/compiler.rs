@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_primitives::Checksum256;
@@ -38,7 +37,11 @@ const RUST_WASM_STACK_SIZE_BYTES: u32 = 16_384;
 /// Default Docker image used when `cdt-cpp`/`eosio-cpp` is absent locally but Docker is installed.
 const CDT_DOCKER_IMAGE: &str = "ghcr.io/antelopeio/cdt:latest";
 
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Dedicated subdirectory created under a configured `--work-dir` for transient compile sandboxes.
+const COMPILE_WORK_SUBDIR: &str = ".compile-work";
+/// Dedicated subdirectory created under the current working directory when no `--work-dir` or
+/// `ANTELOPE_PLAYGROUND_WORK_DIR` is specified (never falls back to the OS temp directory).
+const DEFAULT_COMPILE_WORK_SUBDIR: &str = ".antelope-playground-work";
 
 /// Detected host compilation toolchain capabilities for all four contract frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +118,7 @@ pub struct ContractCompiler {
     compile_timeout: Duration,
     wasm_config: WasmConfig,
     feature_mask: u32,
+    work_dir: Option<PathBuf>,
 }
 
 impl Default for ContractCompiler {
@@ -131,7 +135,41 @@ impl ContractCompiler {
             compile_timeout: DEFAULT_COMPILE_TIMEOUT,
             wasm_config: WasmConfig::SPRING_DEFAULT,
             feature_mask: FEAT_ALL,
+            work_dir: None,
         }
+    }
+
+    /// Configures an explicit operator/workspace directory for transient compiler scratch files
+    /// (created inside `<work_dir>/.compile-work`; never falls back to the OS temp directory).
+    #[must_use]
+    pub fn with_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
+        self.work_dir = Some(work_dir.into());
+        self
+    }
+
+    /// Resolves the compile scratch parent directory: explicit `work_dir` -> `ANTELOPE_PLAYGROUND_WORK_DIR`
+    /// -> `<current_dir>/.antelope-playground-work` (never falls back to OS `/tmp`).
+    fn resolve_work_dir(&self) -> Result<(PathBuf, bool), CompileError> {
+        if let Some(dir) = &self.work_dir {
+            return Ok((dir.join(COMPILE_WORK_SUBDIR), false));
+        }
+        if let Some(env_dir) = std::env::var_os("ANTELOPE_PLAYGROUND_WORK_DIR")
+            && !env_dir.is_empty()
+        {
+            return Ok((PathBuf::from(env_dir).join(COMPILE_WORK_SUBDIR), false));
+        }
+        let cwd = std::env::current_dir().map_err(|e| {
+            CompileError::single(
+                "TEMP_DIR_ERROR",
+                format!(
+                    "failed resolving current working directory for compile workspace (pass --work-dir or set ANTELOPE_PLAYGROUND_WORK_DIR): {e}"
+                ),
+                None,
+                None,
+                None,
+            )
+        })?;
+        Ok((cwd.join(DEFAULT_COMPILE_WORK_SUBDIR), true))
     }
 
     /// Overrides the hard wall-clock timeout for external compiler processes.
@@ -301,7 +339,8 @@ impl ContractCompiler {
             ));
         }
 
-        let temp_dir = TempDirGuard::create("rust")?;
+        let (work_base, remove_empty_parent) = self.resolve_work_dir()?;
+        let temp_dir = TempDirGuard::create_in(&work_base, "rust", remove_empty_parent)?;
         let wrapped = wrap_rust_contract_source(&req.source);
         let lib_path = temp_dir.path().join("lib.rs");
         let sdk_path = temp_dir.path().join("antelope_sdk.rs");
@@ -472,7 +511,8 @@ impl ContractCompiler {
         diagnostics: &mut Vec<CompileDiagnostic>,
     ) -> Result<(Vec<u8>, Option<String>), CompileError> {
         let caps = probe_capabilities();
-        let temp_dir = TempDirGuard::create("cppcdt")?;
+        let (work_base, remove_empty_parent) = self.resolve_work_dir()?;
+        let temp_dir = TempDirGuard::create_in(&work_base, "cppcdt", remove_empty_parent)?;
         let base_name = sanitize_crate_ident(&req.name);
         let src_path = temp_dir.path().join(format!("{base_name}.cpp"));
         let out_wasm = temp_dir.path().join(format!("{base_name}.wasm"));
@@ -969,36 +1009,60 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Timed
 // RAII Temporary Directory Guard
 // ============================================================================
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard {
+    dir: Option<tempfile::TempDir>,
+    parent: PathBuf,
+    remove_empty_parent: bool,
+}
 
 impl TempDirGuard {
-    fn create(tag: &str) -> Result<Self, CompileError> {
-        let pid = std::process::id();
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("antelope-pg-{tag}-{pid}-{seq}"));
-        std::fs::create_dir_all(&dir).map_err(|e| {
+    fn create_in(base: &Path, tag: &str, remove_empty_parent: bool) -> Result<Self, CompileError> {
+        std::fs::create_dir_all(base).map_err(|e| {
             CompileError::single(
                 "TEMP_DIR_ERROR",
                 format!(
-                    "failed creating temp compile directory {}: {e}",
-                    dir.display()
+                    "failed creating compile workspace parent {}: {e}",
+                    base.display()
                 ),
                 None,
                 None,
                 None,
             )
         })?;
-        Ok(Self(dir))
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("antelope-pg-{tag}-"))
+            .rand_bytes(12)
+            .tempdir_in(base)
+            .map_err(|e| {
+                CompileError::single(
+                    "TEMP_DIR_ERROR",
+                    format!(
+                        "failed creating exclusive compile directory inside {}: {e}",
+                        base.display()
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+            })?;
+        Ok(Self {
+            dir: Some(dir),
+            parent: base.to_path_buf(),
+            remove_empty_parent,
+        })
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.dir.as_ref().expect("temp dir active").path()
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.dir = None;
+        if self.remove_empty_parent {
+            let _ = std::fs::remove_dir(&self.parent);
+        }
     }
 }
 
@@ -2278,5 +2342,41 @@ mod tests {
             assert_eq!(err.code, "SOURCE_POLICY_VIOLATION");
             assert_eq!(err.diagnostics[0].line, Some(1));
         }
+    }
+
+    #[test]
+    fn compile_work_dir_stages_strictly_inside_configured_dir_and_never_uses_os_tmp() {
+        let os_tmp = std::env::temp_dir();
+        let os_pg_entries = || -> BTreeSet<String> {
+            std::fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("antelope-pg-"))
+                .collect()
+        };
+        let before = os_pg_entries();
+
+        let root = tempfile::tempdir().expect("root");
+        let work_root = root.path().join("operator-work");
+        let compiler = ContractCompiler::new().with_work_dir(&work_root);
+        let (resolved, remove_empty_parent) = compiler.resolve_work_dir().expect("resolve");
+        assert_eq!(resolved, work_root.join(COMPILE_WORK_SUBDIR));
+        assert!(!remove_empty_parent);
+
+        // Verify TempDirGuard creates an unpredictable O_EXCL leaf inside `resolved` and cleans up.
+        let guard = TempDirGuard::create_in(&resolved, "rust", false).expect("guard");
+        let leaf = guard.path().to_path_buf();
+        assert_eq!(leaf.parent(), Some(resolved.as_path()));
+        let leaf_name = leaf.file_name().unwrap().to_str().unwrap();
+        assert!(leaf_name.starts_with("antelope-pg-rust-"));
+        assert!(leaf_name.len() >= "antelope-pg-rust-".len() + 12);
+        drop(guard);
+        assert!(
+            !leaf.exists(),
+            "compile scratch dir must be removed on drop"
+        );
+        assert_eq!(os_pg_entries(), before);
     }
 }

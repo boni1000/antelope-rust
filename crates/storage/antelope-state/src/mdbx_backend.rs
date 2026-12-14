@@ -3772,7 +3772,7 @@ mod tests {
             MdbxBackend::open_or_create(&sorted_dir, DurabilityMode::NoMetaSync).unwrap();
         let t_sorted = Instant::now();
         let mut bulk = sorted_db.begin_bulk_load().unwrap();
-        let mut sorter = SlotSorter::new(256 * 1024 * 1024, sort_tmp);
+        let mut sorter = SlotSorter::new(256 * 1024 * 1024, Some(sort_tmp));
         for (k, v) in &rows {
             sorter.push(k, v).unwrap();
         }
@@ -3812,7 +3812,7 @@ mod tests {
                 dir_path: wm_dir.clone(),
             };
             let mut bulk = wm_backend.begin_bulk_load().unwrap();
-            let mut sorter = SlotSorter::new(256 * 1024 * 1024, wm_sort_tmp);
+            let mut sorter = SlotSorter::new(256 * 1024 * 1024, Some(wm_sort_tmp));
             for (k, v) in &rows {
                 sorter.push(k, v).unwrap();
             }

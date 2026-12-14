@@ -522,7 +522,7 @@ pub struct ShipDiffArgs {
     pub timeout_secs: u64,
 
     /// Maximum accepted incoming SHiP frame size in bytes; larger fragmented messages are
-    /// spilled to the OS temp directory instead of memory.
+    /// spilled to `--spill-dir` instead of memory.
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES)]
     pub max_frame_bytes: usize,
 
@@ -530,6 +530,11 @@ pub struct ShipDiffArgs {
     /// full-state entry, sent as one fragmented message).
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES)]
     pub max_message_bytes: u64,
+
+    /// Explicit operator-mapped directory for oversized SHiP WebSocket message spill files
+    /// (stored inside `<spill-dir>/.ws-spill`; never falls back to the OS temp directory).
+    #[arg(long, alias = "temp-dir", value_name = "DIR")]
+    pub spill_dir: Option<PathBuf>,
 
     /// Cap on fully-detailed divergences kept in the report (counts stay exact).
     #[arg(long, value_name = "N", default_value_t = DEFAULT_SHIP_DIFF_MAX_REPORTED)]
@@ -559,6 +564,7 @@ impl ShipDiffArgs {
         cfg.timeout = Duration::from_secs(self.timeout_secs);
         cfg.max_frame_bytes = self.max_frame_bytes;
         cfg.max_message_bytes = self.max_message_bytes;
+        cfg.spill_dir.clone_from(&self.spill_dir);
         cfg.max_reported_divergences = self.max_reported_divergences;
         cfg
     }
@@ -1051,6 +1057,12 @@ pub struct ReplayArgs {
     /// Path to persistent `libmdbx` database directory (required when `--backend mdbx`).
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
+
+    /// Explicit operator-mapped directory for temporary replay staging files (HTTP snapshot
+    /// downloads, temporary `--compare-snapshot` exports, bulk-sort spill, and `--backend mem`
+    /// reversible WAL). Never falls back to the OS temp directory.
+    #[arg(long, alias = "snapshot-temp-dir", value_name = "DIR")]
+    pub temp_dir: Option<PathBuf>,
 
     /// RAM budget in MiB for parallel sorting of snapshot sections during import (default: `2048` on 64-bit; `>= 16`).
     #[arg(long, value_name = "MB")]
@@ -1988,6 +2000,16 @@ pub struct ShadowArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
+    /// Explicit operator-mapped directory for temporary shadow staging files (HTTP snapshot
+    /// downloads, bulk-sort spill, and `--backend mem` reversible WAL). Never falls back to OS `/tmp`.
+    #[arg(
+        long,
+        alias = "snapshot-temp-dir",
+        alias = "data-dir",
+        value_name = "DIR"
+    )]
+    pub temp_dir: Option<PathBuf>,
+
     /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     #[arg(long, value_enum, default_value_t = ReplayEngineArg::Wasmi)]
     pub engine: ReplayEngineArg,
@@ -2308,6 +2330,7 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         backend: args.backend.into(),
         redb_path: args.redb_path,
         mdbx_path: args.mdbx_path,
+        temp_dir: args.temp_dir,
         snapshot_sort_memory_mb: args.snapshot_sort_memory_mb,
         engine: args.engine.into(),
         source: sources.into_iter().next(),
@@ -2393,6 +2416,7 @@ async fn run_shadow_cmd(args: ShadowArgs) -> Result<()> {
         backend: args.backend.into(),
         redb_path: args.redb_path,
         mdbx_path: args.mdbx_path,
+        temp_dir: args.temp_dir,
         engine: args.engine.into(),
         p2p_peer: args.p2p_peer,
         reference_rpc: args.reference_rpc,

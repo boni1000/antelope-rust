@@ -22,7 +22,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use antelope_state::{DEFAULT_MAX_REVERSIBLE_BLOCKS, ReversibleLimits};
 use anyhow::{Context, Result, bail};
@@ -135,42 +135,110 @@ pub fn open_node_reversible_wal(
     Ok((settings.limits(), guard))
 }
 
+/// Prefix used for ephemeral scratch WAL subdirectories created under an operator-configured
+/// directory by [`open_scratch_reversible_wal_in`].
+const SCRATCH_WAL_DIR_PREFIX: &str = "antelope-reversible-wal-";
+
 /// Builds default limits plus a private WAL directory for offline replay / shadow runs.
 ///
-/// Persistent backends place the WAL next to the state (`<state>.reversible-wal`); the in-memory
-/// backend uses a unique scratch directory under the system temp dir. Both are removed on drop
-/// (offline runs never resume a reversible window).
+/// Persistent backends place the WAL next to the state (`<state>.reversible-wal`). Fails closed
+/// when `state_path` is `None` rather than falling back to the OS temp directory; callers running
+/// an in-memory backend must pass an explicit operator directory via
+/// [`open_scratch_reversible_wal_in`].
 pub fn open_scratch_reversible_wal(
     state_path: Option<&Path>,
 ) -> Result<(ReversibleLimits, ReversibleWalGuard)> {
-    let (dir, scratch) = match state_path {
-        Some(path) => {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "state".to_owned());
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-            (parent.join(format!("{name}.reversible-wal")), true)
-        }
-        None => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            (
-                std::env::temp_dir().join(format!(
-                    "antelope-reversible-wal-{}-{nanos}",
-                    std::process::id()
-                )),
-                true,
+    let Some(path) = state_path else {
+        bail!(
+            "reversible WAL requires an explicit directory (pass --temp-dir, --mdbx-path, --redb-path, or configure [node].reversible_wal_dir)"
+        );
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_owned());
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let dir = parent.join(format!("{name}.reversible-wal"));
+    let settings = ReversibleWalSettings::with_default_limits(dir);
+    let guard = prepare_inner(&settings.dir, true, LOCK_ACQUIRE_TIMEOUT)?;
+    Ok((settings.limits(), guard))
+}
+
+/// Builds default limits plus a unique private scratch WAL directory inside an explicit
+/// operator-configured parent directory (`base_dir`).
+///
+/// Sweeps unlocked stale `antelope-reversible-wal-*` subdirectories left behind by earlier crashed
+/// runs inside `base_dir` before creating a new `O_EXCL` unpredictable leaf directory that is
+/// removed on drop.
+pub fn open_scratch_reversible_wal_in(
+    base_dir: &Path,
+) -> Result<(ReversibleLimits, ReversibleWalGuard)> {
+    fs::create_dir_all(base_dir).with_context(|| {
+        format!(
+            "failed creating reversible WAL base dir {}",
+            base_dir.display()
+        )
+    })?;
+    sweep_stale_scratch_wal_dirs(base_dir);
+    let leaf = tempfile::Builder::new()
+        .prefix(SCRATCH_WAL_DIR_PREFIX)
+        .rand_bytes(12)
+        .tempdir_in(base_dir)
+        .with_context(|| {
+            format!(
+                "failed creating scratch reversible WAL dir inside {}",
+                base_dir.display()
             )
+        })?
+        .keep();
+    let settings = ReversibleWalSettings::with_default_limits(leaf);
+    let guard = match prepare_inner(&settings.dir, true, LOCK_ACQUIRE_TIMEOUT) {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&settings.dir);
+            return Err(err);
         }
     };
-    let settings = ReversibleWalSettings::with_default_limits(dir);
-    let guard = prepare_inner(&settings.dir, scratch, LOCK_ACQUIRE_TIMEOUT)?;
     Ok((settings.limits(), guard))
+}
+
+/// Removes stale unlocked `antelope-reversible-wal-*` subdirectories inside a dedicated
+/// operator-owned base directory (never follows symlinks and never disturbs live locked runs).
+fn sweep_stale_scratch_wal_dirs(base_dir: &Path) {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(SCRATCH_WAL_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        // Only sweep directories that are not currently locked by a live process.
+        let lock_path = path.join(REVERSIBLE_WAL_LOCK_FILE_NAME);
+        if lock_path.exists() {
+            let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+                continue;
+            };
+            if lock_file.try_lock().is_err() {
+                continue;
+            }
+            let _ = lock_file.unlock();
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
 }
 
 fn prepare_inner(
@@ -353,9 +421,46 @@ mod tests {
         drop(guard);
         assert!(!tmp.path().join("state.redb.reversible-wal").exists());
 
-        let (limits, guard) = open_scratch_reversible_wal(None).unwrap();
+        // `None` must fail closed and NEVER fall back to OS temp_dir.
+        let os_tmp = std::env::temp_dir();
+        let os_wal_entries = || -> std::collections::BTreeSet<String> {
+            fs::read_dir(&os_tmp)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with(SCRATCH_WAL_DIR_PREFIX))
+                .collect()
+        };
+        let before = os_wal_entries();
+        let err = open_scratch_reversible_wal(None)
+            .expect_err("open_scratch_reversible_wal(None) must fail closed");
+        assert!(
+            err.to_string()
+                .contains("reversible WAL requires an explicit directory"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(os_wal_entries(), before);
+
+        // Explicit scratch base directory sweeps stale unlocked dirs, places the new WAL
+        // strictly inside the configured base dir with an unpredictable name, and cleans up.
+        let scratch_base = tmp.path().join(".reversible-wal");
+        let stale_dir = scratch_base.join(format!("{SCRATCH_WAL_DIR_PREFIX}stale-run"));
+        let unrelated_dir = scratch_base.join("unrelated-keep");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join(REVERSIBLE_WAL_FILE_NAME), b"stale").unwrap();
+        fs::create_dir_all(&unrelated_dir).unwrap();
+
+        let (limits, guard) = open_scratch_reversible_wal_in(&scratch_base).unwrap();
         let dir = limits.wal_spill_dir.clone().unwrap();
         assert!(dir.is_dir());
+        assert_eq!(dir.parent(), Some(scratch_base.as_path()));
+        let leaf_name = dir.file_name().unwrap().to_str().unwrap();
+        assert!(leaf_name.starts_with(SCRATCH_WAL_DIR_PREFIX));
+        assert!(leaf_name.len() >= SCRATCH_WAL_DIR_PREFIX.len() + 12);
+        assert!(!stale_dir.exists(), "stale scratch WAL dir must be swept");
+        assert!(unrelated_dir.exists(), "unrelated dir must be preserved");
+        assert_eq!(os_wal_entries(), before);
         drop(guard);
         assert!(!dir.exists(), "scratch WAL dir must be removed on drop");
     }
