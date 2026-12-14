@@ -574,6 +574,7 @@ struct QueuedTrx {
     byte_len: usize,
     packed: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
+    lane: antelope_chain::SubjectiveBillingLane,
 }
 
 /// Bounded, deduplicated, expiration-pruned transaction mempool feeding block production.
@@ -695,6 +696,25 @@ impl PendingTrxPool {
         pre_recovered: Option<PreRecoveredTx>,
         now_sec: u32,
     ) -> Result<Option<Checksum256>> {
+        self.insert_with_pre_recovered_and_lane(
+            packed,
+            pre_recovered,
+            antelope_chain::SubjectiveBillingLane::Api,
+            now_sec,
+        )
+    }
+
+    /// Inserts a validated [`PackedTransaction`] into the mempool alongside an optional off-thread
+    /// [`PreRecoveredTx`] hint and its originating [`antelope_chain::SubjectiveBillingLane`] (`Api`
+    /// vs `P2p`) so block production enforces the exact Spring lane exemption (`api_trx` vs
+    /// `!api_trx`).
+    pub fn insert_with_pre_recovered_and_lane(
+        &mut self,
+        packed: PackedTransaction,
+        pre_recovered: Option<PreRecoveredTx>,
+        lane: antelope_chain::SubjectiveBillingLane,
+        now_sec: u32,
+    ) -> Result<Option<Checksum256>> {
         self.prune_expired(now_sec);
 
         let validated_pre = pre_recovered.filter(|pre| {
@@ -743,6 +763,7 @@ impl PendingTrxPool {
                 byte_len,
                 packed,
                 pre_recovered: validated_pre,
+                lane,
             },
         );
         Ok(Some(trx_id))
@@ -792,19 +813,38 @@ impl PendingTrxPool {
         max_count: usize,
         now_sec: u32,
     ) -> (Vec<PackedTransaction>, Vec<PreRecoveredTx>) {
+        let (packed_out, pre_out, _) =
+            self.snapshot_candidates_with_pre_recovered_and_lanes(max_count, now_sec);
+        (packed_out, pre_out)
+    }
+
+    /// Returns up to `max_count` unexpired candidate transactions ordered deterministically by
+    /// arrival sequence (FIFO) together with all cached off-thread [`PreRecoveredTx`] hints and
+    /// each candidate's originating [`antelope_chain::SubjectiveBillingLane`].
+    pub fn snapshot_candidates_with_pre_recovered_and_lanes(
+        &mut self,
+        max_count: usize,
+        now_sec: u32,
+    ) -> (
+        Vec<PackedTransaction>,
+        Vec<PreRecoveredTx>,
+        Vec<antelope_chain::SubjectiveBillingLane>,
+    ) {
         self.prune_expired(now_sec);
         let mut items: Vec<&QueuedTrx> = self.by_id.values().collect();
         items.sort_by_key(|q| q.received_seq);
         let take_len = items.len().min(max_count);
         let mut packed_out = Vec::with_capacity(take_len);
         let mut pre_out = Vec::new();
+        let mut lanes_out = Vec::with_capacity(take_len);
         for q in items.into_iter().take(max_count) {
             packed_out.push(q.packed.clone());
+            lanes_out.push(q.lane);
             if let Some(ref pre) = q.pre_recovered {
                 pre_out.push(pre.clone());
             }
         }
-        (packed_out, pre_out)
+        (packed_out, pre_out, lanes_out)
     }
 
     /// Removes `trx_ids` that were included in a committed block and remembers them in the bounded

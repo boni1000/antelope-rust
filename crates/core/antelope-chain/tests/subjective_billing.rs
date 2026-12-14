@@ -4,6 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, ChainError, ChainPermissionRow,
@@ -105,6 +108,7 @@ fn single_key_auth(pk: WirePublicKey) -> Authority {
 
 fn test_contract_wat() -> String {
     let fail_act = n("fail").as_u64() as i64;
+    let spin_act = n("spin").as_u64() as i64;
     format!(
         r#"
 (module
@@ -115,6 +119,11 @@ fn test_contract_wat() -> String {
     (if (i64.eq (local.get $action) (i64.const {fail_act}))
       (then
         (call $eosio_assert (i32.const 0) (i32.const 0))
+      )
+    )
+    (if (i64.eq (local.get $action) (i64.const {spin_act}))
+      (then
+        (loop $l (br $l))
       )
     )
   )
@@ -323,6 +332,7 @@ struct TestCluster {
     producer_signer: LocalKeyStore,
     alice_sk: PrivateKey,
     bob_sk: PrivateKey,
+    carol_sk: PrivateKey,
     smallcpu_sk: PrivateKey,
     peer_ctrl: SavannaChainController<MemBackend>,
     local_ctrl: SavannaChainController<MemBackend>,
@@ -588,6 +598,7 @@ impl TestCluster {
             producer_signer,
             alice_sk,
             bob_sk,
+            carol_sk,
             smallcpu_sk,
             peer_ctrl,
             local_ctrl,
@@ -662,7 +673,18 @@ impl TestCluster {
         slot: BlockSlot,
         candidates: Vec<PackedTransaction>,
     ) -> antelope_chain::ProducedBlockOutcome {
-        ctrl.produce_block(
+        Self::produce_on_with_lanes(ctrl, signer, slot, candidates, &[], None)
+    }
+
+    fn produce_on_with_lanes(
+        ctrl: &mut SavannaChainController<MemBackend>,
+        signer: &LocalKeyStore,
+        slot: BlockSlot,
+        candidates: Vec<PackedTransaction>,
+        candidate_lanes: &[SubjectiveBillingLane],
+        production_deadline: Option<Instant>,
+    ) -> antelope_chain::ProducedBlockOutcome {
+        ctrl.produce_block_with_pre_recovered_and_lanes(
             ProduceBlockRequest {
                 slot,
                 expected_producer: Some(n("proda")),
@@ -672,8 +694,10 @@ impl TestCluster {
                 additional_protocol_feature_activations: vec![],
                 max_block_cpu_budget_us: None,
                 max_transaction_time_us: None,
-                production_deadline: None,
+                production_deadline,
             },
+            &[],
+            candidate_lanes,
             signer,
             None,
         )
@@ -695,6 +719,7 @@ fn sb08_anti_griefing_unverified_auth_zero_bill_then_verified_failure_bills() {
         .local_ctrl
         .set_subjective_billing_config(SubjectiveBillingConfig {
             disable_subjective_api_billing: false,
+            subjective_cpu_leeway_us: 0,
             subjective_account_max_failures: 3,
             ..SubjectiveBillingConfig::default()
         })
@@ -763,15 +788,50 @@ fn sb08_anti_griefing_unverified_auth_zero_bill_then_verified_failure_bills() {
 
     let snap = cluster.local_ctrl.subjective_billing_snapshot(Some(alice));
     let acct = snap.account.as_ref().unwrap();
+    let bill_after_verified = acct.subjective_cpu_bill_us;
     assert!(
-        acct.subjective_cpu_bill_us >= 100,
+        bill_after_verified >= 100,
         "verified failure must charge subjective CPU (>= min 100us), got {}",
-        acct.subjective_cpu_bill_us
+        bill_after_verified
     );
     assert_eq!(acct.failures_in_window, 1);
     assert_eq!(
         cluster.local_ctrl.subjective_cpu_bill_for_account(alice),
-        acct.subjective_cpu_bill_us
+        bill_after_verified
+    );
+
+    // Step 3 (SB-08 post-failure reset check): on the SAME controller with head time held fixed
+    // (alice is NOT throttled because max_failures == 3 > 1), submit another unsigned tx and
+    // another wrong-signature tx naming `alice`. Both MUST fail authorization (not throttle) and
+    // leave `subjective_cpu_bill_us` and `failures_in_window` at their exact post-failure values,
+    // proving `authorization_verified` is reset to `false` on every attempt!
+    let post_unsigned = cluster.make_trx(alice, n("fail"), None, 31, 2);
+    let err = cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&post_unsigned, None, &TestCluster::api_opts())
+        .expect_err("post-failure unsigned tx must fail auth");
+    assert!(
+        !matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "post-failure unsigned tx must fail auth, not subjective throttle: {err}"
+    );
+    let post_wrong_sig = cluster.make_trx(alice, n("fail"), Some(&cluster.bob_sk), 32, 2);
+    let err = cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&post_wrong_sig, None, &TestCluster::api_opts())
+        .expect_err("post-failure wrong-sig tx must fail auth");
+    assert!(
+        !matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "post-failure wrong-sig tx must fail auth, not subjective throttle: {err}"
+    );
+    let snap_after = cluster.local_ctrl.subjective_billing_snapshot(Some(alice));
+    let acct_after = snap_after.account.as_ref().unwrap();
+    assert_eq!(
+        acct_after.subjective_cpu_bill_us, bill_after_verified,
+        "post-failure unverified txs must NOT add any subjective CPU bill"
+    );
+    assert_eq!(
+        acct_after.failures_in_window, 1,
+        "post-failure unverified txs must NOT increment failures_in_window"
     );
 }
 
@@ -875,10 +935,12 @@ fn verified_failure_billing_decay_max_failures_throttle_and_cpu_deduction() {
     );
 
     // Finite-CPU subjective deduction test on `smallcpu` (avail ~17_280 us):
-    // Raise max_failures so CPU deduction exhaustion triggers before failure throttle.
+    // Set leeway = 0 and raise max_failures so CPU deduction exhaustion triggers at >= 17_280 us
+    // before failure throttle.
     cluster
         .local_ctrl
         .update_subjective_billing(&SubjectiveBillingUpdate {
+            subjective_cpu_leeway_us: Some(0),
             subjective_account_max_failures: Some(500),
             ..SubjectiveBillingUpdate::default()
         })
@@ -916,16 +978,21 @@ fn verified_failure_billing_decay_max_failures_throttle_and_cpu_deduction() {
 }
 
 /// Test #3: Per-account whitelist (`disable_subjective_account_billing`), lane toggles
-/// (`disable_subjective_api_billing`, `disable_subjective_p2p_billing`), and master switch
+/// (`disable_subjective_api_billing`, `disable_subjective_p2p_billing`), Spring defaults
+/// (`disable_api && disable_p2p` disables billing across API, P2P, and block production),
+/// per-tx origin lane enforcement during block production, and master kill switch
 /// (`disable_subjective_billing`).
 #[test]
 fn whitelists_and_lane_toggles_match_spring_semantics() {
     let mut cluster = TestCluster::new();
     let alice = n("alice");
     let bob = n("bob");
+    let carol = n("carol");
 
     // Default config: disable_subjective_api_billing = true, disable_subjective_p2p_billing = true,
     // disable_subjective_billing = false.
+    // Matching Spring `producer_plugin.cpp:1457`, when both API and P2P billing are disabled,
+    // subjective billing is disabled across API, P2P, AND local block production.
     let cfg = cluster.local_ctrl.subjective_billing_config();
     assert!(!cfg.disable_subjective_billing);
     assert!(cfg.disable_subjective_api_billing);
@@ -945,68 +1012,126 @@ fn whitelists_and_lane_toggles_match_spring_semantics() {
         .push_transaction_speculative_with_options(&p2p_fail, None, &TestCluster::p2p_opts());
     assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(alice), 0);
 
-    // Producing lane STILL charges verified failures even when API & P2P billing are disabled!
-    let prod_fail_alice = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 3, 1);
-    let prod_fail_bob = cluster.make_trx(bob, n("fail"), Some(&cluster.bob_sk), 4, 1);
-    // Exempt bob via `disable_subjective_account_billing`.
-    cluster
-        .local_ctrl
-        .update_subjective_billing(&SubjectiveBillingUpdate {
-            add_exempt_accounts: vec![bob],
-            ..SubjectiveBillingUpdate::default()
-        })
-        .unwrap();
-    TestCluster::produce_on(
+    // Local block production also produces ZERO bills under Spring defaults (both lanes disabled).
+    let default_prod_api = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 3, 1);
+    let default_prod_p2p = cluster.make_trx(bob, n("fail"), Some(&cluster.bob_sk), 4, 1);
+    TestCluster::produce_on_with_lanes(
         &mut cluster.local_ctrl,
         &cluster.producer_signer,
         BlockSlot::new(cluster.genesis_slot.as_u32() + 1),
-        vec![prod_fail_alice, prod_fail_bob],
+        vec![default_prod_api, default_prod_p2p],
+        &[SubjectiveBillingLane::Api, SubjectiveBillingLane::P2p],
+        None,
+    );
+    assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(alice), 0);
+    assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(bob), 0);
+
+    // Enable ONLY API billing (`disable_api = false, disable_p2p = true`) and exempt `carol`.
+    // During block production, `Api`-origin failing tx for `alice` IS billed, while `P2p`-origin
+    // failing tx for `bob` AND `Api`-origin failing tx for exempt `carol` get ZERO bill!
+    cluster
+        .local_ctrl
+        .update_subjective_billing(&SubjectiveBillingUpdate {
+            disable_subjective_api_billing: Some(false),
+            disable_subjective_p2p_billing: Some(true),
+            add_exempt_accounts: vec![carol],
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+    let prod_api_alice = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 5, 2);
+    let prod_p2p_bob = cluster.make_trx(bob, n("fail"), Some(&cluster.bob_sk), 6, 2);
+    let prod_api_carol = cluster.make_trx(carol, n("fail"), Some(&cluster.carol_sk), 7, 2);
+    TestCluster::produce_on_with_lanes(
+        &mut cluster.local_ctrl,
+        &cluster.producer_signer,
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 2),
+        vec![prod_api_alice, prod_p2p_bob, prod_api_carol],
+        &[
+            SubjectiveBillingLane::Api,
+            SubjectiveBillingLane::P2p,
+            SubjectiveBillingLane::Api,
+        ],
+        None,
     );
     assert!(
         cluster.local_ctrl.subjective_cpu_bill_for_account(alice) >= 100,
-        "non-exempt alice must be billed during production"
+        "API-origin failure during production must bill non-exempt alice when API billing enabled"
     );
     assert_eq!(
         cluster.local_ctrl.subjective_cpu_bill_for_account(bob),
         0,
-        "exempt bob must NOT be billed during production"
+        "P2P-origin failure during production must NOT bill bob when P2P billing is disabled"
+    );
+    assert_eq!(
+        cluster.local_ctrl.subjective_cpu_bill_for_account(carol),
+        0,
+        "exempt carol must NOT be billed during production"
     );
 
-    // Enable P2P billing -> P2P failures now charge alice, still skip exempt bob.
+    // Flip to ONLY P2P billing (`disable_api = true, disable_p2p = false`) and clear `alice`.
+    // Now `P2p`-origin failing tx for `bob` IS billed during production while `Api`-origin failing
+    // tx for `alice` gets ZERO bill!
     cluster
         .local_ctrl
         .update_subjective_billing(&SubjectiveBillingUpdate {
+            disable_subjective_api_billing: Some(true),
             disable_subjective_p2p_billing: Some(false),
             clear_accounts: vec![alice],
             ..SubjectiveBillingUpdate::default()
         })
         .unwrap();
-    let p2p_fail_a = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 10, 2);
-    let p2p_fail_b = cluster.make_trx(bob, n("fail"), Some(&cluster.bob_sk), 11, 2);
+    let prod_api_alice2 = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 8, 3);
+    let prod_p2p_bob2 = cluster.make_trx(bob, n("fail"), Some(&cluster.bob_sk), 9, 3);
+    TestCluster::produce_on_with_lanes(
+        &mut cluster.local_ctrl,
+        &cluster.producer_signer,
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 3),
+        vec![prod_api_alice2, prod_p2p_bob2],
+        &[SubjectiveBillingLane::Api, SubjectiveBillingLane::P2p],
+        None,
+    );
+    assert_eq!(
+        cluster.local_ctrl.subjective_cpu_bill_for_account(alice),
+        0,
+        "API-origin failure during production must NOT bill alice when API billing is disabled"
+    );
+    assert!(
+        cluster.local_ctrl.subjective_cpu_bill_for_account(bob) >= 100,
+        "P2P-origin failure during production must bill non-exempt bob when P2P billing enabled"
+    );
+
+    // Speculative P2P push also bills non-exempt `alice` and skips exempt `carol`.
+    let p2p_fail_a = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 10, 4);
+    let p2p_fail_c = cluster.make_trx(carol, n("fail"), Some(&cluster.carol_sk), 11, 4);
     let _ = cluster
         .local_ctrl
         .push_transaction_speculative_with_options(&p2p_fail_a, None, &TestCluster::p2p_opts());
     let _ = cluster
         .local_ctrl
-        .push_transaction_speculative_with_options(&p2p_fail_b, None, &TestCluster::p2p_opts());
+        .push_transaction_speculative_with_options(&p2p_fail_c, None, &TestCluster::p2p_opts());
     assert!(cluster.local_ctrl.subjective_cpu_bill_for_account(alice) >= 100);
-    assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(bob), 0);
+    assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(carol), 0);
 
-    // Master kill switch `disable_subjective_billing = true` disables all charging & reporting.
+    // Master kill switch `disable_subjective_billing = true` disables all charging & reporting
+    // even when both API and P2P lanes are enabled.
     cluster
         .local_ctrl
         .update_subjective_billing(&SubjectiveBillingUpdate {
             disable_subjective_billing: Some(true),
+            disable_subjective_api_billing: Some(false),
+            disable_subjective_p2p_billing: Some(false),
             clear_accounts: vec![alice],
             ..SubjectiveBillingUpdate::default()
         })
         .unwrap();
-    let prod_fail_disabled = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 12, 2);
-    TestCluster::produce_on(
+    let prod_fail_disabled = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), 12, 4);
+    TestCluster::produce_on_with_lanes(
         &mut cluster.local_ctrl,
         &cluster.producer_signer,
-        BlockSlot::new(cluster.genesis_slot.as_u32() + 2),
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 4),
         vec![prod_fail_disabled],
+        &[SubjectiveBillingLane::Api],
+        None,
     );
     assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(alice), 0);
 }
@@ -1102,6 +1227,7 @@ fn consensus_safety_peer_block_fork_switch_and_read_isolation() {
         .local_ctrl
         .set_subjective_billing_config(SubjectiveBillingConfig {
             disable_subjective_api_billing: false,
+            subjective_cpu_leeway_us: 0,
             subjective_account_max_failures: 3,
             ..SubjectiveBillingConfig::default()
         })
@@ -1229,4 +1355,412 @@ fn consensus_safety_peer_block_fork_switch_and_read_isolation() {
         reapplied_101.outcome.action_mroot,
         peer_block_101.detailed.outcome.action_mroot
     );
+}
+
+/// Test #6: Pending speculative transaction subjective bill is cleared cleanly when that
+/// transaction commits via a peer-received block (`apply_block_detailed`) OR via local block
+/// production (`produce_block`), preventing any double-charge.
+#[test]
+fn pending_speculative_bill_clears_on_peer_block_and_local_production_without_double_charge() {
+    let mut cluster = TestCluster::new();
+    cluster
+        .local_ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+
+    let alice = n("alice");
+
+    // 1) Push valid speculative tx #1 via API -> tracked in pending ledger with non-zero bill.
+    let tx1 = cluster.make_trx(alice, n("ok"), Some(&cluster.alice_sk), 1, 1);
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&tx1, None, &TestCluster::api_opts())
+        .expect("valid speculative tx1 succeeds");
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing()
+            .pending_transaction_count(),
+        1
+    );
+    let pending_bill_1 = cluster.local_ctrl.subjective_cpu_bill_for_account(alice);
+    assert!(
+        pending_bill_1 >= 100,
+        "speculative success must record pending subjective CPU bill, got {pending_bill_1}"
+    );
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing_snapshot(Some(alice))
+            .account
+            .unwrap()
+            .failures_in_window,
+        0
+    );
+
+    // Peer produces block 101 containing tx1; local applies peer block -> pending bill cleared!
+    let peer_blk_101 = TestCluster::produce_on(
+        &mut cluster.peer_ctrl,
+        &cluster.producer_signer,
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 1),
+        vec![tx1],
+    );
+    assert_eq!(peer_blk_101.included_trx_ids.len(), 1);
+    cluster
+        .local_ctrl
+        .apply_block_detailed(&peer_blk_101.raw_signed_block)
+        .expect("peer block applies cleanly");
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing()
+            .pending_transaction_count(),
+        0,
+        "peer block commit must remove tx1 from pending subjective ledger"
+    );
+    assert_eq!(
+        cluster.local_ctrl.subjective_cpu_bill_for_account(alice),
+        0,
+        "alice pending subjective bill must drop to 0 once tx1 is committed on-chain"
+    );
+
+    // 2) Push valid speculative tx #2 via API -> tracked in pending ledger, then produced locally.
+    let tx2 = cluster.make_trx(alice, n("ok"), Some(&cluster.alice_sk), 2, 2);
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&tx2, None, &TestCluster::api_opts())
+        .expect("valid speculative tx2 succeeds");
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing()
+            .pending_transaction_count(),
+        1
+    );
+    assert!(cluster.local_ctrl.subjective_cpu_bill_for_account(alice) >= 100);
+
+    let local_blk_102 = TestCluster::produce_on(
+        &mut cluster.local_ctrl,
+        &cluster.producer_signer,
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 2),
+        vec![tx2],
+    );
+    assert_eq!(local_blk_102.included_trx_ids.len(), 1);
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing()
+            .pending_transaction_count(),
+        0,
+        "local block production commit must clear tx2 from pending subjective ledger"
+    );
+    assert_eq!(
+        cluster.local_ctrl.subjective_cpu_bill_for_account(alice),
+        0,
+        "no double-charge after tx2 commits locally"
+    );
+}
+
+/// Test #7: Produced block transaction receipt `cpu_usage_us` stays strictly objective (never
+/// inflated by the account's local subjective bill), and an independent peer validates the
+/// produced block with identical `action_mroot`.
+#[test]
+fn produced_block_receipt_cpu_usage_is_objective_and_peer_agrees() {
+    let mut cluster = TestCluster::new();
+    cluster
+        .local_ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_account_max_failures: 200,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+
+    let alice = n("alice");
+
+    // Accrue a large subjective bill (>= 20_000 us) on alice via verified failures.
+    for nonce in 1..200 {
+        if cluster.local_ctrl.subjective_cpu_bill_for_account(alice) >= 20_000 {
+            break;
+        }
+        let f = cluster.make_trx(alice, n("fail"), Some(&cluster.alice_sk), nonce, 1);
+        let _ = cluster
+            .local_ctrl
+            .push_transaction_speculative_with_options(&f, None, &TestCluster::api_opts());
+    }
+    let accrued_bill = cluster.local_ctrl.subjective_cpu_bill_for_account(alice);
+    assert!(
+        accrued_bill >= 20_000,
+        "expected alice subjective bill >= 20_000us, got {accrued_bill}"
+    );
+
+    // Produce a block containing a valid `ok` transaction from alice.
+    let valid_alice = cluster.make_trx(alice, n("ok"), Some(&cluster.alice_sk), 500, 1);
+    let produced = TestCluster::produce_on(
+        &mut cluster.local_ctrl,
+        &cluster.producer_signer,
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 1),
+        vec![valid_alice],
+    );
+    assert_eq!(produced.included_trx_ids.len(), 1);
+    assert_eq!(produced.signed_block.transactions.len(), 1);
+    let receipt_cpu_us = u64::from(produced.signed_block.transactions[0].header.cpu_usage_us);
+    assert!(
+        receipt_cpu_us >= 100 && receipt_cpu_us < accrued_bill,
+        "block receipt cpu_usage_us ({receipt_cpu_us}us) must be objective and NOT inflated by subjective bill ({accrued_bill}us)"
+    );
+
+    // Policy-free peer validates and commits the produced block with identical `action_mroot`.
+    let peer_applied = cluster
+        .peer_ctrl
+        .apply_block_detailed(&produced.raw_signed_block)
+        .expect("peer must validate block produced by subjectively-billed node");
+    assert_eq!(peer_applied.outcome.transactions_applied, 1);
+    assert_eq!(
+        peer_applied.outcome.action_mroot,
+        produced.detailed.outcome.action_mroot
+    );
+}
+
+/// Test #8 (Spring `transaction_context.cpp:229` powerup leeway math):
+/// `effective_limit = (avail - subjective_bill + subjective_cpu_leeway_us).max(0)`.
+/// When `subjective_bill >= avail` on finite-CPU `smallcpu` (`avail = 17_280 us`), default
+/// `subjective_cpu_leeway_us = 31_000 us` still allows a small powerup transaction to execute;
+/// lowering leeway to `0` OR accruing past `avail + leeway` (`48_280 us`) enforces
+/// `TxCpuUsageExceeded` (`3080004`).
+#[test]
+fn subjective_cpu_leeway_allows_powerup_when_bill_exceeds_avail_and_enforces_past_leeway() {
+    let mut cluster = TestCluster::new();
+    cluster
+        .local_ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_cpu_leeway_us: 31_000,
+            subjective_account_max_failures: 500,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+
+    let smallcpu = n("smallcpu");
+
+    // Accrue verified failure bill on `smallcpu` until `bill >= 17_280` (exceeding avail!),
+    // while `avail - bill + 31_000` remains well above a small `ok` tx's cost.
+    for nonce in 1..400 {
+        if cluster.local_ctrl.subjective_cpu_bill_for_account(smallcpu) >= 17_280 {
+            break;
+        }
+        let f = cluster.make_trx(smallcpu, n("fail"), Some(&cluster.smallcpu_sk), nonce, 1);
+        let _ = cluster
+            .local_ctrl
+            .push_transaction_speculative_with_options(&f, None, &TestCluster::api_opts());
+    }
+    let bill_above_avail = cluster.local_ctrl.subjective_cpu_bill_for_account(smallcpu);
+    assert!(
+        (17_280..17_280 + 20_000).contains(&bill_above_avail),
+        "expected bill >= avail (17_280) and well below avail+leeway, got {bill_above_avail}"
+    );
+
+    // With default 31 ms leeway, a small valid tx STILL succeeds (powerup leeway)!
+    let powerup_tx = cluster.make_trx(smallcpu, n("ok"), Some(&cluster.smallcpu_sk), 500, 1);
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&powerup_tx, None, &TestCluster::api_opts())
+        .expect("powerup tx must succeed while avail - bill + leeway covers execution");
+
+    // Lower leeway to 0 -> the same account is immediately exhausted with TxCpuUsageExceeded!
+    cluster
+        .local_ctrl
+        .update_subjective_billing(&SubjectiveBillingUpdate {
+            subjective_cpu_leeway_us: Some(0),
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+    let blocked_tx = cluster.make_trx(smallcpu, n("ok"), Some(&cluster.smallcpu_sk), 501, 1);
+    let err = cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&blocked_tx, None, &TestCluster::api_opts())
+        .expect_err("zero leeway must enforce exhaustion when bill >= avail");
+    assert!(
+        matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "expected TxCpuUsageExceeded with zero leeway, got {err}"
+    );
+
+    // Restore 31 ms leeway and accrue past `avail + leeway` (48_280 us) -> now exhausted EVEN
+    // with the 31 ms leeway!
+    cluster
+        .local_ctrl
+        .update_subjective_billing(&SubjectiveBillingUpdate {
+            subjective_cpu_leeway_us: Some(31_000),
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+    for nonce in 600..1200 {
+        if cluster.local_ctrl.subjective_cpu_bill_for_account(smallcpu) >= 17_280 + 31_000 {
+            break;
+        }
+        let f = cluster.make_trx(smallcpu, n("fail"), Some(&cluster.smallcpu_sk), nonce, 1);
+        let _ = cluster
+            .local_ctrl
+            .push_transaction_speculative_with_options(&f, None, &TestCluster::api_opts());
+    }
+    assert!(
+        cluster.local_ctrl.subjective_cpu_bill_for_account(smallcpu) >= 17_280 + 31_000,
+        "smallcpu bill must exceed avail + leeway"
+    );
+    let past_leeway_tx = cluster.make_trx(smallcpu, n("ok"), Some(&cluster.smallcpu_sk), 1300, 1);
+    let err = cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&past_leeway_tx, None, &TestCluster::api_opts())
+        .expect_err("bill >= avail + leeway must enforce TxCpuUsageExceeded");
+    assert!(
+        matches!(err, ChainError::TxCpuUsageExceeded { .. }),
+        "expected TxCpuUsageExceeded once bill >= avail + leeway, got {err}"
+    );
+}
+
+/// Test #9: Node-caused cutoffs (cooperative `cancel`, tight `hard_deadline` mid-execution, and
+/// tight `production_deadline`) NEVER charge subjective CPU or increment `failures_in_window`, and
+/// a full pending subjective-billing ledger refuses new speculative admission rather than silently
+/// admitting unbilled transactions.
+#[test]
+fn node_caused_deadline_cancel_and_pending_ledger_cap_do_not_charge_victim() {
+    let mut cluster = TestCluster::new();
+    cluster
+        .local_ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_account_max_failures: 3,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+
+    let alice = n("alice");
+    let bob = n("bob");
+
+    // Warm the WASM cache via a read-only tx so `spin` enters WASM execution deterministically
+    // and hits `hard_deadline` / `production_deadline` mid-execution.
+    let warmup_ro = {
+        let mut t = cluster
+            .make_trx(alice, n("ok"), None, 999, 1)
+            .unpack_transaction()
+            .unwrap();
+        t.actions[0].authorization.clear();
+        let stx = SignedTransaction {
+            transaction: t,
+            signatures: vec![],
+            context_free_data: vec![],
+        };
+        PackedTransaction::from_signed_transaction(&stx, CompressionType::None).unwrap()
+    };
+    cluster
+        .local_ctrl
+        .push_transaction_speculative(&warmup_ro, true)
+        .expect("read-only warm-up succeeds");
+
+    // 1) Pre-cancelled speculative push of a properly signed tx -> rejected, ZERO subjective bill.
+    let spin_cancel = cluster.make_trx(alice, n("spin"), Some(&cluster.alice_sk), 1, 1);
+    let cancel_opts = SpeculativeTrxOptions {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        subjective_billing_lane: SubjectiveBillingLane::Api,
+        ..SpeculativeTrxOptions::default()
+    };
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&spin_cancel, None, &cancel_opts)
+        .expect_err("cancelled speculative tx must fail");
+    let snap = cluster.local_ctrl.subjective_billing_snapshot(Some(alice));
+    let acct = snap.account.as_ref().unwrap();
+    assert_eq!(acct.subjective_cpu_bill_us, 0);
+    assert_eq!(acct.failures_in_window, 0);
+
+    // 2) Tight `hard_deadline` firing mid-WASM on a properly signed `spin` tx -> ZERO subjective bill.
+    let spin_hard = cluster.make_trx(alice, n("spin"), Some(&cluster.alice_sk), 2, 1);
+    let hard_opts = SpeculativeTrxOptions {
+        hard_deadline: Some(Instant::now() + Duration::from_millis(5)),
+        subjective_billing_lane: SubjectiveBillingLane::Api,
+        ..SpeculativeTrxOptions::default()
+    };
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&spin_hard, None, &hard_opts)
+        .expect_err("hard_deadline must abort spinning tx");
+    let snap = cluster.local_ctrl.subjective_billing_snapshot(Some(alice));
+    let acct = snap.account.as_ref().unwrap();
+    assert_eq!(
+        acct.subjective_cpu_bill_us, 0,
+        "node-caused hard_deadline cutoff must NOT charge subjective CPU"
+    );
+    assert_eq!(
+        acct.failures_in_window, 0,
+        "node-caused hard_deadline cutoff must NOT increment failures_in_window"
+    );
+
+    // 3) Tight `production_deadline` during local block production on a properly signed `spin` tx ->
+    //    rejected transiently (`!permanent`), ZERO subjective bill and ZERO failure count.
+    let spin_prod = cluster.make_trx(alice, n("spin"), Some(&cluster.alice_sk), 3, 1);
+    let produced = TestCluster::produce_on_with_lanes(
+        &mut cluster.local_ctrl,
+        &cluster.producer_signer,
+        BlockSlot::new(cluster.genesis_slot.as_u32() + 1),
+        vec![spin_prod],
+        &[SubjectiveBillingLane::Api],
+        Some(Instant::now() + Duration::from_millis(5)),
+    );
+    assert!(produced.included_trx_ids.is_empty());
+    assert_eq!(produced.rejected_transactions.len(), 1);
+    assert!(
+        !produced.rejected_transactions[0].permanent,
+        "production_deadline abort must be transient (not permanent mempool drop), got: {:?}",
+        produced.rejected_transactions[0]
+    );
+    let snap = cluster.local_ctrl.subjective_billing_snapshot(Some(alice));
+    let acct = snap.account.as_ref().unwrap();
+    assert_eq!(
+        acct.subjective_cpu_bill_us, 0,
+        "production_deadline abort must NOT charge subjective CPU"
+    );
+    assert_eq!(
+        acct.failures_in_window, 0,
+        "production_deadline abort must NOT increment failures_in_window"
+    );
+
+    // 4) Pending subjective billing ledger cap: refuses speculative admission rather than silently
+    //    admitting unbilled transactions when full!
+    cluster
+        .local_ctrl
+        .subjective_billing_mut()
+        .set_max_pending_trxs(1);
+    let ok_alice = cluster.make_trx(alice, n("ok"), Some(&cluster.alice_sk), 10, 2);
+    cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&ok_alice, None, &TestCluster::api_opts())
+        .expect("first pending tx within cap succeeds");
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing()
+            .pending_transaction_count(),
+        1
+    );
+
+    let ok_bob = cluster.make_trx(bob, n("ok"), Some(&cluster.bob_sk), 11, 2);
+    let err = cluster
+        .local_ctrl
+        .push_transaction_speculative_with_options(&ok_bob, None, &TestCluster::api_opts())
+        .expect_err("second speculative tx must be refused when pending ledger is at capacity");
+    assert!(
+        matches!(err, ChainError::ValidationFailed { ref reason, .. } if reason.contains("pending transaction ledger is full")),
+        "expected pending ledger capacity refusal, got: {err}"
+    );
+    assert_eq!(
+        cluster
+            .local_ctrl
+            .subjective_billing()
+            .pending_transaction_count(),
+        1
+    );
+    assert_eq!(cluster.local_ctrl.subjective_cpu_bill_for_account(bob), 0);
 }

@@ -11647,10 +11647,12 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
         false
     } else {
         let now_sec = pool_now_sec(ctx);
-        match ctx
-            .mempool
-            .insert_with_pre_recovered(packed_trx, pre_recovered, now_sec)
-        {
+        match ctx.mempool.insert_with_pre_recovered_and_lane(
+            packed_trx,
+            pre_recovered,
+            opts.subjective_billing_lane,
+            now_sec,
+        ) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(_) => false,
@@ -15296,9 +15298,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         .slot_to_timestamp_us(target_slot)
         .unwrap_or_else(|_| ctx.clock_now())
         / 1_000_000) as u32;
-    let (candidates, pre_recovered_txs) = ctx
+    let (candidates, pre_recovered_txs, candidate_lanes) = ctx
         .mempool
-        .snapshot_candidates_with_pre_recovered(512, slot_sec);
+        .snapshot_candidates_with_pre_recovered_and_lanes(512, slot_sec);
     if !pre_recovered_txs.is_empty() {
         ctx.fast_path_counters
             .prerecover_mempool_hints_supplied
@@ -15333,7 +15335,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     } else {
         ctx.key_store.as_ref()
     };
-    let produced = match ctx.ctrl.produce_block_with_pre_recovered(
+    let produced = match ctx.ctrl.produce_block_with_pre_recovered_and_lanes(
         ProduceBlockRequest {
             slot: target_slot,
             expected_producer: Some(scheduled),
@@ -15346,6 +15348,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             production_deadline,
         },
         &pre_recovered_txs,
+        &candidate_lanes,
         block_signer,
         None,
     ) {

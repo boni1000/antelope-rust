@@ -63,7 +63,8 @@ pub const MAX_SUBJECTIVE_DECAY_TIME_MINUTES: u32 = 525_600;
 /// Microseconds per minute (`60 * 1_000_000`).
 const US_PER_MINUTE: u64 = 60_000_000;
 
-/// Origin lane for speculative admission or local block production.
+/// Origin lane for speculative admission and subsequent local block production
+/// (matching Spring `producer_plugin.cpp:2575`: `api_trx` vs P2P).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectiveBillingLane {
@@ -74,9 +75,6 @@ pub enum SubjectiveBillingLane {
     /// P2P gossiped transactions.
     /// Skipped when `disable_subjective_p2p_billing == true`.
     P2p,
-    /// Local block production (`produce_block`).
-    /// Active unless `disable_subjective_billing == true` or the account is exempt.
-    Producing,
 }
 
 /// Validation error for subjective billing configuration or live updates.
@@ -107,6 +105,14 @@ pub enum SubjectiveBillingError {
     /// Empty partial update payload (`{}`).
     #[error("set_subjective_billing requires at least one field to update")]
     EmptyUpdate,
+    /// Pending speculative subjective billing ledger is at capacity after pruning expired entries.
+    #[error(
+        "subjective billing pending transaction ledger is full ({limit} active pending transactions)"
+    )]
+    PendingLedgerFull {
+        /// Configured pending transaction ledger cap.
+        limit: usize,
+    },
 }
 
 /// Validates Spring `subjective_cpu_leeway_us` (`>= 0`).
@@ -441,17 +447,33 @@ impl SubjectiveBillingEngine {
         }
     }
 
-    /// Creates a new engine with an explicit account capacity cap (primarily for bounded-memory tests).
+    /// Creates a new engine with explicit account and pending-transaction capacity caps
+    /// (primarily for bounded-memory and pending-cap refusal tests).
     #[must_use]
-    pub fn with_max_accounts(config: SubjectiveBillingConfig, max_accounts: usize) -> Self {
-        let cap = max_accounts.max(1);
+    pub fn with_limits(
+        config: SubjectiveBillingConfig,
+        max_accounts: usize,
+        max_pending_trxs: usize,
+    ) -> Self {
         Self {
             config,
             accounts: BTreeMap::new(),
             pending_trxs: HashMap::new(),
-            max_accounts: cap,
-            max_pending_trxs: cap,
+            max_accounts: max_accounts.max(1),
+            max_pending_trxs: max_pending_trxs.max(1),
         }
+    }
+
+    /// Creates a new engine with an explicit account capacity cap (primarily for bounded-memory tests).
+    #[must_use]
+    pub fn with_max_accounts(config: SubjectiveBillingConfig, max_accounts: usize) -> Self {
+        let cap = max_accounts.max(1);
+        Self::with_limits(config, cap, cap)
+    }
+
+    /// Updates the pending transaction ledger cap (primarily for tests).
+    pub fn set_max_pending_trxs(&mut self, max_pending_trxs: usize) {
+        self.max_pending_trxs = max_pending_trxs.max(1);
     }
 
     /// Returns the active [`SubjectiveBillingConfig`].
@@ -542,11 +564,22 @@ impl SubjectiveBillingEngine {
         Ok(())
     }
 
-    /// Returns `true` iff `account` is exempt from subjective billing (either globally disabled or
-    /// present in `disable_subjective_account_billing`).
+    /// Returns `true` iff subjective billing is effectively disabled across all lanes:
+    /// either the master switch `disable_subjective_billing` is set, OR both
+    /// `disable_subjective_api_billing` and `disable_subjective_p2p_billing` are set
+    /// (matching Spring `producer_plugin.cpp:1457`).
+    #[must_use]
+    pub const fn is_effectively_disabled(&self) -> bool {
+        self.config.disable_subjective_billing
+            || (self.config.disable_subjective_api_billing
+                && self.config.disable_subjective_p2p_billing)
+    }
+
+    /// Returns `true` iff `account` is exempt from subjective billing (either effectively disabled
+    /// across all lanes or present in `disable_subjective_account_billing`).
     #[must_use]
     pub fn is_account_disabled(&self, account: Name) -> bool {
-        self.config.disable_subjective_billing
+        self.is_effectively_disabled()
             || self
                 .config
                 .disable_subjective_account_billing
@@ -562,7 +595,6 @@ impl SubjectiveBillingEngine {
         match lane {
             SubjectiveBillingLane::Api => self.config.disable_subjective_api_billing,
             SubjectiveBillingLane::P2p => self.config.disable_subjective_p2p_billing,
-            SubjectiveBillingLane::Producing => false,
         }
     }
 
@@ -677,8 +709,38 @@ impl SubjectiveBillingEngine {
         }
     }
 
+    /// Checks whether the pending speculative transaction ledger can accept a new entry for
+    /// `(lane, accounts)`. First prunes any expired pending entries; if the ledger is STILL at
+    /// `max_pending_trxs`, returns [`SubjectiveBillingError::PendingLedgerFull`] so callers
+    /// refuse speculative admission rather than silently admitting unbilled transactions.
+    pub fn ensure_pending_capacity(
+        &mut self,
+        lane: SubjectiveBillingLane,
+        accounts: &[Name],
+        now_us: i64,
+        block_num: u32,
+    ) -> Result<(), SubjectiveBillingError> {
+        let needs_tracking = accounts
+            .iter()
+            .any(|&a| !self.is_lane_disabled_for_account(lane, a));
+        if !needs_tracking || self.pending_trxs.len() < self.max_pending_trxs {
+            return Ok(());
+        }
+        self.expire_pending_trxs(now_us, block_num);
+        if self.pending_trxs.len() >= self.max_pending_trxs {
+            return Err(SubjectiveBillingError::PendingLedgerFull {
+                limit: self.max_pending_trxs,
+            });
+        }
+        Ok(())
+    }
+
     /// Records pending subjective CPU for a speculatively accepted transaction on `Api`/`P2p`
-    /// lanes (never `Producing`, where succeeded transactions are billed objectively on-chain).
+    /// lanes (never during block production, where succeeded transactions are billed objectively
+    /// on-chain).
+    ///
+    /// Returns [`SubjectiveBillingError::PendingLedgerFull`] if the pending ledger remains full
+    /// after pruning expired entries so callers never silently admit an unbilled transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn record_speculative_success(
         &mut self,
@@ -689,15 +751,12 @@ impl SubjectiveBillingEngine {
         elapsed_us: u64,
         now_us: i64,
         block_num: u32,
-    ) {
-        if matches!(lane, SubjectiveBillingLane::Producing)
-            || accounts.is_empty()
-            || elapsed_us == 0
-        {
-            return;
+    ) -> Result<(), SubjectiveBillingError> {
+        if accounts.is_empty() || elapsed_us == 0 {
+            return Ok(());
         }
         if self.pending_trxs.contains_key(&trx_id) {
-            return;
+            return Ok(());
         }
         let billed_accounts: Vec<Name> = accounts
             .iter()
@@ -705,12 +764,14 @@ impl SubjectiveBillingEngine {
             .filter(|&a| !self.is_lane_disabled_for_account(lane, a))
             .collect();
         if billed_accounts.is_empty() {
-            return;
+            return Ok(());
         }
         if self.pending_trxs.len() >= self.max_pending_trxs {
             self.expire_pending_trxs(now_us, block_num);
             if self.pending_trxs.len() >= self.max_pending_trxs {
-                return;
+                return Err(SubjectiveBillingError::PendingLedgerFull {
+                    limit: self.max_pending_trxs,
+                });
             }
         }
         for &acct in &billed_accounts {
@@ -730,6 +791,7 @@ impl SubjectiveBillingEngine {
             },
         );
         self.enforce_account_cap(block_num, now_us);
+        Ok(())
     }
 
     /// Cleans up pending subjective entries included in a newly committed block, transitions
@@ -906,14 +968,7 @@ mod tests {
 
         // Unverified auth must be a strict no-op.
         eng.record_failure(SubjectiveBillingLane::Api, &[alice], 5_000, t0, 10, false);
-        eng.record_failure(
-            SubjectiveBillingLane::Producing,
-            &[alice],
-            9_000,
-            t0,
-            10,
-            false,
-        );
+        eng.record_failure(SubjectiveBillingLane::P2p, &[alice], 9_000, t0, 10, false);
         assert_eq!(eng.get_subjective_bill(alice, t0), 0);
         assert_eq!(eng.failures_in_window(alice, 10), 0);
         assert_eq!(eng.tracked_account_count(), 0);
@@ -937,28 +992,21 @@ mod tests {
         let t0 = 1_000_000_000_i64;
 
         for _ in 0..3 {
-            eng.record_failure(
-                SubjectiveBillingLane::Producing,
-                &[alice],
-                1_000,
-                t0,
-                100,
-                true,
-            );
+            eng.record_failure(SubjectiveBillingLane::Api, &[alice], 1_000, t0, 100, true);
         }
         assert_eq!(eng.get_subjective_bill(alice, t0), 3_000);
         assert_eq!(
-            eng.check_failure_throttle(SubjectiveBillingLane::Producing, &[alice], 100),
+            eng.check_failure_throttle(SubjectiveBillingLane::Api, &[alice], 100),
             Some((alice, 3))
         );
         // Still within 2-block window at block 101.
         assert_eq!(
-            eng.check_failure_throttle(SubjectiveBillingLane::Producing, &[alice], 101),
+            eng.check_failure_throttle(SubjectiveBillingLane::Api, &[alice], 101),
             Some((alice, 3))
         );
         // Window expires at block 102.
         assert_eq!(
-            eng.check_failure_throttle(SubjectiveBillingLane::Producing, &[alice], 102),
+            eng.check_failure_throttle(SubjectiveBillingLane::Api, &[alice], 102),
             None
         );
 
@@ -1028,5 +1076,89 @@ mod tests {
             );
         }
         assert!(eng.tracked_account_count() <= 3);
+    }
+
+    #[test]
+    fn pending_ledger_cap_refuses_admission_instead_of_silently_unbilling() {
+        let mut eng = SubjectiveBillingEngine::with_limits(
+            SubjectiveBillingConfig {
+                disable_subjective_api_billing: false,
+                ..SubjectiveBillingConfig::default()
+            },
+            10,
+            2,
+        );
+        let alice = n("alice");
+        let t0 = 1_000_000_000_i64;
+        let id1 = Checksum256::from_bytes([1u8; 32]);
+        let id2 = Checksum256::from_bytes([2u8; 32]);
+        let id3 = Checksum256::from_bytes([3u8; 32]);
+
+        eng.record_speculative_success(
+            SubjectiveBillingLane::Api,
+            id1,
+            t0 + 10_000_000,
+            &[alice],
+            200,
+            t0,
+            10,
+        )
+        .unwrap();
+        eng.record_speculative_success(
+            SubjectiveBillingLane::Api,
+            id2,
+            t0 + 60_000_000,
+            &[alice],
+            200,
+            t0,
+            10,
+        )
+        .unwrap();
+
+        // At cap with unexpired entries -> MUST refuse admission rather than silently admitting unbilled.
+        assert!(matches!(
+            eng.ensure_pending_capacity(SubjectiveBillingLane::Api, &[alice], t0, 10),
+            Err(SubjectiveBillingError::PendingLedgerFull { limit: 2 })
+        ));
+        assert!(matches!(
+            eng.record_speculative_success(
+                SubjectiveBillingLane::Api,
+                id3,
+                t0 + 60_000_000,
+                &[alice],
+                200,
+                t0,
+                10,
+            ),
+            Err(SubjectiveBillingError::PendingLedgerFull { limit: 2 })
+        ));
+
+        // Once id1 expires at t0 + 10s, capacity frees up cleanly and id3 is accepted.
+        let t_later = t0 + 15_000_000;
+        eng.ensure_pending_capacity(SubjectiveBillingLane::Api, &[alice], t_later, 40)
+            .expect("expired pending tx should be pruned to free capacity");
+        eng.record_speculative_success(
+            SubjectiveBillingLane::Api,
+            id3,
+            t_later + 60_000_000,
+            &[alice],
+            200,
+            t_later,
+            40,
+        )
+        .unwrap();
+        assert_eq!(eng.pending_transaction_count(), 2);
+    }
+
+    #[test]
+    fn spring_defaults_disable_subjective_billing_globally_when_both_lanes_disabled() {
+        let mut eng = SubjectiveBillingEngine::default();
+        assert!(eng.is_effectively_disabled());
+        let alice = n("alice");
+        let t0 = 1_000_000_000_i64;
+        eng.record_failure(SubjectiveBillingLane::Api, &[alice], 500, t0, 10, true);
+        eng.record_failure(SubjectiveBillingLane::P2p, &[alice], 500, t0, 10, true);
+        assert_eq!(eng.get_subjective_bill(alice, t0), 0);
+        assert_eq!(eng.failures_in_window(alice, 10), 0);
     }
 }

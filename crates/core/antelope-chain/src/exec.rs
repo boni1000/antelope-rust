@@ -2335,6 +2335,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &self.subjective_billing
     }
 
+    /// Returns a mutable reference to the active [`SubjectiveBillingEngine`] (primarily for tests
+    /// configuring custom pending-ledger caps).
+    pub fn subjective_billing_mut(&mut self) -> &mut SubjectiveBillingEngine {
+        &mut self.subjective_billing
+    }
+
     /// Returns the active local-policy [`SubjectiveBillingConfig`].
     #[must_use]
     pub const fn subjective_billing_config(&self) -> &SubjectiveBillingConfig {
@@ -3244,6 +3250,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let cfg = load_chain_config(&tx_session)?;
         let lane = opts.subjective_billing_lane;
+        let hit_node_cutoff = || {
+            opts.cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+                || opts.hard_deadline.is_some_and(|cap| Instant::now() >= cap)
+        };
         // SB-08: explicitly reset `authorization_verified = false` at the start of every
         // non-read-only transaction attempt; set `true` ONLY after `check_authorization` succeeds.
         let mut authorization_verified = false;
@@ -3270,20 +3282,34 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             let b = budget.max(1);
             (0, b, b, None, None)
         } else {
-            if !dry_run
-                && let Some((throttled_acct, count)) = self
+            if !dry_run {
+                if let Some((throttled_acct, count)) = self
                     .subjective_billing
                     .check_failure_throttle(lane, &billed_accounts, block_num)
-            {
-                return Err(ChainError::TxCpuUsageExceeded {
-                    block_num,
-                    reason: format!(
-                        "account {throttled_acct} exceeded subjective_account_max_failures ({count} >= {})",
-                        self.subjective_billing
-                            .config()
-                            .subjective_account_max_failures
-                    ),
-                });
+                {
+                    return Err(ChainError::TxCpuUsageExceeded {
+                        block_num,
+                        reason: format!(
+                            "account {throttled_acct} exceeded subjective_account_max_failures ({count} >= {})",
+                            self.subjective_billing
+                                .config()
+                                .subjective_account_max_failures
+                        ),
+                    });
+                }
+                // Refuse speculative admission rather than silently admitting unbilled transactions
+                // if the pending subjective billing ledger remains at capacity after pruning.
+                self.subjective_billing
+                    .ensure_pending_capacity(
+                        lane,
+                        &billed_accounts,
+                        pending_block_time_us,
+                        block_num,
+                    )
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: e.to_string(),
+                    })?;
             }
             if self.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
                 return Err(ChainError::ValidationFailed {
@@ -3373,7 +3399,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             {
                 Ok(n) => n,
                 Err(err) => {
-                    if !dry_run && authorization_verified {
+                    if !dry_run && authorization_verified && !hit_node_cutoff() {
                         let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                             .unwrap_or(u64::MAX)
                             .max(u64::from(cfg.min_transaction_cpu_usage))
@@ -3408,9 +3434,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     Some(&self.resource_greylist),
                     (!dry_run).then_some((&self.subjective_billing, lane, pending_block_time_us)),
                 )?;
+            let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(objective_cap));
             let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
             if acct_cpu_limit < min_cpu {
-                if !dry_run && authorization_verified {
+                if !dry_run && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(min_cpu)
@@ -3431,10 +3458,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     ),
                 });
             }
-            if let Some(sub_cpu) = subjective_cpu_limit
+            if let Some(sub_cpu) = effective_subjective_cap
                 && sub_cpu < min_cpu
             {
-                if !dry_run && authorization_verified {
+                if !dry_run && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(min_cpu)
@@ -3458,7 +3485,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             if let Some(gl_cpu) = greylist_cpu_limit
                 && gl_cpu < min_cpu
             {
-                if !dry_run && authorization_verified {
+                if !dry_run && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(min_cpu)
@@ -3485,21 +3512,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .min(objective_cap)
                 .min(acct_cpu_limit.saturating_add(leeway_us))
                 .min(self.validation_deadline_us);
-            let effective_after_sub =
-                subjective_cpu_limit.map_or(acct_cpu_limit, |s| acct_cpu_limit.min(s));
-            let effective_acct_cpu =
-                greylist_cpu_limit.map_or(effective_after_sub, |g| effective_after_sub.min(g));
-            let budget = self
-                .max_speculative_transaction_time_us
-                .min(objective_cap)
-                .min(effective_acct_cpu.saturating_add(leeway_us))
-                .min(self.validation_deadline_us);
+            let mut budget = objective_budget;
+            // `effective_subjective_cap` already includes `+ leeway_us` (Spring transaction_context.cpp:229).
+            if let Some(sub_cap) = effective_subjective_cap {
+                budget = budget.min(sub_cap);
+            }
+            if let Some(gl_cpu) = greylist_cpu_limit {
+                budget = budget.min(gl_cpu.saturating_add(leeway_us));
+            }
             (
                 net_usage,
                 budget.max(1),
                 objective_budget.max(1),
                 greylist_cpu_limit,
-                subjective_cpu_limit,
+                effective_subjective_cap,
             )
         };
 
@@ -3555,10 +3581,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let (trace, _digests, _proposals, _tx_pending_limits, _) = match exec_res {
             Ok(out) => out,
             Err(tx_err) => {
+                // SB-08 + Spring parity: never charge subjective failure CPU or increment failure
+                // counts on unverified auth, node-caused hard-deadline/cancellation cutoffs,
+                // transient budget deferrals, or non-deterministic runtime/storage errors.
                 if !read_only
                     && !dry_run
                     && authorization_verified
-                    && !matches!(tx_err, TxExecError::TransientBudget(_))
+                    && matches!(tx_err, TxExecError::Permanent(_))
+                    && !hit_node_cutoff()
                 {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
@@ -3584,7 +3614,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     u64::from(r.cpu_usage_us)
                 });
             let expiration_us = i64::from(trx.header.expiration).saturating_mul(1_000_000);
-            self.subjective_billing.record_speculative_success(
+            if let Err(e) = self.subjective_billing.record_speculative_success(
                 lane,
                 trx_id,
                 expiration_us,
@@ -3592,7 +3622,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 billed_cpu_us,
                 pending_block_time_us,
                 block_num,
-            );
+            ) {
+                tx_session.undo()?;
+                drop(blk);
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: e.to_string(),
+                });
+            }
         }
 
         // Explicitly roll back transaction & speculative block session so zero mutations escape.
@@ -4409,7 +4446,30 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
-        self.produce_block_with_pq_qc(req, None, None, pre_recovered_txs, signer, sink)
+        self.produce_block_with_pre_recovered_and_lanes(req, pre_recovered_txs, &[], signer, sink)
+    }
+
+    /// Produces, signs, and commits one Proper Savanna Block at `req.slot` extending the current
+    /// controller head, supplying both optional off-thread [`PreRecoveredTx`] hints and per-tx
+    /// [`SubjectiveBillingLane`] origin lanes aligned 1:1 with `req.candidate_transactions`
+    /// (entries beyond `candidate_lanes.len()` default to [`SubjectiveBillingLane::Api`]).
+    pub fn produce_block_with_pre_recovered_and_lanes(
+        &mut self,
+        req: ProduceBlockRequest,
+        pre_recovered_txs: &[PreRecoveredTx],
+        candidate_lanes: &[SubjectiveBillingLane],
+        signer: &dyn BlockSigner,
+        sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<ProducedBlockOutcome, ChainError> {
+        self.produce_block_with_pq_qc_and_lanes(
+            req,
+            None,
+            None,
+            pre_recovered_txs,
+            candidate_lanes,
+            signer,
+            sink,
+        )
     }
 
     /// Produces, signs, and commits one Proper Savanna Block at `req.slot` extending the current
@@ -4422,6 +4482,30 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         pq_qc: Option<PqQc>,
         pq_qc_proof: Option<&VerifiedPqQcProof>,
         pre_recovered_txs: &[PreRecoveredTx],
+        signer: &dyn BlockSigner,
+        sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<ProducedBlockOutcome, ChainError> {
+        self.produce_block_with_pq_qc_and_lanes(
+            req,
+            pq_qc,
+            pq_qc_proof,
+            pre_recovered_txs,
+            &[],
+            signer,
+            sink,
+        )
+    }
+
+    /// Full block production entry point with optional post-quantum [`PqQc`], pre-recovered hints,
+    /// and per-candidate [`SubjectiveBillingLane`] origin lanes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn produce_block_with_pq_qc_and_lanes(
+        &mut self,
+        req: ProduceBlockRequest,
+        pq_qc: Option<PqQc>,
+        pq_qc_proof: Option<&VerifiedPqQcProof>,
+        pre_recovered_txs: &[PreRecoveredTx],
+        candidate_lanes: &[SubjectiveBillingLane],
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
@@ -4828,13 +4912,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 continue;
             }
 
+            let tx_lane = candidate_lanes
+                .get(tx_idx)
+                .copied()
+                .unwrap_or(SubjectiveBillingLane::Api);
             let billed_accounts =
                 collect_billed_accounts(trx, self.features.only_bill_first_authorizer_enabled());
-            if let Some((throttled_acct, count)) = self.subjective_billing.check_failure_throttle(
-                SubjectiveBillingLane::Producing,
-                &billed_accounts,
-                block_num,
-            ) {
+            if let Some((throttled_acct, count)) =
+                self.subjective_billing
+                    .check_failure_throttle(tx_lane, &billed_accounts, block_num)
+            {
                 rejected_transactions.push(RejectedMempoolTransaction {
                     trx_id,
                     reason: format!(
@@ -4865,6 +4952,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 remaining_block_cpu,
                 req.production_deadline,
                 &self.subjective_billing,
+                tx_lane,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits, input_ram_delta)) => {
                     let receipt_header = trace.receipt.unwrap_or(TransactionReceiptHeader {
@@ -4893,18 +4981,24 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 Err(failure) => {
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
+                    let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
                         TxExecError::TransientBudget(e) => (e, true),
                         TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
                     };
-                    // SB-08: charge subjective failure CPU and increment failure count ONLY when
-                    // `authorization_verified == true` and the rejection is not a transient
-                    // block-budget / slot-deadline deferral.
-                    if failure.authorization_verified && !is_budget_deferral {
+                    let prod_deadline_hit = req
+                        .production_deadline
+                        .is_some_and(|cutoff| Instant::now() >= cutoff);
+                    // SB-08 + Spring parity: charge subjective failure CPU and increment failure
+                    // count ONLY on genuine permanent transaction errors with
+                    // `authorization_verified == true` (NEVER on transient budget deferrals,
+                    // block production deadline cutoffs, or non-deterministic runtime errors).
+                    if failure.authorization_verified && is_permanent_tx_error && !prod_deadline_hit
+                    {
                         let charge_us =
                             failure.elapsed_us.max(u64::from(failure.min_cpu_us)).max(1);
                         self.subjective_billing.record_failure(
-                            SubjectiveBillingLane::Producing,
+                            tx_lane,
                             &billed_accounts,
                             charge_us,
                             pending_block_time_us,
@@ -6170,6 +6264,13 @@ impl TxDeadline {
         self.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
+    /// Returns `true` iff a node-imposed cutoff fired (cooperative cancellation or `hard_cap`
+    /// wall-clock deadline such as an HTTP/P2P caller budget or block production deadline).
+    #[inline]
+    fn hit_node_cutoff(&self) -> bool {
+        self.is_cancelled() || self.hard_cap.is_some_and(|cap| Instant::now() >= cap)
+    }
+
     #[inline]
     fn host_deadline(&self) -> Option<Instant> {
         self.deadline
@@ -6275,6 +6376,12 @@ fn classify_deadline_err(
     } = billing_mode
     {
         let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
+        if tx_deadline.hit_node_cutoff() && elapsed_us < *tx_self_cap_us {
+            return TxExecError::TransientBudget(ChainError::ValidationFailed {
+                block_num,
+                reason,
+            });
+        }
         if elapsed_us >= *tx_self_cap_us {
             return TxExecError::Permanent(ChainError::ValidationFailed { block_num, reason });
         }
@@ -6307,6 +6414,12 @@ fn classify_deadline_err(
         subjective_cpu_cap_us,
     } = billing_mode
     {
+        if tx_deadline.hit_node_cutoff() {
+            return TxExecError::TransientBudget(ChainError::ValidationFailed {
+                block_num,
+                reason,
+            });
+        }
         let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
         if elapsed_us < *max_time_us
             && let Some(sub_cap) = *subjective_cpu_cap_us
@@ -6604,9 +6717,14 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
             if let Some((sb, lane, now_us)) = subjective {
                 let sub_bill = sb.get_subjective_bill_for_lane(lane, acct, now_us);
                 if sub_bill > 0 {
-                    let after_sub = avail.saturating_sub(sub_bill);
+                    // Spring `transaction_context.cpp:229`:
+                    // `account_cpu_limit - subjective_cpu_bill_us + leeway` ("Add leeway to allow powerup").
+                    let leeway = sb.subjective_cpu_leeway_us();
+                    let after_sub_with_leeway =
+                        (i128::from(avail) - i128::from(sub_bill) + i128::from(leeway)).max(0);
+                    let capped = u64::try_from(after_sub_with_leeway).unwrap_or(u64::MAX);
                     min_subjective_avail =
-                        Some(min_subjective_avail.map_or(after_sub, |prev| prev.min(after_sub)));
+                        Some(min_subjective_avail.map_or(capped, |prev| prev.min(capped)));
                 }
             }
         }
@@ -6847,6 +6965,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     remaining_block_cpu_us: u64,
     production_deadline: Option<Instant>,
     subjective_billing: &SubjectiveBillingEngine,
+    tx_lane: SubjectiveBillingLane,
 ) -> Result<ExecutedTxOutput, ProducingTxFailure> {
     let tx_start = Instant::now();
     // SB-08: explicitly reset `authorization_verified = false` at the start of every attempt;
@@ -6994,13 +7113,10 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             env.block_num,
             &env.block_pending_limits.borrow(),
             env.resource_greylist,
-            Some((
-                subjective_billing,
-                SubjectiveBillingLane::Producing,
-                env.pending_block_time_us,
-            )),
+            Some((subjective_billing, tx_lane, env.pending_block_time_us)),
         )
         .map_err(|e| make_fail(e.into(), authorization_verified, min_cpu_us))?;
+    let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(tx_self_cap_us));
     let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
     if acct_cpu_limit < min_cpu {
         return Err(make_fail(
@@ -7014,7 +7130,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             min_cpu_us,
         ));
     }
-    if let Some(sub_cpu) = subjective_cpu_limit
+    if let Some(sub_cpu) = effective_subjective_cap
         && sub_cpu < min_cpu
     {
         return Err(make_fail(
@@ -7058,7 +7174,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             min_cpu_us,
         ));
     }
-    if let Some(sub_cpu) = subjective_cpu_limit
+    if let Some(sub_cpu) = effective_subjective_cap
         && initial_cpu > sub_cpu
     {
         return Err(make_fail(
@@ -7117,18 +7233,20 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     };
 
     let leeway_us = subjective_billing.subjective_cpu_leeway_us();
-    let effective_after_sub =
-        subjective_cpu_limit.map_or(tx_self_cap_us, |sub_cpu| tx_self_cap_us.min(sub_cpu));
-    let effective_after_gl = greylist_cpu_limit.map_or(effective_after_sub, |gl_cpu| {
-        effective_after_sub.min(gl_cpu)
-    });
-    let effective_budget_us = effective_after_gl
+    let mut effective_budget_us = tx_self_cap_us
         .saturating_add(leeway_us)
         .min(env.deadline_us)
         .min(u64::from(cfg.max_transaction_cpu_usage))
         .min(remaining_block_cpu_us)
-        .min(remaining_prod_us)
-        .max(1);
+        .min(remaining_prod_us);
+    // `effective_subjective_cap` already includes `+ leeway_us` (Spring transaction_context.cpp:229).
+    if let Some(sub_cap) = effective_subjective_cap {
+        effective_budget_us = effective_budget_us.min(sub_cap);
+    }
+    if let Some(gl_cpu) = greylist_cpu_limit {
+        effective_budget_us = effective_budget_us.min(gl_cpu.saturating_add(leeway_us));
+    }
+    let effective_budget_us = effective_budget_us.max(1);
     let tx_deadline = TxDeadline::from_budget(tx_start, effective_budget_us, production_deadline);
 
     execute_transaction_body(
@@ -7148,7 +7266,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             min_cpu_us: cfg.min_transaction_cpu_usage,
             tx_self_cap_us,
             greylist_cpu_cap_us: greylist_cpu_limit,
-            subjective_cpu_cap_us: subjective_cpu_limit,
+            subjective_cpu_cap_us: effective_subjective_cap,
             remaining_block_cpu_us,
             production_deadline,
         },
