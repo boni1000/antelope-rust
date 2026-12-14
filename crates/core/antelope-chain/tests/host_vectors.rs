@@ -92,7 +92,7 @@ const ED25519_VERIFY: Vendored = Vendored {
 const FNDSA_VERIFY: Vendored = Vendored {
     name: "fndsa_verify.json",
     text: include_str!("fixtures/host-vectors/fndsa_verify.json"),
-    sha256_lf: "7df11a796ee58352603b4181ebce99756caaf89f5bf3062bd4da0edfa5c685de",
+    sha256_lf: "d750ab185b181ab6df5facdeeeb3ed893bf85090e1b362f760c0b0c913ac5dcc",
 };
 
 /// Written by `tools/host-vectors/gen_lms.mjs`; regenerating it must give the same bytes.
