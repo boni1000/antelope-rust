@@ -7295,6 +7295,7 @@ impl NodeRuntime {
                             let _ = trx_ev_tx.send((peer_addr, raw_payload, charge));
                         }
                         InboundP2pEvent::Vote {
+                            topology_received_us,
                             peer_addr,
                             vote,
                             charge,
@@ -7305,10 +7306,11 @@ impl NodeRuntime {
                             // verifies the signature and closes the connection on a bad vote;
                             // only verified votes are relayed and aggregated. The charge is
                             // held until the vote is verified or parked for its block.
-                            let _ = pump_votes.submit(
+                            let _ = pump_votes.submit_with_receipt(
                                 &VotePeer::inbound(peer_addr, peer),
                                 vote,
                                 Some(charge),
+                                topology_received_us,
                             );
                         }
                         InboundP2pEvent::PqVote { charge, .. } => {
@@ -16209,6 +16211,12 @@ async fn hand_verified_vote_to_writer(
     match writer.ingest_vote(verified.vote().clone()).await {
         Ok(outcome) => {
             record_vote_telemetry(telemetry, &outcome);
+            if matches!(outcome, ForkVoteOutcome::Accepted { .. })
+                && let Some(topology) = telemetry.topology.get()
+                && let Some((producer, received_us)) = verified.topology_sample()
+            {
+                topology.record_vote(verified.vote().block_id, producer, received_us);
+            }
             if matches!(
                 outcome,
                 ForkVoteOutcome::Accepted { .. } | ForkVoteOutcome::Duplicate
@@ -17941,8 +17949,8 @@ async fn run_outbound_p2p_session(
             }
             continue;
         }
-        let receipt_us =
-            (matches!(peeked, Some((7, _))) && topology_service.is_some()).then(current_unix_us);
+        let receipt_us = (matches!(peeked, Some((7 | 9, _))) && topology_service.is_some())
+            .then(current_unix_us);
         if matches!(peeked, Some((15, _))) {
             // Checked even when the link's BP authority is not current; then not delivered.
             if !topology.receive(&raw_payload, !stale_authority) {
@@ -18244,7 +18252,7 @@ async fn run_outbound_p2p_session(
                 // PRR-046: verified off the chain writer; relayed only once verified. No inbound
                 // vote sub-budget charge here: outbound peers are operator-configured, and their
                 // queued votes are still bounded by the vote processor's per-connection quota.
-                let _ = votes.submit(&vote_peer, vote, None);
+                let _ = votes.submit_with_receipt(&vote_peer, vote, None, receipt_us);
             }
             NetMessage::PqVote(_) => {
                 // PRR-046: never awaited here and never sent to the chain writer.

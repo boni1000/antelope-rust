@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use antelope_crypto::bls::{PreparedBlsMessage, bls_verify_prepared_message};
 use antelope_crypto::{BlsPublicKey, BlsSignature, savanna_weak_digest};
 use antelope_finality::FinalizerPolicy;
-use antelope_primitives::{BlockHeader, Checksum256};
+use antelope_primitives::{BlockHeader, Checksum256, Name};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::p2p::{GoAwayReason, VoteMessage};
@@ -431,20 +431,45 @@ pub(crate) enum VoteSubmit {
 /// and handed to the writer instead of being discarded as a duplicate.
 pub(crate) struct VerifiedVote {
     vote: Box<VoteMessage>,
+    topology_received_us: Option<i64>,
     mark: Option<(Arc<VoteTarget>, BlsPublicKey)>,
 }
 
 impl VerifiedVote {
-    fn new(vote: Box<VoteMessage>, target: Arc<VoteTarget>) -> Self {
+    fn new(
+        vote: Box<VoteMessage>,
+        target: Arc<VoteTarget>,
+        topology_received_us: Option<i64>,
+    ) -> Self {
         let key = BlsPublicKey::from(vote.finalizer_key);
         Self {
             vote,
             mark: Some((target, key)),
+            topology_received_us,
         }
     }
 
     pub(crate) fn vote(&self) -> &VoteMessage {
         &self.vote
+    }
+
+    /// Only the voted block's active policy can attribute a peer vote. A
+    /// relay address, a pending-only key or a free-form description cannot.
+    pub(crate) fn topology_sample(&self) -> Option<(Name, i64)> {
+        let received = self.topology_received_us?;
+        let (target, key) = self.mark.as_ref()?;
+        let policy = &target.active.finalizers;
+        let authority = policy.iter().find(|f| f.public_key == *key)?;
+        let description = &authority.description;
+        if description.len() > 12
+            || policy
+                .iter()
+                .any(|f| f.public_key != *key && f.description == *description)
+        {
+            return None;
+        }
+        let name = description.parse::<Name>().ok()?;
+        (name != Name(0) && name.to_string() == *description).then_some((name, received))
     }
 
     /// Keeps the voted mark: the chain writer aggregated the vote or already had it.
@@ -490,6 +515,7 @@ struct Job {
     vote: Box<VoteMessage>,
     block_num: u32,
     received: Instant,
+    topology_received_us: Option<i64>,
     /// Inbound byte budget held while the vote waits for verification (PRR-050), released
     /// once it is verified or moved to the early-vote buffer.
     charge: Option<InboundCharge>,
@@ -500,6 +526,7 @@ struct Buffered {
     vote: Box<VoteMessage>,
     block_num: u32,
     received: Instant,
+    topology_received_us: Option<i64>,
 }
 
 /// Per-connection vote counts and the early-vote buffer (Spring `num_messages` and `index`).
@@ -663,6 +690,7 @@ impl Shared {
             vote,
             block_num,
             received,
+            topology_received_us,
             charge,
         } = job;
         // Once the writer bridge has exited no verification result can be
@@ -708,6 +736,7 @@ impl Shared {
                             vote,
                             block_num,
                             received,
+                            topology_received_us,
                         });
                     }
                     self.publish_gauges(&st);
@@ -731,9 +760,11 @@ impl Shared {
                 (self.relay)(&vote, &peer);
                 self.stats.record_vote_verified();
                 // A send to a stopped consumer drops the event, which rolls the mark back.
-                let _ = self
-                    .out_tx
-                    .send(VoteEvent::Verified(VerifiedVote::new(vote, target)));
+                let _ = self.out_tx.send(VoteEvent::Verified(VerifiedVote::new(
+                    vote,
+                    target,
+                    topology_received_us,
+                )));
                 self.verified.fetch_add(1, Ordering::Relaxed);
                 self.release(peer.id());
             }
@@ -812,6 +843,7 @@ impl ProcessorInner {
                 vote: b.vote,
                 block_num: b.block_num,
                 received: b.received,
+                topology_received_us: b.topology_received_us,
                 charge: None,
             });
             if !queued {
@@ -930,14 +962,25 @@ impl VoteProcessor {
         (Self { inner }, out_rx, workers)
     }
 
-    /// Accepts one peer vote without blocking: drops it if it is at or below LIB or too far
-    /// ahead, closes the connection if it exceeds its vote quota, otherwise queues it for a
-    /// verification thread.
+    #[cfg(test)]
     pub(crate) fn submit(
         &self,
         peer: &VotePeer,
         vote: Box<VoteMessage>,
         charge: Option<InboundCharge>,
+    ) -> VoteSubmit {
+        self.submit_with_receipt(peer, vote, charge, None)
+    }
+
+    /// Accepts one peer vote without blocking: drops it if it is at or below LIB or too far
+    /// ahead, closes the connection if it exceeds its vote quota, otherwise queues it for a
+    /// verification thread.
+    pub(crate) fn submit_with_receipt(
+        &self,
+        peer: &VotePeer,
+        vote: Box<VoteMessage>,
+        charge: Option<InboundCharge>,
+        topology_received_us: Option<i64>,
     ) -> VoteSubmit {
         let shared = &self.inner.shared;
         if shared.cfg.threads == 0 {
@@ -985,6 +1028,7 @@ impl VoteProcessor {
             vote,
             block_num,
             received: Instant::now(),
+            topology_received_us,
             charge,
         });
         let st = lock(&shared.state);
@@ -1372,6 +1416,73 @@ mod tests {
         assert!(f.relayed.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn topology_keeps_original_receipt_through_early_vote_verification() {
+        let mut f = fixture();
+        Arc::make_mut(&mut f.policy).finalizers[0].description = "alice".into();
+        let (vp, mut rx) = start(&f, VoteProcessorConfig::default());
+        let id = block_id(106, 4);
+        let (p, _close) = peer(9090);
+        assert_eq!(
+            vp.submit_with_receipt(&p, vote(&f, id, 0, true), None, Some(123_456)),
+            VoteSubmit::Queued
+        );
+        wait_until("early vote parked", || vp.buffered_for(&id) == 1);
+        publish(&f, id);
+        wait_until("early vote verified", || vp.verified() == 1);
+        let VoteEvent::Verified(verified) = rx.try_recv().unwrap() else {
+            panic!("valid vote rejected")
+        };
+        assert_eq!(
+            verified.topology_sample(),
+            Some(("alice".parse().unwrap(), 123_456))
+        );
+        verified.commit();
+        assert_eq!(
+            vp.submit_with_receipt(&p, vote(&f, id, 0, true), None, Some(321_000)),
+            VoteSubmit::Queued
+        );
+        wait_until("duplicate drained", || vp.outstanding(&p) == 0);
+        assert_eq!(vp.verified(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn topology_requires_unique_canonical_active_policy_identity_and_receipt() {
+        let f = fixture();
+        let id = block_id(106, 4);
+        let sample = |description: &str, other: &str, received, pending_only: bool| {
+            let mut policy = f.policy.as_ref().clone();
+            policy.finalizers[0].description = description.into();
+            policy.finalizers[1].description = other.into();
+            let pending = pending_only.then(|| Arc::new(policy.clone()));
+            if pending_only {
+                policy.finalizers.remove(0);
+            }
+            let target = Arc::new(VoteTarget::new(
+                106,
+                digest_of(&id),
+                Arc::new(policy),
+                pending,
+            ));
+            VerifiedVote::new(vote(&f, id, 0, true), target, received).topology_sample()
+        };
+        assert!(sample("alice", "bob", Some(1), false).is_some());
+        assert!(sample("alice", "alice", Some(1), false).is_none());
+        assert!(sample("alice", "bob", Some(1), true).is_none());
+        assert!(sample("alice", "bob", None, false).is_none());
+        for label in [
+            "",
+            "alice.",
+            "alice-key",
+            "ALICE",
+            "alice@active",
+            "abcdefghijkl1",
+        ] {
+            assert!(sample(label, "bob", Some(1), false).is_none(), "{label}");
+        }
+    }
+
     /// PRR-046: a valid vote is relayed (except to its sender) and handed to the consumer once;
     /// the same vote from another peer is a duplicate that costs no pairing and no penalty.
     #[test]
@@ -1608,6 +1719,7 @@ mod tests {
         let mut state = VoteState::default();
         // Buffered first (lower seq), received just now.
         state.insert(Buffered {
+            topology_received_us: None,
             peer: p.clone(),
             vote: vote(&f, block_id(107, 1), 0, true),
             block_num: 107,
@@ -1616,6 +1728,7 @@ mod tests {
         // Re-buffered later (higher seq) but received 10 s ago.
         let stale_id = block_id(108, 1);
         state.insert(Buffered {
+            topology_received_us: None,
             peer: p.clone(),
             vote: vote(&f, stale_id, 0, true),
             block_num: 108,
