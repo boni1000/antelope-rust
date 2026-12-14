@@ -3,6 +3,38 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.1] - 2026-12-14
+
+Major milestone bump marking Spring-family MIT core consolidation, WAX Mainnet Leap v6 snapshot import & live DPoS validation, a recommended consensus parity fix for zlib-compressed empty `packed_context_free_data`, Topology Gossip Phase 2 completion, per-transaction replay access logging, and independent Vaulta + Jungle4 live field verification.
+
+### Breaking Changes & Upgrade Notes
+
+- **Consensus Parity Fix — Recommended Upgrade (#117):** Accepts zlib-compressed empty `packed_context_free_data` (`78 da 03 00 00 00 00 01`) to match Spring `libraries/chain/transaction.cpp`, resolving replay and live sync validation failures on mainnet transactions carrying compressed empty context-free data payloads.
+- **MIT Core Boundary — Spring-Family Core (#116):** Removes the Wire protocol profile from the MIT core repository. `ProtocolProfile` is now Spring-family only; non-Spring chain specifications fail cleanly before touching disk, and MDBX slot IDs `34–35` remain reserved with reopen coverage. Non-Spring chain profiles will live in external modules outside MIT core.
+
+### Highlights
+
+- **WAX Mainnet & Legacy DPoS Leap v6 Parity (#109, #115):**
+  - Adds full Leap v6 snapshot import and authenticated legacy DPoS validation in `antelope-node replay` (#109).
+  - Hardens Leap v6 decoding with strict singleton tail validation, `Result`-propagating `Legacy -> Savanna` replay handoff, a unified `decode_varuint32` with a 5th-byte `<= 0x0f` guard, and negative/MDBX cross-run & P2P/RPC parity tests (#115).
+- **Topology Gossip Phase 2 & BP Peering Resilience (#110, #111, #112, #113, #114):**
+  - Measures Savanna vote latency (`vote_latency_p50_ms`) from verified peer votes in signed topology reports (#110).
+  - Exposes aggregate BP peering session/health Prometheus metrics (`antelope_bp_peering_*`) and bounded opt-in topology graph metrics (`export_edge_metrics = false` by default) (#111).
+  - Adds opt-in deterministic BP peer ranking (`rank_by_topology = false` by default; never uses vote latency or evicts healthy peers) (#112).
+  - Preserves stable per-pass BP sentry retry order (`VecDeque`), fixes the first-observe cursor, and enforces a compile-time voter mask bound (#113).
+  - Tracks outbound BP health on verified canonical delivered tips between handshakes (#114).
+- **Workload Analysis & Host-Vector Maintenance (#119, #120):**
+  - Adds opt-in `--tx-access-log <PATH>` on `antelope-node replay` to stream canonical per-transaction contract-table read/write/scan NDJSON records with zero overhead when disabled, covering Savanna, Legacy DPoS, and handoff runs with fail-fast no-overwrite and input/state-dir collision guards (#120).
+  - Updates `fndsa_verify.json` vector metadata (`fn-dsa 0.4.0` pre-draft best guess, experimental/testnet-only until NIST publishes an official FIPS 206 draft) and pins its LF SHA-256 (#119).
+- **CI & Test Harness Hardening (#103, #104, #105, #106, #107):**
+  - Checks snapshot staging ownership and permissions before cleanup and enforces the OS-temp path guardrail in CI (#103).
+  - Stabilizes deterministic test port/socket reservations and fallback compiler deadline calibration across HA mesh, WormWire outage, Alcor MPC, and WASM fallback tests (#104–#107).
+
+### Field Verification
+
+- **Jungle4 Shadow Verification (#118):** Independently verified 31,213 blocks to live head against Spring v1.2.2 with zero divergences.
+- **WAX Mainnet Verification:** Verified Leap v6 snapshot import and live legacy DPoS catch-up on WAX Mainnet.
+
 ## [0.1.0-beta.16] - 2026-12-14
 
 Persistent Legacy Genesis Sync & Zero OS Temp Directory Usage, BP Operator Controls (Filter Lists, Resource Greylist & Subjective CPU Billing), Jungle4 Genesis Compatibility & Legacy DPoS LIB-Stall Resilience, Spring v1.0.3 Chain HTTP API & WebAuthn Authority RAM Billing Parity, `sync_call` Stage 1 Iterator Frame Retirement, and Playground SDK & Release-Aware Network Compatibility Matrix release of **`antelope-rust`**.
