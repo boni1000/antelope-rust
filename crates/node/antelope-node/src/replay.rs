@@ -1107,7 +1107,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     let tx_us_avg = compute_tx_us_avg(metrics.tx_exec_us_total, metrics.txs_applied);
 
     // Flush finalized backend before snapshot export / report.
-    ctrl.state().backend().sync()?;
+    ctrl.state()?.backend().sync()?;
 
     // Layer 4: Emit `--deltas-out` and verify `--verify-ship-deltas`.
     if let Some(deltas_path) = &cfg.deltas_out {
@@ -1136,7 +1136,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
             fs::create_dir_all(parent)?;
         }
         let exp = ctrl
-            .state()
+            .state()?
             .export_to_v8_snapshot_file(out_path)
             .with_context(|| {
                 format!(
@@ -1159,7 +1159,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         {
             let mut writer = BufWriter::new(tmp.as_file_mut());
             let _exp = ctrl
-                .state()
+                .state()?
                 .export_to_v8_snapshot_writer(&mut writer)
                 .with_context(|| {
                     format!("failed exporting temporary v8 snapshot to {tmp_display}")
@@ -1215,7 +1215,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     }
     drop(tmp_export_guard);
 
-    let head = ctrl.head();
+    let head = ctrl.head()?;
     let report = ReplayReport {
         network: cfg.spec.network.name.clone(),
         chain_id: cfg.chain_id.to_string(),
@@ -1312,14 +1312,15 @@ fn replay_from_blocks_file<B: FinalizedBackend + Send>(
 ) -> Result<()> {
     let cfg = ctrl.cfg;
     let blocks = read_blocks_file(path)?;
+    let mut head = ctrl.head()?;
     for raw in blocks {
-        if should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+        if should_stop(cfg, head.block_num, metrics.blocks_replayed) {
             break;
         }
-        ctrl.apply(&raw, metrics)?;
+        head = ctrl.apply(&raw, metrics)?;
     }
     if let Some(end) = cfg.end_block
-        && ctrl.head().block_num < end
+        && head.block_num < end
         && cfg
             .max_blocks
             .is_none_or(|max| metrics.blocks_replayed < max)
@@ -1327,7 +1328,7 @@ fn replay_from_blocks_file<B: FinalizedBackend + Send>(
         bail!(
             "blocks file {} ended at block #{} before requested --end-block {end}",
             path.display(),
-            ctrl.head().block_num
+            head.block_num
         );
     }
     Ok(())
@@ -1342,7 +1343,7 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
     let cfg = ctrl.cfg;
     let mut consecutive_disconnects = 0usize;
 
-    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+    while !should_stop(cfg, ctrl.head()?.block_num, metrics.blocks_replayed) {
         let blocks_before_session = metrics.blocks_replayed;
         match replay_from_p2p_session(peer_addr, ctrl, metrics).await {
             Ok(()) => return Ok(()),
@@ -1351,18 +1352,19 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
                     consecutive_disconnects = 0;
                 }
                 consecutive_disconnects += 1;
+                let height = ctrl.head()?.block_num;
                 if consecutive_disconnects > MAX_P2P_RECONNECTS {
                     return Err(err).with_context(|| {
                         format!(
                             "P2P recv error from {peer_addr} after {} replayed blocks (head={}) and {MAX_P2P_RECONNECTS} reconnect attempts",
                             metrics.blocks_replayed,
-                            ctrl.head().block_num
+                            height
                         )
                     });
                 }
                 eprintln!(
                     "antelope-node replay: P2P peer {peer_addr} disconnected ({err}) at head=#{}, reconnecting ({consecutive_disconnects}/{MAX_P2P_RECONNECTS})...",
-                    ctrl.head().block_num
+                    height
                 );
                 tokio::time::sleep(Duration::from_millis(250 * consecutive_disconnects as u64))
                     .await;
@@ -1389,7 +1391,7 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
         .with_context(|| format!("failed to connect P2P peer {peer_addr}"))
         .map_err(P2pSessionErr::Fatal)?;
 
-    let head = ctrl.head();
+    let mut head = ctrl.head().map_err(P2pSessionErr::Fatal)?;
     let (lib_num, lib_id) = ctrl.handshake_lib().map_err(P2pSessionErr::Fatal)?;
 
     let peer_hs = client
@@ -1444,9 +1446,7 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
             Some((start, end))
         };
 
-    if let Some((start, end)) =
-        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
-    {
+    if let Some((start, end)) = compute_batch(head.block_num, peer_head, metrics.blocks_replayed) {
         client
             .request_sync_blocks(start, end, cfg.timeout)
             .await
@@ -1454,7 +1454,7 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
         inflight_end = end;
     }
 
-    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+    while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
         let msg = match client.recv_message(cfg.timeout).await {
             Ok(m) => m,
             Err(P2pError::GoAway { reason, detail }) => {
@@ -1469,8 +1469,7 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                 return Err(P2pSessionErr::Fatal(anyhow::Error::from(e).context(
                     format!(
                         "P2P recv error from {peer_addr} after {} replayed blocks (head={})",
-                        metrics.blocks_replayed,
-                        ctrl.head().block_num
+                        metrics.blocks_replayed, head.block_num
                     ),
                 )));
             }
@@ -1482,7 +1481,7 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                 if bnum > peer_head {
                     peer_head = bnum;
                 }
-                let expected_next = ctrl.head().block_num.saturating_add(1);
+                let expected_next = head.block_num.saturating_add(1);
                 if bnum < expected_next {
                     continue;
                 }
@@ -1493,22 +1492,23 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                     .map_err(P2pSessionErr::Fatal)?;
 
                 if bnum == expected_next {
-                    ctrl.apply(&raw, metrics).map_err(P2pSessionErr::Fatal)?;
+                    head = ctrl.apply(&raw, metrics).map_err(P2pSessionErr::Fatal)?;
                     // Drain any contiguous buffered blocks.
-                    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
-                        let next = ctrl.head().block_num.saturating_add(1);
+                    while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
+                        let next = head.block_num.saturating_add(1);
                         let Some(buffered) = pending.remove(&next) else {
                             break;
                         };
-                        ctrl.apply(&buffered, metrics)
+                        head = ctrl
+                            .apply(&buffered, metrics)
                             .map_err(P2pSessionErr::Fatal)?;
                     }
                     if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
                         println!(
                             "antelope-node replay: progress blocks={} head={} lib={} txs={} actions={}",
                             metrics.blocks_replayed,
-                            ctrl.head().block_num,
-                            ctrl.head().last_irreversible_block_num,
+                            head.block_num,
+                            head.last_irreversible_block_num,
                             metrics.txs_applied,
                             metrics.actions_executed,
                         );
@@ -1519,11 +1519,11 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                     pending.entry(bnum).or_insert(raw);
                 }
 
-                if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed)
-                    && ctrl.head().block_num >= inflight_end
+                if !should_stop(cfg, head.block_num, metrics.blocks_replayed)
+                    && head.block_num >= inflight_end
                 {
                     if let Some((start, end)) =
-                        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
+                        compute_batch(head.block_num, peer_head, metrics.blocks_replayed)
                     {
                         client
                             .request_sync_blocks(start, end, cfg.timeout)
@@ -1531,7 +1531,6 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                             .map_err(P2pSessionErr::Transient)?;
                         inflight_end = end;
                     } else if inflight_end > 0 {
-                        let cur = ctrl.head();
                         let (lib_num, lib_id) =
                             ctrl.handshake_lib().map_err(P2pSessionErr::Fatal)?;
                         client
@@ -1539,8 +1538,8 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                                 cfg.chain_id,
                                 lib_num,
                                 lib_id,
-                                cur.block_num,
-                                cur.block_id,
+                                head.block_num,
+                                head.block_id,
                                 cfg.timeout,
                             )
                             .await
@@ -1560,10 +1559,10 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                 if hs.fork_db_head_num > peer_head {
                     peer_head = hs.fork_db_head_num;
                 }
-                if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed)
-                    && ctrl.head().block_num >= inflight_end
+                if !should_stop(cfg, head.block_num, metrics.blocks_replayed)
+                    && head.block_num >= inflight_end
                     && let Some((start, end)) =
-                        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
+                        compute_batch(head.block_num, peer_head, metrics.blocks_replayed)
                 {
                     client
                         .request_sync_blocks(start, end, cfg.timeout)
@@ -1617,8 +1616,9 @@ async fn replay_from_rpc<B: FinalizedBackend + Send>(
         rpc_url, info.server_version_string, info.head_block_num, info.last_irreversible_block_num,
     );
 
-    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
-        let next_num = ctrl.head().block_num.saturating_add(1);
+    let mut head = ctrl.head()?;
+    while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
+        let next_num = head.block_num.saturating_add(1);
         let sb = client
             .fetch_signed_block(next_num, &cfg.spec.timing)
             .await
@@ -1630,13 +1630,13 @@ async fn replay_from_rpc<B: FinalizedBackend + Send>(
         let raw = sb
             .to_fc_bytes()
             .with_context(|| format!("failed encoding RPC block #{next_num} to fc::raw"))?;
-        ctrl.apply(&raw, metrics)?;
+        head = ctrl.apply(&raw, metrics)?;
         if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
             println!(
                 "antelope-node replay: progress blocks={} head={} lib={} txs={} actions={}",
                 metrics.blocks_replayed,
-                ctrl.head().block_num,
-                ctrl.head().last_irreversible_block_num,
+                head.block_num,
+                head.last_irreversible_block_num,
                 metrics.txs_applied,
                 metrics.actions_executed,
             );
