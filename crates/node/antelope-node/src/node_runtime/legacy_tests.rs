@@ -814,3 +814,318 @@ async fn legacy_snapshot_sync_rejects_invalid_successors_and_resumes_reversible_
     node.wait_stopped().await?;
     Ok(())
 }
+
+fn alcor_genesis_fixture(
+    root: &Path,
+    backend: ReplayBackendKind,
+) -> Result<(NodeRuntimeConfig, Vec<SignedBlock>)> {
+    let spec = ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+    let genesis = resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+    let genesis_json = root.join("genesis.json");
+    fs::write(&genesis_json, ALCOR_TESTNET_LEGACY_GENESIS_JSON)?;
+    let mut cfg = test_config(root.join("node"), backend);
+    cfg.spec = spec;
+    cfg.chain_id = genesis.chain_id;
+    cfg.snapshot = None;
+    cfg.genesis_json = Some(genesis_json);
+    let mut blocks = Vec::new();
+    append_fixture(
+        &mut blocks,
+        include_bytes!(
+            "../../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+        ),
+    )?;
+    append_fixture(
+        &mut blocks,
+        include_bytes!(
+            "../../../../core/antelope-chain/tests/fixtures/alcor_transition_blocks_34_to_86.fc"
+        ),
+    )?;
+    append_fixture(
+        &mut blocks,
+        include_bytes!("../../tests/fixtures/alcor_genesis_blocks_87_to_100.fc"),
+    )?;
+    Ok((cfg, blocks))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_persists_mdbx_blocks_and_ship_before_savanna() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let ship_dir = tmp.path().join("ship");
+    cfg.ship_dir = Some(ship_dir.clone());
+    cfg.ship_retain_blocks = 0;
+
+    let node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default()).await?;
+    assert_eq!(node.boot_mode(), &BootMode::Genesis { block_num: 1 });
+    let initial = node.head_state().await?;
+    assert_eq!(initial.block_num, 1);
+    assert_eq!(initial.block_id, blocks[0].block_id()?);
+    assert_eq!(node.committed_lib_block_num(), 1);
+    assert_eq!(node.block_log_last_block_num(), 1);
+    let ship = node.ship_archive().context("missing live SHiP archive")?;
+    let ship_genesis = ship.get_block(1).context("missing genesis SHiP block #1")?;
+    assert_eq!(ship_genesis.block_id, blocks[0].block_id()?);
+    assert_eq!(ship_genesis.traces.as_deref(), Some([0].as_slice()));
+    assert!(
+        ship_genesis
+            .deltas
+            .as_ref()
+            .is_some_and(|deltas| deltas.len() > 1)
+    );
+
+    // Apply just 5 legacy blocks (#2..=#6), well before Savanna activation (#83).
+    for block in &blocks[1..6] {
+        let applied = node.apply_raw_block(block.to_fc_bytes()?).await?;
+        assert_eq!(applied.block_id, block.block_id()?);
+    }
+    let head = node.head_state().await?;
+    assert_eq!(head.block_num, 6);
+    assert_eq!(head.last_irreversible_block_num, 5);
+    assert_eq!(node.committed_lib_block_num(), 5);
+    assert_eq!(node.block_log_last_block_num(), 5);
+    assert!(node.writer.savanna_head().is_none());
+
+    for height in 1..=5u32 {
+        let raw = node
+            .writer
+            .provider
+            .get_raw_block_by_num(height)
+            .with_context(|| format!("missing BlockLog block #{height}"))?;
+        assert_eq!(raw, blocks[height as usize - 1].to_fc_bytes()?);
+        let record = ship
+            .get_block(height)
+            .with_context(|| format!("missing SHiP block #{height}"))?;
+        assert_eq!(record.block_id, blocks[height as usize - 1].block_id()?);
+        assert!(record.traces.is_some(), "missing traces at #{height}");
+        assert!(record.deltas.is_some(), "missing deltas at #{height}");
+    }
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // Verify durable MDBX, BlockLog, and ShipDiskStore contents directly on disk.
+    let state = ChainState::open_mdbx(
+        persistent_state_path(&cfg).unwrap(),
+        DurabilityMode::Durable,
+        ReversibleLimits::default(),
+    )?;
+    let ckpt = state
+        .get_finalized_checkpoint()?
+        .context("missing persisted MDBX legacy checkpoint")?;
+    assert_eq!(ckpt.block_num, 5);
+    assert_eq!(ckpt.block_id, blocks[4].block_id()?.0);
+    drop(state);
+
+    let log = BlockLog::open_with_config(
+        cfg.data_dir.join("blocks"),
+        BlockLogConfig::default().with_read_only(true),
+    )?;
+    assert_eq!(log.first_block_num(), Some(1));
+    assert_eq!(log.last_block_num(), Some(5));
+    let store = ShipDiskStore::open(&ship_dir)?;
+    assert_eq!(store.first_block_num(), Some(1));
+    assert_eq!(store.last_block_num(), Some(5));
+
+    // Also confirm the fast path when SHiP is disabled writes MDBX + BlockLog with no SHiP.
+    let no_ship_root = tempfile::tempdir()?;
+    let (no_ship_cfg, _) = alcor_genesis_fixture(no_ship_root.path(), ReplayBackendKind::Mdbx)?;
+    let fast_node =
+        NodeRuntime::start_with_storage_options(no_ship_cfg, NodeStorageConfig::default()).await?;
+    assert!(fast_node.ship_archive().is_none());
+    for block in &blocks[1..6] {
+        fast_node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert_eq!(fast_node.committed_lib_block_num(), 5);
+    assert_eq!(fast_node.block_log_last_block_num(), 5);
+    fast_node.shutdown();
+    fast_node.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_restart_mid_sync_resumes_mdbx_blocks_and_ship() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    let ship_dir = tmp.path().join("ship");
+    cfg.ship_dir = Some(ship_dir.clone());
+    cfg.ship_retain_blocks = 0;
+
+    // Boot from --genesis-json and sync mid-legacy (#2..=#15).
+    let node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default()).await?;
+    assert_eq!(node.boot_mode(), &BootMode::Genesis { block_num: 1 });
+    for block in &blocks[1..15] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let before = node.head_state().await?;
+    assert_eq!(before.block_num, 15);
+    assert_eq!(before.last_irreversible_block_num, 14);
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // Restart with the exact same --genesis-json config: must resume from MDBX checkpoint #14
+    // + fork_db #15, NOT restart from block #1.
+    let resumed =
+        NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default()).await?;
+    assert_eq!(
+        resumed.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 14,
+            replayed_fork_db_blocks: 1,
+        }
+    );
+    assert_eq!(resumed.head_state().await?, before);
+    assert_eq!(resumed.committed_lib_block_num(), 14);
+    assert_eq!(resumed.block_log_last_block_num(), 14);
+    for block in &blocks[15..25] {
+        resumed.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert_eq!(resumed.head_state().await?.block_num, 25);
+    assert_eq!(resumed.committed_lib_block_num(), 24);
+    resumed.shutdown();
+    resumed.wait_stopped().await?;
+
+    // Restart again WITHOUT --genesis-json: resumes directly from persisted MDBX checkpoint #24.
+    cfg.genesis_json = None;
+    let resumed_no_flag =
+        NodeRuntime::start_with_storage_options(cfg, NodeStorageConfig::default()).await?;
+    assert_eq!(
+        resumed_no_flag.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 24,
+            replayed_fork_db_blocks: 1,
+        }
+    );
+    for block in &blocks[25..31] {
+        resumed_no_flag
+            .apply_raw_block(block.to_fc_bytes()?)
+            .await?;
+    }
+    let ship = resumed_no_flag
+        .ship_archive()
+        .context("missing resumed SHiP archive")?;
+    for height in 1..=30u32 {
+        let record = ship
+            .get_block(height)
+            .with_context(|| format!("missing resumed SHiP block #{height}"))?;
+        assert_eq!(record.block_id, blocks[height as usize - 1].block_id()?);
+        assert!(record.traces.is_some());
+        assert!(record.deltas.is_some());
+    }
+    resumed_no_flag.shutdown();
+    resumed_no_flag.wait_stopped().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_genesis_full_savanna_handoff_preserves_mdbx_blocks_and_ship() -> Result<()> {
+    use crate::ship_server::{
+        GetBlocksRequestV0, GetBlocksRequestV1, ShipRequest, ShipResult, ShipWsClient,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    cfg.ship_dir = Some(tmp.path().join("ship"));
+    cfg.ship_listen = Some("127.0.0.1:0".parse()?);
+    cfg.ship_retain_blocks = 0;
+    cfg.finality_data_history = true;
+
+    let mut node =
+        NodeRuntime::start_with_storage_options(cfg.clone(), NodeStorageConfig::default()).await?;
+    assert_eq!(node.boot_mode(), &BootMode::Genesis { block_num: 1 });
+
+    for block in &blocks[1..] {
+        let height = block.block_num();
+        let applied = node.apply_raw_block(block.to_fc_bytes()?).await?;
+        assert_eq!(applied.block_id, block.block_id()?);
+        match height {
+            // Mid-legacy restart, mid-transition restart before #85 is final, and post-Savanna restart.
+            20 => node = reopen_follower(node, &cfg, 19).await?,
+            86 => node = reopen_follower(node, &cfg, 82).await?,
+            90 => node = reopen_follower(node, &cfg, 88).await?,
+            _ => {}
+        }
+    }
+
+    let head = node.head_state().await?;
+    assert_eq!(
+        (head.block_num, head.last_irreversible_block_num),
+        (100, 98)
+    );
+    assert_eq!(
+        head.block_id.to_string(),
+        "0000006411e07aa7636610826cf7e1e5cf0e4d03caa1155fabcb2825de7e91e5"
+    );
+    for height in 1..=100u32 {
+        let raw = node
+            .writer
+            .provider
+            .get_raw_block_by_num(height)
+            .with_context(|| format!("missing block #{height} after Savanna handoff"))?;
+        assert_eq!(raw, blocks[height as usize - 1].to_fc_bytes()?);
+    }
+
+    let ship = node.ship_archive().context("missing live SHiP archive")?;
+    ship.flush_async().await;
+    let status = ship.status_v1();
+    assert_eq!(status.base.trace_begin_block, 1);
+    assert_eq!(status.base.trace_end_block, 101);
+    assert_eq!(status.base.chain_state_begin_block, 1);
+    assert_eq!(status.base.chain_state_end_block, 101);
+    assert_eq!(status.finality_data_begin_block, 85);
+    assert_eq!(status.finality_data_end_block, 101);
+    for height in 1..=100u32 {
+        let record = ship
+            .get_block(height)
+            .with_context(|| format!("missing SHiP block #{height}"))?;
+        assert_eq!(record.block_id, blocks[height as usize - 1].block_id()?);
+        assert!(record.traces.is_some(), "missing traces at #{height}");
+        assert!(record.deltas.is_some(), "missing deltas at #{height}");
+        assert_eq!(record.finality_data.is_some(), height >= 85);
+    }
+
+    // Query live SHiP WebSocket across the legacy->Savanna boundary (#83..=#86).
+    let (mut client, _) = ShipWsClient::connect(
+        node.ship_local_addr().unwrap(),
+        Duration::from_secs(5),
+        4 * 1024 * 1024,
+    )
+    .await?;
+    client
+        .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+            base: GetBlocksRequestV0 {
+                start_block_num: 83,
+                end_block_num: 87,
+                max_messages_in_flight: 4,
+                have_positions: vec![],
+                irreversible_only: true,
+                fetch_block: true,
+                fetch_traces: true,
+                fetch_deltas: true,
+            },
+            fetch_finality_data: true,
+        }))
+        .await?;
+    for height in 83..=86u32 {
+        let ShipResult::GetBlocksV1(result) = client.recv_result().await? else {
+            panic!("expected SHiP get_blocks response");
+        };
+        assert_eq!(result.base.this_block.unwrap().block_num, height);
+        assert_eq!(
+            result.base.block,
+            Some(blocks[height as usize - 1].to_fc_bytes()?)
+        );
+        assert!(result.base.traces.is_some());
+        assert!(result.base.deltas.is_some());
+        assert_eq!(result.finality_data.is_some(), height >= 85);
+    }
+    client.close().await?;
+
+    // Graceful shutdown flushes the batched Savanna LIB (#98) to MDBX; reopen verifies it.
+    let node = reopen_follower(node, &cfg, 98).await?;
+    assert_eq!(node.committed_lib_block_num(), 98);
+    assert_eq!(node.head_state().await?, head);
+    node.shutdown();
+    node.wait_stopped().await
+}

@@ -119,6 +119,18 @@ impl LegacyReplayState {
             .ok_or_else(|| invalid(height, "missing block_state"))?;
         let (legacy, header) = LegacyDposState::decode_checkpoint(&raw, spec.timing)
             .map_err(|err| invalid(height, err))?;
+        if height == 1 {
+            let sys =
+                SystemAccounts::from_identity(&spec.identity).map_err(|err| invalid(1, err))?;
+            if header.action_mroot != spec.network.chain_id
+                || legacy.active_schedule().producers[0].producer_name != sys.system_account
+            {
+                return Err(invalid(
+                    1,
+                    "legacy genesis checkpoint does not match chain spec",
+                ));
+            }
+        }
         let time = spec
             .timing
             .slot_to_timestamp_us(header.timestamp)
@@ -171,6 +183,19 @@ impl LegacyReplayState {
     /// Authenticated header at this branch's execution head.
     pub fn header(&self) -> &BlockHeader {
         &self.header
+    }
+
+    /// Encode Spring's unsigned synthetic block #1 as a restorable legacy checkpoint.
+    pub fn encode_genesis_checkpoint(&self) -> Result<Vec<u8>, ChainError> {
+        if self.header.block_num() != 1 || self.legacy.block_num() != 1 {
+            return Err(invalid(
+                self.header.block_num(),
+                "encode_genesis_checkpoint requires synthetic block #1",
+            ));
+        }
+        self.legacy
+            .encode_genesis_checkpoint(&self.header)
+            .map_err(|err| invalid(1, err))
     }
 
     /// Number of action receipts executed at this head, or zero at the initial anchor.

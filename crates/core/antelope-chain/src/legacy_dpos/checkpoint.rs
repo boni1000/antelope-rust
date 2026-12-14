@@ -87,9 +87,10 @@ impl LegacyDposState {
         let height = u32::fc_decode(&mut r)?;
         let proposed = u32::fc_decode(&mut r)?;
         let lib = u32::fc_decode(&mut r)?;
-        if height < 2 || lib > proposed || proposed > height {
+        if height == 0 || lib > proposed || proposed > height {
             return Err(Checkpoint("invalid DPoS heights"));
         }
+        let is_genesis = height == 1;
         let active = ProducerAuthoritySchedule::fc_decode(&mut r)?;
         schedule::validate_producers(&active.producers)?;
         if active.producers.is_empty() {
@@ -100,12 +101,30 @@ impl LegacyDposState {
         if count != u64::from(height - 1) {
             return Err(Checkpoint("inconsistent blockroot leaf count"));
         }
-        let root = signing::checked_root(count, &blockroot_nodes)?;
+        let root = if is_genesis {
+            if !blockroot_nodes.is_empty() {
+                return Err(Checkpoint("genesis blockroot must be empty"));
+            }
+            Checksum256::ZERO
+        } else {
+            signing::checked_root(count, &blockroot_nodes)?
+        };
         let produced = read_votes(&mut r, height)?;
         let implied = read_votes(&mut r, proposed)?;
         let authority = BlockSigningAuthority::fc_decode(&mut r)?;
         let confirms = r.read_bytes()?;
-        if confirms.len() != ((height - proposed) as usize).min(MAX_TRACKED_CONFIRMATIONS)
+        if is_genesis {
+            if proposed != 0
+                || lib != 0
+                || active.version != 0
+                || active.producers.len() != 1
+                || !produced.is_empty()
+                || !implied.is_empty()
+                || !confirms.is_empty()
+            {
+                return Err(Checkpoint("invalid legacy genesis confirmation history"));
+            }
+        } else if confirms.len() != ((height - proposed) as usize).min(MAX_TRACKED_CONFIRMATIONS)
             || confirms
                 .iter()
                 .any(|&v| v == 0 || usize::from(v) > MAX_LEGACY_PRODUCERS * 2 / 3 + 1)
@@ -123,9 +142,21 @@ impl LegacyDposState {
             || header.block_id()? != id
             || header.is_proper_svnn_block()
             || !header.is_legacy_block()
-            || produced.get(&header.producer) != Some(&height)
+            || (!is_genesis && produced.get(&header.producer) != Some(&height))
         {
             return Err(Checkpoint("invalid legacy header or block ID"));
+        }
+        if is_genesis
+            && (header.previous != Checksum256::ZERO
+                || !header.producer.is_empty()
+                || header.confirmed != 1
+                || header.transaction_mroot != Checksum256::ZERO
+                || header.schedule_version != 0
+                || header.new_producers.is_some()
+                || !header.header_extensions.is_empty()
+                || signed.producer_signature != WireSignature::K1([0; 65]))
+        {
+            return Err(Checkpoint("invalid legacy genesis header or signature"));
         }
         let pending_height = u32::fc_decode(&mut r)?;
         let pending_hash = Checksum256::fc_decode(&mut r)?;
@@ -143,7 +174,21 @@ impl LegacyDposState {
             ));
         }
         let wtmsig = activated.contains(&ProtocolFeature::WtmsigBlockSignatures.default_digest());
-        if pending_height > height
+        if is_genesis {
+            if pending_height != 0
+                || pending != active
+                || !matches_pending_hash(&pending, pending_hash, false)?
+                || !activated.is_empty()
+                || !additional.is_empty()
+                || authority != active.producers[0].authority
+            {
+                return Err(Checkpoint("inconsistent legacy genesis checkpoint"));
+            }
+            let BlockSigningAuthority::V0(auth) = &authority;
+            if auth.threshold != 1 || auth.keys.len() != 1 || auth.keys[0].weight != 1 {
+                return Err(Checkpoint("invalid legacy genesis signing authority"));
+            }
+        } else if pending_height > height
             || (!pending.producers.is_empty()
                 && (pending_height <= lib
                     || pending_version != active.version.wrapping_add(1)
@@ -170,6 +215,9 @@ impl LegacyDposState {
             },
             activated: Arc::new(activated),
         };
+        if is_genesis {
+            return Ok((state, header));
+        }
         // The promotion block is signed under the outgoing schedule. Spring saves that
         // authority separately because it is not recoverable from the new schedule.
         if header.schedule_version == state.active.version {
@@ -248,6 +296,23 @@ impl LegacyDposState {
         w.write_bool(false);
         Ok(w.into_bytes())
     }
+
+    /// Encode Spring's unsigned synthetic block #1 as a restorable legacy checkpoint.
+    pub(super) fn encode_genesis_checkpoint(
+        &self,
+        header: &BlockHeader,
+    ) -> Result<Vec<u8>, CodecError> {
+        let block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: header.clone(),
+                producer_signature: WireSignature::K1([0; 65]),
+            },
+            transactions: Vec::new(),
+            block_extensions: Vec::new(),
+        };
+        let authority = &self.active.producers[0].authority;
+        self.encode_checkpoint(&block, authority)
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +358,47 @@ mod tests {
         for offset in [0, 9, 520, 1364, 1514, RAW.len() - 1] {
             let mut corrupt = RAW.to_vec();
             corrupt[offset] ^= if offset == 9 { 0xff } else { 1 };
+            assert!(
+                LegacyDposState::decode_checkpoint(&corrupt, TimingSpec::ANTELOPE_500MS).is_err(),
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn genesis_checkpoint_round_trips_and_rejects_corruption() {
+        use antelope_crypto::PrivateKey;
+        use antelope_primitives::BlockSlot;
+
+        let key = PrivateKey::from_k1_bytes([11; 32]).unwrap();
+        let chain_id = Checksum256([0x42; 32]);
+        let timestamp = BlockSlot(123_456);
+        let state = LegacyDposState::from_genesis(
+            chain_id,
+            timestamp,
+            key.public_key(),
+            TimingSpec::ANTELOPE_500MS,
+        )
+        .unwrap();
+        let header = BlockHeader {
+            timestamp,
+            action_mroot: chain_id,
+            ..Default::default()
+        };
+        let encoded = state.encode_genesis_checkpoint(&header).unwrap();
+        let (decoded, decoded_header) =
+            LegacyDposState::decode_checkpoint(&encoded, TimingSpec::ANTELOPE_500MS).unwrap();
+        assert_eq!(decoded.block_num(), 1);
+        assert_eq!(decoded.block_id(), state.block_id());
+        assert_eq!(decoded.last_irreversible_block_num(), 0);
+        assert_eq!(decoded.proposed_irreversible_block_num(), 0);
+        assert_eq!(decoded.active_schedule(), state.active_schedule());
+        assert_eq!(decoded_header, header);
+
+        // Mutating any byte in the encoded genesis checkpoint must fail validation.
+        for offset in [0, 1, 5, 9, encoded.len() - 1] {
+            let mut corrupt = encoded.clone();
+            corrupt[offset] ^= 1;
             assert!(
                 LegacyDposState::decode_checkpoint(&corrupt, TimingSpec::ANTELOPE_500MS).is_err(),
                 "offset {offset}"

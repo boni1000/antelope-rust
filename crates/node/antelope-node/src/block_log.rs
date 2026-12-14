@@ -392,12 +392,6 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
     /// Returns the highest readable block number stored, or `None` if empty.
     fn last_block_num(&self) -> Option<u32>;
 
-    /// Inclusive retained spans. A hybrid mount can have a gap between its read-only
-    /// Spring prefix and the oldest block still retained by its writable native tail.
-    fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
-        [self.first_block_num().zip(self.last_block_num()), None]
-    }
-
     /// Returns total readable blocks currently stored.
     fn block_count(&self) -> u64;
 
@@ -2242,20 +2236,6 @@ impl BlockLogBackend for HybridBlockLog {
         self.native.last_block_num().or(Some(self.cutoff_block))
     }
 
-    fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
-        let spring = self
-            .spring
-            .first_block_num()
-            .filter(|&first| first <= self.cutoff_block)
-            .map(|first| (first, self.cutoff_block));
-        [
-            spring,
-            self.native
-                .first_block_num()
-                .zip(self.native.last_block_num()),
-        ]
-    }
-
     fn block_count(&self) -> u64 {
         self.spring_visible_block_count()
             .saturating_add(self.native.block_count())
@@ -2524,11 +2504,6 @@ impl BlockLog {
     #[must_use]
     pub fn last_block_num(&self) -> Option<u32> {
         self.backend.last_block_num()
-    }
-
-    /// Inclusive, independently readable spans advertised by the mounted storage backend.
-    pub(crate) fn retained_ranges(&self) -> [Option<(u32, u32)>; 2] {
-        self.backend.retained_ranges()
     }
 
     pub(crate) fn pin_block(&self, block_num: u32) -> Result<Option<PinnedBlock>, BlockLogError> {
