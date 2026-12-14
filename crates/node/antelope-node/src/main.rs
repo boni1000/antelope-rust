@@ -1034,7 +1034,7 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "HEX")]
     pub chain_id: Option<String>,
 
-    /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
+    /// Spring v8 or Leap v6 snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
     #[arg(long, value_name = "PATH_OR_URL")]
     pub snapshot: String,
 
@@ -1152,7 +1152,7 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "HEX")]
     pub chain_id: Option<String>,
 
-    /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
+    /// Spring v8 or Leap v6 snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
     /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `--data-dir`.
     #[arg(long, value_name = "PATH_OR_URL")]
     pub snapshot: Option<String>,

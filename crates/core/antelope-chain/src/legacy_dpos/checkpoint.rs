@@ -326,19 +326,47 @@ mod tests {
 
     #[test]
     fn authenticates_real_legacy_snapshot_successor_and_rejects_wrong_signer() {
-        let (state, _) =
-            LegacyDposState::decode_checkpoint(RAW, TimingSpec::ANTELOPE_500MS).unwrap();
-        assert_eq!(state.last_irreversible_block_num(), 442191892);
-        let block = SignedBlock::from_fc_bytes_exact(
+        check_successor(
+            include_str!("../../../../../specs/wax-testnet.toml"),
+            RAW,
+            442191892,
             include_bytes!("../../tests/fixtures/waxtest_442192037.fc"),
-            "WAX successor",
-        )
-        .unwrap();
+            "1a5b50a56a3fd046aa60ec3aedf41465dcd914ecb25c6fd8cf8b1f965b6f8bb4",
+        );
+    }
+
+    #[test]
+    fn authenticates_wax_mainnet_successor_after_leap_v6_import() {
+        // EOS USA 2026-12-14 06:00 UTC, section 2. The state importer adds
+        // the two Spring optional tags. Successor: wax.eosusa.io/get_raw_block.
+        let legacy = include_bytes!("../../tests/fixtures/wax_471480332_v6_block_state.fc");
+        let normalized = [&[1][..], legacy, &[0]].concat();
+        check_successor(
+            include_str!("../../../../../specs/wax.toml"),
+            &normalized,
+            471480238,
+            include_bytes!("../../tests/fixtures/wax_471480333.fc"),
+            "1c1a380d6f504cc0e6e3ed4b5eba3d88fc7f4fa315ff60b8f80c236c6d8b651f",
+        );
+    }
+
+    fn check_successor(spec: &str, raw: &[u8], lib: u32, bytes: &[u8], expected_id: &str) {
+        let spec = antelope_primitives::ChainSpec::from_toml_str(spec).unwrap();
+        let (state, _) = LegacyDposState::decode_checkpoint(raw, spec.timing).unwrap();
+        assert_eq!(state.last_irreversible_block_num(), lib);
+        let block = SignedBlock::from_fc_bytes_exact(bytes, "WAX successor").unwrap();
         let execution = LegacyExecutionContext {
             proposed_schedule: None,
             preactivated_features: &[],
         };
-        let features = FeatureSet::empty();
+        let mut features = FeatureSet::from_spec(&spec);
+        for &digest in state.activated_protocol_features() {
+            assert!(
+                features.is_known_digest(&digest),
+                "unrecognized feature {digest}"
+            );
+            features.activate_digest(digest);
+        }
         let mut forged = block.clone();
         forged.signed_header.header.action_mroot = Checksum256::ZERO;
         assert!(matches!(
@@ -346,10 +374,7 @@ mod tests {
             Err(LegacyDposError::Signing(_))
         ));
         let next = state.apply_block(&block, &features, execution).unwrap();
-        assert_eq!(
-            next.block_id().to_string(),
-            "1a5b50a56a3fd046aa60ec3aedf41465dcd914ecb25c6fd8cf8b1f965b6f8bb4"
-        );
+        assert_eq!(next.block_id().to_string(), expected_id);
     }
 
     #[test]

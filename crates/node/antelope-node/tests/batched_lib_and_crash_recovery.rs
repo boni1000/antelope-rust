@@ -2243,7 +2243,7 @@ async fn prr058_interrupted_snapshot_import_is_not_resumed() {
         .err()
         .expect("truncated snapshot import must fail");
     let msg = format!("{err:#}");
-    assert!(msg.contains("failed loading Spring v8 snapshot"), "{msg}");
+    assert!(msg.contains("failed loading snapshot"), "{msg}");
     assert!(marker_path.exists(), "failed import must keep the marker");
     let err = NodeRuntime::start(resume_cfg.clone())
         .await

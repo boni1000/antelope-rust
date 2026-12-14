@@ -1,8 +1,8 @@
-//! Streaming Spring v8 portable snapshot load & export directly wired to [`ChainState`].
+//! Streaming Leap v6 / Spring v8 load and canonical Spring v8 export for [`ChainState`].
 //!
 //! - **Load (`load_from_v8_snapshot`):** Supports raw `.bin`, `.bin.gz`, `.bin.zst`, and
-//!   in-memory byte slices; explicitly rejects Spring `v7` (bug #694) and legacy `v0..=v6`/`v9+`;
-//!   streams all 25 standard sections in bounded RAM directly into the finalized backend
+//!   in-memory byte slices; normalizes Leap v6 at the section boundary, rejects Spring v7
+//!   (bug #694) and other schemas, and streams rows directly into the finalized backend
 //!   (populating all 25 tables, `block_state`, `permission_usage`, and all 7 auxiliary indexes)
 //!   while preserving fork trailing extension bytes and unknown fork sections in `SnapshotMeta`.
 //! - **Export (`export_to_v8_snapshot_file` / `export_to_v8_snapshot_writer`):** Streams all
@@ -50,6 +50,9 @@ use crate::state::{
 };
 use crate::store::StateError;
 use crate::tables::StorageSlot;
+
+mod legacy_tables;
+mod legacy_v6;
 
 const IO_BUF_LEN: usize = 256 * 1024;
 const FILE_READ_BUF_BYTES: usize = 2 * 1024 * 1024;
@@ -126,7 +129,7 @@ const META_UNKNOWN_PREFIX: &[u8] = b"unk:";
 /// Input source for [`ChainState::load_from_v8_snapshot`].
 #[derive(Debug, Clone, Copy)]
 pub enum SnapshotInput<'a> {
-    /// Path to a `.bin`, `.bin.gz`, or `.bin.zst` Spring v8 snapshot.
+    /// Path to a `.bin`, `.bin.gz`, or `.bin.zst` Leap v6 or Spring v8 snapshot.
     Path(&'a Path),
     /// In-memory raw `.bin`, gzip, or zstd snapshot bytes (magic-sniffed).
     Bytes(&'a [u8]),
@@ -153,11 +156,11 @@ impl<'a> From<&'a [u8]> for SnapshotInput<'a> {
 /// Summary returned by [`ChainState::load_from_v8_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotLoadSummary {
-    /// Snapshot schema version loaded (`8`).
+    /// Source schema version (`6` or `8`), before normalization.
     pub version: u32,
     /// Snapshot head block number from `block_state`.
     pub head_block_num: Option<u32>,
-    /// Number of standard Spring v8 sections loaded.
+    /// Standard sections read from the source (19 in Leap v6, 25 in Spring v8).
     pub standard_sections_loaded: usize,
     /// Number of fork-specific unknown sections preserved verbatim.
     pub unknown_sections_preserved: usize,
@@ -200,11 +203,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         )
     }
 
-    /// Loads a Spring v8 portable snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
+    /// Loads a Leap v6 or Spring v8 snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
     /// this [`ChainState`], replacing all existing state cleanly using default
     /// [`SnapshotLoadOptions`].
     ///
-    /// Explicitly rejects Spring `v7` (Spring 1.0.0 bug #694) and legacy `v0..=v6` / `v9+`.
+    /// Both inputs yield Spring v8 state. Rejects v7 (Spring 1.0.0 bug #694) and other versions.
     pub fn load_from_v8_snapshot<'a>(
         &mut self,
         source: impl Into<SnapshotInput<'a>>,
@@ -212,7 +215,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.load_from_v8_snapshot_with_options(source, SnapshotLoadOptions::default())
     }
 
-    /// Loads a Spring v8 portable snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
+    /// Loads a Leap v6 or Spring v8 snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
     /// this [`ChainState`] with explicit sort memory budget and spill directory options.
     ///
     /// Uses pipelined native `libzstd` decompression, bounded-RAM parallel external merge sorting,
@@ -239,7 +242,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             )));
         }
 
-        // First section MUST be chain_snapshot_header with version == 8.
+        // Validate the schema before clearing any state.
         let Some((first_name, first_rows, mut first_sec)) = read_next_section(&mut reader)? else {
             return Err(StateError::Snapshot(
                 "unexpected EOF before chain_snapshot_header".to_owned(),
@@ -259,12 +262,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut hdr_r = BinReader::new(&hdr_bytes);
         let hdr = ChainSnapshotHeader::decode(&mut hdr_r)
             .map_err(|e| StateError::Snapshot(format!("decode chain_snapshot_header: {e}")))?;
-        if hdr.version != 8 {
+        let leap = hdr.version == 6;
+        if !leap && hdr.version != 8 {
             let reason = match hdr.version {
                 7 => {
                     "Spring 1.0.0 snapshot v7 is rejected (missing latest_qc_claim_block_active_finalizer_policy & block_ref generations; controller.cpp:2398-2402)"
                 }
-                0..=6 => "pre-Savanna legacy snapshot format (v0-v6) is unsupported",
+                0..=5 => "legacy snapshot formats before Leap v6 are unsupported",
                 _ => "unknown future snapshot version",
             };
             return Err(StateError::Snapshot(format!(
@@ -278,7 +282,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             ));
         }
 
-        // Validated v8 header -> clear old state, durably persist the in-DB
+        // Validated header -> clear old state, durably persist the in-DB
         // `META_SNAPSHOT_LOADING_KEY` sentinel before writing any section rows, and defer
         // writing `META_CHECKPOINT_KEY` until the final atomic Sync batch (`PRR-058`).
         self.clear_all_state()?;
@@ -320,6 +324,11 @@ impl<B: FinalizedBackend> ChainState<B> {
                     "duplicate snapshot section '{sec_name}'"
                 )));
             }
+            if leap && legacy_v6::SPLIT_TABLES.contains(&sec_name.as_str()) {
+                return Err(StateError::Snapshot(format!(
+                    "unexpected split table section '{sec_name}' in Leap v6 snapshot"
+                )));
+            }
             let sec_started = Instant::now();
             let rows_before = total_rows_loaded;
             match sec_name.as_str() {
@@ -329,13 +338,15 @@ impl<B: FinalizedBackend> ChainState<B> {
                             "{SEC_BLOCK_STATE}: expected 1 row, found {sec_rows}"
                         )));
                     }
-                    let raw = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
-                    let mut r = BinReader::new(&raw);
-                    let bs = BlockStateDataV8::decode(&mut r).map_err(|e| {
-                        StateError::Snapshot(format!("decode {SEC_BLOCK_STATE}: {e}"))
-                    })?;
+                    let mut raw = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
+                    let (bs, encoded_len) = if leap {
+                        legacy_v6::block_state(&mut raw)
+                    } else {
+                        let mut r = BinReader::new(&raw);
+                        BlockStateDataV8::decode(&mut r).map(|bs| (bs, raw.len() - r.remaining()))
+                    }
+                    .map_err(|e| StateError::Snapshot(format!("decode {SEC_BLOCK_STATE}: {e}")))?;
                     head_block_num = bs.block_num();
-                    let encoded_len = raw.len() - r.remaining();
                     let trailing = &raw[encoded_len..];
                     bulk.append_sorted(
                         StorageSlot::BlockState,
@@ -370,12 +381,14 @@ impl<B: FinalizedBackend> ChainState<B> {
                             "{SEC_GLOBAL_PROP}: expected 1 row, found {sec_rows}"
                         )));
                     }
-                    let raw = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
-                    let mut r = BinReader::new(&raw);
-                    let _ = GlobalPropertyRow::decode(&mut r).map_err(|e| {
-                        StateError::Snapshot(format!("decode {SEC_GLOBAL_PROP}: {e}"))
-                    })?;
-                    let encoded_len = raw.len() - r.remaining();
+                    let mut raw = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
+                    let encoded_len = if leap {
+                        legacy_v6::global_property(&mut raw)
+                    } else {
+                        let mut r = BinReader::new(&raw);
+                        GlobalPropertyRow::decode(&mut r).map(|_| raw.len() - r.remaining())
+                    }
+                    .map_err(|e| StateError::Snapshot(format!("decode {SEC_GLOBAL_PROP}: {e}")))?;
                     let trailing = &raw[encoded_len..];
                     bulk.append_sorted(
                         StorageSlot::GlobalProperty,
@@ -645,6 +658,24 @@ impl<B: FinalizedBackend> ChainState<B> {
                         &mut *bulk,
                         &mut progress,
                         total_rows_loaded,
+                    )?;
+                    standard_sections_loaded += 1;
+                }
+                legacy_tables::SECTION => {
+                    if !leap {
+                        return Err(StateError::Snapshot(
+                            "unexpected Leap contract_tables section in Spring v8 snapshot"
+                                .to_owned(),
+                        ));
+                    }
+                    legacy_tables::load(
+                        &mut sec,
+                        sec_rows,
+                        sort_mem,
+                        temp_base.as_deref(),
+                        &mut *bulk,
+                        &mut progress,
+                        &mut total_rows_loaded,
                     )?;
                     standard_sections_loaded += 1;
                 }
@@ -1225,6 +1256,10 @@ impl<B: FinalizedBackend> ChainState<B> {
                     total_rows_loaded,
                 );
             }
+        }
+
+        if leap {
+            legacy_v6::require_sections(&seen_sections)?;
         }
 
         // Flush final bulk chunk and restore original MDBX sync flags & geometry before the
@@ -3327,6 +3362,9 @@ impl BoundedSectionReader<'_, '_> {
         let mut shift = 0u32;
         for _ in 0..5 {
             let b = self.read_u8(ctx)?;
+            if shift == 28 && b > 0x0f {
+                break;
+            }
             val |= u32::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
                 return Ok(val);
@@ -3873,6 +3911,8 @@ impl PermissionTopoScratch {
 
 #[cfg(test)]
 mod tests {
+    mod leap_v6;
+
     use std::str::FromStr;
 
     use antelope_primitives::Name;

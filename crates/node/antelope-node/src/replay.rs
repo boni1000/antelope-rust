@@ -2,7 +2,7 @@
 //! with Layer 4 SHiP delta emission/verification and Layer 5 full-state Spring v8
 //! portable snapshot export & canonical 25-section comparison.
 //!
-//! Wires all 5 Antelope layers via [`SavannaChainController`]:
+//! Wires all 5 Antelope layers through legacy DPoS and Savanna validation:
 //! - Layer 1: `antelope-primitives`, `antelope-crypto`
 //! - Layer 2: `antelope-state` (`MemBackend` / `RedbBackend`, flat 3-level nested undo)
 //! - Layer 3: `antelope-wasm-frontend`, `antelope-wasm-wasmi`, `antelope-host`
@@ -16,12 +16,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use antelope_chain::{ChainController, ExecutionTier, SavannaChainController};
+use antelope_chain::ExecutionTier;
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
-    BlockWriteSet, ChainState, DeltaSink, DurabilityMode, FinalizedBackend, SnapshotInput,
-    StateError, TableMutation,
+    BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, SnapshotInput, TableMutation,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
@@ -31,6 +30,9 @@ use sha2::{Digest, Sha256};
 use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
 use crate::reversible_wal::{open_scratch_reversible_wal, open_scratch_reversible_wal_in};
 use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
+
+mod controller;
+use controller::ReplayController;
 
 /// Magic header for compact binary offline block-log files (`[ABLG\x01]` followed by
 /// repeated `[u32 LE byte_len][raw fc::raw SignedBlock bytes]`).
@@ -107,7 +109,7 @@ pub struct ReplayConfig {
     pub chain_id: Checksum256,
     /// Allow `chain_id` to differ from `spec.network.chain_id` (for testnet timing reuse).
     pub allow_chain_id_override: bool,
-    /// Spring v8 snapshot local path OR `https://` URL (or `http://` with `allow_insecure_http`).
+    /// Spring snapshot local path OR `https://` URL (or `http://` with `allow_insecure_http`).
     pub snapshot: String,
     /// Optional SHA-256 hex digest pinning the raw snapshot file or URL stream.
     pub snapshot_sha256: Option<Checksum256>,
@@ -263,7 +265,7 @@ pub struct ReplayReport {
     pub head_block_num: u32,
     /// Final head block ID (hex).
     pub head_block_id: String,
-    /// Final Savanna Last Irreversible Block (LIB) reached.
+    /// Final consensus Last Irreversible Block (DPoS or Savanna LIB) reached.
     pub lib_final: u32,
     /// Wall-clock replay execution duration in seconds (excludes snapshot load/export).
     pub elapsed_s: f64,
@@ -907,7 +909,7 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
             )
             .with_context(|| {
                 format!(
-                    "failed to bulk-import Spring v8 snapshot from {}",
+                    "failed to bulk-import Spring snapshot from {}",
                     snapshot_path.display()
                 )
             })?;
@@ -1008,7 +1010,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
         .load_from_v8_snapshot_with_options(SnapshotInput::Path(snapshot_path), load_opts)
         .with_context(|| {
             format!(
-                "failed to load Spring v8 snapshot from {}",
+                "failed to load Spring snapshot from {}",
                 snapshot_path.display()
             )
         })?;
@@ -1060,12 +1062,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         bail!("--end-block {end} precedes snapshot head block {snapshot_block_num}");
     }
 
-    let need_deltas = cfg.deltas_out.is_some() || cfg.verify_ship_deltas.is_some();
-
-    let mut ctrl =
-        SavannaChainController::from_chain_state_with_tier(cfg.spec.clone(), state, cfg.engine)
-            .context("failed to initialize SavannaChainController from loaded snapshot")?;
-    ctrl.set_contracts_console(cfg.contracts_console);
+    let mut ctrl = ReplayController::new(cfg, state, &active_wasm_cfg)?;
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to
     // enforce: the controller keeps its default in-line LIB commits (`set_defer_lib_commit`
@@ -1094,13 +1091,13 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     if !zero_blocks_requested {
         match cfg.source.as_ref() {
             Some(ReplaySource::BlocksFile(path)) => {
-                replay_from_blocks_file(cfg, path, &mut ctrl, need_deltas, &mut metrics)?;
+                replay_from_blocks_file(path, &mut ctrl, &mut metrics)?;
             }
             Some(ReplaySource::P2pPeer(peer)) => {
-                replay_from_p2p(cfg, peer, &mut ctrl, need_deltas, &mut metrics).await?;
+                replay_from_p2p(peer, &mut ctrl, &mut metrics).await?;
             }
             Some(ReplaySource::Rpc(url)) => {
-                replay_from_rpc(cfg, url, &mut ctrl, need_deltas, &mut metrics).await?;
+                replay_from_rpc(url, &mut ctrl, &mut metrics).await?;
             }
             None => unreachable!(),
         }
@@ -1133,6 +1130,9 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     let mut exported_snapshot_path: Option<String> = None;
     let mut exported_snapshot_sha256: Option<String> = None;
     let mut tmp_export_guard: Option<TempFileGuard> = None;
+    if cfg.export_snapshot.is_some() || cfg.compare_snapshot.is_some() {
+        ctrl.validate_export_head()?;
+    }
 
     let compare_candidate_path: Option<PathBuf> = if let Some(out_path) = &cfg.export_snapshot {
         if let Some(parent) = out_path.parent()
@@ -1140,12 +1140,6 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         {
             fs::create_dir_all(parent)?;
         }
-        let bs_bytes = ctrl
-            .encode_v8_block_state_bytes()
-            .context("failed encoding post-replay v8 block_state")?;
-        ctrl.state_mut()
-            .set_block_state_raw(bs_bytes)
-            .context("failed persisting post-replay v8 block_state")?;
         let exp = ctrl
             .state()
             .export_to_v8_snapshot_file(out_path)
@@ -1166,12 +1160,6 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         })?;
         let mut tmp =
             create_replay_staging_file(&staging_dir, REPLAY_COMPARE_EXPORT_PREFIX, ".bin")?;
-        let bs_bytes = ctrl
-            .encode_v8_block_state_bytes()
-            .context("failed encoding post-replay v8 block_state")?;
-        ctrl.state_mut()
-            .set_block_state_raw(bs_bytes)
-            .context("failed persisting post-replay v8 block_state")?;
         let tmp_display = tmp.path().display().to_string();
         {
             let mut writer = BufWriter::new(tmp.as_file_mut());
@@ -1235,9 +1223,9 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     let head = ctrl.head();
     let report = ReplayReport {
         network: cfg.spec.network.name.clone(),
-        chain_id: ctrl.chain_id().to_string(),
+        chain_id: cfg.chain_id.to_string(),
         backend: cfg.backend.as_str().to_owned(),
-        engine: ctrl.execution_tier().as_str().to_owned(),
+        engine: cfg.engine.as_str().to_owned(),
         source: cfg
             .source
             .as_ref()
@@ -1322,75 +1310,18 @@ fn should_stop(cfg: &ReplayConfig, head_block_num: u32, blocks_replayed: u64) ->
     false
 }
 
-struct ReplayDeltaSink {
-    captured: Option<BlockWriteSet>,
-}
-
-impl DeltaSink for ReplayDeltaSink {
-    fn on_block_deltas(&mut self, write_set: &BlockWriteSet) -> Result<(), StateError> {
-        self.captured = Some(write_set.clone());
-        Ok(())
-    }
-}
-
-fn apply_one_block<B: FinalizedBackend + Send>(
-    ctrl: &mut SavannaChainController<B>,
-    raw_block: &[u8],
-    need_deltas: bool,
-    metrics: &mut ReplayMetrics,
-) -> Result<u32> {
-    let mut sink = ReplayDeltaSink { captured: None };
-    let detailed = ctrl
-        .apply_block_with_sink(
-            raw_block,
-            need_deltas.then_some(&mut sink as &mut dyn DeltaSink),
-        )
-        .with_context(|| {
-            format!(
-                "consensus validation failed after head block #{}",
-                ctrl.head().block_num
-            )
-        })?;
-    metrics.blocks_replayed += 1;
-    metrics.txs_applied += u64::from(detailed.outcome.transactions_applied);
-    let block_tx_exec_us = accumulate_block_tx_exec_us(
-        detailed.outcome.transactions_applied,
-        detailed.ship_trace_extras.iter().map(|e| e.elapsed_us),
-        detailed.profile.trx_exec_us,
-    );
-    metrics.tx_exec_us_total = metrics.tx_exec_us_total.saturating_add(block_tx_exec_us);
-    metrics.actions_executed += u64::from(detailed.outcome.actions_executed);
-    if detailed.qc_verified {
-        metrics.qcs_verified += 1;
-    }
-    if need_deltas && let Some(ws) = sink.captured.take() {
-        let ship_bytes = detailed
-            .ship_deltas
-            .to_ship_bytes()
-            .context("failed encoding Spring SHiP table_delta_v0 wire bytes")?;
-        metrics
-            .emitted_deltas
-            .push(BlockShipDeltas::from_write_set_with_ship_bytes(
-                &ws,
-                Some(&ship_bytes),
-            ));
-    }
-    Ok(detailed.outcome.block_num)
-}
-
 fn replay_from_blocks_file<B: FinalizedBackend + Send>(
-    cfg: &ReplayConfig,
     path: &Path,
-    ctrl: &mut SavannaChainController<B>,
-    need_deltas: bool,
+    ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
 ) -> Result<()> {
+    let cfg = ctrl.cfg;
     let blocks = read_blocks_file(path)?;
     for raw in blocks {
         if should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
             break;
         }
-        apply_one_block(ctrl, &raw, need_deltas, metrics)?;
+        ctrl.apply(&raw, metrics)?;
     }
     if let Some(end) = cfg.end_block
         && ctrl.head().block_num < end
@@ -1408,18 +1339,17 @@ fn replay_from_blocks_file<B: FinalizedBackend + Send>(
 }
 
 async fn replay_from_p2p<B: FinalizedBackend + Send>(
-    cfg: &ReplayConfig,
     peer_addr: &str,
-    ctrl: &mut SavannaChainController<B>,
-    need_deltas: bool,
+    ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
 ) -> Result<()> {
     const MAX_P2P_RECONNECTS: usize = 5;
+    let cfg = ctrl.cfg;
     let mut consecutive_disconnects = 0usize;
 
     while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
         let blocks_before_session = metrics.blocks_replayed;
-        match replay_from_p2p_session(cfg, peer_addr, ctrl, need_deltas, metrics).await {
+        match replay_from_p2p_session(peer_addr, ctrl, metrics).await {
             Ok(()) => return Ok(()),
             Err(P2pSessionErr::Transient(err)) => {
                 if metrics.blocks_replayed > blocks_before_session {
@@ -1454,24 +1384,18 @@ enum P2pSessionErr {
 }
 
 async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
-    cfg: &ReplayConfig,
     peer_addr: &str,
-    ctrl: &mut SavannaChainController<B>,
-    need_deltas: bool,
+    ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
 ) -> std::result::Result<(), P2pSessionErr> {
+    let cfg = ctrl.cfg;
     let mut client = P2pClient::connect(peer_addr, cfg.chain_id, cfg.timeout, cfg.max_frame_bytes)
         .await
         .with_context(|| format!("failed to connect P2P peer {peer_addr}"))
         .map_err(P2pSessionErr::Fatal)?;
 
     let head = ctrl.head();
-    let lib_num = head.last_irreversible_block_num;
-    let lib_id = ctrl
-        .header_state()
-        .core()
-        .get_block_reference(lib_num)
-        .map_or(head.block_id, |r| r.block_id);
+    let (lib_num, lib_id) = ctrl.handshake_lib().map_err(P2pSessionErr::Fatal)?;
 
     let peer_hs = client
         .handshake(
@@ -1574,15 +1498,14 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                     .map_err(P2pSessionErr::Fatal)?;
 
                 if bnum == expected_next {
-                    apply_one_block(ctrl, &raw, need_deltas, metrics)
-                        .map_err(P2pSessionErr::Fatal)?;
+                    ctrl.apply(&raw, metrics).map_err(P2pSessionErr::Fatal)?;
                     // Drain any contiguous buffered blocks.
                     while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
                         let next = ctrl.head().block_num.saturating_add(1);
                         let Some(buffered) = pending.remove(&next) else {
                             break;
                         };
-                        apply_one_block(ctrl, &buffered, need_deltas, metrics)
+                        ctrl.apply(&buffered, metrics)
                             .map_err(P2pSessionErr::Fatal)?;
                     }
                     if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
@@ -1614,15 +1537,12 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                         inflight_end = end;
                     } else if inflight_end > 0 {
                         let cur = ctrl.head();
-                        let lib_id = ctrl
-                            .header_state()
-                            .core()
-                            .get_block_reference(cur.last_irreversible_block_num)
-                            .map_or(cur.block_id, |r| r.block_id);
+                        let (lib_num, lib_id) =
+                            ctrl.handshake_lib().map_err(P2pSessionErr::Fatal)?;
                         client
                             .send_handshake(
                                 cfg.chain_id,
-                                cur.last_irreversible_block_num,
+                                lib_num,
                                 lib_id,
                                 cur.block_num,
                                 cur.block_id,
@@ -1678,12 +1598,11 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
 }
 
 async fn replay_from_rpc<B: FinalizedBackend + Send>(
-    cfg: &ReplayConfig,
     rpc_url: &str,
-    ctrl: &mut SavannaChainController<B>,
-    need_deltas: bool,
+    ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
 ) -> Result<()> {
+    let cfg = ctrl.cfg;
     let max_bytes = cfg
         .max_rpc_response_bytes
         .unwrap_or(DEFAULT_MAX_RPC_RESPONSE_BYTES);
@@ -1716,7 +1635,7 @@ async fn replay_from_rpc<B: FinalizedBackend + Send>(
         let raw = sb
             .to_fc_bytes()
             .with_context(|| format!("failed encoding RPC block #{next_num} to fc::raw"))?;
-        apply_one_block(ctrl, &raw, need_deltas, metrics)?;
+        ctrl.apply(&raw, metrics)?;
         if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
             println!(
                 "antelope-node replay: progress blocks={} head={} lib={} txs={} actions={}",

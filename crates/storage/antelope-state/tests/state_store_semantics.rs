@@ -1229,7 +1229,7 @@ fn synthetic_25_section_v8_snapshot_load_export_and_compare_zero_diffs() {
     assert!(!diff_mut.is_equivalent());
     assert_eq!(diff_mut.diffs.len(), 2); // key_value_object + permission_object (last_used)!
 
-    // 3. Explicitly verify Spring v7 (bug #694) and v6 rejection!
+    // Spring v7 (bug #694) must still be rejected.
     let mut bad_v7 = Vec::new();
     bad_v7.extend_from_slice(&hyperion_snapshot::MAGIC.to_le_bytes());
     bad_v7.extend_from_slice(&hyperion_snapshot::FILE_FORMAT_VERSION.to_le_bytes());
