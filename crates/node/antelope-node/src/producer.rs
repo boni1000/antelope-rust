@@ -140,6 +140,9 @@ pub struct ProducerNodeConfig {
     /// Initial Spring-compatible local-policy resource greylist and `greylist_limit`
     /// (applied only to speculative transaction admission and local block production).
     pub resource_greylist: antelope_chain::ResourceGreylist,
+    /// Initial Spring-compatible local-policy subjective CPU billing configuration
+    /// (applied only to speculative transaction admission and local block production).
+    pub subjective_billing: antelope_chain::SubjectiveBillingConfig,
     /// Start block production paused (can be resumed via `/v1/producer/resume` or handle).
     pub start_paused: bool,
     /// Allow block production even when the local chain head is stale or trailing peers
@@ -228,6 +231,7 @@ impl fmt::Debug for ProducerNodeConfig {
             )
             .field("filter_lists", &self.filter_lists)
             .field("resource_greylist", &self.resource_greylist)
+            .field("subjective_billing", &self.subjective_billing)
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("enable_production_loop", &self.enable_production_loop)
@@ -275,6 +279,7 @@ impl Default for ProducerNodeConfig {
             producer_api_token: None,
             filter_lists: antelope_chain::TransactionFilterLists::default(),
             resource_greylist: antelope_chain::ResourceGreylist::default(),
+            subjective_billing: antelope_chain::SubjectiveBillingConfig::default(),
             start_paused: false,
             enable_stale_production: false,
             enable_production_loop: true,
@@ -324,9 +329,9 @@ pub struct ProducerRuntimeOptions {
     pub cpu_effort_percent: u32,
     /// Deprecated (PRR-043): parsed and reported (`1..=100`), no effect on production timing.
     pub last_block_cpu_effort_percent: u32,
-    /// Spring `subjective_cpu_leeway_us`, reported for response-shape parity: always `null`
-    /// (Spring's value when no leeway is configured). Updates are accepted and ignored.
-    #[serde(default)]
+    /// Spring `subjective_cpu_leeway_us` (`>= 0`, default `31_000` us = 31 ms): extra CPU
+    /// leeway allowed for speculative and produced transaction execution deadlines.
+    #[serde(default = "default_subjective_cpu_leeway_us")]
     pub subjective_cpu_leeway_us: Option<i32>,
     /// Spring `greylist_limit` (`1..=1000`, default `1000` = no greylisting): caps the virtual
     /// block CPU/NET multiplier for accounts on `resource_greylist` during speculative admission
@@ -337,6 +342,10 @@ pub struct ProducerRuntimeOptions {
 
 const fn default_produce_block_offset_ms() -> u32 {
     DEFAULT_PRODUCE_BLOCK_OFFSET_MS
+}
+
+const fn default_subjective_cpu_leeway_us() -> Option<i32> {
+    Some(antelope_chain::DEFAULT_SUBJECTIVE_CPU_LEEWAY_US)
 }
 
 /// Spring `config::maximum_elastic_resource_multiplier`, the controller's default
@@ -358,7 +367,7 @@ impl Default for ProducerRuntimeOptions {
             max_scheduled_transaction_time_per_block_ms: 100,
             cpu_effort_percent: 80,
             last_block_cpu_effort_percent: 80,
-            subjective_cpu_leeway_us: None,
+            subjective_cpu_leeway_us: default_subjective_cpu_leeway_us(),
             greylist_limit: SPRING_DEFAULT_GREYLIST_LIMIT,
         }
     }
@@ -376,7 +385,7 @@ pub struct ProducerRuntimeOptionsUpdate {
     pub max_irreversible_block_age: Option<i32>,
     /// Updated Spring `produce_block_offset_ms` (negative values are rejected).
     pub produce_block_offset_ms: Option<i32>,
-    /// Spring `subjective_cpu_leeway_us`: accepted for Spring clients, ignored with a warning.
+    /// Updated Spring `subjective_cpu_leeway_us` (`>= 0`, validated atomically).
     pub subjective_cpu_leeway_us: Option<i32>,
     /// Updated Spring `greylist_limit` (`1..=1000`, validated atomically).
     pub greylist_limit: Option<u32>,
@@ -421,13 +430,7 @@ impl ProducerRuntimeOptionsUpdate {
     /// Spring runtime option keys present in this update that this node accepts but ignores.
     #[must_use]
     pub fn ignored_spring_keys(&self) -> Vec<&'static str> {
-        [(
-            "subjective_cpu_leeway_us",
-            self.subjective_cpu_leeway_us.is_some(),
-        )]
-        .into_iter()
-        .filter_map(|(key, set)| set.then_some(key))
-        .collect()
+        Vec::new()
     }
 }
 
@@ -484,6 +487,10 @@ impl ProducerRuntimeOptions {
                 "last_block_cpu_effort_percent must be in 1..=100"
             );
             next.last_block_cpu_effort_percent = v;
+        }
+        if let Some(v) = update.subjective_cpu_leeway_us {
+            antelope_chain::validate_subjective_cpu_leeway_us(v).map_err(|e| anyhow::anyhow!(e))?;
+            next.subjective_cpu_leeway_us = Some(v);
         }
         if let Some(v) = update.greylist_limit {
             antelope_chain::validate_greylist_limit(v).map_err(|e| anyhow::anyhow!(e))?;
@@ -5467,14 +5474,28 @@ mod prr043_step6_tests {
             r#"{"max_transaction_time":30,"max_irreversible_block_age":-1,"produce_block_offset_ms":450,"subjective_cpu_leeway_us":0,"greylist_limit":1000}"#,
         )
         .expect("Spring runtime_options payload");
-        assert_eq!(
-            spring.ignored_spring_keys(),
-            vec!["subjective_cpu_leeway_us"]
-        );
+        assert!(spring.ignored_spring_keys().is_empty());
         assert!(spring.deprecated_keys().is_empty());
         let mut opts = ProducerRuntimeOptions::default();
+        assert_eq!(
+            opts.subjective_cpu_leeway_us,
+            Some(antelope_chain::DEFAULT_SUBJECTIVE_CPU_LEEWAY_US)
+        );
         opts.apply_update(&spring, &t).unwrap();
-        assert_eq!(opts, ProducerRuntimeOptions::default());
+        assert_eq!(opts.subjective_cpu_leeway_us, Some(0));
+        // Negative `subjective_cpu_leeway_us` is rejected atomically.
+        assert!(
+            opts.apply_update(
+                &update(r#"{"subjective_cpu_leeway_us":-1,"max_transaction_time":50}"#).unwrap(),
+                &t,
+            )
+            .is_err()
+        );
+        assert_eq!(opts.subjective_cpu_leeway_us, Some(0));
+        assert_eq!(
+            opts.max_transaction_time,
+            ProducerRuntimeOptions::default().max_transaction_time
+        );
 
         // `greylist_limit` accepts `1..=1000` and rejects `0` / `> 1000` atomically.
         opts.apply_update(&update(r#"{"greylist_limit":25}"#).unwrap(), &t)

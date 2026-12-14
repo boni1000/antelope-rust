@@ -266,6 +266,16 @@ listen = "127.0.0.1:9090"
 # key_blacklist = []            # Checked on `eosio::newaccount`/`updateauth` authorities (EOS..., PUB_K1_..., R1/WA/fork/PQ)
 # resource_greylist = []        # Accounts always capped at multiplier `1` (even when `greylist_limit = 1000`)
 # greylist_limit = 1000         # Valid range: 1..=1000; caps non-greylisted accounts when `< 1000`
+# Local-policy Spring subjective CPU billing with SB-08 verified-auth guard (also accepted under `[node]`;
+# applied ONLY to speculative admission & local production, NEVER to peer blocks, fork switches, or replay):
+# disable_subjective_billing = false                 # Master kill switch
+# disable_subjective_api_billing = true              # Skip subjective failure billing on HTTP API lane (Spring default)
+# disable_subjective_p2p_billing = true              # Skip subjective failure billing on P2P gossip lane (Spring default)
+# disable_subjective_account_billing = []            # Exempt accounts / subjective billing whitelist
+# subjective_cpu_leeway_us = 31000                   # Subjective CPU leeway in us (>= 0, default 31 ms)
+# subjective_account_max_failures = 3                # Verified failures per window before throttling (0 disables)
+# subjective_account_max_failures_window_size = 1    # Failure throttle window in blocks (>= 1)
+# subjective_account_decay_time_minutes = 1440       # Subjective bill decay horizon in minutes (>= 1, default 24h)
 
 # [deep_api]
 # Opt-in generic ADEP v1 binary TCP server for pinned-LIB MVCC bulk scanning + gapless live delta streaming.

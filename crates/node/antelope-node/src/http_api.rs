@@ -29,10 +29,10 @@ use antelope_chain::{
     AuthorizerAccountFilter, AuthorizerKind, ChainError, ChainInfoSnapshot, CurrencyStats,
     DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT, FilterListViolation, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT,
     MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult,
-    RawCodeAndAbi, TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest,
-    TransactionFilterLists, TransactionTrace, WhitelistBlacklistUpdate,
-    parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key, parse_index_position,
-    symbol_code_to_u64,
+    RawCodeAndAbi, SubjectiveBillingSnapshot, SubjectiveBillingUpdate, TableBoundKey,
+    TableIndexKind, TableRowsRawResult, TableRowsRequest, TransactionFilterLists, TransactionTrace,
+    WhitelistBlacklistUpdate, parse_action_blacklist_entry, parse_filter_name,
+    parse_filter_public_key, parse_index_position, symbol_code_to_u64,
 };
 use antelope_crypto::{
     BlsPublicKey, BlsSignature, SavannaMerkleProof, alcor_strings, bls_public_key_to_str,
@@ -64,7 +64,7 @@ use tokio::task::JoinHandle;
 use crate::abi_codec::{self, AbiEntry, RequestAbis, spring_i64_json, spring_u64_json};
 use crate::account_system_rows::{
     AccountDetails, AccountDetailsQuery, collect_account_system_rows, parse_spring_symbol,
-    render_system_fields_with_timing,
+    render_system_fields_with_timing, zero_subjective_cpu_bill_limit,
 };
 use crate::ha_mesh::{HaHandoffRequest, HaHandoffResponse, HaMeshStatus};
 use crate::producer::{
@@ -969,6 +969,9 @@ impl SpringRpcError {
             }
             ChainError::GreylistCpuUsageExceeded { reason, .. } => {
                 Self::GreylistCpuUsageExceeded(reason.clone())
+            }
+            ChainError::TxCpuUsageExceeded { reason, .. } => {
+                Self::TxCpuUsageExceeded(reason.clone())
             }
             ChainError::UnknownParent {
                 block_num,
@@ -2012,6 +2015,28 @@ pub trait ChainApiService: Send + Sync + 'static {
 
     /// Removes accounts from the local-policy resource greylist (`POST /v1/producer/remove_greylist_accounts`).
     fn producer_remove_greylist_accounts(&self, _accounts: &[Name]) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Inspects live subjective billing configuration and optional per-account status
+    /// (`GET/POST /v1/producer/get_subjective_billing`).
+    fn producer_get_subjective_billing(
+        &self,
+        _account: Option<Name>,
+    ) -> Result<SubjectiveBillingSnapshot, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Atomically applies a partial subjective billing update while preserving unrelated live
+    /// bills (`POST /v1/producer/set_subjective_billing`).
+    fn producer_set_subjective_billing(
+        &self,
+        _update: &SubjectiveBillingUpdate,
+    ) -> Result<(), ApiError> {
         Err(ApiError::Forbidden(
             "producer API is not supported by this service".into(),
         ))
@@ -3509,6 +3534,28 @@ fn dispatch_http_request_with_context(
                 handle_remove_greylist_accounts(service, body)
             }
         }
+        "/v1/producer/get_subjective_billing" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/get_subjective_billing is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else {
+                handle_get_subjective_billing(service, body)
+            }
+        }
+        "/v1/producer/set_subjective_billing" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/set_subjective_billing is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_set_subjective_billing(service, body)
+            }
+        }
         "/v1/ha/status" => {
             if !config.enable_producer_api {
                 Err(ApiError::Forbidden(
@@ -3791,6 +3838,8 @@ fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool
             "/v1/producer/get_greylist",
             "/v1/producer/add_greylist_accounts",
             "/v1/producer/remove_greylist_accounts",
+            "/v1/producer/get_subjective_billing",
+            "/v1/producer/set_subjective_billing",
             "/v1/ha/status",
             "/v1/ha/handoff",
         ]);
@@ -4271,20 +4320,9 @@ fn handle_get_account(
     out.insert("refund_request".into(), system.refund_request);
     out.insert("voter_info".into(), system.voter_info);
     out.insert("rex_info".into(), system.rex_info);
-    // Spring reports the subjective CPU bill; this node does not bill subjectively, so it is
-    // always zero (a default `account_resource_limit` with `used = 0`).
     out.insert(
         "subjective_cpu_bill_limit".into(),
-        format_resource_limit(
-            &AccountResourceLimit {
-                used: 0,
-                available: 0,
-                max: 0,
-                last_usage_update_slot: 0,
-                current_used: 0,
-            },
-            &timing,
-        ),
+        format_resource_limit(&details.subjective_cpu_bill_limit, &timing),
     );
     out.insert(
         "eosio_any_linked_actions".into(),
@@ -5769,6 +5807,165 @@ fn handle_remove_greylist_accounts(
     Ok((201, json!({ "result": "ok" })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GetSubjectiveBillingRequest {
+    account: Option<String>,
+}
+
+fn handle_get_subjective_billing(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let req: GetSubjectiveBillingRequest = if body.is_empty() {
+        GetSubjectiveBillingRequest::default()
+    } else {
+        serde_json::from_slice(body).map_err(|e| {
+            ApiError::BadRequest(format!("invalid get_subjective_billing JSON: {e}"))
+        })?
+    };
+    let account = match req.account {
+        Some(ref raw) => Some(
+            parse_filter_name("account", raw)
+                .map_err(|e| ApiError::Spring(SpringRpcError::NameTypeException(e.to_string())))?,
+        ),
+        None => None,
+    };
+    let snap = service.producer_get_subjective_billing(account)?;
+    let exempt: Vec<String> = snap
+        .config
+        .disable_subjective_account_billing
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut out = Map::new();
+    out.insert(
+        "disable_subjective_billing".into(),
+        json!(snap.config.disable_subjective_billing),
+    );
+    out.insert(
+        "disable_subjective_api_billing".into(),
+        json!(snap.config.disable_subjective_api_billing),
+    );
+    out.insert(
+        "disable_subjective_p2p_billing".into(),
+        json!(snap.config.disable_subjective_p2p_billing),
+    );
+    out.insert("disable_subjective_account_billing".into(), json!(exempt));
+    out.insert(
+        "subjective_cpu_leeway_us".into(),
+        json!(snap.config.subjective_cpu_leeway_us),
+    );
+    out.insert(
+        "subjective_account_max_failures".into(),
+        json!(snap.config.subjective_account_max_failures),
+    );
+    out.insert(
+        "subjective_account_max_failures_window_size".into(),
+        json!(snap.config.subjective_account_max_failures_window_size),
+    );
+    out.insert(
+        "subjective_account_decay_time_minutes".into(),
+        json!(snap.config.subjective_account_decay_time_minutes),
+    );
+    out.insert("tracked_accounts".into(), json!(snap.tracked_accounts));
+    out.insert(
+        "pending_transactions".into(),
+        json!(snap.pending_transactions),
+    );
+    if let Some(acct) = snap.account {
+        out.insert(
+            "account".into(),
+            json!({
+                "account": acct.account.to_string(),
+                "exempt": acct.exempt,
+                "subjective_cpu_bill_us": acct.subjective_cpu_bill_us,
+                "raw_subjective_cpu_bill_us": acct.raw_subjective_cpu_bill_us,
+                "pending_cpu_us": acct.pending_cpu_us,
+                "decayed_failure_cpu_us": acct.decayed_failure_cpu_us,
+                "failures_in_window": acct.failures_in_window,
+                "throttled": acct.throttled,
+            }),
+        );
+    }
+    Ok((200, Value::Object(out)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SetSubjectiveBillingRequest {
+    disable_subjective_billing: Option<bool>,
+    disable_subjective_api_billing: Option<bool>,
+    disable_subjective_p2p_billing: Option<bool>,
+    disable_subjective_account_billing: Option<Vec<String>>,
+    add_exempt_accounts: Option<Vec<String>>,
+    remove_exempt_accounts: Option<Vec<String>>,
+    subjective_cpu_leeway_us: Option<i32>,
+    subjective_account_max_failures: Option<u32>,
+    subjective_account_max_failures_window_size: Option<u32>,
+    subjective_account_decay_time_minutes: Option<u32>,
+    clear_accounts: Option<Vec<String>>,
+}
+
+fn handle_set_subjective_billing(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    if body.is_empty() {
+        return Err(ApiError::BadRequest(
+            "set_subjective_billing requires at least one field to update".into(),
+        ));
+    }
+    let req: SetSubjectiveBillingRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid set_subjective_billing JSON: {e}")))?;
+    let disable_subjective_account_billing = match req.disable_subjective_account_billing {
+        Some(ref list) => Some(parse_name_set_for_api(
+            "disable_subjective_account_billing",
+            list,
+        )?),
+        None => None,
+    };
+    let add_exempt_accounts = match req.add_exempt_accounts {
+        Some(ref list) => parse_name_set_for_api("add_exempt_accounts", list)?
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
+    let remove_exempt_accounts = match req.remove_exempt_accounts {
+        Some(ref list) => parse_name_set_for_api("remove_exempt_accounts", list)?
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
+    let clear_accounts = match req.clear_accounts {
+        Some(ref list) => parse_name_set_for_api("clear_accounts", list)?
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
+    let update = SubjectiveBillingUpdate {
+        disable_subjective_billing: req.disable_subjective_billing,
+        disable_subjective_api_billing: req.disable_subjective_api_billing,
+        disable_subjective_p2p_billing: req.disable_subjective_p2p_billing,
+        disable_subjective_account_billing,
+        add_exempt_accounts,
+        remove_exempt_accounts,
+        subjective_cpu_leeway_us: req.subjective_cpu_leeway_us,
+        subjective_account_max_failures: req.subjective_account_max_failures,
+        subjective_account_max_failures_window_size: req
+            .subjective_account_max_failures_window_size,
+        subjective_account_decay_time_minutes: req.subjective_account_decay_time_minutes,
+        clear_accounts,
+    };
+    if update.is_empty() {
+        return Err(ApiError::BadRequest(
+            "set_subjective_billing requires at least one field to update".into(),
+        ));
+    }
+    service.producer_set_subjective_billing(&update)?;
+    Ok((201, json!({ "result": "ok" })))
+}
+
 fn handle_schedule_protocol_feature_activations(
     service: &dyn ChainApiService,
     body: &[u8],
@@ -6542,6 +6739,7 @@ pub fn compose_account_details<S: ChainApiService + ?Sized>(
         info,
         eosio_any_linked_actions: Vec::new(),
         system,
+        subjective_cpu_bill_limit: zero_subjective_cpu_bill_limit(),
     })
 }
 
@@ -9377,6 +9575,25 @@ mod tests {
 
         handle.wait_stopped().await.unwrap();
     }
+
+    #[test]
+    fn get_account_renders_live_subjective_cpu_bill_limit() {
+        let state = crate::account_system_rows::test_fixtures::seeded_state(false);
+        let query = AccountDetailsQuery {
+            account: Name::from_str("alice").unwrap(),
+            expected_core_symbol: None,
+        };
+        let mut details =
+            crate::account_system_rows::test_fixtures::details_from_state(&state, &query);
+        details.subjective_cpu_bill_limit.used = 7_777;
+        let mut acct_svc = MockChainService::new();
+        acct_svc.account_details = Some(details);
+        let (st, acct_json) = get_account_json(&acct_svc, br#"{"account_name":"alice"}"#);
+        assert_eq!(st, 200);
+        assert_eq!(acct_json["subjective_cpu_bill_limit"]["used"], 7_777);
+        assert_eq!(acct_json["subjective_cpu_bill_limit"]["available"], 0);
+        assert_eq!(acct_json["subjective_cpu_bill_limit"]["max"], 0);
+    }
 }
 
 /// PRR-045 phase 1c: Spring `abi-serializer-max-time-ms`, codec limits, cancellation and the
@@ -10292,6 +10509,7 @@ mod prr012_prr045_request_context_tests {
         filter_lists: std::sync::Mutex<TransactionFilterLists>,
         greylist: std::sync::Mutex<BTreeSet<Name>>,
         runtime_options: std::sync::Mutex<ProducerRuntimeOptions>,
+        subjective_billing: std::sync::Mutex<antelope_chain::SubjectiveBillingEngine>,
     }
 
     impl Default for FilterAndGreylistService {
@@ -10300,6 +10518,9 @@ mod prr012_prr045_request_context_tests {
                 filter_lists: std::sync::Mutex::new(TransactionFilterLists::default()),
                 greylist: std::sync::Mutex::new(BTreeSet::new()),
                 runtime_options: std::sync::Mutex::new(ProducerRuntimeOptions::default()),
+                subjective_billing: std::sync::Mutex::new(
+                    antelope_chain::SubjectiveBillingEngine::default(),
+                ),
             }
         }
     }
@@ -10453,6 +10674,33 @@ mod prr012_prr045_request_context_tests {
             let mut gl = self.greylist.lock().unwrap();
             for a in accounts {
                 gl.remove(a);
+            }
+            Ok(())
+        }
+
+        fn producer_get_subjective_billing(
+            &self,
+            account: Option<Name>,
+        ) -> Result<SubjectiveBillingSnapshot, ApiError> {
+            Ok(self
+                .subjective_billing
+                .lock()
+                .unwrap()
+                .snapshot(account, 10, 946_684_800_000_000))
+        }
+
+        fn producer_set_subjective_billing(
+            &self,
+            update: &SubjectiveBillingUpdate,
+        ) -> Result<(), ApiError> {
+            let mut sb = self.subjective_billing.lock().unwrap();
+            sb.apply_update(update)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            if let Some(leeway) = update.subjective_cpu_leeway_us {
+                self.runtime_options
+                    .lock()
+                    .unwrap()
+                    .subjective_cpu_leeway_us = Some(leeway);
             }
             Ok(())
         }
@@ -10665,6 +10913,8 @@ mod prr012_prr045_request_context_tests {
             "/v1/producer/get_greylist",
             "/v1/producer/add_greylist_accounts",
             "/v1/producer/remove_greylist_accounts",
+            "/v1/producer/get_subjective_billing",
+            "/v1/producer/set_subjective_billing",
         ] {
             assert!(
                 list.iter().any(|v| v == ep),
@@ -10993,5 +11243,211 @@ mod prr012_prr045_request_context_tests {
         );
 
         handle.wait_stopped().await.unwrap();
+    }
+
+    #[test]
+    fn subjective_billing_producer_api_auth_gate_live_update_preservation_and_error_codes() {
+        use antelope_chain::{SubjectiveBillingLane, validate_subjective_cpu_leeway_us};
+
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+
+        // 1. PR #95 security gate: non-loopback peer receives 403 on both new endpoints.
+        let remote: SocketAddr = "203.0.113.42:55555".parse().unwrap();
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        for (method, path) in [
+            ("GET", "/v1/producer/get_subjective_billing"),
+            ("POST", "/v1/producer/get_subjective_billing"),
+            ("POST", "/v1/producer/set_subjective_billing"),
+        ] {
+            let (st, _) = dispatch_http_request_with_context(
+                &cfg, &svc, remote, None, method, path, b"{}", &no_cancel,
+            );
+            assert_eq!(st, 403, "remote peer must get 403 on {method} {path}");
+        }
+
+        // 2. Bearer token enforcement on both new endpoints.
+        let mut auth_cfg = cfg.clone();
+        auth_cfg.producer_api_token = Some("sb-secret-94".into());
+        let local: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        for (method, path, body) in [
+            (
+                "POST",
+                "/v1/producer/get_subjective_billing",
+                b"{}".as_slice(),
+            ),
+            (
+                "POST",
+                "/v1/producer/set_subjective_billing",
+                br#"{"disable_subjective_api_billing":false}"#.as_slice(),
+            ),
+        ] {
+            let (st, _) = dispatch_http_request_with_context(
+                &auth_cfg, &svc, local, None, method, path, body, &no_cancel,
+            );
+            assert_eq!(st, 401, "missing token must return 401 on {path}");
+            let (st, _) = dispatch_http_request_with_context(
+                &auth_cfg,
+                &svc,
+                local,
+                Some("Bearer wrong"),
+                method,
+                path,
+                body,
+                &no_cancel,
+            );
+            assert_eq!(st, 403, "wrong token must return 403 on {path}");
+        }
+
+        // 3. Seed accrued bills on accounts A (alice) and B (bob).
+        {
+            let mut sb = svc.subjective_billing.lock().unwrap();
+            sb.apply_update(&SubjectiveBillingUpdate {
+                disable_subjective_api_billing: Some(false),
+                ..SubjectiveBillingUpdate::default()
+            })
+            .unwrap();
+            let now_us = 946_684_800_000_000_i64;
+            sb.record_failure(
+                SubjectiveBillingLane::Api,
+                &[n("alice")],
+                1_200,
+                now_us,
+                10,
+                true,
+            );
+            sb.record_failure(
+                SubjectiveBillingLane::Api,
+                &[n("bob")],
+                2_500,
+                now_us,
+                10,
+                true,
+            );
+            sb.record_failure(
+                SubjectiveBillingLane::Api,
+                &[n("bob")],
+                500,
+                now_us,
+                10,
+                true,
+            );
+        }
+
+        // 4. Empty `{}` or empty body rejected with 400 on set_subjective_billing; GET -> 405.
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_subjective_billing",
+            &json!({}),
+        );
+        assert_eq!(st, 400);
+        let (st, _) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/producer/set_subjective_billing",
+            b"",
+        );
+        assert_eq!(st, 400);
+        let (st, _) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "GET",
+            "/v1/producer/set_subjective_billing",
+            b"",
+        );
+        assert_eq!(st, 405);
+
+        // 5. Invalid partial update (negative leeway) rejected atomically without mutating state.
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_subjective_billing",
+            &json!({
+                "add_exempt_accounts": ["carol"],
+                "subjective_cpu_leeway_us": -5,
+            }),
+        );
+        assert_eq!(st, 400);
+        assert!(validate_subjective_cpu_leeway_us(-5).is_err());
+
+        // 6. Valid live update: add carol to exemptions, update decay/window, selectively clear alice.
+        //    Bob's live accrued subjective CPU bill (3000 us) & failure count (2) MUST be preserved!
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/set_subjective_billing",
+            &json!({
+                "add_exempt_accounts": ["carol"],
+                "subjective_cpu_leeway_us": 42000,
+                "subjective_account_max_failures": 5,
+                "subjective_account_max_failures_window_size": 2,
+                "subjective_account_decay_time_minutes": 60,
+                "clear_accounts": ["alice"],
+            }),
+        );
+        assert_eq!(st, 201);
+
+        let (st, bob_resp) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/get_subjective_billing",
+            &json!({ "account": "bob" }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            bob_resp["disable_subjective_account_billing"],
+            json!(["carol"])
+        );
+        assert_eq!(bob_resp["subjective_cpu_leeway_us"], 42_000);
+        assert_eq!(bob_resp["subjective_account_max_failures"], 5);
+        assert_eq!(bob_resp["subjective_account_max_failures_window_size"], 2);
+        assert_eq!(bob_resp["subjective_account_decay_time_minutes"], 60);
+        assert_eq!(bob_resp["tracked_accounts"], 1);
+        assert_eq!(bob_resp["account"]["account"], "bob");
+        assert_eq!(bob_resp["account"]["subjective_cpu_bill_us"], 3_000);
+        assert_eq!(bob_resp["account"]["failures_in_window"], 2);
+
+        let (st, alice_resp) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/get_subjective_billing",
+            &json!({ "account": "alice" }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(alice_resp["account"]["subjective_cpu_bill_us"], 0);
+        assert_eq!(alice_resp["account"]["failures_in_window"], 0);
+
+        // 7. update_runtime_options updates subjective_cpu_leeway_us live and rejects negative values.
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/update_runtime_options",
+            &json!({ "subjective_cpu_leeway_us": 15_000 }),
+        );
+        assert_eq!(st, 201);
+        let (st, bytes) =
+            dispatch_http_request(&cfg, &svc, "GET", "/v1/producer/get_runtime_options", b"");
+        assert_eq!(st, 200);
+        let opts: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(opts["subjective_cpu_leeway_us"], 15_000);
+        let (st, _) = post_any(
+            &cfg,
+            &svc,
+            "/v1/producer/update_runtime_options",
+            &json!({ "subjective_cpu_leeway_us": -1 }),
+        );
+        assert_eq!(st, 400);
+
+        // 8. ChainError::TxCpuUsageExceeded maps cleanly to Spring 3080004 (`tx_cpu_usage_exceeded`).
+        let mapped = SpringRpcError::from_chain_error(&ChainError::TxCpuUsageExceeded {
+            block_num: 10,
+            reason: "subjective throttle".into(),
+        });
+        assert_eq!(mapped.fc_code(), 3_080_004);
+        assert_eq!(mapped.name(), "tx_cpu_usage_exceeded");
+        assert_eq!(mapped.http_status(), 500);
     }
 }

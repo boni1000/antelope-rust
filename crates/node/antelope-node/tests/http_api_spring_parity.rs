@@ -614,6 +614,8 @@ impl ChainApiService for SpringParityService {
                 voter_info: None,
                 rex_info: None,
             },
+            subjective_cpu_bill_limit:
+                antelope_node::account_system_rows::zero_subjective_cpu_bill_limit(),
         })
     }
 
@@ -1333,6 +1335,8 @@ async fn spring_formatting_parity_bool_float64_idle_usage_and_block_header_state
                     voter_info: voter_row,
                     rex_info: None,
                 },
+                subjective_cpu_bill_limit:
+                    antelope_node::account_system_rows::zero_subjective_cpu_bill_limit(),
             })
         }
 

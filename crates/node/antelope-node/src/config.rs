@@ -18,7 +18,11 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use antelope_chain::{
-    DEFAULT_GREYLIST_LIMIT, ExecutionTier, ResourceGreylist, TransactionFilterLists,
+    DEFAULT_DISABLE_SUBJECTIVE_API_BILLING, DEFAULT_DISABLE_SUBJECTIVE_BILLING,
+    DEFAULT_DISABLE_SUBJECTIVE_P2P_BILLING, DEFAULT_GREYLIST_LIMIT,
+    DEFAULT_SUBJECTIVE_ACCOUNT_DECAY_TIME_MINUTES, DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES,
+    DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES_WINDOW_SIZE, DEFAULT_SUBJECTIVE_CPU_LEEWAY_US,
+    ExecutionTier, ResourceGreylist, SubjectiveBillingConfig, TransactionFilterLists,
     parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
 };
 use antelope_primitives::{ChainSpec, Checksum256, Name};
@@ -309,6 +313,22 @@ pub struct NodeConfigSection {
     pub resource_greylist: Vec<String>,
     /// Spring `greylist-limit` (`1..=1000`, default `1000`).
     pub greylist_limit: Option<u32>,
+    /// Spring `disable-subjective-billing` (master kill switch, default `false`).
+    pub disable_subjective_billing: Option<bool>,
+    /// Spring `disable-subjective-api-billing` (skip subjective failure billing on HTTP API lane, default `true`).
+    pub disable_subjective_api_billing: Option<bool>,
+    /// Spring `disable-subjective-p2p-billing` (skip subjective failure billing on P2P lane, default `true`).
+    pub disable_subjective_p2p_billing: Option<bool>,
+    /// Spring `disable-subjective-account-billing` (exempt accounts / subjective whitelist).
+    pub disable_subjective_account_billing: Vec<String>,
+    /// Spring `subjective-cpu-leeway-us` (`>= 0`, default `31_000` us = 31 ms).
+    pub subjective_cpu_leeway_us: Option<i32>,
+    /// Spring `subjective-account-max-failures` (default `3`; `0` disables failure throttling).
+    pub subjective_account_max_failures: Option<u32>,
+    /// Spring `subjective-account-max-failures-window-size` (blocks, `>= 1`, default `1`).
+    pub subjective_account_max_failures_window_size: Option<u32>,
+    /// Spring `subjective-account-decay-time-minutes` (`>= 1`, default `1440`).
+    pub subjective_account_decay_time_minutes: Option<u32>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -1311,6 +1331,22 @@ pub struct ProducerConfigSection {
     pub resource_greylist: Vec<String>,
     /// Spring `greylist-limit` (`1..=1000`, default `1000`).
     pub greylist_limit: Option<u32>,
+    /// Spring `disable-subjective-billing` (master kill switch, default `false`).
+    pub disable_subjective_billing: Option<bool>,
+    /// Spring `disable-subjective-api-billing` (skip subjective failure billing on HTTP API lane, default `true`).
+    pub disable_subjective_api_billing: Option<bool>,
+    /// Spring `disable-subjective-p2p-billing` (skip subjective failure billing on P2P lane, default `true`).
+    pub disable_subjective_p2p_billing: Option<bool>,
+    /// Spring `disable-subjective-account-billing` (exempt accounts / subjective whitelist).
+    pub disable_subjective_account_billing: Vec<String>,
+    /// Spring `subjective-cpu-leeway-us` (`>= 0`, default `31_000` us = 31 ms).
+    pub subjective_cpu_leeway_us: Option<i32>,
+    /// Spring `subjective-account-max-failures` (default `3`; `0` disables failure throttling).
+    pub subjective_account_max_failures: Option<u32>,
+    /// Spring `subjective-account-max-failures-window-size` (blocks, `>= 1`, default `1`).
+    pub subjective_account_max_failures_window_size: Option<u32>,
+    /// Spring `subjective-account-decay-time-minutes` (`>= 1`, default `1440`).
+    pub subjective_account_decay_time_minutes: Option<u32>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -1348,6 +1384,35 @@ impl fmt::Debug for ProducerConfigSection {
             .field("key_blacklist", &self.key_blacklist)
             .field("resource_greylist", &self.resource_greylist)
             .field("greylist_limit", &self.greylist_limit)
+            .field(
+                "disable_subjective_billing",
+                &self.disable_subjective_billing,
+            )
+            .field(
+                "disable_subjective_api_billing",
+                &self.disable_subjective_api_billing,
+            )
+            .field(
+                "disable_subjective_p2p_billing",
+                &self.disable_subjective_p2p_billing,
+            )
+            .field(
+                "disable_subjective_account_billing",
+                &self.disable_subjective_account_billing,
+            )
+            .field("subjective_cpu_leeway_us", &self.subjective_cpu_leeway_us)
+            .field(
+                "subjective_account_max_failures",
+                &self.subjective_account_max_failures,
+            )
+            .field(
+                "subjective_account_max_failures_window_size",
+                &self.subjective_account_max_failures_window_size,
+            )
+            .field(
+                "subjective_account_decay_time_minutes",
+                &self.subjective_account_decay_time_minutes,
+            )
             .finish()
     }
 }
@@ -1516,6 +1581,14 @@ pub struct RunCliOverrides {
     pub key_blacklist: Vec<String>,
     pub resource_greylist: Vec<String>,
     pub greylist_limit: Option<u32>,
+    pub disable_subjective_billing: Option<bool>,
+    pub disable_subjective_api_billing: Option<bool>,
+    pub disable_subjective_p2p_billing: Option<bool>,
+    pub disable_subjective_account_billing: Vec<String>,
+    pub subjective_cpu_leeway_us: Option<i32>,
+    pub subjective_account_max_failures: Option<u32>,
+    pub subjective_account_max_failures_window_size: Option<u32>,
+    pub subjective_account_decay_time_minutes: Option<u32>,
     pub abi_serializer_max_time_ms: Option<u64>,
     pub read_only_threads: Option<u32>,
     pub read_only_write_window_time_us: Option<u32>,
@@ -1631,6 +1704,35 @@ impl fmt::Debug for RunCliOverrides {
             .field("key_blacklist", &self.key_blacklist)
             .field("resource_greylist", &self.resource_greylist)
             .field("greylist_limit", &self.greylist_limit)
+            .field(
+                "disable_subjective_billing",
+                &self.disable_subjective_billing,
+            )
+            .field(
+                "disable_subjective_api_billing",
+                &self.disable_subjective_api_billing,
+            )
+            .field(
+                "disable_subjective_p2p_billing",
+                &self.disable_subjective_p2p_billing,
+            )
+            .field(
+                "disable_subjective_account_billing",
+                &self.disable_subjective_account_billing,
+            )
+            .field("subjective_cpu_leeway_us", &self.subjective_cpu_leeway_us)
+            .field(
+                "subjective_account_max_failures",
+                &self.subjective_account_max_failures,
+            )
+            .field(
+                "subjective_account_max_failures_window_size",
+                &self.subjective_account_max_failures_window_size,
+            )
+            .field(
+                "subjective_account_decay_time_minutes",
+                &self.subjective_account_decay_time_minutes,
+            )
             .field(
                 "abi_serializer_max_time_ms",
                 &self.abi_serializer_max_time_ms,
@@ -1770,6 +1872,7 @@ pub struct ResolvedRunOptions {
     pub max_transaction_time_ms: i32,
     pub filter_lists: TransactionFilterLists,
     pub resource_greylist: ResourceGreylist,
+    pub subjective_billing: SubjectiveBillingConfig,
     /// Spring `abi-serializer-max-time-ms` (`[chain] abi_serializer_max_time_ms`, PRR-045).
     pub abi_serializer_max_time_ms: u64,
     pub read_only_trx: crate::trx_time_limits::ResolvedReadOnlyTrx,
@@ -1994,6 +2097,7 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
             .field("filter_lists", &self.filter_lists)
             .field("resource_greylist", &self.resource_greylist)
+            .field("subjective_billing", &self.subjective_billing)
             .field(
                 "abi_serializer_max_time_ms",
                 &self.abi_serializer_max_time_ms,
@@ -2556,6 +2660,53 @@ pub fn resolve_run_options(
         .unwrap_or(DEFAULT_GREYLIST_LIMIT);
     let resource_greylist = ResourceGreylist::new(greylist_accounts, greylist_limit)
         .map_err(|e| anyhow::anyhow!("invalid resource greylist configuration: {e}"))?;
+    let subjective_exempt_accounts = parse_name_list(
+        "disable_subjective_account_billing",
+        &cfg.node.disable_subjective_account_billing,
+        &cfg.producer.disable_subjective_account_billing,
+        &cli.disable_subjective_account_billing,
+    )?;
+    let subjective_billing = SubjectiveBillingConfig {
+        disable_subjective_billing: cli
+            .disable_subjective_billing
+            .or(cfg.producer.disable_subjective_billing)
+            .or(cfg.node.disable_subjective_billing)
+            .unwrap_or(DEFAULT_DISABLE_SUBJECTIVE_BILLING),
+        disable_subjective_api_billing: cli
+            .disable_subjective_api_billing
+            .or(cfg.producer.disable_subjective_api_billing)
+            .or(cfg.node.disable_subjective_api_billing)
+            .unwrap_or(DEFAULT_DISABLE_SUBJECTIVE_API_BILLING),
+        disable_subjective_p2p_billing: cli
+            .disable_subjective_p2p_billing
+            .or(cfg.producer.disable_subjective_p2p_billing)
+            .or(cfg.node.disable_subjective_p2p_billing)
+            .unwrap_or(DEFAULT_DISABLE_SUBJECTIVE_P2P_BILLING),
+        disable_subjective_account_billing: subjective_exempt_accounts,
+        subjective_cpu_leeway_us: cli
+            .subjective_cpu_leeway_us
+            .or(cfg.producer.subjective_cpu_leeway_us)
+            .or(cfg.node.subjective_cpu_leeway_us)
+            .unwrap_or(DEFAULT_SUBJECTIVE_CPU_LEEWAY_US),
+        subjective_account_max_failures: cli
+            .subjective_account_max_failures
+            .or(cfg.producer.subjective_account_max_failures)
+            .or(cfg.node.subjective_account_max_failures)
+            .unwrap_or(DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES),
+        subjective_account_max_failures_window_size: cli
+            .subjective_account_max_failures_window_size
+            .or(cfg.producer.subjective_account_max_failures_window_size)
+            .or(cfg.node.subjective_account_max_failures_window_size)
+            .unwrap_or(DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES_WINDOW_SIZE),
+        subjective_account_decay_time_minutes: cli
+            .subjective_account_decay_time_minutes
+            .or(cfg.producer.subjective_account_decay_time_minutes)
+            .or(cfg.node.subjective_account_decay_time_minutes)
+            .unwrap_or(DEFAULT_SUBJECTIVE_ACCOUNT_DECAY_TIME_MINUTES),
+    };
+    subjective_billing
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid subjective billing configuration: {e}"))?;
     let read_only_defaults = crate::trx_time_limits::ReadOnlyTrxOptions::default();
     let read_only_trx = crate::trx_time_limits::ReadOnlyTrxOptions {
         threads: cli.read_only_threads.or(cfg.http.read_only_threads),
@@ -2837,6 +2988,7 @@ pub fn resolve_run_options(
         max_transaction_time_ms,
         filter_lists,
         resource_greylist,
+        subjective_billing,
         abi_serializer_max_time_ms,
         read_only_trx,
         http_max_response_time_ms,
@@ -6302,6 +6454,112 @@ spec = "specs/vaulta.toml"
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn subjective_billing_config_toml_cli_defaults_and_validation() {
+        // 1. Defaults match Spring producer_plugin.cpp.
+        let minimal = NodeConfigFile::from_toml_str(
+            r#"
+[chain]
+spec = "specs/vaulta.toml"
+"#,
+        )
+        .unwrap();
+        let resolved_default =
+            resolve_run_options(Some(minimal), RunCliOverrides::default()).unwrap();
+        let sb = &resolved_default.subjective_billing;
+        assert!(!sb.disable_subjective_billing);
+        assert!(sb.disable_subjective_api_billing);
+        assert!(sb.disable_subjective_p2p_billing);
+        assert!(sb.disable_subjective_account_billing.is_empty());
+        assert_eq!(sb.subjective_cpu_leeway_us, 31_000);
+        assert_eq!(sb.subjective_account_max_failures, 3);
+        assert_eq!(sb.subjective_account_max_failures_window_size, 1);
+        assert_eq!(sb.subjective_account_decay_time_minutes, 1_440);
+
+        // 2. Full [producer] TOML parsing + CLI overrides.
+        let toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+[producer]
+disable_subjective_billing = false
+disable_subjective_api_billing = false
+disable_subjective_p2p_billing = false
+disable_subjective_account_billing = ["alice"]
+subjective_cpu_leeway_us = 25000
+subjective_account_max_failures = 5
+subjective_account_max_failures_window_size = 4
+subjective_account_decay_time_minutes = 60
+"#;
+        let parsed = NodeConfigFile::from_toml_str(toml).unwrap();
+        let resolved = resolve_run_options(
+            Some(parsed),
+            RunCliOverrides {
+                disable_subjective_account_billing: vec!["bob".into()],
+                subjective_cpu_leeway_us: Some(40_000),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!resolved.subjective_billing.disable_subjective_billing);
+        assert!(!resolved.subjective_billing.disable_subjective_api_billing);
+        assert!(!resolved.subjective_billing.disable_subjective_p2p_billing);
+        assert_eq!(
+            resolved
+                .subjective_billing
+                .disable_subjective_account_billing,
+            BTreeSet::from([
+                Name::from_str("alice").unwrap(),
+                Name::from_str("bob").unwrap()
+            ])
+        );
+        assert_eq!(resolved.subjective_billing.subjective_cpu_leeway_us, 40_000);
+        assert_eq!(
+            resolved.subjective_billing.subjective_account_max_failures,
+            5
+        );
+        assert_eq!(
+            resolved
+                .subjective_billing
+                .subjective_account_max_failures_window_size,
+            4
+        );
+        assert_eq!(
+            resolved
+                .subjective_billing
+                .subjective_account_decay_time_minutes,
+            60
+        );
+
+        // 3. Startup validation rejects negative leeway, zero window, zero decay, and invalid account names.
+        for bad_cli in [
+            RunCliOverrides {
+                subjective_cpu_leeway_us: Some(-1),
+                ..RunCliOverrides::default()
+            },
+            RunCliOverrides {
+                subjective_account_max_failures_window_size: Some(0),
+                ..RunCliOverrides::default()
+            },
+            RunCliOverrides {
+                subjective_account_decay_time_minutes: Some(0),
+                ..RunCliOverrides::default()
+            },
+            RunCliOverrides {
+                disable_subjective_account_billing: vec!["INVALID_NAME!".into()],
+                ..RunCliOverrides::default()
+            },
+        ] {
+            let parsed = NodeConfigFile::from_toml_str(
+                r#"
+[chain]
+spec = "specs/vaulta.toml"
+"#,
+            )
+            .unwrap();
+            assert!(resolve_run_options(Some(parsed), bad_cli).is_err());
         }
     }
 }

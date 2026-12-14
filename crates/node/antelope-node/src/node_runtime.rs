@@ -38,13 +38,14 @@ use antelope_chain::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, ActionTrace,
     Asset, BlockApplyOutcome, BlockExecutionProfile, BlockFinalityData, ChainController,
     ChainError, ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats,
-    CurrencyStatsBudgetedResult, DEFAULT_GREYLIST_LIMIT, DeepBlockEvent, DeepEventSink,
-    DetailedBlockOutcome, ExecutionTier, HeadState, PreRecoveredBlock, PreRecoveredTx,
-    PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome, ProducersQueryRequest,
-    ProducersQueryResult, QueryBudget, RawCodeAndAbi, SavannaChainController, ShipBlockDeltas,
-    ShipTraceExtras, SpeculativeTrxOptions, TableRowsRawResult, TableRowsRequest,
-    TransactionFilterLists, TransactionTrace, WhitelistBlacklistUpdate,
-    speculative_advance_header_state, validate_greylist_limit,
+    CurrencyStatsBudgetedResult, DEFAULT_GREYLIST_LIMIT, DEFAULT_SUBJECTIVE_CPU_LEEWAY_US,
+    DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
+    PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
+    ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
+    SavannaChainController, ShipBlockDeltas, ShipTraceExtras, SpeculativeTrxOptions,
+    SubjectiveBillingLane, SubjectiveBillingSnapshot, SubjectiveBillingUpdate, TableRowsRawResult,
+    TableRowsRequest, TransactionFilterLists, TransactionTrace, WhitelistBlacklistUpdate,
+    speculative_advance_header_state, validate_greylist_limit, validate_subjective_cpu_leeway_us,
 };
 use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
 use antelope_finality::{
@@ -1767,6 +1768,14 @@ enum WriterCommand {
         accounts: Vec<Name>,
         reply: std_mpsc::SyncSender<()>,
     },
+    ProducerGetSubjectiveBillingSync {
+        account: Option<Name>,
+        reply: std_mpsc::SyncSender<SubjectiveBillingSnapshot>,
+    },
+    ProducerSetSubjectiveBillingSync {
+        update: SubjectiveBillingUpdate,
+        reply: std_mpsc::SyncSender<Result<()>>,
+    },
     HeadState {
         reply: oneshot::Sender<HeadState>,
     },
@@ -1787,6 +1796,7 @@ enum WriterCommand {
         packed_trx: PackedTransaction,
         pre_recovered: Option<PreRecoveredTx>,
         read_only: bool,
+        lane: SubjectiveBillingLane,
         /// What the sending host has left of its budget for transactions that are not
         /// queued: the transaction may not run for longer. `None` = the sender has no such
         /// budget.
@@ -3147,7 +3157,16 @@ impl WriterClient {
         packed_trx: PackedTransaction,
         read_only: bool,
     ) -> Result<(TransactionTrace, bool), ChainError> {
-        self.push_transaction_timed(packed_trx, read_only, None)
+        self.push_transaction_timed(packed_trx, read_only, SubjectiveBillingLane::Api, None)
+            .await
+            .result
+    }
+
+    async fn push_transaction_p2p_async(
+        &self,
+        packed_trx: PackedTransaction,
+    ) -> Result<(TransactionTrace, bool), ChainError> {
+        self.push_transaction_timed(packed_trx, false, SubjectiveBillingLane::P2p, None)
             .await
             .result
     }
@@ -3160,6 +3179,7 @@ impl WriterClient {
         &self,
         packed_trx: PackedTransaction,
         read_only: bool,
+        lane: SubjectiveBillingLane,
         sender_left: Option<Duration>,
     ) -> PushTrxReply {
         let (packed_trx, pre_recovered) = if !read_only && !packed_trx.signatures.is_empty() {
@@ -3198,6 +3218,7 @@ impl WriterClient {
                 packed_trx,
                 pre_recovered,
                 read_only,
+                lane,
                 sender_left,
                 reply,
             })
@@ -4140,6 +4161,34 @@ impl ChainApiService for RuntimeChainApiService {
             accounts: accounts.to_vec(),
             reply,
         })
+    }
+
+    fn producer_get_subjective_billing(
+        &self,
+        account: Option<Name>,
+    ) -> Result<SubjectiveBillingSnapshot, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerGetSubjectiveBillingSync { account, reply })
+    }
+
+    fn producer_set_subjective_billing(
+        &self,
+        update: &SubjectiveBillingUpdate,
+    ) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerSetSubjectiveBillingSync {
+            update: update.clone(),
+            reply,
+        })?
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
     }
 
     fn ha_status(&self) -> Result<HaMeshStatus, ApiError> {
@@ -5950,6 +5999,28 @@ impl NodeRuntime {
                 producer_cfg.runtime_options.greylist_limit = producer_cfg.resource_greylist.limit;
             }
         }
+        producer_cfg
+            .subjective_billing
+            .validate()
+            .map_err(|e| anyhow!("invalid subjective billing configuration: {e}"))?;
+        if let Some(opt_leeway) = producer_cfg.runtime_options.subjective_cpu_leeway_us {
+            validate_subjective_cpu_leeway_us(opt_leeway)
+                .map_err(|e| anyhow!("invalid producer runtime options: {e}"))?;
+            if opt_leeway != producer_cfg.subjective_billing.subjective_cpu_leeway_us {
+                if opt_leeway != DEFAULT_SUBJECTIVE_CPU_LEEWAY_US
+                    && producer_cfg.subjective_billing.subjective_cpu_leeway_us
+                        == DEFAULT_SUBJECTIVE_CPU_LEEWAY_US
+                {
+                    producer_cfg.subjective_billing.subjective_cpu_leeway_us = opt_leeway;
+                } else {
+                    producer_cfg.runtime_options.subjective_cpu_leeway_us =
+                        Some(producer_cfg.subjective_billing.subjective_cpu_leeway_us);
+                }
+            }
+        } else {
+            producer_cfg.runtime_options.subjective_cpu_leeway_us =
+                Some(producer_cfg.subjective_billing.subjective_cpu_leeway_us);
+        }
         // PRR-045: Spring `http-max-response-time-ms` and the whole-scope scan cap.
         crate::http_api::validate_http_max_response_time_ms(producer_cfg.http_max_response_time_ms)
             .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
@@ -7097,7 +7168,12 @@ impl NodeRuntime {
                             decode_canonical_packed_transaction(&raw_payload)
                         {
                             let pushed = trx_writer
-                                .push_transaction_timed(packed, false, sender_left)
+                                .push_transaction_timed(
+                                    packed,
+                                    false,
+                                    SubjectiveBillingLane::P2p,
+                                    sender_left,
+                                )
                                 .await;
                             if matches!(pushed.result, Ok((_, true))) {
                                 trx_gossip.broadcast_packed_transaction_except(
@@ -9125,6 +9201,16 @@ fn update_producer_runtime_options<B: FinalizedBackend>(
             ctx.runtime_options.greylist_limit
         );
     }
+    if let Some(leeway_us) = update.subjective_cpu_leeway_us {
+        ctx.ctrl
+            .set_subjective_cpu_leeway_us(leeway_us)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tracing::info!(
+            subjective_cpu_leeway_us = leeway_us,
+            "PROD   subjective_cpu_leeway_us set to {} us",
+            leeway_us
+        );
+    }
     if update.produce_block_offset_ms.is_some() {
         tracing::info!(
             produce_block_offset_ms = ctx.runtime_options.produce_block_offset_ms,
@@ -10320,6 +10406,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_resource_greylist(producer_cfg.resource_greylist.clone())
             .map_err(|e| anyhow!("failed applying startup resource greylist: {e}"))?;
+        ctx.ctrl
+            .set_subjective_billing_config(producer_cfg.subjective_billing.clone())
+            .map_err(|e| anyhow!("failed applying startup subjective billing config: {e}"))?;
         tracing::info!(
             max_transaction_time_ms = max_trx_ms,
             read_only_enabled = read_only_trx.enabled(),
@@ -10805,6 +10894,21 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 ctx.ctrl.remove_greylist_accounts(accounts);
                 let _ = reply.send(());
             }
+            WriterCommand::ProducerGetSubjectiveBillingSync { account, reply } => {
+                let _ = reply.send(ctx.ctrl.subjective_billing_snapshot(account));
+            }
+            WriterCommand::ProducerSetSubjectiveBillingSync { update, reply } => {
+                let res = ctx
+                    .ctrl
+                    .update_subjective_billing(&update)
+                    .map_err(|e| anyhow::anyhow!(e));
+                if res.is_ok()
+                    && let Some(leeway_us) = update.subjective_cpu_leeway_us
+                {
+                    ctx.runtime_options.subjective_cpu_leeway_us = Some(leeway_us);
+                }
+                let _ = reply.send(res);
+            }
             WriterCommand::HaApplyRole { active, reason } => {
                 // The HA role now owns production and voting: a drain cancel must not change
                 // them, and a later held-back handoff is reported again.
@@ -10956,6 +11060,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 packed_trx,
                 pre_recovered,
                 read_only,
+                lane,
                 sender_left,
                 reply,
             } => {
@@ -10964,6 +11069,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     packed_trx,
                     pre_recovered,
                     read_only,
+                    lane,
                     sender_left,
                 ));
             }
@@ -11387,6 +11493,7 @@ fn push_trx_hard_deadline(
 /// Execution options of a transaction pushed outside the HTTP API lanes.
 fn pushed_trx_options(
     read_only: bool,
+    lane: SubjectiveBillingLane,
     started: Instant,
     time_limit_us: u64,
     sender_left: Option<Duration>,
@@ -11394,6 +11501,7 @@ fn pushed_trx_options(
     SpeculativeTrxOptions {
         read_only,
         hard_deadline: Some(push_trx_hard_deadline(started, time_limit_us, sender_left)),
+        subjective_billing_lane: lane,
         ..SpeculativeTrxOptions::default()
     }
 }
@@ -11425,6 +11533,7 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
+    lane: SubjectiveBillingLane,
     sender_left: Option<Duration>,
 ) -> PushTrxReply {
     let time_limit_us = if read_only {
@@ -11436,7 +11545,7 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
         ctx,
         packed_trx,
         pre_recovered,
-        &pushed_trx_options(read_only, Instant::now(), time_limit_us, sender_left),
+        &pushed_trx_options(read_only, lane, Instant::now(), time_limit_us, sender_left),
         true,
     );
     PushTrxReply { result, exec }
@@ -11792,6 +11901,7 @@ fn run_api_job<B: FinalizedBackend>(
                 dry_run: mode == ApiTrxMode::DryRun,
                 hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
                 cancel: Some(cancel),
+                subjective_billing_lane: SubjectiveBillingLane::Api,
             };
             let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
                 ctx,
@@ -17417,7 +17527,7 @@ async fn run_outbound_p2p_session(
     let session_trx_task = tokio::spawn(async move {
         while let Some((raw_payload, charge)) = session_trx_rx.recv().await {
             if let Some((packed, canonical)) = decode_canonical_packed_transaction(&raw_payload)
-                && let Ok((_, true)) = trx_writer.push_transaction_async(packed, false).await
+                && let Ok((_, true)) = trx_writer.push_transaction_p2p_async(packed).await
             {
                 trx_gossip.broadcast_packed_transaction_except(
                     canonical,
@@ -23271,7 +23381,7 @@ mod prr047_p2p_tests {
     fn pushed_transaction_hard_deadline_is_bounded() {
         let t0 = Instant::now();
         for read_only in [false, true] {
-            let opts = pushed_trx_options(read_only, t0, 30_000, None);
+            let opts = pushed_trx_options(read_only, SubjectiveBillingLane::Api, t0, 30_000, None);
             assert_eq!(opts.read_only, read_only);
             assert!(!opts.dry_run);
             assert_eq!(
@@ -23296,7 +23406,14 @@ mod prr047_p2p_tests {
         // A sender with a budget cannot run a transaction for longer than it has left, even
         // if that is less than the time limit. A large budget does not raise the cap.
         assert_eq!(
-            pushed_trx_options(false, t0, 30_000, Some(Duration::from_millis(5))).hard_deadline,
+            pushed_trx_options(
+                false,
+                SubjectiveBillingLane::P2p,
+                t0,
+                30_000,
+                Some(Duration::from_millis(5)),
+            )
+            .hard_deadline,
             Some(t0 + Duration::from_millis(5))
         );
         assert_eq!(
