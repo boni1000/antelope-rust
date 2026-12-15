@@ -974,9 +974,45 @@ where
         None => None,
     };
 
-    let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg, &disk_guard).await?;
     let expected_identity =
         PersistedIdentity::for_profile(cfg.spec.extensions.profile, cfg.chain_id);
+
+    // Strictly read-only block-log identity guard for offline `--blocks-file`:
+    // never stamps an unstamped directory, and refuses a stamped block log directory (or sibling
+    // `block_identity.bin`) whose chain/profile identity disagrees with `expected_identity` or is
+    // corrupt.
+    if let Some(ReplaySource::BlocksFile(ref blocks_path)) = cfg.source {
+        if blocks_path.is_dir() {
+            crate::block_log::BlockLog::verify_identity_read_only(
+                blocks_path,
+                &expected_identity,
+                None,
+            )
+            .with_context(|| {
+                format!(
+                    "replay block log identity verification failed at {}",
+                    blocks_path.display()
+                )
+            })?;
+        } else if let Some(parent) = blocks_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Some(found) = crate::block_log::BlockLog::read_persisted_identity(parent)
+                .with_context(|| {
+                    format!(
+                        "replay block log identity sidecar check failed at {}",
+                        parent.display()
+                    )
+                })?
+            && let Some(mismatch) = expected_identity.describe_mismatch(&found)
+        {
+            bail!(
+                "replay block source {} sits inside block log directory {} with conflicting persisted identity: {mismatch} (found: {found}; expected: {expected_identity})",
+                blocks_path.display(),
+                parent.display()
+            );
+        }
+    }
+
+    let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg, &disk_guard).await?;
 
     match cfg.backend {
         ReplayBackendKind::Mem => {

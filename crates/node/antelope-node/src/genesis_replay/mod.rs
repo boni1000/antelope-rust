@@ -122,23 +122,24 @@ where
     )?;
     let expected_identity =
         PersistedIdentity::for_profile(spec.extensions.profile, genesis.chain_id);
-    if let Some(log_cid) = crate::store_identity::inspect_block_log_chain_id_read_only(
+    BlockLog::verify_identity_read_only(
         &blocks_dir,
+        &expected_identity,
         blocks_retained_dir.as_deref(),
-    )? && log_cid != expected_identity.chain_id
-    {
-        anyhow::bail!(
-            "finalized block log at {} belongs to chain_id {log_cid}, refusing to backfill SHiP for chain_id {}",
-            blocks_dir.display(),
-            expected_identity.chain_id
-        );
-    }
+    )
+    .with_context(|| {
+        format!(
+            "finalized block log identity verification failed at {}",
+            blocks_dir.display()
+        )
+    })?;
 
     let blocks = BlockLog::open_with_config(
         &blocks_dir,
         BlockLogConfig::default()
             .with_retained_dir(blocks_retained_dir)
-            .with_read_only(true),
+            .with_read_only(true)
+            .with_expected_identity(expected_identity.clone()),
     )
     .with_context(|| format!("opening finalized block log at {}", blocks_dir.display()))?;
     ensure!(
@@ -219,12 +220,18 @@ where
 
 pub(crate) fn open_archive(
     storage: &NodeStorageConfig,
+    expected_identity: &PersistedIdentity,
     genesis: &LegacySpringGenesisState,
 ) -> Result<Option<GenesisReplayArchive>> {
     storage
         .genesis_archive_source()?
         .map(|p| {
-            GenesisReplayArchive::open(p, storage.blocks_spring_retained_dir.as_deref(), genesis)
+            GenesisReplayArchive::open_with_identity(
+                p,
+                storage.blocks_spring_retained_dir.as_deref(),
+                genesis,
+                expected_identity,
+            )
         })
         .transpose()
 }

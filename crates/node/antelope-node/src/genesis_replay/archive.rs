@@ -4,9 +4,10 @@ use std::ffi::OsStr;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-use antelope_primitives::{FcEncode, WireSignature};
+use antelope_primitives::{FcEncode, PersistedIdentity, WireSignature};
 use anyhow::{Context, Result, ensure};
 
+use crate::block_log::BlockLog;
 use crate::block_log_spring::{SpringBlockLog, SpringBlockLogConfig};
 use crate::genesis::LegacySpringGenesisState;
 
@@ -53,10 +54,23 @@ pub struct GenesisReplayArchive {
 impl GenesisReplayArchive {
     /// Open the active and optionally retained Spring segments and authenticate block one
     /// against the resolved genesis. A relative retained directory is resolved under `dir`.
+    #[cfg(test)]
     pub fn open(
         dir: &Path,
         retained_dir: Option<&Path>,
         genesis: &LegacySpringGenesisState,
+    ) -> Result<Self> {
+        let expected_identity = PersistedIdentity::spring(genesis.chain_id);
+        Self::open_with_identity(dir, retained_dir, genesis, &expected_identity)
+    }
+
+    /// Strictly read-only open authenticating `block_identity.bin` (if present, never stamping)
+    /// against `expected_identity`, plus Spring preamble `chain_id`, `genesis_state`, and block 1.
+    pub fn open_with_identity(
+        dir: &Path,
+        retained_dir: Option<&Path>,
+        genesis: &LegacySpringGenesisState,
+        expected_identity: &PersistedIdentity,
     ) -> Result<Self> {
         // Discover the preamble from the files themselves: injecting the caller's genesis
         // into the config would mask an archive that omitted its own genesis bytes.
@@ -73,6 +87,13 @@ impl GenesisReplayArchive {
             "Spring archive directory {} does not exist",
             source.display()
         );
+        // Fail closed immediately if `block_identity.bin` exists and is corrupt.
+        let _ = BlockLog::read_persisted_identity(source).with_context(|| {
+            format!(
+                "corrupt block_identity.bin in read-only Spring archive at {}",
+                source.display()
+            )
+        })?;
         let mut config = SpringBlockLogConfig::new(source);
         if let Some(retained_dir) = retained_dir {
             config.retained_dir = retained_dir.to_path_buf();
@@ -101,6 +122,16 @@ impl GenesisReplayArchive {
             "Spring archive chain ID does not match resolved genesis chain ID {}",
             genesis.chain_id
         );
+        // Verify `block_identity.bin` (all 6 fields), Spring-only migration rule, and segment
+        // continuity strictly read-only without ever stamping the archive.
+        BlockLog::verify_identity_read_only(source, expected_identity, retained_dir).with_context(
+            || {
+                format!(
+                    "read-only Spring archive identity verification failed at {}",
+                    source.display()
+                )
+            },
+        )?;
         let expected_genesis = genesis.spring_genesis.to_fc_bytes()?;
         ensure!(
             log.genesis_bytes() == Some(expected_genesis.as_slice()),
@@ -390,6 +421,57 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("block #1 does not match"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_identity_never_stamps_and_refuses_wrong_or_corrupt_block_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let genesis = alcor();
+        write_alcor_fixture_archive(dir.path(), &genesis, 2)?;
+        let id_path = dir.path().join(crate::block_log::BLOCK_IDENTITY_FILENAME);
+        assert!(!id_path.exists());
+
+        // 1. Unstamped Spring archive opens cleanly read-only and is NEVER stamped.
+        let spring_id = PersistedIdentity::spring(genesis.chain_id);
+        let opened =
+            GenesisReplayArchive::open_with_identity(dir.path(), None, &genesis, &spring_id)?;
+        assert_eq!(opened.last_block_num(), 2);
+        assert!(
+            !id_path.exists(),
+            "read-only GenesisReplayArchive::open_with_identity must NEVER stamp block_identity.bin"
+        );
+
+        // 2. Non-Spring expected identity refuses unstamped Spring archive.
+        let mut non_spring = spring_id.clone();
+        non_spring.profile_id = "alt_profile".to_owned();
+        assert!(
+            GenesisReplayArchive::open_with_identity(dir.path(), None, &genesis, &non_spring)
+                .is_err()
+        );
+        assert!(!id_path.exists());
+
+        // 3. Stamped archive with mismatched profile_id is refused.
+        let mut wrong_profile = spring_id.clone();
+        wrong_profile.profile_id = "other_profile".to_owned();
+        BlockLog::write_persisted_identity_atomic(dir.path(), &wrong_profile)?;
+        assert!(
+            GenesisReplayArchive::open_with_identity(dir.path(), None, &genesis, &spring_id)
+                .is_err()
+        );
+
+        // 4. Corrupt `block_identity.bin` fails closed.
+        fs::write(&id_path, b"not-a-valid-identity")?;
+        assert!(
+            GenesisReplayArchive::open_with_identity(dir.path(), None, &genesis, &spring_id)
+                .is_err()
+        );
+
+        // 5. Matching `block_identity.bin` succeeds.
+        BlockLog::write_persisted_identity_atomic(dir.path(), &spring_id)?;
+        let opened2 =
+            GenesisReplayArchive::open_with_identity(dir.path(), None, &genesis, &spring_id)?;
+        assert_eq!(opened2.last_block_num(), 2);
         Ok(())
     }
 }

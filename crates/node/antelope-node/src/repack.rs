@@ -439,7 +439,28 @@ where
     .map_err(map_disk_guard_start_error)?;
 
     let detected_src = resolve_blocks_source_format(&opts.src_dir, opts.src_format)?;
+    // Fail closed if `block_identity.bin` in `src_dir` is corrupt; preserve valid identity on dst.
+    let src_identity = BlockLog::read_persisted_identity(&opts.src_dir)?;
     let src = BlocksSource::open_ro(&opts.src_dir, detected_src)?;
+
+    if let Some(ref identity) = src_identity {
+        if let Some(opt_cid) = opts.chain_id.filter(|&cid| cid != Checksum256::ZERO)
+            && opt_cid != identity.chain_id
+        {
+            return Err(RepackError::InvalidOption(format!(
+                "configured chain_id {opt_cid} disagrees with source block_identity.bin chain_id {}",
+                identity.chain_id
+            )));
+        }
+        if let Some(src_cid) = src.chain_id().filter(|&cid| cid != Checksum256::ZERO)
+            && src_cid != identity.chain_id
+        {
+            return Err(RepackError::Corrupt(format!(
+                "source block_identity.bin chain_id {} disagrees with source Spring blocks.log chain_id {src_cid}",
+                identity.chain_id
+            )));
+        }
+    }
 
     let (Some(src_first), Some(src_last)) = (src.first_block_num(), src.last_block_num()) else {
         return Err(RepackError::EmptySource {
@@ -454,7 +475,12 @@ where
 
     // Validate Spring v3 chain_id / genesis_state compatibility BEFORE creating `dst_dir`.
     let spring_dst_cfg = if opts.dst_format == RepackFormat::Spring {
-        Some(build_spring_blocks_dst_config(opts, &src, range_first)?)
+        Some(build_spring_blocks_dst_config(
+            opts,
+            &src,
+            src_identity.as_ref().map(|id| id.chain_id),
+            range_first,
+        )?)
     } else {
         None
     };
@@ -523,7 +549,22 @@ where
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
 
+    if let Some(ref identity) = src_identity {
+        BlockLog::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
+    }
+
     let verified_blocks = if opts.verify_after {
+        if let Some(ref expected_id) = src_identity {
+            let dst_id = BlockLog::read_persisted_identity(&opts.dst_dir)?;
+            if dst_id.as_ref() != Some(expected_id) {
+                return Err(RepackError::VerificationMismatch {
+                    block_num: 0,
+                    detail: format!(
+                        "repacked destination block_identity.bin mismatch (expected {expected_id}, found {dst_id:?})"
+                    ),
+                });
+            }
+        }
         verify_repacked_blocks(&src, opts, range_first, range_last)?
     } else {
         0
@@ -1919,6 +1960,9 @@ enum BlocksSource {
 
 impl BlocksSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        // Read-only open verifies `block_identity.bin` if present (fail closed on corruption)
+        // and never stamps an unstamped directory.
+        let _ = BlockLog::read_persisted_identity(dir)?;
         match format {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1BlockReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {
@@ -2077,6 +2121,7 @@ impl BlocksSink {
 fn build_spring_blocks_dst_config(
     opts: &RepackBlocksOptions,
     src: &BlocksSource,
+    src_identity_chain_id: Option<Checksum256>,
     range_first: u32,
 ) -> Result<SpringBlockLogConfig> {
     let mut cfg = SpringBlockLogConfig::new(&opts.dst_dir);
@@ -2084,7 +2129,10 @@ fn build_spring_blocks_dst_config(
     cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
     cfg.archive_dir = opts.archive_dir.clone();
 
-    let src_cid = src.chain_id().filter(|&cid| cid != Checksum256::ZERO);
+    let src_cid = src
+        .chain_id()
+        .filter(|&cid| cid != Checksum256::ZERO)
+        .or_else(|| src_identity_chain_id.filter(|&cid| cid != Checksum256::ZERO));
     let opt_cid = opts.chain_id.filter(|&cid| cid != Checksum256::ZERO);
     if let (Some(expected), Some(actual)) = (opt_cid, src_cid)
         && expected != actual
@@ -2354,14 +2402,84 @@ pub(crate) fn probe_colocated_block_log_ship_overlap_ro(
     let ship_fmt =
         crate::ship_store::detect_ship_storage_format_with_retained(ship_dir, ship_retained_dir)
             .ok()??;
-    let ship_repack_fmt = match ship_fmt {
-        ShipStorageFormat::NativeV1 => RepackFormat::NativeV1,
-        ShipStorageFormat::NativeV2 => RepackFormat::NativeV2,
-        ShipStorageFormat::Spring => RepackFormat::Spring,
-        ShipStorageFormat::Hybrid | ShipStorageFormat::Auto => return None,
+    let ship_lookup: Box<dyn Fn(u32) -> Option<Checksum256>> = match ship_fmt {
+        ShipStorageFormat::NativeV1 | ShipStorageFormat::NativeV2 | ShipStorageFormat::Spring => {
+            let ship_repack_fmt = match ship_fmt {
+                ShipStorageFormat::NativeV1 => RepackFormat::NativeV1,
+                ShipStorageFormat::NativeV2 => RepackFormat::NativeV2,
+                ShipStorageFormat::Spring => RepackFormat::Spring,
+                _ => unreachable!(),
+            };
+            let ship_src = ShipSource::open_ro(ship_dir, ship_repack_fmt).ok()?;
+            Box::new(move |h| ship_src.get_block_id(h).ok().flatten())
+        }
+        ShipStorageFormat::Hybrid => {
+            let cutoff_path = ship_dir.join(crate::ship_store::HYBRID_CUTOFF_FILENAME);
+            let raw = fs::read_to_string(&cutoff_path).ok()?;
+            let manifest: crate::ship_store::HybridCutoffManifest = toml::from_str(&raw).ok()?;
+            let spring_src = {
+                let sp = Path::new(&manifest.spring_dir);
+                sp.is_dir()
+                    .then(|| ShipSource::open_ro(sp, RepackFormat::Spring).ok())
+                    .flatten()
+            };
+            let native_src = ShipSource::open_ro(ship_dir, RepackFormat::NativeV2).ok();
+            let cutoff_bn = manifest.cutoff_block;
+            let cutoff_id = Checksum256::from_str(manifest.cutoff_block_id.trim())
+                .ok()
+                .filter(|c| !c.is_zero());
+            Box::new(move |h| {
+                if h == cutoff_bn
+                    && let Some(cid) = cutoff_id
+                {
+                    return Some(cid);
+                }
+                if h <= cutoff_bn {
+                    spring_src
+                        .as_ref()
+                        .and_then(|s| s.get_block_id(h).ok().flatten())
+                } else {
+                    native_src
+                        .as_ref()
+                        .and_then(|s| s.get_block_id(h).ok().flatten())
+                }
+            })
+        }
+        ShipStorageFormat::Auto => return None,
     };
-    let ship_src = ShipSource::open_ro(ship_dir, ship_repack_fmt).ok()?;
-    let (s_first, s_last) = (ship_src.first_block_num()?, ship_src.last_block_num()?);
+
+    let (s_first, s_last) = match ship_fmt {
+        ShipStorageFormat::NativeV1 | ShipStorageFormat::NativeV2 | ShipStorageFormat::Spring => {
+            let ship_repack_fmt = match ship_fmt {
+                ShipStorageFormat::NativeV1 => RepackFormat::NativeV1,
+                ShipStorageFormat::NativeV2 => RepackFormat::NativeV2,
+                ShipStorageFormat::Spring => RepackFormat::Spring,
+                _ => unreachable!(),
+            };
+            let ship_src = ShipSource::open_ro(ship_dir, ship_repack_fmt).ok()?;
+            (ship_src.first_block_num()?, ship_src.last_block_num()?)
+        }
+        ShipStorageFormat::Hybrid => {
+            let cutoff_path = ship_dir.join(crate::ship_store::HYBRID_CUTOFF_FILENAME);
+            let raw = fs::read_to_string(&cutoff_path).ok()?;
+            let manifest: crate::ship_store::HybridCutoffManifest = toml::from_str(&raw).ok()?;
+            let sp_first = Path::new(&manifest.spring_dir)
+                .is_dir()
+                .then(|| {
+                    ShipSource::open_ro(Path::new(&manifest.spring_dir), RepackFormat::Spring).ok()
+                })
+                .flatten()
+                .and_then(|s| s.first_block_num());
+            let nat_last = ShipSource::open_ro(ship_dir, RepackFormat::NativeV2)
+                .ok()
+                .and_then(|s| s.last_block_num());
+            (
+                sp_first.unwrap_or(manifest.cutoff_block),
+                nat_last.unwrap_or(manifest.cutoff_block),
+            )
+        }
+        ShipStorageFormat::Auto => return None,
+    };
 
     let probe_source = |blocks_src: &BlocksSource| -> Option<(u32, Checksum256, Checksum256)> {
         let (b_first, b_last) = (blocks_src.first_block_num()?, blocks_src.last_block_num()?);
@@ -2372,7 +2490,7 @@ pub(crate) fn probe_colocated_block_log_ship_overlap_ro(
         }
         for height in [overlap_start, overlap_end] {
             if let Ok(Some(b_id)) = blocks_src.get_block_id_by_num(height)
-                && let Ok(Some(s_id)) = ship_src.get_block_id(height)
+                && let Some(s_id) = ship_lookup(height)
             {
                 return Some((height, b_id, s_id));
             }
@@ -2413,7 +2531,7 @@ pub(crate) fn probe_colocated_block_log_ship_overlap_ro(
                     && manifest.cutoff_block <= s_last
                     && let Ok(cutoff_id) = Checksum256::from_str(manifest.cutoff_block_id.trim())
                     && !cutoff_id.is_zero()
-                    && let Ok(Some(s_id)) = ship_src.get_block_id(manifest.cutoff_block)
+                    && let Some(s_id) = ship_lookup(manifest.cutoff_block)
                 {
                     return Some((manifest.cutoff_block, cutoff_id, s_id));
                 }

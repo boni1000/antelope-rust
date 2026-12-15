@@ -2697,6 +2697,38 @@ impl ZstdSegmentStore {
         }
     }
 
+    /// Returns adjacent visible `(prev_last_block_num, next_first_block_num)` pairs across sealed
+    /// segments in `retained_dir` and the active segment / `tip.wal` boundary.
+    ///
+    /// Used at open time to verify cryptographic hash-chain continuity (`header.previous ==
+    /// prev_block_id`) across retained/archive segments without placing identity sidecars outside
+    /// writable `blocks_dir`.
+    #[must_use]
+    pub(crate) fn segment_boundary_heights(&self) -> Vec<(u32, u32)> {
+        let mut ranges: Vec<(u32, u32)> = self
+            .sealed_segments
+            .iter()
+            .map(|s| (s.first_block_num, s.last_block_num))
+            .collect();
+        if self.active_chunk_count > 0 {
+            ranges.push((self.active_first_block_num, self.active_last_block_num));
+        }
+        if let (Some(first), Some(last)) = (self.tip_entries.first(), self.tip_entries.last()) {
+            ranges.push((first.block_num, last.block_num));
+        }
+        ranges
+            .windows(2)
+            .filter_map(|w| {
+                let prev_last = w[0].1;
+                let next_first = w[1].0;
+                (next_first == prev_last.saturating_add(1)
+                    && self.is_visible_block(prev_last)
+                    && self.is_visible_block(next_first))
+                .then_some((prev_last, next_first))
+            })
+            .collect()
+    }
+
     /// Returns the inclusive first block number visible within the active retention window
     /// (`0` when empty).
     #[must_use]

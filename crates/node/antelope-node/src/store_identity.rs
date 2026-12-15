@@ -1,25 +1,30 @@
 //! Co-located cross-store persisted identity preflight verification for `antelope-node`.
 //!
-//! Enforces the Step 3 PR 1a safety invariant BEFORE stamping any unstamped state database or
-//! unstamped SHiP archive:
-//! - Inspects co-located `BlockLog` (Spring preamble / `hybrid_cutoff.toml`), co-located
-//!   `ShipDiskStore` (`ship_identity.bin` / `hybrid_cutoff.toml` / `ship_initial_state.toml`),
-//!   and any existing co-located state database (`_antelope_identity_meta` / `GlobalPropertyRow` /
-//!   reserved pre-#116 Wire slots 34 & 35) strictly **read-only**.
+//! Enforces the Step 3 PR 1a + PR 1b safety invariants BEFORE stamping or mutating ANY store:
+//! - Inspects co-located `BlockLog` (`block_identity.bin`, Spring preamble, `hybrid_cutoff.toml`,
+//!   and cross-segment hash-chain continuity across `retained_dir`), co-located `ForkDbStore`
+//!   (`fork_db.dat` v2 embedded identity, future-version refusal, v1 Spring-only rule & v1
+//!   root-vs-state/block-log linkage), co-located `ShipDiskStore` (`ship_identity.bin`,
+//!   `hybrid_cutoff.toml`, `ship_initial_state.toml`), and any existing co-located state database
+//!   (`_antelope_identity_meta` / `GlobalPropertyRow` / reserved pre-#116 Wire slots 34 & 35)
+//!   strictly **read-only**.
 //! - If ANY co-located store carries a conflicting non-zero `chain_id`, conflicting or corrupt
-//!   [`PersistedIdentity`], non-empty reserved Wire slots, or violates Spring-only migration,
-//!   startup fails closed **before any stamp is written to any store**.
+//!   [`PersistedIdentity`], unsupported future `fork_db.dat` version, non-empty reserved Wire
+//!   slots, broken segment boundary linkage, conflicting overlapping block IDs, or violates
+//!   Spring-only migration, startup fails closed **before any stamp is written to any store**.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use antelope_primitives::{Checksum256, PersistedIdentity};
+use antelope_primitives::{BlockHeader, Checksum256, FcDecode, FcReader, PersistedIdentity};
 use antelope_state::{ChainState, FinalizedBackend, ReversibleLimits};
 use anyhow::{Context, Result, bail};
 
 use crate::block_log::{
-    BlockLogFormat, HYBRID_CUTOFF_FILENAME as BLOCKS_HYBRID_CUTOFF_FILENAME,
+    BlockLog, BlockLogConfig, BlockLogError, BlockLogFormat, BlockLogIdentityCheckOutcome,
+    ForkDbIdentityCheckOutcome, ForkDbStore,
+    HYBRID_CUTOFF_FILENAME as BLOCKS_HYBRID_CUTOFF_FILENAME,
     HybridCutoffManifest as BlockLogHybridCutoffManifest, detect_on_disk_format,
 };
 use crate::block_log_spring::{SpringBlockLog, SpringBlockLogConfig};
@@ -47,6 +52,8 @@ pub struct ColocatedStoreCheck<'a> {
     pub blocks_spring_dir: Option<&'a Path>,
     /// Optional read-only Spring block log retained-segment hint.
     pub blocks_spring_retained_dir: Option<&'a Path>,
+    /// Co-located `fork_db.dat` file path (`None` when not mounted, e.g. offline replay/shadow).
+    pub fork_db_path: Option<&'a Path>,
     /// Co-located SHiP archive directory (`None` when SHiP disk storage is disabled).
     pub ship_dir: Option<&'a Path>,
     /// Optional SHiP retained-segment directory hint.
@@ -54,7 +61,7 @@ pub struct ColocatedStoreCheck<'a> {
     /// Optional read-only Spring SHiP source when initializing `Hybrid` SHiP.
     pub ship_spring_dir: Option<&'a Path>,
     /// Whether `--reset-from-snapshot` is active (allows recovering an interrupted snapshot load
-    /// while still refusing any wrong-chain/wrong-profile/corrupt/Wire database).
+    /// while still refusing any wrong-chain/wrong-profile/corrupt/Wire database or store).
     pub reset_from_snapshot: bool,
     /// Whether `--delete-state-history` is active (allows removing a damaged
     /// `ship_initial_state.toml` while still strictly verifying `ship_identity.bin` and
@@ -62,8 +69,17 @@ pub struct ColocatedStoreCheck<'a> {
     pub skip_ship_initial_state_manifest: bool,
 }
 
+/// Canonical finalized block anchor extracted strictly read-only from an existing state database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateFinalizedAnchor {
+    pub block_num: u32,
+    pub block_id: Checksum256,
+    pub previous_block_id: Option<Checksum256>,
+}
+
 /// Strictly read-only inspection of a block log directory returning its persisted non-zero
-/// `chain_id`, if one is recorded (Spring v1/v2/v3 `blocks.log` or `Hybrid` `hybrid_cutoff.toml`).
+/// `chain_id`, if one is recorded (Spring v1/v2/v3 `blocks.log`, `Hybrid` `hybrid_cutoff.toml`,
+/// or `block_identity.bin`).
 ///
 /// Never creates directories, acquires write locks, or mutates any file.
 pub fn inspect_block_log_chain_id_read_only(
@@ -72,6 +88,18 @@ pub fn inspect_block_log_chain_id_read_only(
 ) -> Result<Option<Checksum256>> {
     if !blocks_dir.is_dir() {
         return Ok(None);
+    }
+
+    // Fail closed if `block_identity.bin` exists and is corrupt or contradicts embedded chain_id.
+    let identity_cid = BlockLog::inspect_existing_chain_id_read_only(blocks_dir, retained_dir)
+        .with_context(|| {
+            format!(
+                "failed inspecting block log identity at {}",
+                blocks_dir.display()
+            )
+        })?;
+    if identity_cid.is_some() {
+        return Ok(identity_cid);
     }
 
     let cutoff_path = blocks_dir.join(BLOCKS_HYBRID_CUTOFF_FILENAME);
@@ -173,6 +201,57 @@ fn dir_has_rotated_spring_blocks(dir: &Path) -> bool {
     })
 }
 
+pub(crate) fn extract_state_finalized_anchor<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<Option<StateFinalizedAnchor>> {
+    if state.has_incomplete_snapshot_load()? {
+        return Ok(None);
+    }
+    let block_state = state.get_block_state().ok().flatten();
+    let bs_info = block_state.and_then(|bs| {
+        if let Some(sav) = bs.savanna {
+            let bid = Checksum256::from_bytes(sav.block_id);
+            let bn = BlockHeader::num_from_id(&bid);
+            let prev = Checksum256::from_bytes(sav.header.previous);
+            (!bid.is_zero() && bn > 0).then_some((bn, bid, (!prev.is_zero()).then_some(prev)))
+        } else if let Some(leg) = bs.legacy {
+            let bid = Checksum256::from_bytes(leg.id);
+            let prev = Checksum256::from_bytes(leg.header.previous);
+            (!bid.is_zero() && leg.block_num > 0).then_some((
+                leg.block_num,
+                bid,
+                (!prev.is_zero()).then_some(prev),
+            ))
+        } else {
+            None
+        }
+    });
+
+    if let Some(ckpt) = state.get_finalized_checkpoint()? {
+        let bid = Checksum256::from_bytes(ckpt.block_id);
+        if ckpt.block_num > 0 && !bid.is_zero() {
+            let prev = bs_info.and_then(|(bn, bs_bid, prev)| {
+                (bn == ckpt.block_num && bs_bid == bid)
+                    .then_some(prev)
+                    .flatten()
+            });
+            return Ok(Some(StateFinalizedAnchor {
+                block_num: ckpt.block_num,
+                block_id: bid,
+                previous_block_id: prev,
+            }));
+        }
+    }
+
+    Ok(bs_info.map(
+        |(block_num, block_id, previous_block_id)| StateFinalizedAnchor {
+            block_num,
+            block_id,
+            previous_block_id,
+        },
+    ))
+}
+
 /// Strictly read-only identity check on an already-opened [`ChainState`], never writing a stamp.
 ///
 /// Handles the `--reset-from-snapshot` recovery path for an interrupted snapshot import
@@ -237,15 +316,30 @@ pub fn verify_existing_state_db_read_only(
     expected: &PersistedIdentity,
     reset_from_snapshot: bool,
 ) -> Result<()> {
+    let _ = verify_existing_state_db_read_only_with_anchor(
+        backend,
+        state_path,
+        expected,
+        reset_from_snapshot,
+    )?;
+    Ok(())
+}
+
+fn verify_existing_state_db_read_only_with_anchor(
+    backend: ReplayBackendKind,
+    state_path: &Path,
+    expected: &PersistedIdentity,
+    reset_from_snapshot: bool,
+) -> Result<Option<StateFinalizedAnchor>> {
     expected
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid expected persisted identity: {e}"))?;
 
     match backend {
-        ReplayBackendKind::Mem => Ok(()),
+        ReplayBackendKind::Mem => Ok(None),
         ReplayBackendKind::Redb => {
             if !state_path.is_file() {
-                return Ok(());
+                return Ok(None);
             }
             let has_import_marker = snapshot_import_marker_path(state_path).exists();
             ensure_no_interrupted_snapshot_import(state_path, reset_from_snapshot)?;
@@ -264,11 +358,12 @@ pub fn verify_existing_state_db_read_only(
                 expected,
                 allow_incomplete,
                 &state_path.display().to_string(),
-            )
+            )?;
+            extract_state_finalized_anchor(&ro)
         }
         ReplayBackendKind::Mdbx => {
             if !state_path.join("mdbx.dat").is_file() {
-                return Ok(());
+                return Ok(None);
             }
             let has_import_marker = snapshot_import_marker_path(state_path).exists();
             ensure_no_interrupted_snapshot_import(state_path, reset_from_snapshot)?;
@@ -287,45 +382,407 @@ pub fn verify_existing_state_db_read_only(
                 expected,
                 allow_incomplete,
                 &state_path.display().to_string(),
-            )
+            )?;
+            extract_state_finalized_anchor(&ro)
         }
     }
 }
 
-/// Verifies ALL co-located stores (`BlockLog`, `ShipDiskStore`, and existing State DB) strictly
-/// read-only BEFORE opening any store read-write or stamping any persisted identity.
+fn open_block_log_ro_for_cross_check(
+    blocks_dir: &Path,
+    retained_dir: Option<&Path>,
+) -> Result<Option<BlockLog>> {
+    if !blocks_dir.is_dir() {
+        return Ok(None);
+    }
+    let Some(detected) = detect_on_disk_format(blocks_dir, retained_dir).with_context(|| {
+        format!(
+            "failed detecting BlockLog format at {}",
+            blocks_dir.display()
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let mut cfg = BlockLogConfig::default().with_read_only(true);
+    if let Some(ret) = retained_dir {
+        cfg.retained_dir = Some(ret.to_path_buf());
+    } else if detected == BlockLogFormat::Spring
+        && !dir_has_rotated_spring_blocks(blocks_dir)
+        && dir_has_rotated_spring_blocks(&blocks_dir.join("retained"))
+    {
+        cfg.retained_dir = Some(PathBuf::from("retained"));
+    }
+    match BlockLog::open_with_config(blocks_dir, cfg) {
+        Ok(log) => Ok(Some(log)),
+        Err(BlockLogError::IdentityMismatch(msg)) => {
+            bail!(
+                "co-located block log identity/continuity check failed at {}: {msg}",
+                blocks_dir.display()
+            );
+        }
+        // Torn tail / pending writable recovery in RO mode is handled by writable open.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Strictly read-only check verifying that an existing `BlockLog` links to `anchor` before
+/// opening writable and stamping `block_identity.bin`.
+pub(crate) fn verify_block_log_links_to_anchor_ro(
+    blocks_dir: &Path,
+    retained_dir: Option<&Path>,
+    anchor: StateFinalizedAnchor,
+) -> Result<()> {
+    if let Some(ro_log) = open_block_log_ro_for_cross_check(blocks_dir, retained_dir)? {
+        verify_block_log_links_to_state_anchor(blocks_dir, &ro_log, anchor)?;
+    }
+    Ok(())
+}
+
+fn verify_block_log_links_to_state_anchor(
+    blocks_dir: &Path,
+    log: &BlockLog,
+    anchor: StateFinalizedAnchor,
+) -> Result<()> {
+    // 1. Direct overlap at the state's finalized checkpoint height.
+    if let Some(log_id) = log.get_block_id_by_num(anchor.block_num)? {
+        if log_id != anchor.block_id {
+            bail!(
+                "co-located block log at {} block #{} has block_id {log_id}, contradicting co-located finalized state block #{} block_id {}; refusing to start or stamp stores",
+                blocks_dir.display(),
+                anchor.block_num,
+                anchor.block_num,
+                anchor.block_id
+            );
+        }
+        return Ok(());
+    }
+
+    // 2. Snapshot-forward case: block log starts immediately at `anchor.block_num + 1`.
+    let next_bn = anchor.block_num.saturating_add(1);
+    if log.first_block_num() == Some(next_bn)
+        && let (Some(next_id), Some(next_raw)) = (
+            log.get_block_id_by_num(next_bn)?,
+            log.get_raw_block_by_num(next_bn)?,
+        )
+    {
+        let mut reader = FcReader::new(&next_raw);
+        if let Ok(header) = BlockHeader::fc_decode(&mut reader)
+            && header.block_id().ok() == Some(next_id)
+            && header.previous != anchor.block_id
+        {
+            bail!(
+                "co-located block log at {} starts at block #{next_bn} ({next_id}) with previous_id {}, contradicting co-located finalized state block #{} block_id {}; refusing to start or stamp stores",
+                blocks_dir.display(),
+                header.previous,
+                anchor.block_num,
+                anchor.block_id
+            );
+        }
+        return Ok(());
+    }
+
+    // 3. Direct overlap at `anchor.block_num - 1` when state carries `header.previous`.
+    if anchor.block_num > 1
+        && let Some(expected_prev) = anchor.previous_block_id
+        && let Some(log_prev_id) = log.get_block_id_by_num(anchor.block_num - 1)?
+        && log_prev_id != expected_prev
+    {
+        bail!(
+            "co-located block log at {} block #{} has block_id {log_prev_id}, contradicting co-located finalized state parent block_id {expected_prev} (child #{} {}); refusing to start or stamp stores",
+            blocks_dir.display(),
+            anchor.block_num - 1,
+            anchor.block_num,
+            anchor.block_id
+        );
+    }
+
+    Ok(())
+}
+
+/// Strictly read-only root-vs-state/block-log reconciliation for an unstamped legacy `ANTFRKDB` v1
+/// `fork_db.dat` BEFORE upgrading it to v2.
+///
+/// Legacy v1 `fork_db.dat` carries no chain ID or profile identity. Before stamping it with a
+/// v2 [`PersistedIdentity`], verify that its entries link cryptographically to the co-located
+/// finalized state checkpoint (or bridging co-located `BlockLog`). Any mismatch refuses with BOTH
+/// block IDs named in the error message.
+pub(crate) fn verify_v1_fork_db_links_to_anchor(
+    fork_db_path: &Path,
+    v1_entries: &[(u32, Checksum256, Checksum256)],
+    state_anchor: Option<StateFinalizedAnchor>,
+    block_log: Option<&BlockLog>,
+) -> Result<()> {
+    if v1_entries.is_empty() {
+        return Ok(());
+    }
+    let min_h = v1_entries
+        .iter()
+        .map(|(h, _, _)| *h)
+        .min()
+        .expect("non-empty v1_entries");
+    let max_h = v1_entries
+        .iter()
+        .map(|(h, _, _)| *h)
+        .max()
+        .expect("non-empty v1_entries");
+    let roots: Vec<(u32, Checksum256, Checksum256)> = v1_entries
+        .iter()
+        .copied()
+        .filter(|(h, _, _)| *h == min_h)
+        .collect();
+    let sample_root = roots[0];
+
+    if let Some(anchor) = state_anchor {
+        if min_h == anchor.block_num.saturating_add(1) {
+            // Case A: v1 fork DB root starts immediately above state finalized checkpoint.
+            if !roots.iter().any(|(_, _, prev)| *prev == anchor.block_id) {
+                bail!(
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located finalized state block #{} (block_id {})",
+                    fork_db_path.display(),
+                    sample_root.1,
+                    sample_root.2,
+                    anchor.block_num,
+                    anchor.block_id
+                );
+            }
+            return Ok(());
+        }
+
+        if min_h <= anchor.block_num && max_h >= anchor.block_num {
+            // Case B: v1 fork DB spans state finalized checkpoint height.
+            if !v1_entries
+                .iter()
+                .any(|(h, bid, _)| *h == anchor.block_num && *bid == anchor.block_id)
+            {
+                let observed = v1_entries
+                    .iter()
+                    .find(|(h, _, _)| *h == anchor.block_num)
+                    .map_or(sample_root.1, |(_, bid, _)| *bid);
+                bail!(
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: height #{} block_id {observed} (root #{min_h} previous_id {}) does not match co-located finalized state block #{} (block_id {})",
+                    fork_db_path.display(),
+                    anchor.block_num,
+                    sample_root.2,
+                    anchor.block_num,
+                    anchor.block_id
+                );
+            }
+            if min_h > 1
+                && let Some(log) = block_log
+                && let Some(log_parent_id) = log.get_block_id_by_num(min_h - 1)?
+                && !roots.iter().any(|(_, _, prev)| *prev == log_parent_id)
+            {
+                bail!(
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {})",
+                    fork_db_path.display(),
+                    sample_root.1,
+                    sample_root.2,
+                    min_h - 1,
+                    log_parent_id
+                );
+            }
+            return Ok(());
+        }
+
+        if min_h > anchor.block_num.saturating_add(1) {
+            // Case C: v1 fork DB starts above state checkpoint (e.g. disjoint BlockLog + fork_db).
+            if let Some(log) = block_log
+                && let Some(log_parent_id) = log.get_block_id_by_num(min_h - 1)?
+            {
+                if !roots.iter().any(|(_, _, prev)| *prev == log_parent_id) {
+                    bail!(
+                        "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {}, state finalized #{} block_id {})",
+                        fork_db_path.display(),
+                        sample_root.1,
+                        sample_root.2,
+                        min_h - 1,
+                        log_parent_id,
+                        anchor.block_num,
+                        anchor.block_id
+                    );
+                }
+                return Ok(());
+            }
+            bail!(
+                "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) cannot be linked to co-located finalized state block #{} (block_id {}) or co-located block log",
+                fork_db_path.display(),
+                sample_root.1,
+                sample_root.2,
+                anchor.block_num,
+                anchor.block_id
+            );
+        }
+
+        // Case D: all v1 fork DB entries sit strictly below `anchor.block_num`.
+        if let Some(log) = block_log {
+            for check_h in [max_h, min_h] {
+                if let Some(log_id) = log.get_block_id_by_num(check_h)? {
+                    if !v1_entries
+                        .iter()
+                        .any(|(h, bid, _)| *h == check_h && *bid == log_id)
+                    {
+                        let observed = v1_entries
+                            .iter()
+                            .find(|(h, _, _)| *h == check_h)
+                            .map_or(sample_root.1, |(_, bid, _)| *bid);
+                        bail!(
+                            "refusing to migrate unstamped v1 fork_db.dat at {}: block #{check_h} block_id {observed} does not match co-located block log block #{check_h} (block_id {}, state finalized #{} block_id {})",
+                            fork_db_path.display(),
+                            log_id,
+                            anchor.block_num,
+                            anchor.block_id
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if max_h == anchor.block_num.saturating_sub(1)
+            && let Some(expected_prev) = anchor.previous_block_id
+        {
+            if !v1_entries
+                .iter()
+                .any(|(h, bid, _)| *h == max_h && *bid == expected_prev)
+            {
+                let observed = v1_entries
+                    .iter()
+                    .find(|(h, _, _)| *h == max_h)
+                    .map_or(sample_root.1, |(_, bid, _)| *bid);
+                bail!(
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: block #{max_h} block_id {observed} does not match co-located finalized state parent block_id {expected_prev} (state finalized #{} block_id {})",
+                    fork_db_path.display(),
+                    anchor.block_num,
+                    anchor.block_id
+                );
+            }
+            return Ok(());
+        }
+        bail!(
+            "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h}..=#{max_h} (block_id {}, previous_id {}) sits below and does not link to co-located finalized state block #{} (block_id {})",
+            fork_db_path.display(),
+            sample_root.1,
+            sample_root.2,
+            anchor.block_num,
+            anchor.block_id
+        );
+    }
+
+    // No persistent state anchor yet; reconcile against co-located BlockLog if available.
+    if let Some(log) = block_log {
+        if min_h > 1
+            && let Some(log_parent_id) = log.get_block_id_by_num(min_h - 1)?
+        {
+            if !roots.iter().any(|(_, _, prev)| *prev == log_parent_id) {
+                bail!(
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {})",
+                    fork_db_path.display(),
+                    sample_root.1,
+                    sample_root.2,
+                    min_h - 1,
+                    log_parent_id
+                );
+            }
+            return Ok(());
+        }
+        if let (Some(b_first), Some(b_last)) = (log.first_block_num(), log.last_block_num()) {
+            let overlap_start = min_h.max(b_first);
+            let overlap_end = max_h.min(b_last);
+            if overlap_start <= overlap_end
+                && let Some(log_id) = log.get_block_id_by_num(overlap_start)?
+                && !v1_entries
+                    .iter()
+                    .any(|(h, bid, _)| *h == overlap_start && *bid == log_id)
+            {
+                let observed = v1_entries
+                    .iter()
+                    .find(|(h, _, _)| *h == overlap_start)
+                    .map_or(sample_root.1, |(_, bid, _)| *bid);
+                bail!(
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: block #{overlap_start} block_id {observed} does not match co-located block log block #{overlap_start} (block_id {})",
+                    fork_db_path.display(),
+                    log_id
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies ALL co-located stores (`BlockLog`, `ForkDbStore`, `ShipDiskStore`, and existing
+/// State DB) strictly read-only BEFORE opening any store read-write or stamping any persisted
+/// identity.
 pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Result<()> {
     check
         .expected
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid expected persisted identity: {e}"))?;
 
-    // 1. Co-located BlockLog (and any configured read-only Spring Hybrid source)
-    if let Some(blocks_dir) = check.blocks_dir
-        && let Some(found_cid) =
-            inspect_block_log_chain_id_read_only(blocks_dir, check.blocks_retained_dir)?
-        && found_cid != check.expected.chain_id
-    {
-        bail!(
-            "co-located block log at {} belongs to chain_id {found_cid}, refusing to start or stamp stores against expected chain_id {}",
-            blocks_dir.display(),
-            check.expected.chain_id
-        );
+    // 1. Co-located BlockLog (`block_identity.bin`, Spring preamble, `hybrid_cutoff.toml`,
+    //    Spring-only migration, and retained-segment boundary continuity) + configured Hybrid RO
+    //    Spring source.
+    let mut block_log_outcome: Option<BlockLogIdentityCheckOutcome> = None;
+    if let Some(blocks_dir) = check.blocks_dir {
+        let outcome = BlockLog::verify_identity_read_only(
+            blocks_dir,
+            check.expected,
+            check.blocks_retained_dir,
+        )
+        .with_context(|| {
+            format!(
+                "co-located block log identity verification failed at {}",
+                blocks_dir.display()
+            )
+        })?;
+        block_log_outcome = Some(outcome);
     }
     if let Some(spring_blocks_dir) = check
         .blocks_spring_dir
         .filter(|p| !p.as_os_str().is_empty())
-        && let Some(found_cid) = inspect_spring_block_log_chain_id_ro(
+    {
+        if let Some(found) =
+            BlockLog::read_persisted_identity(spring_blocks_dir).with_context(|| {
+                format!(
+                    "failed inspecting Hybrid Spring block log identity at {}",
+                    spring_blocks_dir.display()
+                )
+            })?
+            && let Some(mismatch) = check.expected.describe_mismatch(&found)
+        {
+            bail!(
+                "configured Hybrid Spring block log at {} persisted identity mismatch: {mismatch} (found: {found}; expected: {})",
+                spring_blocks_dir.display(),
+                check.expected
+            );
+        }
+        if let Some(found_cid) = inspect_spring_block_log_chain_id_ro(
             spring_blocks_dir,
             check.blocks_spring_retained_dir,
-        )?
-        && found_cid != check.expected.chain_id
-    {
-        bail!(
-            "configured Hybrid Spring block log at {} belongs to chain_id {found_cid}, refusing to start or stamp stores against expected chain_id {}",
-            spring_blocks_dir.display(),
-            check.expected.chain_id
-        );
+        )? && found_cid != check.expected.chain_id
+        {
+            bail!(
+                "configured Hybrid Spring block log at {} belongs to chain_id {found_cid}, refusing to start or stamp stores against expected chain_id {}",
+                spring_blocks_dir.display(),
+                check.expected.chain_id
+            );
+        }
+    }
+
+    // 1b. Co-located ForkDbStore (`fork_db.dat`): refuses wrong-chain/wrong-profile v2, future
+    //     version > 2, intact-CRC invalid embedded identity, and non-Spring v1 BEFORE stamping any
+    //     store, while allowing genuinely torn/CRC-corrupt files through to
+    //     `ForkDbStore::open_or_recover_with_identity`.
+    let mut fork_db_outcome: Option<ForkDbIdentityCheckOutcome> = None;
+    if let Some(fork_db_path) = check.fork_db_path {
+        let outcome = ForkDbStore::verify_identity_read_only(fork_db_path, check.expected)
+            .with_context(|| {
+                format!(
+                    "co-located fork_db.dat identity verification failed at {}",
+                    fork_db_path.display()
+                )
+            })?;
+        fork_db_outcome = Some(outcome);
     }
 
     // 2. Co-located ShipDiskStore (and any configured read-only Spring Hybrid source)
@@ -363,39 +820,98 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
         );
     }
 
-    // 2b. Co-located BlockLog <-> unstamped SHiP overlapping block_id cross-check (read-only):
-    // when an unstamped SHiP store carries neither `ship_identity.bin` nor a manifest `chain_id`
-    // (`hybrid_cutoff.toml` / `ship_initial_state.toml`), cheaply compare an overlapping block's
-    // `block_id` against the co-located block log before stamping any store.
+    // 2b. Bidirectional co-located BlockLog <-> SHiP overlapping block_id cross-check (read-only):
+    // whenever EITHER `ShipDiskStore` OR `BlockLog` is unstamped and carries no recorded manifest
+    // or preamble `chain_id`, cheaply compare an overlapping block's `block_id` before stamping
+    // ANY store.
     if !check.skip_ship_initial_state_manifest
         && let (Some(blocks_dir), Some(ship_dir)) = (check.blocks_dir, check.ship_dir)
         && blocks_dir.is_dir()
         && ship_dir.is_dir()
-        && ShipDiskStore::read_persisted_identity(ship_dir)?.is_none()
-        && ShipDiskStore::inspect_existing_chain_id(ship_dir)?.is_none()
-        && let Some((height, block_log_id, ship_id)) =
-            crate::repack::probe_colocated_block_log_ship_overlap_ro(
+    {
+        let ship_lacks_chain_id = ShipDiskStore::read_persisted_identity(ship_dir)?.is_none()
+            && ShipDiskStore::inspect_existing_chain_id(ship_dir)?.is_none();
+        let blocks_lacks_chain_id = block_log_outcome
+            == Some(BlockLogIdentityCheckOutcome::UnstampedSpringMigratable)
+            && BlockLog::inspect_existing_chain_id_read_only(
                 blocks_dir,
                 check.blocks_retained_dir,
-                ship_dir,
-                check.ship_retained_dir,
-            )
-        && block_log_id != ship_id
-    {
-        bail!(
-            "co-located block log at {} (block #{height} id {block_log_id}) conflicts with unstamped SHiP store at {} (block #{height} id {ship_id}); refusing to start or stamp stores",
-            blocks_dir.display(),
-            ship_dir.display()
-        );
+            )?
+            .is_none();
+        if (ship_lacks_chain_id || blocks_lacks_chain_id)
+            && let Some((height, block_log_id, ship_id)) =
+                crate::repack::probe_colocated_block_log_ship_overlap_ro(
+                    blocks_dir,
+                    check.blocks_retained_dir,
+                    ship_dir,
+                    check.ship_retained_dir,
+                )
+            && block_log_id != ship_id
+        {
+            let ship_label = if ship_lacks_chain_id {
+                "unstamped SHiP store"
+            } else {
+                "co-located SHiP store"
+            };
+            let blocks_label = if blocks_lacks_chain_id {
+                "unstamped co-located block log"
+            } else {
+                "co-located block log"
+            };
+            bail!(
+                "{blocks_label} at {} (block #{height} id {block_log_id}) conflicts with {ship_label} at {} (block #{height} id {ship_id}); refusing to start or stamp stores",
+                blocks_dir.display(),
+                ship_dir.display()
+            );
+        }
     }
 
-    // 3. Co-located existing persistent State DB
-    if let Some(state_path) = check.state_path {
-        verify_existing_state_db_read_only(
+    // 3. Co-located existing persistent State DB (strictly read-only) + finalized anchor extraction
+    let state_anchor = if let Some(state_path) = check.state_path {
+        verify_existing_state_db_read_only_with_anchor(
             check.state_backend,
             state_path,
             check.expected,
             check.reset_from_snapshot,
+        )?
+    } else {
+        None
+    };
+
+    // 3b. Cross-store block-ID binding for co-located BlockLog and unstamped v1 `fork_db.dat`
+    //     against the finalized state anchor BEFORE stamping any store.
+    let need_ro_block_log = check.blocks_dir.is_some()
+        && ((state_anchor.is_some() && !check.reset_from_snapshot)
+            || fork_db_outcome == Some(ForkDbIdentityCheckOutcome::UnstampedV1SpringMigratable));
+    let ro_block_log = if need_ro_block_log && let Some(blocks_dir) = check.blocks_dir {
+        open_block_log_ro_for_cross_check(blocks_dir, check.blocks_retained_dir)?
+    } else {
+        None
+    };
+
+    if let (Some(blocks_dir), Some(ro_log), Some(anchor)) =
+        (check.blocks_dir, ro_block_log.as_ref(), state_anchor)
+        && !check.reset_from_snapshot
+    {
+        verify_block_log_links_to_state_anchor(blocks_dir, ro_log, anchor)?;
+    }
+
+    // 3c. Unstamped v1 `fork_db.dat` root-vs-state/block-log reconciliation BEFORE stamping.
+    if let Some(fork_db_path) = check.fork_db_path
+        && fork_db_outcome == Some(ForkDbIdentityCheckOutcome::UnstampedV1SpringMigratable)
+        && let Some(v1_entries) = ForkDbStore::read_v1_entry_headers_read_only(fork_db_path)
+            .with_context(|| {
+                format!(
+                    "failed inspecting v1 fork_db.dat entries at {}",
+                    fork_db_path.display()
+                )
+            })?
+    {
+        verify_v1_fork_db_links_to_anchor(
+            fork_db_path,
+            &v1_entries,
+            state_anchor,
+            ro_block_log.as_ref(),
         )?;
     }
 

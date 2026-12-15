@@ -6671,9 +6671,9 @@ impl NodeRuntime {
             );
         }
 
-        // Step 3 PR 1a: verify ALL co-located stores (BlockLog, ShipDiskStore, and existing
-        // persistent state DB) strictly read-only BEFORE opening any store read-write or stamping
-        // any persisted identity.
+        // Step 3 PR 1a + PR 1b: verify ALL co-located stores (BlockLog, ForkDbStore,
+        // ShipDiskStore, and existing persistent state DB) strictly read-only BEFORE opening any
+        // store read-write or stamping any persisted identity.
         let expected_identity =
             PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
         {
@@ -6683,6 +6683,7 @@ impl NodeRuntime {
             let preflight_blocks_dir = blocks_dir.clone();
             let preflight_blocks_spring_dir = storage_cfg.blocks_spring_dir.clone();
             let preflight_blocks_spring_ret = storage_cfg.blocks_spring_retained_dir.clone();
+            let preflight_fork_db_path = fork_db_path.clone();
             let preflight_ship_dir = config.ship_dir.clone();
             let preflight_ship_spring_dir = storage_cfg.ship_spring_dir.clone();
             let preflight_reset = probe_cfg.reset_from_snapshot;
@@ -6697,6 +6698,7 @@ impl NodeRuntime {
                         blocks_retained_dir: None,
                         blocks_spring_dir: preflight_blocks_spring_dir.as_deref(),
                         blocks_spring_retained_dir: preflight_blocks_spring_ret.as_deref(),
+                        fork_db_path: Some(preflight_fork_db_path.as_path()),
                         ship_dir: preflight_ship_dir.as_deref(),
                         ship_retained_dir: None,
                         ship_spring_dir: preflight_ship_spring_dir.as_deref(),
@@ -6746,7 +6748,8 @@ impl NodeRuntime {
                         )?;
                     }
                 }
-                crate::genesis_replay::open_archive(&storage_cfg, genesis)?.map(Arc::new)
+                crate::genesis_replay::open_archive(&storage_cfg, &expected_identity, genesis)?
+                    .map(Arc::new)
             }
             _ => {
                 ensure!(
@@ -6878,6 +6881,13 @@ impl NodeRuntime {
                 )
             })?;
             if config.reset_from_snapshot && fork_db_path.exists() {
+                ForkDbStore::verify_identity_read_only(&fork_db_path, &expected_identity)
+                    .with_context(|| {
+                        format!(
+                            "refusing to delete fork_db.dat at {} during --reset-from-snapshot",
+                            fork_db_path.display()
+                        )
+                    })?;
                 let _ = fs::remove_file(&fork_db_path);
             }
 
@@ -10135,7 +10145,7 @@ const RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS: u32 = STRICT_DURABLE_SYNC_INTERVAL_B
 fn runtime_block_log_config(
     blocks_dir: &Path,
     storage_cfg: &NodeStorageConfig,
-    chain_id: Checksum256,
+    expected_identity: PersistedIdentity,
     genesis_bytes: Option<Vec<u8>>,
 ) -> Result<BlockLogConfig> {
     let blocks_effective_format = if storage_cfg.legacy_v1_empty_default
@@ -10158,12 +10168,13 @@ fn runtime_block_log_config(
         stride: storage_cfg.blocks_stride,
         max_retained_files: storage_cfg.blocks_max_retained_files.map(|n| n as usize),
         archive_dir: storage_cfg.blocks_archive_dir.clone(),
-        chain_id: Some(chain_id),
+        chain_id: Some(expected_identity.chain_id),
         genesis_bytes,
         spring_dir: storage_cfg.blocks_spring_dir.clone(),
         spring_retained_dir: storage_cfg.blocks_spring_retained_dir.clone(),
         hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
         chunk_sync: storage_cfg.durability.blocks.zstd_chunk_sync(),
+        expected_identity: Some(expected_identity),
         ..BlockLogConfig::default()
     })
 }
@@ -10530,6 +10541,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     )
                 })?;
                 if config.reset_from_snapshot && fork_db_path.exists() {
+                    ForkDbStore::verify_identity_read_only(&fork_db_path, &expected_identity)
+                        .with_context(|| {
+                            format!(
+                                "refusing to delete fork_db.dat at {} during --reset-from-snapshot",
+                                fork_db_path.display()
+                            )
+                        })?;
                     let _ = fs::remove_file(&fork_db_path);
                 }
                 // PRR-058: a successful import clears the in-DB loading sentinel together with its
@@ -10634,6 +10652,16 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                                 .clear_all_state()
                                 .context("clearing state before legacy genesis seed")?;
                             if legacy_genesis_interrupted && fork_db_path.exists() {
+                                ForkDbStore::verify_identity_read_only(
+                                    &fork_db_path,
+                                    &expected_identity,
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "refusing to delete fork_db.dat at {} during interrupted legacy genesis reset",
+                                        fork_db_path.display()
+                                    )
+                                })?;
                                 let _ = fs::remove_file(&fork_db_path);
                             }
                             crate::genesis::seed_legacy_genesis_checkpoint_state(
@@ -10711,12 +10739,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let open_block_log = |storage_cfg: &NodeStorageConfig,
                               genesis_bytes: &mut Option<Vec<u8>>,
                               initial_committed_lib: u32,
-                              defer_cutoff_check: bool|
+                              defer_cutoff_check: bool,
+                              state_anchor: Option<crate::store_identity::StateFinalizedAnchor>|
          -> Result<(BlockLog, Option<u32>)> {
             let block_log_cfg = runtime_block_log_config(
                 &blocks_dir,
                 storage_cfg,
-                config.chain_id,
+                expected_identity.clone(),
                 genesis_bytes.take(),
             )?;
             if !defer_cutoff_check {
@@ -10724,6 +10753,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     &blocks_dir,
                     &block_log_cfg,
                     initial_committed_lib,
+                )?;
+            }
+            if let Some(anchor) = state_anchor
+                && !blocks_dir
+                    .join(crate::block_log::BLOCK_IDENTITY_FILENAME)
+                    .exists()
+            {
+                crate::store_identity::verify_block_log_links_to_anchor_ro(
+                    &blocks_dir,
+                    None,
+                    anchor,
                 )?;
             }
             let block_log = BlockLog::open_with_config(&blocks_dir, block_log_cfg)
@@ -10744,11 +10784,39 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             Ok((block_log, blocks_hybrid_cutoff))
         };
-        let open_fork_db = || -> Result<ForkDbStore> {
-            let (fork_db, fork_db_corrupt) = ForkDbStore::open_or_recover(&fork_db_path)
+        let open_fork_db = |state_anchor: Option<crate::store_identity::StateFinalizedAnchor>,
+                            block_log: &BlockLog|
+         -> Result<ForkDbStore> {
+            let outcome = ForkDbStore::verify_identity_read_only(&fork_db_path, &expected_identity)
                 .with_context(|| {
-                    format!("failed opening ForkDbStore at {}", fork_db_path.display())
+                    format!(
+                        "fork_db.dat identity verification failed at {}",
+                        fork_db_path.display()
+                    )
                 })?;
+            if outcome == crate::block_log::ForkDbIdentityCheckOutcome::UnstampedV1SpringMigratable
+                && let Some(v1_entries) = ForkDbStore::read_v1_entry_headers_read_only(
+                    &fork_db_path,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed reading v1 fork_db.dat entries at {}",
+                        fork_db_path.display()
+                    )
+                })?
+            {
+                crate::store_identity::verify_v1_fork_db_links_to_anchor(
+                    &fork_db_path,
+                    &v1_entries,
+                    state_anchor,
+                    Some(block_log),
+                )?;
+            }
+            let (fork_db, fork_db_corrupt) =
+                ForkDbStore::open_or_recover_with_identity(&fork_db_path, &expected_identity)
+                    .with_context(|| {
+                        format!("failed opening ForkDbStore at {}", fork_db_path.display())
+                    })?;
             if let Some(reason) = fork_db_corrupt {
                 tracing::warn!(
                     path = %fork_db_path.display(),
@@ -10808,13 +10876,16 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         Some(resolve_default_hybrid_cutoff(archive)?);
                 }
             }
+            let legacy_state_anchor =
+                crate::store_identity::extract_state_finalized_anchor(&state)?;
             let (log, cutoff) = open_block_log(
                 &storage_cfg,
                 &mut genesis_bytes,
                 anchor.block_num,
                 defer_blocks_hybrid_cutoff_check,
+                legacy_state_anchor,
             )?;
-            let forks = open_fork_db()?;
+            let forks = open_fork_db(legacy_state_anchor, &log)?;
             let ship = prepare_runtime_ship(
                 &config,
                 &storage_cfg,
@@ -10939,15 +11010,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let (provider, fork_db, blocks_hybrid_cutoff) = if let Some(history) = legacy_history {
             history
         } else {
-            let (mut block_log, blocks_hybrid_cutoff) = open_block_log(
-                &storage_cfg,
-                &mut genesis_bytes,
-                initial_committed_lib,
-                false,
-            )?;
-            let fork_db = open_fork_db()?;
-            // PRR-054: the block log must continue exactly where the committed state is, before
-            // `fork_db` is pruned: repair a lost block log tail from `fork_db.dat`, or fail fast.
             let block_log_base = match resumed_checkpoint {
                 Some(ckpt) => BlockLogBase {
                     origin: StateOrigin::Resumed,
@@ -10967,6 +11029,22 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     }
                 }
             };
+            let prev_id = ctrl.header_state().header().previous;
+            let live_state_anchor = Some(crate::store_identity::StateFinalizedAnchor {
+                block_num: block_log_base.block_num,
+                block_id: block_log_base.block_id,
+                previous_block_id: (!prev_id.is_zero()).then_some(prev_id),
+            });
+            let (mut block_log, blocks_hybrid_cutoff) = open_block_log(
+                &storage_cfg,
+                &mut genesis_bytes,
+                initial_committed_lib,
+                false,
+                live_state_anchor,
+            )?;
+            let fork_db = open_fork_db(live_state_anchor, &block_log)?;
+            // PRR-054: the block log must continue exactly where the committed state is, before
+            // `fork_db` is pruned: repair a lost block log tail from `fork_db.dat`, or fail fast.
             reconcile_block_log_with_state(&mut block_log, &fork_db, block_log_base)?;
             let provider = Arc::new(RuntimeBlockProvider::new_with_light_cache_capacity(
                 config.chain_id,
@@ -20903,7 +20981,7 @@ mod tests {
         use crate::ship_server::{
             GetBlocksRequestV0, GetBlocksRequestV1, ShipRequest, ShipResult, ShipWsClient,
         };
-        use antelope_primitives::{BlockHeader, SignedBlockHeader, WireSignature};
+        use antelope_primitives::{SignedBlockHeader, WireSignature};
 
         let root = workspace_root();
         let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
@@ -21073,30 +21151,33 @@ mod tests {
             BlockLog::open(&v2_blocks_dir).expect("reopen BlockLog at custom [blocks].dir");
         assert_eq!(reopened_custom_blocks.format(), BlockLogFormat::NativeV2);
 
-        // Synthetic block #458,494,128 used to seed irreversible Spring `blocks.log` headers
-        // (matching snapshot height) for cold Auto-detect resume and Hybrid cross-cutoff tests.
-        let mut prev127 = [0x11u8; 32];
-        prev127[0..4].copy_from_slice(&458_494_127u32.to_be_bytes());
+        // Block #458,494,128 header extracted from the snapshot so seeded Spring
+        // `blocks.log` entries carry the snapshot's real finalized `block_id` (`id128`)
+        // for cold Auto-detect resume and Hybrid cross-cutoff tests.
+        let (header128, prev127) = {
+            let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+            st.load_from_v8_snapshot(SnapshotInput::Path(&snap_path))
+                .expect("load snapshot for #458494128 header");
+            let raw_bs = st
+                .get_block_state_raw()
+                .expect("read snapshot block_state raw")
+                .expect("snapshot block_state present");
+            let bootstrap = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)
+                .expect("decode savanna bootstrap state from snapshot");
+            assert_eq!(bootstrap.block_id, id128);
+            let prev = bootstrap.header.previous;
+            (bootstrap.header, prev)
+        };
         let sb128 = SignedBlock {
             signed_header: SignedBlockHeader {
-                header: BlockHeader {
-                    timestamp: BlockSlot::new(10_000),
-                    producer: "eosio".parse::<Name>().unwrap(),
-                    confirmed: 0,
-                    previous: Checksum256::from_bytes(prev127),
-                    transaction_mroot: Checksum256::ZERO,
-                    action_mroot: Checksum256::ZERO,
-                    schedule_version: 1,
-                    new_producers: None,
-                    header_extensions: Vec::new(),
-                },
+                header: header128,
                 producer_signature: WireSignature::K1([0u8; 65]),
             },
             transactions: Vec::new(),
             block_extensions: Vec::new(),
         };
-        let raw128 = sb128.to_fc_bytes().expect("encode synthetic #458494128");
-        let synthetic_id128 = sb128.block_id().expect("synthetic id128");
+        let raw128 = sb128.to_fc_bytes().expect("encode #458494128");
+        assert_eq!(sb128.block_id().expect("id128"), id128);
 
         // -------------------------------------------------------------------------
         // 2. Spring boot + `fetch_block = true` fallback via `RuntimeBlockProvider`
@@ -21113,7 +21194,7 @@ mod tests {
                 BlockLogConfig::spring().with_chain_id(spec.network.chain_id),
             )
             .expect("seed node-spring blocks");
-            log.append_raw(458_494_128, synthetic_id128, &raw128)
+            log.append_raw(458_494_128, id128, &raw128)
                 .expect("append #458494128 to node-spring blocks");
         }
         let spring_storage = NodeStorageConfig {
@@ -21438,7 +21519,7 @@ mod tests {
                 BlockLogConfig::spring().with_chain_id(spec.network.chain_id),
             )
             .expect("seed valid spring blocks");
-            log.append_raw(458_494_128, synthetic_id128, &raw128)
+            log.append_raw(458_494_128, id128, &raw128)
                 .expect("append #458494128");
         }
         {
@@ -21459,7 +21540,7 @@ mod tests {
                 &ShipBlockRecord {
                     block_num: 458_494_128,
                     block_id: id128,
-                    prev_block_id: Some(Checksum256::from_bytes(prev127)),
+                    prev_block_id: Some(prev127),
                     raw_block: None,
                     traces: Some(vec![0x00]),
                     deltas: Some(vec![0x00]),
@@ -21932,6 +22013,7 @@ mod prr052_prr078_runtime_tests {
                 genesis_block_log: Some(archive.clone()),
                 ..Default::default()
             },
+            &PersistedIdentity::for_profile(spec.extensions.profile, genesis.chain_id),
             &genesis,
         )?
         .unwrap();

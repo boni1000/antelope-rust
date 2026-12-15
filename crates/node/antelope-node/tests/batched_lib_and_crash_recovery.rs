@@ -1406,8 +1406,17 @@ async fn runtime_fork_db_pruning_respects_committed_lib_and_snapshot_export_flus
             .await
             .expect("apply block <= 109 (manual)");
     }
+    // `NodeRuntime::start` stamps an empty v2 `fork_db.dat` at creation to pin
+    // persisted identity; mid-batch before snapshot flush it must still hold
+    // zero entries (not prematurely pruned/persisted with mid-batch blocks).
+    let pre_manual_fdb = ForkDbStore::open(manual_node_dir.join("fork_db.dat"))
+        .expect("read creation-stamped fork_db.dat before manual snapshot flush");
     assert!(
-        !manual_node_dir.join("fork_db.dat").exists(),
+        pre_manual_fdb.persisted_identity().is_some(),
+        "creation-stamped fork_db.dat must carry v2 persisted identity"
+    );
+    assert!(
+        pre_manual_fdb.is_empty(),
         "mid-batch before snapshot flush, fork_db.dat must not be prematurely pruned/persisted"
     );
     let manual_snap_path = manual_snap_dir.join("manual-h109.bin");

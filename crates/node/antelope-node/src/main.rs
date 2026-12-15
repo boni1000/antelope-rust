@@ -283,6 +283,7 @@ impl BlocksRepairArgs {
             retained_dir: self.retained_dir.clone(),
             stride: self.stride,
             backup_dir: self.backup_dir.clone(),
+            expected_identity: None,
         }
     }
 }
