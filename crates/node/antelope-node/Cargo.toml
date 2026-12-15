@@ -53,7 +53,10 @@ zeroize = "1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 antelope-host.workspace = true

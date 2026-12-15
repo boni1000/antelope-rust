@@ -1658,6 +1658,21 @@ pub struct RunNodeArgs {
     /// Ghost-gated negative (`Absent`) entries (`0` disables negative caching).
     #[arg(long, value_name = "PCT")]
     pub hot_row_cache_negative_pct: Option<u8>,
+
+    /// Maximum filesystem usage percentage before proactive clean shutdown (`0.0..<100.0`,
+    /// default: 98.0; 0 disables percentage check).
+    #[arg(long, value_name = "PCT")]
+    pub max_disk_usage_pct: Option<f64>,
+
+    /// Minimum free filesystem space floor in GiB before proactive clean shutdown (`>= 0.0`,
+    /// default: 0.0 = disabled).
+    #[arg(long, value_name = "GB")]
+    pub min_free_disk_gb: Option<f64>,
+
+    /// Background polling interval in seconds for the proactive disk free-space guard (`1..=3600`,
+    /// default: 10).
+    #[arg(long, value_name = "SECS")]
+    pub disk_check_interval_secs: Option<u64>,
 }
 
 impl RunNodeArgs {
@@ -1792,6 +1807,9 @@ impl RunNodeArgs {
             hot_row_cache_mb: self.hot_row_cache_mb,
             hot_row_cache_max_entry_bytes: self.hot_row_cache_max_entry_bytes,
             hot_row_cache_negative_pct: self.hot_row_cache_negative_pct,
+            max_disk_usage_pct: self.max_disk_usage_pct,
+            min_free_disk_gb: self.min_free_disk_gb,
+            disk_check_interval_secs: self.disk_check_interval_secs,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -1947,6 +1965,9 @@ impl std::fmt::Debug for RunNodeArgs {
                 "hot_row_cache_negative_pct",
                 &self.hot_row_cache_negative_pct,
             )
+            .field("max_disk_usage_pct", &self.max_disk_usage_pct)
+            .field("min_free_disk_gb", &self.min_free_disk_gb)
+            .field("disk_check_interval_secs", &self.disk_check_interval_secs)
             .finish()
     }
 }
@@ -5456,5 +5477,30 @@ default_key_prefix = "EOS"
             panic!("expected Run");
         };
         assert!(reset_args.resolve().is_err());
+    }
+
+    #[test]
+    fn run_cli_disk_guard_flags_parse_and_resolve() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            "specs/vaulta.toml",
+            "--max-disk-usage-pct",
+            "96.5",
+            "--min-free-disk-gb",
+            "12.5",
+            "--disk-check-interval-secs",
+            "5",
+        ])
+        .expect("parse run disk-guard CLI flags");
+        let Some(Commands::Run(run_args)) = cli.command else {
+            panic!("expected Run");
+        };
+        let (_, resolved) = run_args.resolve().expect("resolve disk-guard CLI flags");
+        assert_eq!(resolved.disk_guard.max_disk_usage_pct, 96.5);
+        assert_eq!(resolved.disk_guard.min_free_disk_gb, 12.5);
+        assert_eq!(resolved.disk_guard.check_interval_secs, 5);
+        assert_eq!(resolved.storage_config().disk_guard, resolved.disk_guard);
     }
 }
