@@ -54,6 +54,13 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo test --workspace
+      - name: Step 3 Spring refactor gates and hot-path benchmark check
+        run: |
+          # PR 0 pins byte-identical Spring fixture gates and compiles the hot-path benchmark harness.
+          # PR 2 will add the second run with the dev-only profile test module compiled in.
+          cargo test --locked -p antelope-chain --test spring_refactor_gate
+          cargo test --locked -p antelope-node --test spring_refactor_ship_gate
+          cargo check --locked -p antelope-node --example bench_step3_hotpaths
       - name: Rotate the block log under a low file descriptor limit
         timeout-minutes: 10
         shell: bash
