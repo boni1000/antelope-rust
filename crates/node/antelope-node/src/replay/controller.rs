@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use antelope_chain::{
     ChainController, CodeCacheBinding, HeadState, ProtocolFeatureRegistry, SavannaChainController,
-    TxAccessRecord,
+    ShipTableRegistry, TxAccessRecord,
     exec::LegacyBlockExecutor,
     legacy_dpos::LegacyReplayState,
     ship::{ShipBlockDeltas, ShipTraceExtras},
@@ -36,6 +36,7 @@ pub(super) struct ReplayController<'a, B: FinalizedBackend> {
     cranelift_cache_dir: Option<PathBuf>,
     need_deltas: bool,
     need_tx_access_log: bool,
+    ship_table_registry: Arc<ShipTableRegistry>,
 }
 
 impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
@@ -44,6 +45,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         mut state: ChainState<B>,
         wasm_cfg: &WasmConfig,
         feature_registry: Arc<ProtocolFeatureRegistry>,
+        ship_table_registry: Arc<ShipTableRegistry>,
         code_binding: CodeCacheBinding,
         cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
@@ -89,7 +91,13 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             .context("failed to initialize SavannaChainController from loaded snapshot")?;
             ctrl.set_code_cache_binding(code_binding.clone())
                 .context("failed binding Savanna replay controller compiled-code cache")?;
-            Self::savanna(ctrl, cfg, need_deltas, need_tx_access_log)
+            Self::savanna(
+                ctrl,
+                cfg,
+                need_deltas,
+                need_tx_access_log,
+                &ship_table_registry,
+            )?
         };
         Ok(Self {
             cfg,
@@ -98,6 +106,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             cranelift_cache_dir,
             need_deltas,
             need_tx_access_log,
+            ship_table_registry,
         })
     }
 
@@ -106,11 +115,14 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         cfg: &ReplayConfig,
         need_deltas: bool,
         need_tx_access_log: bool,
-    ) -> Phase<B> {
+        ship_table_registry: &Arc<ShipTableRegistry>,
+    ) -> Result<Phase<B>> {
         ctrl.set_contracts_console(cfg.contracts_console);
         ctrl.set_emit_ship_deltas(need_deltas);
+        ctrl.set_ship_table_registry(Arc::clone(ship_table_registry))
+            .context("failed configuring SHiP table registry on replay controller")?;
         ctrl.set_capture_tx_access_log(need_tx_access_log);
-        Phase::Savanna(Box::new(ctrl))
+        Ok(Phase::Savanna(Box::new(ctrl)))
     }
 
     fn phase(&self) -> Result<&Phase<B>> {
@@ -255,7 +267,8 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     self.cfg,
                     self.need_deltas,
                     self.need_tx_access_log,
-                ));
+                    &self.ship_table_registry,
+                )?);
             }
             Phase::Savanna(ctrl) => {
                 ensure!(
@@ -570,6 +583,9 @@ custom_features = []
             fn storage_schema(&self) -> antelope_state::ProfileStorageSchema {
                 antelope_state::ProfileStorageSchema::SPRING
             }
+            fn snapshot_schema(&self) -> antelope_state::ProfileSnapshotSchema {
+                antelope_state::ProfileSnapshotSchema::SPRING
+            }
             fn validate_spec(
                 &self,
                 spec: &ChainSpec,
@@ -585,6 +601,9 @@ custom_features = []
             }
             fn custom_feature_policy(&self) -> antelope_chain::CustomFeaturePolicy {
                 antelope_chain::CustomFeaturePolicy::InheritDeclared
+            }
+            fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
+                antelope_chain::ProfileShipTables::NONE
             }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
@@ -602,6 +621,7 @@ custom_features = []
             Arc::clone(&feature_registry),
         )?;
         producer.set_code_cache_binding(tv0_binding.clone())?;
+        producer.set_ship_table_registry(Arc::clone(resolved_profile.ship_registry().tables()))?;
         let mut signer = LocalKeyStore::new();
         signer.insert_block_key(key.clone());
         let produced = producer.produce_block(
@@ -659,6 +679,7 @@ custom_features = []
             bad_state,
             &WasmConfig::SPRING_DEFAULT,
             Arc::clone(&feature_registry),
+            ShipTableRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             None,
         )
@@ -678,6 +699,7 @@ custom_features = []
             replay_state,
             &WasmConfig::SPRING_DEFAULT,
             feature_registry,
+            ShipTableRegistry::spring_shared(),
             tv0_binding.clone(),
             Some(cache_dir.path().to_path_buf()),
         )?;

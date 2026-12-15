@@ -552,6 +552,7 @@ fn unbound_test_v0_controller_refuses_to_prepare_rather_than_writing_spring_aclr
     bound_ctrl
         .set_code_cache_binding(tv0_binding.clone())
         .expect("bind test_v0");
+    bound_ctrl.set_emit_ship_deltas(false);
     let produced = bound_ctrl
         .produce_block(req, &signer, None)
         .expect("bound test_v0 controller produces block cleanly");

@@ -206,7 +206,13 @@ where
     let code_binding = resolved_profile
         .default_code_cache_binding()
         .context("failed deriving genesis replay compiled-code cache binding")?;
-    let mut engine = engine::Engine::new(&spec, &genesis, engine, code_binding)?;
+    let mut engine = engine::Engine::new_with_ship_registry(
+        &spec,
+        &genesis,
+        engine,
+        code_binding,
+        std::sync::Arc::clone(resolved_profile.ship_registry().tables()),
+    )?;
     disk_guard.check()?;
     std::fs::create_dir(&ship_dir).with_context(|| {
         format!(
@@ -400,7 +406,7 @@ mod tests {
                 let mut state = ChainState::new_in_memory(ReversibleLimits::default());
                 state.load_from_v8_snapshot(SnapshotInput::Bytes(&snapshot))?;
                 let mut full = Vec::new();
-                antelope_chain::write_ship_full_state_deltas(
+                antelope_chain::ShipTableRegistry::spring().write_full_state_deltas(
                     &state,
                     height,
                     &mut full,

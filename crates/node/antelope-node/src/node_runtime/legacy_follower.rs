@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, CodeCacheBinding, ExecutionTier, SavannaChainController,
+    ChainError, CodeCacheBinding, ExecutionTier, SavannaChainController, ShipTableRegistry,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::{LegacyDposState, LegacyReplayState},
-    ship::{ShipBlockDeltas, write_ship_genesis_deltas},
+    ship::ShipBlockDeltas,
     state_wasm_config_to_frontend,
 };
 use antelope_primitives::{BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, SignedBlock};
@@ -39,15 +39,22 @@ pub(super) struct LegacyShipRecorder {
     archive: ShipArchive,
     cfg: LegacyShipConfig,
     spec: ChainSpec,
+    ship_table_registry: Arc<ShipTableRegistry>,
     pending: VecDeque<ShipBlockRecord>,
 }
 
 impl LegacyShipRecorder {
-    pub(super) fn new(archive: ShipArchive, cfg: LegacyShipConfig, spec: ChainSpec) -> Self {
+    pub(super) fn new(
+        archive: ShipArchive,
+        cfg: LegacyShipConfig,
+        spec: ChainSpec,
+        ship_table_registry: Arc<ShipTableRegistry>,
+    ) -> Self {
         Self {
             archive,
             cfg,
             spec,
+            ship_table_registry,
             pending: VecDeque::new(),
         }
     }
@@ -63,7 +70,8 @@ impl LegacyShipRecorder {
             .emit_deltas
             .then(|| {
                 let mut bytes = Vec::new();
-                write_ship_genesis_deltas(state, &mut bytes)?;
+                self.ship_table_registry
+                    .write_genesis_deltas(state, &mut bytes)?;
                 Ok::<_, anyhow::Error>(bytes)
             })
             .transpose()?;
@@ -287,6 +295,7 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     // cost again. Cleared whenever the selected branch changes.
     refused: RefusedIds,
     ship: Option<LegacyShipRecorder>,
+    ship_table_registry: Arc<ShipTableRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -398,6 +407,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             state,
             spec,
             feature_registry,
+            ShipTableRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             tier,
             cache_dir,
@@ -413,6 +423,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         mut state: ChainState<B>,
         spec: ChainSpec,
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+        ship_table_registry: Arc<ShipTableRegistry>,
         code_binding: CodeCacheBinding,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
@@ -445,6 +456,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             side_budget: SideBudget::default(),
             refused: RefusedIds::default(),
             ship,
+            ship_table_registry,
             gate: None,
             failed: false,
         };
@@ -655,6 +667,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         drop(self.executor);
         let mut controller =
             SavannaChainController::from_legacy_transition(self.state, handoff, tier)?;
+        controller
+            .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
+            .context("failed configuring SHiP table registry after legacy handoff")?;
         if let Some(dir) = self.cache_dir {
             controller.set_cranelift_cache_dir(dir)?;
         }
@@ -1966,6 +1981,9 @@ mod tests {
             fn storage_schema(&self) -> antelope_state::ProfileStorageSchema {
                 antelope_state::ProfileStorageSchema::SPRING
             }
+            fn snapshot_schema(&self) -> antelope_state::ProfileSnapshotSchema {
+                antelope_state::ProfileSnapshotSchema::SPRING
+            }
             fn validate_spec(
                 &self,
                 spec: &ChainSpec,
@@ -1982,6 +2000,9 @@ mod tests {
             fn custom_feature_policy(&self) -> antelope_chain::CustomFeaturePolicy {
                 antelope_chain::CustomFeaturePolicy::InheritDeclared
             }
+            fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
+                antelope_chain::ProfileShipTables::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -1996,6 +2017,7 @@ mod tests {
             ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default()),
             fixture.spec.clone(),
             Arc::clone(&feature_registry),
+            ShipTableRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             ExecutionTier::Cranelift,
             Some(unbound_cache_dir.path().to_path_buf()),
@@ -2027,6 +2049,7 @@ mod tests {
             ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default()),
             fixture.spec.clone(),
             feature_registry,
+            ShipTableRegistry::spring_shared(),
             tv0_binding.clone(),
             ExecutionTier::Cranelift,
             Some(bound_cache_dir.path().to_path_buf()),
