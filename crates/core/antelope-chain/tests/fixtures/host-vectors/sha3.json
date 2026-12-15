@@ -1,0 +1,560 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "sha3",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": null
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "CRYPTO_PRIMITIVES",
+  "feature_digest": "6bcb40a24e49c26d0a60513b6aeb8551d264e4717f306b81a37a5afb3b47cedc",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "input",
+   "kind": "span"
+  },
+  {
+   "name": "output",
+   "kind": "out_span"
+  },
+  {
+   "name": "keccak",
+   "kind": "i32",
+   "note": "1 selects Keccak-256; all other values select SHA3-256"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "sources": {
+  "standard": {
+   "kind": "standard",
+   "ref": "NIST CAVS 19.0 SHA3_256ShortMsg.rsp, Len = 8"
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "Node.js 26.4.0 node:crypto createHash('sha3-256')"
+  },
+  "keccak": {
+   "kind": "standard",
+   "ref": "emn178/js-sha3 v0.9.3 tests/test.js keccak256 ascii: empty and 'The quick brown fox jumps over the lazy dog'"
+  },
+  "mode": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::sha3: only keccak == 1 selects Keccak-256; Node.js 26.4.0 node:crypto createHash('sha3-256')"
+  },
+  "copy": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::sha3: copy min(output.size(), 32) bytes, preserving the tail; Node.js 26.4.0 node:crypto createHash('sha3-256'); emn178/js-sha3 v0.9.3 tests/test.js keccak256 ascii: empty and 'The quick brown fox jumps over the lazy dog'"
+  },
+  "overlap": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::sha3: copy min(output.size(), 32) bytes, preserving the tail; Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition rejects nonempty intersections of the full spans; Node.js 26.4.0 node:crypto createHash('sha3-256')"
+  },
+  "memory": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::sha3: validate both complete spans before truncation; eos-vm include/eosio/vm/execution_interface.hpp validate_pointer: spans must fit in linear memory"
+  }
+ },
+ "cases": [
+  {
+   "id": "nist/empty",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "5800390740e12899ae3eb8a95f9e299d0a7f00b21bc4b6057d27f5b47f07bcb5"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "nist/short-message",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "e9"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "0f2fb22e19303d65bb9f2ade8697ad0da261072d74bb116e00a48a628d3e1929"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "f0d04dd1e6cfc29a4460d521796852f25d9ef8d28b44ee91ff5b759d72c1e6d6"
+    }
+   },
+   "source": "standard"
+  },
+  {
+   "id": "nist/abc",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "c567a258b01dda4dfba3e8d2942c6f427aa0f791c162ada4b9401dbaeebceacd"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "keccak/empty",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "3a2db9fe7908dcc36d81824d2338fc3f1aff49ac357dd8c4840527fba27a5b8f"
+     }
+    },
+    "keccak": {
+     "value": 1
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    }
+   },
+   "source": "keccak"
+  },
+  {
+   "id": "keccak/quick-brown-fox",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "b28be490e14d634d56466ee37d0a905728c4fb6a62c262ddd76a2093f4d755ea"
+     }
+    },
+    "keccak": {
+     "value": 1
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "4d741b6f1eb29cb2a9b9911c82f56fa8d73b04959d3d9d222895df6c0b28aa15"
+    }
+   },
+   "source": "keccak"
+  },
+  {
+   "id": "flag/two",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "c567a258b01dda4dfba3e8d2942c6f427aa0f791c162ada4b9401dbaeebceacd"
+     }
+    },
+    "keccak": {
+     "value": 2
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    }
+   },
+   "source": "mode"
+  },
+  {
+   "id": "flag/negative-one",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "c567a258b01dda4dfba3e8d2942c6f427aa0f791c162ada4b9401dbaeebceacd"
+     }
+    },
+    "keccak": {
+     "value": -1
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    }
+   },
+   "source": "mode"
+  },
+  {
+   "id": "rate/message-135",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "7f6b44ac3bb304e198483cfbb8065e3cc9692db9c133e2636dac76ecc6d7bc36"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "8094bb53c44cfb1e67b7c30447f9a1c33696d2463ecc1d9c92538913392843c9"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "rate/message-136",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "c03aaa60eb2471bac5f5cf6e1242d43da1eead727e39905a8f5b10233d96a11e"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "rate/message-137",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "07297b93122d330520ea3a786106a508db28661128c6e04e36e06acbb18c79eb"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "f8d6846cedd2ccfadf15c5879ef95af724d799eed7391fb1c91f95344e738614"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "nist/checktime-block-plus-one",
+   "inputs": {
+    "input": {
+     "data": {
+      "repeat": {
+       "byte": "61",
+       "count": 10241
+      }
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "ecdc71df2df5e235f1c914dc37aae4837028b06043022cc675f9aae3378ac0d8"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "13238e20d20a1dca0e36eb23c8551b7c8fd74f9fbcfdd3398a06551cc8753f27"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "output/zero-inside-input",
+   "inputs": {
+    "input": {
+     "ptr": 256,
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "ptr": 257,
+     "data": {
+      "hex": ""
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": ""
+    }
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "output/one-at-end",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "ptr": 65535,
+     "data": {
+      "hex": "c5"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "3a"
+    }
+   },
+   "source": "copy"
+  },
+  {
+   "id": "output/31",
+   "inputs": {
+    "input": {
+     "data": {
+      "hex": "54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67"
+     }
+    },
+    "output": {
+     "data": {
+      "hex": "b28be490e14d634d56466ee37d0a905728c4fb6a62c262ddd76a2093f4d755"
+     }
+    },
+    "keccak": {
+     "value": 1
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "4d741b6f1eb29cb2a9b9911c82f56fa8d73b04959d3d9d222895df6c0b28aa"
+    }
+   },
+   "source": "copy"
+  },
+  {
+   "id": "output/33-adjacent",
+   "inputs": {
+    "input": {
+     "ptr": 33,
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "ptr": 0,
+     "data": {
+      "hex": "c567a258b01dda4dfba3e8d2942c6f427aa0f791c162ada4b9401dbaeebceacda5"
+     }
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "output": "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532a5"
+    }
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "memory/same-address",
+   "inputs": {
+    "input": {
+     "ptr": 256,
+     "len": 32
+    },
+    "output": {
+     "ptr": 256,
+     "len": 32
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "memory/overlap-only-in-tail",
+   "inputs": {
+    "input": {
+     "ptr": 288,
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "ptr": 256,
+     "len": 33
+    },
+    "keccak": {
+     "value": 1
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "memory/input-past-end",
+   "inputs": {
+    "input": {
+     "ptr": 65536,
+     "len": 1
+    },
+    "output": {
+     "ptr": 256,
+     "len": 32
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/output-tail-past-end",
+   "inputs": {
+    "input": {
+     "ptr": 256,
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "output": {
+     "ptr": 65504,
+     "len": 33
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "input": {
+     "ptr": 0,
+     "len": 0
+    },
+    "output": {
+     "ptr": 0,
+     "len": 0
+    },
+    "keccak": {
+     "value": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  }
+ ]
+}

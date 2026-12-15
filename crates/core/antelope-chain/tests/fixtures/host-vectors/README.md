@@ -1,4 +1,4 @@
-# Host function test vectors (draft 1)
+# Host function test vectors (drafts 1 and 2)
 
 One JSON file per host function, checked against `host-vectors.schema.json`. Each
 implementation reads the same files in its own unit test. A case describes one call
@@ -7,6 +7,9 @@ implementation reads the same files in its own unit test. A case describes one c
 `mldsa_verify.json`, `ed25519_verify.json`, `fndsa_verify.json`, `lms_verify.json`,
 `bip340_verify.json`, and `ed25519_verify_batch.json` are the draft-1 files currently
 vendored here.
+
+Draft 2 adds fixed-width pointers and void success. The six draft-1 files are
+unchanged. Use `schema_version: 2` for the new conventions below.
 
 ## Files
 
@@ -18,6 +21,11 @@ vendored here.
 | `lms_verify.json` | `env.lms_verify` | `genesis` (`pq-devnet.toml`) | 55 | `1` valid, `0` invalid; msg/sig/pk caps trap `other` |
 | `bip340_verify.json` | `env.bip340_verify` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 54 | `0` valid, `-1` invalid |
 | `ed25519_verify_batch.json` | `env.ed25519_verify_batch` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 48 | `0` valid, `-1` invalid |
+| `sha1`, `sha256`, `sha512`, `ripemd160` | `env.<name>` | `genesis` | 17 each | void, fixed digest output |
+| `assert_sha1`, `assert_sha256`, `assert_sha512`, `assert_ripemd160` | `env.<name>` | `genesis` | 19 each | void or mismatch trap |
+| `sha3.json` | `env.sha3` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 20 | void, SHA3-256 or Keccak-256 |
+| `blake2_f.json` | `env.blake2_f` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 18 | `0` success, `-1` invalid size |
+| `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 19 | `0` success, `-1` invalid size |
 
 ## Scope
 
@@ -33,7 +41,7 @@ and the bytes left in memory after a trap.
 |---|---|
 | `function`, `module`, `signature` | The import and its WebAssembly type. A runner asserts these against its own table. |
 | `activation` | `protocol_feature` with the feature digest, or `genesis`. A runner asserts the digest equals the one in its chain configuration. `before` states what happens to a contract importing the function before activation. |
-| `args` | Logical arguments in call order. A `span` or `out_span` takes two wasm params (pointer, length); a scalar takes one. |
+| `args` | Logical arguments in call order. A `span` or `out_span` takes two wasm params (pointer, length) unless it declares `fixed_bytes`; a scalar takes one. |
 | `memory` | Default linear memory: `{ "pages": n }`, or `"none"` for a module without memory. A case may override it. |
 | `blobs` | Named byte strings reused by cases (keys, long signatures). |
 | `sources` | Where expected results come from. Every case names one. |
@@ -62,6 +70,12 @@ A span input has two forms.
   - `data` is written at `ptr` only if it fits inside memory. Explicit spans are
     written in argument order, so where two overlap the later one's bytes win.
 
+In draft 2 a `span` or `out_span` with `fixed_bytes: N` takes one wasm `i32`
+pointer and exactly `N` bytes. For example, `sha256` takes a `(ptr, len)` input
+and a `fixed_bytes: 32` output. Its explicit output may be `{ "ptr": 256 }`
+or include 32 bytes of `data`. Do not supply `len`. Placed data must also be
+exactly `N` bytes. Only spans may declare a positive fixed width.
+
 Memory not written by the case is zero. Every argument in `args` must appear in
 `inputs`; a case may not name an argument the file does not declare.
 
@@ -69,8 +83,15 @@ Memory not written by the case is zero. Every argument in `args` must appear in
 
 A case expects exactly one of:
 
-- `{ "return": n }`: the call returns `n` and the transaction continues. For an
-  `out_span`, `outputs` gives the bytes it must hold afterwards.
+- `{ "return": n }`: the call returns `n` and the transaction continues.
+  A draft-2 void import uses `null` for **both** `signature.result` and
+  `expect.return`. Omitting `return` is not a successful void call.
+  `expect.outputs` maps each `out_span` name to the full post-call lowercase hex
+  string, including untouched bytes. The fixtures prefill outputs with sentinels
+  and the contract compares them and the neighboring in-bounds guard bytes.
+  `sha3` copies at most 32 bytes. `blake2_f` and `mod_exp` leave the output
+  unchanged on `-1` and preserve oversized tails on success. The two cost-limit
+  cases for `mod_exp` describe **speculative** execution, not block validation.
 - `{ "trap": kind }`: the call aborts the transaction.
   - `access_violation`: a span reaches outside linear memory, or the module has no memory.
   - `aliasing`: two non-empty spans that the function forbids to overlap do overlap.
@@ -113,6 +134,20 @@ someone confirms them.
 - Removing a case: only with a reason recorded in the commit.
 
 ## Generated files
+
+Regenerate the draft-2 files offline from the repository root:
+
+```sh
+dir=crates/core/antelope-chain/tests/fixtures/host-vectors
+node tools/host-vectors/gen_hashes.mjs "$dir"
+node tools/host-vectors/gen_blake2_modexp.mjs "$dir"
+```
+
+The hash generator checks `node:crypto` against published short messages and
+uses separate Keccak answers. The arithmetic generator uses [EIP-152](https://eips.ethereum.org/EIPS/eip-152)
+compression vectors and checks a BigInt modular exponentiation oracle against
+[EIP-198](https://eips.ethereum.org/EIPS/eip-198). Spring-specific memory, flag
+and size rules are identified separately in each file's `sources`.
 
 `ed25519_verify.json` is written by `tools/host-vectors/gen_ed25519.mjs`, which needs
 no dependency and no network:

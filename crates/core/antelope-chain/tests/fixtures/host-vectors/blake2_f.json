@@ -1,0 +1,859 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "blake2_f",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "CRYPTO_PRIMITIVES",
+  "feature_digest": "6bcb40a24e49c26d0a60513b6aeb8551d264e4717f306b81a37a5afb3b47cedc",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "rounds",
+   "kind": "i32"
+  },
+  {
+   "name": "state",
+   "kind": "span"
+  },
+  {
+   "name": "message",
+   "kind": "span"
+  },
+  {
+   "name": "t0_offset",
+   "kind": "span"
+  },
+  {
+   "name": "t1_offset",
+   "kind": "span"
+  },
+  {
+   "name": "final",
+   "kind": "i32"
+  },
+  {
+   "name": "out",
+   "kind": "out_span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "state": "48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b",
+  "abc": "6162630000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "sources": {
+  "eip152": {
+   "kind": "standard",
+   "ref": "EIP-152 test vectors 4–7 for abc: (rounds, final) = (0,1), (12,1), (12,0), (1,1); RFC 7693 Appendix A for (12,1)."
+  },
+  "counter": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_blake2_modexp.mjs: RFC 7693 section 3.2 zero-round feedforward with nonzero t1, derived from EIP-152 (0,1)."
+  },
+  "host": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::blake2_f and libraries/libfc/src/crypto/blake2.cpp fc::blake2b: only final == 1 sets the flag; input widths 64/128/8/8, out >= 64. Failure skips the copy; success writes only the 64-byte EIP-152 result. See spans for adjacency."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/runtimes/eos-vm.cpp REGISTER_CF_HOST_FUNCTION (not legacy): webassembly/preconditions.hpp core_precondition/is_aliasing forbids any nonempty intersection, even between inputs; libraries/eos-vm/include/eosio/vm/execution_interface.hpp validate_pointer checks span bounds."
+  }
+ },
+ "cases": [
+  {
+   "id": "eip152/zero-rounds",
+   "inputs": {
+    "rounds": {
+     "value": 0
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "f736430c9819f695c458357b7a519844d4076b018d0c91c30ec9e2a0c50ab05a2d7d195280adf1aee093c1d47397fa646bbd41fbabd9831f86de81ece6321fa4"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "08c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d282e6ad7f520e511f6c3e2b8c68059b9442be0454267ce079217e1319cde05b"
+    }
+   },
+   "source": "eip152"
+  },
+  {
+   "id": "eip152/one-round",
+   "inputs": {
+    "rounds": {
+     "value": 1
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "49c5c7f34d7682ade66b57adcb11d3e7e4a07bb2d39db3ffd988168fcbb62d045aae4c57ccc4320a0d081f766c2ac6dc21c29b033973fcb18e846d6c01285bde"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b63a380cb2897d521994a85234ee2c181b5f844d2c624c002677e9703449d2fba551b3a8333bcdf5f2f7e08993d53923de3d64fcc68c034e717b9293fed7a421"
+    }
+   },
+   "source": "eip152"
+  },
+  {
+   "id": "eip152/abc-final",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "457f5ac067e3b2f295d8684960ed0916b3ded0eb97a53b48b4ed449024005d2e82783ac6d55486d23dad2a21bacc336ae72c7557240e6da546dc79122bff66dc"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    }
+   },
+   "source": "eip152"
+  },
+  {
+   "id": "eip152/abc-non-final",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 0
+    },
+    "out": {
+     "data": {
+      "hex": "8a54962ce6f5a9d3ae51072770e3d88a7896bbbf8d8f3bd367bbdad3d92d78ad678bc18092a15d0d2c172dd9fc632ce4b1bd953b0d2c299959ef3dee9021b8ca"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "75ab69d3190a562c51aef8d88f1c2775876944407270c42c9844252c26d2875298743e7f6d5ea2f2d3e8d226039cd31b4e426ac4f2d3d666a610c2116fde4735"
+    }
+   },
+   "source": "eip152"
+  },
+  {
+   "id": "flag/two-not-final-large-out",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 2
+    },
+    "out": {
+     "data": {
+      "hex": "8a54962ce6f5a9d3ae51072770e3d88a7896bbbf8d8f3bd367bbdad3d92d78ad678bc18092a15d0d2c172dd9fc632ce4b1bd953b0d2c299959ef3dee9021b8caa5"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "75ab69d3190a562c51aef8d88f1c2775876944407270c42c9844252c26d2875298743e7f6d5ea2f2d3e8d226039cd31b4e426ac4f2d3d666a610c2116fde4735a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "counter/high-word",
+   "inputs": {
+    "rounds": {
+     "value": 0
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0102030405060780"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "f736430c9819f695c458357b7a519844d4076b018d0c91c30ec9e2a0c50ab05a2d7d195280adf1aee191c2d07691fde46bbd41fbabd9831f86de81ece6321fa4"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "08c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d282e6ad7f520e511e6e3d2f896e021b9442be0454267ce079217e1319cde05b"
+    }
+   },
+   "source": "counter"
+  },
+  {
+   "id": "size/state-63",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "repeat": {
+       "byte": "00",
+       "count": 63
+      }
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/message-129",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "repeat": {
+       "byte": "00",
+       "count": 129
+      }
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/t0-9",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "repeat": {
+       "byte": "00",
+       "count": 9
+      }
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/t1-7",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "repeat": {
+       "byte": "00",
+       "count": 7
+      }
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-63",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-empty",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": ""
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "ptr": 65408,
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65472,
+     "data": {
+      "hex": "457f5ac067e3b2f295d8684960ed0916b3ded0eb97a53b48b4ed449024005d2e82783ac6d55486d23dad2a21bacc336ae72c7557240e6da546dc79122bff66dc"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/offsets-alias",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "ptr": 64,
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "ptr": 64,
+     "len": 8
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/out-overlaps-state",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "ptr": 128,
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 191,
+     "len": 64
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/message-oob",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "ptr": 65409,
+     "len": 128
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/out-oob",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "data": {
+      "blob": "state"
+     }
+    },
+    "message": {
+     "data": {
+      "blob": "abc"
+     }
+    },
+    "t0_offset": {
+     "data": {
+      "hex": "0300000000000000"
+     }
+    },
+    "t1_offset": {
+     "data": {
+      "hex": "0000000000000000"
+     }
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65473,
+     "len": 64
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "rounds": {
+     "value": 12
+    },
+    "state": {
+     "ptr": 0,
+     "len": 0
+    },
+    "message": {
+     "ptr": 0,
+     "len": 0
+    },
+    "t0_offset": {
+     "ptr": 0,
+     "len": 0
+    },
+    "t1_offset": {
+     "ptr": 0,
+     "len": 0
+    },
+    "final": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}
