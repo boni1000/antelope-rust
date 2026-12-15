@@ -183,6 +183,10 @@ impl ProfileModule for DummyModule {
     fn custom_feature_policy(&self) -> CustomFeaturePolicy {
         CustomFeaturePolicy::InheritDeclared
     }
+
+    fn ship_tables(&self) -> antelope_node::ProfileShipTables {
+        antelope_node::ProfileShipTables::NONE
+    }
 }
 
 #[test]

@@ -6421,6 +6421,9 @@ impl NodeRuntime {
             .validate()
             .context("invalid chain specification")?;
         resolved_profile.verify_matches_spec(&config.spec)?;
+        // The SHiP table registry and served SHiP ABI are fixed here, at startup, for the
+        // resolved profile (validated fail closed by `ProfileRegistry::new`).
+        let ship_registry = resolved_profile.ship_registry();
         // The chain route registry must have been built for the resolved profile (fail closed
         // before touching disk or binding any listener).
         if let Some(routes) = &producer_cfg.http_route_registry {
@@ -7810,6 +7813,7 @@ impl NodeRuntime {
             ship_cfg.max_concurrent_reads = storage_cfg.ship_max_concurrent_reads;
             ship_cfg.read_batch_max_blocks = storage_cfg.ship_read_batch_max_blocks;
             ship_cfg.read_batch_max_bytes = storage_cfg.ship_read_batch_max_bytes;
+            ship_cfg.abi = ship_registry.abi_text();
             let handle = ShipServer::bind(ship_cfg, archive)
                 .await
                 .with_context(|| format!("failed binding SHiP server on {listen_addr}"))?;
@@ -11637,6 +11641,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         publish_committed_lib(&ctx, committed_lib);
         ctx.ctrl
             .set_emit_ship_deltas(ctx.ship_archive.is_some() && ctx.ship_chain_state_history);
+        ctx.ctrl
+            .set_ship_table_registry(Arc::clone(resolved_profile.ship_registry().tables()));
         // PRR-012: configure the subjective transaction limits (resolved and validated in
         // `start_with_producer_and_storage`). The read-only limit is computed once, as in Spring.
         let read_only_trx = crate::trx_time_limits::ResolvedReadOnlyTrx {

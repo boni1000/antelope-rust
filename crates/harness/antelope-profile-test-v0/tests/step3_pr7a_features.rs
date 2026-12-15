@@ -394,6 +394,10 @@ impl ProfileModule for CoreHijackModule {
     fn custom_feature_policy(&self) -> CustomFeaturePolicy {
         CustomFeaturePolicy::AllowOnly(Default::default())
     }
+
+    fn ship_tables(&self) -> antelope_node::ProfileShipTables {
+        antelope_node::ProfileShipTables::NONE
+    }
 }
 
 #[test]

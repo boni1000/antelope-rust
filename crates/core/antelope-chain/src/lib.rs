@@ -17,6 +17,7 @@ pub mod native;
 pub mod prerecover;
 pub mod query;
 pub mod ship;
+pub mod ship_registry;
 pub mod state_adapter;
 pub mod subjective_billing;
 pub mod trx;
@@ -91,9 +92,17 @@ pub use query::{
     get_table_rows_raw_budgeted, parse_index_position, symbol_code_to_u64,
 };
 pub use ship::{
-    BlockFinalityData, SHIP_TABLE_ORDER, ShipBlockDeltas, ShipFullStateSummary, ShipRowDelta,
+    BlockFinalityData, CoreShipTable, SHIP_TABLE_ORDER, SPRING_SHIP_CORE_TABLE_COUNT,
+    SPRING_SHIP_OMITTED_TABLES, ShipBlockDeltas, ShipFullStateSummary, ShipRowDelta,
     ShipTableDelta, ShipTraceExtras, UncommittedTableDiff, build_ship_block_deltas,
-    build_ship_block_deltas_ordered, encode_ship_row_bytes, write_ship_full_state_deltas,
+    build_ship_block_deltas_ordered, core_ship_table_for, encode_ship_row_bytes,
+    write_ship_full_state_deltas,
+};
+pub use ship_registry::{
+    MAX_MODULE_SHIP_TABLES, MAX_SHIP_ABI_FIELDS, MAX_SHIP_IDENTIFIER_LEN, MAX_SHIP_ROW_BYTES,
+    ModuleShipEncodeError, ModuleShipRowEncoder, ModuleShipTable, ProfileShipTables, ShipAbiField,
+    ShipAbiStruct, ShipRegistryError, ShipSlotDiff, ShipSlotEncoder, ShipTableRegistry,
+    validate_ship_identifier,
 };
 pub use state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, RATE_LIMITING_PRECISION, StatePermissionLookup,

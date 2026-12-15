@@ -89,9 +89,8 @@ use crate::query::{
     get_table_rows_raw as query_table_rows_raw,
     get_table_rows_raw_budgeted as query_table_rows_raw_budgeted,
 };
-use crate::ship::{
-    BlockFinalityData, ShipBlockDeltas, ShipTraceExtras, build_ship_block_deltas_ordered,
-};
+use crate::ship::{BlockFinalityData, ShipBlockDeltas, ShipTraceExtras};
+use crate::ship_registry::ShipTableRegistry;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
     add_transaction_resource_usage_with_limits, apply_protocol_feature_activations_checked,
@@ -2256,6 +2255,7 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     wasm_cache: PreparedCache,
     contracts_console: bool,
     emit_ship_deltas: bool,
+    ship_table_registry: Arc<ShipTableRegistry>,
     capture_tx_access_log: bool,
     defer_lib_commit: bool,
     validation_deadline_us: u64,
@@ -2470,6 +2470,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             wasm_cache,
             contracts_console: false,
             emit_ship_deltas: true,
+            ship_table_registry: ShipTableRegistry::spring_shared(),
             capture_tx_access_log: false,
             defer_lib_commit: false,
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
@@ -2635,11 +2636,23 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.read_only_max_transaction_time_us
     }
 
-    /// Configures whether per-block 19-table SHiP delta payloads are built during block apply
+    /// Configures whether per-block SHiP delta payloads are built during block apply
     /// and block production (default `true`; nodes without `--ship-listen` disable this to skip
     /// unnecessary SHiP delta serialization on heavy blocks).
     pub fn set_emit_ship_deltas(&mut self, enabled: bool) {
         self.emit_ship_deltas = enabled;
+    }
+
+    /// Installs the startup-validated [`ShipTableRegistry`] used to build per-block SHiP deltas
+    /// (defaults to [`ShipTableRegistry::spring_shared`]).
+    pub fn set_ship_table_registry(&mut self, registry: Arc<ShipTableRegistry>) {
+        self.ship_table_registry = registry;
+    }
+
+    /// Returns the active immutable startup [`ShipTableRegistry`].
+    #[must_use]
+    pub const fn ship_table_registry(&self) -> &Arc<ShipTableRegistry> {
+        &self.ship_table_registry
     }
 
     /// Enables or disables per-transaction read/write/scan access-log capture
@@ -4392,7 +4405,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         })?;
         let ship_deltas = if self.emit_ship_deltas {
             let diffs = blk.uncommitted_table_diffs_ordered()?;
-            build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?
+            self.ship_table_registry
+                .build_block_deltas(block_num, applied.block_id, &diffs, &[])?
         } else {
             ShipBlockDeltas {
                 block_num,
@@ -5438,7 +5452,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         })?;
         let ship_deltas = if self.emit_ship_deltas {
             let diffs = blk.uncommitted_table_diffs_ordered()?;
-            build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?
+            self.ship_table_registry
+                .build_block_deltas(block_num, applied.block_id, &diffs, &[])?
         } else {
             ShipBlockDeltas {
                 block_num,

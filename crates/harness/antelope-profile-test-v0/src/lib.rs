@@ -8,6 +8,7 @@
 
 pub mod features;
 pub mod host_registry;
+pub mod ship;
 pub mod slot_map;
 
 use antelope_chain::{CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistryBuilder};
@@ -143,6 +144,10 @@ impl ProfileModule for TestV0ProfileModule {
 
     fn custom_feature_policy(&self) -> CustomFeaturePolicy {
         crate::features::test_v0_custom_feature_policy()
+    }
+
+    fn ship_tables(&self) -> antelope_node::ProfileShipTables {
+        ship::TEST_V0_SHIP_TABLES
     }
 
     fn http_routes(&self) -> antelope_node::http_routes::ProfileHttpRoutes {

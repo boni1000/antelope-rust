@@ -18,7 +18,7 @@ use antelope_primitives::{
     ProducerAuthoritySchedule, TransactionHeader,
 };
 use antelope_state::{
-    ChainState, ChainbaseTable, FinalizedBackend, Key256, OrderedTableDiff, StateError,
+    ChainState, ChainbaseTable, FinalizedBackend, Key256, OrderedTableDiff, SlotMap, StateError,
     StorageSlot, decode_primary_row_key,
 };
 use serde::{Deserialize, Serialize};
@@ -28,33 +28,287 @@ use crate::controller::ChainError;
 use crate::state_adapter::ACCOUNT_FLAG_PRIVILEGED;
 use crate::trx::TransactionTrace;
 
-/// Exact 19 chainbase tables emitted by Spring's `state_history::pack_deltas()`
-/// in exact `create_deltas.cpp:160-185` order.
+/// Number of core SHiP tables Spring's `state_history::pack_deltas()` emits.
+pub const SPRING_SHIP_CORE_TABLE_COUNT: usize = 19;
+
+/// Core SHiP row encoder: `(primary key bytes, raw chainbase row bytes, block number)` to exact
+/// Spring `state_history/serialization.hpp` row bytes.
+type CoreShipRowEncoder = fn(&[u8], &[u8], u32) -> Result<Vec<u8>, ChainError>;
+
+/// One of Spring's 19 core SHiP tables: its chainbase table, its exact SHiP `table_delta` name,
+/// and its Spring `serialization.hpp` row encoder.
 ///
-/// The remaining 6 Spring chainbase tables (`AccountRamCorrection`,
-/// `DynamicGlobalProperty`, `BlockSummary`, `Transaction`, `DatabaseHeader`,
-/// `PermissionUsage`) are intentionally omitted by SHiP.
-pub const SHIP_TABLE_ORDER: [ChainbaseTable; 19] = [
-    ChainbaseTable::Account,
-    ChainbaseTable::AccountMetadata,
-    ChainbaseTable::Code,
-    ChainbaseTable::TableId,
-    ChainbaseTable::KeyValue,
-    ChainbaseTable::Index64,
-    ChainbaseTable::Index128,
-    ChainbaseTable::Index256,
-    ChainbaseTable::IndexDouble,
-    ChainbaseTable::IndexLongDouble,
-    ChainbaseTable::GlobalProperty,
-    ChainbaseTable::GeneratedTransaction,
-    ChainbaseTable::ProtocolState,
-    ChainbaseTable::Permission,
-    ChainbaseTable::PermissionLink,
-    ChainbaseTable::ResourceLimits,
-    ChainbaseTable::ResourceUsage,
-    ChainbaseTable::ResourceLimitsState,
-    ChainbaseTable::ResourceLimitsConfig,
+/// Entries exist only in core's built-in table list ([`crate::ShipTableRegistry::core_tables`]);
+/// profile modules can neither construct nor replace them.
+#[derive(Clone, Copy)]
+pub struct CoreShipTable {
+    table: ChainbaseTable,
+    name: &'static str,
+    encode: CoreShipRowEncoder,
+}
+
+impl CoreShipTable {
+    /// Chainbase table backing this SHiP table.
+    #[inline]
+    #[must_use]
+    pub const fn table(&self) -> ChainbaseTable {
+        self.table
+    }
+
+    /// Exact Spring SHiP `table_delta` name (`create_deltas.cpp:160-185`).
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Core storage slot backing this SHiP table.
+    #[inline]
+    #[must_use]
+    pub const fn slot(&self) -> StorageSlot {
+        StorageSlot::from_chainbase_table(self.table)
+    }
+
+    /// Encodes one raw chainbase row into exact Spring `serialization.hpp` row bytes.
+    #[inline]
+    pub fn encode_row(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        block_num: u32,
+    ) -> Result<Vec<u8>, ChainError> {
+        (self.encode)(key, value, block_num)
+    }
+}
+
+impl core::fmt::Debug for CoreShipTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CoreShipTable")
+            .field("table", &self.table)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+const fn core_ship_table(
+    table: ChainbaseTable,
+    name: &'static str,
+    encode: CoreShipRowEncoder,
+) -> CoreShipTable {
+    CoreShipTable {
+        table,
+        name,
+        encode,
+    }
+}
+
+/// Spring's 19 core SHiP tables in exact `create_deltas.cpp:160-185` order, each bound to its
+/// exact `serialization.hpp` row encoder. Sole source of [`SHIP_TABLE_ORDER`], of every core
+/// SHiP table name, and of every core SHiP row encoding.
+const SPRING_SHIP_CORE_TABLE_LIST: [CoreShipTable; SPRING_SHIP_CORE_TABLE_COUNT] = [
+    core_ship_table(ChainbaseTable::Account, "account", encode_account_row),
+    core_ship_table(
+        ChainbaseTable::AccountMetadata,
+        "account_metadata",
+        encode_account_metadata_row,
+    ),
+    core_ship_table(ChainbaseTable::Code, "code", encode_code_row),
+    core_ship_table(
+        ChainbaseTable::TableId,
+        "contract_table",
+        encode_table_id_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::KeyValue,
+        "contract_row",
+        encode_key_value_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::Index64,
+        "contract_index64",
+        encode_index64_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::Index128,
+        "contract_index128",
+        encode_index128_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::Index256,
+        "contract_index256",
+        encode_index256_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::IndexDouble,
+        "contract_index_double",
+        encode_index_double_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::IndexLongDouble,
+        "contract_index_long_double",
+        encode_index_long_double_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::GlobalProperty,
+        "global_property",
+        encode_global_property_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::GeneratedTransaction,
+        "generated_transaction",
+        encode_generated_transaction_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::ProtocolState,
+        "protocol_state",
+        encode_protocol_state_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::Permission,
+        "permission",
+        encode_permission_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::PermissionLink,
+        "permission_link",
+        encode_permission_link_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::ResourceLimits,
+        "resource_limits",
+        encode_resource_limits_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::ResourceUsage,
+        "resource_usage",
+        encode_resource_usage_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::ResourceLimitsState,
+        "resource_limits_state",
+        encode_resource_limits_state_row,
+    ),
+    core_ship_table(
+        ChainbaseTable::ResourceLimitsConfig,
+        "resource_limits_config",
+        encode_resource_limits_config_row,
+    ),
 ];
+
+/// Immutable core SHiP table list (addressable `'static` copy of the const list above).
+pub(crate) static SPRING_SHIP_CORE_TABLES: [CoreShipTable; SPRING_SHIP_CORE_TABLE_COUNT] =
+    SPRING_SHIP_CORE_TABLE_LIST;
+
+/// The 6 Spring chainbase tables that `state_history::pack_deltas()` explicitly omits
+/// (`AccountRamCorrection`, `DynamicGlobalProperty`, `BlockSummary`, `Transaction`,
+/// `DatabaseHeader`, `PermissionUsage`). Their rows are never SHiP-encoded.
+pub const SPRING_SHIP_OMITTED_TABLES: [ChainbaseTable; 6] = [
+    ChainbaseTable::AccountRamCorrection,
+    ChainbaseTable::DynamicGlobalProperty,
+    ChainbaseTable::BlockSummary,
+    ChainbaseTable::Transaction,
+    ChainbaseTable::DatabaseHeader,
+    ChainbaseTable::PermissionUsage,
+];
+
+/// Exact 19 chainbase tables emitted by Spring's `state_history::pack_deltas()`
+/// in exact `create_deltas.cpp:160-185` order, derived from core's SHiP table registry list.
+///
+/// The remaining 6 Spring chainbase tables ([`SPRING_SHIP_OMITTED_TABLES`]) are intentionally
+/// omitted by SHiP.
+pub const SHIP_TABLE_ORDER: [ChainbaseTable; SPRING_SHIP_CORE_TABLE_COUNT] = {
+    let mut out = [ChainbaseTable::Account; SPRING_SHIP_CORE_TABLE_COUNT];
+    let mut i = 0;
+    while i < SPRING_SHIP_CORE_TABLE_COUNT {
+        out[i] = SPRING_SHIP_CORE_TABLE_LIST[i].table;
+        i += 1;
+    }
+    out
+};
+
+/// Position of each chainbase table (indexed by discriminant) in the core SHiP table list, or
+/// `None` for Spring's explicitly omitted tables.
+const CORE_SHIP_TABLE_POSITION: [Option<u8>; ChainbaseTable::ALL.len()] = {
+    let mut out = [None; ChainbaseTable::ALL.len()];
+    let mut i = 0;
+    while i < SPRING_SHIP_CORE_TABLE_COUNT {
+        out[SPRING_SHIP_CORE_TABLE_LIST[i].table as usize] = Some(i as u8);
+        i += 1;
+    }
+    out
+};
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Compile-time proof that every chainbase table is exactly one of: a registered core SHiP table
+// (whose name matches `ChainbaseTable::ship_table_name`) or an explicitly omitted table. No
+// chainbase table can reach SHiP delta building without a registered disposition.
+const _: () = {
+    assert!(
+        SPRING_SHIP_CORE_TABLE_COUNT + SPRING_SHIP_OMITTED_TABLES.len()
+            == ChainbaseTable::ALL.len()
+    );
+    let mut i = 0;
+    while i < ChainbaseTable::ALL.len() {
+        let table = ChainbaseTable::ALL[i];
+        assert!(table as usize == i);
+        let mut omitted = false;
+        let mut j = 0;
+        while j < SPRING_SHIP_OMITTED_TABLES.len() {
+            if SPRING_SHIP_OMITTED_TABLES[j] as usize == i {
+                omitted = true;
+            }
+            j += 1;
+        }
+        match CORE_SHIP_TABLE_POSITION[i] {
+            Some(pos) => {
+                assert!(!omitted);
+                match table.ship_table_name() {
+                    Some(name) => assert!(const_str_eq(
+                        name,
+                        SPRING_SHIP_CORE_TABLE_LIST[pos as usize].name
+                    )),
+                    None => panic!("core SHiP table without a Spring SHiP name"),
+                }
+            }
+            None => {
+                assert!(omitted);
+                assert!(table.ship_table_name().is_none());
+            }
+        }
+        i += 1;
+    }
+};
+
+/// Position of `table` in the core SHiP table list (`None` for Spring's omitted tables).
+#[inline]
+pub(crate) const fn core_ship_table_position(table: ChainbaseTable) -> Option<usize> {
+    match CORE_SHIP_TABLE_POSITION[table as usize] {
+        Some(pos) => Some(pos as usize),
+        None => None,
+    }
+}
+
+/// Returns core's registered SHiP table entry for `table` (`None` for Spring's 6 explicitly
+/// omitted chainbase tables).
+#[inline]
+#[must_use]
+pub fn core_ship_table_for(table: ChainbaseTable) -> Option<&'static CoreShipTable> {
+    core_ship_table_position(table).map(|pos| &SPRING_SHIP_CORE_TABLES[pos])
+}
 
 /// Single row entry in a SHiP `table_delta_v0` (`eosio::state_history::row_pair`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,123 +561,221 @@ pub type UncommittedTableDiff = (ChainbaseTable, Vec<u8>, Option<Vec<u8>>, Optio
 ///   2. Removed (`present = false`, pre-delete bytes) in **reverse removal order (LIFO)** (`_removed_values.push_front`).
 ///   3. Created (`present = true`) in **ascending creation / object-ID order** (`by_id`).
 /// - Reverses each 16-byte half of `contract_index256` keys (`Key256::to_ship_bytes`).
+///
+/// Equivalent to [`crate::ShipTableRegistry::spring`]`().build_block_deltas(.., diffs, &[])`.
 pub fn build_ship_block_deltas_ordered(
     block_num: u32,
     block_id: Checksum256,
     diffs: &[OrderedTableDiff],
 ) -> Result<ShipBlockDeltas, ChainError> {
-    let mut by_table: BTreeMap<ChainbaseTable, Vec<&OrderedTableDiff>> = BTreeMap::new();
+    let mut tables = Vec::new();
+    build_core_ship_table_deltas(SlotMap::spring_ref(), block_num, diffs, &mut tables)?;
+    Ok(ShipBlockDeltas {
+        block_num,
+        block_id,
+        tables,
+    })
+}
+
+/// Appends the non-empty core SHiP table deltas (registered core tables, exact Spring order) for
+/// `diffs` onto `tables`, routing every core slot lookup strictly through [`SlotMap::resolve`].
+/// Spring's 6 explicitly omitted chainbase tables are never encoded.
+pub(crate) fn build_core_ship_table_deltas(
+    slot_map: &SlotMap,
+    block_num: u32,
+    diffs: &[OrderedTableDiff],
+    tables: &mut Vec<ShipTableDelta>,
+) -> Result<(), ChainError> {
+    let mut by_table: [Vec<&OrderedTableDiff>; SPRING_SHIP_CORE_TABLE_COUNT] = Default::default();
     for diff in diffs {
-        if diff.table.ship_table_name().is_none() {
-            continue;
+        // Single slot-resolution path: route through `SlotMap::resolve`.
+        let raw_slot = StorageSlot::from_chainbase_table(diff.table) as u8;
+        let core_slot =
+            slot_map
+                .resolve_core(raw_slot)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "SHiP delta build refused: unresolvable core slot {raw_slot}: {e}"
+                    ),
+                })?;
+        let table = core_slot
+            .as_chainbase_table()
+            .ok_or_else(|| ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "SHiP delta build refused: core slot {raw_slot} is not a chainbase table"
+                ),
+            })?;
+        // Every chainbase table is either a registered core SHiP table or one of Spring's
+        // explicitly omitted tables (proven at compile time above).
+        if let Some(pos) = core_ship_table_position(table) {
+            by_table[pos].push(diff);
         }
-        by_table.entry(diff.table).or_default().push(diff);
     }
 
-    let mut tables = Vec::new();
-    for table in SHIP_TABLE_ORDER {
-        let Some(entries) = by_table.get(&table) else {
+    for (entry, entries) in SPRING_SHIP_CORE_TABLES.iter().zip(by_table.iter()) {
+        if entries.is_empty() {
             continue;
-        };
-        let table_name = table
-            .ship_table_name()
-            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+        }
+        let table = entry.table;
+        let rows = build_ordered_ship_rows(
+            entries,
+            |key, value| entry.encode_row(key, value, block_num),
+            |old_val, new_val| include_delta_for_table(table, old_val, new_val, block_num),
+        )?;
+        if !rows.is_empty() {
+            tables.push(ShipTableDelta {
+                name: entry.name.to_owned(),
+                rows,
+            });
+        }
+    }
+    Ok(())
+}
 
-        let mut modified: Vec<(Reverse<u64>, &[u8], ShipRowDelta)> = Vec::new();
-        let mut removed: Vec<(Reverse<u64>, &[u8], ShipRowDelta)> = Vec::new();
-        let mut created: Vec<(u64, &[u8], ShipRowDelta)> = Vec::new();
+/// Chronologically sequenced row diff consumed by [`build_ordered_ship_rows`].
+pub(crate) trait ShipRowDiff {
+    /// Canonical primary/domain key bytes.
+    fn row_key(&self) -> &[u8];
+    /// Pre-block row bytes (`None` if created in this block).
+    fn pre_row(&self) -> Option<&[u8]>;
+    /// Post-block row bytes (`None` if deleted in this block).
+    fn post_row(&self) -> Option<&[u8]>;
+    /// Block-local sequence of the first modification.
+    fn first_modify_seq(&self) -> Option<u64>;
+    /// Block-local sequence of the removal.
+    fn remove_seq(&self) -> Option<u64>;
+    /// Block-local sequence of a creation following a same-block removal.
+    fn recreate_seq(&self) -> Option<u64>;
+}
 
-        for diff in entries {
-            match (diff.pre_value.as_deref(), diff.post_value.as_deref()) {
-                (Some(old_val), Some(new_val)) => {
-                    if let Some(rm_seq) = diff.remove_seq {
-                        // Spring `chainbase::undo_index` same-block remove+recreate (`PRR-060`):
-                        // old object (`id < old_next_id`) stays in `removed_values` (`present=false`)
-                        // and the recreated object gets a fresh id in `new_values` (`present=true`)!
-                        let old_data = encode_ship_row(table, &diff.key, old_val, block_num)?;
-                        removed.push((
-                            Reverse(rm_seq),
-                            diff.key.as_slice(),
-                            ShipRowDelta {
-                                present: false,
-                                data: old_data,
-                            },
-                        ));
-                        let new_data = encode_ship_row(table, &diff.key, new_val, block_num)?;
-                        created.push((
-                            diff.recreate_seq
-                                .or(diff.first_modify_seq)
-                                .unwrap_or(u64::MAX),
-                            diff.key.as_slice(),
-                            ShipRowDelta {
-                                present: true,
-                                data: new_data,
-                            },
-                        ));
-                    } else if include_delta_for_table(table, old_val, new_val, block_num)? {
-                        let data = encode_ship_row(table, &diff.key, new_val, block_num)?;
-                        modified.push((
-                            Reverse(diff.first_modify_seq.unwrap_or(0)),
-                            diff.key.as_slice(),
-                            ShipRowDelta {
-                                present: true,
-                                data,
-                            },
-                        ));
-                    }
-                }
-                (Some(old_val), None) => {
-                    let data = encode_ship_row(table, &diff.key, old_val, block_num)?;
+impl ShipRowDiff for OrderedTableDiff {
+    #[inline]
+    fn row_key(&self) -> &[u8] {
+        &self.key
+    }
+    #[inline]
+    fn pre_row(&self) -> Option<&[u8]> {
+        self.pre_value.as_deref()
+    }
+    #[inline]
+    fn post_row(&self) -> Option<&[u8]> {
+        self.post_value.as_deref()
+    }
+    #[inline]
+    fn first_modify_seq(&self) -> Option<u64> {
+        self.first_modify_seq
+    }
+    #[inline]
+    fn remove_seq(&self) -> Option<u64> {
+        self.remove_seq
+    }
+    #[inline]
+    fn recreate_seq(&self) -> Option<u64> {
+        self.recreate_seq
+    }
+}
+
+/// Builds one table's SHiP rows in exact Spring 3-phase order (modified LIFO, removed LIFO,
+/// created ascending) using `encode` for every emitted row and `include` as the
+/// `include_delta(old, curr)` filter for in-place updates. Any encoder error aborts the whole
+/// build: rows are never silently dropped.
+#[inline]
+pub(crate) fn build_ordered_ship_rows<'a, D, E, F>(
+    entries: &[&'a D],
+    mut encode: E,
+    mut include: F,
+) -> Result<Vec<ShipRowDelta>, ChainError>
+where
+    D: ShipRowDiff,
+    E: FnMut(&[u8], &[u8]) -> Result<Vec<u8>, ChainError>,
+    F: FnMut(&[u8], &[u8]) -> Result<bool, ChainError>,
+{
+    let mut modified: Vec<(Reverse<u64>, &'a [u8], ShipRowDelta)> = Vec::new();
+    let mut removed: Vec<(Reverse<u64>, &'a [u8], ShipRowDelta)> = Vec::new();
+    let mut created: Vec<(u64, &'a [u8], ShipRowDelta)> = Vec::new();
+
+    for &diff in entries {
+        let key = diff.row_key();
+        match (diff.pre_row(), diff.post_row()) {
+            (Some(old_val), Some(new_val)) => {
+                if let Some(rm_seq) = diff.remove_seq() {
+                    // Spring `chainbase::undo_index` same-block remove+recreate (`PRR-060`):
+                    // old object (`id < old_next_id`) stays in `removed_values` (`present=false`)
+                    // and the recreated object gets a fresh id in `new_values` (`present=true`)!
+                    let old_data = encode(key, old_val)?;
                     removed.push((
-                        Reverse(diff.remove_seq.unwrap_or(0)),
-                        diff.key.as_slice(),
+                        Reverse(rm_seq),
+                        key,
                         ShipRowDelta {
                             present: false,
-                            data,
+                            data: old_data,
                         },
                     ));
-                }
-                (None, Some(new_val)) => {
-                    let data = encode_ship_row(table, &diff.key, new_val, block_num)?;
+                    let new_data = encode(key, new_val)?;
                     created.push((
-                        diff.recreate_seq
-                            .or(diff.first_modify_seq)
+                        diff.recreate_seq()
+                            .or(diff.first_modify_seq())
                             .unwrap_or(u64::MAX),
-                        diff.key.as_slice(),
+                        key,
+                        ShipRowDelta {
+                            present: true,
+                            data: new_data,
+                        },
+                    ));
+                } else if include(old_val, new_val)? {
+                    let data = encode(key, new_val)?;
+                    modified.push((
+                        Reverse(diff.first_modify_seq().unwrap_or(0)),
+                        key,
                         ShipRowDelta {
                             present: true,
                             data,
                         },
                     ));
                 }
-                (None, None) => {}
             }
-        }
-
-        // Exact Spring LIFO modified, LIFO removed, ascending creation/ID created
-        // (`create_deltas.cpp:117-130`, `undo_index.hpp:560-563, 768, 852`).
-        modified.sort_by_key(|(seq, key, _)| (*seq, *key));
-        removed.sort_by_key(|(seq, key, _)| (*seq, *key));
-        created.sort_by_key(|(seq, key, _)| (*seq, *key));
-
-        let total = modified.len() + removed.len() + created.len();
-        if total > 0 {
-            let mut rows = Vec::with_capacity(total);
-            rows.extend(modified.into_iter().map(|(_, _, row)| row));
-            rows.extend(removed.into_iter().map(|(_, _, row)| row));
-            rows.extend(created.into_iter().map(|(_, _, row)| row));
-            tables.push(ShipTableDelta {
-                name: table_name.to_owned(),
-                rows,
-            });
+            (Some(old_val), None) => {
+                let data = encode(key, old_val)?;
+                removed.push((
+                    Reverse(diff.remove_seq().unwrap_or(0)),
+                    key,
+                    ShipRowDelta {
+                        present: false,
+                        data,
+                    },
+                ));
+            }
+            (None, Some(new_val)) => {
+                let data = encode(key, new_val)?;
+                created.push((
+                    diff.recreate_seq()
+                        .or(diff.first_modify_seq())
+                        .unwrap_or(u64::MAX),
+                    key,
+                    ShipRowDelta {
+                        present: true,
+                        data,
+                    },
+                ));
+            }
+            (None, None) => {}
         }
     }
 
-    Ok(ShipBlockDeltas {
-        block_num,
-        block_id,
-        tables,
-    })
+    // Exact Spring LIFO modified, LIFO removed, ascending creation/ID created
+    // (`create_deltas.cpp:117-130`, `undo_index.hpp:560-563, 768, 852`).
+    modified.sort_by_key(|(seq, key, _)| (*seq, *key));
+    removed.sort_by_key(|(seq, key, _)| (*seq, *key));
+    created.sort_by_key(|(seq, key, _)| (*seq, *key));
+
+    let total = modified.len() + removed.len() + created.len();
+    let mut rows = Vec::with_capacity(total);
+    rows.extend(modified.into_iter().map(|(_, _, row)| row));
+    rows.extend(removed.into_iter().map(|(_, _, row)| row));
+    rows.extend(created.into_iter().map(|(_, _, row)| row));
+    Ok(rows)
 }
 
 /// Builds a complete, Spring-exact 19-table [`ShipBlockDeltas`] from pre/post block state diffs.
@@ -442,20 +794,19 @@ pub fn build_ship_block_deltas(
 ) -> Result<ShipBlockDeltas, ChainError> {
     let mut by_table: BTreeMap<ChainbaseTable, Vec<&UncommittedTableDiff>> = BTreeMap::new();
     for diff in diffs {
-        if diff.0.ship_table_name().is_none() {
+        if core_ship_table_position(diff.0).is_none() {
             continue;
         }
         by_table.entry(diff.0).or_default().push(diff);
     }
 
     let mut tables = Vec::new();
-    for table in SHIP_TABLE_ORDER {
+    for entry in &SPRING_SHIP_CORE_TABLES {
+        let table = entry.table;
         let Some(entries) = by_table.get(&table) else {
             continue;
         };
-        let table_name = table
-            .ship_table_name()
-            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+        let table_name = entry.name;
 
         let mut modified: Vec<(&[u8], ShipRowDelta)> = Vec::new();
         let mut removed: Vec<(&[u8], ShipRowDelta)> = Vec::new();
@@ -465,7 +816,7 @@ pub fn build_ship_block_deltas(
             match (pre.as_deref(), post.as_deref()) {
                 (Some(old_val), Some(new_val)) => {
                     if include_delta_for_table(table, old_val, new_val, block_num)? {
-                        let data = encode_ship_row(table, key, new_val, block_num)?;
+                        let data = entry.encode_row(key, new_val, block_num)?;
                         modified.push((
                             key.as_slice(),
                             ShipRowDelta {
@@ -476,7 +827,7 @@ pub fn build_ship_block_deltas(
                     }
                 }
                 (Some(old_val), None) => {
-                    let data = encode_ship_row(table, key, old_val, block_num)?;
+                    let data = entry.encode_row(key, old_val, block_num)?;
                     removed.push((
                         key.as_slice(),
                         ShipRowDelta {
@@ -486,7 +837,7 @@ pub fn build_ship_block_deltas(
                     ));
                 }
                 (None, Some(new_val)) => {
-                    let data = encode_ship_row(table, key, new_val, block_num)?;
+                    let data = entry.encode_row(key, new_val, block_num)?;
                     created.push((
                         key.as_slice(),
                         ShipRowDelta {
@@ -534,7 +885,7 @@ fn ship_err(block_num: u32, table: ChainbaseTable, detail: impl core::fmt::Displ
 }
 
 /// Exact Spring `include_delta(old, curr)` filter (`create_deltas.cpp:7-58`).
-fn include_delta_for_table(
+pub(crate) fn include_delta_for_table(
     table: ChainbaseTable,
     old_val: &[u8],
     new_val: &[u8],
@@ -598,7 +949,14 @@ pub fn encode_ship_row_bytes(
     value: &[u8],
     block_num: u32,
 ) -> Result<Vec<u8>, ChainError> {
-    encode_ship_row(table, key, value, block_num)
+    match core_ship_table_for(table) {
+        Some(entry) => entry.encode_row(key, value, block_num),
+        None => Err(ship_err(
+            block_num,
+            table,
+            "attempted to SHiP-encode omitted chainbase table",
+        )),
+    }
 }
 
 /// Streams a complete full-state Spring SHiP `table_delta_v0` snapshot entry (`create_deltas.cpp`
@@ -628,7 +986,7 @@ pub fn write_ship_full_state_deltas<B: FinalizedBackend, W: Write>(
         });
     }
 
-    write_ship_state_deltas(state, block_num, out, progress)
+    write_ship_state_deltas(SlotMap::spring_ref(), state, block_num, out, progress)
 }
 
 /// Streams block #1's state, including seeded rows still in the genesis overlay.
@@ -636,10 +994,11 @@ pub fn write_ship_genesis_deltas<B: FinalizedBackend, W: Write>(
     state: &ChainState<B>,
     out: &mut W,
 ) -> Result<ShipFullStateSummary, ChainError> {
-    write_ship_state_deltas(state, 1, out, &mut |_, _| {})
+    write_ship_state_deltas(SlotMap::spring_ref(), state, 1, out, &mut |_, _| {})
 }
 
-fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
+pub(crate) fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
+    slot_map: &SlotMap,
     state: &ChainState<B>,
     block_num: u32,
     out: &mut W,
@@ -647,9 +1006,20 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
 ) -> Result<ShipFullStateSummary, ChainError> {
     let _read_scope = state.begin_read_scope()?;
 
-    let mut non_empty: Vec<(ChainbaseTable, &'static str, u32)> = Vec::new();
-    for table in SHIP_TABLE_ORDER {
-        let count = state.slot_entry_count(StorageSlot::from_chainbase_table(table))?;
+    let mut non_empty: Vec<(&'static CoreShipTable, StorageSlot, u32)> = Vec::new();
+    for entry in &SPRING_SHIP_CORE_TABLES {
+        let table = entry.table;
+        let raw_slot = entry.slot() as u8;
+        let core_slot =
+            slot_map
+                .resolve_core(raw_slot)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "SHiP full-state delta refused: unresolvable core slot {raw_slot}: {e}"
+                    ),
+                })?;
+        let count = state.slot_entry_count(core_slot)?;
         if count == 0 {
             continue;
         }
@@ -660,10 +1030,7 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
                 table
             ),
         })?;
-        let name = table
-            .ship_table_name()
-            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
-        non_empty.push((table, name, count_u32));
+        non_empty.push((entry, core_slot, count_u32));
     }
 
     struct CountingWriter<'a, W: Write> {
@@ -697,7 +1064,9 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
     const PROGRESS_STRIDE: u64 = 4_096;
     let mut summary_tables: Vec<(&'static str, u64)> = Vec::with_capacity(non_empty.len());
 
-    for (table, table_name, expected_count) in non_empty {
+    for (entry, core_slot, expected_count) in non_empty {
+        let table = entry.table;
+        let table_name = entry.name;
         let mut hdr = FcWriter::new();
         hdr.write_varuint32(0); // `table_delta = variant<table_delta_v0>`
         hdr.write_str(table_name)
@@ -707,49 +1076,48 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
 
         let mut emitted = 0u64;
         let mut stream_err: Option<ChainError> = None;
-        let visit_res =
-            state.for_each_merged_in_slot(StorageSlot::from_chainbase_table(table), |k, v| {
-                let row_bytes = match encode_ship_row_bytes(table, k, v, block_num) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        stream_err = Some(e);
-                        return Err(StateError::InvalidOperation(
-                            "ship row encode aborted".into(),
-                        ));
-                    }
-                };
-                let mut row_hdr = FcWriter::new();
-                let row_len = match u32::try_from(row_bytes.len()) {
-                    Ok(n) => n,
-                    Err(_) => {
-                        stream_err = Some(ship_err(
-                            block_num,
-                            table,
-                            CodecError::ArrayTooLarge {
-                                len: row_bytes.len(),
-                            },
-                        ));
-                        return Err(StateError::InvalidOperation(
-                            "ship row length overflow".into(),
-                        ));
-                    }
-                };
-                row_hdr.write_raw(&[1u8]); // `present = true`
-                row_hdr.write_varuint32(row_len);
-                if let Err(e) = writer.write_all_tracked(row_hdr.as_slice(), block_num) {
+        let visit_res = state.for_each_merged_in_slot(core_slot, |k, v| {
+            let row_bytes = match entry.encode_row(k, v, block_num) {
+                Ok(b) => b,
+                Err(e) => {
                     stream_err = Some(e);
-                    return Err(StateError::InvalidOperation("ship write aborted".into()));
+                    return Err(StateError::InvalidOperation(
+                        "ship row encode aborted".into(),
+                    ));
                 }
-                if let Err(e) = writer.write_all_tracked(&row_bytes, block_num) {
-                    stream_err = Some(e);
-                    return Err(StateError::InvalidOperation("ship write aborted".into()));
+            };
+            let mut row_hdr = FcWriter::new();
+            let row_len = match u32::try_from(row_bytes.len()) {
+                Ok(n) => n,
+                Err(_) => {
+                    stream_err = Some(ship_err(
+                        block_num,
+                        table,
+                        CodecError::ArrayTooLarge {
+                            len: row_bytes.len(),
+                        },
+                    ));
+                    return Err(StateError::InvalidOperation(
+                        "ship row length overflow".into(),
+                    ));
                 }
-                emitted = emitted.saturating_add(1);
-                if emitted.is_multiple_of(PROGRESS_STRIDE) {
-                    progress(table_name, emitted);
-                }
-                Ok(())
-            });
+            };
+            row_hdr.write_raw(&[1u8]); // `present = true`
+            row_hdr.write_varuint32(row_len);
+            if let Err(e) = writer.write_all_tracked(row_hdr.as_slice(), block_num) {
+                stream_err = Some(e);
+                return Err(StateError::InvalidOperation("ship write aborted".into()));
+            }
+            if let Err(e) = writer.write_all_tracked(&row_bytes, block_num) {
+                stream_err = Some(e);
+                return Err(StateError::InvalidOperation("ship write aborted".into()));
+            }
+            emitted = emitted.saturating_add(1);
+            if emitted.is_multiple_of(PROGRESS_STRIDE) {
+                progress(table_name, emitted);
+            }
+            Ok(())
+        });
 
         if let Some(err) = stream_err {
             return Err(err);
@@ -775,336 +1143,440 @@ fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(
     })
 }
 
-/// Encodes one row into exact Spring `libraries/state_history/include/eosio/state_history/serialization.hpp`
-/// wire format (`struct_version` + domain fields).
-fn encode_ship_row(
+// ---------------------------------------------------------------------------------------------
+// Core SHiP row encoders (one per registered core SHiP table), exact Spring
+// `libraries/state_history/include/eosio/state_history/serialization.hpp` wire format
+// (`struct_version` + domain fields). Bound to their tables only through
+// `SPRING_SHIP_CORE_TABLE_LIST`.
+// ---------------------------------------------------------------------------------------------
+
+fn encode_account_row(_key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::Account, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let name = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let creation_date = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let abi = r.read_bytes().map_err(enc_err)?;
+    w.write_varuint32(0);
+    name.fc_encode(&mut w).map_err(enc_err)?;
+    creation_date.fc_encode(&mut w).map_err(enc_err)?;
+    w.write_bytes(abi).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_account_metadata_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::AccountMetadata, e);
+    let mut w = FcWriter::new();
+    let row = decode_account_metadata(raw_val, block_num)?;
+    w.write_varuint32(0);
+    row.name.fc_encode(&mut w).map_err(enc_err)?;
+    row.is_privileged().fc_encode(&mut w).map_err(enc_err)?;
+    row.last_code_update.fc_encode(&mut w).map_err(enc_err)?;
+    let has_code = row.code_hash != [0u8; 32];
+    has_code.fc_encode(&mut w).map_err(enc_err)?;
+    if has_code {
+        row.vm_type.fc_encode(&mut w).map_err(enc_err)?;
+        row.vm_version.fc_encode(&mut w).map_err(enc_err)?;
+        w.write_raw(&row.code_hash);
+    }
+    Ok(w.into_bytes())
+}
+
+fn encode_code_row(_key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::Code, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let code_hash = r.read_exact_array::<32>().map_err(enc_err)?;
+    let code = r.read_bytes().map_err(enc_err)?;
+    let _code_ref_count = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let _first_block_used = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let vm_type = u8::fc_decode(&mut r).map_err(enc_err)?;
+    let vm_version = u8::fc_decode(&mut r).map_err(enc_err)?;
+    w.write_varuint32(0);
+    vm_type.fc_encode(&mut w).map_err(enc_err)?;
+    vm_version.fc_encode(&mut w).map_err(enc_err)?;
+    w.write_raw(&code_hash);
+    w.write_bytes(code).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_table_id_row(_key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::TableId, e);
+    let mut w = FcWriter::new();
+    let row = decode_table_id(raw_val, block_num)?;
+    w.write_varuint32(0);
+    row.code.fc_encode(&mut w).map_err(enc_err)?;
+    row.scope.fc_encode(&mut w).map_err(enc_err)?;
+    row.table.fc_encode(&mut w).map_err(enc_err)?;
+    row.payer.fc_encode(&mut w).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_key_value_row(key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    let table = ChainbaseTable::KeyValue;
+    let enc_err = |e: CodecError| ship_err(block_num, table, e);
+    let mut w = FcWriter::new();
+    let (code, scope, tbl, pk) = decode_primary_row_key(key)
+        .ok_or_else(|| ship_err(block_num, table, "corrupt key_value key length"))?;
+    if raw_val.len() < 8 {
+        return Err(ship_err(block_num, table, "corrupt key_value value (< 8B)"));
+    }
+    let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
+    let val = &raw_val[8..];
+    w.write_varuint32(0);
+    code.fc_encode(&mut w).map_err(enc_err)?;
+    scope.fc_encode(&mut w).map_err(enc_err)?;
+    tbl.fc_encode(&mut w).map_err(enc_err)?;
+    pk.fc_encode(&mut w).map_err(enc_err)?;
+    payer.fc_encode(&mut w).map_err(enc_err)?;
+    w.write_bytes(val).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+/// Shared encoder for fixed-width secondary index rows (`payer: u64` + `secondary` bytes).
+fn encode_fixed_secondary_row(
     table: ChainbaseTable,
     key: &[u8],
     raw_val: &[u8],
     block_num: u32,
+    expected_len: usize,
 ) -> Result<Vec<u8>, ChainError> {
-    let mut w = FcWriter::new();
     let enc_err = |e: CodecError| ship_err(block_num, table, e);
+    let mut w = FcWriter::new();
+    let (code, scope, tbl, pk) = decode_primary_row_key(key)
+        .ok_or_else(|| ship_err(block_num, table, "corrupt secondary key length"))?;
+    if raw_val.len() != expected_len {
+        return Err(ship_err(
+            block_num,
+            table,
+            format!(
+                "expected {expected_len}B secondary row, got {}",
+                raw_val.len()
+            ),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
+    w.write_varuint32(0);
+    code.fc_encode(&mut w).map_err(enc_err)?;
+    scope.fc_encode(&mut w).map_err(enc_err)?;
+    tbl.fc_encode(&mut w).map_err(enc_err)?;
+    pk.fc_encode(&mut w).map_err(enc_err)?;
+    payer.fc_encode(&mut w).map_err(enc_err)?;
+    w.write_raw(&raw_val[8..expected_len]);
+    Ok(w.into_bytes())
+}
 
-    match table {
-        ChainbaseTable::Account => {
-            let mut r = FcReader::new(raw_val);
-            let name = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let creation_date = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let abi = r.read_bytes().map_err(enc_err)?;
-            w.write_varuint32(0);
-            name.fc_encode(&mut w).map_err(enc_err)?;
-            creation_date.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_bytes(abi).map_err(enc_err)?;
-        }
-        ChainbaseTable::AccountMetadata => {
-            let row = decode_account_metadata(raw_val, block_num)?;
-            w.write_varuint32(0);
-            row.name.fc_encode(&mut w).map_err(enc_err)?;
-            row.is_privileged().fc_encode(&mut w).map_err(enc_err)?;
-            row.last_code_update.fc_encode(&mut w).map_err(enc_err)?;
-            let has_code = row.code_hash != [0u8; 32];
-            has_code.fc_encode(&mut w).map_err(enc_err)?;
-            if has_code {
-                row.vm_type.fc_encode(&mut w).map_err(enc_err)?;
-                row.vm_version.fc_encode(&mut w).map_err(enc_err)?;
-                w.write_raw(&row.code_hash);
-            }
-        }
-        ChainbaseTable::Code => {
-            let mut r = FcReader::new(raw_val);
-            let code_hash = r.read_exact_array::<32>().map_err(enc_err)?;
-            let code = r.read_bytes().map_err(enc_err)?;
-            let _code_ref_count = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let _first_block_used = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let vm_type = u8::fc_decode(&mut r).map_err(enc_err)?;
-            let vm_version = u8::fc_decode(&mut r).map_err(enc_err)?;
-            w.write_varuint32(0);
-            vm_type.fc_encode(&mut w).map_err(enc_err)?;
-            vm_version.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_raw(&code_hash);
-            w.write_bytes(code).map_err(enc_err)?;
-        }
-        ChainbaseTable::TableId => {
-            let row = decode_table_id(raw_val, block_num)?;
-            w.write_varuint32(0);
-            row.code.fc_encode(&mut w).map_err(enc_err)?;
-            row.scope.fc_encode(&mut w).map_err(enc_err)?;
-            row.table.fc_encode(&mut w).map_err(enc_err)?;
-            row.payer.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        ChainbaseTable::KeyValue => {
-            let (code, scope, tbl, pk) = decode_primary_row_key(key)
-                .ok_or_else(|| ship_err(block_num, table, "corrupt key_value key length"))?;
-            if raw_val.len() < 8 {
-                return Err(ship_err(block_num, table, "corrupt key_value value (< 8B)"));
-            }
-            let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
-            let val = &raw_val[8..];
-            w.write_varuint32(0);
-            code.fc_encode(&mut w).map_err(enc_err)?;
-            scope.fc_encode(&mut w).map_err(enc_err)?;
-            tbl.fc_encode(&mut w).map_err(enc_err)?;
-            pk.fc_encode(&mut w).map_err(enc_err)?;
-            payer.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_bytes(val).map_err(enc_err)?;
-        }
-        ChainbaseTable::Index64 | ChainbaseTable::IndexDouble => {
-            let (code, scope, tbl, pk) = decode_primary_row_key(key)
-                .ok_or_else(|| ship_err(block_num, table, "corrupt secondary key length"))?;
-            if raw_val.len() != 16 {
-                return Err(ship_err(
-                    block_num,
-                    table,
-                    format!("expected 16B secondary row, got {}", raw_val.len()),
-                ));
-            }
-            let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
-            w.write_varuint32(0);
-            code.fc_encode(&mut w).map_err(enc_err)?;
-            scope.fc_encode(&mut w).map_err(enc_err)?;
-            tbl.fc_encode(&mut w).map_err(enc_err)?;
-            pk.fc_encode(&mut w).map_err(enc_err)?;
-            payer.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_raw(&raw_val[8..16]);
-        }
-        ChainbaseTable::Index128 | ChainbaseTable::IndexLongDouble => {
-            let (code, scope, tbl, pk) = decode_primary_row_key(key)
-                .ok_or_else(|| ship_err(block_num, table, "corrupt secondary key length"))?;
-            if raw_val.len() != 24 {
-                return Err(ship_err(
-                    block_num,
-                    table,
-                    format!("expected 24B secondary row, got {}", raw_val.len()),
-                ));
-            }
-            let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
-            w.write_varuint32(0);
-            code.fc_encode(&mut w).map_err(enc_err)?;
-            scope.fc_encode(&mut w).map_err(enc_err)?;
-            tbl.fc_encode(&mut w).map_err(enc_err)?;
-            pk.fc_encode(&mut w).map_err(enc_err)?;
-            payer.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_raw(&raw_val[8..24]);
-        }
-        ChainbaseTable::Index256 => {
-            let (code, scope, tbl, pk) = decode_primary_row_key(key)
-                .ok_or_else(|| ship_err(block_num, table, "corrupt index256 key length"))?;
-            if raw_val.len() != 40 {
-                return Err(ship_err(
-                    block_num,
-                    table,
-                    format!("expected 40B index256 row, got {}", raw_val.len()),
-                ));
-            }
-            let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
-            let le_sec: [u8; 32] = raw_val[8..40].try_into().expect("32 bytes");
-            // Exact Spring `serialization.hpp:263-271`: reverse each 16-byte half independently!
-            let ship_sec = Key256::from_le_bytes(le_sec).to_ship_bytes();
-            w.write_varuint32(0);
-            code.fc_encode(&mut w).map_err(enc_err)?;
-            scope.fc_encode(&mut w).map_err(enc_err)?;
-            tbl.fc_encode(&mut w).map_err(enc_err)?;
-            pk.fc_encode(&mut w).map_err(enc_err)?;
-            payer.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_raw(&ship_sec);
-        }
-        ChainbaseTable::GlobalProperty => {
-            let mut r = FcReader::new(raw_val);
-            let proposed_bn = Option::<u32>::fc_decode(&mut r).map_err(enc_err)?;
-            let proposed_sched = ProducerAuthoritySchedule::fc_decode(&mut r).map_err(enc_err)?;
-            // `chain_config` (18 fields, exact `GlobalPropertyRow` order)
-            let max_block_net_usage = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let target_block_net_usage_pct = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_transaction_net_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let base_per_transaction_net_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let net_usage_leeway = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let context_free_discount_net_usage_num = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let context_free_discount_net_usage_den = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_block_cpu_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let target_block_cpu_usage_pct = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let min_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_transaction_lifetime = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let deferred_trx_expiration_window = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_transaction_delay = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_inline_action_size = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let max_inline_action_depth = u16::fc_decode(&mut r).map_err(enc_err)?;
-            let max_authority_depth = u16::fc_decode(&mut r).map_err(enc_err)?;
-            let max_action_return_value_size = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let chain_id = r.read_exact_array::<32>().map_err(enc_err)?;
-            // `wasm_config` (11 u32 fields)
-            let mut wasm_cfg = [0u32; 11];
-            for field in &mut wasm_cfg {
-                *field = u32::fc_decode(&mut r).map_err(enc_err)?;
-            }
+fn encode_index64_row(key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    encode_fixed_secondary_row(ChainbaseTable::Index64, key, raw_val, block_num, 16)
+}
 
-            // `serialization.hpp:374-382`: `global_property_v1`
-            w.write_varuint32(1);
-            proposed_bn.fc_encode(&mut w).map_err(enc_err)?;
-            proposed_sched.fc_encode(&mut w).map_err(enc_err)?;
-            // `chain_config_v1` (`serialization.hpp:333-354`)
-            w.write_varuint32(1);
-            max_block_net_usage.fc_encode(&mut w).map_err(enc_err)?;
-            target_block_net_usage_pct
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            max_transaction_net_usage
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            base_per_transaction_net_usage
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            net_usage_leeway.fc_encode(&mut w).map_err(enc_err)?;
-            context_free_discount_net_usage_num
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            context_free_discount_net_usage_den
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            max_block_cpu_usage.fc_encode(&mut w).map_err(enc_err)?;
-            target_block_cpu_usage_pct
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            max_transaction_cpu_usage
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            min_transaction_cpu_usage
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            max_transaction_lifetime
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            deferred_trx_expiration_window
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            max_transaction_delay.fc_encode(&mut w).map_err(enc_err)?;
-            max_inline_action_size.fc_encode(&mut w).map_err(enc_err)?;
-            max_inline_action_depth.fc_encode(&mut w).map_err(enc_err)?;
-            max_authority_depth.fc_encode(&mut w).map_err(enc_err)?;
-            max_action_return_value_size
-                .fc_encode(&mut w)
-                .map_err(enc_err)?;
-            w.write_raw(&chain_id);
-            // `wasm_config_v0` (`serialization.hpp:357-371`)
-            w.write_varuint32(0);
-            for field in wasm_cfg {
-                field.fc_encode(&mut w).map_err(enc_err)?;
-            }
-        }
-        ChainbaseTable::GeneratedTransaction => {
-            let mut r = FcReader::new(raw_val);
-            let trx_id = r.read_exact_array::<32>().map_err(enc_err)?;
-            let sender = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let sender_id = u128::fc_decode(&mut r).map_err(enc_err)?;
-            let payer = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let _delay_until = i64::fc_decode(&mut r).map_err(enc_err)?;
-            let _expiration = i64::fc_decode(&mut r).map_err(enc_err)?;
-            let _published = i64::fc_decode(&mut r).map_err(enc_err)?;
-            let packed_trx = r.read_bytes().map_err(enc_err)?;
+fn encode_index_double_row(
+    key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    encode_fixed_secondary_row(ChainbaseTable::IndexDouble, key, raw_val, block_num, 16)
+}
 
-            // `serialization.hpp:385-393`
-            w.write_varuint32(0);
-            sender.fc_encode(&mut w).map_err(enc_err)?;
-            sender_id.fc_encode(&mut w).map_err(enc_err)?;
-            payer.fc_encode(&mut w).map_err(enc_err)?;
-            w.write_raw(&trx_id);
-            w.write_bytes(packed_trx).map_err(enc_err)?;
-        }
-        ChainbaseTable::ProtocolState => {
-            let feats = decode_protocol_state_features(raw_val, block_num)?;
-            w.write_varuint32(0);
-            let len = u32::try_from(feats.len())
-                .map_err(|_| CodecError::ArrayTooLarge { len: feats.len() })
-                .map_err(enc_err)?;
-            w.write_varuint32(len);
-            for (digest, bn) in feats {
-                w.write_varuint32(0);
-                w.write_raw(&digest);
-                bn.fc_encode(&mut w).map_err(enc_err)?;
-            }
-        }
-        ChainbaseTable::Permission => {
-            let mut r = FcReader::new(raw_val);
-            let parent = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let owner = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let name = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let last_updated = i64::fc_decode(&mut r).map_err(enc_err)?;
-            let _last_used = i64::fc_decode(&mut r).map_err(enc_err)?;
-            let auth = Authority::fc_decode(&mut r).map_err(enc_err)?;
+fn encode_index128_row(key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    encode_fixed_secondary_row(ChainbaseTable::Index128, key, raw_val, block_num, 24)
+}
 
-            // `serialization.hpp:448-470`
-            w.write_varuint32(0);
-            owner.fc_encode(&mut w).map_err(enc_err)?;
-            name.fc_encode(&mut w).map_err(enc_err)?;
-            parent.fc_encode(&mut w).map_err(enc_err)?;
-            last_updated.fc_encode(&mut w).map_err(enc_err)?;
-            auth.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        ChainbaseTable::PermissionLink => {
-            let mut r = FcReader::new(raw_val);
-            let account = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let code = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let message_type = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let required_permission = u64::fc_decode(&mut r).map_err(enc_err)?;
-            w.write_varuint32(0);
-            account.fc_encode(&mut w).map_err(enc_err)?;
-            code.fc_encode(&mut w).map_err(enc_err)?;
-            message_type.fc_encode(&mut w).map_err(enc_err)?;
-            required_permission.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        ChainbaseTable::ResourceLimits => {
-            let row = decode_resource_limits(raw_val, block_num)?;
-            w.write_varuint32(0);
-            row.owner.fc_encode(&mut w).map_err(enc_err)?;
-            row.net_weight.fc_encode(&mut w).map_err(enc_err)?;
-            row.cpu_weight.fc_encode(&mut w).map_err(enc_err)?;
-            row.ram_bytes.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        ChainbaseTable::ResourceUsage => {
-            let mut r = FcReader::new(raw_val);
-            let owner = u64::fc_decode(&mut r).map_err(enc_err)?;
-            let net = RawUsageAcc::decode(&mut r).map_err(enc_err)?;
-            let cpu = RawUsageAcc::decode(&mut r).map_err(enc_err)?;
-            let ram_usage = u64::fc_decode(&mut r).map_err(enc_err)?;
-            w.write_varuint32(0);
-            owner.fc_encode(&mut w).map_err(enc_err)?;
-            net.encode_ship(&mut w).map_err(enc_err)?;
-            cpu.encode_ship(&mut w).map_err(enc_err)?;
-            ram_usage.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        ChainbaseTable::ResourceLimitsState => {
-            let row = decode_resource_limits_state(raw_val, block_num)?;
-            w.write_varuint32(0);
-            row.avg_net.encode_ship(&mut w).map_err(enc_err)?;
-            row.avg_cpu.encode_ship(&mut w).map_err(enc_err)?;
-            row.total_net_weight.fc_encode(&mut w).map_err(enc_err)?;
-            row.total_cpu_weight.fc_encode(&mut w).map_err(enc_err)?;
-            row.total_ram_bytes.fc_encode(&mut w).map_err(enc_err)?;
-            row.virtual_net_limit.fc_encode(&mut w).map_err(enc_err)?;
-            row.virtual_cpu_limit.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        ChainbaseTable::ResourceLimitsConfig => {
-            let mut r = FcReader::new(raw_val);
-            let cpu = RawElasticParams::decode(&mut r).map_err(enc_err)?;
-            let net = RawElasticParams::decode(&mut r).map_err(enc_err)?;
-            let acct_cpu_win = u32::fc_decode(&mut r).map_err(enc_err)?;
-            let acct_net_win = u32::fc_decode(&mut r).map_err(enc_err)?;
-            w.write_varuint32(0);
-            cpu.encode_ship(&mut w).map_err(enc_err)?;
-            net.encode_ship(&mut w).map_err(enc_err)?;
-            acct_cpu_win.fc_encode(&mut w).map_err(enc_err)?;
-            acct_net_win.fc_encode(&mut w).map_err(enc_err)?;
-        }
-        _ => {
-            return Err(ship_err(
-                block_num,
-                table,
-                "attempted to SHiP-encode omitted chainbase table",
-            ));
-        }
+fn encode_index_long_double_row(
+    key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    encode_fixed_secondary_row(ChainbaseTable::IndexLongDouble, key, raw_val, block_num, 24)
+}
+
+fn encode_index256_row(key: &[u8], raw_val: &[u8], block_num: u32) -> Result<Vec<u8>, ChainError> {
+    let table = ChainbaseTable::Index256;
+    let enc_err = |e: CodecError| ship_err(block_num, table, e);
+    let mut w = FcWriter::new();
+    let (code, scope, tbl, pk) = decode_primary_row_key(key)
+        .ok_or_else(|| ship_err(block_num, table, "corrupt index256 key length"))?;
+    if raw_val.len() != 40 {
+        return Err(ship_err(
+            block_num,
+            table,
+            format!("expected 40B index256 row, got {}", raw_val.len()),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw_val[0..8].try_into().expect("8 bytes"));
+    let le_sec: [u8; 32] = raw_val[8..40].try_into().expect("32 bytes");
+    // Exact Spring `serialization.hpp:263-271`: reverse each 16-byte half independently!
+    let ship_sec = Key256::from_le_bytes(le_sec).to_ship_bytes();
+    w.write_varuint32(0);
+    code.fc_encode(&mut w).map_err(enc_err)?;
+    scope.fc_encode(&mut w).map_err(enc_err)?;
+    tbl.fc_encode(&mut w).map_err(enc_err)?;
+    pk.fc_encode(&mut w).map_err(enc_err)?;
+    payer.fc_encode(&mut w).map_err(enc_err)?;
+    w.write_raw(&ship_sec);
+    Ok(w.into_bytes())
+}
+
+fn encode_global_property_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::GlobalProperty, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let proposed_bn = Option::<u32>::fc_decode(&mut r).map_err(enc_err)?;
+    let proposed_sched = ProducerAuthoritySchedule::fc_decode(&mut r).map_err(enc_err)?;
+    // `chain_config` (18 fields, exact `GlobalPropertyRow` order)
+    let max_block_net_usage = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let target_block_net_usage_pct = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_transaction_net_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let base_per_transaction_net_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let net_usage_leeway = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let context_free_discount_net_usage_num = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let context_free_discount_net_usage_den = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_block_cpu_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let target_block_cpu_usage_pct = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let min_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_transaction_lifetime = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let deferred_trx_expiration_window = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_transaction_delay = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_inline_action_size = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let max_inline_action_depth = u16::fc_decode(&mut r).map_err(enc_err)?;
+    let max_authority_depth = u16::fc_decode(&mut r).map_err(enc_err)?;
+    let max_action_return_value_size = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let chain_id = r.read_exact_array::<32>().map_err(enc_err)?;
+    // `wasm_config` (11 u32 fields)
+    let mut wasm_cfg = [0u32; 11];
+    for field in &mut wasm_cfg {
+        *field = u32::fc_decode(&mut r).map_err(enc_err)?;
     }
 
+    // `serialization.hpp:374-382`: `global_property_v1`
+    w.write_varuint32(1);
+    proposed_bn.fc_encode(&mut w).map_err(enc_err)?;
+    proposed_sched.fc_encode(&mut w).map_err(enc_err)?;
+    // `chain_config_v1` (`serialization.hpp:333-354`)
+    w.write_varuint32(1);
+    max_block_net_usage.fc_encode(&mut w).map_err(enc_err)?;
+    target_block_net_usage_pct
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    max_transaction_net_usage
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    base_per_transaction_net_usage
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    net_usage_leeway.fc_encode(&mut w).map_err(enc_err)?;
+    context_free_discount_net_usage_num
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    context_free_discount_net_usage_den
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    max_block_cpu_usage.fc_encode(&mut w).map_err(enc_err)?;
+    target_block_cpu_usage_pct
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    max_transaction_cpu_usage
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    min_transaction_cpu_usage
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    max_transaction_lifetime
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    deferred_trx_expiration_window
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    max_transaction_delay.fc_encode(&mut w).map_err(enc_err)?;
+    max_inline_action_size.fc_encode(&mut w).map_err(enc_err)?;
+    max_inline_action_depth.fc_encode(&mut w).map_err(enc_err)?;
+    max_authority_depth.fc_encode(&mut w).map_err(enc_err)?;
+    max_action_return_value_size
+        .fc_encode(&mut w)
+        .map_err(enc_err)?;
+    w.write_raw(&chain_id);
+    // `wasm_config_v0` (`serialization.hpp:357-371`)
+    w.write_varuint32(0);
+    for field in wasm_cfg {
+        field.fc_encode(&mut w).map_err(enc_err)?;
+    }
+    Ok(w.into_bytes())
+}
+
+fn encode_generated_transaction_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::GeneratedTransaction, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let trx_id = r.read_exact_array::<32>().map_err(enc_err)?;
+    let sender = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let sender_id = u128::fc_decode(&mut r).map_err(enc_err)?;
+    let payer = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let _delay_until = i64::fc_decode(&mut r).map_err(enc_err)?;
+    let _expiration = i64::fc_decode(&mut r).map_err(enc_err)?;
+    let _published = i64::fc_decode(&mut r).map_err(enc_err)?;
+    let packed_trx = r.read_bytes().map_err(enc_err)?;
+
+    // `serialization.hpp:385-393`
+    w.write_varuint32(0);
+    sender.fc_encode(&mut w).map_err(enc_err)?;
+    sender_id.fc_encode(&mut w).map_err(enc_err)?;
+    payer.fc_encode(&mut w).map_err(enc_err)?;
+    w.write_raw(&trx_id);
+    w.write_bytes(packed_trx).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_protocol_state_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::ProtocolState, e);
+    let mut w = FcWriter::new();
+    let feats = decode_protocol_state_features(raw_val, block_num)?;
+    w.write_varuint32(0);
+    let len = u32::try_from(feats.len())
+        .map_err(|_| CodecError::ArrayTooLarge { len: feats.len() })
+        .map_err(enc_err)?;
+    w.write_varuint32(len);
+    for (digest, bn) in feats {
+        w.write_varuint32(0);
+        w.write_raw(&digest);
+        bn.fc_encode(&mut w).map_err(enc_err)?;
+    }
+    Ok(w.into_bytes())
+}
+
+fn encode_permission_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::Permission, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let parent = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let owner = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let name = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let last_updated = i64::fc_decode(&mut r).map_err(enc_err)?;
+    let _last_used = i64::fc_decode(&mut r).map_err(enc_err)?;
+    let auth = Authority::fc_decode(&mut r).map_err(enc_err)?;
+
+    // `serialization.hpp:448-470`
+    w.write_varuint32(0);
+    owner.fc_encode(&mut w).map_err(enc_err)?;
+    name.fc_encode(&mut w).map_err(enc_err)?;
+    parent.fc_encode(&mut w).map_err(enc_err)?;
+    last_updated.fc_encode(&mut w).map_err(enc_err)?;
+    auth.fc_encode(&mut w).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_permission_link_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::PermissionLink, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let account = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let code = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let message_type = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let required_permission = u64::fc_decode(&mut r).map_err(enc_err)?;
+    w.write_varuint32(0);
+    account.fc_encode(&mut w).map_err(enc_err)?;
+    code.fc_encode(&mut w).map_err(enc_err)?;
+    message_type.fc_encode(&mut w).map_err(enc_err)?;
+    required_permission.fc_encode(&mut w).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_resource_limits_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::ResourceLimits, e);
+    let mut w = FcWriter::new();
+    let row = decode_resource_limits(raw_val, block_num)?;
+    w.write_varuint32(0);
+    row.owner.fc_encode(&mut w).map_err(enc_err)?;
+    row.net_weight.fc_encode(&mut w).map_err(enc_err)?;
+    row.cpu_weight.fc_encode(&mut w).map_err(enc_err)?;
+    row.ram_bytes.fc_encode(&mut w).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_resource_usage_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::ResourceUsage, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let owner = u64::fc_decode(&mut r).map_err(enc_err)?;
+    let net = RawUsageAcc::decode(&mut r).map_err(enc_err)?;
+    let cpu = RawUsageAcc::decode(&mut r).map_err(enc_err)?;
+    let ram_usage = u64::fc_decode(&mut r).map_err(enc_err)?;
+    w.write_varuint32(0);
+    owner.fc_encode(&mut w).map_err(enc_err)?;
+    net.encode_ship(&mut w).map_err(enc_err)?;
+    cpu.encode_ship(&mut w).map_err(enc_err)?;
+    ram_usage.fc_encode(&mut w).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_resource_limits_state_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::ResourceLimitsState, e);
+    let mut w = FcWriter::new();
+    let row = decode_resource_limits_state(raw_val, block_num)?;
+    w.write_varuint32(0);
+    row.avg_net.encode_ship(&mut w).map_err(enc_err)?;
+    row.avg_cpu.encode_ship(&mut w).map_err(enc_err)?;
+    row.total_net_weight.fc_encode(&mut w).map_err(enc_err)?;
+    row.total_cpu_weight.fc_encode(&mut w).map_err(enc_err)?;
+    row.total_ram_bytes.fc_encode(&mut w).map_err(enc_err)?;
+    row.virtual_net_limit.fc_encode(&mut w).map_err(enc_err)?;
+    row.virtual_cpu_limit.fc_encode(&mut w).map_err(enc_err)?;
+    Ok(w.into_bytes())
+}
+
+fn encode_resource_limits_config_row(
+    _key: &[u8],
+    raw_val: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    let enc_err = |e: CodecError| ship_err(block_num, ChainbaseTable::ResourceLimitsConfig, e);
+    let mut w = FcWriter::new();
+    let mut r = FcReader::new(raw_val);
+    let cpu = RawElasticParams::decode(&mut r).map_err(enc_err)?;
+    let net = RawElasticParams::decode(&mut r).map_err(enc_err)?;
+    let acct_cpu_win = u32::fc_decode(&mut r).map_err(enc_err)?;
+    let acct_net_win = u32::fc_decode(&mut r).map_err(enc_err)?;
+    w.write_varuint32(0);
+    cpu.encode_ship(&mut w).map_err(enc_err)?;
+    net.encode_ship(&mut w).map_err(enc_err)?;
+    acct_cpu_win.fc_encode(&mut w).map_err(enc_err)?;
+    acct_net_win.fc_encode(&mut w).map_err(enc_err)?;
     Ok(w.into_bytes())
 }
 

@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antelope_chain::{
-    CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistry,
-    ProtocolFeatureRegistryBuilder,
+    CustomFeaturePolicy, FeatureRegistryError, ProfileShipTables, ProtocolFeatureRegistry,
+    ProtocolFeatureRegistryBuilder, ShipRegistryError,
 };
 use antelope_primitives::{
     ChainSpec, Checksum256, MAX_PERSISTED_IDENTITY_STRING_LEN, PROFILE_INTERFACE_VERSION,
@@ -35,6 +35,7 @@ use antelope_state::{
 use thiserror::Error;
 
 use crate::config::{ConfigBackend, ConfigEngine, ResolvedRunOptions};
+use crate::ship_registry::ShipRegistry;
 
 /// Canonical registration descriptor for core's built-in `"spring"` profile.
 ///
@@ -281,6 +282,16 @@ pub trait ProfileModule: Send + Sync {
     /// silent default fallback to Spring).
     fn custom_feature_policy(&self) -> CustomFeaturePolicy;
 
+    /// Declares this profile's module SHiP tables: each binds one of the profile's module storage
+    /// slots (`>= 64`, resolved through [`SlotMap::resolve`]) to a pure, bounded row encoder and
+    /// an ABI definition. They are appended strictly after Spring's 19 core SHiP tables, served
+    /// only while this profile is selected, and validated fail closed in
+    /// [`ProfileRegistry::new`] (core name/slot collisions, unresolvable slots, invalid ABI).
+    ///
+    /// Intentionally a required method (no silent default fallback to Spring): every profile
+    /// module explicitly declares its SHiP surface, [`ProfileShipTables::NONE`] for none.
+    fn ship_tables(&self) -> ProfileShipTables;
+
     /// Chain HTTP routes (new routes and explicitly declared core `/v1/chain/*` overrides) and
     /// chain validation error rules served only while this profile is selected. Validated fail
     /// closed at startup by [`crate::http_routes::ChainRouteRegistry::build`]. Default: none.
@@ -330,6 +341,11 @@ impl ProfileModule for BuiltinSpringProfileModule {
     fn custom_feature_policy(&self) -> CustomFeaturePolicy {
         CustomFeaturePolicy::SpringInheritSpec
     }
+
+    fn ship_tables(&self) -> ProfileShipTables {
+        // Spring's 19 core SHiP tables are owned by core's `ShipTableRegistry`.
+        ProfileShipTables::NONE
+    }
 }
 
 /// Compact, copyable handle to a profile resolved once at startup from [`ProfileRegistry`].
@@ -341,6 +357,7 @@ pub struct ResolvedProfile {
     is_spring: bool,
     descriptor: ProfileModuleDescriptor,
     storage_schema: ProfileStorageSchema,
+    ship_tables: ProfileShipTables,
 }
 
 impl ResolvedProfile {
@@ -390,6 +407,26 @@ impl ResolvedProfile {
         } else {
             SlotMap::from_declarations(self.storage_schema.tables)
                 .expect("profile storage schema validated at ProfileRegistry::new")
+        }
+    }
+
+    /// Returns the module SHiP table declarations validated when this profile was registered
+    /// ([`ProfileShipTables::NONE`] on `"spring"`).
+    #[must_use]
+    pub const fn ship_tables(&self) -> ProfileShipTables {
+        self.ship_tables
+    }
+
+    /// Builds this profile's immutable startup [`ShipRegistry`] (Spring's 19 core SHiP tables
+    /// followed by this profile's module tables, plus the SHiP ABI served to clients). Profiles
+    /// without module SHiP tables serve the exact Spring ABI and table set.
+    #[must_use]
+    pub fn ship_registry(&self) -> ShipRegistry {
+        if self.ship_tables.is_empty() && self.storage_schema.tables.is_empty() {
+            ShipRegistry::spring()
+        } else {
+            ShipRegistry::build(&self.slot_map(), self.ship_tables)
+                .expect("profile SHiP tables validated at ProfileRegistry::new")
         }
     }
 
@@ -630,6 +667,22 @@ pub enum ProfileRegistryError {
         #[source]
         source: Box<FeatureRegistryError>,
     },
+    /// A profile module declared invalid SHiP tables (core table name or slot collision,
+    /// duplicate name or slot, unresolvable slot, storage table mismatch, or invalid ABI).
+    #[error(
+        "profile '{profile_id}' ({module_name} v{module_version}) declared invalid SHiP tables: {source}"
+    )]
+    InvalidShipTables {
+        /// Profile ID of the offending module.
+        profile_id: &'static str,
+        /// Module name.
+        module_name: &'static str,
+        /// Module version.
+        module_version: &'static str,
+        /// Underlying SHiP registry error.
+        #[source]
+        source: Box<ShipRegistryError>,
+    },
 }
 
 struct RegisteredProfile<'a> {
@@ -678,9 +731,11 @@ impl<'a> ProfileRegistry<'a> {
             is_spring: true,
             descriptor: SPRING_MODULE_DESCRIPTOR,
             storage_schema: ProfileStorageSchema::SPRING,
+            ship_tables: ProfileShipTables::NONE,
         };
         let mut entries = Vec::with_capacity(modules.len() + 1);
         let mut by_id = BTreeMap::new();
+        let mut claimed_ship_names: BTreeMap<&'static str, &'static str> = BTreeMap::new();
         entries.push(RegisteredProfile {
             resolved: spring_resolved,
             slot_map: SlotMap::spring(),
@@ -770,6 +825,40 @@ impl<'a> ProfileRegistry<'a> {
                 }
             })?;
 
+            // SHiP tables are validated against this profile's own slot map, fail closed before
+            // any store opens or listener binds. Names must also be unique across compiled-in
+            // modules (a module cannot reuse a core SHiP table name or collide with another
+            // module's table/ABI struct name).
+            let ship_tables = module.ship_tables();
+            ShipRegistry::build(&slot_map, ship_tables).map_err(|source| {
+                ProfileRegistryError::InvalidShipTables {
+                    profile_id: desc.profile_id,
+                    module_name: desc.module_name,
+                    module_version: desc.module_version,
+                    source: Box::new(source),
+                }
+            })?;
+            for table in ship_tables.tables {
+                for name in [table.name, table.row_struct.name] {
+                    if let Some(&first_profile) = claimed_ship_names.get(name) {
+                        return Err(ProfileRegistryError::InvalidShipTables {
+                            profile_id: desc.profile_id,
+                            module_name: desc.module_name,
+                            module_version: desc.module_version,
+                            source: Box::new(ShipRegistryError::DuplicateName {
+                                name: format!(
+                                    "{name} (already claimed by profile '{first_profile}')"
+                                ),
+                            }),
+                        });
+                    }
+                }
+            }
+            for table in ship_tables.tables {
+                claimed_ship_names.insert(table.name, desc.profile_id);
+                claimed_ship_names.insert(table.row_struct.name, desc.profile_id);
+            }
+
             let idx = entries.len();
             let profile_index = u16::try_from(idx)
                 .map_err(|_| ProfileRegistryError::TooManyModules { max: max_modules })?;
@@ -779,6 +868,7 @@ impl<'a> ProfileRegistry<'a> {
                     is_spring: false,
                     descriptor: desc,
                     storage_schema,
+                    ship_tables,
                 },
                 slot_map,
                 module,
@@ -1043,6 +1133,10 @@ mod tests {
 
         fn custom_feature_policy(&self) -> CustomFeaturePolicy {
             CustomFeaturePolicy::InheritDeclared
+        }
+
+        fn ship_tables(&self) -> ProfileShipTables {
+            ProfileShipTables::NONE
         }
     }
 

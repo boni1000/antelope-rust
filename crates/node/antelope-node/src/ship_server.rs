@@ -3625,6 +3625,62 @@ pub struct ShipServerConfig {
     /// A session read batch stops once its encoded frames reach this many bytes
     /// (`[ship].read_batch_max_bytes`, PRR-081).
     pub read_batch_max_bytes: usize,
+    /// SHiP ABI JSON text frame sent to every client on connect, fixed at startup for the
+    /// active profile ([`ShipAbiText::SPRING`] = exact [`SHIP_ABI_JSON`] by default).
+    pub abi: ShipAbiText,
+}
+
+/// Immutable SHiP ABI JSON text served on connect: either the exact static Spring
+/// [`SHIP_ABI_JSON`] or a profile ABI composed once at startup (cheap to clone per session).
+#[derive(Clone)]
+pub struct ShipAbiText(ShipAbiTextRepr);
+
+#[derive(Clone)]
+enum ShipAbiTextRepr {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl ShipAbiText {
+    /// Exact verbatim Spring SHiP ABI ([`SHIP_ABI_JSON`]).
+    pub const SPRING: Self = Self(ShipAbiTextRepr::Static(SHIP_ABI_JSON));
+
+    /// Wraps a profile SHiP ABI composed at startup.
+    #[must_use]
+    pub fn shared(text: Arc<str>) -> Self {
+        Self(ShipAbiTextRepr::Shared(text))
+    }
+
+    /// ABI JSON text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            ShipAbiTextRepr::Static(text) => text,
+            ShipAbiTextRepr::Shared(text) => text,
+        }
+    }
+
+    /// Returns `true` iff this is the exact static Spring ABI.
+    #[must_use]
+    pub fn is_spring(&self) -> bool {
+        // `Static` is only ever constructed by `Self::SPRING`.
+        matches!(self.0, ShipAbiTextRepr::Static(_))
+    }
+}
+
+impl Default for ShipAbiText {
+    fn default() -> Self {
+        Self::SPRING
+    }
+}
+
+impl std::fmt::Debug for ShipAbiText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShipAbiText")
+            .field("bytes", &self.as_str().len())
+            .field("spring", &self.is_spring())
+            .finish()
+    }
 }
 
 impl ShipServerConfig {
@@ -3641,6 +3697,7 @@ impl ShipServerConfig {
             max_concurrent_reads: DEFAULT_SHIP_MAX_CONCURRENT_READS,
             read_batch_max_blocks: DEFAULT_SHIP_READ_BATCH_MAX_BLOCKS,
             read_batch_max_bytes: DEFAULT_SHIP_READ_BATCH_MAX_BYTES,
+            abi: ShipAbiText::SPRING,
         }
     }
 
@@ -4879,10 +4936,16 @@ async fn handle_ship_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut ws_reader = WsFrameReader::new(read_half, true, config.max_frame_bytes);
 
-    // Emit the exact Spring SHiP v1 ABI JSON text frame immediately on connect.
+    // Emit the active profile's SHiP v1 ABI JSON text frame immediately on connect (exact
+    // Spring `SHIP_ABI_JSON` unless a profile module registered SHiP tables at startup).
     tokio::time::timeout(
         config.io_timeout,
-        write_ws_frame(&mut write_half, WS_OP_TEXT, SHIP_ABI_JSON.as_bytes(), None),
+        write_ws_frame(
+            &mut write_half,
+            WS_OP_TEXT,
+            config.abi.as_str().as_bytes(),
+            None,
+        ),
     )
     .await
     .map_err(|_| ShipError::Timeout(config.io_timeout))??;
