@@ -18,11 +18,11 @@
 //! 7. Runs networked proactive refresh (`GHSA-wgq8-vr6r-mqxm` enforced) bumping `epoch 0 -> 1`,
 //!    verifies invariant Ethereum/Solana addresses, kills Node 1, and signs with `{2, 3}`!
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,13 +44,47 @@ use antelope_mpc::service::{
 use antelope_primitives::{Checksum256, Name};
 use serde_json::Value;
 
-fn free_loopback_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
-}
-
 /// Test-only admin bearer token shared by the three local nodes.
 const ADMIN_TOKEN: &str = "e2e-test-admin-token-0123456789abcdef";
+
+/// Maximum attempts to bind a fresh set of ephemeral loopback ports on a TOCTOU `AddrInUse` race.
+const CLUSTER_START_ATTEMPTS: usize = 3;
+
+struct ReservedPorts {
+    p2p: TcpListener,
+    http: TcpListener,
+}
+
+impl ReservedPorts {
+    fn p2p_addr(&self) -> String {
+        self.p2p.local_addr().unwrap().to_string()
+    }
+
+    fn http_addr(&self) -> String {
+        self.http.local_addr().unwrap().to_string()
+    }
+}
+
+/// All peer addresses must be known up front before writing the node configs.
+/// Keep all six sockets bound simultaneously until their respective node spawns,
+/// preventing the OS from assigning a duplicate ephemeral port within the cluster.
+fn reserve_committee(secrets: &[MeshIdentitySecret; 3]) -> ([ReservedPorts; 3], Vec<PeerEntry>) {
+    let bind = || TcpListener::bind("127.0.0.1:0").expect("reserve committee port");
+    let ports = std::array::from_fn(|_| ReservedPorts {
+        p2p: bind(),
+        http: bind(),
+    });
+    let peers = ports
+        .iter()
+        .enumerate()
+        .map(|(i, pair)| PeerEntry {
+            participant_id: (i + 1) as u16,
+            addr: pair.p2p_addr(),
+            public_key: secrets[i].public_key().to_prefixed_hex(),
+        })
+        .collect();
+    (ports, peers)
+}
 
 /// Issues an HTTP request; every POST carries the admin bearer token.
 fn http_call(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
@@ -102,38 +136,239 @@ fn http_call_with_auth(
     (code, resp_body.to_owned())
 }
 
-fn wait_for_http(addr: &str) {
+enum ReadyError {
+    AddrInUse(String),
+    Fatal(String),
+}
+
+fn is_addr_in_use_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("bind http_listen ") || lower.contains("bind p2p_listen "))
+        && (lower.contains("address already in use")
+            || lower.contains("only one usage of each socket address")
+            || lower.contains("os error 98")
+            || lower.contains("os error 48")
+            || lower.contains("os error 10048")
+            || lower.contains("os error 10013"))
+}
+
+fn wait_for_http(
+    child: &mut ChildGuard,
+    p2p_addr: &str,
+    http_addr: &str,
+) -> Result<(), ReadyError> {
+    let ready_marker = format!("antelope-mpc node listening p2p={p2p_addr} http={http_addr}");
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if TcpStream::connect(addr).is_ok() {
-            return;
+        if let Some(status) = child.try_wait().expect("poll antelope-mpc child") {
+            let stderr = child.stderr_contents();
+            let detail = format!(
+                "MPC node (p2p={p2p_addr}, http={http_addr}) exited early with {status}; stderr:\n{stderr}"
+            );
+            return if is_addr_in_use_stderr(&stderr) {
+                Err(ReadyError::AddrInUse(detail))
+            } else {
+                Err(ReadyError::Fatal(detail))
+            };
+        }
+        let stderr = child.stderr_contents();
+        if stderr.contains(&ready_marker) && TcpStream::connect(http_addr).is_ok() {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("MPC node HTTP {addr} did not become ready in time");
+    let exit_status = child.try_wait().expect("poll antelope-mpc child");
+    let stderr = child.stderr_contents();
+    if let Some(status) = exit_status {
+        let detail = format!(
+            "MPC node (p2p={p2p_addr}, http={http_addr}) exited with {status} before becoming ready; stderr:\n{stderr}"
+        );
+        return if is_addr_in_use_stderr(&stderr) {
+            Err(ReadyError::AddrInUse(detail))
+        } else {
+            Err(ReadyError::Fatal(detail))
+        };
+    }
+    Err(ReadyError::Fatal(format!(
+        "MPC node HTTP {http_addr} (p2p={p2p_addr}) did not become ready in time (still running); stderr:\n{stderr}"
+    )))
 }
 
-struct ChildGuard(Option<Child>);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.0.take() {
+struct ChildGuard {
+    child: Option<Child>,
+    stderr_path: PathBuf,
+}
+
+impl ChildGuard {
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+        let _ = fs::remove_file(&self.stderr_path);
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(c) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let status = c.try_wait()?;
+        if status.is_some() {
+            self.child = None;
+        }
+        Ok(status)
+    }
+
+    fn stderr_contents(&self) -> String {
+        fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 }
 
-fn spawn_node(cfg_path: &PathBuf) -> ChildGuard {
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_node(cfg_path: &Path, stderr_path: PathBuf) -> ChildGuard {
     let bin = env!("CARGO_BIN_EXE_antelope-mpc");
+    let stderr_file = File::create(&stderr_path).expect("create node stderr log");
     let child = Command::new(bin)
         .arg("node")
         .arg("--config")
         .arg(cfg_path)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .expect("spawn antelope-mpc node");
-    ChildGuard(Some(child))
+    ChildGuard {
+        child: Some(child),
+        stderr_path,
+    }
+}
+
+struct StartedCluster {
+    nodes: [ChildGuard; 3],
+    cfg_paths: [PathBuf; 3],
+    vault_paths: [PathBuf; 3],
+    p2p_addrs: [String; 3],
+    http_addrs: [String; 3],
+}
+
+fn start_cluster(
+    dir: &Path,
+    boot_path: &Path,
+    chain_id: Checksum256,
+    secrets: &[MeshIdentitySecret; 3],
+) -> StartedCluster {
+    let mut last_err = String::new();
+    for attempt in 1..=CLUSTER_START_ATTEMPTS {
+        let (ports, peers) = reserve_committee(secrets);
+        let p2p_addrs = ports.each_ref().map(ReservedPorts::p2p_addr);
+        let http_addrs = ports.each_ref().map(ReservedPorts::http_addr);
+
+        let cfg_paths: [PathBuf; 3] = std::array::from_fn(|idx| {
+            let id = (idx + 1) as u16;
+            dir.join(format!("node{id}.toml"))
+        });
+        let vault_paths: [PathBuf; 3] = std::array::from_fn(|idx| {
+            let id = (idx + 1) as u16;
+            dir.join(format!("node{id}.vault.json"))
+        });
+
+        for idx in 0..3 {
+            let id = (idx + 1) as u16;
+            let cfg = NetNodeConfig {
+                participant_id: id,
+                threshold: 2,
+                cluster_id: "e2e-test-cluster".into(),
+                chain_id: chain_id.to_string(),
+                mpc_contract: "mpc.signer".into(),
+                block_interval_ms: 500,
+                require_sign_receipt: true,
+                allow_direct_sign: true,
+                p2p_listen: p2p_addrs[idx].clone(),
+                http_listen: http_addrs[idx].clone(),
+                identity_secret: secrets[idx].to_prefixed_hex(),
+                vault_path: vault_paths[idx].to_string_lossy().into_owned(),
+                vault_passphrase: format!("passphrase-node-{id}-secret!"),
+                antelope_rpc_url: None,
+                bootstrap_json_path: Some(boot_path.to_string_lossy().into_owned()),
+                trust_anchor: None,
+                observer_state_path: None,
+                admin_token: ADMIN_TOKEN.into(),
+                insecure_unauthenticated_admin: false,
+                public_observe_and_sign: true,
+                peer_io_timeout_secs: 60,
+                ceremony_io_timeout_secs: 300,
+                peers: peers.clone(),
+            };
+            fs::write(&cfg_paths[idx], toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        }
+
+        // Release each node's reserved sockets immediately before spawning it so the
+        // remaining nodes keep their ports locked during startup, and retry the cluster
+        // allocation if an external process steals a port during the handoff window.
+        let mut started = Vec::with_capacity(3);
+        let mut retry_err = None;
+        for (idx, pair) in ports.into_iter().enumerate() {
+            let id = (idx + 1) as u16;
+            let stderr_path = dir.join(format!("node{id}-attempt{attempt}.stderr.log"));
+            drop(pair);
+            let mut child = spawn_node(&cfg_paths[idx], stderr_path);
+            match wait_for_http(&mut child, &p2p_addrs[idx], &http_addrs[idx]) {
+                Ok(()) => started.push(child),
+                Err(ReadyError::AddrInUse(detail)) => {
+                    retry_err = Some(detail);
+                    break;
+                }
+                Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
+            }
+        }
+
+        if let Some(detail) = retry_err {
+            last_err = detail;
+            drop(started);
+            continue;
+        }
+
+        let nodes: [ChildGuard; 3] = started.try_into().ok().expect("three started MPC nodes");
+        return StartedCluster {
+            nodes,
+            cfg_paths,
+            vault_paths,
+            p2p_addrs,
+            http_addrs,
+        };
+    }
+
+    panic!("MPC cluster failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}");
+}
+
+fn restart_node(
+    cfg_path: &Path,
+    dir: &Path,
+    id: u16,
+    p2p_addr: &str,
+    http_addr: &str,
+) -> ChildGuard {
+    let mut last_err = String::new();
+    for attempt in 1..=CLUSTER_START_ATTEMPTS {
+        let stderr_path = dir.join(format!("node{id}-restart{attempt}.stderr.log"));
+        let mut child = spawn_node(cfg_path, stderr_path);
+        match wait_for_http(&mut child, p2p_addr, http_addr) {
+            Ok(()) => return child,
+            Err(ReadyError::AddrInUse(detail)) => {
+                last_err = detail;
+                drop(child);
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
+        }
+    }
+    panic!(
+        "restarted MPC node {id} failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}"
+    );
 }
 
 #[test]
@@ -147,68 +382,15 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     let boot_path = dir.join("bootstrap.json");
     fs::write(&boot_path, &devnet.genesis_bootstrap_json).unwrap();
 
-    // Generate 3 independent pinned Ed25519 node identities + ephemeral loopback ports.
-    let mut secrets = Vec::new();
-    let mut p2p_addrs = Vec::new();
-    let mut http_addrs = Vec::new();
-    let mut peers = Vec::new();
-    for id in 1u16..=3 {
-        let sk = MeshIdentitySecret::generate().unwrap();
-        let p2p = format!("127.0.0.1:{}", free_loopback_port());
-        let http = format!("127.0.0.1:{}", free_loopback_port());
-        peers.push(PeerEntry {
-            participant_id: id,
-            addr: p2p.clone(),
-            public_key: sk.public_key().to_prefixed_hex(),
-        });
-        secrets.push(sk);
-        p2p_addrs.push(p2p);
-        http_addrs.push(http);
-    }
-
-    let mut cfg_paths = Vec::new();
-    let mut vault_paths = Vec::new();
-    for idx in 0..3 {
-        let id = (idx + 1) as u16;
-        let vault = dir.join(format!("node{id}.vault.json"));
-        let cfg = NetNodeConfig {
-            participant_id: id,
-            threshold: 2,
-            cluster_id: "e2e-test-cluster".into(),
-            chain_id: chain_id.to_string(),
-            mpc_contract: "mpc.signer".into(),
-            block_interval_ms: 500,
-            require_sign_receipt: true,
-            allow_direct_sign: true,
-            p2p_listen: p2p_addrs[idx].clone(),
-            http_listen: http_addrs[idx].clone(),
-            identity_secret: secrets[idx].to_prefixed_hex(),
-            vault_path: vault.to_string_lossy().into_owned(),
-            vault_passphrase: format!("passphrase-node-{id}-secret!"),
-            antelope_rpc_url: None,
-            bootstrap_json_path: Some(boot_path.to_string_lossy().into_owned()),
-            trust_anchor: None,
-            observer_state_path: None,
-            admin_token: ADMIN_TOKEN.into(),
-            insecure_unauthenticated_admin: false,
-            public_observe_and_sign: true,
-            peer_io_timeout_secs: 60,
-            ceremony_io_timeout_secs: 300,
-            peers: peers.clone(),
-        };
-        let cp = dir.join(format!("node{id}.toml"));
-        fs::write(&cp, toml::to_string_pretty(&cfg).unwrap()).unwrap();
-        cfg_paths.push(cp);
-        vault_paths.push(vault);
-    }
-
-    // Spawn 3 real OS child processes!
-    let mut n1 = spawn_node(&cfg_paths[0]);
-    let n2 = spawn_node(&cfg_paths[1]);
-    let mut n3 = spawn_node(&cfg_paths[2]);
-    for addr in &http_addrs {
-        wait_for_http(addr);
-    }
+    // Generate 3 independent pinned Ed25519 node identities and spawn 3 real OS child processes.
+    let secrets = std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let StartedCluster {
+        nodes: [mut n1, n2, mut n3],
+        cfg_paths,
+        vault_paths,
+        p2p_addrs,
+        http_addrs,
+    } = start_cluster(&dir, &boot_path, chain_id, &secrets);
 
     // PRR-016: mutating control routes reject missing or wrong admin tokens.
     let (code, body) = http_call_with_auth(&http_addrs[0], "POST", "/v1/mpc/dkg", Some("{}"), None);
@@ -652,10 +834,7 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     }
 
     // 4. FAULT TOLERANCE: KILL NODE 3 -> Nodes {1, 2} MUST continue signing ALL 3 domains!
-    if let Some(mut c3) = n3.0.take() {
-        let _ = c3.kill();
-        let _ = c3.wait();
-    }
+    n3.stop();
     let (c, status_body) = http_call(&http_addrs[0], "GET", "/v1/mpc/status", None);
     assert_eq!(c, 200);
     let st: NetNodeStatus = serde_json::from_str(&status_body).unwrap();
@@ -719,8 +898,7 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     assert_eq!(c, 200, "2-of-3 FROST with Node 3 killed failed: {body}");
 
     // 5. VAULT RESTART: Restart Node 3 from its encrypted vault on disk without re-running DKG!
-    n3 = spawn_node(&cfg_paths[2]);
-    wait_for_http(&http_addrs[2]);
+    n3 = restart_node(&cfg_paths[2], &dir, 3, &p2p_addrs[2], &http_addrs[2]);
     let (c, st3_body) = http_call(&http_addrs[2], "GET", "/v1/mpc/status", None);
     assert_eq!(c, 200);
     let st3: NetNodeStatus = serde_json::from_str(&st3_body).unwrap();
@@ -771,10 +949,7 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
         Some(r#"{"pairs":1}"#),
     );
     assert_eq!(ct, 200, "post-refresh triples failed: {bt}");
-    if let Some(mut c1) = n1.0.take() {
-        let _ = c1.kill();
-        let _ = c1.wait();
-    }
+    n1.stop();
     let (c, body) = http_call(
         &http_addrs[1],
         "POST",
@@ -811,5 +986,82 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     drop(n1);
     drop(n2);
     drop(n3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reserve_committee_ports_are_distinct_and_bind_race_exits_fast() {
+    let secrets = std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let (ports, peers) = reserve_committee(&secrets);
+    let mut unique_addrs = std::collections::HashSet::new();
+    for pair in &ports {
+        assert!(unique_addrs.insert(pair.p2p_addr()));
+        assert!(unique_addrs.insert(pair.http_addr()));
+    }
+    assert_eq!(unique_addrs.len(), 6);
+
+    // Keep port 0's HTTP socket bound while spawning node 1 so the child hits a real
+    // OS `AddrInUse` bind error; `wait_for_http` must fail immediately with `AddrInUse`
+    // and captured stderr instead of hanging 15s or mistaking our listener for the node.
+    let dir = std::env::temp_dir().join(format!(
+        "antelope-mpc-3node-bind-race-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let chain_id = Checksum256([0x4d; 32]);
+    let devnet = SavannaDevnet::new(chain_id).unwrap();
+    let boot_path = dir.join("bootstrap.json");
+    fs::write(&boot_path, &devnet.genesis_bootstrap_json).unwrap();
+
+    let p2p_addr = ports[0].p2p_addr();
+    let http_addr = ports[0].http_addr();
+    let cfg = NetNodeConfig {
+        participant_id: 1,
+        threshold: 2,
+        cluster_id: "e2e-bind-race-test".into(),
+        chain_id: chain_id.to_string(),
+        mpc_contract: "mpc.signer".into(),
+        block_interval_ms: 500,
+        require_sign_receipt: true,
+        allow_direct_sign: true,
+        p2p_listen: p2p_addr.clone(),
+        http_listen: http_addr.clone(),
+        identity_secret: secrets[0].to_prefixed_hex(),
+        vault_path: dir.join("node1.vault.json").to_string_lossy().into_owned(),
+        vault_passphrase: "passphrase-bind-race-secret!".into(),
+        antelope_rpc_url: None,
+        bootstrap_json_path: Some(boot_path.to_string_lossy().into_owned()),
+        trust_anchor: None,
+        observer_state_path: None,
+        admin_token: ADMIN_TOKEN.into(),
+        insecure_unauthenticated_admin: false,
+        public_observe_and_sign: true,
+        peer_io_timeout_secs: 60,
+        ceremony_io_timeout_secs: 300,
+        peers,
+    };
+    let cfg_path = dir.join("node1.toml");
+    fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let started = Instant::now();
+    let mut child = spawn_node(&cfg_path, dir.join("node1-race.stderr.log"));
+    let res = wait_for_http(&mut child, &p2p_addr, &http_addr);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bind race detection should fail fast, took {:?}",
+        started.elapsed()
+    );
+    match res {
+        Err(ReadyError::AddrInUse(detail)) => {
+            assert!(detail.contains("bind http_listen"), "{detail}");
+        }
+        Err(ReadyError::Fatal(detail)) => panic!("expected AddrInUse, got Fatal: {detail}"),
+        Ok(()) => panic!("expected AddrInUse when HTTP port is already bound"),
+    }
+
+    drop(child);
+    drop(ports);
     let _ = fs::remove_dir_all(&dir);
 }
