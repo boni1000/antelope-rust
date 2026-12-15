@@ -11,7 +11,7 @@ use antelope_primitives::{
 use antelope_state::{ChainState, FinalizedBackend, FinalizedCheckpointV2, types as storage};
 
 use crate::{
-    ChainError, FeatureSet, ProtocolFeature, SystemAccounts,
+    ChainError, FeatureSet, ProtocolFeature, ProtocolFeatureRegistry, RuleFlags, SystemAccounts,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     ship::{ShipBlockDeltas, build_ship_block_deltas_ordered},
 };
@@ -22,6 +22,7 @@ use super::{LegacyDposState, LegacyExecutionContext, LegacyScheduleProposal};
 /// The paired execution state must be on the same head before starting the Savanna controller.
 pub struct VerifiedSavannaHandoff {
     spec: Arc<ChainSpec>,
+    feature_registry: Arc<ProtocolFeatureRegistry>,
     head: TransitionHead,
 }
 
@@ -34,11 +35,20 @@ impl VerifiedSavannaHandoff {
     pub(crate) fn into_parts<B: FinalizedBackend>(
         self,
         state: &ChainState<B>,
-    ) -> Result<(ChainSpec, SavannaBlockHeaderState, SavannaValidState), ChainError> {
+    ) -> Result<
+        (
+            ChainSpec,
+            Arc<ProtocolFeatureRegistry>,
+            SavannaBlockHeaderState,
+            SavannaValidState,
+        ),
+        ChainError,
+    > {
         let head = &self.head.header;
         verify_execution_head(state, head.block_num(), head.block_id())?;
         Ok((
             Arc::unwrap_or_clone(self.spec),
+            self.feature_registry,
             self.head.header,
             self.head.valid,
         ))
@@ -64,6 +74,18 @@ impl LegacyReplayState {
         timestamp: BlockSlot,
         initial_key: WirePublicKey,
     ) -> Result<Self, ChainError> {
+        let feature_registry = ProtocolFeatureRegistry::for_spec(&spec);
+        Self::from_genesis_with_feature_registry(spec, timestamp, initial_key, feature_registry)
+    }
+
+    /// Start at Spring's synthetic block 1 using an explicitly built startup
+    /// [`ProtocolFeatureRegistry`].
+    pub fn from_genesis_with_feature_registry(
+        spec: ChainSpec,
+        timestamp: BlockSlot,
+        initial_key: WirePublicKey,
+        feature_registry: Arc<ProtocolFeatureRegistry>,
+    ) -> Result<Self, ChainError> {
         spec.validate()?;
         let sys = SystemAccounts::from_identity(&spec.identity).map_err(|err| invalid(1, err))?;
         let header = BlockHeader {
@@ -79,7 +101,7 @@ impl LegacyReplayState {
             sys,
         )
         .map_err(|err| invalid(1, err))?;
-        let features = FeatureSet::from_spec(&spec);
+        let features = FeatureSet::from_registry(feature_registry);
         Ok(Self {
             spec: Arc::new(spec),
             legacy: Arc::new(legacy),
@@ -96,6 +118,17 @@ impl LegacyReplayState {
     pub fn from_chain_state<B: FinalizedBackend>(
         spec: ChainSpec,
         state: &mut ChainState<B>,
+    ) -> Result<Self, ChainError> {
+        let feature_registry = ProtocolFeatureRegistry::for_spec(&spec);
+        Self::from_chain_state_with_feature_registry(spec, state, feature_registry)
+    }
+
+    /// Resume a trusted, legacy-only Spring v8 snapshot or follower using an explicitly built
+    /// startup [`ProtocolFeatureRegistry`].
+    pub fn from_chain_state_with_feature_registry<B: FinalizedBackend>(
+        spec: ChainSpec,
+        state: &mut ChainState<B>,
+        feature_registry: Arc<ProtocolFeatureRegistry>,
     ) -> Result<Self, ChainError> {
         spec.validate()?;
         let anchor = state
@@ -152,7 +185,7 @@ impl LegacyReplayState {
         let protocol = state
             .get_protocol_state()?
             .ok_or_else(|| invalid(height, "missing protocol state"))?;
-        let mut features = FeatureSet::from_spec(&spec);
+        let mut features = FeatureSet::from_registry(feature_registry);
         let mut previous = 0;
         if protocol.activated_protocol_features.len() != legacy.activated.len() {
             return Err(invalid(height, "legacy protocol feature count mismatch"));
@@ -207,6 +240,18 @@ impl LegacyReplayState {
         self.legacy.block_id()
     }
 
+    /// Active protocol feature set on this legacy fork head.
+    #[must_use]
+    pub fn features(&self) -> &FeatureSet {
+        &self.features
+    }
+
+    /// Fork-head [`RuleFlags`] derived from this branch's activated protocol features.
+    #[must_use]
+    pub fn rule_flags(&self) -> RuleFlags {
+        self.features.rule_flags()
+    }
+
     /// Share this parent's authenticated DPoS inputs without retaining its execution
     /// state, full header or feature registry when its branch is popped.
     pub fn signing_context(&self) -> Arc<LegacyDposState> {
@@ -236,6 +281,7 @@ impl LegacyReplayState {
             {
                 Ok(VerifiedSavannaHandoff {
                     spec: self.spec,
+                    feature_registry: Arc::clone(self.features.registry_arc()),
                     head,
                 })
             }

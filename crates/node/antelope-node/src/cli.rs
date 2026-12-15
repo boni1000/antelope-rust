@@ -2521,6 +2521,7 @@ fn parse_shadow_table_spec(raw: &str) -> Result<ShadowTableCheck> {
 
 async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
+    let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     registry.log_startup_banner(resolved_profile);
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
@@ -2584,7 +2585,9 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
         contracts_console: args.contracts_console,
     };
 
-    let _report = shadow::run_shadow_with_profile(cfg, resolved_profile).await?;
+    let _report =
+        shadow::run_shadow_with_profile_and_features(cfg, resolved_profile, feature_registry)
+            .await?;
     Ok(())
 }
 
@@ -2614,6 +2617,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
     // Profile node-config validation hook runs strictly AFTER core config validation succeeds,
     // and still BEFORE initializing file logging or touching disk/network (Constraint #11).
     registry.validate_node_config(resolved_profile, &spec, &NodeProfileConfigView::new(&opts))?;
+    let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
 
     let log_cfg = opts.log_config();
     logging::init_logging_with_config(
@@ -2763,11 +2767,12 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         ..ProducerNodeConfig::default()
     };
 
-    let handle = NodeRuntime::start_with_profile_and_storage(
+    let handle = NodeRuntime::start_with_profile_features_and_storage(
         cfg,
         producer_cfg,
         storage_cfg,
         resolved_profile,
+        feature_registry,
     )
     .await?;
     let initial = handle.head_state().await?;

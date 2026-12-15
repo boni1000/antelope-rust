@@ -4,9 +4,12 @@
 //! `libraries/chain/protocol_feature_manager.cpp` from `AntelopeIO/spring` (`e6a99f68b`, MIT).
 //! Notice IDs `14` and `15` are reserved, and `500_000` is reserved for private forks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use antelope_primitives::{ChainSpec, Checksum256, FcSha256Writer};
+use antelope_state::{StorageSlot, types::ProtocolStateRow};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -447,7 +450,9 @@ impl ProtocolFeature {
     /// Looks up a Spring builtin or private-extension protocol feature by its default `feature_digest`.
     #[must_use]
     pub fn from_default_digest(digest: &Checksum256) -> Option<Self> {
-        Self::known_features().find(|f| f.default_digest() == *digest)
+        ProtocolFeatureRegistry::spring_shared()
+            .get_by_digest(digest)
+            .and_then(|entry| entry.core_builtin)
     }
 
     /// Returns `true` iff Spring requires prior `preactivate_feature` before header activation
@@ -457,6 +462,1360 @@ impl ProtocolFeature {
     #[must_use]
     pub const fn preactivation_required(self) -> bool {
         !matches!(self, Self::PreactivateFeature)
+    }
+
+    /// Returns the internal [`RuleFlags`] core bit corresponding to this feature's activation.
+    #[must_use]
+    const fn rule_flag_bit(self) -> u64 {
+        match self {
+            Self::PreactivateFeature => RuleFlags::BIT_PREACTIVATE_FEATURE,
+            Self::OnlyLinkToExistingPermission => RuleFlags::BIT_ONLY_LINK_TO_EXISTING_PERMISSION,
+            Self::ReplaceDeferred => RuleFlags::BIT_REPLACE_DEFERRED,
+            Self::NoDuplicateDeferredId => RuleFlags::BIT_NO_DUPLICATE_DEFERRED_ID,
+            Self::FixLinkauthRestriction => RuleFlags::BIT_FIX_LINKAUTH_RESTRICTION,
+            Self::DisallowEmptyProducerSchedule => RuleFlags::BIT_DISALLOW_EMPTY_PRODUCER_SCHEDULE,
+            Self::RestrictActionToSelf => RuleFlags::BIT_RESTRICT_ACTION_TO_SELF,
+            Self::OnlyBillFirstAuthorizer => RuleFlags::BIT_ONLY_BILL_FIRST_AUTHORIZER,
+            Self::ForwardSetcode => RuleFlags::BIT_FORWARD_SETCODE,
+            Self::GetSender => RuleFlags::BIT_GET_SENDER,
+            Self::RamRestrictions => RuleFlags::BIT_RAM_RESTRICTIONS,
+            Self::WebauthnKey => RuleFlags::BIT_WEBAUTHN_KEY,
+            Self::WtmsigBlockSignatures => RuleFlags::BIT_WTMSIG_BLOCK_SIGNATURES,
+            Self::ActionReturnValue => RuleFlags::BIT_ACTION_RETURN_VALUE,
+            Self::BlockchainParameters => RuleFlags::BIT_BLOCKCHAIN_PARAMETERS,
+            Self::GetCodeHash => RuleFlags::BIT_GET_CODE_HASH,
+            Self::ConfigurableWasmLimits => RuleFlags::BIT_CONFIGURABLE_WASM_LIMITS,
+            Self::CryptoPrimitives => RuleFlags::BIT_CRYPTO_PRIMITIVES,
+            Self::GetBlockNum => RuleFlags::BIT_GET_BLOCK_NUM,
+            Self::BlsPrimitives => RuleFlags::BIT_BLS_PRIMITIVES,
+            Self::DisableDeferredTrxsStage1 => RuleFlags::BIT_DISABLE_DEFERRED_TRXS_STAGE_1,
+            Self::DisableDeferredTrxsStage2 => RuleFlags::BIT_DISABLE_DEFERRED_TRXS_STAGE_2,
+            Self::Savanna => RuleFlags::BIT_SAVANNA,
+            Self::PqSignatures => RuleFlags::BIT_PQ_SIGNATURES_ACTIVATED,
+            Self::PqSavannaFinality => RuleFlags::BIT_PQ_SAVANNA_FINALITY_ACTIVATED,
+            Self::ModernCryptoV2 => RuleFlags::BIT_MODERN_CRYPTO_V2_ACTIVATED,
+        }
+    }
+}
+
+/// Maximum number of non-core profile-registered protocol features carried by stack-allocated
+/// [`RuleFlags`].
+pub const MAX_PROFILE_PROTOCOL_FEATURES: usize = 128;
+
+/// Errors returned when constructing an immutable startup [`ProtocolFeatureRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FeatureRegistryError {
+    /// A profile module attempted to register or redefine a core-owned protocol feature digest.
+    #[error(
+        "cannot register core-owned protocol feature digest '{digest}' (owned by core feature '{core_codename}')"
+    )]
+    CoreOwnedDigest {
+        /// Conflicting 32-byte protocol feature digest.
+        digest: Checksum256,
+        /// Core feature codename that owns this digest.
+        core_codename: &'static str,
+    },
+    /// A digest was registered more than once in the same registry.
+    #[error("duplicate protocol feature registration for digest '{digest}'")]
+    DuplicateDigest {
+        /// Duplicate 32-byte protocol feature digest.
+        digest: Checksum256,
+    },
+    /// A registered feature declared a dependency digest not present in the registry.
+    #[error("protocol feature '{digest}' declares unknown dependency digest '{dependency}'")]
+    UnknownDependency {
+        /// Feature declaring the dependency.
+        digest: Checksum256,
+        /// Missing prerequisite digest.
+        dependency: Checksum256,
+    },
+    /// A registered feature depends on itself or participates in a dependency cycle.
+    #[error("protocol feature dependency cycle detected involving digest '{digest}'")]
+    DependencyCycle {
+        /// Digest participating in the cycle.
+        digest: Checksum256,
+    },
+    /// A registered feature supplied an invalid codename.
+    #[error("invalid codename for protocol feature digest '{digest}': {reason}")]
+    InvalidCodename {
+        /// Digest of the offending feature.
+        digest: Checksum256,
+        /// Validation failure detail.
+        reason: &'static str,
+    },
+    /// Too many non-core profile protocol features were registered.
+    #[error("too many profile protocol features registered (maximum {max})")]
+    TooManyProfileFeatures {
+        /// Maximum supported profile-registered feature count.
+        max: usize,
+    },
+    /// A `ChainSpec::extensions.custom_features` entry is not permitted by the profile's
+    /// explicit [`CustomFeaturePolicy`].
+    #[error(
+        "custom feature '{feature}' in ChainSpec is not permitted by profile '{profile_id}' custom_features policy"
+    )]
+    DisallowedCustomFeature {
+        /// Profile identifier whose policy rejected the custom feature.
+        profile_id: String,
+        /// Offending custom feature name from `ChainSpec::extensions.custom_features`.
+        feature: String,
+    },
+}
+
+/// Ownership classification for an entry in [`ProtocolFeatureRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeatureOwner {
+    /// Core Spring builtin or core-owned gated protocol feature (immutable; cannot be
+    /// re-registered or given a different meaning by any profile module).
+    Core,
+    /// Non-Spring profile-module protocol feature registered at startup.
+    Profile,
+}
+
+/// Object-safe mutable state interface passed to registered per-feature activation effects inside
+/// [`crate::state_adapter::apply_protocol_feature_activations_checked`].
+///
+/// Executes strictly inside the block's RAII undo session so any block rollback or fork switch
+/// unwinds activation side effects atomically alongside `protocol_state_object`.
+pub trait FeatureActivationState {
+    /// Height of the block in which the protocol feature is activating.
+    fn block_num(&self) -> u32;
+
+    /// Mutable reference to `protocol_state_object` being updated for this block.
+    fn protocol_state_mut(&mut self) -> &mut ProtocolStateRow;
+
+    /// Adds `intrinsic` to `protocol_state_object.whitelisted_intrinsics`, initializing from
+    /// Spring's full `FEAT_ALL` default set if the whitelist is currently empty (v8 snapshot
+    /// fallback), preserving sorted uniqueness.
+    fn add_whitelisted_intrinsic_preserving_defaults(&mut self, intrinsic: &str);
+
+    /// Applies Spring's `REPLACE_DEFERRED` legacy RAM-correction refund migration.
+    fn apply_deferred_ram_corrections(&mut self) -> Result<(), crate::ChainError>;
+
+    /// Applies Spring's `DISABLE_DEFERRED_TRXS_STAGE_2` generated-transaction cleanup.
+    fn remove_all_deferred_transactions(&mut self) -> Result<(), crate::ChainError>;
+
+    /// Reads a raw row from a state storage slot inside the current block undo session.
+    fn get_slot(&self, slot: StorageSlot, key: &[u8])
+    -> Result<Option<Vec<u8>>, crate::ChainError>;
+
+    /// Writes a raw row into a state storage slot inside the current block undo session.
+    fn put_slot(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), crate::ChainError>;
+
+    /// Deletes a raw row from a state storage slot inside the current block undo session.
+    fn delete_slot(&mut self, slot: StorageSlot, key: &[u8]) -> Result<(), crate::ChainError>;
+}
+
+/// Per-feature consensus activation side effect registered in [`ProtocolFeatureRegistry`].
+pub type FeatureActivationEffect =
+    fn(&mut dyn FeatureActivationState) -> Result<(), crate::ChainError>;
+
+fn activate_webauthn_key(ctx: &mut dyn FeatureActivationState) -> Result<(), crate::ChainError> {
+    let ps = ctx.protocol_state_mut();
+    ps.num_supported_key_types = ps.num_supported_key_types.max(3);
+    Ok(())
+}
+
+fn activate_replace_deferred(
+    ctx: &mut dyn FeatureActivationState,
+) -> Result<(), crate::ChainError> {
+    ctx.apply_deferred_ram_corrections()
+}
+
+fn activate_disable_deferred_trxs_stage2(
+    ctx: &mut dyn FeatureActivationState,
+) -> Result<(), crate::ChainError> {
+    ctx.remove_all_deferred_transactions()
+}
+
+fn activate_modern_crypto_v2(
+    ctx: &mut dyn FeatureActivationState,
+) -> Result<(), crate::ChainError> {
+    for sig in &antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
+        ctx.add_whitelisted_intrinsic_preserving_defaults(sig.name);
+    }
+    Ok(())
+}
+
+fn activate_alcor_mldsa_verify(
+    ctx: &mut dyn FeatureActivationState,
+) -> Result<(), crate::ChainError> {
+    ctx.add_whitelisted_intrinsic_preserving_defaults("mldsa_verify");
+    Ok(())
+}
+
+/// Explicit startup ownership policy governing how `ChainSpec::extensions.custom_features`
+/// entries are validated and bound into a [`ProtocolFeatureRegistry`].
+///
+/// Every profile module declares its policy explicitly — never a silent fallback to Spring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomFeaturePolicy {
+    /// Core `"spring"` policy: accepts all declared `spec.extensions.custom_features` entries
+    /// (preserving existing Spring chain specifications identically).
+    SpringInheritSpec,
+    /// Profile-owned explicit allowlist: permits ONLY the listed custom feature names (plus any
+    /// `custom_feature_gate` declared by profile-registered features on the same registry). Any
+    /// unlisted `spec.extensions.custom_features` entry fails closed at startup/registry build.
+    AllowOnly(BTreeSet<String>),
+    /// Explicit opt-in by a non-Spring profile to inherit all declared
+    /// `spec.extensions.custom_features` entries without an allowlist restriction.
+    InheritDeclared,
+}
+
+impl CustomFeaturePolicy {
+    /// Constructs a [`Self::AllowOnly`] policy from an iterator of allowed feature names.
+    #[must_use]
+    pub fn allow_only<I, S>(allowed: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::AllowOnly(allowed.into_iter().map(Into::into).collect())
+    }
+
+    /// Explicit standalone policy used when constructing a controller directly from a
+    /// [`ChainSpec`] without an external startup `ProfileRegistry`.
+    #[must_use]
+    pub fn for_standalone_spec(spec: &ChainSpec) -> Self {
+        if spec.extensions.profile.is_spring() {
+            Self::SpringInheritSpec
+        } else {
+            Self::InheritDeclared
+        }
+    }
+}
+
+/// Registration descriptor for a non-Spring protocol feature keyed strictly by its 32-byte
+/// `digest` (`Checksum256`).
+///
+/// Numeric feature IDs stay strictly internal to [`ProtocolFeatureRegistry`] and are never
+/// supplied across the registration boundary.
+#[derive(Clone)]
+pub struct ProtocolFeatureRegistration {
+    /// Consensus 32-byte protocol feature digest (`Checksum256`).
+    pub digest: Checksum256,
+    /// Human-readable codename (must be non-empty and free of ASCII control characters).
+    pub codename: String,
+    /// Optional 32-byte description digest (defaults to `Checksum256::ZERO`).
+    pub description_digest: Checksum256,
+    /// Prerequisite protocol feature digests that must be active (or appear earlier in the same
+    /// block header) before this feature can activate.
+    pub dependencies: Vec<Checksum256>,
+    /// Whether `preactivate_feature` is required before header activation (`true` by default).
+    pub preactivation_required: bool,
+    /// Optional `ChainSpec::extensions.custom_features` gate required for recognition.
+    pub custom_feature_gate: Option<String>,
+    /// Subjective enabled flag (`true` by default).
+    pub enabled: bool,
+    /// Subjective earliest allowed activation timestamp in microseconds since Unix epoch (`0`).
+    pub earliest_time_us: i64,
+    /// Optional consensus state/whitelist side effect executed when this feature activates in a
+    /// block header.
+    pub activation_effect: Option<FeatureActivationEffect>,
+}
+
+impl fmt::Debug for ProtocolFeatureRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtocolFeatureRegistration")
+            .field("digest", &self.digest)
+            .field("codename", &self.codename)
+            .field("description_digest", &self.description_digest)
+            .field("dependencies", &self.dependencies)
+            .field("preactivation_required", &self.preactivation_required)
+            .field("custom_feature_gate", &self.custom_feature_gate)
+            .field("enabled", &self.enabled)
+            .field("earliest_time_us", &self.earliest_time_us)
+            .field("has_activation_effect", &self.activation_effect.is_some())
+            .finish()
+    }
+}
+
+impl ProtocolFeatureRegistration {
+    /// Creates a new non-Spring protocol feature registration with Spring-safe defaults:
+    /// `preactivation_required = true`, `enabled = true`, `earliest_time_us = 0`, no
+    /// dependencies, no custom feature gate, and no activation side effect.
+    #[must_use]
+    pub fn new(digest: Checksum256, codename: impl Into<String>) -> Self {
+        Self {
+            digest,
+            codename: codename.into(),
+            description_digest: Checksum256::ZERO,
+            dependencies: Vec::new(),
+            preactivation_required: true,
+            custom_feature_gate: None,
+            enabled: true,
+            earliest_time_us: 0,
+            activation_effect: None,
+        }
+    }
+}
+
+/// Private internal slot index inside [`ProtocolFeatureRegistry`].
+///
+/// Never exposed publicly — all external protocol-feature lookups use `Checksum256` digests or
+/// opaque [`RuleFlagToken`] handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FeatureSlot(usize);
+
+/// Private bit location inside [`RuleFlags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RuleFlagSlot {
+    Core(u64),
+    Profile { word: u8, mask: u64 },
+}
+
+/// Opaque copyable handle identifying a registered protocol feature's bit inside [`RuleFlags`].
+///
+/// Numeric slot indices remain strictly private to [`ProtocolFeatureRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RuleFlagToken {
+    slot: RuleFlagSlot,
+}
+
+/// Immutable protocol-feature entry stored in [`ProtocolFeatureRegistry`].
+#[derive(Clone)]
+pub struct RegisteredFeature {
+    digest: Checksum256,
+    codename: String,
+    description_digest: Checksum256,
+    owner: FeatureOwner,
+    core_builtin: Option<ProtocolFeature>,
+    dependencies: Vec<Checksum256>,
+    preactivation_required: bool,
+    custom_feature_gate: Option<String>,
+    enabled: bool,
+    earliest_time_us: i64,
+    wasm_mask_bit: u32,
+    activation_effect: Option<FeatureActivationEffect>,
+    rule_slot: RuleFlagSlot,
+}
+
+impl fmt::Debug for RegisteredFeature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisteredFeature")
+            .field("digest", &self.digest)
+            .field("codename", &self.codename)
+            .field("owner", &self.owner)
+            .field("dependencies", &self.dependencies)
+            .field("preactivation_required", &self.preactivation_required)
+            .field("custom_feature_gate", &self.custom_feature_gate)
+            .field("enabled", &self.enabled)
+            .field("earliest_time_us", &self.earliest_time_us)
+            .field("wasm_mask_bit", &self.wasm_mask_bit)
+            .field("has_activation_effect", &self.activation_effect.is_some())
+            .finish()
+    }
+}
+
+impl RegisteredFeature {
+    /// Returns the consensus 32-byte protocol feature digest.
+    #[must_use]
+    pub const fn digest(&self) -> Checksum256 {
+        self.digest
+    }
+
+    /// Returns the feature's codename string.
+    #[must_use]
+    pub fn codename(&self) -> &str {
+        &self.codename
+    }
+
+    /// Returns the feature's description digest.
+    #[must_use]
+    pub const fn description_digest(&self) -> Checksum256 {
+        self.description_digest
+    }
+
+    /// Returns whether this entry is core-owned or profile-registered.
+    #[must_use]
+    pub const fn owner(&self) -> FeatureOwner {
+        self.owner
+    }
+
+    /// Returns the prerequisite protocol feature digests.
+    #[must_use]
+    pub fn dependencies(&self) -> &[Checksum256] {
+        &self.dependencies
+    }
+
+    /// Returns `true` iff prior `preactivate_feature` is required before header activation.
+    #[must_use]
+    pub const fn preactivation_required(&self) -> bool {
+        self.preactivation_required
+    }
+
+    /// Returns the optional `ChainSpec::extensions.custom_features` gate name.
+    #[must_use]
+    pub fn custom_feature_gate(&self) -> Option<&str> {
+        self.custom_feature_gate.as_deref()
+    }
+
+    /// Returns whether this feature is subjectively enabled by default.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns the subjective earliest allowed activation timestamp in microseconds.
+    #[must_use]
+    pub const fn earliest_time_us(&self) -> i64 {
+        self.earliest_time_us
+    }
+
+    /// Returns the Spring WASM whitelist mask bit unlocked when this feature activates (`0` if none).
+    #[must_use]
+    pub const fn wasm_mask_bit(&self) -> u32 {
+        self.wasm_mask_bit
+    }
+
+    /// Returns the registered per-feature activation side effect, if any.
+    #[must_use]
+    pub const fn activation_effect(&self) -> Option<FeatureActivationEffect> {
+        self.activation_effect
+    }
+
+    /// Returns an opaque [`RuleFlagToken`] for O(1) lookup against per-block [`RuleFlags`].
+    #[must_use]
+    pub const fn rule_flag_token(&self) -> RuleFlagToken {
+        RuleFlagToken {
+            slot: self.rule_slot,
+        }
+    }
+}
+
+/// Builder constructing an immutable startup [`ProtocolFeatureRegistry`].
+///
+/// Pre-populates all core-owned protocol features (Spring's 23 builtins plus core-owned gated
+/// protocol features). Any attempt by a profile module to register a core-owned digest or a
+/// duplicate digest fails closed immediately.
+#[derive(Debug, Clone)]
+pub struct ProtocolFeatureRegistryBuilder {
+    entries: Vec<RegisteredFeature>,
+    by_digest: HashMap<Checksum256, FeatureSlot>,
+    profile_feature_count: usize,
+    enabled_custom_features: BTreeSet<String>,
+}
+
+impl Default for ProtocolFeatureRegistryBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProtocolFeatureRegistryBuilder {
+    /// Creates a builder pre-populated with all core-owned protocol features.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut entries = Vec::with_capacity(32);
+        let mut by_digest = HashMap::with_capacity(32);
+
+        for feature in ProtocolFeature::known_features() {
+            let digest = feature.default_digest();
+            let deps = feature
+                .dependencies()
+                .iter()
+                .map(|d| d.default_digest())
+                .collect();
+            let activation_effect: Option<FeatureActivationEffect> = match feature {
+                ProtocolFeature::WebauthnKey => Some(activate_webauthn_key),
+                ProtocolFeature::ReplaceDeferred => Some(activate_replace_deferred),
+                ProtocolFeature::DisableDeferredTrxsStage2 => {
+                    Some(activate_disable_deferred_trxs_stage2)
+                }
+                ProtocolFeature::ModernCryptoV2 => Some(activate_modern_crypto_v2),
+                _ => None,
+            };
+            let slot = FeatureSlot(entries.len());
+            entries.push(RegisteredFeature {
+                digest,
+                codename: feature.codename().to_owned(),
+                description_digest: feature.description_digest(),
+                owner: FeatureOwner::Core,
+                core_builtin: Some(feature),
+                dependencies: deps,
+                preactivation_required: feature.preactivation_required(),
+                custom_feature_gate: feature.custom_feature_gate().map(str::to_owned),
+                enabled: true,
+                earliest_time_us: 0,
+                wasm_mask_bit: feature.wasm_mask_bit(),
+                activation_effect,
+                rule_slot: RuleFlagSlot::Core(feature.rule_flag_bit()),
+            });
+            let prev = by_digest.insert(digest, slot);
+            debug_assert!(
+                prev.is_none(),
+                "core protocol feature digests must be unique"
+            );
+        }
+
+        // Core-owned gated ML-DSA verify extension digest.
+        let alcor_digest = alcor_mldsa_verify_feature_digest();
+        let alcor_desc: Checksum256 = ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX
+            .parse()
+            .expect("valid ALCOR_MLDSA_VERIFY description digest hex");
+        let slot = FeatureSlot(entries.len());
+        entries.push(RegisteredFeature {
+            digest: alcor_digest,
+            codename: "ALCOR_MLDSA_VERIFY".to_owned(),
+            description_digest: alcor_desc,
+            owner: FeatureOwner::Core,
+            core_builtin: None,
+            dependencies: Vec::new(),
+            preactivation_required: true,
+            custom_feature_gate: Some(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE.to_owned()),
+            enabled: true,
+            earliest_time_us: 0,
+            wasm_mask_bit: 0,
+            activation_effect: Some(activate_alcor_mldsa_verify),
+            rule_slot: RuleFlagSlot::Core(RuleFlags::BIT_ALCOR_MLDSA_VERIFY_ACTIVATED),
+        });
+        let prev = by_digest.insert(alcor_digest, slot);
+        debug_assert!(
+            prev.is_none(),
+            "core-owned ALCOR_MLDSA_VERIFY digest must not collide with builtins"
+        );
+
+        Self {
+            entries,
+            by_digest,
+            profile_feature_count: 0,
+            enabled_custom_features: BTreeSet::new(),
+        }
+    }
+
+    /// Registers a non-Spring profile protocol feature keyed strictly by its 32-byte `digest`.
+    ///
+    /// Fails closed if:
+    /// - `reg.digest` matches any core-owned protocol feature digest,
+    /// - `reg.digest` was already registered,
+    /// - `reg.codename` is empty or contains ASCII control characters, or
+    /// - registering would exceed [`MAX_PROFILE_PROTOCOL_FEATURES`].
+    pub fn register(
+        &mut self,
+        reg: ProtocolFeatureRegistration,
+    ) -> Result<RuleFlagToken, FeatureRegistryError> {
+        if reg.codename.trim().is_empty() {
+            return Err(FeatureRegistryError::InvalidCodename {
+                digest: reg.digest,
+                reason: "codename must not be empty",
+            });
+        }
+        if reg.codename.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(FeatureRegistryError::InvalidCodename {
+                digest: reg.digest,
+                reason: "codename contains ASCII control characters",
+            });
+        }
+        if let Some(&existing_slot) = self.by_digest.get(&reg.digest) {
+            let existing = &self.entries[existing_slot.0];
+            if existing.owner == FeatureOwner::Core {
+                let core_codename = existing
+                    .core_builtin
+                    .map_or("ALCOR_MLDSA_VERIFY", ProtocolFeature::codename);
+                return Err(FeatureRegistryError::CoreOwnedDigest {
+                    digest: reg.digest,
+                    core_codename,
+                });
+            }
+            return Err(FeatureRegistryError::DuplicateDigest { digest: reg.digest });
+        }
+        if self.profile_feature_count >= MAX_PROFILE_PROTOCOL_FEATURES {
+            return Err(FeatureRegistryError::TooManyProfileFeatures {
+                max: MAX_PROFILE_PROTOCOL_FEATURES,
+            });
+        }
+        let bit_index = self.profile_feature_count;
+        self.profile_feature_count += 1;
+        let word = (bit_index / 64) as u8;
+        let mask = 1u64 << (bit_index % 64);
+        let rule_slot = RuleFlagSlot::Profile { word, mask };
+        let slot = FeatureSlot(self.entries.len());
+        self.entries.push(RegisteredFeature {
+            digest: reg.digest,
+            codename: reg.codename,
+            description_digest: reg.description_digest,
+            owner: FeatureOwner::Profile,
+            core_builtin: None,
+            dependencies: reg.dependencies,
+            preactivation_required: reg.preactivation_required,
+            custom_feature_gate: reg.custom_feature_gate,
+            enabled: reg.enabled,
+            earliest_time_us: reg.earliest_time_us,
+            wasm_mask_bit: 0,
+            activation_effect: reg.activation_effect,
+            rule_slot,
+        });
+        self.by_digest.insert(reg.digest, slot);
+        Ok(RuleFlagToken { slot: rule_slot })
+    }
+
+    /// Validates and binds `spec.extensions.custom_features` under the explicit `policy`.
+    pub fn apply_spec_custom_features(
+        &mut self,
+        spec: &ChainSpec,
+        policy: &CustomFeaturePolicy,
+    ) -> Result<&mut Self, FeatureRegistryError> {
+        for feature in &spec.extensions.custom_features {
+            validate_custom_feature_under_policy(
+                spec.extensions.profile.as_str(),
+                feature,
+                policy,
+                &self.entries,
+            )?;
+            self.enabled_custom_features.insert(feature.clone());
+        }
+        Ok(self)
+    }
+
+    /// Finalizes the builder into an immutable [`ProtocolFeatureRegistry`], verifying that all
+    /// declared dependency digests exist and form an acyclic DAG.
+    pub fn build(self) -> Result<ProtocolFeatureRegistry, FeatureRegistryError> {
+        for entry in &self.entries {
+            for dep in &entry.dependencies {
+                if !self.by_digest.contains_key(dep) {
+                    return Err(FeatureRegistryError::UnknownDependency {
+                        digest: entry.digest,
+                        dependency: *dep,
+                    });
+                }
+            }
+        }
+        // Detect self-dependencies and dependency cycles via 3-color DFS.
+        let mut color = vec![0u8; self.entries.len()]; // 0=unvisited, 1=visiting, 2=visited
+        for start in 0..self.entries.len() {
+            if color[start] != 0 {
+                continue;
+            }
+            let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+            color[start] = 1;
+            while let Some((node, dep_idx)) = stack.last_mut() {
+                let node_idx = *node;
+                if *dep_idx < self.entries[node_idx].dependencies.len() {
+                    let dep_digest = self.entries[node_idx].dependencies[*dep_idx];
+                    *dep_idx += 1;
+                    let dep_slot = self.by_digest[&dep_digest].0;
+                    match color[dep_slot] {
+                        1 => {
+                            return Err(FeatureRegistryError::DependencyCycle {
+                                digest: self.entries[dep_slot].digest,
+                            });
+                        }
+                        0 => {
+                            color[dep_slot] = 1;
+                            stack.push((dep_slot, 0));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color[node_idx] = 2;
+                    stack.pop();
+                }
+            }
+        }
+
+        let base_gate_flags = compute_core_gate_bits(&self.enabled_custom_features);
+        Ok(ProtocolFeatureRegistry {
+            entries: self.entries,
+            by_digest: self.by_digest,
+            profile_feature_count: self.profile_feature_count,
+            enabled_custom_features: self.enabled_custom_features,
+            base_gate_flags,
+        })
+    }
+}
+
+fn validate_custom_feature_under_policy(
+    profile_id: &str,
+    feature: &str,
+    policy: &CustomFeaturePolicy,
+    entries: &[RegisteredFeature],
+) -> Result<(), FeatureRegistryError> {
+    match policy {
+        CustomFeaturePolicy::SpringInheritSpec | CustomFeaturePolicy::InheritDeclared => Ok(()),
+        CustomFeaturePolicy::AllowOnly(allowed) => {
+            if allowed.contains(feature)
+                || entries.iter().any(|entry| {
+                    entry.owner == FeatureOwner::Profile
+                        && entry.custom_feature_gate.as_deref() == Some(feature)
+                })
+            {
+                Ok(())
+            } else {
+                Err(FeatureRegistryError::DisallowedCustomFeature {
+                    profile_id: profile_id.to_owned(),
+                    feature: feature.to_owned(),
+                })
+            }
+        }
+    }
+}
+
+fn compute_core_gate_bits(custom_features: &BTreeSet<String>) -> u64 {
+    let mut bits = 0u64;
+    if custom_features.contains("pq_signatures") {
+        bits |= RuleFlags::BIT_PQ_SIGNATURES_GATE;
+    }
+    if custom_features.contains("pq_savanna_finality") {
+        bits |= RuleFlags::BIT_PQ_SAVANNA_FINALITY_GATE;
+    }
+    if custom_features.contains("em_ed_keys") {
+        bits |= RuleFlags::BIT_EM_ED_KEYS_GATE;
+    }
+    if custom_features.contains(MODERN_CRYPTO_V2_CUSTOM_FEATURE) {
+        bits |= RuleFlags::BIT_MODERN_CRYPTO_V2_GATE;
+    }
+    if custom_features.contains(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE) {
+        bits |= RuleFlags::BIT_ALCOR_MLDSA_VERIFY_GATE;
+    }
+    bits
+}
+
+/// Immutable startup protocol-feature registry keyed strictly by 32-byte digest (`Checksum256`).
+///
+/// Holds all core-owned Spring protocol features, optional profile-registered protocol features,
+/// per-feature activation side effects, and the startup-validated `custom_features` bindings.
+/// Numeric feature slots remain strictly internal.
+#[derive(Debug, Clone)]
+pub struct ProtocolFeatureRegistry {
+    entries: Vec<RegisteredFeature>,
+    by_digest: HashMap<Checksum256, FeatureSlot>,
+    profile_feature_count: usize,
+    enabled_custom_features: BTreeSet<String>,
+    base_gate_flags: u64,
+}
+
+impl ProtocolFeatureRegistry {
+    /// Returns a [`ProtocolFeatureRegistryBuilder`] pre-populated with all core-owned features.
+    #[must_use]
+    pub fn builder() -> ProtocolFeatureRegistryBuilder {
+        ProtocolFeatureRegistryBuilder::new()
+    }
+
+    /// Returns the shared immutable core-only Spring [`ProtocolFeatureRegistry`] singleton (zero
+    /// per-call allocation).
+    #[must_use]
+    pub fn spring_shared() -> Arc<Self> {
+        static SPRING_REGISTRY: OnceLock<Arc<ProtocolFeatureRegistry>> = OnceLock::new();
+        Arc::clone(SPRING_REGISTRY.get_or_init(|| {
+            Arc::new(
+                ProtocolFeatureRegistryBuilder::new()
+                    .build()
+                    .expect("core Spring protocol feature registry is always valid"),
+            )
+        }))
+    }
+
+    /// Builds an immutable [`ProtocolFeatureRegistry`] configured for a standalone [`ChainSpec`]
+    /// using [`CustomFeaturePolicy::for_standalone_spec`].
+    #[must_use]
+    pub fn for_spec(spec: &ChainSpec) -> Arc<Self> {
+        if spec.extensions.custom_features.is_empty() {
+            return Self::spring_shared();
+        }
+        let policy = CustomFeaturePolicy::for_standalone_spec(spec);
+        Self::spring_shared()
+            .with_spec_custom_features(spec, &policy)
+            .expect("standalone spec custom_features policy accepts declared entries")
+    }
+
+    /// Returns a new [`Arc<ProtocolFeatureRegistry>`] cloned from `self` with
+    /// `spec.extensions.custom_features` validated and bound under `policy`.
+    pub fn with_spec_custom_features(
+        &self,
+        spec: &ChainSpec,
+        policy: &CustomFeaturePolicy,
+    ) -> Result<Arc<Self>, FeatureRegistryError> {
+        for feature in &spec.extensions.custom_features {
+            validate_custom_feature_under_policy(
+                spec.extensions.profile.as_str(),
+                feature,
+                policy,
+                &self.entries,
+            )?;
+        }
+        if spec.extensions.custom_features.is_empty() {
+            return Ok(Arc::new(self.clone()));
+        }
+        let mut next = self.clone();
+        for feature in &spec.extensions.custom_features {
+            next.enabled_custom_features.insert(feature.clone());
+        }
+        next.base_gate_flags = compute_core_gate_bits(&next.enabled_custom_features);
+        Ok(Arc::new(next))
+    }
+
+    /// Looks up a registered protocol feature strictly by its 32-byte `digest`.
+    #[must_use]
+    pub fn get_by_digest(&self, digest: &Checksum256) -> Option<&RegisteredFeature> {
+        self.by_digest.get(digest).map(|slot| &self.entries[slot.0])
+    }
+
+    /// Returns `true` iff `digest` is owned by core and cannot be registered or redefined by a
+    /// profile module.
+    #[must_use]
+    pub fn is_core_owned(&self, digest: &Checksum256) -> bool {
+        self.get_by_digest(digest)
+            .is_some_and(|entry| entry.owner == FeatureOwner::Core)
+    }
+
+    /// Returns an opaque [`RuleFlagToken`] for `digest` if registered in this registry.
+    #[must_use]
+    pub fn rule_flag_token(&self, digest: &Checksum256) -> Option<RuleFlagToken> {
+        self.get_by_digest(digest)
+            .map(RegisteredFeature::rule_flag_token)
+    }
+
+    /// Returns all registered protocol feature entries in deterministic registration order.
+    #[must_use]
+    pub fn entries(&self) -> &[RegisteredFeature] {
+        &self.entries
+    }
+
+    /// Returns the total number of registered protocol features (core + profile).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` iff no features are registered (always `false` since core owns 27 entries).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the number of non-core profile-registered protocol features.
+    #[must_use]
+    pub const fn profile_feature_count(&self) -> usize {
+        self.profile_feature_count
+    }
+
+    /// Returns the startup-validated `ChainSpec::extensions.custom_features` names bound into
+    /// this registry.
+    #[must_use]
+    pub const fn enabled_custom_features(&self) -> &BTreeSet<String> {
+        &self.enabled_custom_features
+    }
+
+    fn profile_entries_eq(&self, other: &Self) -> bool {
+        if self.profile_feature_count != other.profile_feature_count {
+            return false;
+        }
+        self.entries
+            .iter()
+            .filter(|e| e.owner == FeatureOwner::Profile)
+            .zip(
+                other
+                    .entries
+                    .iter()
+                    .filter(|e| e.owner == FeatureOwner::Profile),
+            )
+            .all(|(a, b)| {
+                a.digest == b.digest
+                    && a.codename == b.codename
+                    && a.dependencies == b.dependencies
+                    && a.preactivation_required == b.preactivation_required
+                    && a.custom_feature_gate == b.custom_feature_gate
+                    && a.enabled == b.enabled
+                    && a.earliest_time_us == b.earliest_time_us
+            })
+    }
+}
+
+/// Fork-safe per-block protocol rule flags computed **once** per block strictly from:
+/// - the immutable startup [`ProtocolFeatureRegistry`],
+/// - the fork parent's activated feature state, and
+/// - the protocol-feature activations verified in the block header being applied.
+///
+/// # Safety Invariants
+/// - NEVER computed from local node configuration, wall clock, or another fork's head.
+/// - NEVER cached by block height alone (competing forks at the same height carry independent
+///   `RuleFlags`).
+/// - Stack-allocated (`Copy`, 24 bytes, zero heap allocation) for O(1) per-tx/per-action checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuleFlags {
+    core_bits: u64,
+    profile_bits: [u64; 2],
+}
+
+impl RuleFlags {
+    const BIT_PREACTIVATE_FEATURE: u64 = 1 << 0;
+    const BIT_ONLY_LINK_TO_EXISTING_PERMISSION: u64 = 1 << 1;
+    const BIT_REPLACE_DEFERRED: u64 = 1 << 2;
+    const BIT_NO_DUPLICATE_DEFERRED_ID: u64 = 1 << 3;
+    const BIT_FIX_LINKAUTH_RESTRICTION: u64 = 1 << 4;
+    const BIT_DISALLOW_EMPTY_PRODUCER_SCHEDULE: u64 = 1 << 5;
+    const BIT_RESTRICT_ACTION_TO_SELF: u64 = 1 << 6;
+    const BIT_ONLY_BILL_FIRST_AUTHORIZER: u64 = 1 << 7;
+    const BIT_FORWARD_SETCODE: u64 = 1 << 8;
+    const BIT_GET_SENDER: u64 = 1 << 9;
+    const BIT_RAM_RESTRICTIONS: u64 = 1 << 10;
+    const BIT_WEBAUTHN_KEY: u64 = 1 << 11;
+    const BIT_WTMSIG_BLOCK_SIGNATURES: u64 = 1 << 12;
+    const BIT_ACTION_RETURN_VALUE: u64 = 1 << 13;
+    const BIT_BLOCKCHAIN_PARAMETERS: u64 = 1 << 14;
+    const BIT_GET_CODE_HASH: u64 = 1 << 15;
+    const BIT_CONFIGURABLE_WASM_LIMITS: u64 = 1 << 16;
+    const BIT_CRYPTO_PRIMITIVES: u64 = 1 << 17;
+    const BIT_GET_BLOCK_NUM: u64 = 1 << 18;
+    const BIT_BLS_PRIMITIVES: u64 = 1 << 19;
+    const BIT_DISABLE_DEFERRED_TRXS_STAGE_1: u64 = 1 << 20;
+    const BIT_DISABLE_DEFERRED_TRXS_STAGE_2: u64 = 1 << 21;
+    const BIT_SAVANNA: u64 = 1 << 22;
+    const BIT_PQ_SIGNATURES_ACTIVATED: u64 = 1 << 23;
+    const BIT_PQ_SAVANNA_FINALITY_ACTIVATED: u64 = 1 << 24;
+    const BIT_MODERN_CRYPTO_V2_ACTIVATED: u64 = 1 << 25;
+    const BIT_ALCOR_MLDSA_VERIFY_ACTIVATED: u64 = 1 << 26;
+    const BIT_PQ_SIGNATURES_GATE: u64 = 1 << 27;
+    const BIT_PQ_SAVANNA_FINALITY_GATE: u64 = 1 << 28;
+    const BIT_EM_ED_KEYS_GATE: u64 = 1 << 29;
+    const BIT_MODERN_CRYPTO_V2_GATE: u64 = 1 << 30;
+    const BIT_ALCOR_MLDSA_VERIFY_GATE: u64 = 1 << 31;
+
+    /// Computes per-block [`RuleFlags`] **once** strictly from `registry`, the fork parent's
+    /// activated feature digests (`parent_activated`), and the digests verified in the block
+    /// header being applied (`block_activations`).
+    #[must_use]
+    pub fn compute_from_digests<'a>(
+        registry: &ProtocolFeatureRegistry,
+        parent_activated: impl IntoIterator<Item = &'a Checksum256>,
+        block_activations: &[Checksum256],
+    ) -> Self {
+        let mut flags = Self {
+            core_bits: registry.base_gate_flags,
+            profile_bits: [0; 2],
+        };
+        for digest in parent_activated {
+            flags.apply_digest(registry, digest, &registry.enabled_custom_features);
+        }
+        for digest in block_activations {
+            flags.apply_digest(registry, digest, &registry.enabled_custom_features);
+        }
+        flags
+    }
+
+    /// Computes per-block [`RuleFlags`] **once** strictly from the fork parent's [`FeatureSet`]
+    /// state and the protocol-feature activations verified in the block header being applied.
+    ///
+    /// Fast path: when `block_activations` is empty, copies the fork parent's already-derived
+    /// 24-byte flags in O(1) without touching any height cache or global state.
+    #[must_use]
+    pub fn compute_for_block(parent: &FeatureSet, block_activations: &[Checksum256]) -> Self {
+        let mut flags = parent.cached_rule_flags;
+        if !block_activations.is_empty() {
+            let registry = parent.registry();
+            for digest in block_activations {
+                flags.apply_digest(registry, digest, &parent.custom_features);
+            }
+        }
+        flags
+    }
+
+    fn compute_from_feature_set(features: &FeatureSet) -> Self {
+        let registry = features.registry();
+        let mut flags = Self {
+            core_bits: compute_core_gate_bits(&features.custom_features),
+            profile_bits: [0; 2],
+        };
+        for &builtin in features.activated.keys() {
+            flags.core_bits |= builtin.rule_flag_bit();
+        }
+        for digest in &features.activated_digests {
+            flags.apply_digest(registry, digest, &features.custom_features);
+        }
+        flags
+    }
+
+    fn apply_digest(
+        &mut self,
+        registry: &ProtocolFeatureRegistry,
+        digest: &Checksum256,
+        custom_features: &BTreeSet<String>,
+    ) {
+        let Some(entry) = registry.get_by_digest(digest) else {
+            return;
+        };
+        match entry.rule_slot {
+            RuleFlagSlot::Core(bit) => {
+                self.core_bits |= bit;
+            }
+            RuleFlagSlot::Profile { word, mask } => {
+                if entry
+                    .custom_feature_gate()
+                    .is_none_or(|gate| custom_features.contains(gate))
+                {
+                    self.profile_bits[usize::from(word)] |= mask;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff the opaque [`RuleFlagToken`] (from [`ProtocolFeatureRegistry`]) is active.
+    #[must_use]
+    #[inline]
+    pub const fn is_token_active(&self, token: RuleFlagToken) -> bool {
+        match token.slot {
+            RuleFlagSlot::Core(Self::BIT_MODERN_CRYPTO_V2_ACTIVATED) => {
+                self.is_modern_crypto_v2_activated()
+            }
+            RuleFlagSlot::Core(Self::BIT_ALCOR_MLDSA_VERIFY_ACTIVATED) => {
+                self.is_alcor_mldsa_verify_activated()
+            }
+            RuleFlagSlot::Core(bit) => (self.core_bits & bit) != 0,
+            RuleFlagSlot::Profile { word, mask } => (self.profile_bits[word as usize] & mask) != 0,
+        }
+    }
+
+    /// Returns `true` iff `digest` (core or profile-registered) is active in `self` according to
+    /// `registry`.
+    #[must_use]
+    pub fn is_digest_active(
+        &self,
+        digest: &Checksum256,
+        registry: &ProtocolFeatureRegistry,
+    ) -> bool {
+        registry
+            .get_by_digest(digest)
+            .is_some_and(|entry| self.is_token_active(entry.rule_flag_token()))
+    }
+
+    /// Returns `true` iff the core `feature` digest is activated in this block's flags.
+    #[must_use]
+    #[inline]
+    pub const fn is_core_activated(&self, feature: ProtocolFeature) -> bool {
+        (self.core_bits & feature.rule_flag_bit()) != 0
+    }
+
+    /// Returns `true` iff `PREACTIVATE_FEATURE` is active.
+    #[must_use]
+    #[inline]
+    pub const fn preactivate_feature_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_PREACTIVATE_FEATURE) != 0
+    }
+
+    /// Returns `true` iff `ONLY_LINK_TO_EXISTING_PERMISSION` is active.
+    #[must_use]
+    #[inline]
+    pub const fn only_link_to_existing_permission_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_ONLY_LINK_TO_EXISTING_PERMISSION) != 0
+    }
+
+    /// Returns `true` iff `REPLACE_DEFERRED` is active.
+    #[must_use]
+    #[inline]
+    pub const fn replace_deferred_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_REPLACE_DEFERRED) != 0
+    }
+
+    /// Returns `true` iff `NO_DUPLICATE_DEFERRED_ID` is active.
+    #[must_use]
+    #[inline]
+    pub const fn no_duplicate_deferred_id_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_NO_DUPLICATE_DEFERRED_ID) != 0
+    }
+
+    /// Returns `true` iff `FIX_LINKAUTH_RESTRICTION` is active.
+    #[must_use]
+    #[inline]
+    pub const fn fix_linkauth_restriction_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_FIX_LINKAUTH_RESTRICTION) != 0
+    }
+
+    /// Returns `true` iff `DISALLOW_EMPTY_PRODUCER_SCHEDULE` is active.
+    #[must_use]
+    #[inline]
+    pub const fn disallow_empty_producer_schedule_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_DISALLOW_EMPTY_PRODUCER_SCHEDULE) != 0
+    }
+
+    /// Returns `true` iff `RESTRICT_ACTION_TO_SELF` is active.
+    #[must_use]
+    #[inline]
+    pub const fn restrict_action_to_self_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_RESTRICT_ACTION_TO_SELF) != 0
+    }
+
+    /// Returns `true` iff `ONLY_BILL_FIRST_AUTHORIZER` is active.
+    #[must_use]
+    #[inline]
+    pub const fn only_bill_first_authorizer_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_ONLY_BILL_FIRST_AUTHORIZER) != 0
+    }
+
+    /// Returns `true` iff `FORWARD_SETCODE` is active.
+    #[must_use]
+    #[inline]
+    pub const fn forward_setcode_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_FORWARD_SETCODE) != 0
+    }
+
+    /// Returns `true` iff `GET_SENDER` is active.
+    #[must_use]
+    #[inline]
+    pub const fn get_sender_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_GET_SENDER) != 0
+    }
+
+    /// Returns `true` iff `RAM_RESTRICTIONS` is active.
+    #[must_use]
+    #[inline]
+    pub const fn ram_restrictions_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_RAM_RESTRICTIONS) != 0
+    }
+
+    /// Returns `true` iff `WEBAUTHN_KEY` is active.
+    #[must_use]
+    #[inline]
+    pub const fn webauthn_key_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_WEBAUTHN_KEY) != 0
+    }
+
+    /// Returns `true` iff `WTMSIG_BLOCK_SIGNATURES` is active.
+    #[must_use]
+    #[inline]
+    pub const fn wtmsig_block_signatures_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_WTMSIG_BLOCK_SIGNATURES) != 0
+    }
+
+    /// Returns `true` iff `ACTION_RETURN_VALUE` is active.
+    #[must_use]
+    #[inline]
+    pub const fn action_return_value_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_ACTION_RETURN_VALUE) != 0
+    }
+
+    /// Returns `true` iff `BLOCKCHAIN_PARAMETERS` is active.
+    #[must_use]
+    #[inline]
+    pub const fn blockchain_parameters_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_BLOCKCHAIN_PARAMETERS) != 0
+    }
+
+    /// Returns `true` iff `GET_CODE_HASH` is active.
+    #[must_use]
+    #[inline]
+    pub const fn get_code_hash_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_GET_CODE_HASH) != 0
+    }
+
+    /// Returns `true` iff `CONFIGURABLE_WASM_LIMITS2` is active.
+    #[must_use]
+    #[inline]
+    pub const fn configurable_wasm_limits_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_CONFIGURABLE_WASM_LIMITS) != 0
+    }
+
+    /// Returns `true` iff `CRYPTO_PRIMITIVES` is active.
+    #[must_use]
+    #[inline]
+    pub const fn crypto_primitives_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_CRYPTO_PRIMITIVES) != 0
+    }
+
+    /// Returns `true` iff `GET_BLOCK_NUM` is active.
+    #[must_use]
+    #[inline]
+    pub const fn get_block_num_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_GET_BLOCK_NUM) != 0
+    }
+
+    /// Returns `true` iff `BLS_PRIMITIVES2` is active.
+    #[must_use]
+    #[inline]
+    pub const fn bls_primitives_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_BLS_PRIMITIVES) != 0
+    }
+
+    /// Returns `true` iff `DISABLE_DEFERRED_TRXS_STAGE_1` is active.
+    #[must_use]
+    #[inline]
+    pub const fn disable_deferred_trxs_stage1_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_DISABLE_DEFERRED_TRXS_STAGE_1) != 0
+    }
+
+    /// Returns `true` iff `DISABLE_DEFERRED_TRXS_STAGE_2` is active.
+    #[must_use]
+    #[inline]
+    pub const fn disable_deferred_trxs_stage2_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_DISABLE_DEFERRED_TRXS_STAGE_2) != 0
+    }
+
+    /// Returns `true` iff `SAVANNA` is active.
+    #[must_use]
+    #[inline]
+    pub const fn savanna_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_SAVANNA) != 0
+    }
+
+    /// Returns `true` iff `EM` and `ED` public key types are enabled via `ChainSpec`.
+    #[must_use]
+    #[inline]
+    pub const fn em_ed_keys_enabled(&self) -> bool {
+        (self.core_bits & Self::BIT_EM_ED_KEYS_GATE) != 0
+    }
+
+    /// Returns `true` iff `MLDSA_VERIFY` is both gated on and activated on-chain.
+    #[must_use]
+    #[inline]
+    pub const fn is_alcor_mldsa_verify_activated(&self) -> bool {
+        (self.core_bits
+            & (Self::BIT_ALCOR_MLDSA_VERIFY_ACTIVATED | Self::BIT_ALCOR_MLDSA_VERIFY_GATE))
+            == (Self::BIT_ALCOR_MLDSA_VERIFY_ACTIVATED | Self::BIT_ALCOR_MLDSA_VERIFY_GATE)
+    }
+
+    /// Returns `true` iff `MODERN_CRYPTO_V2` is both gated on and activated on-chain.
+    #[must_use]
+    #[inline]
+    pub const fn is_modern_crypto_v2_activated(&self) -> bool {
+        (self.core_bits & (Self::BIT_MODERN_CRYPTO_V2_ACTIVATED | Self::BIT_MODERN_CRYPTO_V2_GATE))
+            == (Self::BIT_MODERN_CRYPTO_V2_ACTIVATED | Self::BIT_MODERN_CRYPTO_V2_GATE)
+    }
+
+    /// Returns `true` iff `PQ_SIGNATURES` is activated or enabled via `custom_features`.
+    #[must_use]
+    #[inline]
+    pub const fn is_pq_signatures_enabled(&self) -> bool {
+        (self.core_bits & (Self::BIT_PQ_SIGNATURES_ACTIVATED | Self::BIT_PQ_SIGNATURES_GATE)) != 0
+    }
+
+    /// Returns `true` iff `PQ_SAVANNA_FINALITY` is activated or enabled via `custom_features`.
+    #[must_use]
+    #[inline]
+    pub const fn is_pq_savanna_finality_enabled(&self) -> bool {
+        (self.core_bits
+            & (Self::BIT_PQ_SAVANNA_FINALITY_ACTIVATED | Self::BIT_PQ_SAVANNA_FINALITY_GATE))
+            != 0
+    }
+
+    /// Shadow/test parity check verifying that every predicate on `self` matches the legacy
+    /// [`FeatureSet`] predicates identically (all 23 Spring builtins, all core gated features,
+    /// and all profile-registered protocol features).
+    pub fn verify_matches_feature_set(&self, features: &FeatureSet) -> Result<(), String> {
+        for feature in ProtocolFeature::known_features() {
+            let expected = features.is_activated(feature);
+            let actual = self.is_core_activated(feature);
+            if actual != expected {
+                return Err(format!(
+                    "RuleFlags mismatch for core feature {:?}: rule_flags={actual} != feature_set={expected}",
+                    feature
+                ));
+            }
+        }
+        let checks: &[(&str, bool, bool)] = &[
+            (
+                "fix_linkauth_restriction_enabled",
+                self.fix_linkauth_restriction_enabled(),
+                features.fix_linkauth_restriction_enabled(),
+            ),
+            (
+                "disable_deferred_trxs_stage1_enabled",
+                self.disable_deferred_trxs_stage1_enabled(),
+                features.disable_deferred_trxs_stage1_enabled(),
+            ),
+            (
+                "no_duplicate_deferred_id_enabled",
+                self.no_duplicate_deferred_id_enabled(),
+                features.no_duplicate_deferred_id_enabled(),
+            ),
+            (
+                "only_bill_first_authorizer_enabled",
+                self.only_bill_first_authorizer_enabled(),
+                features.only_bill_first_authorizer_enabled(),
+            ),
+            (
+                "action_return_value_enabled",
+                self.action_return_value_enabled(),
+                features.action_return_value_enabled(),
+            ),
+            (
+                "ram_restrictions_enabled",
+                self.ram_restrictions_enabled(),
+                features.ram_restrictions_enabled(),
+            ),
+            (
+                "savanna_enabled",
+                self.savanna_enabled(),
+                features.savanna_enabled(),
+            ),
+            (
+                "restrict_action_to_self_enabled",
+                self.restrict_action_to_self_enabled(),
+                features.restrict_action_to_self_enabled(),
+            ),
+            (
+                "replace_deferred_enabled",
+                self.replace_deferred_enabled(),
+                features.replace_deferred_enabled(),
+            ),
+            (
+                "forward_setcode_enabled",
+                self.forward_setcode_enabled(),
+                features.forward_setcode_enabled(),
+            ),
+            (
+                "disallow_empty_producer_schedule_enabled",
+                self.disallow_empty_producer_schedule_enabled(),
+                features.disallow_empty_producer_schedule_enabled(),
+            ),
+            (
+                "configurable_wasm_limits_enabled",
+                self.configurable_wasm_limits_enabled(),
+                features.configurable_wasm_limits_enabled(),
+            ),
+            (
+                "em_ed_keys_enabled",
+                self.em_ed_keys_enabled(),
+                features.em_ed_keys_enabled(),
+            ),
+            (
+                "is_alcor_mldsa_verify_activated",
+                self.is_alcor_mldsa_verify_activated(),
+                features.is_alcor_mldsa_verify_activated(),
+            ),
+            (
+                "is_modern_crypto_v2_activated",
+                self.is_modern_crypto_v2_activated(),
+                features.is_modern_crypto_v2_activated(),
+            ),
+            (
+                "is_pq_signatures_enabled",
+                self.is_pq_signatures_enabled(),
+                features.is_pq_signatures_enabled(),
+            ),
+            (
+                "is_pq_savanna_finality_enabled",
+                self.is_pq_savanna_finality_enabled(),
+                features.is_pq_savanna_finality_enabled(),
+            ),
+        ];
+        for &(name, actual, expected) in checks {
+            if actual != expected {
+                return Err(format!(
+                    "RuleFlags predicate mismatch for {name}: rule_flags={actual} != feature_set={expected}"
+                ));
+            }
+        }
+        let registry = features.registry();
+        for entry in registry.entries() {
+            if entry.owner == FeatureOwner::Profile {
+                let expected = features.is_digest_activated(&entry.digest)
+                    && entry
+                        .custom_feature_gate()
+                        .is_none_or(|gate| features.has_custom_feature(gate));
+                let actual = self.is_token_active(entry.rule_flag_token());
+                if actual != expected {
+                    return Err(format!(
+                        "RuleFlags mismatch for profile feature '{}' ({}): rule_flags={actual} != feature_set={expected}",
+                        entry.codename, entry.digest
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -495,11 +1854,8 @@ const fn default_true() -> bool {
     true
 }
 
-/// Active protocol feature set for a chain state at a given block height.
-///
-/// Code queries `FeatureSet` explicitly rather than using compile-time feature flags.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FeatureSet {
+struct FeatureSetWire {
     activated: BTreeMap<ProtocolFeature, u32>,
     activated_digests: BTreeSet<Checksum256>,
     #[serde(default)]
@@ -513,6 +1869,85 @@ pub struct FeatureSet {
     custom_feature_specs: BTreeMap<Checksum256, CustomFeatureSpec>,
 }
 
+/// Active protocol feature set for a chain state at a given block height, backed by an immutable
+/// startup [`ProtocolFeatureRegistry`] keyed strictly by 32-byte digest.
+///
+/// Code queries `FeatureSet` / per-block [`RuleFlags`] explicitly rather than using compile-time
+/// feature flags.
+#[derive(Debug, Clone)]
+pub struct FeatureSet {
+    registry: Arc<ProtocolFeatureRegistry>,
+    activated: BTreeMap<ProtocolFeature, u32>,
+    activated_digests: BTreeSet<Checksum256>,
+    activated_digest_blocks: BTreeMap<Checksum256, u32>,
+    custom_features: BTreeSet<String>,
+    disabled_digests: BTreeSet<Checksum256>,
+    earliest_activation_times_us: BTreeMap<Checksum256, i64>,
+    custom_feature_specs: BTreeMap<Checksum256, CustomFeatureSpec>,
+    cached_rule_flags: RuleFlags,
+}
+
+impl Default for FeatureSet {
+    fn default() -> Self {
+        Self::from_registry(ProtocolFeatureRegistry::spring_shared())
+    }
+}
+
+impl PartialEq for FeatureSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.activated == other.activated
+            && self.activated_digests == other.activated_digests
+            && self.activated_digest_blocks == other.activated_digest_blocks
+            && self.custom_features == other.custom_features
+            && self.disabled_digests == other.disabled_digests
+            && self.earliest_activation_times_us == other.earliest_activation_times_us
+            && self.custom_feature_specs == other.custom_feature_specs
+            && self.registry.profile_entries_eq(&other.registry)
+    }
+}
+
+impl Eq for FeatureSet {}
+
+impl Serialize for FeatureSet {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        FeatureSetWire {
+            activated: self.activated.clone(),
+            activated_digests: self.activated_digests.clone(),
+            activated_digest_blocks: self.activated_digest_blocks.clone(),
+            custom_features: self.custom_features.clone(),
+            disabled_digests: self.disabled_digests.clone(),
+            earliest_activation_times_us: self.earliest_activation_times_us.clone(),
+            custom_feature_specs: self.custom_feature_specs.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FeatureSet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = FeatureSetWire::deserialize(deserializer)?;
+        let mut set = Self {
+            registry: ProtocolFeatureRegistry::spring_shared(),
+            activated: wire.activated,
+            activated_digests: wire.activated_digests,
+            activated_digest_blocks: wire.activated_digest_blocks,
+            custom_features: wire.custom_features,
+            disabled_digests: wire.disabled_digests,
+            earliest_activation_times_us: wire.earliest_activation_times_us,
+            custom_feature_specs: wire.custom_feature_specs,
+            cached_rule_flags: RuleFlags::default(),
+        };
+        set.recompute_rule_flags();
+        Ok(set)
+    }
+}
+
 impl FeatureSet {
     /// Creates an empty Spring feature set (pre-activation genesis state).
     #[must_use]
@@ -520,12 +1955,52 @@ impl FeatureSet {
         Self::default()
     }
 
-    /// Creates a feature set configured from `spec.extensions.custom_features`.
+    /// Creates an empty feature set backed by the startup [`ProtocolFeatureRegistry`],
+    /// inheriting the registry's policy-validated `enabled_custom_features`.
+    #[must_use]
+    pub fn from_registry(registry: Arc<ProtocolFeatureRegistry>) -> Self {
+        let custom_features = registry.enabled_custom_features().clone();
+        let cached_rule_flags = RuleFlags {
+            core_bits: registry.base_gate_flags,
+            profile_bits: [0; 2],
+        };
+        Self {
+            registry,
+            activated: BTreeMap::new(),
+            activated_digests: BTreeSet::new(),
+            activated_digest_blocks: BTreeMap::new(),
+            custom_features,
+            disabled_digests: BTreeSet::new(),
+            earliest_activation_times_us: BTreeMap::new(),
+            custom_feature_specs: BTreeMap::new(),
+            cached_rule_flags,
+        }
+    }
+
+    /// Creates a feature set configured from `spec` via [`ProtocolFeatureRegistry::for_spec`].
     #[must_use]
     pub fn from_spec(spec: &ChainSpec) -> Self {
-        let mut set = Self::empty();
-        for custom in &spec.extensions.custom_features {
-            set.enable_custom_feature(custom.clone());
+        Self::from_registry(ProtocolFeatureRegistry::for_spec(spec))
+    }
+
+    /// Creates a post-Savanna Spring feature set backed by `registry` with all 23 builtin Spring
+    /// features active as of `activation_block`.
+    #[must_use]
+    pub fn all_savanna_active_with_registry(
+        registry: Arc<ProtocolFeatureRegistry>,
+        activation_block: u32,
+    ) -> Self {
+        let mut set = Self::from_registry(registry);
+        for entry in set.registry.entries().to_vec() {
+            if let Some(feature) = entry.core_builtin
+                && feature.custom_feature_gate().is_none()
+            {
+                let digest = entry.digest;
+                set.activated.insert(feature, activation_block);
+                set.activated_digests.insert(digest);
+                set.activated_digest_blocks.insert(digest, activation_block);
+                set.cached_rule_flags.core_bits |= feature.rule_flag_bit();
+            }
         }
         set
     }
@@ -534,14 +2009,40 @@ impl FeatureSet {
     /// as of `activation_block` (the standard baseline for v8 snapshot-forward replay).
     #[must_use]
     pub fn all_savanna_active(activation_block: u32) -> Self {
-        let mut set = Self::empty();
-        for feature in ProtocolFeature::ALL {
-            let digest = feature.default_digest();
-            set.activated.insert(feature, activation_block);
-            set.activated_digests.insert(digest);
-            set.activated_digest_blocks.insert(digest, activation_block);
-        }
-        set
+        Self::all_savanna_active_with_registry(
+            ProtocolFeatureRegistry::spring_shared(),
+            activation_block,
+        )
+    }
+
+    /// Returns a shared reference to the backing startup [`ProtocolFeatureRegistry`].
+    #[must_use]
+    pub fn registry(&self) -> &ProtocolFeatureRegistry {
+        &self.registry
+    }
+
+    /// Returns a reference to the backing `Arc<ProtocolFeatureRegistry>`.
+    #[must_use]
+    pub const fn registry_arc(&self) -> &Arc<ProtocolFeatureRegistry> {
+        &self.registry
+    }
+
+    /// Returns the fork-head [`RuleFlags`] derived from this feature set's backing registry and
+    /// activated digests (never height-cached).
+    #[must_use]
+    #[inline]
+    pub const fn rule_flags(&self) -> RuleFlags {
+        self.cached_rule_flags
+    }
+
+    /// Returns all currently activated protocol feature digests on this fork head.
+    #[must_use]
+    pub const fn activated_digests(&self) -> &BTreeSet<Checksum256> {
+        &self.activated_digests
+    }
+
+    fn recompute_rule_flags(&mut self) {
+        self.cached_rule_flags = RuleFlags::compute_from_feature_set(self);
     }
 
     /// Activates a Spring `feature` at `block_num` after verifying chain-spec gating (for PQ
@@ -575,26 +2076,26 @@ impl FeatureSet {
         self.activated.insert(feature, block_num);
         self.activated_digests.insert(digest);
         self.activated_digest_blocks.insert(digest, block_num);
+        self.cached_rule_flags.core_bits |= feature.rule_flag_bit();
         Ok(())
     }
 
-    /// Registers a chain-specific fork feature (from `ChainSpec::extensions.custom_features`).
+    /// Enables a named fork feature (`ChainSpec::extensions.custom_features`) on this feature set.
     ///
-    /// When [`ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE`] (`"alcor_mldsa_verify"`) is enabled, this
-    /// automatically registers Alcor's `MLDSA_VERIFY` custom protocol feature
-    /// specification ([`alcor_mldsa_verify_feature_digest`]) so `preactivate_feature` and
-    /// block-header activation recognize it with preactivation required and zero dependencies.
+    /// Core-owned gated digests (such as [`ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE`],
+    /// [`MODERN_CRYPTO_V2_CUSTOM_FEATURE`], `"pq_signatures"`, and `"pq_savanna_finality"`) are
+    /// pre-registered in [`ProtocolFeatureRegistry`] and unlocked automatically when their gate
+    /// name is enabled here.
     pub fn enable_custom_feature(&mut self, name: impl Into<String>) {
-        let name = name.into();
-        if name == ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE {
-            self.register_alcor_mldsa_verify_feature();
-        }
-        self.custom_features.insert(name);
+        self.custom_features.insert(name.into());
+        self.recompute_rule_flags();
     }
 
-    /// Registers Alcor Chain's `MLDSA_VERIFY` custom protocol feature spec on this [`FeatureSet`].
+    /// Unlocks the core-owned `MLDSA_VERIFY` protocol feature gate on this [`FeatureSet`].
     pub fn register_alcor_mldsa_verify_feature(&mut self) {
-        self.register_custom_feature_spec(alcor_mldsa_verify_feature_digest(), Vec::new(), true, 0);
+        self.custom_features
+            .insert(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE.to_owned());
+        self.recompute_rule_flags();
     }
 
     /// Subjectively disables a protocol feature digest (`protocol_feature_subjective_restrictions::enabled = false`).
@@ -610,8 +2111,10 @@ impl FeatureSet {
     }
 
     /// Registers a custom protocol feature specification (digest + prerequisite digests +
-    /// subjective restrictions, with `preactivation_required = true`) for chains that define
-    /// fork-specific protocol features.
+    /// subjective restrictions, with `preactivation_required = true`) for tests or forks.
+    ///
+    /// Core-owned digests in [`ProtocolFeatureRegistry`] cannot be shadowed or redefined; prefer
+    /// startup registration through [`ProtocolFeatureRegistryBuilder::register`].
     pub fn register_custom_feature_spec(
         &mut self,
         digest: Checksum256,
@@ -629,6 +2132,9 @@ impl FeatureSet {
     }
 
     /// Registers a custom protocol feature specification with explicit `preactivation_required`.
+    ///
+    /// Core-owned digests in [`ProtocolFeatureRegistry`] are never shadowed by dynamic custom
+    /// specs.
     pub fn register_custom_feature_spec_with_preactivation(
         &mut self,
         digest: Checksum256,
@@ -637,6 +2143,9 @@ impl FeatureSet {
         earliest_time_us: i64,
         preactivation_required: bool,
     ) {
+        if self.registry.is_core_owned(&digest) {
+            return;
+        }
         self.custom_feature_specs.insert(
             digest,
             CustomFeatureSpec {
@@ -652,40 +2161,35 @@ impl FeatureSet {
     /// `disabled` or `earliest_allowed_activation_time` restrictions).
     #[must_use]
     pub fn is_known_digest(&self, digest: &Checksum256) -> bool {
-        if self.custom_feature_specs.contains_key(digest) {
-            return true;
-        }
-        ProtocolFeature::from_default_digest(digest).is_some_and(|feature| {
-            feature
+        if let Some(entry) = self.registry.get_by_digest(digest) {
+            return entry
                 .custom_feature_gate()
-                .is_none_or(|gate| self.has_custom_feature(gate))
-        })
+                .is_none_or(|gate| self.has_custom_feature(gate));
+        }
+        self.custom_feature_specs.contains_key(digest)
     }
 
     fn dependencies_for_digest(&self, digest: &Checksum256) -> Vec<Checksum256> {
+        if let Some(entry) = self.registry.get_by_digest(digest) {
+            return entry.dependencies().to_vec();
+        }
         if let Some(spec) = self.custom_feature_specs.get(digest) {
             return spec.dependencies.clone();
         }
-        ProtocolFeature::from_default_digest(digest)
-            .map(|builtin| {
-                builtin
-                    .dependencies()
-                    .iter()
-                    .map(|dep| dep.default_digest())
-                    .collect()
-            })
-            .unwrap_or_default()
+        Vec::new()
     }
 
     /// Returns `true` iff `digest` requires prior `preactivate_feature` before header activation
     /// (`controller.cpp:3293`).
     #[must_use]
     pub fn requires_preactivation(&self, digest: &Checksum256) -> bool {
+        if let Some(entry) = self.registry.get_by_digest(digest) {
+            return entry.preactivation_required();
+        }
         if let Some(spec) = self.custom_feature_specs.get(digest) {
             return spec.preactivation_required;
         }
-        ProtocolFeature::from_default_digest(digest)
-            .is_none_or(ProtocolFeature::preactivation_required)
+        true
     }
 
     /// Returns `true` iff non-system contracts are allowed to link actions named
@@ -787,6 +2291,24 @@ impl FeatureSet {
         self.activated.remove(&feature);
         self.activated_digests.remove(&digest);
         self.activated_digest_blocks.remove(&digest);
+        self.recompute_rule_flags();
+    }
+
+    fn effective_earliest_time_us(&self, digest: &Checksum256) -> i64 {
+        self.earliest_activation_times_us
+            .get(digest)
+            .copied()
+            .or_else(|| {
+                self.registry
+                    .get_by_digest(digest)
+                    .map(RegisteredFeature::earliest_time_us)
+            })
+            .or_else(|| {
+                self.custom_feature_specs
+                    .get(digest)
+                    .map(|s| s.earliest_time_us)
+            })
+            .unwrap_or(0)
     }
 
     /// Mirrors Spring `controller_impl::check_protocol_features` (`controller.cpp:3692-3742`):
@@ -836,16 +2358,7 @@ impl FeatureSet {
                     return Err(FeatureError::Disabled(*digest));
                 }
                 FeatureRecognitionStatus::TooEarly => {
-                    let earliest_time_us = self
-                        .earliest_activation_times_us
-                        .get(digest)
-                        .copied()
-                        .or_else(|| {
-                            self.custom_feature_specs
-                                .get(digest)
-                                .map(|s| s.earliest_time_us)
-                        })
-                        .unwrap_or(0);
+                    let earliest_time_us = self.effective_earliest_time_us(digest);
                     return Err(FeatureError::TooEarly {
                         digest: *digest,
                         now_us,
@@ -881,24 +2394,23 @@ impl FeatureSet {
 
     /// Mirrors `protocol_feature_set::is_recognized(digest, now)` (`protocol_feature_manager.cpp:508-522`).
     ///
-    /// Recognizes Spring builtins (and spec-gated PQ/fork extensions) plus registered custom
-    /// feature specs; any other digest is [`FeatureRecognitionStatus::Unrecognized`].
+    /// Recognizes core features and profile-registered features in [`ProtocolFeatureRegistry`]
+    /// (respecting `custom_feature_gate` and subjective restrictions) plus legacy dynamic specs;
+    /// any other digest is [`FeatureRecognitionStatus::Unrecognized`].
     #[must_use]
     pub fn is_recognized(&self, digest: &Checksum256, now_us: i64) -> FeatureRecognitionStatus {
         let (base_enabled, base_earliest_us) =
-            if let Some(spec) = self.custom_feature_specs.get(digest) {
-                (spec.enabled, spec.earliest_time_us)
-            } else {
-                let Some(feature) = ProtocolFeature::from_default_digest(digest) else {
-                    return FeatureRecognitionStatus::Unrecognized;
-                };
-                if let Some(gate) = feature.custom_feature_gate()
+            if let Some(entry) = self.registry.get_by_digest(digest) {
+                if let Some(gate) = entry.custom_feature_gate()
                     && !self.has_custom_feature(gate)
                 {
                     return FeatureRecognitionStatus::Unrecognized;
                 }
-                // Spring `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
-                (true, 0)
+                (entry.enabled(), entry.earliest_time_us())
+            } else if let Some(spec) = self.custom_feature_specs.get(digest) {
+                (spec.enabled, spec.earliest_time_us)
+            } else {
+                return FeatureRecognitionStatus::Unrecognized;
             };
 
         if !base_enabled || self.disabled_digests.contains(digest) {
@@ -936,16 +2448,7 @@ impl FeatureSet {
                 return Err(FeatureError::Disabled(*digest));
             }
             FeatureRecognitionStatus::TooEarly => {
-                let earliest_time_us = self
-                    .earliest_activation_times_us
-                    .get(digest)
-                    .copied()
-                    .or_else(|| {
-                        self.custom_feature_specs
-                            .get(digest)
-                            .map(|s| s.earliest_time_us)
-                    })
-                    .unwrap_or(0);
+                let earliest_time_us = self.effective_earliest_time_us(digest);
                 return Err(FeatureError::TooEarly {
                     digest: *digest,
                     now_us,
@@ -998,7 +2501,9 @@ impl FeatureSet {
         if let Some(&bn) = self.activated_digest_blocks.get(digest) {
             return Some(bn);
         }
-        ProtocolFeature::from_default_digest(digest)
+        self.registry
+            .get_by_digest(digest)
+            .and_then(|entry| entry.core_builtin)
             .and_then(|builtin| self.activated.get(&builtin).copied())
     }
 
@@ -1040,6 +2545,8 @@ impl FeatureSet {
     /// `protocol_state_object`).
     pub fn activate_digest(&mut self, digest: Checksum256) {
         self.activated_digests.insert(digest);
+        self.cached_rule_flags
+            .apply_digest(&self.registry, &digest, &self.custom_features);
     }
 
     /// Records an activated protocol feature digest at `block_num`, also marking the matching
@@ -1049,9 +2556,13 @@ impl FeatureSet {
         self.activated_digest_blocks
             .entry(digest)
             .or_insert(block_num);
-        if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
+        if let Some(entry) = self.registry.get_by_digest(&digest)
+            && let Some(builtin) = entry.core_builtin
+        {
             self.activated.entry(builtin).or_insert(block_num);
         }
+        self.cached_rule_flags
+            .apply_digest(&self.registry, &digest, &self.custom_features);
     }
 
     /// Returns `true` if `digest` is present in the activated protocol feature digest set.
@@ -1060,7 +2571,9 @@ impl FeatureSet {
         if self.activated_digests.contains(digest) {
             return true;
         }
-        ProtocolFeature::from_default_digest(digest)
+        self.registry
+            .get_by_digest(digest)
+            .and_then(|entry| entry.core_builtin)
             .is_some_and(|builtin| self.activated.contains_key(&builtin))
     }
 
@@ -1291,5 +2804,34 @@ mod tests {
             .expect("alcor recognizes MLDSA_VERIFY preactivation");
         alcor.activate_digest_at(digest, 2);
         assert!(alcor.is_alcor_mldsa_verify_activated());
+    }
+
+    #[test]
+    fn rule_flags_survive_feature_set_serde_and_detect_divergence() {
+        let mut fs = FeatureSet::all_savanna_active(10);
+        fs.enable_custom_feature("em_ed_keys");
+        fs.enable_custom_feature(MODERN_CRYPTO_V2_CUSTOM_FEATURE);
+        fs.activate_digest_at(ProtocolFeature::ModernCryptoV2.default_digest(), 11);
+        assert_eq!(fs.rule_flags().verify_matches_feature_set(&fs), Ok(()));
+        assert!(fs.rule_flags().is_modern_crypto_v2_activated());
+        assert!(fs.rule_flags().em_ed_keys_enabled());
+
+        let json = serde_json::to_string(&fs).expect("serialize FeatureSet");
+        let roundtrip: FeatureSet = serde_json::from_str(&json).expect("deserialize FeatureSet");
+        assert_eq!(roundtrip, fs);
+        assert_eq!(roundtrip.rule_flags(), fs.rule_flags());
+        assert_eq!(
+            roundtrip
+                .rule_flags()
+                .verify_matches_feature_set(&roundtrip),
+            Ok(())
+        );
+
+        // Negative check: stale RuleFlags must be detected by `verify_matches_feature_set`.
+        let stale = RuleFlags::default();
+        assert!(
+            stale.verify_matches_feature_set(&roundtrip).is_err(),
+            "stale RuleFlags must fail shadow parity check"
+        );
     }
 }

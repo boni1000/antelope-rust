@@ -6286,11 +6286,32 @@ impl NodeRuntime {
         storage_cfg: NodeStorageConfig,
         resolved_profile: crate::profile_registry::ResolvedProfile,
     ) -> Result<NodeRuntimeHandle> {
+        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&config.spec);
+        Self::start_with_profile_features_and_storage(
+            config,
+            producer_cfg,
+            storage_cfg,
+            resolved_profile,
+            feature_registry,
+        )
+        .await
+    }
+
+    /// Full runtime entrypoint using a startup-resolved [`crate::profile_registry::ResolvedProfile`]
+    /// and its startup-built [`antelope_chain::ProtocolFeatureRegistry`].
+    pub async fn start_with_profile_features_and_storage(
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
+        storage_cfg: NodeStorageConfig,
+        resolved_profile: crate::profile_registry::ResolvedProfile,
+        feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    ) -> Result<NodeRuntimeHandle> {
         Self::start_with_producer_storage_profile_prober_and_timeout(
             config,
             producer_cfg,
             storage_cfg,
             resolved_profile,
+            feature_registry,
             Arc::new(OsDiskSpaceProber),
             None,
         )
@@ -6327,11 +6348,13 @@ impl NodeRuntime {
     ) -> Result<NodeRuntimeHandle> {
         let resolved_profile = crate::profile_registry::ProfileRegistry::builtin_spring_only()
             .resolve_spec(&config.spec)?;
+        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&config.spec);
         Self::start_with_producer_storage_profile_prober_and_timeout(
             config,
             producer_cfg,
             storage_cfg,
             resolved_profile,
+            feature_registry,
             disk_prober,
             probe_timeout_override,
         )
@@ -6339,12 +6362,13 @@ impl NodeRuntime {
     }
 
     /// Internal runtime entrypoint carrying a startup-resolved
-    /// [`crate::profile_registry::ResolvedProfile`].
+    /// [`crate::profile_registry::ResolvedProfile`] and [`antelope_chain::ProtocolFeatureRegistry`].
     async fn start_with_producer_storage_profile_prober_and_timeout(
         mut config: NodeRuntimeConfig,
         mut producer_cfg: ProducerNodeConfig,
         storage_cfg: NodeStorageConfig,
         resolved_profile: crate::profile_registry::ResolvedProfile,
+        feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         disk_prober: Arc<dyn DiskSpaceProber>,
         probe_timeout_override: Option<Duration>,
     ) -> Result<NodeRuntimeHandle> {
@@ -7284,6 +7308,7 @@ impl NodeRuntime {
                             ship_critical_failure,
                             preflight_outcome,
                             resolved_profile,
+                            feature_registry,
                         )
                     },
                 );
@@ -8576,6 +8601,7 @@ fn run_writer_thread(
     critical_failure: Arc<CriticalFailureSlot>,
     preflight_outcome: crate::store_identity::ColocatedPreflightOutcome,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
 ) {
     // PRR-012: however the writer ends (return, startup failure or panic), API callers still
     // waiting in its queue are answered at once and later requests fail fast.
@@ -8620,6 +8646,7 @@ fn run_writer_thread(
                 critical_failure,
                 preflight_outcome,
                 resolved_profile,
+                feature_registry,
             );
         }
         OpenedChainState::MemCached {
@@ -8663,6 +8690,7 @@ fn run_writer_thread(
                 critical_failure,
                 preflight_outcome,
                 resolved_profile,
+                feature_registry,
             );
         }
         OpenedChainState::Redb {
@@ -8704,6 +8732,7 @@ fn run_writer_thread(
                 critical_failure,
                 preflight_outcome,
                 resolved_profile,
+                feature_registry,
             );
         }
         OpenedChainState::RedbCached {
@@ -8747,6 +8776,7 @@ fn run_writer_thread(
                 critical_failure,
                 preflight_outcome,
                 resolved_profile,
+                feature_registry,
             );
         }
         OpenedChainState::Mdbx {
@@ -8788,6 +8818,7 @@ fn run_writer_thread(
                 critical_failure,
                 preflight_outcome,
                 resolved_profile,
+                feature_registry,
             );
         }
         OpenedChainState::MdbxCached {
@@ -8831,6 +8862,7 @@ fn run_writer_thread(
                 critical_failure,
                 preflight_outcome,
                 resolved_profile,
+                feature_registry,
             );
         }
     }
@@ -10542,6 +10574,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     critical_failure: Arc<CriticalFailureSlot>,
     preflight_outcome: crate::store_identity::ColocatedPreflightOutcome,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
 ) {
     let mut ready_tx = Some(ready_tx);
     let init_res = (|| -> Result<Option<(Box<WriterContext<B>>, WriterStartupState)>> {
@@ -10987,6 +11020,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let (mut writer, startup) = legacy_writer::LegacyWriter::start(
                 &config,
                 &storage_cfg,
+                Arc::clone(&feature_registry),
                 state,
                 cranelift_cache_dir,
                 log,
@@ -11035,11 +11069,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             legacy_history = Some((provider, forks, cutoff));
             controller
         } else {
-            SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+            SavannaChainController::from_chain_state_with_feature_registry(
                 config.spec.clone(),
                 state,
                 config.engine,
                 cranelift_cache_dir,
+                Arc::clone(&feature_registry),
             )
             .context("failed initializing SavannaChainController from state")?
         };

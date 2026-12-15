@@ -379,10 +379,37 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_with_ship(
+        state: ChainState<B>,
+        spec: ChainSpec,
+        tier: ExecutionTier,
+        cache_dir: Option<PathBuf>,
+        fork_db: ForkDbStore,
+        ship: Option<LegacyShipRecorder>,
+        log: Option<&mut BlockLog>,
+        before_commit: &mut impl FnMut(Option<&mut BlockLog>, &ForkDbEntry, bool) -> Result<()>,
+    ) -> Result<Self> {
+        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&spec);
+        Self::open_with_ship_and_features(
+            state,
+            spec,
+            feature_registry,
+            tier,
+            cache_dir,
+            fork_db,
+            ship,
+            log,
+            before_commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_with_ship_and_features(
         mut state: ChainState<B>,
         spec: ChainSpec,
+        feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
         fork_db: ForkDbStore,
@@ -390,7 +417,11 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         mut log: Option<&mut BlockLog>,
         before_commit: &mut impl FnMut(Option<&mut BlockLog>, &ForkDbEntry, bool) -> Result<()>,
     ) -> Result<Self> {
-        let anchor = LegacyReplayState::from_chain_state(spec, &mut state)?;
+        let anchor = LegacyReplayState::from_chain_state_with_feature_registry(
+            spec,
+            &mut state,
+            feature_registry,
+        )?;
         let gp = state
             .get_global_property()?
             .context("missing global properties")?;

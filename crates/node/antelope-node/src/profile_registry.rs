@@ -17,7 +17,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use antelope_chain::{
+    CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistry,
+    ProtocolFeatureRegistryBuilder,
+};
 use antelope_primitives::{
     ChainSpec, Checksum256, MAX_PERSISTED_IDENTITY_STRING_LEN, PROFILE_INTERFACE_VERSION,
     PersistedIdentity, ProfileIdError, SPRING_MODULE_NAME, SPRING_MODULE_VERSION,
@@ -245,6 +250,24 @@ pub trait ProfileModule: Send + Sync {
         let _ = (spec, config);
         Ok(())
     }
+
+    /// Registers this profile's protocol-feature definitions (keyed strictly by 32-byte digest)
+    /// into the startup [`ProtocolFeatureRegistryBuilder`].
+    ///
+    /// Consensus-affecting hook: MUST be implemented explicitly by every profile module (no
+    /// silent default fallback to Spring). Invoked during [`ProfileRegistry::new`] so any attempt
+    /// to register or redefine a core-owned digest fails closed at startup before any store or
+    /// listener opens.
+    fn register_protocol_features(
+        &self,
+        registry: &mut ProtocolFeatureRegistryBuilder,
+    ) -> Result<(), FeatureRegistryError>;
+
+    /// Declares this profile's explicit ownership policy for `ChainSpec::extensions.custom_features`.
+    ///
+    /// Consensus-affecting hook: MUST be implemented explicitly by every profile module (no
+    /// silent default fallback to Spring).
+    fn custom_feature_policy(&self) -> CustomFeaturePolicy;
 }
 
 /// Core's built-in `"spring"` profile module, always registered at index `0`.
@@ -271,6 +294,18 @@ impl ProfileModule for BuiltinSpringProfileModule {
             });
         }
         Ok(())
+    }
+
+    fn register_protocol_features(
+        &self,
+        _registry: &mut ProtocolFeatureRegistryBuilder,
+    ) -> Result<(), FeatureRegistryError> {
+        // Core Spring features are pre-registered and owned by `ProtocolFeatureRegistryBuilder::new`.
+        Ok(())
+    }
+
+    fn custom_feature_policy(&self) -> CustomFeaturePolicy {
+        CustomFeaturePolicy::SpringInheritSpec
     }
 }
 
@@ -501,11 +536,29 @@ pub enum ProfileRegistryError {
         /// Profile ID carried by the chain spec.
         spec_profile_id: String,
     },
+    /// A profile module failed protocol-feature registry construction or `custom_features` policy
+    /// validation (e.g. attempted to register a core-owned digest or disallowed custom feature).
+    #[error(
+        "profile '{profile_id}' ({module_name} v{module_version}) protocol-feature registry error: {source}"
+    )]
+    FeatureRegistry {
+        /// Profile ID of the offending module.
+        profile_id: &'static str,
+        /// Module name.
+        module_name: &'static str,
+        /// Module version.
+        module_version: &'static str,
+        /// Underlying protocol-feature registry error.
+        #[source]
+        source: FeatureRegistryError,
+    },
 }
 
 struct RegisteredProfile<'a> {
     resolved: ResolvedProfile,
     module: &'a dyn ProfileModule,
+    base_feature_registry: Arc<ProtocolFeatureRegistry>,
+    custom_feature_policy: CustomFeaturePolicy,
 }
 
 /// Immutable startup registry mapping validated profile IDs to compiled-in [`ProfileModule`]s.
@@ -551,6 +604,8 @@ impl<'a> ProfileRegistry<'a> {
         entries.push(RegisteredProfile {
             resolved: spring_resolved,
             module: &BUILTIN_SPRING_MODULE,
+            base_feature_registry: ProtocolFeatureRegistry::spring_shared(),
+            custom_feature_policy: BUILTIN_SPRING_MODULE.custom_feature_policy(),
         });
         by_id.insert(SPRING_PROFILE_ID, 0);
 
@@ -597,6 +652,25 @@ impl<'a> ProfileRegistry<'a> {
                 });
             }
 
+            let mut feature_builder = ProtocolFeatureRegistry::builder();
+            module
+                .register_protocol_features(&mut feature_builder)
+                .map_err(|source| ProfileRegistryError::FeatureRegistry {
+                    profile_id: desc.profile_id,
+                    module_name: desc.module_name,
+                    module_version: desc.module_version,
+                    source,
+                })?;
+            let base_feature_registry = Arc::new(feature_builder.build().map_err(|source| {
+                ProfileRegistryError::FeatureRegistry {
+                    profile_id: desc.profile_id,
+                    module_name: desc.module_name,
+                    module_version: desc.module_version,
+                    source,
+                }
+            })?);
+            let custom_feature_policy = module.custom_feature_policy();
+
             let idx = entries.len();
             let profile_index = u16::try_from(idx)
                 .map_err(|_| ProfileRegistryError::TooManyModules { max: max_modules })?;
@@ -607,6 +681,8 @@ impl<'a> ProfileRegistry<'a> {
                     descriptor: desc,
                 },
                 module,
+                base_feature_registry,
+                custom_feature_policy,
             });
             by_id.insert(desc.profile_id, idx);
         }
@@ -668,7 +744,54 @@ impl<'a> ProfileRegistry<'a> {
                 source,
             }
         })?;
+        // Enforce the resolved module's explicit `custom_features` ownership policy before any
+        // store, directory, or listener opens.
+        let _ = entry
+            .base_feature_registry
+            .with_spec_custom_features(spec, &entry.custom_feature_policy)
+            .map_err(|source| ProfileRegistryError::FeatureRegistry {
+                profile_id: entry.resolved.descriptor.profile_id,
+                module_name: entry.resolved.descriptor.module_name,
+                module_version: entry.resolved.descriptor.module_version,
+                source,
+            })?;
         Ok(entry.resolved)
+    }
+
+    /// Builds the immutable startup [`ProtocolFeatureRegistry`] for a previously resolved
+    /// `(resolved, spec)` pair, combining core-owned features, the resolved module's registered
+    /// protocol features, and `spec.extensions.custom_features` validated under the module's
+    /// explicit [`CustomFeaturePolicy`].
+    pub fn build_feature_registry(
+        &self,
+        resolved: ResolvedProfile,
+        spec: &ChainSpec,
+    ) -> Result<Arc<ProtocolFeatureRegistry>, ProfileRegistryError> {
+        resolved.verify_matches_spec(spec)?;
+        let Some(entry) = self.entries.get(usize::from(resolved.profile_index)) else {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: spec.extensions.profile.as_str().to_owned(),
+            });
+        };
+        if entry.resolved != resolved {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: spec.extensions.profile.as_str().to_owned(),
+            });
+        }
+        if resolved.is_spring() && spec.extensions.custom_features.is_empty() {
+            return Ok(Arc::clone(&entry.base_feature_registry));
+        }
+        entry
+            .base_feature_registry
+            .with_spec_custom_features(spec, &entry.custom_feature_policy)
+            .map_err(|source| ProfileRegistryError::FeatureRegistry {
+                profile_id: entry.resolved.descriptor.profile_id,
+                module_name: entry.resolved.descriptor.module_name,
+                module_version: entry.resolved.descriptor.module_version,
+                source,
+            })
     }
 
     /// Loads a [`ChainSpec`] TOML file from disk (read-only) and resolves it through
@@ -782,6 +905,17 @@ mod tests {
 
         fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
             reject_unclaimed_extension_keys(self.desc.profile_id, spec, &[])
+        }
+
+        fn register_protocol_features(
+            &self,
+            _registry: &mut ProtocolFeatureRegistryBuilder,
+        ) -> Result<(), FeatureRegistryError> {
+            Ok(())
+        }
+
+        fn custom_feature_policy(&self) -> CustomFeaturePolicy {
+            CustomFeaturePolicy::InheritDeclared
         }
     }
 

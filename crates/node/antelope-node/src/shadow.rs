@@ -17,12 +17,13 @@ use std::future::Future;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
-    AccountQueryInfo, ChainController, ExecutionTier, SavannaChainController, TableIndexKind,
-    TableRowsRequest, get_abi_bytes, symbol_code_to_u64,
+    AccountQueryInfo, ChainController, ExecutionTier, ProtocolFeatureRegistry,
+    SavannaChainController, TableIndexKind, TableRowsRequest, get_abi_bytes, symbol_code_to_u64,
 };
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode, Name, TimingSpec};
 use antelope_state::{ChainState, DurabilityMode, FinalizedBackend, SnapshotInput};
@@ -1753,11 +1754,27 @@ pub async fn run_shadow_with_profile(
     cfg: ShadowConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
 ) -> Result<ShadowReport> {
+    let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    run_shadow_with_profile_and_features(cfg, resolved_profile, feature_registry).await
+}
+
+/// Same as [`run_shadow_with_profile`] using an explicitly constructed startup
+/// [`ProtocolFeatureRegistry`].
+pub async fn run_shadow_with_profile_and_features(
+    cfg: ShadowConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<ProtocolFeatureRegistry>,
+) -> Result<ShadowReport> {
     resolved_profile.verify_matches_spec(&cfg.spec)?;
     let (_tx, rx, sig_handle) = spawn_shutdown_signal_listener();
-    let res =
-        run_shadow_tuned_with_profile(cfg, ShadowRuntimeTuning::default(), rx, resolved_profile)
-            .await;
+    let res = run_shadow_tuned_with_profile(
+        cfg,
+        ShadowRuntimeTuning::default(),
+        rx,
+        resolved_profile,
+        feature_registry,
+    )
+    .await;
     sig_handle.abort();
     res
 }
@@ -1770,7 +1787,9 @@ pub(crate) async fn run_shadow_tuned(
 ) -> Result<ShadowReport> {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
-    run_shadow_tuned_with_profile(cfg, tuning, shutdown_rx, resolved_profile).await
+    let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    run_shadow_tuned_with_profile(cfg, tuning, shutdown_rx, resolved_profile, feature_registry)
+        .await
 }
 
 pub(crate) async fn run_shadow_tuned_with_profile(
@@ -1778,6 +1797,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
     tuning: ShadowRuntimeTuning,
     shutdown_rx: watch::Receiver<bool>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<ProtocolFeatureRegistry>,
 ) -> Result<ShadowReport> {
     cfg.spec.validate().context("invalid chain specification")?;
     resolved_profile.verify_matches_spec(&cfg.spec)?;
@@ -1858,6 +1878,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &cfg,
                 &snap_path,
                 state,
+                feature_registry,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1892,6 +1913,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &cfg,
                 &snap_path,
                 state,
+                feature_registry,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1926,6 +1948,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &cfg,
                 &snap_path,
                 state,
+                feature_registry,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1948,6 +1971,7 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     cfg: &ShadowConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
+    feature_registry: Arc<ProtocolFeatureRegistry>,
     rpc_client: &Client,
     max_rpc_bytes: usize,
     initial_ref_head: u32,
@@ -2004,9 +2028,14 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
         bail!("--end-block {end} precedes snapshot head block {snapshot_block_num}");
     }
 
-    let mut ctrl =
-        SavannaChainController::from_chain_state_with_tier(cfg.spec.clone(), state, cfg.engine)
-            .context("failed initializing SavannaChainController from v8 snapshot")?;
+    let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        cfg.spec.clone(),
+        state,
+        cfg.engine,
+        None,
+        feature_registry,
+    )
+    .context("failed initializing SavannaChainController from v8 snapshot")?;
     ctrl.set_contracts_console(cfg.contracts_console);
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to
@@ -2767,6 +2796,16 @@ async fn apply_and_maybe_check<B: FinalizedBackend + Send>(
             )
         })
         .map_err(P2pShadowErr::Fatal)?;
+
+    detailed
+        .rule_flags
+        .verify_matches_feature_set(ctrl.features())
+        .map_err(|reason| {
+            P2pShadowErr::Fatal(anyhow!(
+                "per-block RuleFlags diverged from FeatureSet during live shadow at block #{}: {reason}",
+                detailed.outcome.block_num
+            ))
+        })?;
 
     // Publish updated head/LIB to the P2P transport immediately so any incoming
     // heartbeat `handshake_message` carries our latest head even during HTTP checks.

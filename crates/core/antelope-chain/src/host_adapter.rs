@@ -29,9 +29,9 @@ use crate::authority::{
     check_actions_authorization_for_host_for_system, check_actions_authorization_for_system,
     check_permission_authorization, lookup_minimum_permission_for_system, permission_satisfies,
 };
-use crate::features::FeatureSet;
 #[cfg(test)]
 use crate::features::ProtocolFeature;
+use crate::features::{FeatureSet, RuleFlags};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
     apply_blockchain_parameters_v0, encode_blockchain_parameters_v0,
@@ -553,6 +553,7 @@ impl BlockPendingLimits<'_> {
 #[derive(Clone, Copy)]
 pub(crate) struct TransactionHostContext<'a> {
     pub(crate) features: &'a FeatureSet,
+    pub(crate) rule_flags: RuleFlags,
     pub(crate) system_accounts: SystemAccounts,
     pub(crate) timing: TimingSpec,
     pub(crate) active_producers: &'a [ProducerAuthority],
@@ -1030,6 +1031,20 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Overrides the per-block [`RuleFlags`] carried on this host context (computed once per
+    /// block from the fork parent's state plus verified block activations).
+    #[must_use]
+    pub const fn with_rule_flags(mut self, rule_flags: RuleFlags) -> Self {
+        self.tx.rule_flags = rule_flags;
+        self
+    }
+
+    /// Returns the per-block [`RuleFlags`] attached to this host context.
+    #[must_use]
+    pub const fn rule_flags(&self) -> RuleFlags {
+        self.tx.rule_flags
+    }
+
     /// Enables or disables standalone `env.ed25519_verify` (e.g. Alcor Testnet genesis custom
     /// intrinsic) without activating the full Modern Crypto V1 suite.
     #[must_use]
@@ -1233,6 +1248,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             access_log: None,
             tx: TransactionHostContext {
                 features: params.features,
+                rule_flags: params.features.rule_flags(),
                 system_accounts: SystemAccounts::eosio_default(),
                 timing: params.timing,
                 active_producers: params.active_producers,

@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use antelope_chain::{ExecutionTier, SavannaChainController};
+use antelope_chain::{
+    CustomFeaturePolicy, ExecutionTier, FeatureRegistryError, ProtocolFeatureRegistryBuilder,
+    SavannaChainController,
+};
 use antelope_node::block_log::{
     BLOCK_IDENTITY_FILENAME, BlockLog, BlockLogConfig, BlockLogError, ForkDbEntry, ForkDbStore,
 };
@@ -164,6 +167,17 @@ impl ProfileModule for DummyModule {
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
         reject_unclaimed_extension_keys(self.0.profile_id, spec, &[])
+    }
+
+    fn register_protocol_features(
+        &self,
+        _registry: &mut ProtocolFeatureRegistryBuilder,
+    ) -> Result<(), FeatureRegistryError> {
+        Ok(())
+    }
+
+    fn custom_feature_policy(&self) -> CustomFeaturePolicy {
+        CustomFeaturePolicy::InheritDeclared
     }
 }
 

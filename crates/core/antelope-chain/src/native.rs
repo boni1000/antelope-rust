@@ -28,7 +28,7 @@ use crate::authority::{
     Authority, SystemAccounts, validate_authority_key_types_for_spec, well_known_name,
 };
 use crate::controller::ChainError;
-use crate::features::FeatureSet;
+use crate::features::{FeatureSet, RuleFlags};
 use crate::filter_lists::TransactionFilterLists;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, chain_newaccount_ram_delta,
@@ -45,6 +45,8 @@ pub struct NativeActionCtx<'a, B: FinalizedBackend> {
     pub state: &'a mut ChainState<B>,
     /// Active protocol features at the current block.
     pub features: &'a FeatureSet,
+    /// Per-block [`RuleFlags`] computed once from the fork parent's state plus verified block activations.
+    pub rule_flags: RuleFlags,
     /// Current block number (for diagnostics and `code_object::first_block_used`).
     pub block_num: u32,
     /// Current pending block timestamp in microseconds since Unix epoch.
@@ -394,6 +396,12 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
     act: &Action,
     filter_lists: Option<&TransactionFilterLists>,
 ) -> Result<NativeDispatchOutcome, ChainError> {
+    debug_assert_eq!(
+        ctx.rule_flags.verify_matches_feature_set(ctx.features),
+        Ok(()),
+        "NativeActionCtx RuleFlags diverged from FeatureSet at block #{}",
+        ctx.block_num
+    );
     if receiver != sys.system_account || act.account != sys.system_account {
         return Ok(NativeDispatchOutcome::default());
     }
@@ -1101,6 +1109,7 @@ mod tests {
             let mut ctx = NativeActionCtx {
                 state: &mut state,
                 features: &features,
+                rule_flags: features.rule_flags(),
                 block_num: 2,
                 pending_block_time_us: 1_500_000,
                 pending_block_slot: 3,
@@ -1201,6 +1210,7 @@ mod tests {
         let mut ctx = NativeActionCtx {
             state: &mut state,
             features: &features,
+            rule_flags: features.rule_flags(),
             block_num: 10,
             pending_block_time_us: 1_000_000,
             pending_block_slot: 2,
@@ -1428,6 +1438,7 @@ mod tests {
         let mut ctx = NativeActionCtx {
             state: &mut state,
             features: &features,
+            rule_flags: features.rule_flags(),
             block_num: 10,
             pending_block_time_us: 1_000_000,
             pending_block_slot: 2,

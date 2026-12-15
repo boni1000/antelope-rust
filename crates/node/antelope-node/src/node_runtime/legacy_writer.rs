@@ -84,6 +84,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
     pub(super) fn start(
         config: &NodeRuntimeConfig,
         storage: &NodeStorageConfig,
+        feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         state: ChainState<B>,
         cache_dir: Option<PathBuf>,
         mut log: BlockLog,
@@ -143,9 +144,10 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 .context("missing legacy genesis block #1 bytes for SHiP")?;
             recorder.write_genesis(&state, raw_genesis, base.block_id)?;
         }
-        let mut follower = LegacyFollower::open_with_ship(
+        let mut follower = LegacyFollower::open_with_ship_and_features(
             state,
             config.spec.clone(),
+            feature_registry,
             config.engine,
             cache_dir,
             forks,

@@ -6,6 +6,9 @@
 //! It registers no consensus, execution, or storage hooks — only its constant descriptor and
 //! read-only spec/node-config validation hooks.
 
+pub mod features;
+
+use antelope_chain::{CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistryBuilder};
 use antelope_node::config::ConfigBackend;
 use antelope_node::{
     NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileValidationError,
@@ -121,5 +124,16 @@ impl ProfileModule for TestV0ProfileModule {
             });
         }
         Ok(())
+    }
+
+    fn register_protocol_features(
+        &self,
+        registry: &mut ProtocolFeatureRegistryBuilder,
+    ) -> Result<(), FeatureRegistryError> {
+        crate::features::register_test_v0_features(registry)
+    }
+
+    fn custom_feature_policy(&self) -> CustomFeaturePolicy {
+        crate::features::test_v0_custom_feature_policy()
     }
 }
