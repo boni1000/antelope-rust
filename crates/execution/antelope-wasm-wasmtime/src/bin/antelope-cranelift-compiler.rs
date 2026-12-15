@@ -5,6 +5,11 @@
 //! configuration on a 16 MiB worker stack, and writes a SHA-256-verified `.cwasm` response
 //! envelope to stdout.
 //!
+//! The response echoes the request's bound fields unchanged: the rewritten code hash and the
+//! compiled-code cache binding (`profile_id`, module name and version, host registry
+//! fingerprint). The parent compares the echo with what it asked for and refuses any
+//! difference.
+//!
 //! Isolating Cranelift into a dedicated child process guarantees that quadratic compile-time
 //! DoS modules (such as deeply nested CFG or SSA phi-diamond bombs) can be killed cleanly by
 //! the parent node after `compile_timeout_ms` without stalling consensus or leaking memory.
@@ -52,6 +57,7 @@ fn run_compiler() -> Result<VerifiedCwasmEnvelope, String> {
 
             Ok(VerifiedCwasmEnvelope {
                 wasmtime_version: WASMTIME_VERSION.to_owned(),
+                binding: req.binding,
                 config_fingerprint: actual_fp,
                 code_hash: req.code_hash,
                 cwasm_sha256,

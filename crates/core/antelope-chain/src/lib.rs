@@ -22,6 +22,7 @@ pub mod subjective_billing;
 pub mod trx;
 
 pub use access_log::{TxAccessCollector, TxAccessRecord, transaction_status_str};
+pub use antelope_wasm_wasmtime::{CodeCacheBinding, CodeCacheBindingError};
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
     MAX_PQ_SIG_VERIFICATIONS_PER_TX, PermissionLevelWeight, PermissionLookup, PermissionRecord,

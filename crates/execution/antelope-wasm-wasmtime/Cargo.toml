@@ -13,6 +13,7 @@ name = "antelope-cranelift-compiler"
 path = "src/bin/antelope-cranelift-compiler.rs"
 
 [dependencies]
+antelope-primitives.workspace = true
 antelope-softfloat.workspace = true
 antelope-wasm-engine.workspace = true
 antelope-wasm-frontend.workspace = true
@@ -32,7 +33,6 @@ wasmtime = { version = "51.0.0", default-features = false, features = [
 [dev-dependencies]
 antelope-crypto.workspace = true
 antelope-host.workspace = true
-antelope-primitives.workspace = true
 antelope-snapshot.workspace = true
 wasm-encoder = { version = "0.263.0", default-features = false, features = ["std"] }
 

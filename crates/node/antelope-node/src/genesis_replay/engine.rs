@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use antelope_chain::{
-    BlockFinalityData, SavannaChainController,
+    BlockFinalityData, CodeCacheBinding, SavannaChainController,
     exec::{ExecutionTier, LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::LegacyReplayState,
     ship::{ShipBlockDeltas, write_ship_genesis_deltas},
@@ -26,6 +26,7 @@ type ReplayDb = ChainState<Arc<MemBackend>>;
 struct Legacy {
     replay: LegacyReplayState,
     executor: LegacyBlockExecutor,
+    code_binding: CodeCacheBinding,
     db: ReplayDb,
     tier: ExecutionTier,
 }
@@ -57,6 +58,7 @@ impl Engine {
         spec: &ChainSpec,
         genesis: &LegacySpringGenesisState,
         tier: ExecutionTier,
+        code_binding: CodeCacheBinding,
     ) -> Result<Self> {
         let mut db =
             ChainState::with_backend(Arc::new(MemBackend::new()), ReversibleLimits::default());
@@ -70,11 +72,13 @@ impl Engine {
             replay.block_id() == genesis.genesis_block_id,
             "legacy genesis block ID mismatch"
         );
-        let executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
+        let mut executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
+        executor.set_code_cache_binding(code_binding.clone())?;
         Ok(Self {
             phase: Phase::Legacy(Box::new(Legacy {
                 replay,
                 executor,
+                code_binding,
                 db,
                 tier,
             })),
@@ -150,11 +154,12 @@ impl Engine {
         let Phase::Legacy(legacy) = std::mem::replace(&mut self.phase, Phase::HandoffFailed) else {
             unreachable!("only legacy replay can reach the handoff")
         };
-        let controller = SavannaChainController::from_legacy_transition(
+        let mut controller = SavannaChainController::from_legacy_transition(
             legacy.db,
             legacy.replay.into_savanna()?,
             legacy.tier,
         )?;
+        controller.set_code_cache_binding(legacy.code_binding)?;
         self.phase = Phase::Savanna {
             controller: Box::new(controller),
             #[cfg(test)]
@@ -244,7 +249,13 @@ mod tests {
                 .unwrap();
         let genesis =
             resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None).unwrap();
-        let engine = Engine::new(&spec, &genesis, ExecutionTier::Wasmi).unwrap();
+        let engine = Engine::new(
+            &spec,
+            &genesis,
+            ExecutionTier::Wasmi,
+            CodeCacheBinding::spring_builtin(),
+        )
+        .unwrap();
         (spec, engine)
     }
 
