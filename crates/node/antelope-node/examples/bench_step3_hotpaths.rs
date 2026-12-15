@@ -23,14 +23,15 @@
 //! Usage:
 //! ```text
 //! # Required Step 3 gate: single-core-pinned interleaved per-PR A/B + cumulative PR 0 A/B
-//! # (`--cumulative-base` against pinned PR 0 `5ceedf05f3352ced617e1056741343989ef17089` is REQUIRED
+//! # (`--cumulative-base` against pinned PR 0 `3b8de6d6172dc5516b4e18a0f3b32470b2439ed6` is REQUIRED
 //! # whenever the per-PR gate is required)
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 \
 //!     --interleave-base /path/to/base_bench_step3_hotpaths \
 //!     --cumulative-base /path/to/pr0_bench_step3_hotpaths
 //!
-//! # Quick check: capture JSON baseline and compare on the same host
+//! # Quick check / report-only (non-gating — use single-core-pinned --interleave-base for gating):
+//! # capture JSON baseline and compare on the same host
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --json-out baseline.json
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
@@ -108,8 +109,9 @@ const SUB_NS_FLOOR_CUTOFF_NS: f64 = 10.0;
 /// - MUST remain a compile-time constant — never derived dynamically from the run being judged.
 const FIXED_NS_FLOOR: f64 = 0.20;
 
-/// Pinned Step 3 PR 0 baseline commit (`docs/research/step3-baseline-gates.md`).
-const PINNED_PR0_BASELINE_COMMIT: &str = "5ceedf05f3352ced617e1056741343989ef17089";
+/// Pinned Step 3 PR 0 cumulative baseline commit (`Merge pull request #134 from
+/// eosrio/feat/step3-pr0-spring-gates`; see `docs/research/step3-baseline-gates.md`).
+const PINNED_PR0_BASELINE_COMMIT: &str = "3b8de6d6172dc5516b4e18a0f3b32470b2439ed6";
 
 /// Cumulative percentage budget multiplier against the pinned PR 0 baseline
 /// (`6.0%` for 3% strict benchmarks, `10.0%` for 5% standard benchmarks).
@@ -126,6 +128,23 @@ const CUMULATIVE_SUB_NS_MAX_DELTA_NS: f64 = 0.50;
 enum GateMode {
     PerPr,
     Cumulative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComparisonSource {
+    /// Interleaved A/B against a compiled binary (`--interleave-base` / `--cumulative-base`).
+    InterleavedBinary,
+    /// Cross-session comparison against a saved JSON report (`--compare` / `--cumulative-compare`).
+    JsonReport,
+}
+
+impl ComparisonSource {
+    const fn is_gating(self) -> bool {
+        match self {
+            Self::InterleavedBinary => true,
+            Self::JsonReport => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,13 +388,13 @@ struct Cli {
     /// Optional path to write the JSON benchmark report.
     #[arg(long)]
     json_out: Option<PathBuf>,
-    /// Quick check: compare standalone run against a previously saved JSON baseline using per-PR gates.
+    /// QUICK CHECK / REPORT ONLY (non-gating — use single-core-pinned --interleave-base for gating): compare standalone run against a previously saved JSON baseline.
     #[arg(long)]
     compare: Option<PathBuf>,
     /// Primary per-PR gate: interleaved trial-by-trial A/B comparison against a base binary on the same host.
     #[arg(long)]
     interleave_base: Option<PathBuf>,
-    /// Required cumulative drift gate: interleaved A/B against the pinned PR 0 baseline binary (5ceedf05f335).
+    /// Required cumulative drift gate: interleaved A/B against the pinned PR 0 baseline binary (3b8de6d6172d).
     #[arg(long)]
     cumulative_base: Option<PathBuf>,
     /// Report-only diagnostic (non-gating): compare against a saved PR 0 baseline JSON (use --cumulative-base for gating).
@@ -2468,6 +2487,7 @@ fn run_interleaved_ab(
     let mut base_worker = WorkerHandle::spawn("base", base_binary)?;
     let mut pr_worker = WorkerHandle::spawn("pr", &self_binary)?;
 
+    let gating = ComparisonSource::InterleavedBinary.is_gating();
     let mut rows = Vec::with_capacity(BENCH_CATALOG.len());
     let mut pr_stats_all = Vec::with_capacity(BENCH_CATALOG.len());
     let mut comparisons = Vec::with_capacity(BENCH_CATALOG.len());
@@ -2491,7 +2511,7 @@ fn run_interleaved_ab(
                 }
             }
             let pr_stats = compute_stats(meta, &pr_samples);
-            comparisons.push(BenchComparison::no_baseline(&pr_stats, mode, true));
+            comparisons.push(BenchComparison::no_baseline(&pr_stats, mode, gating));
             pr_stats_all.push(pr_stats.clone());
             rows.push(InterleavedRow {
                 pr: pr_stats,
@@ -2559,7 +2579,7 @@ fn run_interleaved_ab(
         comparisons.push(BenchComparison {
             name: pr_stats.name.clone(),
             mode,
-            gating: true,
+            gating,
             base_median_ns: Some(base_stats.median_ns_per_op),
             pr_median_ns: pr_stats.median_ns_per_op,
             delta_ns: Some(eval.delta_ns),
@@ -2765,25 +2785,21 @@ fn evaluate_baseline_report(
     (gate_passed, comparisons)
 }
 
-fn compare_against_baseline(
+fn compare_against_baseline_report(
     current_benchmarks: &[BenchStats],
-    baseline_path: &Path,
+    baseline: &BenchReport,
     mode: GateMode,
-) -> Result<(bool, Vec<BenchComparison>)> {
-    let raw = fs::read_to_string(baseline_path)
-        .with_context(|| format!("reading baseline JSON {}", baseline_path.display()))?;
-    let baseline: BenchReport = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing baseline JSON {}", baseline_path.display()))?;
-
-    // Cross-session JSON comparisons cannot enforce the cumulative sub-ns budget (cross-session
-    // drift can exceed 0.50 ns), so `--cumulative-compare` is strictly report-only (non-gating).
-    let gating = matches!(mode, GateMode::PerPr);
+) -> (bool, Vec<BenchComparison>) {
+    // Cross-session JSON comparisons (`--compare` and `--cumulative-compare`) suffer from the
+    // same session-to-session noise and drift, so both are strictly report-only (`gating: false`).
+    // Only single-core-pinned interleaved A/B (`--interleave-base` / `--cumulative-base`) gates.
+    let gating = ComparisonSource::JsonReport.is_gating();
     match mode {
         GateMode::PerPr => println!(
-            "\nQuick Comparison vs. Baseline JSON (mode=per_pr, gating=true, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)"
+            "\nComparison vs. Baseline JSON [QUICK CHECK / REPORT ONLY (non-gating — use single-core-pinned --interleave-base for gating)] (mode=per_pr, gating=false, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)"
         ),
         GateMode::Cumulative => println!(
-            "\nCumulative Comparison vs. PR 0 Baseline JSON ({PINNED_PR0_BASELINE_COMMIT}) [REPORT ONLY (non-gating — use --cumulative-base <PR0_BINARY> for gating)] (mode=cumulative, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)"
+            "\nCumulative Comparison vs. PR 0 Baseline JSON ({PINNED_PR0_BASELINE_COMMIT}) [REPORT ONLY (non-gating — use --cumulative-base <PR0_BINARY> for gating)] (mode=cumulative, gating=false, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)"
         ),
     }
     println!(
@@ -2802,7 +2818,7 @@ fn compare_against_baseline(
     println!("{}", "-".repeat(125));
 
     let (gate_passed, comparisons) =
-        evaluate_baseline_report(current_benchmarks, &baseline, mode, gating);
+        evaluate_baseline_report(current_benchmarks, baseline, mode, gating);
 
     for cmp in &comparisons {
         if cmp.status == GateStatus::NoBaseline {
@@ -2841,7 +2857,23 @@ fn compare_against_baseline(
             cmp.status.as_str()
         );
     }
-    Ok((gate_passed, comparisons))
+    (gate_passed, comparisons)
+}
+
+fn compare_against_baseline(
+    current_benchmarks: &[BenchStats],
+    baseline_path: &Path,
+    mode: GateMode,
+) -> Result<(bool, Vec<BenchComparison>)> {
+    let raw = fs::read_to_string(baseline_path)
+        .with_context(|| format!("reading baseline JSON {}", baseline_path.display()))?;
+    let baseline: BenchReport = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing baseline JSON {}", baseline_path.display()))?;
+    Ok(compare_against_baseline_report(
+        current_benchmarks,
+        &baseline,
+        mode,
+    ))
 }
 
 fn write_json_report(
@@ -2917,12 +2949,11 @@ fn run_standalone(
 
     print_results_table(&report);
 
-    let mut all_pass = true;
     let mut comparisons = Vec::new();
     if let Some(baseline_path) = compare {
-        let (ok, mut cmp) =
+        // Quick check / report-only: never fails exit code.
+        let (_non_gating, mut cmp) =
             compare_against_baseline(&report.benchmarks, baseline_path, GateMode::PerPr)?;
-        all_pass &= ok;
         comparisons.append(&mut cmp);
     }
     if let Some(pr0_path) = cumulative_compare {
@@ -2947,7 +2978,7 @@ fn run_standalone(
         )?;
     }
 
-    Ok(all_pass)
+    Ok(true)
 }
 
 fn main() -> ExitCode {
@@ -3217,7 +3248,15 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_json_compare_is_strictly_report_only_never_gating() {
+    fn pinned_pr0_baseline_commit_matches_merge_pr134() {
+        assert_eq!(
+            PINNED_PR0_BASELINE_COMMIT,
+            "3b8de6d6172dc5516b4e18a0f3b32470b2439ed6"
+        );
+    }
+
+    #[test]
+    fn json_compare_modes_are_report_only_while_interleaved_ab_remains_strictly_gating() {
         let baseline = BenchReport {
             schema_version: 2,
             build_profile: "release".to_owned(),
@@ -3228,36 +3267,80 @@ mod tests {
             pr_bin_sha256: None,
             base_bin_sha256: None,
             cumulative_base_bin_sha256: None,
-            benchmarks: vec![sample_stats(
-                "host_call_current_time",
-                2.90,
-                GATE_STRICT_PCT,
-            )],
+            benchmarks: vec![
+                sample_stats("host_call_current_time", 2.90, GATE_STRICT_PCT),
+                sample_stats("per_tx_apply", 50_000.0, GATE_STRICT_PCT),
+            ],
             comparisons: Vec::new(),
         };
-        // +2.00 ns drift exceeds the 0.50 ns cumulative floor, but JSON comparison is report-only.
-        let current = vec![sample_stats(
-            "host_call_current_time",
-            4.90,
-            GATE_STRICT_PCT,
-        )];
+        // Both benchmarks regress far beyond per-PR and cumulative limits (+2.00 ns sub-10ns, +20% >=10ns).
+        let current = vec![
+            sample_stats("host_call_current_time", 4.90, GATE_STRICT_PCT),
+            sample_stats("per_tx_apply", 60_000.0, GATE_STRICT_PCT),
+        ];
 
-        let (gate_passed, cmps) =
-            evaluate_baseline_report(&current, &baseline, GateMode::Cumulative, false);
+        // 1. `--compare <JSON>` (PerPr): QUICK CHECK / REPORT ONLY (`gating: false`, never fails exit code).
+        assert!(!ComparisonSource::JsonReport.is_gating());
+        let (per_pr_json_passed, per_pr_json_cmps) =
+            compare_against_baseline_report(&current, &baseline, GateMode::PerPr);
         assert!(
-            gate_passed,
+            per_pr_json_passed,
+            "--compare JSON must NEVER fail the exit gate"
+        );
+        assert_eq!(per_pr_json_cmps.len(), 2);
+        assert!(!per_pr_json_cmps[0].gating);
+        assert_eq!(per_pr_json_cmps[0].mode, GateMode::PerPr);
+        assert_eq!(per_pr_json_cmps[0].status, GateStatus::Regression);
+        assert_eq!(per_pr_json_cmps[0].rule, GateRule::Floor);
+        assert!(per_pr_json_cmps[0].regressed);
+        assert!(!per_pr_json_cmps[1].gating);
+        assert_eq!(per_pr_json_cmps[1].status, GateStatus::Regression);
+        assert_eq!(per_pr_json_cmps[1].rule, GateRule::Pct);
+        assert!(per_pr_json_cmps[1].regressed);
+
+        // 2. `--cumulative-compare <JSON>` (Cumulative): REPORT ONLY (`gating: false`, never fails exit code).
+        let (cum_json_passed, cum_json_cmps) =
+            compare_against_baseline_report(&current, &baseline, GateMode::Cumulative);
+        assert!(
+            cum_json_passed,
             "--cumulative-compare JSON must NEVER fail the exit gate"
         );
-        assert_eq!(cmps.len(), 1);
-        assert!(!cmps[0].gating);
-        assert_eq!(cmps[0].status, GateStatus::Regression);
-        assert_eq!(cmps[0].rule, GateRule::CumFloor);
-        assert!(cmps[0].regressed);
+        assert_eq!(cum_json_cmps.len(), 2);
+        assert!(!cum_json_cmps[0].gating);
+        assert_eq!(cum_json_cmps[0].mode, GateMode::Cumulative);
+        assert_eq!(cum_json_cmps[0].status, GateStatus::Regression);
+        assert_eq!(cum_json_cmps[0].rule, GateRule::CumFloor);
+        assert!(cum_json_cmps[0].regressed);
+        assert!(!cum_json_cmps[1].gating);
+        assert_eq!(cum_json_cmps[1].status, GateStatus::Regression);
+        assert_eq!(cum_json_cmps[1].rule, GateRule::CumPct);
+        assert!(cum_json_cmps[1].regressed);
 
-        // Contrast: when gating=true (as in --cumulative-base), the same drift MUST fail.
-        let (interleaved_passed, _) =
-            evaluate_baseline_report(&current, &baseline, GateMode::Cumulative, true);
-        assert!(!interleaved_passed);
+        // 3. Contrast: interleaved A/B (`--interleave-base` and `--cumulative-base`) MUST stay strictly gating (`gating: true`).
+        assert!(ComparisonSource::InterleavedBinary.is_gating());
+        let (interleave_per_pr_passed, interleave_per_pr_cmps) = evaluate_baseline_report(
+            &current,
+            &baseline,
+            GateMode::PerPr,
+            ComparisonSource::InterleavedBinary.is_gating(),
+        );
+        assert!(
+            !interleave_per_pr_passed,
+            "--interleave-base must fail the exit gate on regression"
+        );
+        assert!(interleave_per_pr_cmps.iter().all(|c| c.gating));
+
+        let (interleave_cum_passed, interleave_cum_cmps) = evaluate_baseline_report(
+            &current,
+            &baseline,
+            GateMode::Cumulative,
+            ComparisonSource::InterleavedBinary.is_gating(),
+        );
+        assert!(
+            !interleave_cum_passed,
+            "--cumulative-base must fail the exit gate on cumulative regression"
+        );
+        assert!(interleave_cum_cmps.iter().all(|c| c.gating));
     }
 
     #[test]
