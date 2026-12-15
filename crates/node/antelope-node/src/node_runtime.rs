@@ -4682,7 +4682,7 @@ fn handle_disk_probe_result(
                 error = %err,
                 "transient disk free-space probe error (skipping shutdown)"
             );
-            metrics.record_probe_error();
+            metrics.record_probe_error(target.role);
             None
         }
         Err(recv_err) => {
@@ -4693,7 +4693,7 @@ fn handle_disk_probe_result(
                 error = %recv_err,
                 "disk free-space probe thread exited without delivering a result"
             );
-            metrics.record_probe_error();
+            metrics.record_probe_error(target.role);
             None
         }
     }
@@ -4748,6 +4748,7 @@ fn spawn_disk_guard_task(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    metrics.register_targets(&targets);
     tokio::spawn(async move {
         if *shutdown_rx.borrow() {
             return;
@@ -4821,7 +4822,7 @@ fn spawn_disk_guard_task(
                                 path = %targets[idx].path.display(),
                                 "disk free-space probe thread closed without sending a result"
                             );
-                            metrics.record_probe_error();
+                            metrics.record_probe_error(targets[idx].role);
                         }
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                     }
@@ -4888,7 +4889,7 @@ fn spawn_disk_guard_task(
                                     timeout_ms = probe_timeout.as_millis(),
                                     "disk free-space probe timed out (capping at 1 in-flight thread; skipping shutdown)"
                                 );
-                                metrics.record_probe_error();
+                                metrics.record_probe_error(targets[idx].role);
                             }
                         }
                         break;
@@ -30672,5 +30673,307 @@ mod durability_cadence_tests {
 
         // Release the dummy gate after verifying `drop(rt)` returned promptly so the test thread cleans up.
         gate.release();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_hung_mount_degrades_after_three_timeouts_and_recovers() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::disk_guard::{
+            DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS, DiskGuardConfig, DiskSpaceProber,
+            DiskSpaceSnapshot,
+        };
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct ReleaseGate {
+            released: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl ReleaseGate {
+            fn new() -> Self {
+                Self {
+                    released: Mutex::new(false),
+                    cv: Condvar::new(),
+                }
+            }
+
+            fn wait(&self) {
+                let mut g = self.released.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+
+            fn release(&self) {
+                let mut g = self.released.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<ReleaseGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct RecoverableHungMountProber {
+            snapshot_dir: PathBuf,
+            data_snap: Mutex<DiskSpaceSnapshot>,
+            hang_snapshot: AtomicBool,
+            snapshot_hung_calls: AtomicUsize,
+            gate: Arc<ReleaseGate>,
+        }
+
+        impl DiskSpaceProber for RecoverableHungMountProber {
+            fn probe(&self, path: &Path) -> Result<DiskSpaceSnapshot> {
+                if path == self.snapshot_dir {
+                    if self.hang_snapshot.load(Ordering::SeqCst) {
+                        self.snapshot_hung_calls.fetch_add(1, Ordering::SeqCst);
+                        self.gate.wait();
+                    }
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 500 * GIB,
+                        available_bytes: 250 * GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(20),
+                    })
+                } else {
+                    Ok(*self.data_snap.lock().unwrap())
+                }
+            }
+        }
+
+        async fn http_get(addr: SocketAddr, path: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect monitor");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        }
+
+        fn parse_metric_f64(metrics: &str, prefix: &str) -> Option<f64> {
+            metrics.lines().find_map(|line| {
+                line.strip_prefix(prefix)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+            })
+        }
+
+        fn parse_metric_u64(metrics: &str, prefix: &str) -> Option<u64> {
+            metrics.lines().find_map(|line| {
+                line.strip_prefix(prefix)
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            })
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("node-data");
+        let snapshot_dir = root.path().join("nfs-snapshots");
+        let mut cfg = test_config(data_dir, ReplayBackendKind::Mem);
+        cfg.snapshot_dir = Some(snapshot_dir.clone());
+        cfg.monitor_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        let storage = NodeStorageConfig {
+            disk_guard: DiskGuardConfig {
+                max_disk_usage_pct: 98.0,
+                min_free_disk_gb: 0.0,
+                check_interval_secs: 1,
+            },
+            ..Default::default()
+        };
+
+        let gate = Arc::new(ReleaseGate::new());
+        let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
+        let prober = Arc::new(RecoverableHungMountProber {
+            snapshot_dir,
+            data_snap: Mutex::new(DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: 50 * GIB, // 50% used
+                reserved_bytes: 0,
+                fs_id: Some(10),
+            }),
+            hang_snapshot: AtomicBool::new(false),
+            snapshot_hung_calls: AtomicUsize::new(0),
+            gate: Arc::clone(&gate),
+        });
+
+        let handle = NodeRuntime::start_with_producer_storage_prober_and_timeout(
+            cfg,
+            ProducerNodeConfig::default(),
+            storage,
+            Arc::clone(&prober) as Arc<dyn DiskSpaceProber>,
+            Some(Duration::from_millis(200)),
+        )
+        .await
+        .expect("startup succeeds with healthy data_dir and snapshot_dir");
+        let monitor_addr = handle.monitor_local_addr().expect("monitor bound");
+
+        // 1. Initial healthy state: /healthz is plain 200 {"ok":true}, degraded=0.
+        let initial_health = http_get(monitor_addr, "/healthz").await;
+        assert!(
+            initial_health.starts_with("HTTP/1.1 200 OK"),
+            "{initial_health}"
+        );
+        assert!(
+            initial_health.ends_with("{\"ok\":true}"),
+            "{initial_health}"
+        );
+        let initial_metrics = http_get(monitor_addr, "/metrics").await;
+        assert!(
+            initial_metrics.contains("antelope_storage_disk_guard_degraded 0"),
+            "{initial_metrics}"
+        );
+        assert!(
+            initial_metrics
+                .contains("antelope_storage_disk_consecutive_probe_errors{role=\"data_dir\"} 0"),
+            "{initial_metrics}"
+        );
+        assert!(
+            initial_metrics.contains(
+                "antelope_storage_disk_consecutive_probe_errors{role=\"snapshot_dir\"} 0"
+            ),
+            "{initial_metrics}"
+        );
+
+        // 2. Hang `snapshot_dir` while updating `data_dir` usage to 60%: after 3 timed-out ticks,
+        //    `snapshot_dir` becomes degraded while `data_dir` stays healthy and continues updating.
+        prober.hang_snapshot.store(true, Ordering::SeqCst);
+        *prober.data_snap.lock().unwrap() = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: 40 * GIB, // 60% used
+            reserved_bytes: 0,
+            fs_id: Some(10),
+        };
+
+        let degraded_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let degraded_metrics = loop {
+            let m = http_get(monitor_addr, "/metrics").await;
+            let consec = parse_metric_u64(
+                &m,
+                "antelope_storage_disk_consecutive_probe_errors{role=\"snapshot_dir\"} ",
+            )
+            .unwrap_or(0);
+            if consec >= DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS {
+                break m;
+            }
+            assert!(
+                tokio::time::Instant::now() < degraded_deadline,
+                "timed out waiting for snapshot_dir to reach degraded threshold:\n{m}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        assert!(
+            degraded_metrics.contains("antelope_storage_disk_guard_degraded 1"),
+            "{degraded_metrics}"
+        );
+        assert!(
+            degraded_metrics.contains("antelope_storage_disk_guard_tripped 0"),
+            "{degraded_metrics}"
+        );
+        assert!(
+            degraded_metrics
+                .contains("antelope_storage_disk_consecutive_probe_errors{role=\"data_dir\"} 0"),
+            "{degraded_metrics}"
+        );
+        assert!(
+            degraded_metrics.contains("antelope_storage_disk_used_pct{role=\"data_dir\"} 60.00"),
+            "healthy sibling mount must continue updating while snapshot_dir is hung:\n{degraded_metrics}"
+        );
+        let snap_age = parse_metric_f64(
+            &degraded_metrics,
+            "antelope_storage_disk_last_good_probe_age_secs{role=\"snapshot_dir\"} ",
+        )
+        .expect("snapshot_dir probe age metric");
+        let data_age = parse_metric_f64(
+            &degraded_metrics,
+            "antelope_storage_disk_last_good_probe_age_secs{role=\"data_dir\"} ",
+        )
+        .expect("data_dir probe age metric");
+        assert!(
+            snap_age.is_finite() && snap_age >= 2.0 && snap_age > data_age,
+            "expected hung snapshot_dir age ({snap_age}) >= 2.0s and > fresh data_dir age ({data_age})"
+        );
+        assert_eq!(
+            prober.snapshot_hung_calls.load(Ordering::SeqCst),
+            1,
+            "hung mount must stay capped at strictly 1 in-flight probe thread"
+        );
+        assert!(handle.critical_failure().is_none());
+
+        let degraded_health = http_get(monitor_addr, "/healthz").await;
+        assert!(
+            degraded_health.starts_with("HTTP/1.1 200 OK"),
+            "{degraded_health}"
+        );
+        let (_, health_body) = degraded_health
+            .split_once("\r\n\r\n")
+            .expect("split headers");
+        let health_json: serde_json::Value =
+            serde_json::from_str(health_body).expect("valid healthz json");
+        assert_eq!(health_json["ok"], true);
+        assert_eq!(health_json["degraded"], true);
+        assert_eq!(
+            health_json["disk_guard_degraded_roles"],
+            serde_json::json!(["snapshot_dir"])
+        );
+        assert_eq!(
+            health_json["degraded_reasons"],
+            serde_json::json!(["disk-space-guard: consecutive probe errors on role=snapshot_dir"])
+        );
+
+        let snap_http = http_get(monitor_addr, "/api/snapshot").await;
+        let (_, snap_body) = snap_http.split_once("\r\n\r\n").expect("split headers");
+        let snap_json: serde_json::Value =
+            serde_json::from_str(snap_body).expect("valid snapshot json");
+        assert_eq!(snap_json["disk_guard"]["degraded"], true);
+        assert_eq!(
+            snap_json["disk_guard"]["degraded_roles"],
+            serde_json::json!(["snapshot_dir"])
+        );
+
+        // 3. Unblock `snapshot_dir` and verify automatic recovery back to non-degraded 200 {"ok":true}.
+        prober.hang_snapshot.store(false, Ordering::SeqCst);
+        gate.release();
+        let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = http_get(monitor_addr, "/metrics").await;
+            if m.contains("antelope_storage_disk_guard_degraded 0")
+                && m.contains(
+                    "antelope_storage_disk_consecutive_probe_errors{role=\"snapshot_dir\"} 0",
+                )
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recovery_deadline,
+                "timed out waiting for snapshot_dir recovery:\n{m}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let recovered_health = http_get(monitor_addr, "/healthz").await;
+        assert!(
+            recovered_health.starts_with("HTTP/1.1 200 OK"),
+            "{recovered_health}"
+        );
+        assert!(
+            recovered_health.ends_with("{\"ok\":true}"),
+            "{recovered_health}"
+        );
+
+        handle.wait_stopped().await.expect("clean shutdown");
     }
 }

@@ -32,7 +32,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
-use crate::disk_guard::{DiskGuardMetrics, DiskGuardSnapshot};
+use crate::disk_guard::{DiskGuardMetrics, DiskGuardRole, DiskGuardSnapshot};
 use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
 use crate::node_runtime::{
     MAX_ACTION_PROOF_CACHE_BYTES, MAX_BOOTSTRAP_CACHE_BYTES, MAX_RECENT_BLOCK_CACHE_BYTES,
@@ -1125,6 +1125,21 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.disk_guard = Some(metrics);
+    }
+
+    /// Returns all disk free-space guard storage roles currently in degraded probe state
+    /// (`consecutive_probe_errors >= DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS`), in deterministic
+    /// [`DiskGuardRole`] order (empty when healthy or disabled).
+    #[must_use]
+    pub fn disk_guard_degraded_roles(&self) -> Vec<DiskGuardRole> {
+        let dg = {
+            let g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.disk_guard.as_ref().map(Arc::clone)
+        };
+        dg.map(|m| m.degraded_roles()).unwrap_or_default()
     }
 
     /// Attaches the node's SHiP archive so Prometheus `/metrics` exports its writer progress
@@ -2726,6 +2741,9 @@ fn render_disk_guard_metrics(out: &mut String, s: &DiskGuardSnapshot) {
     );
     let _ = writeln!(out, "# TYPE antelope_storage_disk_used_pct gauge");
     for mount in &s.mounts {
+        if !mount.last_good_probe_succeeded {
+            continue;
+        }
         let pct = if mount.used_pct.is_finite() {
             mount.used_pct
         } else {
@@ -2745,6 +2763,9 @@ fn render_disk_guard_metrics(out: &mut String, s: &DiskGuardSnapshot) {
     );
     let _ = writeln!(out, "# TYPE antelope_storage_disk_free_bytes gauge");
     for mount in &s.mounts {
+        if !mount.last_good_probe_succeeded {
+            continue;
+        }
         let _ = writeln!(
             out,
             "antelope_storage_disk_free_bytes{{role=\"{}\"}} {}",
@@ -2759,11 +2780,55 @@ fn render_disk_guard_metrics(out: &mut String, s: &DiskGuardSnapshot) {
     );
     let _ = writeln!(out, "# TYPE antelope_storage_disk_total_bytes gauge");
     for mount in &s.mounts {
+        if !mount.last_good_probe_succeeded {
+            continue;
+        }
         let _ = writeln!(
             out,
             "antelope_storage_disk_total_bytes{{role=\"{}\"}} {}",
             mount.role.as_str(),
             mount.total_bytes
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_last_good_probe_age_secs Seconds elapsed since the last successful disk free-space probe for each monitored storage mount (or since registration if never succeeded)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_storage_disk_last_good_probe_age_secs gauge"
+    );
+    for mount in &s.mounts {
+        let age = if mount.last_good_probe_age_secs.is_finite()
+            && mount.last_good_probe_age_secs >= 0.0
+        {
+            mount.last_good_probe_age_secs
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "antelope_storage_disk_last_good_probe_age_secs{{role=\"{}\"}} {:.3}",
+            mount.role.as_str(),
+            age
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_consecutive_probe_errors Consecutive failed or timed-out disk free-space probes for each monitored storage mount."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_storage_disk_consecutive_probe_errors gauge"
+    );
+    for mount in &s.mounts {
+        let _ = writeln!(
+            out,
+            "antelope_storage_disk_consecutive_probe_errors{{role=\"{}\"}} {}",
+            mount.role.as_str(),
+            mount.consecutive_probe_errors
         );
     }
 
@@ -2776,6 +2841,17 @@ fn render_disk_guard_metrics(out: &mut String, s: &DiskGuardSnapshot) {
         out,
         "antelope_storage_disk_guard_tripped {}",
         u8::from(s.tripped)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_guard_degraded Whether any monitored storage mount is degraded due to consecutive disk free-space probe failures (1 = degraded, 0 = healthy)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_storage_disk_guard_degraded gauge");
+    let _ = writeln!(
+        out,
+        "antelope_storage_disk_guard_degraded {}",
+        u8::from(s.degraded)
     );
 
     let _ = writeln!(
@@ -4533,19 +4609,44 @@ impl MonitorServer {
     }
 }
 
-/// `/healthz`: `200 {"ok":true}`, or `503` with the critical failure once a critical runtime
-/// thread failed and the node is stopping (PRR-062).
+/// `/healthz`: `200 {"ok":true}` when healthy, `200 {"ok":true,"degraded":true,...}` when the node
+/// is still serving but a non-fatal subsystem (such as disk-space probe health) is degraded, or
+/// `503` with the critical failure once a critical runtime thread failed and the node is stopping
+/// (PRR-062).
 fn healthz_response(telemetry: &TelemetryHub) -> (&'static str, Vec<u8>) {
-    match telemetry.critical_failure() {
-        None => ("200 OK", b"{\"ok\":true}".to_vec()),
-        Some(failure) => (
+    if let Some(failure) = telemetry.critical_failure() {
+        return (
             "503 Service Unavailable",
             serde_json::to_vec(&serde_json::json!({
                 "ok": false,
                 "critical_failure": failure,
             }))
             .unwrap_or_else(|_| b"{\"ok\":false}".to_vec()),
-        ),
+        );
+    }
+    let degraded_roles = telemetry.disk_guard_degraded_roles();
+    if degraded_roles.is_empty() {
+        ("200 OK", b"{\"ok\":true}".to_vec())
+    } else {
+        let degraded_reasons: Vec<String> = degraded_roles
+            .iter()
+            .map(|role| {
+                format!(
+                    "disk-space-guard: consecutive probe errors on role={}",
+                    role.as_str()
+                )
+            })
+            .collect();
+        (
+            "200 OK",
+            serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "degraded": true,
+                "degraded_reasons": degraded_reasons,
+                "disk_guard_degraded_roles": degraded_roles,
+            }))
+            .unwrap_or_else(|_| b"{\"ok\":true,\"degraded\":true}".to_vec()),
+        )
     }
 }
 
@@ -5176,7 +5277,7 @@ mod tests {
         }
     }
 
-    async fn http_raw(addr: SocketAddr, req: &str) -> String {
+    pub(super) async fn http_raw(addr: SocketAddr, req: &str) -> String {
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         stream.write_all(req.as_bytes()).await.expect("write");
         let mut resp = Vec::new();
@@ -6724,7 +6825,7 @@ mod prr045_read_view_metrics_tests {
                 fs_id: Some(2),
             },
         );
-        metrics.record_probe_error();
+        metrics.record_probe_error(DiskGuardRole::Blocks);
         hub.attach_disk_guard_metrics(Arc::clone(&metrics));
 
         let snap_on = hub.snapshot_at_unix_ms(0, 0, 1, 1);
@@ -6734,6 +6835,8 @@ mod prr045_read_view_metrics_tests {
             .expect("disk_guard in MonitorSnapshot");
         assert!(!dg.tripped);
         assert!(dg.tripped_reason.is_none());
+        assert!(!dg.degraded);
+        assert!(dg.degraded_roles.is_empty());
         assert_eq!(dg.probe_errors_total, 1);
         assert_eq!(dg.mounts.len(), 2);
 
@@ -6741,6 +6844,7 @@ mod prr045_read_view_metrics_tests {
         assert!(json_on.contains("\"disk_guard\""));
         assert!(json_on.contains("\"data_dir\""));
         assert!(json_on.contains("\"blocks\""));
+        assert!(!json_on.contains("degraded_roles"));
 
         let prom_on = render_prometheus_metrics(&snap_on);
         for expected in [
@@ -6762,7 +6866,12 @@ mod prr045_read_view_metrics_tests {
                 "antelope_storage_disk_total_bytes{{role=\"blocks\"}} {}",
                 200 * GIB
             ),
+            "antelope_storage_disk_last_good_probe_age_secs{role=\"data_dir\"} ",
+            "antelope_storage_disk_last_good_probe_age_secs{role=\"blocks\"} ",
+            "antelope_storage_disk_consecutive_probe_errors{role=\"data_dir\"} 0",
+            "antelope_storage_disk_consecutive_probe_errors{role=\"blocks\"} 1",
             "antelope_storage_disk_guard_tripped 0",
+            "antelope_storage_disk_guard_degraded 0",
             "antelope_storage_disk_probe_errors_total 1",
         ] {
             assert!(
@@ -6785,5 +6894,180 @@ mod prr045_read_view_metrics_tests {
             prom_tripped.contains("antelope_storage_disk_guard_tripped 1"),
             "{prom_tripped}"
         );
+    }
+
+    #[tokio::test]
+    async fn disk_guard_degraded_healthz_prometheus_and_recovery() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use super::tests::http_raw;
+        use crate::disk_guard::{
+            DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS, DiskGuardMetrics, DiskGuardRole,
+            DiskGuardTarget, DiskSpaceSnapshot,
+        };
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let hub = TelemetryHub::new(test_init());
+        let metrics = DiskGuardMetrics::new();
+        metrics.register_targets(&[
+            DiskGuardTarget {
+                role: DiskGuardRole::DataDir,
+                path: PathBuf::from("data"),
+            },
+            DiskGuardTarget {
+                role: DiskGuardRole::SnapshotDir,
+                path: PathBuf::from("snapshots"),
+            },
+        ]);
+        metrics.update_mount(
+            DiskGuardRole::DataDir,
+            DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: 50 * GIB,
+                reserved_bytes: 0,
+                fs_id: Some(1),
+            },
+        );
+        hub.attach_disk_guard_metrics(Arc::clone(&metrics));
+
+        let cfg = MonitorConfig {
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            max_connections: 4,
+            stream_interval_ms: 250,
+        };
+        let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
+        let bounds: BlockLogBoundsFn = Arc::new(|| (0, 0));
+        let handle = MonitorServer::bind(cfg, Arc::clone(&hub), p2p_slot, bounds)
+            .await
+            .expect("bind monitor server");
+        let addr = handle.local_addr();
+
+        // 1. Below threshold (2 consecutive errors): /healthz stays exact 200 {"ok":true},
+        //    Prometheus reports degraded=0 and consecutive_probe_errors=2 without fabricating
+        //    capacity gauges for never-succeeded snapshot_dir.
+        metrics.record_probe_error(DiskGuardRole::SnapshotDir);
+        metrics.record_probe_error(DiskGuardRole::SnapshotDir);
+        let ok_before = http_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(ok_before.starts_with("HTTP/1.1 200 OK"), "{ok_before}");
+        assert!(ok_before.ends_with("{\"ok\":true}"), "{ok_before}");
+
+        let prom_before = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom_before.contains("antelope_storage_disk_guard_degraded 0"),
+            "{prom_before}"
+        );
+        assert!(
+            prom_before.contains(
+                "antelope_storage_disk_consecutive_probe_errors{role=\"snapshot_dir\"} 2"
+            ),
+            "{prom_before}"
+        );
+        assert!(
+            prom_before
+                .contains("antelope_storage_disk_last_good_probe_age_secs{role=\"snapshot_dir\"} "),
+            "{prom_before}"
+        );
+        assert!(
+            !prom_before.contains("antelope_storage_disk_free_bytes{role=\"snapshot_dir\"}"),
+            "never-succeeded mount must not emit fabricated 0 free_bytes:\n{prom_before}"
+        );
+
+        // 2. Hit threshold (3 consecutive errors): /healthz returns 200 with degraded=true & role,
+        //    Prometheus emits degraded=1 and consecutive_probe_errors=3.
+        assert_eq!(DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS, 3);
+        metrics.record_probe_error(DiskGuardRole::SnapshotDir);
+        let degraded_resp =
+            http_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            degraded_resp.starts_with("HTTP/1.1 200 OK"),
+            "{degraded_resp}"
+        );
+        let (_, body) = degraded_resp.split_once("\r\n\r\n").expect("split headers");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["degraded"], true);
+        assert_eq!(
+            parsed["disk_guard_degraded_roles"],
+            serde_json::json!(["snapshot_dir"])
+        );
+        assert_eq!(
+            parsed["degraded_reasons"],
+            serde_json::json!(["disk-space-guard: consecutive probe errors on role=snapshot_dir"])
+        );
+
+        let prom_degraded = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom_degraded.contains("antelope_storage_disk_guard_degraded 1"),
+            "{prom_degraded}"
+        );
+        assert!(
+            prom_degraded.contains(
+                "antelope_storage_disk_consecutive_probe_errors{role=\"snapshot_dir\"} 3"
+            ),
+            "{prom_degraded}"
+        );
+        assert!(
+            prom_degraded
+                .contains("antelope_storage_disk_consecutive_probe_errors{role=\"data_dir\"} 0"),
+            "{prom_degraded}"
+        );
+        assert!(
+            prom_degraded
+                .contains("antelope_storage_disk_last_good_probe_age_secs{role=\"snapshot_dir\"} "),
+            "{prom_degraded}"
+        );
+
+        // 3. Recovery: a successful probe clears degraded state and returns /healthz to {"ok":true}.
+        metrics.update_mount(
+            DiskGuardRole::SnapshotDir,
+            DiskSpaceSnapshot {
+                total_bytes: 200 * GIB,
+                available_bytes: 150 * GIB,
+                reserved_bytes: 0,
+                fs_id: Some(2),
+            },
+        );
+        let recovered_resp =
+            http_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            recovered_resp.starts_with("HTTP/1.1 200 OK"),
+            "{recovered_resp}"
+        );
+        assert!(
+            recovered_resp.ends_with("{\"ok\":true}"),
+            "{recovered_resp}"
+        );
+        let prom_recovered = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom_recovered.contains("antelope_storage_disk_guard_degraded 0"),
+            "{prom_recovered}"
+        );
+        assert!(
+            prom_recovered.contains(
+                "antelope_storage_disk_consecutive_probe_errors{role=\"snapshot_dir\"} 0"
+            ),
+            "{prom_recovered}"
+        );
+        assert!(
+            prom_recovered.contains("antelope_storage_disk_used_pct{role=\"snapshot_dir\"} 25.00"),
+            "{prom_recovered}"
+        );
+
+        // 4. Critical failure takes precedence over degraded status and still returns 503.
+        for _ in 0..DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS {
+            metrics.record_probe_error(DiskGuardRole::SnapshotDir);
+        }
+        hub.record_critical_failure("disk-space-guard", "disk full on data_dir");
+        let tripped_resp = http_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            tripped_resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{tripped_resp}"
+        );
+        let (_, body) = tripped_resp.split_once("\r\n\r\n").expect("split headers");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["critical_failure"]["thread"], "disk-space-guard");
+
+        handle.wait_stopped().await;
     }
 }

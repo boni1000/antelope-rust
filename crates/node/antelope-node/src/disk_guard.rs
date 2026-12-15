@@ -23,12 +23,12 @@
 //!   thin-provisioned LVM volumes (`dm-thin`), backing pool over-allocation is invisible to guest
 //!   filesystem `statvfs` and must be monitored externally at the LVM thin-pool layer.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -53,6 +53,10 @@ pub const MAX_DISK_CHECK_INTERVAL_SECS: u64 = 3600;
 /// Hard upper bound on a single filesystem probe call (`30` seconds) so a hung NFS/iSCSI mount
 /// cannot silently stall monitoring of healthy mounts or hang node shutdown.
 pub const MAX_DISK_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Number of consecutive probe errors or timeouts on a monitored mount before that mount (and the
+/// disk guard health summary) is marked degraded. Automatically clears on the next successful probe.
+pub const DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS: u64 = 3;
 
 /// Exact binary gibibyte (`1024^3` bytes) in `f64`.
 pub const BYTES_PER_GIB: f64 = 1_073_741_824.0;
@@ -585,13 +589,18 @@ pub fn collect_targets(
     targets
 }
 
-/// Latest disk-space reading for one monitored storage mount (strictly bounded role label).
+/// Latest disk-space reading and probe health for one monitored storage mount (strictly bounded
+/// role label).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DiskGuardMountSnapshot {
     pub role: DiskGuardRole,
     pub used_pct: f64,
     pub free_bytes: u64,
     pub total_bytes: u64,
+    pub last_good_probe_age_secs: f64,
+    pub last_good_probe_succeeded: bool,
+    pub consecutive_probe_errors: u64,
+    pub degraded: bool,
 }
 
 /// Point-in-time monitoring snapshot exported on `/api/snapshot` and Prometheus `/metrics`.
@@ -601,13 +610,68 @@ pub struct DiskGuardSnapshot {
     pub tripped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tripped_reason: Option<String>,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded_roles: Vec<DiskGuardRole>,
     pub probe_errors_total: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DiskGuardMountState {
+    role: DiskGuardRole,
+    used_pct: f64,
+    free_bytes: u64,
+    total_bytes: u64,
+    registered_at: Instant,
+    last_good_at: Option<Instant>,
+    consecutive_probe_errors: u64,
+}
+
+impl DiskGuardMountState {
+    fn new(role: DiskGuardRole, registered_at: Instant) -> Self {
+        Self {
+            role,
+            used_pct: 0.0,
+            free_bytes: 0,
+            total_bytes: 0,
+            registered_at,
+            last_good_at: None,
+            consecutive_probe_errors: 0,
+        }
+    }
+
+    const fn is_degraded(&self) -> bool {
+        self.consecutive_probe_errors >= DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS
+    }
+
+    fn to_snapshot(&self, now: Instant) -> DiskGuardMountSnapshot {
+        let anchor = self.last_good_at.unwrap_or(self.registered_at);
+        let age_secs = now.saturating_duration_since(anchor).as_secs_f64();
+        DiskGuardMountSnapshot {
+            role: self.role,
+            used_pct: self.used_pct,
+            free_bytes: self.free_bytes,
+            total_bytes: self.total_bytes,
+            last_good_probe_age_secs: if age_secs.is_finite() { age_secs } else { 0.0 },
+            last_good_probe_succeeded: self.last_good_at.is_some(),
+            consecutive_probe_errors: self.consecutive_probe_errors,
+            degraded: self.is_degraded(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DiskGuardMetricsState {
+    mounts: BTreeMap<DiskGuardRole, DiskGuardMountState>,
+    tripped: bool,
+    tripped_reason: Option<String>,
+    probe_errors_total: u64,
 }
 
 /// Shared lock-minimal telemetry holder updated by pre-flight and background disk probes.
 #[derive(Debug, Default)]
 pub struct DiskGuardMetrics {
-    inner: RwLock<DiskGuardSnapshot>,
+    inner: RwLock<DiskGuardMetricsState>,
 }
 
 impl DiskGuardMetrics {
@@ -617,41 +681,145 @@ impl DiskGuardMetrics {
         Arc::new(Self::default())
     }
 
-    /// Returns a cloned point-in-time [`DiskGuardSnapshot`].
-    #[must_use]
-    pub fn snapshot(&self) -> DiskGuardSnapshot {
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    /// Registers every monitored target role upfront with `registered_at = Instant::now()` so
+    /// mounts that fail or time out immediately appear in snapshots with finite
+    /// `last_good_probe_age_secs` and per-role `consecutive_probe_errors`. Existing entries are
+    /// preserved untouched.
+    pub fn register_targets(&self, targets: &[DiskGuardTarget]) {
+        self.register_targets_at(targets, Instant::now());
     }
 
-    /// Updates (or appends) the latest filesystem sample for `role`.
-    pub fn update_mount(&self, role: DiskGuardRole, snap: DiskSpaceSnapshot) {
+    /// Registers targets using an explicit monotonic timestamp (`now`), preserving existing
+    /// entries.
+    pub fn register_targets_at(&self, targets: &[DiskGuardTarget], now: Instant) {
         let mut g = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sample = DiskGuardMountSnapshot {
-            role,
-            used_pct: snap.used_pct(),
-            free_bytes: snap.available_bytes,
-            total_bytes: snap.total_bytes,
-        };
-        if let Some(existing) = g.mounts.iter_mut().find(|m| m.role == role) {
-            *existing = sample;
-        } else {
-            g.mounts.push(sample);
+        for target in targets {
+            g.mounts
+                .entry(target.role)
+                .or_insert_with(|| DiskGuardMountState::new(target.role, now));
         }
     }
 
-    /// Increments `probe_errors_total` after a transient OS probe error.
-    pub fn record_probe_error(&self) {
-        let mut g = self
+    /// Returns a cloned point-in-time [`DiskGuardSnapshot`] evaluated at `Instant::now()`.
+    #[must_use]
+    pub fn snapshot(&self) -> DiskGuardSnapshot {
+        self.snapshot_at(Instant::now())
+    }
+
+    /// Returns a cloned point-in-time [`DiskGuardSnapshot`] evaluated at an explicit monotonic
+    /// timestamp `now` (enabling deterministic age testing without sleeps).
+    #[must_use]
+    pub fn snapshot_at(&self, now: Instant) -> DiskGuardSnapshot {
+        let g = self
             .inner
-            .write()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.probe_errors_total = g.probe_errors_total.saturating_add(1);
+        let mut mounts = Vec::with_capacity(g.mounts.len());
+        let mut degraded_roles = Vec::new();
+        for state in g.mounts.values() {
+            let snap = state.to_snapshot(now);
+            if snap.degraded {
+                degraded_roles.push(snap.role);
+            }
+            mounts.push(snap);
+        }
+        DiskGuardSnapshot {
+            mounts,
+            tripped: g.tripped,
+            tripped_reason: g.tripped_reason.clone(),
+            degraded: !degraded_roles.is_empty(),
+            degraded_roles,
+            probe_errors_total: g.probe_errors_total,
+        }
+    }
+
+    /// Returns all monitored roles currently degraded (`consecutive_probe_errors >=
+    /// DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS`), in deterministic [`DiskGuardRole`] order.
+    #[must_use]
+    pub fn degraded_roles(&self) -> Vec<DiskGuardRole> {
+        let g = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.mounts
+            .values()
+            .filter(|m| m.is_degraded())
+            .map(|m| m.role)
+            .collect()
+    }
+
+    /// Updates (or appends) the latest successful filesystem sample for `role`, resetting
+    /// `consecutive_probe_errors` to `0` and clearing degraded status for `role`.
+    pub fn update_mount(&self, role: DiskGuardRole, snap: DiskSpaceSnapshot) {
+        self.update_mount_at(role, snap, Instant::now());
+    }
+
+    /// Updates (or appends) the latest successful filesystem sample for `role` at an explicit
+    /// monotonic timestamp `now`.
+    pub fn update_mount_at(&self, role: DiskGuardRole, snap: DiskSpaceSnapshot, now: Instant) {
+        let recovered_errors = {
+            let mut g = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = g
+                .mounts
+                .entry(role)
+                .or_insert_with(|| DiskGuardMountState::new(role, now));
+            let prev_errors = entry.consecutive_probe_errors;
+            entry.used_pct = snap.used_pct();
+            entry.free_bytes = snap.available_bytes;
+            entry.total_bytes = snap.total_bytes;
+            entry.last_good_at = Some(now);
+            entry.consecutive_probe_errors = 0;
+            prev_errors
+        };
+        if recovered_errors >= DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS {
+            tracing::info!(
+                target: "node",
+                role = role.as_str(),
+                prior_consecutive_probe_errors = recovered_errors,
+                "disk free-space guard recovered: mount probe succeeded, clearing degraded status"
+            );
+        }
+    }
+
+    /// Increments global `probe_errors_total` and `role`'s `consecutive_probe_errors` after a
+    /// transient OS probe error, panic, closed channel, or timeout.
+    pub fn record_probe_error(&self, role: DiskGuardRole) {
+        self.record_probe_error_at(role, Instant::now());
+    }
+
+    /// Increments global `probe_errors_total` and `role`'s `consecutive_probe_errors` using an
+    /// explicit monotonic timestamp `now` (creating the role entry with `registered_at = now` if
+    /// not yet registered).
+    pub fn record_probe_error_at(&self, role: DiskGuardRole, now: Instant) {
+        let entered_degraded = {
+            let mut g = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.probe_errors_total = g.probe_errors_total.saturating_add(1);
+            let entry = g
+                .mounts
+                .entry(role)
+                .or_insert_with(|| DiskGuardMountState::new(role, now));
+            let prev = entry.consecutive_probe_errors;
+            entry.consecutive_probe_errors = prev.saturating_add(1);
+            prev < DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS
+                && entry.consecutive_probe_errors >= DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS
+        };
+        if entered_degraded {
+            tracing::warn!(
+                target: "node",
+                role = role.as_str(),
+                consecutive_probe_errors = DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS,
+                "disk free-space guard degraded: mount reached consecutive probe error threshold"
+            );
+        }
     }
 
     /// Marks the guard as tripped, preserving the first trip reason.
@@ -774,6 +942,7 @@ pub async fn run_preflight_async(
     cfg: DiskGuardConfig,
     probe_timeout: Duration,
 ) -> std::result::Result<PreflightAsyncOutcome, DiskGuardTrip> {
+    let preflight_started_at = Instant::now();
     let metrics = DiskGuardMetrics::new();
     let count = candidates.len();
     let mut slots: Vec<Option<ProbeReceiver>> = Vec::with_capacity(count);
@@ -842,9 +1011,11 @@ pub async fn run_preflight_async(
                     if !seen_fs_ids.insert(fs_id) {
                         continue;
                     }
+                    seen_paths.insert(target.path.clone());
                 } else if !seen_paths.insert(target.path.clone()) {
                     continue;
                 }
+                metrics.register_targets_at(std::slice::from_ref(&target), preflight_started_at);
                 metrics.update_mount(target.role, snap);
                 if let Some(trip) = evaluate_snapshot(target.role, &target.path, snap, cfg) {
                     metrics.record_trip(trip.to_string());
@@ -854,6 +1025,9 @@ pub async fn run_preflight_async(
                 resolved_in_flight.push(None);
             }
             Some(Err(err)) => {
+                if !seen_paths.insert(target.path.clone()) {
+                    continue;
+                }
                 tracing::warn!(
                     target: "node",
                     role = target.role.as_str(),
@@ -861,13 +1035,15 @@ pub async fn run_preflight_async(
                     error = %err,
                     "disk free-space probe failed during startup pre-flight; will retry in background"
                 );
-                metrics.record_probe_error();
-                if seen_paths.insert(target.path.clone()) {
-                    resolved.push(target);
-                    resolved_in_flight.push(None);
-                }
+                metrics.register_targets_at(std::slice::from_ref(&target), preflight_started_at);
+                metrics.record_probe_error(target.role);
+                resolved.push(target);
+                resolved_in_flight.push(None);
             }
             None => {
+                if !seen_paths.insert(target.path.clone()) {
+                    continue;
+                }
                 tracing::warn!(
                     target: "node",
                     role = target.role.as_str(),
@@ -875,14 +1051,15 @@ pub async fn run_preflight_async(
                     timeout_ms = probe_timeout.as_millis(),
                     "disk free-space probe timed out during startup pre-flight (capping at 1 in-flight thread; continuing with other mounts)"
                 );
-                metrics.record_probe_error();
-                if seen_paths.insert(target.path.clone()) {
-                    resolved.push(target);
-                    resolved_in_flight.push(slot);
-                }
+                metrics.register_targets_at(std::slice::from_ref(&target), preflight_started_at);
+                metrics.record_probe_error(target.role);
+                resolved.push(target);
+                resolved_in_flight.push(slot);
             }
         }
     }
+
+    metrics.register_targets_at(&resolved, preflight_started_at);
 
     Ok(PreflightAsyncOutcome {
         targets: resolved,
@@ -902,6 +1079,7 @@ pub fn run_preflight(
     prober: &dyn DiskSpaceProber,
     cfg: DiskGuardConfig,
 ) -> std::result::Result<PreflightOutcome, DiskGuardTrip> {
+    let preflight_started_at = Instant::now();
     let metrics = DiskGuardMetrics::new();
     let mut resolved = Vec::with_capacity(candidates.len());
     let mut seen_fs_ids: HashSet<u64> = HashSet::new();
@@ -914,9 +1092,11 @@ pub fn run_preflight(
                     if !seen_fs_ids.insert(fs_id) {
                         continue;
                     }
+                    seen_paths.insert(target.path.clone());
                 } else if !seen_paths.insert(target.path.clone()) {
                     continue;
                 }
+                metrics.register_targets_at(std::slice::from_ref(&target), preflight_started_at);
                 metrics.update_mount(target.role, snap);
                 if let Some(trip) = evaluate_snapshot(target.role, &target.path, snap, cfg) {
                     metrics.record_trip(trip.to_string());
@@ -925,6 +1105,9 @@ pub fn run_preflight(
                 resolved.push(target);
             }
             Err(err) => {
+                if !seen_paths.insert(target.path.clone()) {
+                    continue;
+                }
                 tracing::warn!(
                     target: "node",
                     role = target.role.as_str(),
@@ -932,13 +1115,14 @@ pub fn run_preflight(
                     error = %err,
                     "disk free-space probe failed during startup pre-flight; will retry in background"
                 );
-                metrics.record_probe_error();
-                if seen_paths.insert(target.path.clone()) {
-                    resolved.push(target);
-                }
+                metrics.register_targets_at(std::slice::from_ref(&target), preflight_started_at);
+                metrics.record_probe_error(target.role);
+                resolved.push(target);
             }
         }
     }
+
+    metrics.register_targets_at(&resolved, preflight_started_at);
 
     Ok(PreflightOutcome {
         targets: resolved,
@@ -1317,7 +1501,18 @@ mod tests {
         assert_eq!(outcome.targets[0].path, data);
         let snap = outcome.metrics.snapshot();
         assert!(!snap.tripped);
+        assert!(!snap.degraded);
+        assert!(snap.degraded_roles.is_empty());
         assert_eq!(snap.probe_errors_total, 1);
+        assert_eq!(snap.mounts.len(), 1);
+        assert_eq!(snap.mounts[0].role, DiskGuardRole::DataDir);
+        assert!(!snap.mounts[0].last_good_probe_succeeded);
+        assert_eq!(snap.mounts[0].consecutive_probe_errors, 1);
+        assert!(!snap.mounts[0].degraded);
+        assert!(
+            snap.mounts[0].last_good_probe_age_secs.is_finite()
+                && snap.mounts[0].last_good_probe_age_secs >= 0.0
+        );
     }
 
     #[test]
@@ -1505,8 +1700,23 @@ mod tests {
         assert!(outcome.in_flight[1].is_some());
         let snap = outcome.metrics.snapshot();
         assert_eq!(snap.probe_errors_total, 1);
-        assert_eq!(snap.mounts.len(), 1);
+        assert!(!snap.degraded);
+        assert!(snap.degraded_roles.is_empty());
+        assert_eq!(snap.mounts.len(), 2);
         assert_eq!(snap.mounts[0].role, DiskGuardRole::DataDir);
+        assert!(snap.mounts[0].last_good_probe_succeeded);
+        assert_eq!(snap.mounts[0].consecutive_probe_errors, 0);
+        assert!(!snap.mounts[0].degraded);
+        assert_eq!(snap.mounts[1].role, DiskGuardRole::SnapshotDir);
+        assert!(!snap.mounts[1].last_good_probe_succeeded);
+        assert_eq!(snap.mounts[1].consecutive_probe_errors, 1);
+        assert!(!snap.mounts[1].degraded);
+        assert!(
+            snap.mounts[1].last_good_probe_age_secs.is_finite()
+                && snap.mounts[1].last_good_probe_age_secs >= 0.1,
+            "timed-out startup mount must immediately report finite elapsed age since registration: {}",
+            snap.mounts[1].last_good_probe_age_secs
+        );
 
         // 2. Full primary (99%) + hung secondary -> fails fast immediately without waiting out
         //    the long probe timeout!
@@ -1550,5 +1760,137 @@ mod tests {
         let res = rx.await.expect("oneshot delivers caught panic as Err");
         let err = res.expect_err("caught panic must produce Err");
         assert!(err.to_string().contains("panicked"), "{err}");
+    }
+
+    #[test]
+    fn disk_guard_probe_age_degraded_threshold_and_recovery_are_deterministic() {
+        let t0 = Instant::now();
+        let metrics = DiskGuardMetrics::new();
+        let targets = vec![
+            DiskGuardTarget {
+                role: DiskGuardRole::DataDir,
+                path: PathBuf::from("data"),
+            },
+            DiskGuardTarget {
+                role: DiskGuardRole::SnapshotDir,
+                path: PathBuf::from("snapshots"),
+            },
+        ];
+        metrics.register_targets_at(&targets, t0);
+
+        // 1. Before any probe succeeds, registered mounts report finite age since registration
+        //    and `last_good_probe_succeeded == false`.
+        let t5 = t0 + Duration::from_secs(5);
+        let s5 = metrics.snapshot_at(t5);
+        assert!(!s5.degraded);
+        assert!(s5.degraded_roles.is_empty());
+        assert_eq!(s5.mounts.len(), 2);
+        for m in &s5.mounts {
+            assert!(!m.last_good_probe_succeeded);
+            assert!((m.last_good_probe_age_secs - 5.0).abs() < 1e-6);
+            assert_eq!(m.consecutive_probe_errors, 0);
+            assert!(!m.degraded);
+        }
+
+        // 2. Successful probe on DataDir resets its age to 0 and marks succeeded=true,
+        //    while never-succeeded SnapshotDir keeps aging from registration.
+        let healthy = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: 60 * GIB,
+            reserved_bytes: 0,
+            fs_id: Some(1),
+        };
+        metrics.update_mount_at(DiskGuardRole::DataDir, healthy, t5);
+        let t12 = t0 + Duration::from_secs(12);
+        let s12 = metrics.snapshot_at(t12);
+        assert_eq!(s12.mounts[0].role, DiskGuardRole::DataDir);
+        assert!(s12.mounts[0].last_good_probe_succeeded);
+        assert!((s12.mounts[0].last_good_probe_age_secs - 7.0).abs() < 1e-6);
+        assert_eq!(s12.mounts[1].role, DiskGuardRole::SnapshotDir);
+        assert!(!s12.mounts[1].last_good_probe_succeeded);
+        assert!((s12.mounts[1].last_good_probe_age_secs - 12.0).abs() < 1e-6);
+
+        // 3. Re-registering existing targets does not reset registered_at or last_good_at.
+        metrics.register_targets_at(&targets, t12);
+        let s12_after_rereg = metrics.snapshot_at(t12);
+        assert!((s12_after_rereg.mounts[0].last_good_probe_age_secs - 7.0).abs() < 1e-6);
+        assert!((s12_after_rereg.mounts[1].last_good_probe_age_secs - 12.0).abs() < 1e-6);
+
+        // 4. Consecutive errors below threshold (< 3) do not mark degraded; hitting 3 marks degraded.
+        assert_eq!(DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS, 3);
+        metrics.record_probe_error_at(DiskGuardRole::SnapshotDir, t12);
+        metrics.record_probe_error_at(DiskGuardRole::SnapshotDir, t12);
+        let s_two = metrics.snapshot_at(t12);
+        assert_eq!(s_two.probe_errors_total, 2);
+        assert_eq!(s_two.mounts[1].consecutive_probe_errors, 2);
+        assert!(!s_two.mounts[1].degraded);
+        assert!(!s_two.degraded);
+        assert!(metrics.degraded_roles().is_empty());
+
+        let t15 = t0 + Duration::from_secs(15);
+        metrics.record_probe_error_at(DiskGuardRole::SnapshotDir, t15);
+        let s_three = metrics.snapshot_at(t15);
+        assert_eq!(s_three.probe_errors_total, 3);
+        assert_eq!(s_three.mounts[1].consecutive_probe_errors, 3);
+        assert!(s_three.mounts[1].degraded);
+        assert!(!s_three.mounts[0].degraded);
+        assert!(s_three.degraded);
+        assert_eq!(s_three.degraded_roles, vec![DiskGuardRole::SnapshotDir]);
+        assert_eq!(metrics.degraded_roles(), vec![DiskGuardRole::SnapshotDir]);
+
+        // 5. Errors on an unregistered role create its entry and report degraded_roles in
+        //    deterministic role order (Blocks precedes SnapshotDir).
+        for _ in 0..DISK_GUARD_DEGRADED_CONSECUTIVE_ERRORS {
+            metrics.record_probe_error_at(DiskGuardRole::Blocks, t15);
+        }
+        assert_eq!(
+            metrics.degraded_roles(),
+            vec![DiskGuardRole::Blocks, DiskGuardRole::SnapshotDir]
+        );
+        let t20 = t0 + Duration::from_secs(20);
+        let s20 = metrics.snapshot_at(t20);
+        assert_eq!(
+            s20.degraded_roles,
+            vec![DiskGuardRole::Blocks, DiskGuardRole::SnapshotDir]
+        );
+        let blocks = s20
+            .mounts
+            .iter()
+            .find(|m| m.role == DiskGuardRole::Blocks)
+            .expect("blocks mount entry");
+        assert!(!blocks.last_good_probe_succeeded);
+        assert!((blocks.last_good_probe_age_secs - 5.0).abs() < 1e-6);
+
+        // 6. Recovery on SnapshotDir resets its consecutive errors, clears its degraded flag, and
+        //    resets its age to 0 while Blocks stays degraded until it also recovers.
+        metrics.update_mount_at(DiskGuardRole::SnapshotDir, healthy, t20);
+        let s20_partial = metrics.snapshot_at(t20);
+        assert!(s20_partial.degraded);
+        assert_eq!(s20_partial.degraded_roles, vec![DiskGuardRole::Blocks]);
+        let snap_dir = s20_partial
+            .mounts
+            .iter()
+            .find(|m| m.role == DiskGuardRole::SnapshotDir)
+            .expect("snapshot_dir mount entry");
+        assert!(snap_dir.last_good_probe_succeeded);
+        assert_eq!(snap_dir.consecutive_probe_errors, 0);
+        assert!(!snap_dir.degraded);
+        assert!((snap_dir.last_good_probe_age_secs - 0.0).abs() < 1e-6);
+
+        // 7. Full recovery clears degraded state and omits empty `degraded_roles` from JSON.
+        let t25 = t0 + Duration::from_secs(25);
+        metrics.update_mount_at(DiskGuardRole::Blocks, healthy, t25);
+        let s25 = metrics.snapshot_at(t25);
+        assert!(!s25.degraded);
+        assert!(s25.degraded_roles.is_empty());
+        assert!(metrics.degraded_roles().is_empty());
+        let json = serde_json::to_string(&s25).unwrap();
+        assert!(!json.contains("degraded_roles"), "{json}");
+
+        // 8. Earlier timestamp saturates cleanly to 0.0 (never panics or yields negative age).
+        let s_past = metrics.snapshot_at(t0);
+        for m in &s_past.mounts {
+            assert_eq!(m.last_good_probe_age_secs, 0.0);
+        }
     }
 }
