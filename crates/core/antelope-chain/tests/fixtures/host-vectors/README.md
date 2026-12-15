@@ -26,8 +26,8 @@ The six draft-1 files are unchanged. Use `schema_version: 2` for the new convent
 | `sha3.json` | `env.sha3` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 20 | void, SHA3-256 or Keccak-256 |
 | `blake2_f.json` | `env.blake2_f` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 18 | `0` success, `-1` invalid size |
 | `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 19 | `0` success, `-1` invalid size |
-| `recover_key.json` | `env.recover_key` | `genesis` | 34 | `34` packed K1/R1 key or trap |
-| `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 38 | void or mismatch/decode trap |
+| `recover_key.json` | `env.recover_key` | `genesis` | 35 | `34` packed K1/R1 key or trap |
+| `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 40 | void or mismatch/decode/activation trap |
 | `k1_recover.json` | `env.k1_recover` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 25 | `0` success, `-1` failure |
 | `alt_bn128_add.json` | `env.alt_bn128_add` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 30 | `0` success, `-1` failure |
 | `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
@@ -168,6 +168,11 @@ and size rules are identified separately in each file's `sources`.
 
 The legacy recovery imports take a fixed digest pointer and FC-encoded signatures
 and keys. A K1 or R1 key needs 34 bytes: a variant tag and 33 compressed bytes.
+Run these two files before `WEBAUTHN_KEY` activation, with two supported key
+types. Unlike unknown variant 3, the WebAuthn signature and key (variant 2)
+decode successfully but are not yet permitted. The generator verifies the
+assertion against its matching R1 point before encoding it.
+
 In contrast, `k1_recover` takes the signature first and returns a 65-byte
 uncompressed key even when the header has the compression bit set. Its vectors
 combine Spring's published answer with SEC 1 recovery identities. Zero digest

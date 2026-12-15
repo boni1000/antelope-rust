@@ -54,6 +54,10 @@
    "kind": "rule",
    "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. static_variant.hpp from_index throws assert_exception on a variant index outside the storage alternatives."
   },
+  "inactive": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::recover_key: crypto.cpp:41-47,62-65 rejects decoded type 2 before recovery. chain/config.hpp:41 genesis_num_supported_key_types=2 until WEBAUTHN_KEY. Spring libraries/libfc/include/fc/crypto/elliptic_webauthn.hpp and src/crypto/elliptic_webauthn.cpp:219-274: R1 compact signature over authenticator data and hashed client JSON, challenge equals digest. Node verifies the signature against the matching user-present key."
+  },
   "trailing": {
    "kind": "rule",
    "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. Each input stream is unpacked once without checking remaining(); trailing bytes are ignored. See algebra."
@@ -592,6 +596,32 @@
     "note": "unknown signature variant index 3"
    },
    "source": "variant"
+  },
+  {
+   "id": "signature/webauthn-inactive",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "fdfc94e82e0d1ed3bdb80743191a9c5bbf0d88fc827ed214cc5f0b5ec6ba27673d69fef09a879e928f939ad19691899e93969b"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unactivated_signature_type"
+   },
+   "source": "inactive"
   },
   {
    "id": "signature/k1-tag-only",

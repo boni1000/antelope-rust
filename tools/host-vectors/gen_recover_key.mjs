@@ -19,6 +19,12 @@ const other = (note) => ({ trap: "other", note });
 const access = { trap: "access_violation" };
 const rule = (ref) => ({ kind: "rule", ref });
 
+function checkSignature(spkiPrefix, point, payload, rs) {
+  // DER SubjectPublicKeyInfo: id-ecPublicKey, named curve, compressed point.
+  const key = createPublicKey({ key: Buffer.from(spkiPrefix + point, "hex"), format: "der", type: "spki" });
+  strictEqual(verify("sha256", payload, { key, dsaEncoding: "ieee-p1363" }, Buffer.from(rs, "hex")), true);
+}
+
 // SEC 2 v2.0, sections 2.4.1 and 2.4.2. Use only the published generators
 // and their negatives as public points. Test-only nonce 1 gives R = G, so
 // s = z +/- r (mod n) makes r^-1(sR - zG) = +/-G. Negating both R and s
@@ -32,10 +38,8 @@ function answers(tag, generator, n, spkiPrefix) {
   ok(r < n && s > 0n && s <= n / 2n && minusS > 0n && minusS <= n / 2n);
   const negative = byte(2 + (parity ^ 1)) + x;
   function checked(point, value, recid) {
-    // DER SubjectPublicKeyInfo: id-ecPublicKey, named curve, compressed point.
-    const key = createPublicKey({ key: Buffer.from(spkiPrefix + point, "hex"), format: "der", type: "spki" });
     const rs = x + scalar(value);
-    strictEqual(verify("sha256", message, { key, dsaEncoding: "ieee-p1363" }, Buffer.from(rs, "hex")), true);
+    checkSignature(spkiPrefix, point, message, rs);
     return tag + byte(31 + recid) + rs;
   }
   return {
@@ -51,9 +55,36 @@ function answers(tag, generator, n, spkiPrefix) {
 const k1 = answers("00", "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
   0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n,
   "3036301006072a8648ce3d020106052b8104000a032200");
+const r1Prefix = "3039301306072a8648ce3d020106082a8648ce3d030107032200";
 const r1 = answers("01", "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
   0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n,
-  "3039301306072a8648ce3d020106082a8648ce3d030107032200");
+  r1Prefix);
+
+// Use a real assertion for the same digest, not just an unknown tag. Only the
+// feature gate should prevent this signature from recovering its matching key.
+function webauthn() {
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
+  const rp = Buffer.from("example.invalid");
+  const client = Buffer.from(JSON.stringify({
+    type: "webauthn.get", origin: `https://${rp}`, challenge: Buffer.from(digest, "hex").toString("base64url"),
+  }));
+  const auth = Buffer.concat([sha256(rp), Buffer.from([1, 0, 0, 0, 0])]); // user present, counter zero
+  const signed = Buffer.concat([auth, sha256(client)]);
+  const point = r1.pub.slice(2);
+  const x = point.slice(2);
+  const s = (BigInt("0x" + sha256(signed).toString("hex")) + BigInt("0x" + x)) % r1.n;
+  const high = s > r1.n / 2n;
+  const rs = x + scalar(high ? r1.n - s : s);
+  checkSignature(r1Prefix, point, signed, rs);
+  // R1 generator has odd y; normalizing high S negates R.
+  const compact = byte(high ? 31 : 32) + rs;
+  function pack(bytes) {
+    ok(bytes.length < 128); // single-byte FC unsigned_int for these three fields
+    return byte(bytes.length) + bytes.toString("hex");
+  }
+  return { sig: "02" + compact + pack(auth) + pack(client), pub: "02" + point + "01" + pack(rp) };
+}
+const wa = webauthn();
 
 // A nonzero scalar need not be the x-coordinate of a point on the curve.
 const nonPointX = scalar(5n);
@@ -71,6 +102,11 @@ function vectors(asserting) {
       (asserting ? " Equality returns void." : " Legacy pack returns datastream::tellp(), 1 + 33 = 34, not the bare point size.") },
     unpack: rule(`${wire} io/datastream.hpp get/read throw on a missing tag byte or incomplete fixed array.`),
     variant: rule(`${wire} static_variant.hpp from_index throws assert_exception on a variant index outside the storage alternatives.`),
+    inactive: rule(`${host}: crypto.cpp:41-47,62-65 rejects decoded type 2 before recovery. ` +
+      "chain/config.hpp:41 genesis_num_supported_key_types=2 until WEBAUTHN_KEY. " +
+      `${fc}/include/fc/crypto/elliptic_webauthn.hpp and src/crypto/elliptic_webauthn.cpp:219-274: ` +
+      "R1 compact signature over authenticator data and hashed client JSON, challenge equals digest. " +
+      "Node verifies the signature against the matching user-present key."),
     trailing: rule(`${wire} Each input stream is unpacked once without checking remaining(); trailing bytes are ignored. See algebra.`),
     header: rule(`${host}: ${fc}/src/crypto/{elliptic_secp256k1,elliptic_r1}.cpp public_key constructors require 27 <= header < 35. ` +
       "Recovery ID is (header - 27) & 3; the recovered point serializes compressed even for header 27. See algebra."),
@@ -127,6 +163,8 @@ function vectors(asserting) {
   add("signature/empty", "unpack", { ...k, sig: { ptr: 128, len: 0 } }, other("missing signature tag"));
   add("signature/truncated-tag", "unpack", { ...k, sig: hex("80") }, other("missing continuation of signature tag"));
   add("signature/unknown-tag", "variant", { ...k, sig: hex("03" + k1.sig.slice(2)) }, other("unknown signature variant index 3"));
+  add("signature/webauthn-inactive", "inactive",
+    { digest: k.digest, sig: hex(wa.sig), pub: hex(initial(wa.pub)) }, other("unactivated_signature_type"));
   add("signature/k1-tag-only", "unpack", { ...k, sig: hex("00") }, other("missing K1 compact signature"));
   add("signature/r1-one-short", "unpack", { ...r, sig: hex(r1.sig.slice(0, -2)) }, other("truncated R1 compact signature"));
   add("signature/trailing-bytes", "trailing", { ...r, sig: hex(r1.sig + "ff0080") }, success(r1.pub));
@@ -139,6 +177,7 @@ function vectors(asserting) {
   if (asserting) {
     const mismatch = other("crypto_api_exception: expected key differs from recovered key");
     add("key/unknown-tag", "variant", { ...k, pub: hex("03" + k1.pub.slice(2)) }, other("unknown public key variant index 3"));
+    add("key/webauthn-inactive", "inactive", { ...k, pub: hex(wa.pub) }, other("unactivated_key_type"));
     add("key/k1-opposite-parity", "mismatch", { ...k, pub: hex(k1.negativePub) }, mismatch);
     add("key/r1-opposite-parity", "mismatch", { ...r, pub: hex(r1.negativePub) }, mismatch);
     add("key/different-tag", "mismatch", { ...k, pub: hex("01" + k1.pub.slice(2)) }, mismatch);
