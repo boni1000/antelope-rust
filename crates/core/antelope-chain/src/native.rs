@@ -290,14 +290,14 @@ fn check_authority_key_blacklist(
 fn validate_authority_keys_policy(
     auth: &Authority,
     spec: Option<&ChainSpec>,
-    features: &FeatureSet,
+    rule_flags: RuleFlags,
     block_num: u32,
 ) -> Result<(), ChainError> {
     if let Some(chain_spec) = spec {
         return validate_authority_key_types_for_spec(auth, chain_spec, block_num);
     }
-    let allow_em_ed = features.em_ed_keys_enabled();
-    let allow_pq = features.is_pq_signatures_enabled();
+    let allow_em_ed = rule_flags.em_ed_keys_enabled();
+    let allow_pq = rule_flags.is_pq_signatures_enabled();
     for kw in &auth.keys {
         match &kw.key {
             WirePublicKey::Em(bytes) => {
@@ -416,7 +416,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
         })
     } else if action_name == well_known_name("setcode") {
         let deltas = apply_setcode(ctx, spec, act)?;
-        let forward = ctx.features.forward_setcode_enabled();
+        let forward = ctx.rule_flags.forward_setcode_enabled();
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: !forward,
@@ -488,8 +488,8 @@ fn apply_newaccount<B: FinalizedBackend>(
     require_actor_auth(act, creator, ctx.block_num)?;
     validate_authority(&owner, ctx.block_num)?;
     validate_authority(&active, ctx.block_num)?;
-    validate_authority_keys_policy(&owner, spec, ctx.features, ctx.block_num)?;
-    validate_authority_keys_policy(&active, spec, ctx.features, ctx.block_num)?;
+    validate_authority_keys_policy(&owner, spec, ctx.rule_flags, ctx.block_num)?;
+    validate_authority_keys_policy(&active, spec, ctx.rule_flags, ctx.block_num)?;
     check_authority_key_blacklist(filter_lists, &owner, ctx.block_num)?;
     check_authority_key_blacklist(filter_lists, &active, ctx.block_num)?;
 
@@ -592,7 +592,7 @@ fn apply_setcode<B: FinalizedBackend>(
     let code = Vec::<u8>::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "setcode", e))?;
 
     require_actor_auth(act, account, ctx.block_num)?;
-    let allow_modern_profile = ctx.features.is_pq_signatures_enabled()
+    let allow_modern_profile = ctx.rule_flags.is_pq_signatures_enabled()
         || spec.is_some_and(|s| {
             s.extensions
                 .custom_intrinsics
@@ -759,7 +759,7 @@ fn apply_updateauth<B: FinalizedBackend>(
         });
     }
     validate_authority(&auth, ctx.block_num)?;
-    validate_authority_keys_policy(&auth, spec, ctx.features, ctx.block_num)?;
+    validate_authority_keys_policy(&auth, spec, ctx.rule_flags, ctx.block_num)?;
     check_authority_key_blacklist(filter_lists, &auth, ctx.block_num)?;
 
     let owner = well_known_name("owner");
@@ -1026,7 +1026,7 @@ fn apply_canceldelay<B: FinalizedBackend>(
     let trx_id =
         Checksum256::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "canceldelay", e))?;
     require_actor_auth(act, canceling_auth.actor, ctx.block_num)?;
-    if ctx.features.disable_deferred_trxs_stage1_enabled() {
+    if ctx.rule_flags.disable_deferred_trxs_stage1_enabled() {
         return Ok(Vec::new());
     }
     // Authorization has checked the original transaction. Only delayed user
