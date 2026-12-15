@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Compare normalized disassembly of benchmark hot-path symbols across two binaries.
+
+Disassembles the requested symbol(s) from a base binary and a PR binary using
+`llvm-objdump` (preferred) or GNU `objdump`, normalizes link addresses,
+PC/RIP-relative displacements, call target addresses (while preserving callee
+symbol names and intra-function branch offsets), and trailing alignment padding,
+then reports `IDENTICAL` (with alignment offset mod 64B) or `DIFF` (with a
+unified diff summary).
+
+Exit codes:
+  0  Every requested symbol has IDENTICAL normalized instructions (or --self-test passed)
+  1  One or more symbols have normalized instruction DIFFs
+  2  Tooling, invocation, or symbol-lookup error
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Matches `0000000140238910 <symbol_name>:` (LLVM and GNU objdump function headers).
+FUNC_HEADER_RE = re.compile(r"^\s*([0-9a-fA-F]+)\s+<(.+)>:\s*$")
+
+# Matches an instruction line with or without raw hex bytes:
+#   `  1402389dc:  callq  0x140233710 <HostRuntime::dispatch_id>`
+#   `  1402389dc:  e8 2f ad ff ff  callq  0x140233710 <HostRuntime::dispatch_id>`
+INSN_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s*(.*)$")
+RAW_HEX_PREFIX_RE = re.compile(r"^(?:[0-9a-fA-F]{2}\s+)+(?=\S)")
+
+# Annotated address + `<symbol>` target (calls/jumps/PC-relative loads).
+ADDR_SYMBOL_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]+)\s+<([^>]+)>")
+
+# AT&T RIP-relative operand: `0x1234(%rip)` or `-0x42(%rip)`.
+ATT_RIP_REL_RE = re.compile(r"(?:-?0x[0-9a-fA-F]+|-?\d+)\(%rip\)")
+# Intel RIP-relative operand: `[rip + 0x1234]` or `[rip - 0x42]`.
+INTEL_RIP_REL_RE = re.compile(r"\[rip\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+)\]")
+# Trailing `# 0x<hex>` address comment (optional symbol annotation preserved separately).
+TRAILING_HEX_COMMENT_RE = re.compile(r"\s*#\s*(?:0x)?[0-9a-fA-F]+\b(?:\s*(<[^>]+>))?\s*$")
+# Bare branch/jump instruction with a single raw hex address operand.
+BRANCH_BARE_HEX_RE = re.compile(
+    r"^((?:j[a-z]+|b(?:\.[a-z]+)?|cbn?z|tbn?z|loop[a-z]*)\s+)(?:0x)?([0-9a-fA-F]+)$"
+)
+# AArch64 `adrp xN, 0x...` or `adr xN, 0x...` page-address target.
+AARCH64_ADRP_RE = re.compile(r"^(adrp?\s+[xw]\d+,\s*)(?:0x)?[0-9a-fA-F]+\b")
+
+# Inter-function alignment padding mnemonics stripped from the tail of a symbol.
+TRAILING_PADDING_RE = re.compile(
+    r"^(?:int3|nop[bwlq]?|data16\s+nop[bwlq]?|cs\s+nop[bwlq]?|xchg[w]?\s+%ax,\s*%ax|udf\b.*)(?:\s+.*)?$"
+)
+
+
+@dataclass(frozen=True)
+class ParsedInsn:
+    addr: int
+    offset: int
+    raw_text: str
+
+
+@dataclass(frozen=True)
+class DisasmFunction:
+    name: str
+    start_addr: int
+    insns: Tuple[ParsedInsn, ...]
+
+    @property
+    def end_addr(self) -> int:
+        if not self.insns:
+            return self.start_addr
+        return self.insns[-1].addr
+
+    def align_mod(self, line_bytes: int) -> int:
+        return self.start_addr % line_bytes
+
+
+@dataclass(frozen=True)
+class CompareResult:
+    query: str
+    base_name: str
+    pr_name: str
+    base_start: int
+    pr_start: int
+    base_insn_count: int
+    pr_insn_count: int
+    identical: bool
+    diff_lines: Tuple[str, ...]
+    line_bytes: int
+
+    @property
+    def base_mod(self) -> int:
+        return self.base_start % self.line_bytes
+
+    @property
+    def pr_mod(self) -> int:
+        return self.pr_start % self.line_bytes
+
+    @property
+    def alignment_shifted(self) -> bool:
+        return self.base_mod != self.pr_mod
+
+
+def _strip_raw_hex_bytes(rest: str) -> str:
+    """Strip optional leading hex instruction bytes emitted without `--no-show-raw-insn`."""
+    if "\t" in rest:
+        parts = rest.split("\t")
+        first = parts[0].strip()
+        if first and re.fullmatch(r"(?:[0-9a-fA-F]{2}\s*)+", first):
+            return "\t".join(parts[1:]).strip()
+    m = RAW_HEX_PREFIX_RE.match(rest)
+    if m:
+        candidate = rest[m.end() :].strip()
+        # Avoid stripping a valid mnemonic that starts with two hex letters like `add`/`and`/`adc`.
+        prefix_tokens = m.group(0).strip().split()
+        if all(len(tok) == 2 for tok in prefix_tokens) and (
+            len(prefix_tokens) >= 2 or any(ch.isdigit() for ch in prefix_tokens[0])
+        ):
+            return candidate
+    return rest.strip()
+
+
+def parse_objdump_functions(text: str) -> List[DisasmFunction]:
+    """Parse `llvm-objdump` or GNU `objdump` disassembly text into functions."""
+    functions: List[DisasmFunction] = []
+    cur_name: Optional[str] = None
+    cur_start = 0
+    cur_insns: List[ParsedInsn] = []
+
+    def flush() -> None:
+        nonlocal cur_name, cur_start, cur_insns
+        if cur_name is not None:
+            functions.append(
+                DisasmFunction(
+                    name=cur_name,
+                    start_addr=cur_start,
+                    insns=tuple(cur_insns),
+                )
+            )
+            cur_name = None
+            cur_start = 0
+            cur_insns = []
+
+    for line in text.splitlines():
+        hdr = FUNC_HEADER_RE.match(line)
+        if hdr:
+            flush()
+            cur_start = int(hdr.group(1), 16)
+            cur_name = hdr.group(2).strip()
+            continue
+        if cur_name is None:
+            continue
+        m = INSN_LINE_RE.match(line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        raw_insn = _strip_raw_hex_bytes(m.group(2))
+        if not raw_insn or raw_insn == "...":
+            continue
+        cur_insns.append(ParsedInsn(addr=addr, offset=addr - cur_start, raw_text=raw_insn))
+
+    flush()
+    return functions
+
+
+def _strip_rust_hash_suffix(symbol: str) -> str:
+    """Strip Rust v0/legacy trailing `::h0123456789abcdef` disambiguator hashes."""
+    return re.sub(r"::h[0-9a-fA-F]{16}\b", "", symbol)
+
+
+def _normalize_target_symbol(
+    raw_sym: str,
+    target_addr: int,
+    func: DisasmFunction,
+    func_base: str,
+    addr_to_sym: Optional[Dict[int, str]] = None,
+) -> str:
+    """Normalize `<sym+0xOFF>` annotations while preserving callee identity & local offsets."""
+    # Intra-function branch targets (covers both `<func+0x20>` and COFF `<.text+0xd4b6>`).
+    if func.start_addr <= target_addr <= func.end_addr:
+        return f"<SELF+0x{target_addr - func.start_addr:x}>"
+
+    # Resolve COFF `<.text+0x...>` external call targets through PDB symbol map when available.
+    if addr_to_sym and target_addr in addr_to_sym:
+        return f"<{_strip_rust_hash_suffix(addr_to_sym[target_addr])}>"
+
+    m = re.match(r"^(.+?)([+-]0x[0-9a-fA-F]+)$", raw_sym)
+    sym_part = m.group(1) if m else raw_sym
+    off_part = m.group(2) if m else ""
+    sym_clean = _strip_rust_hash_suffix(sym_part)
+    if sym_part == func.name or sym_clean == func_base:
+        return f"<SELF{off_part}>"
+    if sym_part.startswith("."):
+        return f"<{sym_part}+REL>"
+    return f"<{sym_clean}{off_part}>"
+
+
+def normalize_function(
+    func: DisasmFunction,
+    *,
+    keep_nops: bool = False,
+    addr_to_sym: Optional[Dict[int, str]] = None,
+) -> List[str]:
+    """Normalize a disassembled function's instruction sequence for layout-independent diffing."""
+    func_base = _strip_rust_hash_suffix(func.name)
+    start = func.start_addr
+    end = func.end_addr
+
+    normalized: List[str] = []
+    for insn in func.insns:
+        text = re.sub(r"\s+", " ", insn.raw_text.strip())
+
+        # 1. Normalize `0xADDR <symbol>` call/jump targets (preserving callee name or SELF+offset).
+        def replace_addr_sym(match: re.Match[str]) -> str:
+            target_addr = int(match.group(1), 16)
+            sym = _normalize_target_symbol(
+                match.group(2), target_addr, func, func_base, addr_to_sym
+            )
+            return f"<ADDR> {sym}"
+
+        text = ADDR_SYMBOL_RE.sub(replace_addr_sym, text)
+
+        # 2. Normalize RIP-relative data displacements (AT&T and Intel syntax).
+        text = ATT_RIP_REL_RE.sub("<RIP_REL>(%rip)", text)
+        text = INTEL_RIP_REL_RE.sub("[rip + <RIP_REL>]", text)
+
+        # 3. Normalize AArch64 PC-relative page loads (`adrp`/`adr`).
+        text = AARCH64_ADRP_RE.sub(r"\1<PC_PAGE>", text)
+
+        # 4. Normalize bare hex intra-function branch targets without `<...>` annotations.
+        bm = BRANCH_BARE_HEX_RE.match(text)
+        if bm:
+            target_addr = int(bm.group(2), 16)
+            if start <= target_addr <= end:
+                text = f"{bm.group(1)}<SELF+0x{target_addr - start:x}>"
+
+        # 5. Strip bare trailing `# 0x<hex>` address comments (keeping any `# <sym>` note).
+        def replace_comment(match: re.Match[str]) -> str:
+            sym_note = match.group(1)
+            if sym_note:
+                clean = _normalize_target_symbol(sym_note[1:-1], -1, func, func_base, addr_to_sym)
+                return f" # {clean}"
+            return ""
+
+        text = TRAILING_HEX_COMMENT_RE.sub(replace_comment, text).strip()
+        normalized.append(text)
+
+    if not keep_nops:
+        while normalized and TRAILING_PADDING_RE.match(normalized[-1]):
+            normalized.pop()
+
+    return normalized
+
+
+def compare_functions(
+    query: str,
+    base_func: DisasmFunction,
+    pr_func: DisasmFunction,
+    *,
+    line_bytes: int = 64,
+    keep_nops: bool = False,
+    base_addr_to_sym: Optional[Dict[int, str]] = None,
+    pr_addr_to_sym: Optional[Dict[int, str]] = None,
+) -> CompareResult:
+    """Compare two disassembled functions after normalization."""
+    base_norm = normalize_function(
+        base_func, keep_nops=keep_nops, addr_to_sym=base_addr_to_sym
+    )
+    pr_norm = normalize_function(
+        pr_func, keep_nops=keep_nops, addr_to_sym=pr_addr_to_sym
+    )
+    identical = base_norm == pr_norm
+    diff_lines: Tuple[str, ...] = ()
+    if not identical:
+        diff_lines = tuple(
+            difflib.unified_diff(
+                base_norm,
+                pr_norm,
+                fromfile=f"base:{base_func.name}",
+                tofile=f"pr:{pr_func.name}",
+                lineterm="",
+            )
+        )
+    return CompareResult(
+        query=query,
+        base_name=base_func.name,
+        pr_name=pr_func.name,
+        base_start=base_func.start_addr,
+        pr_start=pr_func.start_addr,
+        base_insn_count=len(base_norm),
+        pr_insn_count=len(pr_norm),
+        identical=identical,
+        diff_lines=diff_lines,
+        line_bytes=line_bytes,
+    )
+
+
+def discover_objdump(explicit: Optional[str]) -> Tuple[str, bool]:
+    """Locate `llvm-objdump` (preferred) or GNU `objdump`. Returns `(path, is_llvm)`."""
+    if explicit:
+        found = shutil.which(explicit) or (explicit if pathlib.Path(explicit).is_file() else None)
+        if not found:
+            raise RuntimeError(f"specified --objdump tool not found: {explicit}")
+        return found, "llvm-objdump" in pathlib.Path(found).name.lower()
+
+    llvm_path = shutil.which("llvm-objdump")
+    if llvm_path:
+        return llvm_path, True
+
+    # Check rustc sysroot for rustup's bundled llvm-tools-preview `llvm-objdump`.
+    rustc = shutil.which("rustc")
+    if rustc:
+        try:
+            sysroot = subprocess.check_output(
+                [rustc, "--print", "sysroot"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+            rustlib = pathlib.Path(sysroot) / "lib" / "rustlib"
+            if rustlib.is_dir():
+                exe = "llvm-objdump.exe" if os.name == "nt" else "llvm-objdump"
+                for candidate in sorted(rustlib.glob(f"*/bin/{exe}")):
+                    if candidate.is_file():
+                        return str(candidate), True
+        except OSError:
+            pass
+        except subprocess.CalledProcessError:
+            pass
+
+    gnu_path = shutil.which("objdump")
+    if gnu_path:
+        return gnu_path, False
+
+    raise RuntimeError(
+        "neither `llvm-objdump` nor `objdump` was found on PATH or in the rustc sysroot "
+        "(pass --objdump PATH or install llvm-tools-preview / binutils)"
+    )
+
+
+def _select_matching_function(
+    functions: Sequence[DisasmFunction], query: str, binary_label: str
+) -> DisasmFunction:
+    """Pick the single best matching function by exact name, hash-stripped exact name, or substring."""
+    query_clean = _strip_rust_hash_suffix(query)
+    exact = [f for f in functions if f.name == query or _strip_rust_hash_suffix(f.name) == query_clean]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        names = ", ".join(f.name for f in exact[:5])
+        raise RuntimeError(f"ambiguous exact match for '{query}' in {binary_label}: {names}")
+
+    sub = [f for f in functions if query in f.name or query_clean in _strip_rust_hash_suffix(f.name)]
+    if len(sub) == 1:
+        return sub[0]
+    if len(sub) > 1:
+        names = ", ".join(f.name for f in sub[:5])
+        raise RuntimeError(
+            f"ambiguous symbol substring '{query}' in {binary_label} ({len(sub)} matches, e.g. {names}); "
+            "pass a more specific symbol name"
+        )
+    raise RuntimeError(f"symbol '{query}' not found in {binary_label}")
+
+
+def _find_exact_mangled_symbols(
+    objdump: str, is_llvm: bool, binary: pathlib.Path, queries: Sequence[str]
+) -> Dict[str, str]:
+    """Use the symbol table to resolve queries to exact mangled names for fast targeted disassembly."""
+    cmd = [objdump, "--syms", str(binary)] if is_llvm else [objdump, "-t", str(binary)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+
+    # Also gather demangled table when supported so substring queries like `HostRuntime::dispatch_id` match.
+    demangled_cmd = [objdump, "--syms", "--demangle", str(binary)]
+    dem_proc = subprocess.run(demangled_cmd, capture_output=True, text=True, check=False)
+    raw_lines = proc.stdout.splitlines()
+    dem_lines = dem_proc.stdout.splitlines() if dem_proc.returncode == 0 else raw_lines
+    if len(raw_lines) != len(dem_lines):
+        return {}
+
+    entries: List[Tuple[str, str]] = []
+    for raw_line, dem_line in zip(raw_lines, dem_lines):
+        raw_parts = raw_line.strip().split()
+        dem_parts = dem_line.strip().split()
+        if len(raw_parts) < 2 or len(dem_parts) < 2:
+            continue
+        mangled = raw_parts[-1]
+        # Demangled symbol may contain spaces (e.g. `impl ...`); take everything after the address/flags prefix.
+        idx = dem_line.rfind("\t")
+        demangled = dem_line[idx + 1 :].strip() if idx != -1 else dem_parts[-1]
+        entries.append((mangled, demangled))
+
+    resolved: Dict[str, str] = {}
+    for q in queries:
+        q_clean = _strip_rust_hash_suffix(q)
+        exact = [
+            m
+            for m, d in entries
+            if m == q or d == q or _strip_rust_hash_suffix(d) == q_clean
+        ]
+        if len(exact) == 1:
+            resolved[q] = exact[0]
+            continue
+        sub = [
+            m
+            for m, d in entries
+            if q in m or q in d or q_clean in _strip_rust_hash_suffix(d)
+        ]
+        if len(sub) == 1:
+            resolved[q] = sub[0]
+    return resolved
+
+
+def _discover_sibling_tool(objdump: str, tool_stem: str) -> Optional[str]:
+    """Find a sibling LLVM tool (e.g. `llvm-pdbutil`) next to `objdump` or on PATH."""
+    exe = f"{tool_stem}.exe" if os.name == "nt" else tool_stem
+    sibling = pathlib.Path(objdump).resolve().parent / exe
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which(tool_stem)
+
+
+def _pe_section_vmas(objdump: str, binary: pathlib.Path) -> Dict[int, Tuple[int, int]]:
+    """Map 1-based PE section index -> `(vma, size)` via `llvm-objdump --section-headers`."""
+    proc = subprocess.run(
+        [objdump, "--section-headers", str(binary)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    sections: Dict[int, Tuple[int, int]] = {}
+    sec_re = re.compile(r"^\s*(\d+)\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+\S+")
+    for line in proc.stdout.splitlines():
+        m = sec_re.match(line)
+        if m:
+            idx_1based = int(m.group(1)) + 1
+            size = int(m.group(2), 16)
+            vma = int(m.group(3), 16)
+            sections[idx_1based] = (vma, size)
+    return sections
+
+
+def _disassemble_pe_via_pdb(
+    objdump: str, binary: pathlib.Path, queries: Sequence[str]
+) -> Optional[Tuple[Dict[str, DisasmFunction], Dict[int, str]]]:
+    """Windows PE/COFF + adjacent `.pdb` symbol resolution via `llvm-pdbutil` + ranged `llvm-objdump`."""
+    pdb_path = binary.with_suffix(".pdb")
+    if not pdb_path.is_file():
+        return None
+    pdbutil = _discover_sibling_tool(objdump, "llvm-pdbutil")
+    if not pdbutil:
+        return None
+
+    sections = _pe_section_vmas(objdump, binary)
+    if not sections:
+        return None
+
+    proc = subprocess.run(
+        [pdbutil, "dump", "-publics", str(pdb_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+
+    pub_re = re.compile(r"S_PUB32\s+\[[^\]]+\]\s+`([^`]+)`")
+    addr_re = re.compile(r"addr\s*=\s*(\d+):(\d+)")
+    pending_name: Optional[str] = None
+    by_section: Dict[int, List[Tuple[int, str]]] = {}
+    addr_to_sym: Dict[int, str] = {}
+
+    for line in proc.stdout.splitlines():
+        pm = pub_re.search(line)
+        if pm:
+            pending_name = pm.group(1)
+            continue
+        if pending_name is not None:
+            am = addr_re.search(line)
+            if am:
+                sec_idx = int(am.group(1))
+                sec_off = int(am.group(2))
+                if sec_idx in sections:
+                    va = sections[sec_idx][0] + sec_off
+                    by_section.setdefault(sec_idx, []).append((va, pending_name))
+                    addr_to_sym[va] = pending_name
+            pending_name = None
+
+    if not by_section:
+        return None
+
+    # Sort each section by VA to derive each symbol's end address from the next symbol.
+    sym_ranges: List[Tuple[str, int, int]] = []
+    for sec_idx, items in by_section.items():
+        items.sort(key=lambda t: t[0])
+        sec_vma, sec_size = sections[sec_idx]
+        sec_end = sec_vma + sec_size
+        for i, (va, name) in enumerate(items):
+            next_va = sec_end
+            for j in range(i + 1, len(items)):
+                if items[j][0] > va:
+                    next_va = items[j][0]
+                    break
+            sym_ranges.append((name, va, next_va))
+
+    # Normalize Rust v0 symbol path components (`_RN...13evaluate_gate`) for substring matching.
+    def match_query(q: str) -> Tuple[str, int, int]:
+        q_parts = [p for p in re.split(r"::", _strip_rust_hash_suffix(q)) if p]
+        exact = [entry for entry in sym_ranges if entry[0] == q]
+        if len(exact) == 1:
+            return exact[0]
+        sub = [entry for entry in sym_ranges if all(part in entry[0] for part in q_parts)]
+        if len(sub) == 1:
+            return sub[0]
+        if len(sub) > 1:
+            names = ", ".join(e[0] for e in sub[:5])
+            raise RuntimeError(
+                f"ambiguous PDB symbol '{q}' in {pdb_path} ({len(sub)} matches, e.g. {names}); "
+                "pass a more specific symbol name"
+            )
+        raise RuntimeError(f"symbol '{q}' not found in {pdb_path}")
+
+    result: Dict[str, DisasmFunction] = {}
+    for q in queries:
+        sym_name, start_va, stop_va = match_query(q)
+        dproc = subprocess.run(
+            [
+                objdump,
+                "-d",
+                "--no-show-raw-insn",
+                f"--start-address=0x{start_va:x}",
+                f"--stop-address=0x{stop_va:x}",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if dproc.returncode != 0:
+            raise RuntimeError(
+                f"{objdump} failed on {binary} range 0x{start_va:x}..0x{stop_va:x}: "
+                f"{dproc.stderr.strip()}"
+            )
+        parsed = parse_objdump_functions(dproc.stdout)
+        insns = tuple(
+            ParsedInsn(addr=ins.addr, offset=ins.addr - start_va, raw_text=ins.raw_text)
+            for fn in parsed
+            for ins in fn.insns
+        )
+        result[q] = DisasmFunction(name=sym_name, start_addr=start_va, insns=insns)
+
+    return result, addr_to_sym
+
+
+def disassemble_symbols_from_binary(
+    objdump: str, is_llvm: bool, binary: pathlib.Path, queries: Sequence[str]
+) -> Tuple[Dict[str, DisasmFunction], Dict[int, str]]:
+    """Disassemble and extract every requested symbol from `binary`."""
+    if not binary.is_file():
+        raise RuntimeError(f"binary not found: {binary}")
+
+    if is_llvm:
+        pdb_result = _disassemble_pe_via_pdb(objdump, binary, queries)
+        if pdb_result is not None:
+            return pdb_result
+
+    resolved = _find_exact_mangled_symbols(objdump, is_llvm, binary, queries)
+    functions: List[DisasmFunction] = []
+
+    if is_llvm and len(resolved) == len(queries):
+        for q in queries:
+            mangled = resolved[q]
+            cmd = [
+                objdump,
+                "--disassemble-symbols=" + mangled,
+                "--demangle",
+                "--no-show-raw-insn",
+                str(binary),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                functions.extend(parse_objdump_functions(proc.stdout))
+    else:
+        # Streaming fallback (handles GNU objdump or partial symbol tables).
+        cmd = [objdump, "-d", "-C", "--no-show-raw-insn", str(binary)]
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        queries_clean = [_strip_rust_hash_suffix(q) for q in queries]
+        cur_name: Optional[str] = None
+        cur_start = 0
+        cur_insns: List[ParsedInsn] = []
+        keep_current = False
+
+        def flush_stream() -> None:
+            nonlocal cur_name, cur_start, cur_insns, keep_current
+            if keep_current and cur_name is not None:
+                functions.append(
+                    DisasmFunction(name=cur_name, start_addr=cur_start, insns=tuple(cur_insns))
+                )
+            cur_name = None
+            cur_start = 0
+            cur_insns = []
+            keep_current = False
+
+        for line in proc.stdout:
+            hdr = FUNC_HEADER_RE.match(line)
+            if hdr:
+                flush_stream()
+                name = hdr.group(2).strip()
+                clean = _strip_rust_hash_suffix(name)
+                if any(q in name or qc in clean for q, qc in zip(queries, queries_clean)):
+                    cur_name = name
+                    cur_start = int(hdr.group(1), 16)
+                    keep_current = True
+                continue
+            if not keep_current:
+                continue
+            m = INSN_LINE_RE.match(line)
+            if not m:
+                continue
+            addr = int(m.group(1), 16)
+            raw_insn = _strip_raw_hex_bytes(m.group(2))
+            if not raw_insn or raw_insn == "...":
+                continue
+            cur_insns.append(ParsedInsn(addr=addr, offset=addr - cur_start, raw_text=raw_insn))
+
+        flush_stream()
+        stderr_out = proc.stderr.read()
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"{objdump} failed on {binary} (exit {rc}): {stderr_out.strip()}")
+
+    return {q: _select_matching_function(functions, q, str(binary)) for q in queries}, {}
+
+
+def format_report(results: Sequence[CompareResult], *, max_diff_lines: int = 80) -> str:
+    """Format a concise human-readable report for all compared symbols."""
+    out: List[str] = []
+    for res in results:
+        shift_delta = (res.pr_mod - res.base_mod) % res.line_bytes
+        if res.alignment_shifted:
+            align_note = (
+                f"SHIFTED (mod {res.line_bytes}B: 0x{res.base_mod:02x} -> 0x{res.pr_mod:02x}, "
+                f"+0x{shift_delta:02x}B)"
+            )
+        else:
+            align_note = f"same (mod {res.line_bytes}B: 0x{res.base_mod:02x})"
+
+        verdict = "IDENTICAL" if res.identical else "DIFF"
+        out.append(f"[{verdict}] {res.query}")
+        out.append(
+            f"  base: 0x{res.base_start:x} ({res.base_insn_count} insns, "
+            f"align_mod_{res.line_bytes}=0x{res.base_mod:02x}) <{res.base_name}>"
+        )
+        out.append(
+            f"  pr:   0x{res.pr_start:x} ({res.pr_insn_count} insns, "
+            f"align_mod_{res.line_bytes}=0x{res.pr_mod:02x}) <{res.pr_name}>"
+        )
+        out.append(f"  alignment: {align_note}")
+        if not res.identical:
+            shown = res.diff_lines[:max_diff_lines]
+            out.append(f"  diff ({len(res.diff_lines)} lines):")
+            for line in shown:
+                out.append(f"    {line}")
+            if len(res.diff_lines) > max_diff_lines:
+                out.append(
+                    f"    ... ({len(res.diff_lines) - max_diff_lines} more diff lines truncated)"
+                )
+    return "\n".join(out)
+
+
+def run_self_test() -> None:
+    """Verify parser, normalization, alignment shift detection, and diffing on synthetic samples."""
+    base_disasm = """
+0000000140238910 <bench_step3_hotpaths::HostCurrentTimeWorkload::run_trial_ns::h1111111111111111>:
+140238910:  pushq   %rbp
+140238911:  leaq    0x12340(%rip), %rax   # 0x14024ac58 <rodata_const>
+140238918:  testq   %rdi, %rdi
+14023891b:  je      0x140238930 <bench_step3_hotpaths::HostCurrentTimeWorkload::run_trial_ns::h1111111111111111+0x20>
+14023891d:  callq   0x140233710 <antelope_host::HostRuntime::dispatch_id::haaaaaaaaaaaaaaaa>
+140238922:  jmp     140238930
+140238930:  popq    %rbp
+140238931:  retq
+140238932:  int3
+140238933:  nopw    %cs:(%rax,%rax)
+"""
+
+    # Same instructions relocated +0x9aef0 (mod 64B shifted from 0x10 -> 0x20), different hash & padding.
+    pr_same_shifted = """
+00000001402d37e0 <bench_step3_hotpaths::HostCurrentTimeWorkload::run_trial_ns::h2222222222222222>:
+1402d37e0:  55                    pushq   %rbp
+1402d37e1:  48 8d 05 99 88 01 00  leaq    0x18899(%rip), %rax   # 0x1402ec081 <rodata_const>
+1402d37e8:  48 85 ff              testq   %rdi, %rdi
+1402d37eb:  74 13                 je      0x1402d3800 <bench_step3_hotpaths::HostCurrentTimeWorkload::run_trial_ns::h2222222222222222+0x20>
+1402d37ed:  e8 fe ad ff ff        callq   0x1402ce5e0 <antelope_host::HostRuntime::dispatch_id::hbbbbbbbbbbbbbbbb>
+1402d37f2:  eb 0c                 jmp     1402d3800
+1402d3800:  5d                    popq    %rbp
+1402d3801:  c3                    retq
+1402d3802:  nopl    (%rax)
+"""
+
+    # Real code change: extra `addq $0x1, %rax` and different callee symbol.
+    pr_changed = """
+00000001402d37e0 <bench_step3_hotpaths::HostCurrentTimeWorkload::run_trial_ns::h2222222222222222>:
+1402d37e0:  pushq   %rbp
+1402d37e1:  leaq    0x18899(%rip), %rax   # 0x1402ec081 <rodata_const>
+1402d37e8:  addq    $0x1, %rax
+1402d37ec:  testq   %rdi, %rdi
+1402d37ef:  je      0x1402d3804 <bench_step3_hotpaths::HostCurrentTimeWorkload::run_trial_ns::h2222222222222222+0x24>
+1402d37f1:  callq   0x1402ce999 <antelope_host::HostRuntime::dispatch_slow>
+1402d37f6:  jmp     1402d3804
+1402d3804:  popq    %rbp
+1402d3805:  retq
+"""
+
+    base_funcs = parse_objdump_functions(base_disasm)
+    pr_same_funcs = parse_objdump_functions(pr_same_shifted)
+    pr_diff_funcs = parse_objdump_functions(pr_changed)
+
+    base_fn = _select_matching_function(base_funcs, "HostCurrentTimeWorkload::run_trial_ns", "base")
+    pr_same_fn = _select_matching_function(
+        pr_same_funcs, "HostCurrentTimeWorkload::run_trial_ns", "pr_same"
+    )
+    pr_diff_fn = _select_matching_function(
+        pr_diff_funcs, "HostCurrentTimeWorkload::run_trial_ns", "pr_diff"
+    )
+
+    # 1. Identical instructions with alignment shift (0x10 -> 0x20 mod 64B) must report IDENTICAL + SHIFTED.
+    res_same = compare_functions("HostCurrentTimeWorkload::run_trial_ns", base_fn, pr_same_fn)
+    assert res_same.identical, f"expected IDENTICAL, got diff:\n{res_same.diff_lines}"
+    assert res_same.base_insn_count == 8, f"expected 8 insns, got {res_same.base_insn_count}"
+    assert res_same.pr_insn_count == 8
+    assert res_same.base_mod == 0x10
+    assert res_same.pr_mod == 0x20
+    assert res_same.alignment_shifted
+    report_same = format_report([res_same])
+    assert "[IDENTICAL]" in report_same
+    assert "SHIFTED (mod 64B: 0x10 -> 0x20, +0x10B)" in report_same
+
+    # 2. Real instruction / callee diff must report DIFF with unified diff lines.
+    res_diff = compare_functions("HostCurrentTimeWorkload::run_trial_ns", base_fn, pr_diff_fn)
+    assert not res_diff.identical, "expected DIFF on changed instructions/callee"
+    assert any("addq $0x1, %rax" in line for line in res_diff.diff_lines)
+    assert any("dispatch_slow" in line for line in res_diff.diff_lines)
+    report_diff = format_report([res_diff])
+    assert "[DIFF]" in report_diff
+
+    # 3. Trailing alignment padding is kept when --keep-nops is passed.
+    norm_with_nops = normalize_function(base_fn, keep_nops=True)
+    assert len(norm_with_nops) == 10
+
+    # 4. COFF `<.text+0x...>` intra-function branches and PDB-resolved external calls normalize identically.
+    coff_base = DisasmFunction(
+        name="_RNvCs1_10bench_demo3foo",
+        start_addr=0x14000E470,
+        insns=(
+            ParsedInsn(0x14000E470, 0x0, "ja 0x14000e47a <.text+0xd47a>"),
+            ParsedInsn(0x14000E472, 0x2, "callq 0x140016970 <.text+0x15970>"),
+            ParsedInsn(0x14000E47A, 0xA, "retq"),
+        ),
+    )
+    coff_pr = DisasmFunction(
+        name="_RNvCs2_10bench_demo3foo",
+        start_addr=0x14002E490,
+        insns=(
+            ParsedInsn(0x14002E490, 0x0, "ja 0x14002e49a <.text+0x2d49a>"),
+            ParsedInsn(0x14002E492, 0x2, "callq 0x140036990 <.text+0x35990>"),
+            ParsedInsn(0x14002E49A, 0xA, "retq"),
+        ),
+    )
+    coff_res = compare_functions(
+        "bench_demo::foo",
+        coff_base,
+        coff_pr,
+        base_addr_to_sym={0x140016970: "antelope_host::dispatch_id"},
+        pr_addr_to_sym={0x140036990: "antelope_host::dispatch_id"},
+    )
+    assert coff_res.identical, f"expected COFF IDENTICAL, got {coff_res.diff_lines}"
+    assert coff_res.alignment_shifted
+
+    # 5. Missing symbol raises a clean error.
+    try:
+        _select_matching_function(base_funcs, "NonExistent::symbol", "base")
+    except RuntimeError as exc:
+        assert "not found" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError for missing symbol")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in normalization and diff self-tests and exit.",
+    )
+    parser.add_argument(
+        "--objdump",
+        default=None,
+        help="Explicit path to llvm-objdump or GNU objdump (auto-discovered if omitted).",
+    )
+    parser.add_argument(
+        "--cache-line-bytes",
+        type=int,
+        default=64,
+        help="Alignment modulus in bytes for shift reporting (default: 64).",
+    )
+    parser.add_argument(
+        "--max-diff-lines",
+        type=int,
+        default=80,
+        help="Maximum unified diff lines printed per differing symbol (default: 80).",
+    )
+    parser.add_argument(
+        "--keep-nops",
+        action="store_true",
+        help="Do not strip trailing inter-function alignment padding (int3/nop).",
+    )
+    parser.add_argument("base_bin", nargs="?", help="Path to base compiled binary.")
+    parser.add_argument("pr_bin", nargs="?", help="Path to PR compiled binary.")
+    parser.add_argument(
+        "symbols",
+        nargs="*",
+        help="One or more exact or substring symbol names to disassemble and compare.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.cache_line_bytes <= 0:
+        print("ERROR: --cache-line-bytes must be > 0", file=sys.stderr)
+        return 2
+
+    if args.self_test:
+        try:
+            run_self_test()
+        except AssertionError as exc:
+            print(f"compare_bench_disasm self-test FAILED: {exc}", file=sys.stderr)
+            return 1
+        print("compare_bench_disasm: self-test OK.")
+        return 0
+
+    if not args.base_bin or not args.pr_bin or not args.symbols:
+        parser.error("BASE_BIN, PR_BIN, and at least one SYMBOL are required (or pass --self-test)")
+
+    try:
+        objdump, is_llvm = discover_objdump(args.objdump)
+        base_map, base_addr_to_sym = disassemble_symbols_from_binary(
+            objdump, is_llvm, pathlib.Path(args.base_bin), args.symbols
+        )
+        pr_map, pr_addr_to_sym = disassemble_symbols_from_binary(
+            objdump, is_llvm, pathlib.Path(args.pr_bin), args.symbols
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    results = [
+        compare_functions(
+            q,
+            base_map[q],
+            pr_map[q],
+            line_bytes=args.cache_line_bytes,
+            keep_nops=args.keep_nops,
+            base_addr_to_sym=base_addr_to_sym,
+            pr_addr_to_sym=pr_addr_to_sym,
+        )
+        for q in args.symbols
+    ]
+    print(format_report(results, max_diff_lines=args.max_diff_lines))
+    return 0 if all(r.identical for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
