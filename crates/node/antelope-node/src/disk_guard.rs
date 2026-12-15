@@ -674,26 +674,66 @@ pub struct PreflightOutcome {
     pub metrics: Arc<DiskGuardMetrics>,
 }
 
+/// Oneshot receiver delivering the result of one detached OS probe thread.
+///
+/// Running probes on dedicated detached OS threads rather than Tokio's `spawn_blocking` pool
+/// guarantees that a mount permanently stuck in uninterruptible sleep (e.g. dead NFS/iSCSI)
+/// cannot hang `tokio::runtime::Runtime::drop()` when the node exits.
+pub type ProbeReceiver = tokio::sync::oneshot::Receiver<Result<DiskSpaceSnapshot>>;
+
+/// Spawns one detached OS thread (`disk-guard-probe`) to probe `path` and sends the result over
+/// a [`ProbeReceiver`].
+///
+/// Panics inside `prober.probe` are caught and converted into an error. If the OS refuses to
+/// spawn a thread (e.g. `EAGAIN` / thread limit), this returns an immediately-ready error receiver
+/// instead of panicking.
+#[must_use]
+pub fn spawn_probe_thread(prober: Arc<dyn DiskSpaceProber>, path: PathBuf) -> ProbeReceiver {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("disk-guard-probe".to_owned())
+        .spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prober.probe(&path)
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("disk free-space probe thread panicked")),
+            };
+            let _ = tx.send(res);
+        });
+    match spawn_res {
+        Ok(_detached_handle) => rx,
+        Err(err) => {
+            let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+            let _ = err_tx.send(Err(anyhow::anyhow!(
+                "failed to spawn disk free-space probe thread: {err}"
+            )));
+            err_rx
+        }
+    }
+}
+
 /// Result of an async startup pre-flight probe: deduplicated targets, any still-in-flight
-/// timed-out probe handles (capped at 1 per hung mount), and pre-populated metrics.
+/// timed-out probe receivers (capped at 1 detached OS thread per hung mount), and pre-populated
+/// metrics.
 #[derive(Debug)]
 pub struct PreflightAsyncOutcome {
     pub targets: Vec<DiskGuardTarget>,
-    pub in_flight: Vec<Option<tokio::task::JoinHandle<Result<DiskSpaceSnapshot>>>>,
+    pub in_flight: Vec<Option<ProbeReceiver>>,
     pub metrics: Arc<DiskGuardMetrics>,
 }
 
-/// Polls every active probe `JoinHandle` concurrently and returns the first slot that completes
+/// Polls every active [`ProbeReceiver`] concurrently and returns the first slot that completes
 /// (clearing that slot to `None`). Returns `None` once every slot is `None`.
 ///
 /// If this future is cancelled (e.g. by a shutdown signal or per-tick timeout), every unfinished
-/// `JoinHandle` remains stored in `slots` so callers never spawn duplicate blocking threads for a
-/// hung mount.
+/// [`ProbeReceiver`] remains stored in `slots` so callers never spawn duplicate probe threads for
+/// a hung mount.
 pub async fn await_next_probe_completion(
-    slots: &mut [Option<tokio::task::JoinHandle<Result<DiskSpaceSnapshot>>>],
+    slots: &mut [Option<ProbeReceiver>],
 ) -> Option<(
     usize,
-    std::result::Result<Result<DiskSpaceSnapshot>, tokio::task::JoinError>,
+    std::result::Result<Result<DiskSpaceSnapshot>, tokio::sync::oneshot::error::RecvError>,
 )> {
     use std::future::Future;
     use std::pin::Pin;
@@ -702,9 +742,9 @@ pub async fn await_next_probe_completion(
     std::future::poll_fn(|cx| {
         let mut any_active = false;
         for (idx, slot) in slots.iter_mut().enumerate() {
-            if let Some(handle) = slot.as_mut() {
+            if let Some(rx) = slot.as_mut() {
                 any_active = true;
-                if let Poll::Ready(res) = Pin::new(handle).poll(cx) {
+                if let Poll::Ready(res) = Pin::new(rx).poll(cx) {
                     *slot = None;
                     return Poll::Ready(Some((idx, res)));
                 }
@@ -725,9 +765,9 @@ pub async fn await_next_probe_completion(
 /// - If any mount trips a configured threshold, returns `Err(DiskGuardTrip)` fail-fast (without
 ///   waiting for hung lower-priority mounts when the primary `DataDir` mount already tripped).
 /// - If a mount fails or times out (e.g. hung NFS/iSCSI), logs a warning, increments
-///   `probe_errors_total`, keeps the target in `targets` (preserving its still-running `JoinHandle`
-///   in `in_flight` so background ticks never spawn duplicate blocking threads), and continues
-///   checking all other mounts.
+///   `probe_errors_total`, keeps the target in `targets` (preserving its still-running
+///   [`ProbeReceiver`] in `in_flight` so background ticks never spawn duplicate probe threads),
+///   and continues checking all other mounts.
 pub async fn run_preflight_async(
     candidates: Vec<DiskGuardTarget>,
     prober: Arc<dyn DiskSpaceProber>,
@@ -736,12 +776,12 @@ pub async fn run_preflight_async(
 ) -> std::result::Result<PreflightAsyncOutcome, DiskGuardTrip> {
     let metrics = DiskGuardMetrics::new();
     let count = candidates.len();
-    let mut slots: Vec<Option<tokio::task::JoinHandle<Result<DiskSpaceSnapshot>>>> =
-        Vec::with_capacity(count);
+    let mut slots: Vec<Option<ProbeReceiver>> = Vec::with_capacity(count);
     for target in &candidates {
-        let p = Arc::clone(&prober);
-        let path = target.path.clone();
-        slots.push(Some(tokio::task::spawn_blocking(move || p.probe(&path))));
+        slots.push(Some(spawn_probe_thread(
+            Arc::clone(&prober),
+            target.path.clone(),
+        )));
     }
 
     let mut completed: Vec<Option<Result<DiskSpaceSnapshot>>> = (0..count).map(|_| None).collect();
@@ -757,11 +797,11 @@ pub async fn run_preflight_async(
             biased;
             finished = await_next_probe_completion(&mut slots) => {
                 match finished {
-                    Some((idx, join_res)) => {
-                        let res = match join_res {
+                    Some((idx, recv_res)) => {
+                        let res = match recv_res {
                             Ok(r) => r,
-                            Err(join_err) => Err(anyhow::anyhow!(
-                                "disk free-space probe blocking task failed: {join_err}"
+                            Err(recv_err) => Err(anyhow::anyhow!(
+                                "disk free-space probe thread exited unexpectedly: {recv_err}"
                             )),
                         };
                         // Fail fast immediately if the highest-priority mount (`idx == 0`) tripped,
@@ -1496,5 +1536,19 @@ mod tests {
             "primary mount trip should fail fast without waiting for hung secondary"
         );
         assert_eq!(trip.role, DiskGuardRole::DataDir);
+    }
+
+    #[tokio::test]
+    async fn spawn_probe_thread_converts_panics_into_errors() {
+        struct PanicProber;
+        impl DiskSpaceProber for PanicProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                panic!("simulated probe panic");
+            }
+        }
+        let rx = spawn_probe_thread(Arc::new(PanicProber), PathBuf::from("data"));
+        let res = rx.await.expect("oneshot delivers caught panic as Err");
+        let err = res.expect_err("caught panic must produce Err");
+        assert!(err.to_string().contains("panicked"), "{err}");
     }
 }
