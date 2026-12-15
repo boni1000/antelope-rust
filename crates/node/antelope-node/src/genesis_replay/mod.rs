@@ -15,6 +15,7 @@ use crate::{
         PeriodicDiskGuard, collect_output_targets,
     },
     genesis::{LegacySpringGenesisState, legacy_genesis_signed_block},
+    profile_registry::{ProfileRegistry, ResolvedProfile},
     ship_server::BlockPosition,
     ship_store::ShipStreamMask,
 };
@@ -49,14 +50,55 @@ pub fn backfill_ship_with_prober(
     options: ShipBackfillOptions,
     prober: Arc<dyn DiskSpaceProber>,
 ) -> Result<()> {
-    let check_interval = options.disk_guard.check_interval();
-    let probe_timeout = options.disk_guard.probe_timeout();
-    backfill_ship_inner(options, prober, check_interval, probe_timeout, |_| {})
+    let resolved_profile = ProfileRegistry::builtin_spring_only().resolve_spec(&options.spec)?;
+    backfill_ship_with_profile(options, prober, resolved_profile)
 }
 
+/// Same as [`backfill_ship_with_prober`] using an explicitly resolved startup [`ResolvedProfile`].
+pub fn backfill_ship_with_profile(
+    options: ShipBackfillOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    resolved_profile: ResolvedProfile,
+) -> Result<()> {
+    resolved_profile.verify_matches_spec(&options.spec)?;
+    let check_interval = options.disk_guard.check_interval();
+    let probe_timeout = options.disk_guard.probe_timeout();
+    backfill_ship_inner_with_profile(
+        options,
+        prober,
+        resolved_profile,
+        check_interval,
+        probe_timeout,
+        |_| {},
+    )
+}
+
+#[cfg(test)]
 fn backfill_ship_inner<F>(
     options: ShipBackfillOptions,
     prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard) + Send + 'static,
+{
+    let resolved_profile = ProfileRegistry::builtin_spring_only().resolve_spec(&options.spec)?;
+    backfill_ship_inner_with_profile(
+        options,
+        prober,
+        resolved_profile,
+        check_interval,
+        probe_timeout,
+        after_block,
+    )
+}
+
+fn backfill_ship_inner_with_profile<F>(
+    options: ShipBackfillOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    resolved_profile: ResolvedProfile,
     check_interval: Duration,
     probe_timeout: Duration,
     after_block: F,
@@ -68,7 +110,14 @@ where
         .name("ship-backfill".into())
         .stack_size(crate::exec_stack::execution_thread_stack_bytes_for(None))
         .spawn(move || {
-            run_ship_backfill(options, prober, check_interval, probe_timeout, after_block)
+            run_ship_backfill(
+                options,
+                prober,
+                resolved_profile,
+                check_interval,
+                probe_timeout,
+                after_block,
+            )
         })
         .context("starting SHiP backfill execution thread")?
         .join()
@@ -85,6 +134,7 @@ fn mid_run_backfill_disk_error(trip: DiskGuardTrip, ship_dir: &std::path::Path) 
 fn run_ship_backfill<F>(
     options: ShipBackfillOptions,
     prober: Arc<dyn DiskSpaceProber>,
+    resolved_profile: ResolvedProfile,
     check_interval: Duration,
     probe_timeout: Duration,
     mut after_block: F,
@@ -106,6 +156,7 @@ where
         trace_debug_mode,
         disk_guard: disk_guard_cfg,
     } = options;
+    resolved_profile.verify_matches_spec(&spec)?;
     disk_guard_cfg.validate()?;
     ensure!(
         stop_block > 0,
@@ -120,8 +171,7 @@ where
         check_interval,
         probe_timeout,
     )?;
-    let expected_identity =
-        PersistedIdentity::for_profile(spec.extensions.profile, genesis.chain_id);
+    let expected_identity = resolved_profile.persisted_identity(genesis.chain_id);
     BlockLog::verify_identity_read_only(
         &blocks_dir,
         &expected_identity,

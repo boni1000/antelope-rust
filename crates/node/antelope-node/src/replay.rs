@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{ExecutionTier, TxAccessRecord};
-use antelope_primitives::{ChainSpec, Checksum256, FcEncode, PersistedIdentity};
+use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
     BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, SnapshotInput, TableMutation,
@@ -920,16 +920,45 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
     run_replay_with_prober(cfg, Arc::new(OsDiskSpaceProber)).await
 }
 
+/// Same as [`run_replay`] using an explicitly resolved startup [`crate::profile_registry::ResolvedProfile`].
+pub async fn run_replay_with_profile(
+    cfg: ReplayConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+) -> Result<ReplayReport> {
+    let check_interval = cfg.disk_guard.check_interval();
+    let probe_timeout = cfg.disk_guard.probe_timeout();
+    run_replay_inner_with_profile(
+        cfg,
+        Arc::new(OsDiskSpaceProber),
+        resolved_profile,
+        check_interval,
+        probe_timeout,
+        |_| {},
+    )
+    .await
+}
+
 /// Same as [`run_replay`] with an injectable [`DiskSpaceProber`] for deterministic testing.
 pub async fn run_replay_with_prober(
     cfg: ReplayConfig,
     prober: Arc<dyn DiskSpaceProber>,
 ) -> Result<ReplayReport> {
+    let resolved_profile =
+        crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
-    run_replay_inner(cfg, prober, check_interval, probe_timeout, |_| {}).await
+    run_replay_inner_with_profile(
+        cfg,
+        prober,
+        resolved_profile,
+        check_interval,
+        probe_timeout,
+        |_| {},
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn run_replay_inner<F>(
     cfg: ReplayConfig,
     prober: Arc<dyn DiskSpaceProber>,
@@ -940,7 +969,32 @@ async fn run_replay_inner<F>(
 where
     F: FnMut(&PeriodicDiskGuard),
 {
+    let resolved_profile =
+        crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    run_replay_inner_with_profile(
+        cfg,
+        prober,
+        resolved_profile,
+        check_interval,
+        probe_timeout,
+        after_block,
+    )
+    .await
+}
+
+async fn run_replay_inner_with_profile<F>(
+    cfg: ReplayConfig,
+    prober: Arc<dyn DiskSpaceProber>,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    after_block: F,
+) -> Result<ReplayReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     cfg.spec.validate().context("invalid chain specification")?;
+    resolved_profile.verify_matches_spec(&cfg.spec)?;
     cfg.disk_guard.validate()?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
@@ -974,8 +1028,7 @@ where
         None => None,
     };
 
-    let expected_identity =
-        PersistedIdentity::for_profile(cfg.spec.extensions.profile, cfg.chain_id);
+    let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
 
     // Strictly read-only block-log identity guard for offline `--blocks-file`:
     // never stamps an unstamped directory, and refuses a stamped block log directory (or sibling

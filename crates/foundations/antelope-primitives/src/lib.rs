@@ -46,7 +46,10 @@ pub use identity::{
     SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION,
 };
 pub use name::{Name, NameError};
-pub use spec::{ChainSpec, ForkExtensions, IdentitySpec, NetworkSpec, ProtocolProfile, SpecError};
+pub use spec::{
+    ChainSpec, ForkExtensions, IdentitySpec, MAX_PROFILE_ID_LEN, NetworkSpec, ProfileIdError,
+    ProtocolProfile, SpecError, validate_profile_id,
+};
 pub use time::{BlockSlot, TimeError, TimingSpec};
 pub use transaction::{
     Action, ActionReceipt, CompressionType, FINALITY_LEAF_VERSION_MAJOR,
