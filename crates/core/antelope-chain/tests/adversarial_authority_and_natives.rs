@@ -997,6 +997,7 @@ fn fork7_authority_accepts_zero_weight_and_rejects_zero_first_wait() {
     let mut ctx = NativeActionCtx {
         state: &mut state,
         features: &features,
+        rule_flags: features.rule_flags(),
         block_num: 101,
         pending_block_time_us: 1_000_000,
         pending_block_slot: 1001,
@@ -2011,6 +2012,7 @@ fn fork12_deleteauth_rejects_active_links_and_child_permissions() {
     let mut ctx = NativeActionCtx {
         state: &mut state,
         features: &features,
+        rule_flags: features.rule_flags(),
         block_num: 101,
         pending_block_time_us: 1_000_000,
         pending_block_slot: 1001,

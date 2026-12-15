@@ -56,7 +56,7 @@ use crate::authority::{
 };
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 use crate::deep_hooks::{DeepBlockEvent, DeepEventSink, extract_block_deep_actions};
-use crate::features::{FeatureSet, ProtocolFeature};
+use crate::features::{FeatureSet, ProtocolFeature, ProtocolFeatureRegistry, RuleFlags};
 use crate::filter_lists::{
     FilterListError, ResourceGreylist, TransactionFilterLists, WhitelistBlacklistUpdate,
 };
@@ -433,6 +433,9 @@ pub struct DetailedBlockOutcome {
     pub write_set: BlockWriteSet,
     /// Non-consensus per-phase execution timing profile for operator monitoring/profiling.
     pub profile: BlockExecutionProfile,
+    /// Per-block [`RuleFlags`] computed once strictly from the fork parent's state plus
+    /// protocol-feature activations verified in this block header (never height-cached).
+    pub rule_flags: RuleFlags,
     /// Per-transaction database access records aligned 1:1 with `block.transactions` when
     /// `capture_tx_access_log` is enabled (empty when disabled).
     pub tx_access_records: Vec<TxAccessRecord>,
@@ -1475,6 +1478,7 @@ pub struct LegacyBlockTraces {
     pub transaction_traces: Vec<TransactionTrace>,
     pub ship_trace_extras: Vec<ShipTraceExtras>,
     pub no_dup_deferred_id_active: bool,
+    pub rule_flags: RuleFlags,
     pub tx_access_records: Vec<TxAccessRecord>,
 }
 
@@ -1546,6 +1550,7 @@ impl LegacyBlockExecutor {
         }
         let updated_features = features_for_block(features, &activations, block_num);
         apply_protocol_feature_activations_checked(blk, features, &activations, block_num)?;
+        let rule_flags = RuleFlags::compute_for_block(features, &activations);
         let system_accounts = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
             ChainError::ValidationFailed {
                 block_num,
@@ -1556,6 +1561,7 @@ impl LegacyBlockExecutor {
             spec,
             system_accounts,
             updated_features.as_ref().unwrap_or(features),
+            rule_flags,
             &active_schedule.producers,
             &proposal_base.producers,
             proposal_base.version.wrapping_add(1),
@@ -1605,6 +1611,7 @@ impl LegacyBlockExecutor {
                 transaction_traces,
                 ship_trace_extras,
                 no_dup_deferred_id_active: exec_env.features.no_duplicate_deferred_id_enabled(),
+                rule_flags,
                 tx_access_records,
             },
         })
@@ -2302,9 +2309,33 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// on-disk `.aclr` OOP Cranelift cache directory (used by `Tiered` and `Cranelift`).
     pub fn from_chain_state_with_tier_and_cache_dir(
         spec: ChainSpec,
+        state: ChainState<B>,
+        tier: ExecutionTier,
+        cranelift_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, ChainError> {
+        let feature_registry =
+            ProtocolFeatureRegistry::for_spec(&spec).map_err(|e| ChainError::ValidationFailed {
+                block_num: 0,
+                reason: e.to_string(),
+            })?;
+        Self::from_chain_state_with_feature_registry(
+            spec,
+            state,
+            tier,
+            cranelift_cache_dir,
+            feature_registry,
+        )
+    }
+
+    /// Bootstraps a [`SavannaChainController`] from a [`ChainState`] using an explicitly built
+    /// startup [`ProtocolFeatureRegistry`] (which owns protocol-feature definitions, activation
+    /// side effects, and validated `custom_features` bindings for the resolved profile).
+    pub fn from_chain_state_with_feature_registry(
+        spec: ChainSpec,
         mut state: ChainState<B>,
         tier: ExecutionTier,
         cranelift_cache_dir: Option<PathBuf>,
+        feature_registry: Arc<ProtocolFeatureRegistry>,
     ) -> Result<Self, ChainError> {
         spec.validate()?;
 
@@ -2335,6 +2366,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             tier,
             cranelift_cache_dir,
             true,
+            feature_registry,
         )
     }
 
@@ -2345,10 +2377,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         transition: crate::legacy_dpos::VerifiedSavannaHandoff,
         tier: ExecutionTier,
     ) -> Result<Self, ChainError> {
-        let (spec, header_state, valid_state) = transition.into_parts(&state)?;
-        Self::from_verified_head(spec, state, header_state, valid_state, tier, None, false)
+        let (spec, feature_registry, header_state, valid_state) = transition.into_parts(&state)?;
+        Self::from_verified_head(
+            spec,
+            state,
+            header_state,
+            valid_state,
+            tier,
+            None,
+            false,
+            feature_registry,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_verified_head(
         spec: ChainSpec,
         state: ChainState<B>,
@@ -2357,6 +2399,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         tier: ExecutionTier,
         cranelift_cache_dir: Option<PathBuf>,
         allow_implicit_snapshot_features: bool,
+        feature_registry: Arc<ProtocolFeatureRegistry>,
     ) -> Result<Self, ChainError> {
         let system_accounts = SystemAccounts::from_identity(&spec.identity)?;
         let gp = state.get_global_property()?;
@@ -2377,8 +2420,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .as_ref()
                 .is_some_and(|ps| !ps.activated_protocol_features.is_empty());
 
-        let mut features = if has_explicit_activations || !allow_implicit_snapshot_features {
-            let mut fs = FeatureSet::empty();
+        let features = if has_explicit_activations || !allow_implicit_snapshot_features {
+            let mut fs = FeatureSet::from_registry(feature_registry);
             if let Some(ps) = &ps_opt {
                 for f in &ps.activated_protocol_features {
                     fs.activate_digest_at(
@@ -2392,7 +2435,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             fs
         } else {
-            let mut fs = FeatureSet::all_savanna_active(header_state.block_num());
+            let mut fs = FeatureSet::all_savanna_active_with_registry(
+                feature_registry,
+                header_state.block_num(),
+            );
             if let Some(ps) = &ps_opt {
                 for raw in &ps.preactivated_protocol_features {
                     if let Some(builtin) =
@@ -2404,9 +2450,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             fs
         };
-        for custom in &spec.extensions.custom_features {
-            features.enable_custom_feature(custom.clone());
-        }
 
         let wasm_cache = PreparedCache::new(tier, &wasm_cfg, cranelift_cache_dir)?;
 
@@ -3027,6 +3070,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// feature restrictions or custom fork feature specifications).
     pub fn features_mut(&mut self) -> &mut FeatureSet {
         &mut self.features
+    }
+
+    /// Returns the fork-head [`RuleFlags`] for the current canonical head block (rolled back
+    /// atomically on [`Self::pop_head_block`]).
+    #[must_use]
+    pub const fn rule_flags(&self) -> RuleFlags {
+        self.features.rule_flags()
+    }
+
+    /// Returns the immutable startup [`ProtocolFeatureRegistry`] backing this controller.
+    #[must_use]
+    pub const fn feature_registry(&self) -> &Arc<ProtocolFeatureRegistry> {
+        self.features.registry_arc()
     }
 
     /// Returns a shared reference to the underlying 25-table [`ChainState`].
@@ -3719,10 +3775,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             )
         };
 
+        let rule_flags = RuleFlags::compute_for_block(&self.features, &[]);
         let mut exec_env = BlockExecEnv::new(
             &self.spec,
             self.system_accounts,
             &self.features,
+            rule_flags,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -4194,11 +4252,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &new_feature_activations,
             block_num,
         )?;
+        let rule_flags = RuleFlags::compute_for_block(&self.features, &new_feature_activations);
 
         let exec_env = BlockExecEnv::new(
             &self.spec,
             self.system_accounts,
             next_features_ref,
+            rule_flags,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -4509,6 +4569,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             ship_deltas,
             write_set,
             profile,
+            rule_flags,
             tx_access_records,
         })
     }
@@ -4890,6 +4951,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &new_feature_activations,
             block_num,
         )?;
+        let rule_flags = RuleFlags::compute_for_block(&self.features, &new_feature_activations);
 
         let tx_deadline_us = req
             .max_transaction_time_us
@@ -4903,6 +4965,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &self.spec,
             self.system_accounts,
             next_features_ref,
+            rule_flags,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -5552,6 +5615,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 ship_deltas,
                 write_set,
                 profile,
+                rule_flags,
                 tx_access_records: Vec::new(),
             },
             included_trx_ids,
@@ -5763,6 +5827,7 @@ struct BlockExecEnv<'a> {
     system_accounts: SystemAccounts,
     timing: antelope_primitives::TimingSpec,
     features: &'a FeatureSet,
+    rule_flags: RuleFlags,
     active_producers: &'a [ProducerAuthority],
     last_proposed_producers: &'a [ProducerAuthority],
     next_proposer_version: u32,
@@ -5853,6 +5918,7 @@ impl<'a> BlockExecEnv<'a> {
         spec: &'a ChainSpec,
         system_accounts: SystemAccounts,
         features: &'a FeatureSet,
+        rule_flags: RuleFlags,
         active_producers: &'a [ProducerAuthority],
         last_proposed_producers: &'a [ProducerAuthority],
         next_proposer_version: u32,
@@ -5863,6 +5929,11 @@ impl<'a> BlockExecEnv<'a> {
         deadline_us: u64,
         is_speculative_block: bool,
     ) -> Self {
+        debug_assert_eq!(
+            rule_flags.verify_matches_feature_set(features),
+            Ok(()),
+            "per-block RuleFlags diverged from FeatureSet at block #{block_num}"
+        );
         let allow_modern_profile = features.is_pq_signatures_enabled()
             || spec
                 .extensions
@@ -5874,6 +5945,7 @@ impl<'a> BlockExecEnv<'a> {
             system_accounts,
             timing: spec.timing,
             features,
+            rule_flags,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -8347,6 +8419,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             already_notified: BTreeSet::new(),
         },
     )
+    .with_rule_flags(env.rule_flags)
     .with_system_accounts(env.system_accounts)
     .with_remaining_net(remaining_net)
     .with_num_supported_key_types(num_key_types)
@@ -8668,6 +8741,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     let mut native_ctx = NativeActionCtx {
                         state,
                         features: env.features,
+                        rule_flags: env.rule_flags,
                         block_num: env.block_num,
                         pending_block_time_us: env.pending_block_time_us,
                         pending_block_slot: env.pending_slot.as_u32(),
@@ -8686,6 +8760,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 let mut native_ctx = NativeActionCtx {
                     state,
                     features: env.features,
+                    rule_flags: env.rule_flags,
                     block_num: env.block_num,
                     pending_block_time_us: env.pending_block_time_us,
                     pending_block_slot: env.pending_slot.as_u32(),

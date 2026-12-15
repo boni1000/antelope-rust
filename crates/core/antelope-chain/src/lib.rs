@@ -48,9 +48,12 @@ pub use exec::{
 };
 pub use features::{
     ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX,
-    ALCOR_MLDSA_VERIFY_FEATURE_ID, FeatureError, FeatureRecognitionStatus, FeatureSet,
-    MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID,
-    alcor_mldsa_verify_feature_digest,
+    ALCOR_MLDSA_VERIFY_FEATURE_ID, CustomFeaturePolicy, FeatureActivationEffect,
+    FeatureActivationState, FeatureError, FeatureOwner, FeatureRecognitionStatus,
+    FeatureRegistryError, FeatureSet, MAX_PROFILE_PROTOCOL_FEATURES,
+    MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeature, ProtocolFeatureRegistration,
+    ProtocolFeatureRegistry, ProtocolFeatureRegistryBuilder, RESERVED_PRIVATE_FORK_FEATURE_ID,
+    RegisteredFeature, RuleFlagToken, RuleFlags, alcor_mldsa_verify_feature_digest,
 };
 pub use filter_lists::{
     DEFAULT_GREYLIST_LIMIT, FilterListError, FilterListViolation, MAX_GREYLIST_LIMIT,

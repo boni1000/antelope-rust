@@ -643,6 +643,17 @@ impl ProfileModule for RouteProbeModule {
         ProfileStorageSchema::SPRING
     }
 
+    fn register_protocol_features(
+        &self,
+        _registry: &mut antelope_chain::ProtocolFeatureRegistryBuilder,
+    ) -> Result<(), antelope_chain::FeatureRegistryError> {
+        Ok(())
+    }
+
+    fn custom_feature_policy(&self) -> antelope_chain::CustomFeaturePolicy {
+        antelope_chain::CustomFeaturePolicy::InheritDeclared
+    }
+
     fn http_routes(&self) -> ProfileHttpRoutes {
         self.routes
     }

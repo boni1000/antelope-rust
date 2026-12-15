@@ -443,6 +443,7 @@ fn run_root_with_nested_host(
         &spec,
         SystemAccounts::eosio_default(),
         &features,
+        features.rule_flags(),
         &[],
         &[],
         1,

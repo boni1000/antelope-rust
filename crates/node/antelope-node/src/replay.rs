@@ -925,12 +925,24 @@ pub async fn run_replay_with_profile(
     cfg: ReplayConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
 ) -> Result<ReplayReport> {
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
+    run_replay_with_profile_and_features(cfg, resolved_profile, feature_registry).await
+}
+
+/// Same as [`run_replay_with_profile`] using an explicitly constructed startup
+/// [`antelope_chain::ProtocolFeatureRegistry`].
+pub async fn run_replay_with_profile_and_features(
+    cfg: ReplayConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+) -> Result<ReplayReport> {
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
         cfg,
         Arc::new(OsDiskSpaceProber),
         resolved_profile,
+        feature_registry,
         check_interval,
         probe_timeout,
         |_| {},
@@ -945,12 +957,14 @@ pub async fn run_replay_with_prober(
 ) -> Result<ReplayReport> {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
         cfg,
         prober,
         resolved_profile,
+        feature_registry,
         check_interval,
         probe_timeout,
         |_| {},
@@ -971,10 +985,12 @@ where
 {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     run_replay_inner_with_profile(
         cfg,
         prober,
         resolved_profile,
+        feature_registry,
         check_interval,
         probe_timeout,
         after_block,
@@ -986,6 +1002,7 @@ async fn run_replay_inner_with_profile<F>(
     cfg: ReplayConfig,
     prober: Arc<dyn DiskSpaceProber>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     check_interval: Duration,
     probe_timeout: Duration,
     after_block: F,
@@ -1088,6 +1105,7 @@ where
                 &cfg,
                 &snapshot_path,
                 state,
+                feature_registry,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1123,6 +1141,7 @@ where
                 &cfg,
                 &snapshot_path,
                 state,
+                feature_registry,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1202,6 +1221,7 @@ where
             run_replay_with_loaded_state(
                 &cfg,
                 state,
+                feature_registry,
                 load_summary,
                 t_load,
                 tx_access_writer,
@@ -1514,6 +1534,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     tx_access_writer: Option<TxAccessLogWriter>,
     disk_guard: &PeriodicDiskGuard,
     after_block: F,
@@ -1540,6 +1561,7 @@ where
     run_replay_with_loaded_state(
         cfg,
         state,
+        feature_registry,
         load_summary,
         t_load,
         tx_access_writer,
@@ -1549,9 +1571,11 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_replay_with_loaded_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     state: ChainState<B>,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     load_summary: antelope_state::SnapshotLoadSummary,
     t_load: Instant,
     tx_access_writer: Option<TxAccessLogWriter>,
@@ -1600,7 +1624,7 @@ where
         bail!("--end-block {end} precedes snapshot head block {snapshot_block_num}");
     }
 
-    let mut ctrl = ReplayController::new(cfg, state, &active_wasm_cfg)?;
+    let mut ctrl = ReplayController::new(cfg, state, &active_wasm_cfg, feature_registry)?;
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to
     // enforce: the controller keeps its default in-line LIB commits (`set_defer_lib_commit`

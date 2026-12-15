@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use antelope_chain::{ExecutionTier, SavannaChainController};
+use antelope_chain::{
+    CustomFeaturePolicy, ExecutionTier, FeatureRegistryError, ProtocolFeatureRegistryBuilder,
+    SavannaChainController,
+};
 use antelope_node::block_log::{
     BLOCK_IDENTITY_FILENAME, BlockLog, BlockLogConfig, BlockLogError, ForkDbEntry, ForkDbStore,
 };
@@ -168,6 +171,17 @@ impl ProfileModule for DummyModule {
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
         reject_unclaimed_extension_keys(self.0.profile_id, spec, &[])
+    }
+
+    fn register_protocol_features(
+        &self,
+        _registry: &mut ProtocolFeatureRegistryBuilder,
+    ) -> Result<(), FeatureRegistryError> {
+        Ok(())
+    }
+
+    fn custom_feature_policy(&self) -> CustomFeaturePolicy {
+        CustomFeaturePolicy::InheritDeclared
     }
 }
 
@@ -1220,8 +1234,17 @@ fn test_v0_spec_enables_declared_custom_features_in_savanna_controller() {
         .load_from_v8_snapshot(SnapshotInput::Path(&snap_gz))
         .expect("load telos minimal v8 snapshot");
 
-    let ctrl = SavannaChainController::from_chain_state(spec, state)
-        .expect("construct SavannaChainController for test_v0");
+    let feature_registry = registry
+        .build_feature_registry(resolved, &spec)
+        .expect("build test_v0 feature registry");
+    let ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        spec,
+        state,
+        antelope_chain::ExecutionTier::default(),
+        None,
+        feature_registry,
+    )
+    .expect("construct SavannaChainController for test_v0");
     assert!(
         ctrl.features().has_custom_feature("test_v0_custom_feature"),
         "non-Spring module without a custom feature hook must inherit spec.extensions.custom_features"

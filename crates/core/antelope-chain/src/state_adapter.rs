@@ -1837,45 +1837,27 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
     }
 
     if !activations.is_empty() {
-        use crate::features::ProtocolFeature;
-
         ps.preactivated_protocol_features.clear();
-        let alcor_mldsa_digest = crate::features::alcor_mldsa_verify_feature_digest();
-        let alcor_mldsa_enabled =
-            features.has_custom_feature(crate::features::ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE);
-        let mut wasm_mask = 0;
+        let mut wasm_mask = 0u32;
         for digest in activations {
             ps.activated_protocol_features
                 .push(ActivatedProtocolFeature {
                     feature_digest: *digest.as_bytes(),
                     activation_block_num: block_num,
                 });
-            if alcor_mldsa_enabled && *digest == alcor_mldsa_digest {
-                add_whitelisted_intrinsic_preserving_defaults(
-                    &mut ps.whitelisted_intrinsics,
-                    "mldsa_verify",
-                );
-            }
-            if let Some(feature) = ProtocolFeature::from_default_digest(digest) {
-                wasm_mask |= feature.wasm_mask_bit();
-                match feature {
-                    ProtocolFeature::ModernCryptoV2
-                        if features.has_custom_feature(
-                            crate::features::MODERN_CRYPTO_V2_CUSTOM_FEATURE,
-                        ) =>
-                    {
-                        add_modern_crypto_v2_intrinsics(&mut ps.whitelisted_intrinsics);
-                    }
-                    ProtocolFeature::WebauthnKey => {
-                        ps.num_supported_key_types = ps.num_supported_key_types.max(3);
-                    }
-                    ProtocolFeature::ReplaceDeferred => {
-                        apply_deferred_ram_corrections(state, block_num)?
-                    }
-                    ProtocolFeature::DisableDeferredTrxsStage2 => {
-                        remove_all_deferred_transactions(state, block_num)?
-                    }
-                    _ => {}
+            if let Some(entry) = features.registry().get_by_digest(digest) {
+                wasm_mask |= entry.wasm_mask_bit();
+                if let Some(effect) = entry.activation_effect()
+                    && entry
+                        .custom_feature_gate()
+                        .is_none_or(|gate| features.has_custom_feature(gate))
+                {
+                    let mut ctx = ChainStateActivationContext {
+                        state,
+                        ps: &mut ps,
+                        block_num,
+                    };
+                    effect(&mut ctx)?;
                 }
             }
         }
@@ -1897,6 +1879,39 @@ pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
     }
 
     Ok(())
+}
+
+struct ChainStateActivationContext<'a, B: FinalizedBackend> {
+    state: &'a mut ChainState<B>,
+    ps: &'a mut antelope_state::types::ProtocolStateRow,
+    block_num: u32,
+}
+
+impl<B: FinalizedBackend> crate::features::FeatureActivationState
+    for ChainStateActivationContext<'_, B>
+{
+    fn block_num(&self) -> u32 {
+        self.block_num
+    }
+
+    fn set_min_supported_key_types(&mut self, min_types: u32) {
+        self.ps.num_supported_key_types = self.ps.num_supported_key_types.max(min_types);
+    }
+
+    fn add_whitelisted_intrinsic_preserving_defaults(&mut self, intrinsic: &str) {
+        add_whitelisted_intrinsic_preserving_defaults(
+            &mut self.ps.whitelisted_intrinsics,
+            intrinsic,
+        );
+    }
+
+    fn apply_deferred_ram_corrections(&mut self) -> Result<(), ChainError> {
+        apply_deferred_ram_corrections(self.state, self.block_num)
+    }
+
+    fn remove_all_deferred_transactions(&mut self) -> Result<(), ChainError> {
+        remove_all_deferred_transactions(self.state, self.block_num)
+    }
 }
 
 fn apply_deferred_ram_corrections<B: FinalizedBackend>(
@@ -1946,12 +1961,6 @@ fn remove_all_deferred_transactions<B: FinalizedBackend>(
         state.delete_generated_transaction(&id)?;
     }
     Ok(())
-}
-
-fn add_modern_crypto_v2_intrinsics(whitelisted: &mut Vec<String>) {
-    for sig in &antelope_wasm_frontend::MODERN_CRYPTO_V2_HOST_SIGNATURES {
-        add_whitelisted_intrinsic_preserving_defaults(whitelisted, sig.name);
-    }
 }
 
 fn add_whitelisted_intrinsic_preserving_defaults(whitelisted: &mut Vec<String>, intrinsic: &str) {

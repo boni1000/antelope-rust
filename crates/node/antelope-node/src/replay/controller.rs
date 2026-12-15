@@ -1,7 +1,9 @@
 //! Single-branch validation shared by all snapshot-forward replay transports.
 
+use std::sync::Arc;
+
 use antelope_chain::{
-    ChainController, HeadState, SavannaChainController, TxAccessRecord,
+    ChainController, HeadState, ProtocolFeatureRegistry, SavannaChainController, TxAccessRecord,
     exec::LegacyBlockExecutor,
     legacy_dpos::LegacyReplayState,
     ship::{ShipBlockDeltas, ShipTraceExtras},
@@ -37,6 +39,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         cfg: &'a ReplayConfig,
         mut state: ChainState<B>,
         wasm_cfg: &WasmConfig,
+        feature_registry: Arc<ProtocolFeatureRegistry>,
     ) -> Result<Self> {
         let need_deltas = cfg.deltas_out.is_some() || cfg.verify_ship_deltas.is_some();
         let need_tx_access_log = cfg.tx_access_log.is_some();
@@ -50,8 +53,12 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             .get_block_state()?
             .is_some_and(|bs| bs.legacy.is_some() && bs.savanna.is_none())
         {
-            let head = LegacyReplayState::from_chain_state(spec, &mut state)
-                .context("failed to initialize legacy DPoS replay from loaded snapshot")?;
+            let head = LegacyReplayState::from_chain_state_with_feature_registry(
+                spec,
+                &mut state,
+                feature_registry,
+            )
+            .context("failed to initialize legacy DPoS replay from loaded snapshot")?;
             let mut executor = LegacyBlockExecutor::new(cfg.engine, wasm_cfg, None)?;
             executor.set_contracts_console(cfg.contracts_console);
             executor.set_capture_tx_access_log(need_tx_access_log);
@@ -62,8 +69,14 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 state,
             }))
         } else {
-            let ctrl = SavannaChainController::from_chain_state_with_tier(spec, state, cfg.engine)
-                .context("failed to initialize SavannaChainController from loaded snapshot")?;
+            let ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+                spec,
+                state,
+                cfg.engine,
+                None,
+                feature_registry,
+            )
+            .context("failed to initialize SavannaChainController from loaded snapshot")?;
             Self::savanna(ctrl, cfg, need_deltas, need_tx_access_log)
         };
         Ok(Self {

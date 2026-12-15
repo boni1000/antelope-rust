@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+antelope-chain.workspace = true
 antelope-host.workspace = true
 antelope-node = { path = "../../node/antelope-node" }
 antelope-primitives.workspace = true
@@ -18,7 +19,6 @@ serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-antelope-chain.workspace = true
 antelope-crypto.workspace = true
 antelope-finality.workspace = true
 antelope-snapshot.workspace = true
