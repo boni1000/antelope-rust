@@ -2925,6 +2925,17 @@ async fn apply_and_maybe_check<B: FinalizedBackend + Send>(
     let recomputed = if !state_digests.is_empty() {
         RuleFlags::compute_from_digests(ctrl.features().registry(), &state_digests, &[])
     } else {
+        if metrics.blocks_applied == 0 {
+            eprintln!(
+                "antelope-node shadow: RuleFlags at block #{} not independently checked \
+                 (protocol_state_object has no activated feature rows; comparing against controller digest set)",
+                detailed.outcome.block_num
+            );
+        }
+        tracing::debug!(
+            block_num = detailed.outcome.block_num,
+            "RuleFlags not independently checked (protocol_state_object has no activated feature rows; comparing against controller digest set)"
+        );
         RuleFlags::compute_from_digests(
             ctrl.features().registry(),
             ctrl.features().activated_digest_set(),

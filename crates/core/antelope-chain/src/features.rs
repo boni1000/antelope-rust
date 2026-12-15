@@ -1362,10 +1362,23 @@ impl ProtocolFeatureRegistry {
 /// - NEVER computed from local node configuration, wall clock, or another fork's head.
 /// - NEVER cached by block height alone (competing forks at the same height carry independent
 ///   `RuleFlags`).
-/// - Stack-allocated (`Copy`, 24 bytes, zero heap allocation) for O(1) per-tx/per-action checks.
+/// - Stack-allocated (`Copy`, 40 bytes, zero heap allocation) for O(1) per-tx/per-action checks.
+///
+/// # Activation vs. Custom-Gate Separation (Core and Profile Slots)
+/// - [`Self::is_digest_active`] (backing `is_feature_activated` and producer scheduled-activation
+///   pruning) reads strictly the **activated** bit (`core_bits` or `profile_activated_bits`) and
+///   NEVER ANDs with any local `ChainSpec::extensions.custom_features` gate.
+/// - Rule accessors ([`Self::is_modern_crypto_v2_activated`],
+///   [`Self::is_alcor_mldsa_verify_activated`], and [`Self::is_token_active`]) require BOTH
+///   on-chain activation AND (when the feature declares a `custom_feature_gate`) the gate being
+///   enabled in the active chain spec (`profile_bits` for profile-slot features).
+/// - Startup state loading ([`FeatureSet::load_persisted_activation`]) additionally fails closed
+///   if persisted state already contains an activated digest whose required `custom_features` gate
+///   is disabled in the active chain spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuleFlags {
     core_bits: u64,
+    profile_activated_bits: [u64; 2],
     profile_bits: [u64; 2],
 }
 
@@ -1416,6 +1429,7 @@ impl RuleFlags {
     ) -> Result<Self, FeatureError> {
         let mut flags = Self {
             core_bits: registry.base_gate_flags,
+            profile_activated_bits: [0; 2],
             profile_bits: [0; 2],
         };
         for digest in parent_activated {
@@ -1431,7 +1445,7 @@ impl RuleFlags {
     /// state and the protocol-feature activations verified in the block header being applied.
     ///
     /// Fast path: when `block_activations` is empty, copies the fork parent's already-derived
-    /// 24-byte flags in O(1) without touching any height cache or global state.
+    /// 40-byte flags in O(1) without touching any height cache or global state.
     ///
     /// Fails closed with [`FeatureError::Unrecognized`] if any digest in `block_activations` is
     /// not registered in `parent.registry()`.
@@ -1453,6 +1467,7 @@ impl RuleFlags {
         let registry = features.registry();
         let mut flags = Self {
             core_bits: compute_core_gate_bits(&features.custom_features),
+            profile_activated_bits: [0; 2],
             profile_bits: [0; 2],
         };
         for &builtin in features.activated.keys() {
@@ -1478,18 +1493,22 @@ impl RuleFlags {
                 self.core_bits |= bit;
             }
             RuleFlagSlot::Profile { word, mask } => {
+                let idx = usize::from(word);
+                self.profile_activated_bits[idx] |= mask;
                 if entry
                     .custom_feature_gate()
                     .is_none_or(|gate| custom_features.contains(gate))
                 {
-                    self.profile_bits[usize::from(word)] |= mask;
+                    self.profile_bits[idx] |= mask;
                 }
             }
         }
         Ok(())
     }
 
-    /// Returns `true` iff the opaque [`RuleFlagToken`] (from [`ProtocolFeatureRegistry`]) is active.
+    /// Returns `true` iff the opaque [`RuleFlagToken`] (from [`ProtocolFeatureRegistry`]) is
+    /// effectively enabled for rule enforcement (activated on-chain AND, when the feature declares
+    /// a `custom_feature_gate`, gated on in the active chain spec).
     #[must_use]
     #[inline]
     pub const fn is_token_active(&self, token: RuleFlagToken) -> bool {
@@ -1505,8 +1524,13 @@ impl RuleFlags {
         }
     }
 
-    /// Returns `true` iff `digest` (core or profile-registered) is active in `self` according to
-    /// `registry`.
+    /// Returns `true` iff `digest` (core or profile-registered) is **activated** in `self`
+    /// according to `registry`.
+    ///
+    /// Reads strictly the on-chain activation bit (never ANDed with local
+    /// `ChainSpec::extensions.custom_features` gates) so consensus-visible host calls
+    /// (`is_feature_activated`) and producer scheduled-feature pruning answer strictly from the
+    /// block's activated feature set with a single registry lookup and zero scanning/hashing.
     #[must_use]
     pub fn is_digest_active(
         &self,
@@ -1515,7 +1539,12 @@ impl RuleFlags {
     ) -> bool {
         registry
             .get_by_digest(digest)
-            .is_some_and(|entry| self.is_token_active(entry.rule_flag_token()))
+            .is_some_and(|entry| match entry.rule_slot {
+                RuleFlagSlot::Core(bit) => (self.core_bits & bit) != 0,
+                RuleFlagSlot::Profile { word, mask } => {
+                    (self.profile_activated_bits[word as usize] & mask) != 0
+                }
+            })
     }
 
     /// Returns `true` iff the core `feature` digest is activated in this block's flags.
@@ -1851,7 +1880,15 @@ impl RuleFlags {
         let registry = features.registry();
         for entry in registry.entries() {
             if entry.owner == FeatureOwner::Profile {
-                let expected = features.is_digest_activated(&entry.digest)
+                let expected_activated = features.is_digest_activated(&entry.digest);
+                let actual_activated = self.is_digest_active(&entry.digest, registry);
+                if actual_activated != expected_activated {
+                    return Err(format!(
+                        "RuleFlags activation mismatch for profile feature '{}' ({}): rule_flags={actual_activated} != feature_set={expected_activated}",
+                        entry.codename, entry.digest
+                    ));
+                }
+                let expected = expected_activated
                     && entry
                         .custom_feature_gate()
                         .is_none_or(|gate| features.has_custom_feature(gate));
@@ -2023,6 +2060,7 @@ impl FeatureSet {
         let custom_features = registry.enabled_custom_features().clone();
         let cached_rule_flags = RuleFlags {
             core_bits: registry.base_gate_flags,
+            profile_activated_bits: [0; 2],
             profile_bits: [0; 2],
         };
         Self {
@@ -2636,6 +2674,52 @@ impl FeatureSet {
             || self.has_custom_feature("pq_savanna_finality")
     }
 
+    /// Validates that a persisted activated protocol-feature `digest` loaded from existing chain
+    /// state or snapshot is both registered in this feature set's [`ProtocolFeatureRegistry`] AND
+    /// permitted by the active chain spec's `custom_features` gates.
+    ///
+    /// Returns a clear `registry/spec mismatch` error naming the offending digest hex (and the
+    /// disabled custom gate name, when applicable).
+    pub fn verify_persisted_activation_allowed(&self, digest: &Checksum256) -> Result<(), String> {
+        let Some(entry) = self.registry.get_by_digest(digest) else {
+            return Err(format!(
+                "registry/spec mismatch: protocol feature digest '{digest}' is activated in state \
+                 but unrecognized by the active protocol-feature registry"
+            ));
+        };
+        if let Some(gate) = entry.custom_feature_gate()
+            && !self.has_custom_feature(gate)
+        {
+            return Err(format!(
+                "registry/spec mismatch: protocol feature digest '{digest}' ({}) is activated in \
+                 state but its required custom_features gate '{gate}' is disabled in the active \
+                 chain spec",
+                entry.codename()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates and records a persisted activated protocol-feature `digest` at
+    /// `activation_block_num` during state/snapshot startup load.
+    ///
+    /// Fails closed with a clear `registry/spec mismatch` error naming the offending digest hex
+    /// (and the disabled custom gate name, when applicable).
+    pub fn load_persisted_activation(
+        &mut self,
+        digest: Checksum256,
+        activation_block_num: u32,
+    ) -> Result<(), String> {
+        self.verify_persisted_activation_allowed(&digest)?;
+        self.activate_digest_at(digest, activation_block_num)
+            .map_err(|e| {
+                format!(
+                    "registry/spec mismatch: failed loading activated protocol feature digest \
+                     '{digest}': {e}"
+                )
+            })
+    }
+
     /// Records an activated raw 32-byte protocol feature digest (from `block_state` /
     /// `protocol_state_object`).
     ///
@@ -3039,5 +3123,84 @@ mod tests {
             err.to_string().contains("unrecognized"),
             "expected unrecognized digest error, got: {err}"
         );
+    }
+
+    #[test]
+    fn is_digest_active_reads_activation_alone_while_rule_accessors_enforce_custom_gate() {
+        let profile_gated_digest = Checksum256::from_bytes([0x77; 32]);
+        let mut builder = ProtocolFeatureRegistry::builder();
+        let mut reg =
+            ProtocolFeatureRegistration::new(profile_gated_digest, "PROFILE_GATED_FEATURE");
+        reg.custom_feature_gate = Some("profile_gate_flag".to_owned());
+        let profile_token = builder
+            .register(reg)
+            .expect("register gated profile feature");
+        let registry = Arc::new(builder.build().expect("build registry"));
+
+        let v2_digest = ProtocolFeature::ModernCryptoV2.default_digest();
+        let mldsa_digest = alcor_mldsa_verify_feature_digest();
+
+        // Gates are OFF in `fs`, yet all three gated digests are marked activated.
+        let mut fs = FeatureSet::from_registry(Arc::clone(&registry));
+        fs.activate_digest_at(v2_digest, 2).unwrap();
+        fs.activate_digest_at(mldsa_digest, 2).unwrap();
+        fs.activate_digest_at(profile_gated_digest, 2).unwrap();
+
+        let flags = fs.rule_flags();
+        assert_eq!(flags.verify_matches_feature_set(&fs), Ok(()));
+
+        // Digest lookup (`is_feature_activated` / `is_feature_digest_activated`) answers strictly
+        // from the ACTIVATED bit — never ANDed with local custom_features gates.
+        assert!(flags.is_digest_active(&v2_digest, &registry));
+        assert!(flags.is_digest_active(&mldsa_digest, &registry));
+        assert!(flags.is_digest_active(&profile_gated_digest, &registry));
+
+        // Rule accessors and `is_token_active` KEEP requiring both activation and custom gate.
+        assert!(!flags.is_modern_crypto_v2_activated());
+        assert!(!flags.is_alcor_mldsa_verify_activated());
+        assert!(!flags.is_token_active(profile_token));
+
+        // Startup loader (`load_persisted_activation`) fails closed on BOTH gate-disabled digests
+        // and unrecognized digests, naming the hex digest and missing gate explicitly.
+        let mut startup_fs = FeatureSet::from_registry(Arc::clone(&registry));
+        let err_v2 = startup_fs
+            .load_persisted_activation(v2_digest, 2)
+            .expect_err("must refuse ModernCryptoV2 when gate is off");
+        assert!(err_v2.contains("registry/spec mismatch"), "{err_v2}");
+        assert!(err_v2.contains(&v2_digest.to_string()), "{err_v2}");
+        assert!(err_v2.contains(MODERN_CRYPTO_V2_CUSTOM_FEATURE), "{err_v2}");
+
+        let err_mldsa = startup_fs
+            .load_persisted_activation(mldsa_digest, 2)
+            .expect_err("must refuse ALCOR_MLDSA_VERIFY when gate is off");
+        assert!(err_mldsa.contains("registry/spec mismatch"), "{err_mldsa}");
+        assert!(err_mldsa.contains(&mldsa_digest.to_string()), "{err_mldsa}");
+        assert!(
+            err_mldsa.contains(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE),
+            "{err_mldsa}"
+        );
+
+        let err_profile = startup_fs
+            .load_persisted_activation(profile_gated_digest, 2)
+            .expect_err("must refuse profile gated digest when gate is off");
+        assert!(
+            err_profile.contains("registry/spec mismatch"),
+            "{err_profile}"
+        );
+        assert!(
+            err_profile.contains(&profile_gated_digest.to_string()),
+            "{err_profile}"
+        );
+        assert!(err_profile.contains("profile_gate_flag"), "{err_profile}");
+
+        let unknown = Checksum256::from_bytes([0xfa; 32]);
+        let err_unknown = startup_fs
+            .load_persisted_activation(unknown, 2)
+            .expect_err("must refuse unrecognized digest");
+        assert!(
+            err_unknown.contains("registry/spec mismatch"),
+            "{err_unknown}"
+        );
+        assert!(err_unknown.contains(&unknown.to_string()), "{err_unknown}");
     }
 }

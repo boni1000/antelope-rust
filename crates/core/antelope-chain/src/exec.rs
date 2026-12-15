@@ -2699,21 +2699,21 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             let mut fs = FeatureSet::from_registry(feature_registry);
             if let Some(ps) = &ps_opt {
                 for f in &ps.activated_protocol_features {
-                    fs.activate_digest_at(
+                    fs.load_persisted_activation(
                         Checksum256::from_bytes(f.feature_digest),
                         f.activation_block_num,
                     )
-                    .map_err(|e| ChainError::ValidationFailed {
+                    .map_err(|reason| ChainError::ValidationFailed {
                         block_num: header_state.block_num(),
-                        reason: e.to_string(),
+                        reason,
                     })?;
                 }
             }
             for &digest in header_state.activated_protocol_features() {
-                fs.activate_digest_at(digest, header_state.block_num())
-                    .map_err(|e| ChainError::ValidationFailed {
+                fs.load_persisted_activation(digest, header_state.block_num())
+                    .map_err(|reason| ChainError::ValidationFailed {
                         block_num: header_state.block_num(),
-                        reason: e.to_string(),
+                        reason,
                     })?;
             }
             fs

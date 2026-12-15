@@ -4,24 +4,28 @@
 use std::sync::Arc;
 
 use antelope_chain::{
-    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, ChainPermissionRow, EOSIO_ACCOUNT,
-    ExecutionTier, ProduceBlockRequest, ProtocolFeature, ProtocolFeatureRegistration,
-    ProtocolFeatureRegistry, RuleFlags, SavannaChainController, eos_percent, put_chain_permission,
-    well_known_name as n,
+    ACCOUNT_FLAG_PRIVILEGED, ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE, ApplyActionParams,
+    ApplyHostBackend, Authority, ChainController, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
+    FeatureSet, MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProduceBlockRequest, ProtocolFeature,
+    ProtocolFeatureRegistration, ProtocolFeatureRegistry, RuleFlags, SavannaChainController,
+    alcor_mldsa_verify_feature_digest, eos_percent, legacy_dpos::LegacyReplayState,
+    put_chain_permission, well_known_name as n,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
 };
 use antelope_finality::{FinalityCore, FinalizerAuthority, FinalizerPolicy};
+use antelope_host::HostRuntime;
 use antelope_primitives::{
     Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
-    Checksum256, CompressionType, FcEncode, FcWriter, FinalityExtension, FinalityLeafNode,
-    HeaderExtension, KeyWeight, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SavannaValidState, SignedTransaction,
-    Transaction, TransactionHeader, VarUint32,
+    Checksum256, CompressionType, FcDecode, FcEncode, FcReader, FcWriter, FinalityExtension,
+    FinalityLeafNode, HeaderExtension, KeyWeight, Name, PackedTransaction, PermissionLevel,
+    ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SavannaValidState,
+    SignedBlockHeader, SignedTransaction, TimingSpec, Transaction, TransactionHeader, VarUint32,
 };
 use antelope_state::{
-    ChainState, MemBackend, ReversibleLimits,
+    ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, MemBackend, ReversibleLimits,
+    tables::StorageSlot,
     types::{
         AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
         CodeRow, DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow,
@@ -29,7 +33,12 @@ use antelope_state::{
         ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator, WasmConfig as StateWasmConfig,
     },
 };
-use antelope_wasm_frontend::{FEAT_ALL, WasmConfig, whitelisted_intrinsics_for_mask};
+use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, WasmEngine};
+use antelope_wasm_frontend::{
+    FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
+};
+use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig};
+use antelope_wasm_wasmtime::WasmtimeEngine;
 
 const BASE_GENESIS_SLOT: BlockSlot = BlockSlot(2_000_000);
 
@@ -754,4 +763,546 @@ fn disallow_empty_schedule_and_profile_feature_competing_forks() {
             .rule_flags
             .disallow_empty_producer_schedule_enabled()
     );
+}
+
+fn build_state_for_spec(
+    spec: &ChainSpec,
+    initial_digests: &[Checksum256],
+) -> ChainState<MemBackend> {
+    let k1 = test_key();
+    let k1_pub = k1.public_key();
+    let bls_sk = bls_secret_key_from_seed(&[0x55u8; 32]).unwrap();
+    let bls_pk = bls_public_key_from_secret(&bls_sk).unwrap();
+
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let genesis_header = BlockHeader {
+        timestamp: BASE_GENESIS_SLOT,
+        producer: EOSIO_ACCOUNT,
+        header_extensions: vec![
+            HeaderExtension::Finality(FinalityExtension {
+                qc_claim: QcClaim {
+                    block_num: 1,
+                    is_strong_qc: false,
+                },
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            })
+            .to_extension()
+            .unwrap(),
+        ],
+        ..Default::default()
+    };
+    let genesis_id = genesis_header.block_id().unwrap();
+    let finalizers = FinalizerPolicy {
+        generation: 1,
+        threshold: 1,
+        finalizers: vec![FinalizerAuthority {
+            description: "spring-test-fin-0".into(),
+            public_key: bls_pk,
+            weight: 1,
+        }],
+    };
+    let proposers = ProposerPolicy {
+        proposal_time: BASE_GENESIS_SLOT,
+        proposer_schedule: ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: EOSIO_ACCOUNT,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: k1_pub,
+                        weight: 1,
+                    }],
+                }),
+            }],
+        },
+    };
+    let valid = SavannaValidState::default()
+        .advance(
+            1,
+            1,
+            &FinalityLeafNode::new(
+                1,
+                BASE_GENESIS_SLOT,
+                BlockSlot(0),
+                Checksum256::ZERO,
+                Checksum256::ZERO,
+            ),
+        )
+        .unwrap();
+
+    let mut w = FcWriter::new();
+    w.write_raw(&[0, 1]);
+    genesis_id.fc_encode(&mut w).unwrap();
+    genesis_header.fc_encode(&mut w).unwrap();
+    Some(initial_digests.to_vec()).fc_encode(&mut w).unwrap();
+    FinalityCore::create_for_genesis_block(genesis_id, BASE_GENESIS_SLOT)
+        .fc_encode(&mut w)
+        .unwrap();
+    let policy_digest = finalizers.digest().unwrap();
+    Some(finalizers).fc_encode(&mut w).unwrap();
+    Some(proposers).fc_encode(&mut w).unwrap();
+    w.write_raw(&[0; 5]);
+    1u32.fc_encode(&mut w).unwrap();
+    policy_digest.fc_encode(&mut w).unwrap();
+    BASE_GENESIS_SLOT.fc_encode(&mut w).unwrap();
+    Some(valid).fc_encode(&mut w).unwrap();
+    state.set_block_state_raw(w.into_bytes()).unwrap();
+
+    let mut wl: Vec<String> = whitelisted_intrinsics_for_mask(FEAT_ALL)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    wl.sort_unstable();
+    state
+        .put_protocol_state(&ProtocolStateRow {
+            activated_protocol_features: initial_digests
+                .iter()
+                .map(|d| ActivatedProtocolFeature {
+                    feature_digest: d.0,
+                    activation_block_num: 1,
+                })
+                .collect(),
+            preactivated_protocol_features: vec![],
+            whitelisted_intrinsics: wl,
+            num_supported_key_types: 3,
+        })
+        .unwrap();
+    state
+        .put_global_property(&GlobalPropertyRow {
+            proposed_schedule_block_num: None,
+            proposed_schedule: Default::default(),
+            configuration: ChainConfig::default(),
+            chain_id: spec.network.chain_id.0,
+            wasm_configuration: StateWasmConfig::default(),
+        })
+        .unwrap();
+    state.flush_uncommitted_to_finalized().unwrap();
+    state.set_committed_lib_block_num(1);
+    state
+}
+
+/// Verifies BOTH (a) and (b) for gated protocol features (`ALCOR_MLDSA_VERIFY`,
+/// `MODERN_CRYPTO_V2`, and a custom-gated profile-slot feature) across all three execution tiers
+/// (`Wasmi`, `Winch`, `Cranelift`):
+///
+/// (a) When a gated digest is activated in `RuleFlags` while its `custom_features` gate is OFF,
+///     `env.is_feature_activated(digest)` returns `1` across all 3 tiers (strictly answering from
+///     the activated bit), while rule accessors (`is_alcor_mldsa_verify_activated()`,
+///     `is_modern_crypto_v2_activated()`, `is_token_active(profile_token)`) stay `false`.
+/// (b) Loading existing state / constructing a `SavannaChainController` when state already has a
+///     gated digest active while its `custom_features` gate is OFF (or has an unrecognized digest)
+///     refuses startup with a clear `registry/spec mismatch` error naming the digest hex (and the
+///     missing custom gate).
+#[test]
+fn gated_digest_host_activation_semantics_and_startup_refusal_all_tiers() {
+    let mldsa_digest = alcor_mldsa_verify_feature_digest();
+    let v2_digest = ProtocolFeature::ModernCryptoV2.default_digest();
+    let profile_gated_digest = Checksum256::from_bytes([0x6c; 32]);
+    let unknown_digest = Checksum256::from_bytes([0xfa; 32]);
+
+    let mut builder = ProtocolFeatureRegistry::builder();
+    let mut reg = ProtocolFeatureRegistration::new(profile_gated_digest, "PR7C_GATED_PROFILE");
+    reg.custom_feature_gate = Some("pr7c_profile_gate".to_owned());
+    let profile_token = builder.register(reg).expect("register gated profile");
+    let registry = Arc::new(builder.build().expect("build registry"));
+
+    // (a) Activate all three gated digests in `RuleFlags` while their custom gates remain OFF.
+    let mut fs = FeatureSet::from_registry(Arc::clone(&registry));
+    fs.activate_digest_at(mldsa_digest, 1).unwrap();
+    fs.activate_digest_at(v2_digest, 1).unwrap();
+    fs.activate_digest_at(profile_gated_digest, 1).unwrap();
+    let flags = fs.rule_flags();
+    assert!(!flags.is_alcor_mldsa_verify_activated());
+    assert!(!flags.is_modern_crypto_v2_activated());
+    assert!(!flags.is_token_active(profile_token));
+
+    let wasm = probe_eosio_wasm();
+    let code_hash = sha256(&wasm);
+    let cfg = WasmConfig::SPRING_DEFAULT;
+    let wl = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let wasmi_fe = WasmFrontend::for_wasmi();
+    let compiled_fe = WasmFrontend::for_native_compiled();
+    let rw_wasmi = wasmi_fe
+        .validate_and_rewrite(code_hash, &wasm, ValidationMode::Apply, &cfg, &wl)
+        .expect("wasmi rewrite");
+    let rw_compiled = compiled_fe
+        .validate_and_rewrite(code_hash, &wasm, ValidationMode::Apply, &cfg, &wl)
+        .expect("compiled rewrite");
+
+    let wasmi = WasmiEngine::new(WasmiEngineConfig::default(), &cfg).expect("wasmi");
+    let wasmi_mod = wasmi.prepare(&rw_wasmi).expect("wasmi prepare");
+    let winch = WasmtimeEngine::winch(&cfg).expect("winch");
+    let winch_mod = winch.prepare(&rw_compiled).expect("winch prepare");
+    let cl = WasmtimeEngine::cranelift(&cfg).expect("cranelift");
+    let cl_mod = cl.prepare(&rw_compiled).expect("cranelift prepare");
+    assert!(
+        !cl_mod.fell_back_to_winch(),
+        "Cranelift must compile without Winch fallback"
+    );
+
+    let trx = Transaction {
+        header: TransactionHeader {
+            expiration: 1_800_000_000,
+            ref_block_num: 0,
+            ref_block_prefix: 0,
+            max_net_usage_words: VarUint32(0),
+            max_cpu_usage_ms: 0,
+            delay_sec: VarUint32(0),
+        },
+        context_free_actions: vec![],
+        actions: vec![],
+        transaction_extensions: vec![],
+    };
+    let inv = ApplyInvocation {
+        receiver: EOSIO_ACCOUNT,
+        code: EOSIO_ACCOUNT,
+        action: n("chkfeat"),
+        max_pages: cfg.max_pages,
+        max_call_depth: cfg.max_call_depth,
+        deadline_us: 10_000_000,
+    };
+
+    for (label, digest, expected) in [
+        ("ALCOR_MLDSA_VERIFY", mldsa_digest, 1i32),
+        ("MODERN_CRYPTO_V2", v2_digest, 1i32),
+        ("PR7C_GATED_PROFILE", profile_gated_digest, 1i32),
+        ("UNKNOWN", unknown_digest, 0i32),
+    ] {
+        let act = eosio_action("chkfeat", chkfeat_data(expected, digest));
+        #[allow(clippy::too_many_arguments)]
+        fn run_on<E: WasmEngine>(
+            tier_name: &str,
+            label: &str,
+            expected: i32,
+            engine: &E,
+            module: &E::Module,
+            inv: &ApplyInvocation,
+            fs: &FeatureSet,
+            flags: RuleFlags,
+            act: &Action,
+            trx: &Transaction,
+        ) {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let backend = ApplyHostBackend::new(
+                &mut state,
+                ApplyActionParams {
+                    features: fs,
+                    timing: TimingSpec {
+                        block_interval_ms: 500,
+                        epoch_ms: 946_684_800_000,
+                        blocks_per_round: 12,
+                    },
+                    active_producers: &[],
+                    last_proposed_producers: &[],
+                    next_proposer_version: 1,
+                    receiver: EOSIO_ACCOUNT,
+                    act,
+                    sender: Name::EMPTY,
+                    context_free: false,
+                    privileged: true,
+                    read_only: true,
+                    block_num: 2,
+                    pending_block_time_us: 1_000_000,
+                    publication_time_us: 1_000_000,
+                    trx,
+                    context_free_data: &[],
+                    max_action_return_value_size: 256,
+                    max_inline_action_size: 524_288,
+                    max_authority_depth: 6,
+                    max_transaction_delay_sec: 3_888_000,
+                    contracts_console: false,
+                    is_speculative_block: false,
+                    already_notified: std::collections::BTreeSet::new(),
+                },
+            )
+            .with_rule_flags(flags);
+            let mut rt = HostRuntime::new(backend);
+            assert_eq!(
+                engine.execute(module, inv, &mut rt).unwrap(),
+                ExecutionOutcome::Completed,
+                "{tier_name}: is_feature_activated({label}) must equal {expected}"
+            );
+        }
+        run_on(
+            "Wasmi", label, expected, &wasmi, &wasmi_mod, &inv, &fs, flags, &act, &trx,
+        );
+        run_on(
+            "Winch", label, expected, &winch, &winch_mod, &inv, &fs, flags, &act, &trx,
+        );
+        run_on(
+            "Cranelift",
+            label,
+            expected,
+            &cl,
+            &cl_mod,
+            &inv,
+            &fs,
+            flags,
+            &act,
+            &trx,
+        );
+    }
+
+    // (b) Controller startup refuses state containing gated digests when spec gate is OFF, AND
+    //     refuses state containing an unrecognized digest — naming both mismatch and hex digest.
+    let spec = spring_test_spec();
+    for (digest, missing_gate) in [
+        (mldsa_digest, ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE),
+        (v2_digest, MODERN_CRYPTO_V2_CUSTOM_FEATURE),
+        (profile_gated_digest, "pr7c_profile_gate"),
+    ] {
+        let state = build_state_for_spec(&spec, &[digest]);
+        let err = SavannaChainController::from_chain_state_with_feature_registry(
+            spec.clone(),
+            state,
+            ExecutionTier::Wasmi,
+            None,
+            Arc::clone(&registry),
+        )
+        .err()
+        .expect("startup must refuse gated digest with disabled gate");
+        let msg = err.to_string();
+        assert!(msg.contains("registry/spec mismatch"), "{msg}");
+        assert!(msg.contains(&digest.to_string()), "{msg}");
+        assert!(msg.contains(missing_gate), "{msg}");
+    }
+
+    let bad_state = build_state_for_spec(&spec, &[unknown_digest]);
+    let err = SavannaChainController::from_chain_state_with_feature_registry(
+        spec.clone(),
+        bad_state,
+        ExecutionTier::Wasmi,
+        None,
+        Arc::clone(&registry),
+    )
+    .err()
+    .expect("startup must refuse unrecognized digest");
+    let msg = err.to_string();
+    assert!(msg.contains("registry/spec mismatch"), "{msg}");
+    assert!(msg.contains(&unknown_digest.to_string()), "{msg}");
+
+    // Legacy replay startup also refuses BOTH an unrecognized digest AND a gate-disabled digest
+    // with explicit `registry/spec mismatch` wording naming the digest hex (and missing gate).
+    let waxtest_spec = ChainSpec::from_toml_file(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs/wax-testnet.toml"),
+    )
+    .expect("load wax-testnet spec");
+    let waxtest_raw = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/waxtest_442192036_block_state.fc"),
+    )
+    .expect("read waxtest legacy block_state fixture");
+    let replace_bytes = |haystack: &[u8], needle: &[u8; 32], replacement: &[u8; 32]| -> Vec<u8> {
+        let pos = haystack
+            .windows(32)
+            .position(|w| w == needle)
+            .expect("needle digest present in legacy block_state");
+        let mut out = haystack.to_vec();
+        out[pos..pos + 32].copy_from_slice(replacement);
+        out
+    };
+    let webauthn_bytes = *ProtocolFeature::WebauthnKey.default_digest().as_bytes();
+    for (replacement_digest, expected_gate_opt) in [
+        (unknown_digest, None),
+        (mldsa_digest, Some(ALCOR_MLDSA_VERIFY_CUSTOM_FEATURE)),
+    ] {
+        let patched = replace_bytes(&waxtest_raw, &webauthn_bytes, replacement_digest.as_bytes());
+        let mut legacy_state = build_legacy_state_from_v8_bs(&waxtest_spec, &patched);
+        let err = LegacyReplayState::from_chain_state(waxtest_spec.clone(), &mut legacy_state)
+            .err()
+            .expect("legacy reload must refuse unrecognized or gate-disabled digest");
+        let msg = err.to_string();
+        assert!(msg.contains("registry/spec mismatch"), "{msg}");
+        assert!(msg.contains(&replacement_digest.to_string()), "{msg}");
+        if let Some(gate) = expected_gate_opt {
+            assert!(msg.contains(gate), "{msg}");
+        }
+    }
+}
+
+fn build_legacy_state_from_v8_bs(spec: &ChainSpec, raw_v8_bs: &[u8]) -> ChainState<MemBackend> {
+    let mut r = FcReader::new(raw_v8_bs);
+    assert!(r.read_bool().unwrap(), "expected legacy block_state tag");
+    let height = u32::fc_decode(&mut r).unwrap();
+    let _proposed = u32::fc_decode(&mut r).unwrap();
+    let _lib = u32::fc_decode(&mut r).unwrap();
+    let _active = ProducerAuthoritySchedule::fc_decode(&mut r).unwrap();
+    let _blockroot = r.read_vec_bounded::<Checksum256>(33).unwrap();
+    let _count = u64::fc_decode(&mut r).unwrap();
+    for _ in 0..2 {
+        let n_votes = r.read_varuint32().unwrap() as usize;
+        for _ in 0..n_votes {
+            let _ = Name::fc_decode(&mut r).unwrap();
+            let _ = u32::fc_decode(&mut r).unwrap();
+        }
+    }
+    let _authority = BlockSigningAuthority::fc_decode(&mut r).unwrap();
+    let _confirms = r.read_bytes().unwrap();
+    let id = Checksum256::fc_decode(&mut r).unwrap();
+    let _signed = SignedBlockHeader::fc_decode(&mut r).unwrap();
+    let _pending_height = u32::fc_decode(&mut r).unwrap();
+    let _pending_hash = Checksum256::fc_decode(&mut r).unwrap();
+    let _pending = ProducerAuthoritySchedule::fc_decode(&mut r).unwrap();
+    let digests: Vec<Checksum256> = Option::<Vec<Checksum256>>::fc_decode(&mut r)
+        .unwrap()
+        .expect("activated_protocol_features present");
+
+    let mut ordered = digests;
+    ordered.sort_by_key(|d| {
+        ProtocolFeature::from_default_digest(d).map_or(u32::MAX, ProtocolFeature::id)
+    });
+
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    state
+        .put_block_state_raw_staged(raw_v8_bs.to_vec())
+        .unwrap();
+    state
+        .put_global_property(&GlobalPropertyRow {
+            chain_id: spec.network.chain_id.0,
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .put_protocol_state(&ProtocolStateRow {
+            activated_protocol_features: ordered
+                .into_iter()
+                .map(|d| ActivatedProtocolFeature {
+                    feature_digest: d.0,
+                    activation_block_num: 1,
+                })
+                .collect(),
+            preactivated_protocol_features: Vec::new(),
+            whitelisted_intrinsics: Vec::new(),
+            num_supported_key_types: 3,
+        })
+        .unwrap();
+    state
+        .put_block_summary(height as u16, &BlockSummaryRow { block_id: id.0 })
+        .unwrap();
+    state
+        .put_slot(
+            StorageSlot::SnapshotMeta,
+            META_CHECKPOINT_KEY.to_vec(),
+            FinalizedCheckpoint {
+                block_num: height,
+                block_id: id.0,
+            }
+            .encode()
+            .to_vec(),
+        )
+        .unwrap();
+    state.flush_uncommitted_to_finalized().unwrap();
+    state
+}
+
+/// Loads every supported chain spec (`specs/*.toml`: `vaulta`, `telos`, `telos-testnet`,
+/// `jungle4`, `alcor-testnet`, `wax`, `wax-testnet`, `pq-devnet`) with its live activated
+/// protocol-feature digest set (plus `ALCOR_MLDSA_VERIFY` on `alcor-testnet` and `PQ_*` on
+/// `pq-devnet`) and verifies `SavannaChainController::from_chain_state` opens cleanly with zero
+/// unrecognized-digest or gate-mismatch errors.
+#[test]
+fn all_eight_chain_specs_open_cleanly_with_live_activated_digests() {
+    let all_23: Vec<Checksum256> = ProtocolFeature::ALL
+        .into_iter()
+        .map(ProtocolFeature::default_digest)
+        .collect();
+    let wax_19: Vec<Checksum256> = ProtocolFeature::ALL
+        .into_iter()
+        .filter(|f| {
+            !matches!(
+                f,
+                ProtocolFeature::BlsPrimitives
+                    | ProtocolFeature::DisableDeferredTrxsStage1
+                    | ProtocolFeature::DisableDeferredTrxsStage2
+                    | ProtocolFeature::Savanna
+            )
+        })
+        .map(ProtocolFeature::default_digest)
+        .collect();
+    assert_eq!(all_23.len(), 23);
+    assert_eq!(wax_19.len(), 19);
+
+    let mut alcor_24 = all_23.clone();
+    alcor_24.push(alcor_mldsa_verify_feature_digest());
+
+    let mut pq_25 = all_23.clone();
+    pq_25.push(ProtocolFeature::PqSignatures.default_digest());
+    pq_25.push(ProtocolFeature::PqSavannaFinality.default_digest());
+
+    let cases: &[(&str, &[Checksum256])] = &[
+        ("vaulta.toml", &all_23),
+        ("telos.toml", &all_23),
+        ("telos-testnet.toml", &all_23),
+        ("jungle4.toml", &all_23),
+        ("alcor-testnet.toml", &alcor_24),
+        ("wax.toml", &wax_19),
+        ("wax-testnet.toml", &wax_19),
+        ("pq-devnet.toml", &pq_25),
+    ];
+
+    for &(spec_file, digests) in cases {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../specs")
+            .join(spec_file);
+        let spec =
+            ChainSpec::from_toml_file(&path).unwrap_or_else(|e| panic!("load {spec_file}: {e}"));
+        let state = build_state_for_spec(&spec, digests);
+        let ctrl = SavannaChainController::from_chain_state(spec, state)
+            .unwrap_or_else(|e| panic!("{spec_file} failed startup open: {e}"));
+        assert_eq!(
+            ctrl.rule_flags()
+                .verify_matches_feature_set(ctrl.features()),
+            Ok(()),
+            "{spec_file}: RuleFlags parity failed"
+        );
+        for d in digests {
+            assert!(
+                ctrl.is_feature_digest_activated(d),
+                "{spec_file}: expected digest {d} to be active"
+            );
+        }
+    }
+
+    // Also verify the real WAX Mainnet (v6) and WAX Testnet (v8) legacy block_state fixtures open
+    // cleanly through `LegacyReplayState::from_chain_state` with zero unrecognized-digest errors.
+    for (spec_file, fixture_rel, is_v6, expected_count) in [
+        (
+            "wax.toml",
+            "tests/fixtures/wax_471480332_v6_block_state.fc",
+            true,
+            19usize,
+        ),
+        (
+            "wax-testnet.toml",
+            "tests/fixtures/waxtest_442192036_block_state.fc",
+            false,
+            19usize,
+        ),
+    ] {
+        let spec = ChainSpec::from_toml_file(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../specs")
+                .join(spec_file),
+        )
+        .unwrap_or_else(|e| panic!("load {spec_file}: {e}"));
+        let raw = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture_rel))
+            .unwrap_or_else(|e| panic!("read {fixture_rel}: {e}"));
+        let norm = if is_v6 {
+            [&[1u8][..], raw.as_slice(), &[0u8]].concat()
+        } else {
+            raw
+        };
+        let mut legacy_state = build_legacy_state_from_v8_bs(&spec, &norm);
+        let replay = LegacyReplayState::from_chain_state(spec, &mut legacy_state)
+            .unwrap_or_else(|e| panic!("{spec_file} legacy checkpoint open failed: {e}"));
+        assert_eq!(replay.features().activated_count(), expected_count);
+        assert_eq!(
+            replay
+                .rule_flags()
+                .verify_matches_feature_set(replay.features()),
+            Ok(())
+        );
+    }
 }
