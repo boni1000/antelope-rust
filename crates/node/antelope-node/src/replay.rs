@@ -925,12 +925,24 @@ pub async fn run_replay_with_profile(
     cfg: ReplayConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
 ) -> Result<ReplayReport> {
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    run_replay_with_profile_and_features(cfg, resolved_profile, feature_registry).await
+}
+
+/// Same as [`run_replay_with_profile`] using an explicitly constructed startup
+/// [`antelope_chain::ProtocolFeatureRegistry`].
+pub async fn run_replay_with_profile_and_features(
+    cfg: ReplayConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+) -> Result<ReplayReport> {
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
         cfg,
         Arc::new(OsDiskSpaceProber),
         resolved_profile,
+        feature_registry,
         check_interval,
         probe_timeout,
         |_| {},
@@ -945,12 +957,14 @@ pub async fn run_replay_with_prober(
 ) -> Result<ReplayReport> {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec);
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
         cfg,
         prober,
         resolved_profile,
+        feature_registry,
         check_interval,
         probe_timeout,
         |_| {},
@@ -971,10 +985,12 @@ where
 {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec);
     run_replay_inner_with_profile(
         cfg,
         prober,
         resolved_profile,
+        feature_registry,
         check_interval,
         probe_timeout,
         after_block,
@@ -986,6 +1002,7 @@ async fn run_replay_inner_with_profile<F>(
     cfg: ReplayConfig,
     prober: Arc<dyn DiskSpaceProber>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     check_interval: Duration,
     probe_timeout: Duration,
     after_block: F,
@@ -1067,6 +1084,7 @@ where
 
     let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg, &disk_guard).await?;
 
+    let expected_slot_map = resolved_profile.slot_map();
     match cfg.backend {
         ReplayBackendKind::Mem => {
             // PRR-052: long replays must survive historical finality stalls, so reversible
@@ -1076,14 +1094,18 @@ where
                 Some(dir) => open_scratch_reversible_wal_in(&dir.join(".reversible-wal"))?,
                 None => open_scratch_reversible_wal(None)?,
             };
-            let state = ChainState::new_in_memory(limits);
+            let mut state = ChainState::new_in_memory(limits);
             state
-                .verify_or_stamp_identity(&expected_identity)
-                .context("in-memory replay state identity verification failed")?;
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
+                .context("in-memory replay state identity/slot-map verification failed")?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
                 state,
+                feature_registry,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1094,20 +1116,24 @@ where
             let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
                 anyhow!("--redb-path <PATH> is required when --backend redb is selected")
             })?;
-            crate::store_identity::verify_existing_state_db_read_only(
+            crate::store_identity::verify_existing_state_db_with_slot_map_read_only(
                 ReplayBackendKind::Redb,
                 redb_path,
                 &expected_identity,
+                &expected_slot_map,
                 false,
             )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(redb_path))?;
-            let state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
+            let mut state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
             state
-                .verify_or_stamp_identity(&expected_identity)
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
                 .with_context(|| {
                     format!(
-                        "replay redb state identity verification failed at {}",
+                        "replay redb state identity/slot-map verification failed at {}",
                         redb_path.display()
                     )
                 })?;
@@ -1115,6 +1141,7 @@ where
                 &cfg,
                 &snapshot_path,
                 state,
+                feature_registry,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1125,18 +1152,44 @@ where
             let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
                 anyhow!("--mdbx-path <DIR> is required when --backend mdbx is selected")
             })?;
-            crate::store_identity::verify_existing_state_db_read_only(
+            crate::store_identity::verify_existing_state_db_with_slot_map_read_only(
                 ReplayBackendKind::Mdbx,
                 mdbx_path,
                 &expected_identity,
+                &expected_slot_map,
                 false,
             )?;
+            let mdbx_options = resolved_profile
+                .apply_to_mdbx_options(antelope_state::MdbxOptions::default())
+                .context("failed applying profile storage options to replay MDBX config")?;
+            if !mdbx_path.join("mdbx.dat").is_file() {
+                let fresh = ChainState::open_mdbx_with_options(
+                    mdbx_path,
+                    DurabilityMode::NoMetaSync,
+                    mdbx_options,
+                    antelope_state::ReversibleLimits::default(),
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to initialize fresh mdbx state at {}",
+                        mdbx_path.display()
+                    )
+                })?;
+                fresh
+                    .verify_or_stamp_identity_and_slot_map(&expected_identity, &expected_slot_map)
+                    .with_context(|| {
+                        format!(
+                            "failed stamping fresh replay mdbx state at {}",
+                            mdbx_path.display()
+                        )
+                    })?;
+            }
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
             let load_opts = replay_snapshot_load_options(&cfg, Some(mdbx_path))?;
             let t_load = Instant::now();
             let load_summary = antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir(
                 mdbx_path,
-                antelope_state::MdbxOptions::default(),
+                mdbx_options,
                 SnapshotInput::Path(&snapshot_path),
                 load_opts,
             )
@@ -1147,19 +1200,28 @@ where
                 )
             })?;
             disk_guard.check()?;
-            let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
-                .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
+            let mut state = ChainState::open_mdbx_with_options(
+                mdbx_path,
+                DurabilityMode::NoMetaSync,
+                mdbx_options,
+                limits,
+            )
+            .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
             state
-                .verify_or_stamp_identity(&expected_identity)
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
                 .with_context(|| {
                     format!(
-                        "replay mdbx state identity verification failed at {}",
+                        "replay mdbx state identity/slot-map verification failed at {}",
                         mdbx_path.display()
                     )
                 })?;
             run_replay_with_loaded_state(
                 &cfg,
                 state,
+                feature_registry,
                 load_summary,
                 t_load,
                 tx_access_writer,
@@ -1472,6 +1534,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     tx_access_writer: Option<TxAccessLogWriter>,
     disk_guard: &PeriodicDiskGuard,
     after_block: F,
@@ -1498,6 +1561,7 @@ where
     run_replay_with_loaded_state(
         cfg,
         state,
+        feature_registry,
         load_summary,
         t_load,
         tx_access_writer,
@@ -1507,9 +1571,11 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_replay_with_loaded_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     state: ChainState<B>,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     load_summary: antelope_state::SnapshotLoadSummary,
     t_load: Instant,
     tx_access_writer: Option<TxAccessLogWriter>,
@@ -1558,7 +1624,7 @@ where
         bail!("--end-block {end} precedes snapshot head block {snapshot_block_num}");
     }
 
-    let mut ctrl = ReplayController::new(cfg, state, &active_wasm_cfg)?;
+    let mut ctrl = ReplayController::new(cfg, state, &active_wasm_cfg, feature_registry)?;
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to
     // enforce: the controller keeps its default in-line LIB commits (`set_defer_lib_commit`

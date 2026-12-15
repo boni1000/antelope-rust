@@ -9,7 +9,6 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use antelope_primitives::{ChainSpec, Checksum256, FcSha256Writer};
-use antelope_state::{StorageSlot, types::ProtocolStateRow};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -577,12 +576,17 @@ pub enum FeatureOwner {
 ///
 /// Executes strictly inside the block's RAII undo session so any block rollback or fork switch
 /// unwinds activation side effects atomically alongside `protocol_state_object`.
+///
+/// Intentionally exposes only narrow, bounded core operations — profile modules cannot mutate
+/// arbitrary core storage slots or overwrite `activated_protocol_features` /
+/// `preactivated_protocol_features`.
 pub trait FeatureActivationState {
     /// Height of the block in which the protocol feature is activating.
     fn block_num(&self) -> u32;
 
-    /// Mutable reference to `protocol_state_object` being updated for this block.
-    fn protocol_state_mut(&mut self) -> &mut ProtocolStateRow;
+    /// Raises `protocol_state_object.num_supported_key_types` to at least `min_types` (monotone;
+    /// cannot lower the supported key-type count or touch activation lists).
+    fn set_min_supported_key_types(&mut self, min_types: u32);
 
     /// Adds `intrinsic` to `protocol_state_object.whitelisted_intrinsics`, initializing from
     /// Spring's full `FEAT_ALL` default set if the whitelist is currently empty (v8 snapshot
@@ -594,21 +598,6 @@ pub trait FeatureActivationState {
 
     /// Applies Spring's `DISABLE_DEFERRED_TRXS_STAGE_2` generated-transaction cleanup.
     fn remove_all_deferred_transactions(&mut self) -> Result<(), crate::ChainError>;
-
-    /// Reads a raw row from a state storage slot inside the current block undo session.
-    fn get_slot(&self, slot: StorageSlot, key: &[u8])
-    -> Result<Option<Vec<u8>>, crate::ChainError>;
-
-    /// Writes a raw row into a state storage slot inside the current block undo session.
-    fn put_slot(
-        &mut self,
-        slot: StorageSlot,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), crate::ChainError>;
-
-    /// Deletes a raw row from a state storage slot inside the current block undo session.
-    fn delete_slot(&mut self, slot: StorageSlot, key: &[u8]) -> Result<(), crate::ChainError>;
 }
 
 /// Per-feature consensus activation side effect registered in [`ProtocolFeatureRegistry`].
@@ -616,8 +605,7 @@ pub type FeatureActivationEffect =
     fn(&mut dyn FeatureActivationState) -> Result<(), crate::ChainError>;
 
 fn activate_webauthn_key(ctx: &mut dyn FeatureActivationState) -> Result<(), crate::ChainError> {
-    let ps = ctx.protocol_state_mut();
-    ps.num_supported_key_types = ps.num_supported_key_types.max(3);
+    ctx.set_min_supported_key_types(3);
     Ok(())
 }
 

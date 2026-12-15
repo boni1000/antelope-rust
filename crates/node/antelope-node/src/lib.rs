@@ -63,6 +63,10 @@ mod vote_processor;
 pub mod wormwire;
 pub mod zstd_segment;
 
+pub use antelope_state::{
+    ModuleSlotEntry, ModuleTableCachePolicy, ModuleTableDeclaration, ProfileStorageOptions,
+    ProfileStorageSchema, ResolvedSlot, SlotMap, SlotMapError, SlotResolveError,
+};
 pub use cli::{Cli, Commands, run, run_with_registry};
 pub use profile_registry::{
     NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileRegistry,

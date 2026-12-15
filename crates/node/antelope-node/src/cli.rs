@@ -2433,6 +2433,7 @@ fn run_scaffold(cli: Cli, registry: &ProfileRegistry<'_>) -> Result<()> {
 
 async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
+    let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     registry.log_startup_banner(resolved_profile);
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
@@ -2495,7 +2496,9 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
         disk_guard,
     };
 
-    let _report = replay::run_replay_with_profile(cfg, resolved_profile).await?;
+    let _report =
+        replay::run_replay_with_profile_and_features(cfg, resolved_profile, feature_registry)
+            .await?;
     Ok(())
 }
 

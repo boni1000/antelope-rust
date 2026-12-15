@@ -1894,8 +1894,8 @@ impl<B: FinalizedBackend> crate::features::FeatureActivationState
         self.block_num
     }
 
-    fn protocol_state_mut(&mut self) -> &mut antelope_state::types::ProtocolStateRow {
-        self.ps
+    fn set_min_supported_key_types(&mut self, min_types: u32) {
+        self.ps.num_supported_key_types = self.ps.num_supported_key_types.max(min_types);
     }
 
     fn add_whitelisted_intrinsic_preserving_defaults(&mut self, intrinsic: &str) {
@@ -1911,20 +1911,6 @@ impl<B: FinalizedBackend> crate::features::FeatureActivationState
 
     fn remove_all_deferred_transactions(&mut self) -> Result<(), ChainError> {
         remove_all_deferred_transactions(self.state, self.block_num)
-    }
-
-    fn get_slot(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
-        Ok(self.state.get_slot(slot, key)?)
-    }
-
-    fn put_slot(&mut self, slot: StorageSlot, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
-        self.state.put_slot_slice(slot, key, value.to_vec())?;
-        Ok(())
-    }
-
-    fn delete_slot(&mut self, slot: StorageSlot, key: &[u8]) -> Result<(), ChainError> {
-        self.state.delete_slot(slot, key)?;
-        Ok(())
     }
 }
 

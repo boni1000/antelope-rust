@@ -3460,6 +3460,7 @@ fn resolve_deep_api_config(
         allow_unauthenticated_remote,
         // Set from `[chain] abi_serializer_max_time_ms` when the runtime binds the server.
         abi_serializer_max_time_ms: Some(crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
+        slot_map: antelope_state::SlotMap::spring(),
     };
 
     let scan_page_max_bytes = server.effective_scan_page_max_bytes();
@@ -3705,6 +3706,7 @@ fn resolve_wormdb_config(
         max_frame_bytes: sec.max_frame_bytes.unwrap_or(MAX_WORMWIRE_FRAME_BYTES),
         initial_backoff_ms: sec.initial_backoff_ms.unwrap_or(DEFAULT_INITIAL_BACKOFF_MS),
         max_backoff_ms: sec.max_backoff_ms.unwrap_or(DEFAULT_MAX_BACKOFF_MS),
+        slot_map: antelope_state::SlotMap::spring(),
     };
     cfg.validate()
         .map_err(|e| anyhow::anyhow!("invalid [wormdb] config: {e}"))?;

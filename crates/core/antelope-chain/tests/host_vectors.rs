@@ -53,7 +53,8 @@ use antelope_state::types::{
 };
 use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
 use antelope_wasm_frontend::{
-    FEAT_ALL, FEAT_GENESIS, MODERN_CRYPTO_V2_HOST_SIGNATURES, whitelisted_intrinsics_for_mask,
+    FEAT_ALL, FEAT_BLS_PRIMITIVES, FEAT_CRYPTO_PRIMITIVES, FEAT_GENESIS,
+    MODERN_CRYPTO_V2_HOST_SIGNATURES, lookup_host_signature, whitelisted_intrinsics_for_mask,
 };
 use serde::Deserialize;
 
@@ -143,6 +144,7 @@ macro_rules! core_vectors {
                 }
             }
         )+
+        const CORE_IMPORTS: &[&str] = &[$(stringify!($name)),+];
         const CORE_CRYPTO: &[&Vendored] = &[$(&$name::FILE),+];
     };
 }
@@ -159,6 +161,22 @@ core_vectors! {
     sha3, 20, "626b037b9a62d40b67b050b19ed8a7ea8e5ed5882ed2af8cccbbd1d08ce75898";
     blake2_f, 18, "bdd4f4a88a0c8c4962699ec977f3a679b05a41aa486d7a2d235cc29704cf6b52";
     mod_exp, 19, "2a301b7015b9ca85b8f03a0b591fede5a920718526b008429e695269fecab028";
+    recover_key, 35, "80f0dfd857cacca596fbf4e95428c67c4afbe90f8bb41f70a77cdbbc286b1cc6";
+    assert_recover_key, 40, "4237d0c8152f40fac90f6de74466daac46383ccba60509591b7ee9988ac4f9ce";
+    k1_recover, 25, "b6ba14596f050de75771202fac2f5e07efe0763e9fa778abc2722690924f9925";
+    alt_bn128_add, 30, "86da91506c203b7442dfd328283e74c12aded9111cb52a1432ef085abdf58882";
+    alt_bn128_mul, 33, "5b4f6368062995c8728d97086ce87e9df8cefe23a450dcc8fd931c38a13a5a19";
+    alt_bn128_pair, 31, "866e683ee1f3e57abd0904fc2d859739a9416db046316e0350d723f9ce2a4206";
+    bls_g1_add, 24, "ea2d72e9d6065dcbbd6d37aa1b4a480839bfd48eff14ab55bbc8ae383985d8ff";
+    bls_g2_add, 23, "63de2d563c90c96139885fb8294bdfd32d5e12a09202135708b233e3fc6bdabf";
+    bls_g1_weighted_sum, 28, "5a4faf07d7c86712b86f5756993ddc56526effe987ae5ee99117fd7f82ce7c45";
+    bls_g2_weighted_sum, 27, "b703c7b0b354d857c75776eff3f4b4fb77be4729c08e3748347a451185218462";
+    bls_pairing, 24, "abbd82b9068943eae918082bd94aac05cc830ec05a5e5b283fb4de16a6fe6f2b";
+    bls_g1_map, 17, "226d84742484e6210ce29e8b790b330ea94c5d68309af27b9585ec5adb940a79";
+    bls_g2_map, 18, "9238987934c78e5cfa5480b25714887c86771889e7117ee1ff02e373a1c46698";
+    bls_fp_mod, 19, "3717213e3afdfc9b97857a25bf43fa44fb6a2fcf015c5cd2958c51c1eba3d24f";
+    bls_fp_mul, 23, "82278e0bf646ef6c0ca8e8486c6c81462f8bcc7ecf92ace3a32d7b36f97bb4a1";
+    bls_fp_exp, 24, "a51e1714c8ea963a91c5dcfe0adf72d8eb80ab375b3bb502868318f86c69f123";
 }
 
 /// The account every generated case contract is deployed to.
@@ -263,6 +281,10 @@ fn sorted_authority(threshold: u32, mut keys: Vec<KeyWeight>) -> Authority {
     }
 }
 
+// Use the test chain's full transaction budget for conformance, not a shorter
+// admission cutoff. Debug builds can take over 200 ms for a four-pair BLS call.
+const VECTOR_TX_BUDGET_US: u32 = 2_000_000;
+
 fn default_chain_config() -> ChainConfig {
     ChainConfig {
         max_block_net_usage: 1_048_576,
@@ -274,7 +296,7 @@ fn default_chain_config() -> ChainConfig {
         context_free_discount_net_usage_den: 100,
         max_block_cpu_usage: 5_000_000,
         target_block_cpu_usage_pct: 1000,
-        max_transaction_cpu_usage: 2_000_000,
+        max_transaction_cpu_usage: VECTOR_TX_BUDGET_US,
         min_transaction_cpu_usage: 100,
         max_transaction_lifetime: 3600,
         deferred_trx_expiration_window: 600,
@@ -590,6 +612,9 @@ fn build_controller_with_tier(
         ActiveFeatures::None | ActiveFeatures::Standard => {}
     }
     let activated_set: BTreeSet<Checksum256> = activated_digests.iter().copied().collect();
+    // Genesis supports K1/R1. The WebAuthn variant is decoded but not usable until activation.
+    let num_supported_key_types =
+        2 + u32::from(activated_set.contains(&ProtocolFeature::WebauthnKey.default_digest()));
 
     let bootstrap = SavannaBootstrapState {
         block_id: genesis_id,
@@ -648,7 +673,7 @@ fn build_controller_with_tier(
                 .collect(),
             preactivated_protocol_features: vec![],
             whitelisted_intrinsics: whitelisted,
-            num_supported_key_types: 3,
+            num_supported_key_types,
         })
         .unwrap();
     state
@@ -725,7 +750,7 @@ fn build_controller_with_tier(
 
     let mut ctrl = SavannaChainController::from_chain_state_with_tier(spec, state, tier)
         .expect("open controller");
-    ctrl.set_max_transaction_time_us(200_000);
+    ctrl.set_max_transaction_time_us(u64::from(VECTOR_TX_BUDGET_US));
     (ctrl, genesis_id, genesis_slot)
 }
 
@@ -1767,33 +1792,38 @@ struct KnownFunction {
 
 fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
     match (module, function) {
-        (
-            "env",
-            "sha1" | "sha256" | "sha512" | "ripemd160" | "assert_sha1" | "assert_sha256"
-            | "assert_sha512" | "assert_ripemd160",
-        ) => Some(KnownFunction {
-            params: vec![TY_I32; 3],
-            result: None,
-            activation: Activation::Genesis,
-            spec: VectorChainSpec::Alcor,
-            features: ActiveFeatures::None,
-        }),
-        ("env", "sha3" | "blake2_f" | "mod_exp") => Some(KnownFunction {
-            params: vec![
-                TY_I32;
-                match function {
-                    "sha3" => 5,
-                    "blake2_f" => 12,
-                    _ => 8,
-                }
-            ],
-            result: (function != "sha3").then_some(TY_I32),
-            activation: Activation::ProtocolFeature {
-                digest: ProtocolFeature::CryptoPrimitives.default_digest(),
-            },
-            spec: VectorChainSpec::Alcor,
-            features: ActiveFeatures::Standard,
-        }),
+        ("env", name) if CORE_IMPORTS.contains(&name) => {
+            // Compare each pinned ABI to the frontend table, not a second list of arities.
+            let sig = lookup_host_signature(module, name)?;
+            let (activation, features) = match sig.feature_bit {
+                FEAT_GENESIS => (Activation::Genesis, ActiveFeatures::None),
+                FEAT_CRYPTO_PRIMITIVES => (
+                    Activation::ProtocolFeature {
+                        digest: ProtocolFeature::CryptoPrimitives.default_digest(),
+                    },
+                    ActiveFeatures::Standard,
+                ),
+                FEAT_BLS_PRIMITIVES => (
+                    Activation::ProtocolFeature {
+                        digest: ProtocolFeature::BlsPrimitives.default_digest(),
+                    },
+                    ActiveFeatures::Standard,
+                ),
+                _ => return None,
+            };
+            let result = match sig.results {
+                [] => None,
+                [ty] => Some(*ty as u8),
+                _ => return None,
+            };
+            Some(KnownFunction {
+                params: sig.params.iter().map(|ty| *ty as u8).collect(),
+                result,
+                activation,
+                spec: VectorChainSpec::Alcor,
+                features,
+            })
+        }
         ("env", "mldsa_verify") => Some(KnownFunction {
             params: vec![TY_I32; 8],
             result: Some(TY_I32),
@@ -1929,7 +1959,7 @@ impl TierChain {
                     candidate_transactions: vec![tx],
                     additional_protocol_feature_activations: vec![],
                     max_block_cpu_budget_us: None,
-                    max_transaction_time_us: Some(200_000),
+                    max_transaction_time_us: None,
                     production_deadline: None,
                 },
                 &self.keys,

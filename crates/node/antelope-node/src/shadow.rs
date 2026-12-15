@@ -1861,6 +1861,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
     .await?;
 
     let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
+    let expected_slot_map = resolved_profile.slot_map();
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
@@ -1870,10 +1871,13 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 Some(dir) => open_scratch_reversible_wal_in(&dir.join(".reversible-wal"))?,
                 None => open_scratch_reversible_wal(None)?,
             };
-            let state = ChainState::new_in_memory(limits);
+            let mut state = ChainState::new_in_memory(limits);
             state
-                .verify_or_stamp_identity(&expected_identity)
-                .context("in-memory shadow state identity verification failed")?;
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
+                .context("in-memory shadow state identity/slot-map verification failed")?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
@@ -1892,20 +1896,24 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 .redb_path
                 .as_ref()
                 .ok_or_else(|| anyhow!("--redb-path <PATH> is required when --backend redb"))?;
-            crate::store_identity::verify_existing_state_db_read_only(
+            crate::store_identity::verify_existing_state_db_with_slot_map_read_only(
                 ReplayBackendKind::Redb,
                 path,
                 &expected_identity,
+                &expected_slot_map,
                 false,
             )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
-            let state = ChainState::open_redb(path, DurabilityMode::Deferred, limits)
+            let mut state = ChainState::open_redb(path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed opening redb state at {}", path.display()))?;
             state
-                .verify_or_stamp_identity(&expected_identity)
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
                 .with_context(|| {
                     format!(
-                        "shadow redb state identity verification failed at {}",
+                        "shadow redb state identity/slot-map verification failed at {}",
                         path.display()
                     )
                 })?;
@@ -1927,20 +1935,32 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 .mdbx_path
                 .as_ref()
                 .ok_or_else(|| anyhow!("--mdbx-path <DIR> is required when --backend mdbx"))?;
-            crate::store_identity::verify_existing_state_db_read_only(
+            crate::store_identity::verify_existing_state_db_with_slot_map_read_only(
                 ReplayBackendKind::Mdbx,
                 path,
                 &expected_identity,
+                &expected_slot_map,
                 false,
             )?;
+            let mdbx_options = resolved_profile
+                .apply_to_mdbx_options(antelope_state::MdbxOptions::default())
+                .context("failed applying profile storage options to shadow MDBX config")?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
-            let state = ChainState::open_mdbx(path, DurabilityMode::NoMetaSync, limits)
-                .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            let mut state = ChainState::open_mdbx_with_options(
+                path,
+                DurabilityMode::NoMetaSync,
+                mdbx_options,
+                limits,
+            )
+            .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
             state
-                .verify_or_stamp_identity(&expected_identity)
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
                 .with_context(|| {
                     format!(
-                        "shadow mdbx state identity verification failed at {}",
+                        "shadow mdbx state identity/slot-map verification failed at {}",
                         path.display()
                     )
                 })?;

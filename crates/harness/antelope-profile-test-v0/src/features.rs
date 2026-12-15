@@ -55,8 +55,7 @@ fn activate_test_v0_sample_feature(ctx: &mut dyn FeatureActivationState) -> Resu
 fn activate_test_v0_bootstrap_feature(
     ctx: &mut dyn FeatureActivationState,
 ) -> Result<(), ChainError> {
-    let ps = ctx.protocol_state_mut();
-    ps.num_supported_key_types = ps.num_supported_key_types.max(4);
+    ctx.set_min_supported_key_types(4);
     Ok(())
 }
 
