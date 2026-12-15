@@ -178,6 +178,27 @@ impl FinalizedBackend for FaultyBackend {
     fn disk_bytes(&self) -> u64 {
         self.inner.disk_bytes()
     }
+
+    fn read_persisted_identity(
+        &self,
+    ) -> Result<Option<antelope_state::PersistedIdentity>, StateError> {
+        self.inner.read_persisted_identity()
+    }
+
+    fn write_persisted_identity(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+    ) -> Result<(), StateError> {
+        self.inner.write_persisted_identity(identity)
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.inner.is_empty_finalized()
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.inner.has_non_empty_reserved_wire_slots()
+    }
 }
 
 struct FaultyCommitmentHook {
@@ -875,6 +896,27 @@ impl FinalizedBackend for DurabilityRecordingBackend {
 
     fn disk_bytes(&self) -> u64 {
         self.inner.disk_bytes()
+    }
+
+    fn read_persisted_identity(
+        &self,
+    ) -> Result<Option<antelope_state::PersistedIdentity>, StateError> {
+        self.inner.read_persisted_identity()
+    }
+
+    fn write_persisted_identity(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+    ) -> Result<(), StateError> {
+        self.inner.write_persisted_identity(identity)
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.inner.is_empty_finalized()
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.inner.has_non_empty_reserved_wire_slots()
     }
 }
 

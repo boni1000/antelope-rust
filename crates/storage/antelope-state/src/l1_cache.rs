@@ -2895,6 +2895,27 @@ impl<B: FinalizedBackend> FinalizedBackend for WriterFinalizedHandle<B> {
     fn disk_bytes(&self) -> u64 {
         self.shared.inner.disk_bytes()
     }
+
+    fn read_persisted_identity(
+        &self,
+    ) -> Result<Option<antelope_primitives::PersistedIdentity>, StateError> {
+        self.shared.inner.read_persisted_identity()
+    }
+
+    fn write_persisted_identity(
+        &self,
+        identity: &antelope_primitives::PersistedIdentity,
+    ) -> Result<(), StateError> {
+        self.shared.inner.write_persisted_identity(identity)
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.shared.inner.is_empty_finalized()
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.shared.inner.has_non_empty_reserved_wire_slots()
+    }
 }
 
 /// Read-only handle passed to off-thread finalized state consumers (`FinalizedReadView`,
@@ -3229,6 +3250,27 @@ impl<B: FinalizedBackend> FinalizedBackend for ReaderFinalizedHandle<B> {
     fn disk_bytes(&self) -> u64 {
         self.shared.inner.disk_bytes()
     }
+
+    fn read_persisted_identity(
+        &self,
+    ) -> Result<Option<antelope_primitives::PersistedIdentity>, StateError> {
+        self.shared.inner.read_persisted_identity()
+    }
+
+    fn write_persisted_identity(
+        &self,
+        _identity: &antelope_primitives::PersistedIdentity,
+    ) -> Result<(), StateError> {
+        Err(read_only_write_err("write_persisted_identity"))
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.shared.inner.is_empty_finalized()
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.shared.inner.has_non_empty_reserved_wire_slots()
+    }
 }
 
 #[cfg(test)]
@@ -3430,6 +3472,27 @@ mod tests {
 
         fn disk_bytes(&self) -> u64 {
             self.inner.disk_bytes()
+        }
+
+        fn read_persisted_identity(
+            &self,
+        ) -> Result<Option<antelope_primitives::PersistedIdentity>, StateError> {
+            self.inner.read_persisted_identity()
+        }
+
+        fn write_persisted_identity(
+            &self,
+            identity: &antelope_primitives::PersistedIdentity,
+        ) -> Result<(), StateError> {
+            self.inner.write_persisted_identity(identity)
+        }
+
+        fn is_empty_finalized(&self) -> Result<bool, StateError> {
+            self.inner.is_empty_finalized()
+        }
+
+        fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+            self.inner.has_non_empty_reserved_wire_slots()
         }
     }
 

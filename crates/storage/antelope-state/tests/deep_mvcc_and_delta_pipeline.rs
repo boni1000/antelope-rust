@@ -105,6 +105,27 @@ impl<B: FinalizedBackend> FinalizedBackend for DefaultFallbackBackend<'_, B> {
     fn disk_bytes(&self) -> u64 {
         self.0.disk_bytes()
     }
+
+    fn read_persisted_identity(
+        &self,
+    ) -> Result<Option<antelope_state::PersistedIdentity>, StateError> {
+        self.0.read_persisted_identity()
+    }
+
+    fn write_persisted_identity(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+    ) -> Result<(), StateError> {
+        self.0.write_persisted_identity(identity)
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.0.is_empty_finalized()
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.0.has_non_empty_reserved_wire_slots()
+    }
 }
 
 fn collect_all_pages<B: FinalizedBackend + ?Sized>(

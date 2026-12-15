@@ -36,10 +36,17 @@ pub mod types {
     };
 }
 
+pub use antelope_primitives::{
+    MAX_PERSISTED_IDENTITY_ENCODED_BYTES, MAX_PERSISTED_IDENTITY_STRING_LEN,
+    PERSISTED_IDENTITY_FORMAT_VERSION, PERSISTED_IDENTITY_MAGIC, PROFILE_INTERFACE_VERSION,
+    PersistedIdentity, PersistedIdentityError, SPRING_MODULE_NAME, SPRING_MODULE_VERSION,
+    SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION,
+};
 pub use backend::{
-    BulkLoadWriter, DurabilityMode, FinalizedBackend, MemBackend, MvccScanPage, MvccWatermark,
-    RedbBackend, SlotVisitor, StorageWriteOp, get_finalized_account_abi,
-    scan_contract_kv_at_watermark, scan_contract_kv_at_watermark_bounded,
+    BulkLoadWriter, DurabilityMode, FinalizedBackend, IDENTITY_META_KEY, IDENTITY_META_TABLE_NAME,
+    MemBackend, MvccScanPage, MvccWatermark, RESERVED_WIRE_SLOT_TABLE_NAMES, RedbBackend,
+    SlotVisitor, StorageWriteOp, get_finalized_account_abi, scan_contract_kv_at_watermark,
+    scan_contract_kv_at_watermark_bounded,
 };
 pub use deep_pipeline::{
     DeltaFilter, FanoutDeltaSink, RollingSha256CommitmentHook, STATE_COMMITMENT_DOMAIN_V1,
@@ -94,9 +101,9 @@ pub use snapshot_io::{
 };
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
-    KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY,
-    META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord, StackRamDeltas,
-    StateUndoSession,
+    IdentityCheckOutcome, IdentityVerificationOutcome, KvProbeResult, KvScanMatch,
+    META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY, META_SNAPSHOT_LOADING_KEY, OrderedTableDiff,
+    SecondaryIndexRecord, StackRamDeltas, StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,

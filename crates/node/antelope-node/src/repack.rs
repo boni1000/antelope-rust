@@ -615,6 +615,7 @@ where
     .map_err(map_disk_guard_start_error)?;
 
     let detected_src = resolve_ship_source_format(&opts.src_dir, opts.src_format)?;
+    let src_identity = ShipDiskStore::read_persisted_identity(&opts.src_dir)?;
     let src = ShipSource::open_ro(&opts.src_dir, detected_src)?;
 
     let (Some(src_first), Some(src_last)) = (src.first_block_num(), src.last_block_num()) else {
@@ -715,6 +716,10 @@ where
         })?;
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
+
+    if let Some(ref identity) = src_identity {
+        ShipDiskStore::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
+    }
 
     let verified_blocks = if opts.verify_after {
         verify_repacked_ship(&src, opts, range_first, range_last, include_raw_in_dst)?
@@ -2260,6 +2265,9 @@ enum ShipSource {
 
 impl ShipSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        // Read-only open verifies `ship_identity.bin` if present (fail closed on corruption)
+        // and never stamps an unstamped directory.
+        let _ = ShipDiskStore::read_persisted_identity(dir)?;
         match format {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1ShipReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {

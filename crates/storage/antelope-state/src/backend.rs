@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, PersistedIdentity};
 use hyperion_snapshot::BinReader;
 use hyperion_snapshot::types::AccountRow;
 use redb::{
     Builder as RedbBuilder, Database as RedbDatabase, Durability as RedbDurability,
-    ReadTransaction as RedbReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    ReadOnlyDatabase as RedbReadOnlyDatabase, ReadTransaction as RedbReadTransaction,
+    ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,20 @@ use crate::state::{
 };
 use crate::store::{KeyValuePair, StateError};
 use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
+
+/// Dedicated backend metadata table / MDBX DBI name holding the persisted chain/profile
+/// identity record strictly outside [`StorageSlot::ALL`] (`NUM_STORAGE_SLOTS`), Spring v8
+/// snapshot exports, and SHiP delta streams.
+pub const IDENTITY_META_TABLE_NAME: &str = "_antelope_identity_meta";
+
+/// Key inside [`IDENTITY_META_TABLE_NAME`] storing the canonical encoded [`PersistedIdentity`].
+pub const IDENTITY_META_KEY: &[u8] = b"identity:v1";
+
+/// Permanently retired pre-#116 Wire storage slot table / MDBX DBI names (slots 34 and 35).
+///
+/// Unstamped databases that still contain non-empty rows in either table MUST be refused
+/// during Spring migration (never stamped as Spring).
+pub const RESERVED_WIRE_SLOT_TABLE_NAMES: [&str; 2] = ["wire_kv", "wire_kv_index"];
 
 /// Commit durability policy for embedded persistent backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -762,6 +776,30 @@ pub trait FinalizedBackend: Send + Sync {
 
     /// Current total on-disk bytes occupied by the backend (`0` for [`MemBackend`]).
     fn disk_bytes(&self) -> u64;
+
+    /// Reads and validates the persisted chain/profile [`PersistedIdentity`] stored strictly
+    /// outside [`StorageSlot::ALL`].
+    ///
+    /// Returns `Ok(None)` when the database is unstamped, or `Err` (fail closed) if persisted
+    /// bytes are corrupt, truncated, have a bad checksum/magic/version, or fail validation.
+    fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError>;
+
+    /// Durably writes the canonical encoded [`PersistedIdentity`] strictly outside
+    /// [`StorageSlot::ALL`].
+    ///
+    /// Read-only backends MUST fail closed and never mutate on-disk state.
+    fn write_persisted_identity(&self, identity: &PersistedIdentity) -> Result<(), StateError>;
+
+    /// Returns `true` iff every physical slot in [`StorageSlot::ALL`] has zero finalized rows
+    /// (fast per-slot metadata/first-entry check, never a full table scan).
+    fn is_empty_finalized(&self) -> Result<bool, StateError>;
+
+    /// Returns `true` iff either permanently retired pre-#116 Wire table
+    /// ([`RESERVED_WIRE_SLOT_TABLE_NAMES`], slots 34 and 35) exists in the underlying database
+    /// and contains at least one row.
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        Ok(false)
+    }
 }
 
 impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
@@ -958,6 +996,22 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
     fn disk_bytes(&self) -> u64 {
         (**self).disk_bytes()
     }
+
+    fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+        (**self).read_persisted_identity()
+    }
+
+    fn write_persisted_identity(&self, identity: &PersistedIdentity) -> Result<(), StateError> {
+        (**self).write_persisted_identity(identity)
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        (**self).is_empty_finalized()
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        (**self).has_non_empty_reserved_wire_slots()
+    }
 }
 
 // ============================================================================
@@ -968,6 +1022,8 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
 #[derive(Debug)]
 pub struct MemBackend {
     slots: RwLock<[BTreeMap<Vec<u8>, Vec<u8>>; NUM_STORAGE_SLOTS]>,
+    /// Canonical encoded [`PersistedIdentity`] stored strictly outside [`StorageSlot::ALL`].
+    identity: RwLock<Option<Vec<u8>>>,
 }
 
 impl Default for MemBackend {
@@ -982,7 +1038,14 @@ impl MemBackend {
     pub fn new() -> Self {
         Self {
             slots: RwLock::new(std::array::from_fn(|_| BTreeMap::new())),
+            identity: RwLock::new(None),
         }
+    }
+
+    /// Overwrites the raw identity metadata bytes directly (for corruption fail-closed testing).
+    #[cfg(test)]
+    pub(crate) fn set_raw_identity_bytes_for_test(&self, raw: Option<Vec<u8>>) {
+        *self.identity.write().expect("identity write lock") = raw;
     }
 }
 
@@ -1202,6 +1265,41 @@ impl FinalizedBackend for MemBackend {
         0
     }
 
+    fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+        let guard = self.identity.read().map_err(|e| {
+            StateError::Backend(format!("MemBackend identity read lock poisoned: {e}"))
+        })?;
+        match guard.as_deref() {
+            None => Ok(None),
+            Some(bytes) => PersistedIdentity::decode_exact(bytes)
+                .map(Some)
+                .map_err(|e| {
+                    StateError::InvalidOperation(format!(
+                        "corrupt persisted state identity in MemBackend: {e}"
+                    ))
+                }),
+        }
+    }
+
+    fn write_persisted_identity(&self, identity: &PersistedIdentity) -> Result<(), StateError> {
+        let encoded = identity.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state identity: {e}"))
+        })?;
+        let mut guard = self.identity.write().map_err(|e| {
+            StateError::Backend(format!("MemBackend identity write lock poisoned: {e}"))
+        })?;
+        *guard = Some(encoded);
+        Ok(())
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        Ok(guard.iter().all(BTreeMap::is_empty))
+    }
+
     fn lower_bound_while(
         &self,
         slot: StorageSlot,
@@ -1332,14 +1430,58 @@ const fn redb_table_def(
     TableDefinition::new(slot.table_name())
 }
 
+const REDB_IDENTITY_META_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
+    TableDefinition::new(IDENTITY_META_TABLE_NAME);
+
 fn map_redb_err(ctx: &'static str, err: impl std::fmt::Display) -> StateError {
     StateError::Backend(format!("redb {ctx}: {err}"))
+}
+
+type RedbRoTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
+
+fn open_redb_ro_table_opt(
+    txn: &RedbReadTransaction,
+    def: TableDefinition<'static, &'static [u8], &'static [u8]>,
+    ctx: &'static str,
+) -> Result<Option<RedbRoTable>, StateError> {
+    match txn.open_table(def) {
+        Ok(tbl) => Ok(Some(tbl)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(err) => Err(map_redb_err(ctx, err)),
+    }
+}
+
+enum RedbHandle {
+    ReadWrite(RedbDatabase),
+    ReadOnly(RedbReadOnlyDatabase),
+}
+
+impl RedbHandle {
+    fn begin_read(&self) -> Result<RedbReadTransaction, redb::TransactionError> {
+        match self {
+            Self::ReadWrite(db) => db.begin_read(),
+            Self::ReadOnly(db) => db.begin_read(),
+        }
+    }
+
+    fn write_db(&self, op: &'static str) -> Result<&RedbDatabase, StateError> {
+        match self {
+            Self::ReadWrite(db) => Ok(db),
+            Self::ReadOnly(_) => Err(StateError::Backend(format!(
+                "redb backend is opened read-only; refusing {op}"
+            ))),
+        }
+    }
+
+    const fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly(_))
+    }
 }
 
 /// Pure-Rust `redb 5.0` embedded copy-on-write B+tree backend with MVCC across all 34
 /// physical Antelope [`StorageSlot`]s.
 pub struct RedbBackend {
-    db: RedbDatabase,
+    db: RedbHandle,
     db_id: u64,
     db_path: PathBuf,
     durability: DurabilityMode,
@@ -1398,11 +1540,41 @@ impl RedbBackend {
             .map_err(|e| map_redb_err("init commit", e))?;
 
         Ok(Self {
-            db,
+            db: RedbHandle::ReadWrite(db),
             db_id: NEXT_REDB_DB_ID.fetch_add(1, Ordering::Relaxed),
             db_path,
             durability,
         })
+    }
+
+    /// Opens an existing `redb 5.0` state database strictly read-only without creating files,
+    /// initializing tables, or writing identity stamps.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StateError> {
+        Self::open_read_only_with_cache(path, DEFAULT_REDB_CACHE_BYTES)
+    }
+
+    /// Opens an existing `redb 5.0` state database strictly read-only with an explicit page cache size.
+    pub fn open_read_only_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, StateError> {
+        let db_path = path.as_ref().to_path_buf();
+        let db = RedbBuilder::new()
+            .set_cache_size(cache_bytes)
+            .open_read_only(&db_path)
+            .map_err(|e| map_redb_err("open_read_only", e))?;
+        Ok(Self {
+            db: RedbHandle::ReadOnly(db),
+            db_id: NEXT_REDB_DB_ID.fetch_add(1, Ordering::Relaxed),
+            db_path,
+            durability: DurabilityMode::Durable,
+        })
+    }
+
+    /// Returns `true` iff this handle was opened strictly read-only.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.db.is_read_only()
     }
 
     /// Returns the filesystem path to the underlying `.redb` file.
@@ -1472,9 +1644,9 @@ impl FinalizedBackend for RedbBackend {
 
     fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(None);
+            };
             let val = tbl
                 .get(key)
                 .map_err(|e| map_redb_err("get", e))?
@@ -1489,9 +1661,9 @@ impl FinalizedBackend for RedbBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(None);
+            };
             let mut iter = tbl
                 .range(target..)
                 .map_err(|e| map_redb_err("lower_bound range", e))?;
@@ -1509,9 +1681,9 @@ impl FinalizedBackend for RedbBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(None);
+            };
             let mut iter = tbl
                 .range((Bound::Excluded(target), Bound::Unbounded))
                 .map_err(|e| map_redb_err("upper_bound range", e))?;
@@ -1529,9 +1701,9 @@ impl FinalizedBackend for RedbBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(None);
+            };
             let mut iter = tbl
                 .range(..target)
                 .map_err(|e| map_redb_err("prev_before range", e))?;
@@ -1549,9 +1721,9 @@ impl FinalizedBackend for RedbBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(None);
+            };
             let mut iter = tbl
                 .range(..=target)
                 .map_err(|e| map_redb_err("prev_le range", e))?;
@@ -1565,18 +1737,18 @@ impl FinalizedBackend for RedbBackend {
 
     fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(0);
+            };
             tbl.len().map_err(|e| map_redb_err("len", e))
         })
     }
 
     fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError> {
         self.with_ro_txn(|txn| {
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("open_table", e))?;
+            let Some(tbl) = open_redb_ro_table_opt(txn, redb_table_def(slot), "open_table")? else {
+                return Ok(());
+            };
             for entry in tbl.iter().map_err(|e| map_redb_err("iter", e))? {
                 let (k, v) = entry.map_err(|e| map_redb_err("iter item", e))?;
                 f(k.value(), v.value())?;
@@ -1587,9 +1759,14 @@ impl FinalizedBackend for RedbBackend {
 
     fn read_watermark(&self) -> Result<MvccWatermark, StateError> {
         self.with_ro_txn(|txn| {
-            let meta_tbl = txn
-                .open_table(redb_table_def(StorageSlot::SnapshotMeta))
-                .map_err(|e| map_redb_err("read_watermark open meta_table", e))?;
+            let Some(meta_tbl) = open_redb_ro_table_opt(
+                txn,
+                redb_table_def(StorageSlot::SnapshotMeta),
+                "read_watermark open meta_table",
+            )?
+            else {
+                return Ok(MvccWatermark::default());
+            };
             let v2_guard = meta_tbl
                 .get(META_CHECKPOINT_V2_KEY)
                 .map_err(|e| map_redb_err("read_watermark v2 get", e))?;
@@ -1622,22 +1799,25 @@ impl FinalizedBackend for RedbBackend {
         max_bytes: usize,
     ) -> Result<MvccScanPage, StateError> {
         self.with_ro_txn(|txn| {
-            let meta_tbl = txn
-                .open_table(redb_table_def(StorageSlot::SnapshotMeta))
-                .map_err(|e| map_redb_err("scan_prefix open meta_table", e))?;
-            let v2_guard = meta_tbl
-                .get(META_CHECKPOINT_V2_KEY)
-                .map_err(|e| map_redb_err("scan_prefix watermark v2 get", e))?;
-            let v1_guard = meta_tbl
-                .get(META_CHECKPOINT_KEY)
-                .map_err(|e| map_redb_err("scan_prefix watermark v1 get", e))?;
-            let watermark = decode_watermark_pair(
-                v2_guard.as_ref().map(|g| g.value()),
-                v1_guard.as_ref().map(|g| g.value()),
-            )?;
-            drop(v2_guard);
-            drop(v1_guard);
-            drop(meta_tbl);
+            let watermark = match open_redb_ro_table_opt(
+                txn,
+                redb_table_def(StorageSlot::SnapshotMeta),
+                "scan_prefix open meta_table",
+            )? {
+                Some(meta_tbl) => {
+                    let v2_guard = meta_tbl
+                        .get(META_CHECKPOINT_V2_KEY)
+                        .map_err(|e| map_redb_err("scan_prefix watermark v2 get", e))?;
+                    let v1_guard = meta_tbl
+                        .get(META_CHECKPOINT_KEY)
+                        .map_err(|e| map_redb_err("scan_prefix watermark v1 get", e))?;
+                    decode_watermark_pair(
+                        v2_guard.as_ref().map(|g| g.value()),
+                        v1_guard.as_ref().map(|g| g.value()),
+                    )?
+                }
+                None => MvccWatermark::default(),
+            };
 
             if limit == 0 {
                 return Ok(MvccScanPage {
@@ -1648,9 +1828,16 @@ impl FinalizedBackend for RedbBackend {
                 });
             }
 
-            let tbl = txn
-                .open_table(redb_table_def(slot))
-                .map_err(|e| map_redb_err("scan_prefix open_table", e))?;
+            let Some(tbl) =
+                open_redb_ro_table_opt(txn, redb_table_def(slot), "scan_prefix open_table")?
+            else {
+                return Ok(MvccScanPage {
+                    watermark,
+                    rows: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                });
+            };
             let start_bound = match after_key {
                 Some(ak) if ak >= prefix => Bound::Excluded(ak),
                 _ => Bound::Included(prefix),
@@ -1697,12 +1884,12 @@ impl FinalizedBackend for RedbBackend {
         ops: &[StorageWriteOp],
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError> {
+        let db = self.db.write_db("apply_batch")?;
         if ops.is_empty() {
             return Ok(());
         }
         self.unpin_current_thread();
-        let mut write_txn = self
-            .db
+        let mut write_txn = db
             .begin_write()
             .map_err(|e| map_redb_err("begin_write", e))?;
         let dur = match durability_override.unwrap_or(self.durability) {
@@ -1749,9 +1936,9 @@ impl FinalizedBackend for RedbBackend {
     }
 
     fn clear_all(&self) -> Result<(), StateError> {
+        let db = self.db.write_db("clear_all")?;
         self.unpin_current_thread();
-        let write_txn = self
-            .db
+        let write_txn = db
             .begin_write()
             .map_err(|e| map_redb_err("clear begin_write", e))?;
         for slot in StorageSlot::ALL {
@@ -1770,8 +1957,8 @@ impl FinalizedBackend for RedbBackend {
     }
 
     fn sync(&self) -> Result<(), StateError> {
-        let mut write_txn = self
-            .db
+        let db = self.db.write_db("sync")?;
+        let mut write_txn = db
             .begin_write()
             .map_err(|e| map_redb_err("sync begin_write", e))?;
         write_txn
@@ -1785,6 +1972,106 @@ impl FinalizedBackend for RedbBackend {
 
     fn disk_bytes(&self) -> u64 {
         fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+        self.with_ro_txn(|txn| {
+            let Some(tbl) = open_redb_ro_table_opt(
+                txn,
+                REDB_IDENTITY_META_TABLE,
+                "read_persisted_identity open_table",
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(guard) = tbl
+                .get(IDENTITY_META_KEY)
+                .map_err(|e| map_redb_err("read_persisted_identity get", e))?
+            else {
+                return Ok(None);
+            };
+            PersistedIdentity::decode_exact(guard.value())
+                .map(Some)
+                .map_err(|e| {
+                    StateError::InvalidOperation(format!(
+                        "corrupt persisted state identity in '{}': {e}",
+                        self.db_path.display()
+                    ))
+                })
+        })
+    }
+
+    fn write_persisted_identity(&self, identity: &PersistedIdentity) -> Result<(), StateError> {
+        let db = self.db.write_db("write_persisted_identity")?;
+        let encoded = identity.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state identity: {e}"))
+        })?;
+        self.unpin_current_thread();
+        let mut write_txn = db
+            .begin_write()
+            .map_err(|e| map_redb_err("write_persisted_identity begin_write", e))?;
+        write_txn
+            .set_durability(RedbDurability::Immediate)
+            .map_err(|e| map_redb_err("write_persisted_identity set_durability", e))?;
+        {
+            let mut tbl = write_txn
+                .open_table(REDB_IDENTITY_META_TABLE)
+                .map_err(|e| map_redb_err("write_persisted_identity open_table", e))?;
+            tbl.insert(IDENTITY_META_KEY, encoded.as_slice())
+                .map_err(|e| map_redb_err("write_persisted_identity insert", e))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| map_redb_err("write_persisted_identity commit", e))?;
+        Ok(())
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.with_ro_txn(|txn| {
+            for slot in StorageSlot::ALL {
+                let Some(tbl) = open_redb_ro_table_opt(
+                    txn,
+                    redb_table_def(slot),
+                    "is_empty_finalized open_table",
+                )?
+                else {
+                    continue;
+                };
+                if tbl
+                    .len()
+                    .map_err(|e| map_redb_err("is_empty_finalized len", e))?
+                    > 0
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.with_ro_txn(|txn| {
+            for table_name in RESERVED_WIRE_SLOT_TABLE_NAMES {
+                let def: TableDefinition<'static, &'static [u8], &'static [u8]> =
+                    TableDefinition::new(table_name);
+                let Some(tbl) = open_redb_ro_table_opt(
+                    txn,
+                    def,
+                    "has_non_empty_reserved_wire_slots open_table",
+                )?
+                else {
+                    continue;
+                };
+                if tbl
+                    .len()
+                    .map_err(|e| map_redb_err("has_non_empty_reserved_wire_slots len", e))?
+                    > 0
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 }
 

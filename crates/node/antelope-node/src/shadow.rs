@@ -1813,6 +1813,11 @@ pub(crate) async fn run_shadow_tuned(
     )
     .await?;
 
+    let expected_identity = antelope_primitives::PersistedIdentity::for_profile(
+        cfg.spec.extensions.profile,
+        cfg.chain_id,
+    );
+
     match cfg.backend {
         ReplayBackendKind::Mem => {
             // PRR-052: shadowing follows the live tip indefinitely, so reversible blocks spill to
@@ -1822,6 +1827,9 @@ pub(crate) async fn run_shadow_tuned(
                 None => open_scratch_reversible_wal(None)?,
             };
             let state = ChainState::new_in_memory(limits);
+            state
+                .verify_or_stamp_identity(&expected_identity)
+                .context("in-memory shadow state identity verification failed")?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
@@ -1839,9 +1847,23 @@ pub(crate) async fn run_shadow_tuned(
                 .redb_path
                 .as_ref()
                 .ok_or_else(|| anyhow!("--redb-path <PATH> is required when --backend redb"))?;
+            crate::store_identity::verify_existing_state_db_read_only(
+                ReplayBackendKind::Redb,
+                path,
+                &expected_identity,
+                false,
+            )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
             let state = ChainState::open_redb(path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed opening redb state at {}", path.display()))?;
+            state
+                .verify_or_stamp_identity(&expected_identity)
+                .with_context(|| {
+                    format!(
+                        "shadow redb state identity verification failed at {}",
+                        path.display()
+                    )
+                })?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
@@ -1859,9 +1881,23 @@ pub(crate) async fn run_shadow_tuned(
                 .mdbx_path
                 .as_ref()
                 .ok_or_else(|| anyhow!("--mdbx-path <DIR> is required when --backend mdbx"))?;
+            crate::store_identity::verify_existing_state_db_read_only(
+                ReplayBackendKind::Mdbx,
+                path,
+                &expected_identity,
+                false,
+            )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
             let state = ChainState::open_mdbx(path, DurabilityMode::NoMetaSync, limits)
                 .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            state
+                .verify_or_stamp_identity(&expected_identity)
+                .with_context(|| {
+                    format!(
+                        "shadow mdbx state identity verification failed at {}",
+                        path.display()
+                    )
+                })?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
