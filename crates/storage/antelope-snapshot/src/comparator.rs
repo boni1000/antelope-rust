@@ -2,12 +2,14 @@
 //! portable snapshot sections (plus graceful handling of fork-specific unknown sections
 //! and trailing extension bytes).
 
+mod leap;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use antelope_primitives::Checksum256;
 use hyperion_snapshot::types::{
-    BlockStateDataV8, DynamicGlobalPropertyRow, GlobalPropertyRow, ProtocolStateRow,
-    ResourceLimitsConfigRow, ResourceLimitsStateRow,
+    BlockHeaderStateLegacyV3, BlockStateDataV8, DynamicGlobalPropertyRow, GlobalPropertyRow,
+    ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsStateRow,
 };
 use hyperion_snapshot::{BinReader, BinWriter};
 use serde::{Deserialize, Serialize};
@@ -138,7 +140,7 @@ pub struct SectionSummary {
     pub section: SnapshotSection,
     /// Canonical logical data row count (excludes chunk-framing rows on contract tables).
     pub logical_rows: u64,
-    /// Raw row count declared in the snapshot section header.
+    /// Physical rows, including each group's counter for projected Leap contract data.
     pub declared_rows: u64,
     /// Payload length in uncompressed bytes.
     pub payload_bytes: u64,
@@ -190,10 +192,10 @@ pub struct TrailingBytesNotice {
     pub sha256: Checksum256,
 }
 
-/// Complete canonical summary of one parsed Spring v8 snapshot.
+/// Canonical summary of one input in the logical Spring v8 schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalSnapshotSummary {
-    /// Validated snapshot schema version (`V8`).
+    /// Validated source version, before any Leap projection.
     pub version: SnapshotVersion,
     /// Head block number decoded from `eosio::chain::block_state`.
     pub block_num: u32,
@@ -314,7 +316,7 @@ pub fn summarize_snapshot<'a>(
     source: impl Into<SnapshotSource<'a>>,
     options: CompareOptions,
 ) -> Result<CanonicalSnapshotSummary, SnapshotError> {
-    let pass1 = run_pass1(source.into(), options)?;
+    let pass1 = run_pass1(source.into(), options, SnapshotVersion::V8)?;
     Ok(pass1.summary)
 }
 
@@ -326,15 +328,39 @@ pub fn compare_snapshots<'a, 'b>(
     rhs: impl Into<SnapshotSource<'b>>,
     options: CompareOptions,
 ) -> Result<SnapshotDiffReport, SnapshotError> {
-    let lhs_src = lhs.into();
-    let rhs_src = rhs.into();
+    compare_inputs(lhs.into(), rhs.into(), options, SnapshotVersion::V8)
+}
 
+/// Compare a native Leap v6 reference to a Spring v8 export without reimporting
+/// the reference. Both sides must be complete. The source versions are reported
+/// separately; commitments use the v8 logical schema on both sides.
+pub fn compare_leap_reference<'a, 'b>(
+    lhs: impl Into<SnapshotSource<'a>>,
+    rhs: impl Into<SnapshotSource<'b>>,
+    mut options: CompareOptions,
+) -> Result<SnapshotDiffReport, SnapshotError> {
+    if !options.normalize_by_id_order {
+        return Err(SnapshotError::MalformedSection {
+            section: leap::TABLES.to_owned(),
+            detail: "strict row order is not comparable across grouped and split tables".to_owned(),
+        });
+    }
+    options.require_all_25_sections = true;
+    compare_inputs(lhs.into(), rhs.into(), options, SnapshotVersion::V6)
+}
+
+fn compare_inputs(
+    lhs_src: SnapshotSource<'_>,
+    rhs_src: SnapshotSource<'_>,
+    options: CompareOptions,
+    lhs_version: SnapshotVersion,
+) -> Result<SnapshotDiffReport, SnapshotError> {
     // Pass 1: Stream LHS completely and drop its reader/buffers before streaming RHS,
     // keeping peak memory strictly 1x instead of 2x.
-    let lhs_p1 = run_pass1(lhs_src, options)?;
-    let rhs_p1 = run_pass1(rhs_src, options)?;
+    let lhs_p1 = run_pass1(lhs_src, options, lhs_version)?;
+    let rhs_p1 = run_pass1(rhs_src, options, SnapshotVersion::V8)?;
 
-    let mut sections_matched = 1usize; // ChainSnapshotHeader matched (both validated as V8)
+    let mut sections_matched = 1usize; // Both headers validated, then normalized to v8.
     let mut diffs = Vec::new();
     let mut pass2_targets: BTreeMap<SnapshotSection, [bool; NUM_BUCKETS]> = BTreeMap::new();
     let mut pending_multi_diffs: Vec<(SnapshotSection, bool, u64, u64, bool)> = Vec::new();
@@ -448,12 +474,12 @@ pub fn compare_snapshots<'a, 'b>(
         let lhs_rows = if pass2_targets.is_empty() {
             BTreeMap::new()
         } else {
-            run_pass2_collect(lhs_src, &pass2_targets, options)?
+            run_pass2_collect(lhs_src, &pass2_targets, options, lhs_version)?
         };
         let rhs_rows = if pass2_targets.is_empty() {
             BTreeMap::new()
         } else {
-            run_pass2_collect(rhs_src, &pass2_targets, options)?
+            run_pass2_collect(rhs_src, &pass2_targets, options, SnapshotVersion::V8)?
         };
 
         for (section, trailing_mismatch, expected_rows, actual_rows, zero_only) in
@@ -575,10 +601,15 @@ struct Pass1State {
 
 fn run_pass1(
     source: SnapshotSource<'_>,
-    options: CompareOptions,
+    mut options: CompareOptions,
+    version: SnapshotVersion,
 ) -> Result<Pass1State, SnapshotError> {
-    let mut reader = SnapshotFrameReader::open(source, options.compute_raw_sha256)?;
-    let version = reader.version();
+    let mut reader =
+        SnapshotFrameReader::open_version(source, options.compute_raw_sha256, version)?;
+    let legacy = version == SnapshotVersion::V6;
+    if legacy {
+        options.allow_trailing_bytes = false;
+    }
 
     let mut accumulators: BTreeMap<SnapshotSection, SectionAccumulator> = BTreeMap::new();
     let mut singletons = SingletonPayloads::default();
@@ -593,16 +624,41 @@ fn run_pass1(
     hdr_acc.record_row(
         SnapshotSection::ChainSnapshotHeader,
         b"singleton",
-        &version.as_u32().to_le_bytes(),
+        &SnapshotVersion::CURRENT.to_le_bytes(),
     );
     accumulators.insert(SnapshotSection::ChainSnapshotHeader, hdr_acc);
     section_meta.insert(SnapshotSection::ChainSnapshotHeader, (1, 4));
 
-    let mut block_num = 0u32;
-    let mut block_id: Option<Checksum256> = None;
-
     while let Some(frame) = reader.next_section()? {
         match frame.kind {
+            None if frame.name == leap::TABLES => {
+                if !legacy || accumulators.contains_key(&SnapshotSection::TableId) {
+                    return Err(SnapshotError::MalformedSection {
+                        section: frame.name,
+                        detail: "unexpected or repeated Leap contract_tables".to_owned(),
+                    });
+                }
+                // Index directly on the hot path rather than searching a map per row.
+                let mut groups = Vec::with_capacity(leap::SECTIONS.len());
+                groups.resize_with(leap::SECTIONS.len(), SectionAccumulator::default);
+                let stats = leap::stream_tables(
+                    &mut reader.section_stream(&frame),
+                    frame.rows,
+                    |i, key, value| {
+                        groups[i].record_row(leap::SECTIONS[i], key, value);
+                    },
+                )?;
+                for ((section, acc), meta) in leap::SECTIONS.into_iter().zip(groups).zip(stats) {
+                    accumulators.insert(section, acc);
+                    section_meta.insert(section, meta);
+                }
+            }
+            Some(section) if legacy && leap::SECTIONS.contains(&section) => {
+                return Err(SnapshotError::MalformedSection {
+                    section: frame.name,
+                    detail: "split contract section in Leap v6 reference".to_owned(),
+                });
+            }
             None => {
                 if !options.allow_unknown_sections {
                     return Err(SnapshotError::MalformedSection {
@@ -655,8 +711,7 @@ fn run_pass1(
                     &payload,
                     &mut singletons,
                     &mut acc,
-                    &mut block_num,
-                    &mut block_id,
+                    version,
                     options,
                 )?;
                 if let Some((t_len, t_hash)) = trailing_opt {
@@ -704,6 +759,9 @@ fn run_pass1(
         }
     }
 
+    if legacy && !accumulators.contains_key(&SnapshotSection::TableId) {
+        return Err(SnapshotError::MissingSection(leap::TABLES));
+    }
     if options.require_all_25_sections {
         for &sec in &SnapshotSection::ALL {
             if !accumulators.contains_key(&sec) {
@@ -740,8 +798,21 @@ fn run_pass1(
         .map(|u| (u.name.clone(), u.rows, u.payload_len, *u.sha256.as_bytes()))
         .collect();
     let root_hash =
-        compute_canonical_root_hash(version.as_u32(), &commitment_pairs, &unknown_tuples);
+        compute_canonical_root_hash(SnapshotVersion::CURRENT, &commitment_pairs, &unknown_tuples);
 
+    let head = singletons.block_state.as_ref().map(|(state, _)| state);
+    let block_num = head
+        .and_then(BlockStateDataV8::block_num)
+        .unwrap_or_default();
+    let block_id = head
+        .and_then(|state| {
+            state
+                .savanna
+                .as_ref()
+                .map(|v| v.block_id)
+                .or_else(|| state.legacy.as_ref().map(|v| v.id))
+        })
+        .map(Checksum256::from_bytes);
     let summary = CanonicalSnapshotSummary {
         version,
         block_num,
@@ -767,8 +838,7 @@ fn decode_singleton_into(
     payload: &[u8],
     out: &mut SingletonPayloads,
     acc: &mut SectionAccumulator,
-    block_num: &mut u32,
-    block_id: &mut Option<Checksum256>,
+    version: SnapshotVersion,
     options: CompareOptions,
 ) -> Result<Option<(u64, [u8; 32])>, SnapshotError> {
     let mut r = BinReader::new(payload);
@@ -776,21 +846,21 @@ fn decode_singleton_into(
 
     match section {
         SnapshotSection::BlockState => {
-            let v =
-                BlockStateDataV8::decode(&mut r).map_err(|e| SnapshotError::MalformedSection {
-                    section: section.section_name().to_owned(),
-                    detail: e.to_string(),
-                })?;
+            let v = match version {
+                SnapshotVersion::V6 => {
+                    BlockHeaderStateLegacyV3::decode(&mut r).map(|legacy| BlockStateDataV8 {
+                        legacy: Some(legacy),
+                        savanna: None,
+                    })
+                }
+                SnapshotVersion::V8 => BlockStateDataV8::decode(&mut r),
+            }
+            .map_err(|e| SnapshotError::MalformedSection {
+                section: section.section_name().to_owned(),
+                detail: e.to_string(),
+            })?;
             if options.reject_transition_dual_state && v.legacy.is_some() && v.savanna.is_some() {
                 return Err(SnapshotError::TransitionDualStateUnsupported);
-            }
-            if let Some(bn) = v.block_num() {
-                *block_num = bn;
-            }
-            if let Some(sv) = &v.savanna {
-                *block_id = Some(Checksum256::from_bytes(sv.block_id));
-            } else if let Some(lg) = &v.legacy {
-                *block_id = Some(Checksum256::from_bytes(lg.id));
             }
             v.encode(&mut w);
             let trailing = capture_trailing_slice(section, payload, r.position(), options)?;
@@ -800,11 +870,14 @@ fn decode_singleton_into(
             Ok(trailing_meta)
         }
         SnapshotSection::GlobalProperty => {
-            let v =
-                GlobalPropertyRow::decode(&mut r).map_err(|e| SnapshotError::MalformedSection {
-                    section: section.section_name().to_owned(),
-                    detail: e.to_string(),
-                })?;
+            let v = match version {
+                SnapshotVersion::V6 => leap::global_property(&mut r),
+                SnapshotVersion::V8 => GlobalPropertyRow::decode(&mut r),
+            }
+            .map_err(|e| SnapshotError::MalformedSection {
+                section: section.section_name().to_owned(),
+                detail: e.to_string(),
+            })?;
             v.encode(&mut w);
             let trailing = capture_trailing_slice(section, payload, r.position(), options)?;
             let trailing_meta = trailing_digest(&trailing);
@@ -1411,6 +1484,7 @@ fn run_pass2_collect(
     source: SnapshotSource<'_>,
     targets: &BTreeMap<SnapshotSection, [bool; NUM_BUCKETS]>,
     options: CompareOptions,
+    version: SnapshotVersion,
 ) -> Result<BTreeMap<SnapshotSection, BucketRowsMap>, SnapshotError> {
     let need_table_id_map = targets.keys().any(|s| {
         matches!(
@@ -1424,7 +1498,7 @@ fn run_pass2_collect(
         )
     });
 
-    let mut reader = SnapshotFrameReader::open(source, false)?;
+    let mut reader = SnapshotFrameReader::open_version(source, false, version)?;
     let mut table_id_map: Vec<(u64, u64, u64)> = Vec::new();
     let mut out: BTreeMap<SnapshotSection, BucketRowsMap> = BTreeMap::new();
     for &sec in targets.keys() {
@@ -1436,6 +1510,23 @@ fn run_pass2_collect(
 
     while let Some(frame) = reader.next_section()? {
         let mut stream = reader.section_stream(&frame);
+        if version == SnapshotVersion::V6 && frame.name == leap::TABLES {
+            let masks = leap::SECTIONS.map(|s| targets.get(&s));
+            if masks.iter().any(Option::is_some) {
+                leap::stream_tables(&mut stream, frame.rows, |i, key, value| {
+                    if masks[i].is_some_and(|mask| mask[key_bucket(key)]) {
+                        out.entry(leap::SECTIONS[i])
+                            .or_default()
+                            .entry(key.to_vec())
+                            .or_default()
+                            .push(value.to_vec());
+                    }
+                })?;
+            } else {
+                stream.skip_remaining()?;
+            }
+            continue;
+        }
         let Some(section) = frame.kind else {
             stream.skip_remaining()?;
             continue;

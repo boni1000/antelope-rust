@@ -16,8 +16,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use antelope_snapshot::{
-    CompareOptions, RoundTripOptions, SnapshotSource, compare_snapshots, roundtrip_snapshot,
-    roundtrip_snapshot_to_writer,
+    CompareOptions, RoundTripOptions, SnapshotSource, compare_leap_reference, compare_snapshots,
+    roundtrip_snapshot, roundtrip_snapshot_to_writer,
 };
 use clap::Parser;
 use flate2::Compression;
@@ -26,10 +26,10 @@ use flate2::write::GzEncoder;
 #[derive(Debug, Parser)]
 #[command(
     name = "antelope-snapshot-diff",
-    about = "Layer 5 canonical logical comparator and byte-identical typed round-trip verifier for Spring v8 portable snapshots (.bin, .bin.gz, .bin.zst)"
+    about = "Compare Spring v8 exports against Spring v8 or native Leap v6 references, or verify a Spring v8 typed round-trip (.bin, .bin.gz, .bin.zst)"
 )]
 struct Cli {
-    /// Reference (left-hand) Spring v8 portable snapshot path (compare mode).
+    /// Reference snapshot path (Spring v8 unless --leap-reference is set).
     #[arg(
         long,
         value_name = "PATH",
@@ -46,6 +46,10 @@ struct Cli {
         conflicts_with = "roundtrip"
     )]
     rhs: Option<PathBuf>,
+
+    /// Read --lhs as native Leap v6, projecting its 19 sections to all 25 v8 sections.
+    #[arg(long, requires = "lhs", conflicts_with_all = ["roundtrip", "strict_row_order"])]
+    leap_reference: bool,
 
     /// Run a full typed decode -> re-encode byte-identical round-trip proof on a single Spring v8 snapshot.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["lhs", "rhs"])]
@@ -216,11 +220,14 @@ fn main() -> ExitCode {
     };
 
     let started = Instant::now();
-    let report = match compare_snapshots(
-        SnapshotSource::Path(lhs),
-        SnapshotSource::Path(rhs),
-        options,
-    ) {
+    let lhs = SnapshotSource::Path(lhs);
+    let rhs = SnapshotSource::Path(rhs);
+    let result = if cli.leap_reference {
+        compare_leap_reference(lhs, rhs, options)
+    } else {
+        compare_snapshots(lhs, rhs, options)
+    };
+    let report = match result {
         Ok(r) => r,
         Err(err) => {
             eprintln!("error: {err}");
