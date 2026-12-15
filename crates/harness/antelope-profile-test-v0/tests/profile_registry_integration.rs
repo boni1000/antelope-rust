@@ -1234,8 +1234,17 @@ fn test_v0_spec_enables_declared_custom_features_in_savanna_controller() {
         .load_from_v8_snapshot(SnapshotInput::Path(&snap_gz))
         .expect("load telos minimal v8 snapshot");
 
-    let ctrl = SavannaChainController::from_chain_state(spec, state)
-        .expect("construct SavannaChainController for test_v0");
+    let feature_registry = registry
+        .build_feature_registry(resolved, &spec)
+        .expect("build test_v0 feature registry");
+    let ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        spec,
+        state,
+        antelope_chain::ExecutionTier::default(),
+        None,
+        feature_registry,
+    )
+    .expect("construct SavannaChainController for test_v0");
     assert!(
         ctrl.features().has_custom_feature("test_v0_custom_feature"),
         "non-Spring module without a custom feature hook must inherit spec.extensions.custom_features"

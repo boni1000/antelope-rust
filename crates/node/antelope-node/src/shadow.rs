@@ -1754,7 +1754,7 @@ pub async fn run_shadow_with_profile(
     cfg: ShadowConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
 ) -> Result<ShadowReport> {
-    let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     run_shadow_with_profile_and_features(cfg, resolved_profile, feature_registry).await
 }
 
@@ -1787,7 +1787,7 @@ pub(crate) async fn run_shadow_tuned(
 ) -> Result<ShadowReport> {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
-    let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     run_shadow_tuned_with_profile(cfg, tuning, shutdown_rx, resolved_profile, feature_registry)
         .await
 }

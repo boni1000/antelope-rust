@@ -391,7 +391,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         log: Option<&mut BlockLog>,
         before_commit: &mut impl FnMut(Option<&mut BlockLog>, &ForkDbEntry, bool) -> Result<()>,
     ) -> Result<Self> {
-        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&spec);
+        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&spec)?;
         Self::open_with_ship_and_features(
             state,
             spec,

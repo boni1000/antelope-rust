@@ -6330,7 +6330,7 @@ impl NodeRuntime {
         storage_cfg: NodeStorageConfig,
         resolved_profile: crate::profile_registry::ResolvedProfile,
     ) -> Result<NodeRuntimeHandle> {
-        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&config.spec);
+        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&config.spec)?;
         Self::start_with_profile_features_and_storage(
             config,
             producer_cfg,
@@ -6392,7 +6392,7 @@ impl NodeRuntime {
     ) -> Result<NodeRuntimeHandle> {
         let resolved_profile = crate::profile_registry::ProfileRegistry::builtin_spring_only()
             .resolve_spec(&config.spec)?;
-        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&config.spec);
+        let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&config.spec)?;
         Self::start_with_producer_storage_profile_prober_and_timeout(
             config,
             producer_cfg,

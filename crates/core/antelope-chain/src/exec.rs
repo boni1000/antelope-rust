@@ -2209,7 +2209,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         tier: ExecutionTier,
         cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self, ChainError> {
-        let feature_registry = ProtocolFeatureRegistry::for_spec(&spec);
+        let feature_registry =
+            ProtocolFeatureRegistry::for_spec(&spec).map_err(|e| ChainError::ValidationFailed {
+                block_num: 0,
+                reason: e.to_string(),
+            })?;
         Self::from_chain_state_with_feature_registry(
             spec,
             state,

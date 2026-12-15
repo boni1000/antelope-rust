@@ -621,7 +621,7 @@ pub enum ProfileRegistryError {
         module_version: &'static str,
         /// Underlying protocol-feature registry error.
         #[source]
-        source: FeatureRegistryError,
+        source: Box<FeatureRegistryError>,
     },
 }
 
@@ -733,14 +733,14 @@ impl<'a> ProfileRegistry<'a> {
                     profile_id: desc.profile_id,
                     module_name: desc.module_name,
                     module_version: desc.module_version,
-                    source,
+                    source: Box::new(source),
                 })?;
             let base_feature_registry = Arc::new(feature_builder.build().map_err(|source| {
                 ProfileRegistryError::FeatureRegistry {
                     profile_id: desc.profile_id,
                     module_name: desc.module_name,
                     module_version: desc.module_version,
-                    source,
+                    source: Box::new(source),
                 }
             })?);
             let custom_feature_policy = module.custom_feature_policy();
@@ -864,7 +864,7 @@ impl<'a> ProfileRegistry<'a> {
                 profile_id: entry.resolved.descriptor.profile_id,
                 module_name: entry.resolved.descriptor.module_name,
                 module_version: entry.resolved.descriptor.module_version,
-                source,
+                source: Box::new(source),
             })?;
         Ok(entry.resolved)
     }
@@ -901,7 +901,7 @@ impl<'a> ProfileRegistry<'a> {
                 profile_id: entry.resolved.descriptor.profile_id,
                 module_name: entry.resolved.descriptor.module_name,
                 module_version: entry.resolved.descriptor.module_version,
-                source,
+                source: Box::new(source),
             })
     }
 

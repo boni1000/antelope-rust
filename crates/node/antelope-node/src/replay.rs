@@ -925,7 +925,7 @@ pub async fn run_replay_with_profile(
     cfg: ReplayConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
 ) -> Result<ReplayReport> {
-    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     run_replay_with_profile_and_features(cfg, resolved_profile, feature_registry).await
 }
 
@@ -957,7 +957,7 @@ pub async fn run_replay_with_prober(
 ) -> Result<ReplayReport> {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
-    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
@@ -985,7 +985,7 @@ where
 {
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
-    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec);
+    let feature_registry = antelope_chain::ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
     run_replay_inner_with_profile(
         cfg,
         prober,

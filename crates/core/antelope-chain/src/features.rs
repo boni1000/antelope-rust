@@ -542,6 +542,28 @@ pub enum FeatureRegistryError {
         /// Validation failure detail.
         reason: &'static str,
     },
+    /// A registered feature supplied a codename already owned by a core or previously registered
+    /// protocol feature under a different digest.
+    #[error(
+        "duplicate protocol feature codename '{codename}': already registered for digest '{existing_digest}', cannot reuse for digest '{new_digest}'"
+    )]
+    DuplicateCodename {
+        /// Conflicting codename.
+        codename: String,
+        /// Digest that already owns `codename`.
+        existing_digest: Checksum256,
+        /// New digest that attempted to reuse `codename`.
+        new_digest: Checksum256,
+    },
+    /// A non-Spring [`ChainSpec`] was passed to a standalone Spring-only feature-registry entry
+    /// point instead of supplying the profile's startup [`ProtocolFeatureRegistry`].
+    #[error(
+        "standalone ProtocolFeatureRegistry::for_spec only supports profile 'spring', refusing non-Spring profile '{profile_id}' (pass the profile's startup ProtocolFeatureRegistry explicitly)"
+    )]
+    NonSpringStandaloneProfile {
+        /// Non-Spring profile identifier from `ChainSpec::extensions.profile`.
+        profile_id: String,
+    },
     /// Too many non-core profile protocol features were registered.
     #[error("too many profile protocol features registered (maximum {max})")]
     TooManyProfileFeatures {
@@ -664,17 +686,6 @@ impl CustomFeaturePolicy {
         S: Into<String>,
     {
         Self::AllowOnly(allowed.into_iter().map(Into::into).collect())
-    }
-
-    /// Explicit standalone policy used when constructing a controller directly from a
-    /// [`ChainSpec`] without an external startup `ProfileRegistry`.
-    #[must_use]
-    pub fn for_standalone_spec(spec: &ChainSpec) -> Self {
-        if spec.extensions.profile.is_spring() {
-            Self::SpringInheritSpec
-        } else {
-            Self::InheritDeclared
-        }
     }
 }
 
@@ -885,6 +896,7 @@ impl RegisteredFeature {
 pub struct ProtocolFeatureRegistryBuilder {
     entries: Vec<RegisteredFeature>,
     by_digest: HashMap<Checksum256, FeatureSlot>,
+    by_codename: HashMap<String, Checksum256>,
     profile_feature_count: usize,
     enabled_custom_features: BTreeSet<String>,
 }
@@ -901,6 +913,7 @@ impl ProtocolFeatureRegistryBuilder {
     pub fn new() -> Self {
         let mut entries = Vec::with_capacity(32);
         let mut by_digest = HashMap::with_capacity(32);
+        let mut by_codename = HashMap::with_capacity(32);
 
         for feature in ProtocolFeature::known_features() {
             let digest = feature.default_digest();
@@ -939,6 +952,11 @@ impl ProtocolFeatureRegistryBuilder {
                 prev.is_none(),
                 "core protocol feature digests must be unique"
             );
+            let prev_name = by_codename.insert(feature.codename().to_owned(), digest);
+            debug_assert!(
+                prev_name.is_none(),
+                "core protocol feature codenames must be unique"
+            );
         }
 
         // Core-owned gated ML-DSA verify extension digest.
@@ -967,10 +985,16 @@ impl ProtocolFeatureRegistryBuilder {
             prev.is_none(),
             "core-owned ALCOR_MLDSA_VERIFY digest must not collide with builtins"
         );
+        let prev_name = by_codename.insert("ALCOR_MLDSA_VERIFY".to_owned(), mldsa_verify_digest);
+        debug_assert!(
+            prev_name.is_none(),
+            "core-owned ALCOR_MLDSA_VERIFY codename must not collide with builtins"
+        );
 
         Self {
             entries,
             by_digest,
+            by_codename,
             profile_feature_count: 0,
             enabled_custom_features: BTreeSet::new(),
         }
@@ -1012,6 +1036,13 @@ impl ProtocolFeatureRegistryBuilder {
             }
             return Err(FeatureRegistryError::DuplicateDigest { digest: reg.digest });
         }
+        if let Some(&existing_digest) = self.by_codename.get(&reg.codename) {
+            return Err(FeatureRegistryError::DuplicateCodename {
+                codename: reg.codename,
+                existing_digest,
+                new_digest: reg.digest,
+            });
+        }
         if self.profile_feature_count >= MAX_PROFILE_PROTOCOL_FEATURES {
             return Err(FeatureRegistryError::TooManyProfileFeatures {
                 max: MAX_PROFILE_PROTOCOL_FEATURES,
@@ -1023,6 +1054,7 @@ impl ProtocolFeatureRegistryBuilder {
         let mask = 1u64 << (bit_index % 64);
         let rule_slot = RuleFlagSlot::Profile { word, mask };
         let slot = FeatureSlot(self.entries.len());
+        self.by_codename.insert(reg.codename.clone(), reg.digest);
         self.entries.push(RegisteredFeature {
             digest: reg.digest,
             codename: reg.codename,
@@ -1198,17 +1230,24 @@ impl ProtocolFeatureRegistry {
         }))
     }
 
-    /// Builds an immutable [`ProtocolFeatureRegistry`] configured for a standalone [`ChainSpec`]
-    /// using [`CustomFeaturePolicy::for_standalone_spec`].
-    #[must_use]
-    pub fn for_spec(spec: &ChainSpec) -> Arc<Self> {
-        if spec.extensions.custom_features.is_empty() {
-            return Self::spring_shared();
+    /// Builds an immutable [`ProtocolFeatureRegistry`] configured for a standalone **Spring**
+    /// [`ChainSpec`].
+    ///
+    /// Fails closed with [`FeatureRegistryError::NonSpringStandaloneProfile`] for any non-Spring
+    /// profile — non-Spring profiles must build their [`ProtocolFeatureRegistry`] explicitly
+    /// through their profile module / startup `ProfileRegistry` (never silently falling back to
+    /// Spring).
+    pub fn for_spec(spec: &ChainSpec) -> Result<Arc<Self>, FeatureRegistryError> {
+        if !spec.extensions.profile.is_spring() {
+            return Err(FeatureRegistryError::NonSpringStandaloneProfile {
+                profile_id: spec.extensions.profile.as_str().to_owned(),
+            });
         }
-        let policy = CustomFeaturePolicy::for_standalone_spec(spec);
+        if spec.extensions.custom_features.is_empty() {
+            return Ok(Self::spring_shared());
+        }
         Self::spring_shared()
-            .with_spec_custom_features(spec, &policy)
-            .expect("standalone spec custom_features policy accepts declared entries")
+            .with_spec_custom_features(spec, &CustomFeaturePolicy::SpringInheritSpec)
     }
 
     /// Returns a new [`Arc<ProtocolFeatureRegistry>`] cloned from `self` with
@@ -1965,10 +2004,25 @@ impl FeatureSet {
         }
     }
 
-    /// Creates a feature set configured from `spec` via [`ProtocolFeatureRegistry::for_spec`].
+    /// Creates a feature set configured from a standalone **Spring** `spec` via
+    /// [`ProtocolFeatureRegistry::for_spec`], failing closed on non-Spring profiles.
+    pub fn try_from_spec(spec: &ChainSpec) -> Result<Self, FeatureRegistryError> {
+        Ok(Self::from_registry(ProtocolFeatureRegistry::for_spec(
+            spec,
+        )?))
+    }
+
+    /// Creates a feature set configured from a standalone **Spring** `spec` via
+    /// [`ProtocolFeatureRegistry::for_spec`].
+    ///
+    /// # Panics
+    /// Panics if `spec` selects a non-Spring profile (use [`Self::from_registry`] or
+    /// [`Self::try_from_spec`] for non-Spring profiles).
     #[must_use]
     pub fn from_spec(spec: &ChainSpec) -> Self {
-        Self::from_registry(ProtocolFeatureRegistry::for_spec(spec))
+        Self::try_from_spec(spec).expect(
+            "FeatureSet::from_spec only supports Spring specs; use FeatureSet::from_registry for non-Spring profiles",
+        )
     }
 
     /// Creates a post-Savanna Spring feature set backed by `registry` with all 23 builtin Spring

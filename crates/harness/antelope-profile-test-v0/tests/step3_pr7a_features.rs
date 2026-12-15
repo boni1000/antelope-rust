@@ -421,9 +421,12 @@ fn duplicate_core_digest_registration_fails_closed_at_profile_registry_startup()
                 err,
                 ProfileRegistryError::FeatureRegistry {
                     profile_id: "rogue_v0",
-                    source: FeatureRegistryError::CoreOwnedDigest { digest: d, .. },
+                    ref source,
                     ..
-                } if d == digest
+                } if matches!(
+                    source.as_ref(),
+                    FeatureRegistryError::CoreOwnedDigest { digest: d, .. } if *d == digest
+                )
             ),
             "unexpected error for core digest {digest}: {err}"
         );
@@ -467,9 +470,13 @@ fn test_v0_explicit_custom_features_ownership_and_spring_isolation() {
             err,
             ProfileRegistryError::FeatureRegistry {
                 profile_id: TEST_V0_PROFILE_ID,
-                source: FeatureRegistryError::DisallowedCustomFeature { ref feature, .. },
+                ref source,
                 ..
-            } if feature == "unowned_custom_feature"
+            } if matches!(
+                source.as_ref(),
+                FeatureRegistryError::DisallowedCustomFeature { feature, .. }
+                    if feature == "unowned_custom_feature"
+            )
         ),
         "unexpected error: {err}"
     );
@@ -669,4 +676,193 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
             .num_supported_key_types,
         3
     );
+}
+
+#[test]
+fn non_spring_test_v0_spec_refused_by_standalone_and_profile_fallback_wrappers() {
+    let profile_registry =
+        ProfileRegistry::new(&[&TEST_V0_MODULE]).expect("build test_v0 profile registry");
+    let spec = test_v0_spec(&[TEST_V0_CUSTOM_FEATURE]);
+    let resolved = profile_registry
+        .resolve_spec(&spec)
+        .expect("resolve test_v0 spec");
+
+    // 1. ProtocolFeatureRegistry::for_spec refuses test_v0 fail-closed.
+    let err = antelope_chain::ProtocolFeatureRegistry::for_spec(&spec)
+        .expect_err("for_spec must refuse non-Spring test_v0 spec");
+    assert!(
+        matches!(
+            err,
+            FeatureRegistryError::NonSpringStandaloneProfile { ref profile_id }
+                if profile_id == "test_v0"
+        ),
+        "unexpected for_spec error: {err:?}"
+    );
+
+    // 2. SavannaChainController::from_chain_state refuses test_v0 fail-closed.
+    let empty_state = ChainState::new_in_memory(ReversibleLimits::default());
+    let err_savanna = match SavannaChainController::from_chain_state(spec.clone(), empty_state) {
+        Ok(_) => panic!("SavannaChainController::from_chain_state must refuse test_v0"),
+        Err(err) => err,
+    };
+    assert!(
+        err_savanna.to_string().contains("test_v0"),
+        "expected test_v0 refusal from SavannaChainController::from_chain_state: {err_savanna}"
+    );
+
+    // 3. LegacyReplayState::from_genesis refuses test_v0 fail-closed.
+    let err_legacy = match antelope_chain::legacy_dpos::LegacyReplayState::from_genesis(
+        spec.clone(),
+        BlockSlot::new(10),
+        PrivateKey::from_k1_bytes([0x31u8; 32])
+            .unwrap()
+            .public_key(),
+    ) {
+        Ok(_) => panic!("LegacyReplayState::from_genesis must refuse test_v0"),
+        Err(err) => err,
+    };
+    assert!(
+        err_legacy.to_string().contains("test_v0"),
+        "expected test_v0 refusal from LegacyReplayState::from_genesis: {err_legacy}"
+    );
+
+    // 4. Node-level profile-taking wrappers without an explicit feature registry refuse test_v0
+    // fail-closed instead of silently falling back to Spring.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let node_cfg = antelope_node::node_runtime::NodeRuntimeConfig {
+            chain_id: spec.network.chain_id,
+            spec: spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some("nonexistent.bin".to_owned()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: antelope_node::replay::ReplayBackendKind::Mem,
+            data_dir: std::path::PathBuf::from("nonexistent-data-dir"),
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: None,
+            ship_dir: None,
+            monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
+            finality_data_history: true,
+            ship_retain_blocks: 0,
+            snapshot_dir: None,
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: std::time::Duration::from_secs(5),
+            max_frame_bytes: antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+            p2p_keepalive_interval: std::time::Duration::from_secs(30),
+            p2p_inbound_admission: Default::default(),
+            vote_threads: 0,
+        };
+        let err_node =
+            match antelope_node::node_runtime::NodeRuntime::start_with_profile_and_storage(
+                node_cfg,
+                antelope_node::producer::ProducerNodeConfig::default(),
+                antelope_node::node_runtime::NodeStorageConfig::default(),
+                resolved,
+            )
+            .await
+            {
+                Ok(_) => panic!("NodeRuntime::start_with_profile_and_storage must refuse test_v0"),
+                Err(err) => err,
+            };
+        assert!(
+            err_node.to_string().contains("test_v0"),
+            "expected test_v0 refusal from NodeRuntime::start_with_profile_and_storage: {err_node}"
+        );
+
+        let replay_cfg = antelope_node::replay::ReplayConfig {
+            spec: spec.clone(),
+            chain_id: spec.network.chain_id,
+            allow_chain_id_override: false,
+            snapshot: "nonexistent.bin".to_owned(),
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: antelope_node::replay::ReplayBackendKind::Mem,
+            redb_path: None,
+            mdbx_path: None,
+            temp_dir: None,
+            snapshot_sort_memory_mb: None,
+            engine: ExecutionTier::Wasmi,
+            source: None,
+            max_blocks: Some(0),
+            end_block: None,
+            export_snapshot: None,
+            compare_snapshot: None,
+            strict_code_meta: false,
+            deltas_out: None,
+            tx_access_log: None,
+            verify_ship_deltas: None,
+            json_report: None,
+            timeout: std::time::Duration::from_secs(5),
+            max_frame_bytes: 16 * 1024 * 1024,
+            sync_batch_size: 100,
+            max_rpc_response_bytes: None,
+            contracts_console: false,
+            disk_guard: antelope_node::disk_guard::DiskGuardConfig::default(),
+        };
+        let err_replay = antelope_node::replay::run_replay_with_profile(replay_cfg, resolved)
+            .await
+            .expect_err("replay::run_replay_with_profile must refuse test_v0");
+        assert!(
+            err_replay.to_string().contains("test_v0"),
+            "expected test_v0 refusal from replay::run_replay_with_profile: {err_replay}"
+        );
+
+        let shadow_cfg = antelope_node::shadow::ShadowConfig {
+            spec: spec.clone(),
+            chain_id: spec.network.chain_id,
+            allow_chain_id_override: false,
+            snapshot: "nonexistent.bin".to_owned(),
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: antelope_node::replay::ReplayBackendKind::Mem,
+            redb_path: None,
+            mdbx_path: None,
+            temp_dir: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_peer: "127.0.0.1:9876".to_owned(),
+            reference_rpc: "http://127.0.0.1:8888".to_owned(),
+            max_blocks: Some(0),
+            end_block: None,
+            check_every_n_blocks: 10,
+            check_accounts: Vec::new(),
+            check_currency_code: "eosio.token".to_owned(),
+            check_currency_symbol: None,
+            check_tables: Vec::new(),
+            require_tip_state_match: true,
+            export_snapshot: None,
+            json_report: None,
+            timeout: std::time::Duration::from_secs(5),
+            max_frame_bytes: 16 * 1024 * 1024,
+            sync_batch_size: 100,
+            max_rpc_response_bytes: None,
+            contracts_console: false,
+        };
+        let err_shadow = antelope_node::shadow::run_shadow_with_profile(shadow_cfg, resolved)
+            .await
+            .expect_err("shadow::run_shadow_with_profile must refuse test_v0");
+        assert!(
+            err_shadow.to_string().contains("test_v0"),
+            "expected test_v0 refusal from shadow::run_shadow_with_profile: {err_shadow}"
+        );
+    });
 }

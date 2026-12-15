@@ -1805,3 +1805,123 @@ fn seed_legacy_genesis_db(
     state.set_committed_lib_block_num(1);
     state
 }
+
+#[test]
+fn codename_uniqueness_and_non_spring_standalone_refusal() {
+    // 1. Codename uniqueness: module cannot reuse ANY core codename or another module's codename
+    // under a different digest.
+    let d1 = synthetic_digest(b"PR7A_CODENAME_DUP_CORE_1");
+    let mut b_core = ProtocolFeatureRegistry::builder();
+    let err_core = b_core
+        .register(ProtocolFeatureRegistration::new(d1, "PREACTIVATE_FEATURE"))
+        .expect_err("core codename collision must fail closed");
+    assert!(
+        matches!(
+            err_core,
+            FeatureRegistryError::DuplicateCodename {
+                ref codename,
+                existing_digest,
+                new_digest,
+            } if codename == "PREACTIVATE_FEATURE"
+                && existing_digest == ProtocolFeature::PreactivateFeature.default_digest()
+                && new_digest == d1
+        ),
+        "unexpected error for core codename collision: {err_core:?}"
+    );
+
+    let d_mldsa_dup = synthetic_digest(b"PR7A_CODENAME_DUP_CORE_MLDSA");
+    let err_mldsa = b_core
+        .register(ProtocolFeatureRegistration::new(
+            d_mldsa_dup,
+            "ALCOR_MLDSA_VERIFY",
+        ))
+        .expect_err("core gated codename collision must fail closed");
+    assert!(matches!(
+        err_mldsa,
+        FeatureRegistryError::DuplicateCodename { .. }
+    ));
+
+    let d_mod_a = synthetic_digest(b"PR7A_CODENAME_MOD_A");
+    let d_mod_b = synthetic_digest(b"PR7A_CODENAME_MOD_B");
+    let mut b_mod = ProtocolFeatureRegistry::builder();
+    b_mod
+        .register(ProtocolFeatureRegistration::new(
+            d_mod_a,
+            "TEST_V0_UNIQUE_CODENAME",
+        ))
+        .expect("first module codename registration succeeds");
+    let err_mod = b_mod
+        .register(ProtocolFeatureRegistration::new(
+            d_mod_b,
+            "TEST_V0_UNIQUE_CODENAME",
+        ))
+        .expect_err("duplicate module codename must fail closed");
+    assert!(
+        matches!(
+            err_mod,
+            FeatureRegistryError::DuplicateCodename {
+                ref codename,
+                existing_digest,
+                new_digest,
+            } if codename == "TEST_V0_UNIQUE_CODENAME"
+                && existing_digest == d_mod_a
+                && new_digest == d_mod_b
+        ),
+        "unexpected error for duplicate module codename: {err_mod:?}"
+    );
+
+    // 2. Standalone Spring-only entry points refuse non-Spring profiles fail-closed (zero silent
+    // fallback to Spring).
+    let mut non_spring_spec = spring_test_spec();
+    non_spring_spec.extensions.profile = "test_v0".parse().expect("valid test_v0 profile id");
+
+    let err_for_spec = ProtocolFeatureRegistry::for_spec(&non_spring_spec)
+        .expect_err("for_spec must refuse non-Spring profile");
+    assert!(
+        matches!(
+            err_for_spec,
+            FeatureRegistryError::NonSpringStandaloneProfile { ref profile_id }
+                if profile_id == "test_v0"
+        ),
+        "unexpected error from for_spec: {err_for_spec:?}"
+    );
+
+    let err_fs = FeatureSet::try_from_spec(&non_spring_spec)
+        .expect_err("FeatureSet::try_from_spec must refuse non-Spring profile");
+    assert!(matches!(
+        err_fs,
+        FeatureRegistryError::NonSpringStandaloneProfile { .. }
+    ));
+
+    let state = ChainState::new_in_memory(ReversibleLimits::default());
+    let err_savanna = match SavannaChainController::from_chain_state(non_spring_spec.clone(), state)
+    {
+        Ok(_) => panic!("SavannaChainController::from_chain_state must refuse non-Spring profile"),
+        Err(err) => err,
+    };
+    assert!(
+        err_savanna.to_string().contains("test_v0"),
+        "expected profile id in Savanna refusal: {err_savanna}"
+    );
+
+    let key = test_key().public_key();
+    let err_leg_gen =
+        match LegacyReplayState::from_genesis(non_spring_spec.clone(), BlockSlot::new(10), key) {
+            Ok(_) => panic!("LegacyReplayState::from_genesis must refuse non-Spring profile"),
+            Err(err) => err,
+        };
+    assert!(
+        err_leg_gen.to_string().contains("test_v0"),
+        "expected profile id in LegacyReplayState::from_genesis refusal: {err_leg_gen}"
+    );
+
+    let mut empty_state = ChainState::new_in_memory(ReversibleLimits::default());
+    let err_leg_cs = match LegacyReplayState::from_chain_state(non_spring_spec, &mut empty_state) {
+        Ok(_) => panic!("LegacyReplayState::from_chain_state must refuse non-Spring profile"),
+        Err(err) => err,
+    };
+    assert!(
+        err_leg_cs.to_string().contains("test_v0"),
+        "expected profile id in LegacyReplayState::from_chain_state refusal: {err_leg_cs}"
+    );
+}
