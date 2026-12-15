@@ -1,10 +1,15 @@
-# Step 3 Baseline Gates: Byte-Identical Spring Fixture Digests & Hot-Path Noise Bands (PR 0)
+# Step 3 Baseline Gates: Byte-Identical Spring Fixture Digests & Hot-Path Regression Gates (PR 0)
 
 This report records the pinned pre-refactor Spring regression gates and release-mode hot-path performance baselines captured on unmodified `main` (`5ceedf05f3352ced617e1056741343989ef17089`) before any Step 3 profile-module extraction or dispatch changes land.
 
 Every subsequent Step 3 PR MUST:
 1. Keep every pinned SHA-256 digest in both gate suites **100% byte-identical** (zero drift across state, receipts, `action_mroot`, SHiP streams, and deterministic Spring v8 snapshot export).
-2. Stay within the measured `noise_band_pct = max(2.0 * iqr_pct, 3.0)` on all six hot paths when measured on the same machine with `--compare`.
+2. **Never edit any pinned `*_SHA256` constant** in `crates/core/antelope-chain/tests/spring_refactor_gate.rs` or `crates/node/antelope-node/tests/spring_refactor_ship_gate.rs`. If a pinned digest ever has to move, that change MUST land in its own dedicated PR stating the exact reason.
+3. Pass the interleaved trial-by-trial A/B hot-path gate on the same host (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY>`) within the fixed median regression limits (**`3.0%`** for `host_call_*`, `extension_intrinsic_dispatch`, and `per_tx_apply`; **`5.0%`** for `extension_intrinsic_call`, `state_point_lookup`, `ship_delta_build`, and `snapshot_export`).
+
+### PR 1a Persisted Identity Placement Rule
+
+PR 1a's persisted chain/profile identity record MUST live **strictly outside every `StorageSlot`** — stored in a dedicated backend metadata DBI, table, or field that is explicitly excluded from `StorageSlot::ALL` (`NUM_STORAGE_SLOTS`), Spring v8 snapshot export (`export_to_v8_snapshot_*`), and SHiP delta streams (`SHIP_TABLE_ORDER`). Settling this boundary up front ensures PR 1a never disturbs `*_STATE_SHA256`, `*_V8_EXPORT_SHA256`, or `*_SHIP_*_SHA256`.
 
 ---
 
@@ -12,7 +17,7 @@ Every subsequent Step 3 PR MUST:
 
 ### 1.1 Chain-Layer Gate Suite (`crates/core/antelope-chain/tests/spring_refactor_gate.rs`)
 
-All four test groups run completely offline in-memory (`MemBackend` + `export_to_v8_snapshot_writer`) in **`~3.3 s`** (debug build) and hash:
+All four test groups run completely offline in-memory (`MemBackend` + `export_to_v8_snapshot_writer`) in **`~3.1 s`** (debug build) and hash:
 - **Canonical final state** across every entry in all `NUM_STORAGE_SLOTS` (`StorageSlot::ALL`),
 - **Canonical transaction & action receipts** (excluding non-consensus wall-clock `elapsed_us`),
 - **Per-block `action_mroot`s**, and
@@ -28,7 +33,7 @@ All four test groups run completely offline in-memory (`MemBackend` + `export_to
 
 ### 1.2 Node-Layer SHiP Gate Suite (`crates/node/antelope-node/tests/spring_refactor_ship_gate.rs`)
 
-Runs offline in **`~1.9 s`** (debug build) and pins exact binary wire SHA-256 digests of Spring SHiP deltas (`pack_deltas`), traces (`pack_block_ship_traces`, non-debug deterministic mode), Savanna `finality_data_t`, full-state SHiP snapshot deltas, and v8 snapshot export parity at the node layer.
+Runs offline in **`~1.7 s`** (debug build) and pins exact binary wire SHA-256 digests of Spring SHiP deltas (`pack_deltas`), traces (`pack_block_ship_traces`, non-debug deterministic mode), Savanna `finality_data_t`, full-state SHiP snapshot deltas, and v8 snapshot export parity at the node layer.
 
 | Gate Test | Named Fixtures & Chain Specs | Covered Node / SHiP Features | Pinned SHA-256 Digests (`main` `5ceedf05f335`) |
 | :--- | :--- | :--- | :--- |
@@ -37,24 +42,53 @@ Runs offline in **`~1.9 s`** (debug build) and pins exact binary wire SHA-256 di
 
 ---
 
-## 2. Step 3 Hot-Path Release Benchmark Baseline & Noise Bands
+## 2. Step 3 Hot-Path Release Benchmark Methodology & Baselines
 
-Measured with `crates/node/antelope-node/examples/bench_step3_hotpaths.rs` (`--release`, `--warmup 5 --trials 15`, `windows` `x86_64`, fixed deterministic workload seeds, zero randomness) on unmodified `main` (`5ceedf05f3352ced617e1056741343989ef17089`).
+### 2.1 Methodology & Fixed Regression Gates
 
-### 2.1 Measured Baseline Table (`warmup = 5`, `trials = 15`)
+Benchmarks live in `crates/node/antelope-node/examples/bench_step3_hotpaths.rs` and use fixed deterministic seeds (zero randomness).
 
-`iqr_pct = ((p75 - p25) / median) * 100`, `cv_pct = (stddev / mean) * 100`, `noise_band_pct = max(2.0 * iqr_pct, 3.0)`.
+- **Primary gate (Interleaved Trial-by-Trial A/B):** Run `--interleave-base <BASE_BINARY>` on the same host with **`--warmup 5 --trials 30`** (minimum `>= 30` measured trials recommended for merge sign-off). The harness spawns persistent `--ab-worker` child processes for both `<BASE_BINARY>` and the PR binary, initializes each benchmark fixture once via `PREP`, and alternates round execution order (`base -> pr` on even rounds, `pr -> base` on odd rounds) with a short untimed pre-touch wake loop right before `Instant::now()` so pipe wakeups do not skew cold-cache/P-state latency.
+- **Quick check (`--compare <BASELINE_JSON>`):** Retained for fast single-binary checks against a JSON baseline recorded on the same host.
+- **Fixed strict median regression limits (`max_regression_pct`):**
+  - **`3.0%` on median:** `host_call_current_time`, `host_call_db_find_i64`, `host_call_db_get_i64`, `host_call_sha256_64b`, `extension_intrinsic_dispatch`, and `per_tx_apply`.
+  - **`5.0%` on median:** `extension_intrinsic_call`, `state_point_lookup`, `ship_delta_build`, and `snapshot_export`.
+  - `iqr_pct = ((p75 - p25) / median) * 100` and `cv_pct = (stddev / mean) * 100` are reported alongside paired per-round medians as dispersion diagnostics; pass/fail enforces the fixed `3.0%` / `5.0%` limits above.
+- **Why `extension_intrinsic_dispatch` passes `sig_len = 63`:** Inspecting `antelope-crypto::verify_ed25519` shows `EdVerifyingKey::from_bytes(&pk)` performs Edwards point decompression *before* `verify_strict` checks canonical `S`. Passing a 63-byte signature exercises the full `HostRuntime::dispatch("ed25519_verify", ...)` -> `lookup_crypto_extension` -> `dispatch_crypto_extension` (deadline, activation gate, context-free/privileged checks) -> `try_dispatch_modern_crypto` (3x `GuardPageSemantics::validate_span` + `check_no_aliasing`) path and returns `-1` strictly before any elliptic-curve math (`~21 ns/op`), keeping dispatch overhead sharply separated from the full `~27.5 us` RFC 8032 verification in `extension_intrinsic_call`.
 
-| Hot Path | Workload Scope | `ops / trial` | Median (ns/op) | Min (ns/op) | p95 (ns/op) | Max (ns/op) | IQR (%) | CV (%) | Noise Band (%) | Self-Compare Delta (%) |
+### 2.2 Measured Standalone 30-Trial Release Baseline (`windows` `x86_64`, `--release`, `warmup = 5`, `trials = 30`)
+
+Captured on unmodified `main` (`5ceedf05f3352ced617e1056741343989ef17089`) with quick `--compare` self-check verified on the same host (`10/10 PASS`):
+
+| Hot Path | Workload Scope | `ops / trial` | Median (ns/op) | Min (ns/op) | p95 (ns/op) | Max (ns/op) | IQR (%) | CV (%) | Fixed Gate (%) | Quick `--compare` Delta (%) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `host_call_by_id` | `HostRuntime::dispatch_id` (`CurrentTime` + `DbFindI64` + `DbGetI64` + `Sha256(64B)`) | 1,000,000 | **35.06** | 33.20 | 38.52 | 38.55 | 6.53 | 5.20 | **13.06** | +2.70 (`PASS`) |
-| `extension_intrinsic_call` | `HostRuntime::dispatch("ed25519_verify", ...)` via `lookup_crypto_extension` (RFC 8032 vector) | 1,500 | **28,429.20** | 27,525.27 | 30,217.29 | 30,475.87 | 3.74 | 3.32 | **7.48** | +0.41 (`PASS`) |
-| `per_tx_apply` | Full `SavannaChainController::apply_block_detailed` (K1 recovery + Wasmi KV upsert + receipt/mroot, 25 blocks x 20 txs) | 500 | **52,091.40** | 47,591.40 | 58,615.16 | 61,809.40 | 6.82 | 6.87 | **13.65** | +8.33 (`PASS`) |
-| `state_point_lookup` | `ChainState::kv_get` -> `FinalizedBackend::get` over 4,096 populated KV rows | 400,000 | **126.41** | 118.97 | 132.58 | 134.08 | 5.34 | 3.64 | **10.67** | +0.49 (`PASS`) |
-| `ship_delta_build` | `build_ship_block_deltas_ordered` + `to_ship_bytes` across all 19 `SHIP_TABLE_ORDER` tables | 1,500 | **25,783.40** | 24,297.60 | 28,609.27 | 29,237.27 | 5.25 | 5.36 | **10.50** | +6.02 (`PASS`) |
-| `snapshot_export` | `ChainState::export_to_v8_snapshot_writer` across populated multi-table state (25 sections) | 25 | **1,839,060.00** | 1,607,812.00 | 2,142,900.80 | 2,377,160.00 | 10.90 | 10.18 | **21.79** | -1.21 (`PASS`) |
+| `host_call_current_time` | `HostRuntime::dispatch_id(IntrinsicId::CurrentTime)` | 15,000,000 | **2.61** | 2.49 | 2.86 | 3.18 | 4.80 | 5.11 | **3.00** | +2.01 (`PASS`) |
+| `host_call_db_find_i64` | `HostRuntime::dispatch_id(IntrinsicId::DbFindI64)` (64-row table) | 2,000,000 | **22.13** | 21.49 | 23.06 | 23.29 | 1.20 | 1.81 | **3.00** | -0.38 (`PASS`) |
+| `host_call_db_get_i64` | `HostRuntime::dispatch_id(IntrinsicId::DbGetI64)` (32B read) | 1,500,000 | **32.62** | 30.52 | 35.35 | 43.16 | 5.73 | 7.00 | **3.00** | -1.04 (`PASS`) |
+| `host_call_sha256_64b` | `HostRuntime::dispatch_id(IntrinsicId::Sha256)` (64B digest) | 800,000 | **63.15** | 58.48 | 74.36 | 76.19 | 8.47 | 6.88 | **3.00** | -3.08 (`FASTER`) |
+| `extension_intrinsic_dispatch` | `HostRuntime::dispatch("ed25519_verify")` early return (`sig_len = 63`) | 2,000,000 | **20.83** | 19.55 | 23.43 | 24.47 | 6.57 | 5.64 | **3.00** | +2.98 (`PASS`) |
+| `extension_intrinsic_call` | `HostRuntime::dispatch("ed25519_verify")` full RFC 8032 TEST 2 verify | 1,500 | **27,221.13** | 26,487.00 | 28,247.71 | 28,386.00 | 2.66 | 1.90 | **5.00** | +1.26 (`PASS`) |
+| `per_tx_apply` | Full `SavannaChainController::apply_block_detailed` (40 blocks x 20 txs) | 800 | **51,008.19** | 48,746.12 | 55,254.86 | 58,356.62 | 4.90 | 4.13 | **3.00** | +2.29 (`PASS`) |
+| `state_point_lookup` | `ChainState::kv_get` -> `FinalizedBackend::get` (4,096 KV rows) | 400,000 | **119.50** | 112.63 | 128.71 | 141.40 | 5.34 | 4.92 | **5.00** | -0.95 (`PASS`) |
+| `ship_delta_build` | `build_ship_block_deltas_ordered` + `to_ship_bytes` (all 19 SHiP tables) | 1,600 | **23,310.69** | 22,453.12 | 25,151.50 | 26,095.50 | 3.64 | 3.47 | **5.00** | +2.38 (`PASS`) |
+| `snapshot_export` | `ChainState::export_to_v8_snapshot_writer` (25 sections) | 25 | **1,734,580.00** | 1,668,072.00 | 1,820,344.20 | 1,865,752.00 | 4.40 | 3.17 | **5.00** | -9.38 (`FASTER`) |
 
-> **Important methodological note:** Always compare before/after Step 3 PRs against a `--json-out` baseline captured on the **same host** under comparable background load using `--compare <BASELINE_JSON>`. Absolute nanoseconds vary across CPU models and operating systems; the noise band formula `max(2.0 * iqr_pct, 3.0)` adapts automatically to the host's observed trial dispersion.
+### 2.3 Interleaved A/B Self-vs-Self Verification (`--warmup 5 --trials 30 --interleave-base <SELF>`)
+
+Proves the persistent `--ab-worker` interleaved A/B runner stays cleanly inside every strict `3.0%` / `5.0%` median threshold (`10/10 PASS`):
+
+| Hot Path | Base Median (ns/op) | PR Median (ns/op) | Median Delta (%) | Paired Median Delta (%) | Base IQR (%) | PR IQR (%) | Fixed Gate (%) | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `host_call_current_time` | 2.62 | 2.67 | +1.59 | +0.62 | 4.37 | 8.54 | **3.00** | `PASS` |
+| `host_call_db_find_i64` | 21.98 | 21.99 | +0.01 | -0.25 | 1.41 | 2.32 | **3.00** | `PASS` |
+| `host_call_db_get_i64` | 32.47 | 32.63 | +0.50 | +0.75 | 6.47 | 5.26 | **3.00** | `PASS` |
+| `host_call_sha256_64b` | 61.99 | 63.66 | +2.70 | +2.44 | 5.51 | 4.36 | **3.00** | `PASS` |
+| `extension_intrinsic_dispatch` | 21.96 | 21.83 | -0.61 | -1.49 | 12.59 | 13.53 | **3.00** | `PASS` |
+| `extension_intrinsic_call` | 27,523.80 | 27,638.00 | +0.41 | -0.19 | 3.11 | 2.33 | **5.00** | `PASS` |
+| `per_tx_apply` | 56,303.69 | 56,471.81 | +0.30 | +0.78 | 8.62 | 14.12 | **3.00** | `PASS` |
+| `state_point_lookup` | 122.67 | 127.34 | +3.81 | +2.75 | 13.87 | 13.44 | **5.00** | `PASS` |
+| `ship_delta_build` | 25,452.94 | 25,583.16 | +0.51 | -0.94 | 12.67 | 13.69 | **5.00** | `PASS` |
+| `snapshot_export` | 1,628,504.00 | 1,594,646.00 | -2.08 | -3.09 | 7.18 | 6.68 | **5.00** | `PASS` |
 
 ---
 
@@ -70,14 +104,26 @@ cargo test --locked -p antelope-chain --test spring_refactor_gate
 cargo test --locked -p antelope-node --test spring_refactor_ship_gate
 ```
 
-### 3.2 Record & Compare Hot-Path Release Benchmarks
+### 3.2 Primary Gate: Interleaved Trial-by-Trial A/B Comparison
+
+```bash
+# 1. Build the unmodified base commit (`main`) benchmark binary and copy it aside
+cargo build --release --locked -p antelope-node --example bench_step3_hotpaths
+cp target/release/examples/bench_step3_hotpaths ./bench_step3_base
+
+# 2. Check out the Step 3 PR branch and run interleaved A/B (`--warmup 5 --trials 30`)
+cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
+  --warmup 5 --trials 30 --interleave-base ./bench_step3_base
+```
+
+### 3.3 Quick Check: Standalone JSON Baseline & `--compare`
 
 ```bash
 # 1. Capture baseline JSON on base commit (`main`)
-cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-  --warmup 5 --trials 15 --json-out step3-baseline.json
+cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
+  --warmup 5 --trials 30 --json-out step3-baseline.json
 
-# 2. Verify PR branch stays within baseline noise_band_pct (exits non-zero on regression)
-cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-  --warmup 5 --trials 15 --compare step3-baseline.json
+# 2. Quick compare on the same host against fixed 3% / 5% gates
+cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
+  --warmup 5 --trials 30 --compare step3-baseline.json
 ```

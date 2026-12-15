@@ -1,28 +1,43 @@
-//! Step 3 PR 0 — Hot-Path Benchmark Harness & Noise-Band Baseline Recorder.
+//! Step 3 PR 0 — Hot-Path Benchmark Harness, Interleaved A/B Runner & Strict Regression Gates.
 //!
-//! Benchmarks the exact six hot paths targeted by the Step 3 profile-module refactor
-//! using fixed deterministic workload seeds (zero randomness across runs):
+//! Benchmarks the exact Step 3 profile-module hot paths using fixed deterministic workload seeds
+//! (zero randomness across runs):
 //!
-//! 1. `host_call_by_id`          — built-in `IntrinsicId` dispatch (`HostRuntime::dispatch_id`)
-//! 2. `extension_intrinsic_call` — extension dispatch via `lookup_crypto_extension` (`HostRuntime::dispatch("ed25519_verify", ...)`)
-//! 3. `per_tx_apply`             — full Spring transaction apply & receipt construction (`SavannaChainController::apply_block_detailed`)
-//! 4. `state_point_lookup`       — `ChainState::kv_get` / `FinalizedBackend::get` point lookups on populated state
-//! 5. `ship_delta_build`         — SHiP 19-table delta encoding across `SHIP_TABLE_ORDER` + wire packing
-//! 6. `snapshot_export`          — deterministic 25-section Spring v8 snapshot export (`export_to_v8_snapshot_writer`)
+//! - Per-function built-in `IntrinsicId` dispatch (`dispatch.rs:164`, **3% median gate**):
+//!   1. `host_call_current_time` — `IntrinsicId::CurrentTime`
+//!   2. `host_call_db_find_i64`  — `IntrinsicId::DbFindI64` (64-row table)
+//!   3. `host_call_db_get_i64`   — `IntrinsicId::DbGetI64` (32-byte row read into linear memory)
+//!   4. `host_call_sha256_64b`   — `IntrinsicId::Sha256` (64-byte linear-memory digest)
+//! - Extension intrinsic dispatch (`dispatch.rs:79` -> `lookup_crypto_extension`):
+//!   - `extension_intrinsic_dispatch` — `HostRuntime::dispatch("ed25519_verify", ...)` with
+//!     `sig_len = 63` (returns `-1` inside `try_dispatch_modern_crypto` before curve math,
+//!     isolating extension lookup + precondition/span checks; **3% median gate**)
+//!   - `extension_intrinsic_call` — `HostRuntime::dispatch("ed25519_verify", ...)` full valid
+//!     RFC 8032 TEST 2 signature verification (**5% median gate**)
+//! - Core consensus / state / SHiP / snapshot hot paths:
+//!   7. `per_tx_apply`       — full `SavannaChainController::apply_block_detailed` (**3% median gate**)
+//!   8. `state_point_lookup` — `ChainState::kv_get` -> `FinalizedBackend::get` (**5% median gate**)
+//!   9. `ship_delta_build`   — 19-table `SHIP_TABLE_ORDER` delta build + wire pack (**5% median gate**)
+//!  10. `snapshot_export`    — 25-section Spring v8 snapshot export (**5% median gate**)
 //!
 //! Usage:
 //! ```text
+//! # Primary gate: interleaved trial-by-trial A/B on the same host (default --warmup 5 --trials 30)
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-//!     --warmup 5 --trials 15 --json-out baseline.json
+//!     --warmup 5 --trials 30 --interleave-base /path/to/base_bench_step3_hotpaths
 //!
+//! # Quick check: capture JSON baseline and compare on the same host
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-//!     --warmup 5 --trials 15 --compare baseline.json
+//!     --warmup 5 --trials 30 --json-out baseline.json
+//! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
+//!     --warmup 5 --trials 30 --compare baseline.json
 //! ```
 
 use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use antelope_chain::{
@@ -54,9 +69,87 @@ use antelope_state::{
     },
 };
 use antelope_wasm_frontend::{FEAT_ALL, whitelisted_intrinsics_for_mask};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
+
+// =============================================================================
+// Benchmark Registry & Strict Regression Thresholds
+// =============================================================================
+
+const GATE_STRICT_PCT: f64 = 3.0;
+const GATE_STANDARD_PCT: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy)]
+struct BenchMeta {
+    name: &'static str,
+    description: &'static str,
+    ops_per_trial: u64,
+    max_regression_pct: f64,
+}
+
+const BENCH_CATALOG: &[BenchMeta] = &[
+    BenchMeta {
+        name: "host_call_current_time",
+        description: "Built-in IntrinsicId::CurrentTime host dispatch (dispatch_id)",
+        ops_per_trial: 15_000_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "host_call_db_find_i64",
+        description: "Built-in IntrinsicId::DbFindI64 host dispatch over 64-row table",
+        ops_per_trial: 2_000_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "host_call_db_get_i64",
+        description: "Built-in IntrinsicId::DbGetI64 host dispatch reading 32B row into memory",
+        ops_per_trial: 1_500_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "host_call_sha256_64b",
+        description: "Built-in IntrinsicId::Sha256 host dispatch over 64B linear-memory slice",
+        ops_per_trial: 800_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "extension_intrinsic_dispatch",
+        description: "HostRuntime::dispatch(\"ed25519_verify\") early return before curve math (sig_len=63)",
+        ops_per_trial: 2_000_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "extension_intrinsic_call",
+        description: "HostRuntime::dispatch(\"ed25519_verify\") full RFC 8032 TEST 2 verification",
+        ops_per_trial: 1_500,
+        max_regression_pct: GATE_STANDARD_PCT,
+    },
+    BenchMeta {
+        name: "per_tx_apply",
+        description: "Full Spring tx apply + K1 recovery + Wasmi KV upsert + receipt/mroot (800 txs/trial)",
+        ops_per_trial: 800,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "state_point_lookup",
+        description: "ChainState::kv_get -> FinalizedBackend::get across 4,096 populated KV rows",
+        ops_per_trial: 400_000,
+        max_regression_pct: GATE_STANDARD_PCT,
+    },
+    BenchMeta {
+        name: "ship_delta_build",
+        description: "build_ship_block_deltas_ordered + to_ship_bytes across all 19 SHIP_TABLE_ORDER tables",
+        ops_per_trial: 1_600,
+        max_regression_pct: GATE_STANDARD_PCT,
+    },
+    BenchMeta {
+        name: "snapshot_export",
+        description: "ChainState::export_to_v8_snapshot_writer across populated multi-table state (25 sections)",
+        ops_per_trial: 25,
+        max_regression_pct: GATE_STANDARD_PCT,
+    },
+];
 
 // =============================================================================
 // CLI & Serializable Report Schema
@@ -65,21 +158,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Parser)]
 #[command(
     name = "bench_step3_hotpaths",
-    about = "Step 3 PR 0 deterministic hot-path benchmark harness with noise-band comparison"
+    about = "Step 3 PR 0 deterministic hot-path benchmark harness (standalone + interleaved A/B)"
 )]
 struct Cli {
     /// Number of untimed warmup trials executed before measurement.
     #[arg(long, default_value_t = 5)]
     warmup: usize,
-    /// Number of independent measured trials per benchmark.
-    #[arg(long, default_value_t = 15)]
+    /// Number of independent measured trials per benchmark (must be >= 1; default 30).
+    #[arg(long, default_value_t = 30)]
     trials: usize,
     /// Optional path to write the JSON benchmark report.
     #[arg(long)]
     json_out: Option<PathBuf>,
-    /// Optional baseline JSON report to compare against (exits non-zero on regression > noise_band_pct).
+    /// Quick check: compare standalone run against a previously saved JSON baseline using fixed 3%/5% gates.
     #[arg(long)]
     compare: Option<PathBuf>,
+    /// Primary gate: interleaved trial-by-trial A/B comparison against a base binary on the same host.
+    #[arg(long)]
+    interleave_base: Option<PathBuf>,
+    /// Internal persistent worker mode used by `--interleave-base`.
+    #[arg(long, hide = true)]
+    ab_worker: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +197,7 @@ struct BenchStats {
     name: String,
     description: String,
     ops_per_trial: u64,
+    max_regression_pct: f64,
     median_ns_per_op: f64,
     min_ns_per_op: f64,
     p25_ns_per_op: f64,
@@ -108,7 +208,6 @@ struct BenchStats {
     stddev_ns_per_op: f64,
     iqr_pct: f64,
     cv_pct: f64,
-    noise_band_pct: f64,
 }
 
 fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
@@ -123,12 +222,7 @@ fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-fn compute_stats(
-    name: &str,
-    description: &str,
-    ops_per_trial: u64,
-    samples_ns_per_op: &[f64],
-) -> BenchStats {
+fn compute_stats(meta: BenchMeta, samples_ns_per_op: &[f64]) -> BenchStats {
     assert!(!samples_ns_per_op.is_empty());
     let mut sorted = samples_ns_per_op.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -157,12 +251,12 @@ fn compute_stats(
     } else {
         0.0
     };
-    let noise_band_pct = (2.0 * iqr_pct).max(3.0);
 
     BenchStats {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        ops_per_trial,
+        name: meta.name.to_owned(),
+        description: meta.description.to_owned(),
+        ops_per_trial: meta.ops_per_trial,
+        max_regression_pct: meta.max_regression_pct,
         median_ns_per_op: median,
         min_ns_per_op: min_v,
         p25_ns_per_op: p25,
@@ -173,30 +267,7 @@ fn compute_stats(
         stddev_ns_per_op: stddev,
         iqr_pct,
         cv_pct,
-        noise_band_pct,
     }
-}
-
-fn run_trials<F>(
-    name: &str,
-    description: &str,
-    ops_per_trial: u64,
-    warmup: usize,
-    trials: usize,
-    mut trial_fn: F,
-) -> BenchStats
-where
-    F: FnMut() -> u64,
-{
-    for _ in 0..warmup {
-        black_box(trial_fn());
-    }
-    let mut samples = Vec::with_capacity(trials);
-    for _ in 0..trials {
-        let elapsed_ns = trial_fn();
-        samples.push(elapsed_ns as f64 / ops_per_trial as f64);
-    }
-    compute_stats(name, description, ops_per_trial, &samples)
 }
 
 // =============================================================================
@@ -270,34 +341,32 @@ fn push_func_type(sec: &mut Vec<u8>, params: &[u8], results: &[u8]) {
 fn push_import_func(sec: &mut Vec<u8>, module: &str, name: &str, type_idx: u32) {
     push_str(sec, module);
     push_str(sec, name);
-    sec.push(0x00); // func import
+    sec.push(0x00);
     push_leb_u32(sec, type_idx);
 }
 
 /// Builds a valid MVP WASM contract for `per_tx_apply`:
-/// - Reads 32-byte action data into memory offset 64 (`pk` = u64 at offset 64).
+/// - Reads 32-byte action data into memory offset 32 (`pk` = u64 at offset 32).
 /// - Looks up `db_find_i64(recv, recv, act, pk)`.
 /// - Inserts (`db_store_i64`) if missing, otherwise updates (`db_update_i64`).
-/// - Sets 8-byte `set_action_return_value(64, 8)`.
+/// - Sets 8-byte `set_action_return_value(32, 8)`.
 fn build_kv_upsert_wasm() -> Vec<u8> {
     let mut wasm = WASM_HEADER.to_vec();
 
-    // Section 1: Types
     let mut types = Vec::new();
     push_leb_u32(&mut types, 6);
-    push_func_type(&mut types, &[TY_I32, TY_I32], &[TY_I32]); // 0: read_action_data
-    push_func_type(&mut types, &[TY_I64, TY_I64, TY_I64, TY_I64], &[TY_I32]); // 1: db_find_i64
+    push_func_type(&mut types, &[TY_I32, TY_I32], &[TY_I32]);
+    push_func_type(&mut types, &[TY_I64, TY_I64, TY_I64, TY_I64], &[TY_I32]);
     push_func_type(
         &mut types,
         &[TY_I64, TY_I64, TY_I64, TY_I64, TY_I32, TY_I32],
         &[TY_I32],
-    ); // 2: db_store_i64
-    push_func_type(&mut types, &[TY_I32, TY_I64, TY_I32, TY_I32], &[]); // 3: db_update_i64
-    push_func_type(&mut types, &[TY_I32, TY_I32], &[]); // 4: set_action_return_value
-    push_func_type(&mut types, &[TY_I64, TY_I64, TY_I64], &[]); // 5: apply
+    );
+    push_func_type(&mut types, &[TY_I32, TY_I64, TY_I32, TY_I32], &[]);
+    push_func_type(&mut types, &[TY_I32, TY_I32], &[]);
+    push_func_type(&mut types, &[TY_I64, TY_I64, TY_I64], &[]);
     push_section(&mut wasm, 1, &types);
 
-    // Section 2: Imports (indices 0..=4)
     let mut imports = Vec::new();
     push_leb_u32(&mut imports, 5);
     push_import_func(&mut imports, "env", "read_action_data", 0);
@@ -307,21 +376,18 @@ fn build_kv_upsert_wasm() -> Vec<u8> {
     push_import_func(&mut imports, "env", "set_action_return_value", 4);
     push_section(&mut wasm, 2, &imports);
 
-    // Section 3: Functions (func 5 = apply -> type 5)
     let mut funcs = Vec::new();
     push_leb_u32(&mut funcs, 1);
     push_leb_u32(&mut funcs, 5);
     push_section(&mut wasm, 3, &funcs);
 
-    // Section 5: Memory (min=1, max=1 page)
     let mut mem = Vec::new();
     push_leb_u32(&mut mem, 1);
-    mem.push(0x01); // flags: has max
+    mem.push(0x01);
     push_leb_u32(&mut mem, 1);
     push_leb_u32(&mut mem, 1);
     push_section(&mut wasm, 5, &mem);
 
-    // Section 7: Exports ("memory" = mem 0, "apply" = func 5)
     let mut exports = Vec::new();
     push_leb_u32(&mut exports, 2);
     push_str(&mut exports, "memory");
@@ -332,11 +398,8 @@ fn build_kv_upsert_wasm() -> Vec<u8> {
     push_leb_u32(&mut exports, 5);
     push_section(&mut wasm, 7, &exports);
 
-    // Section 10: Code (func 5 body)
-    // Params: 0=recv(i64), 1=code(i64), 2=act(i64)
-    // Locals: 3=itr(i32), 4=pk(i64)
     let mut body = Vec::new();
-    push_leb_u32(&mut body, 2); // 2 local groups
+    push_leb_u32(&mut body, 2);
     push_leb_u32(&mut body, 1);
     body.push(TY_I32);
     push_leb_u32(&mut body, 1);
@@ -364,7 +427,6 @@ fn build_kv_upsert_wasm() -> Vec<u8> {
     body.push(0x0B);
     // set_action_return_value(32, 8)
     body.extend_from_slice(&[0x41, 0x20, 0x41, 0x08, 0x10, 0x04]);
-    // end func
     body.push(0x0B);
 
     let mut code_sec = Vec::new();
@@ -377,10 +439,46 @@ fn build_kv_upsert_wasm() -> Vec<u8> {
 }
 
 // =============================================================================
-// Benchmark 1: `host_call_by_id` (dispatch.rs:164)
+// Shared Workload Trait (Used by Standalone & Persistent Interleaved A/B Worker)
 // =============================================================================
 
-fn bench_host_call_by_id(warmup: usize, trials: usize) -> BenchStats {
+trait BenchWorkload {
+    fn meta(&self) -> BenchMeta;
+    /// Executes one full trial and returns exact elapsed nanoseconds.
+    fn run_trial_ns(&mut self) -> u64;
+}
+
+fn find_meta(name: &str) -> Result<BenchMeta> {
+    BENCH_CATALOG
+        .iter()
+        .copied()
+        .find(|m| m.name == name)
+        .with_context(|| format!("unknown benchmark '{name}'"))
+}
+
+fn build_workload(name: &str) -> Result<Box<dyn BenchWorkload>> {
+    let meta = find_meta(name)?;
+    let w: Box<dyn BenchWorkload> = match name {
+        "host_call_current_time" => Box::new(HostCurrentTimeWorkload::new(meta)),
+        "host_call_db_find_i64" => Box::new(HostDbFindWorkload::new(meta)),
+        "host_call_db_get_i64" => Box::new(HostDbGetWorkload::new(meta)),
+        "host_call_sha256_64b" => Box::new(HostSha256Workload::new(meta)),
+        "extension_intrinsic_dispatch" => Box::new(ExtensionDispatchWorkload::new(meta)),
+        "extension_intrinsic_call" => Box::new(ExtensionCallWorkload::new(meta)),
+        "per_tx_apply" => Box::new(PerTxApplyWorkload::new(meta)),
+        "state_point_lookup" => Box::new(StatePointLookupWorkload::new(meta)),
+        "ship_delta_build" => Box::new(ShipDeltaBuildWorkload::new(meta)),
+        "snapshot_export" => Box::new(SnapshotExportWorkload::new(meta)),
+        _ => bail!("unhandled benchmark '{name}'"),
+    };
+    Ok(w)
+}
+
+// =============================================================================
+// Workloads 1–4: Per-Function `host_call_*` (dispatch.rs:164)
+// =============================================================================
+
+fn seeded_host_runtime() -> (Name, Name, Name, HostRuntime<InMemoryHostBackend>) {
     let contract = n("benchhost");
     let scope = n("benchhost");
     let table = n("items");
@@ -391,128 +489,428 @@ fn bench_host_call_by_id(warmup: usize, trials: usize) -> BenchStats {
             .db_store_i64(scope, table, contract, pk, &val)
             .expect("seed host kv row");
     }
-    let mut rt = HostRuntime::new(backend);
-    let mut mem = vec![0u8; 65_536];
-    for (i, b) in mem[64..128].iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+    (contract, scope, table, HostRuntime::new(backend))
+}
+
+struct HostCurrentTimeWorkload {
+    meta: BenchMeta,
+    rt: HostRuntime<InMemoryHostBackend>,
+}
+
+impl HostCurrentTimeWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let (_, _, _, rt) = seeded_host_runtime();
+        Self { meta, rt }
+    }
+}
+
+impl BenchWorkload for HostCurrentTimeWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
     }
 
-    // 4 built-in IntrinsicId calls per loop step: CurrentTime, DbFindI64, DbGetI64, Sha256(64B).
-    const ITERS: u64 = 250_000;
-    const OPS_PER_TRIAL: u64 = ITERS * 4;
-
-    run_trials(
-        "host_call_by_id",
-        "Built-in IntrinsicId host dispatch (CurrentTime + DbFindI64 + DbGetI64 + Sha256(64B))",
-        OPS_PER_TRIAL,
-        warmup,
-        trials,
-        || {
-            let t0 = Instant::now();
-            let mut acc = 0u64;
-            for i in 0..ITERS {
-                let pk = i & 63;
-                let t = rt
-                    .dispatch_id(IntrinsicId::CurrentTime, &[], None)
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        // Brief untimed pre-touch so pipe wakeup in --ab-worker enters t0 with active P-state & hot I-cache.
+        let mut wake = 0u64;
+        for _ in 0..200_000u64 {
+            wake = wake.wrapping_add(
+                self.rt
+                    .dispatch_id(black_box(IntrinsicId::CurrentTime), &[], None)
                     .unwrap()
-                    .unwrap();
-                let itr = rt
+                    .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..ops {
+            let v = self
+                .rt
+                .dispatch_id(black_box(IntrinsicId::CurrentTime), &[], None)
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(v);
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+struct HostDbFindWorkload {
+    meta: BenchMeta,
+    contract: u64,
+    scope: u64,
+    table: u64,
+    rt: HostRuntime<InMemoryHostBackend>,
+}
+
+impl HostDbFindWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let (contract, scope, table, rt) = seeded_host_runtime();
+        Self {
+            meta,
+            contract: contract.as_u64(),
+            scope: scope.as_u64(),
+            table: table.as_u64(),
+            rt,
+        }
+    }
+}
+
+impl BenchWorkload for HostDbFindWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for i in 0..32_000u64 {
+            wake = wake.wrapping_add(
+                self.rt
                     .dispatch_id(
-                        IntrinsicId::DbFindI64,
-                        &[contract.as_u64(), scope.as_u64(), table.as_u64(), pk],
+                        black_box(IntrinsicId::DbFindI64),
+                        &[self.contract, self.scope, self.table, i & 63],
                         None,
                     )
                     .unwrap()
-                    .unwrap();
-                let sz = rt
-                    .dispatch_id(IntrinsicId::DbGetI64, &[itr, 256, 32], Some(&mut mem))
-                    .unwrap()
-                    .unwrap();
-                let _ = rt
-                    .dispatch_id(IntrinsicId::Sha256, &[64, 64, 512], Some(&mut mem))
-                    .unwrap();
-                acc = acc
-                    .wrapping_add(t)
-                    .wrapping_add(itr)
-                    .wrapping_add(sz)
-                    .wrapping_add(u64::from(mem[512]));
-            }
-            black_box(acc);
-            t0.elapsed().as_nanos() as u64
-        },
-    )
+                    .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..ops {
+            let pk = i & 63;
+            let itr = self
+                .rt
+                .dispatch_id(
+                    black_box(IntrinsicId::DbFindI64),
+                    &[self.contract, self.scope, self.table, pk],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(itr);
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
 }
 
-// =============================================================================
-// Benchmark 2: `extension_intrinsic_call` (dispatch.rs:79 -> lookup_crypto_extension)
-// =============================================================================
+struct HostDbGetWorkload {
+    meta: BenchMeta,
+    rt: HostRuntime<InMemoryHostBackend>,
+    itrs: [u64; 64],
+    mem: Vec<u8>,
+}
 
-fn bench_extension_intrinsic_call(warmup: usize, trials: usize) -> BenchStats {
-    // Public RFC 8032 section 7.1 TEST 2 vector (zero private key material).
-    let msg = hex::decode("72").unwrap();
-    let sig = hex::decode(
-        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
-         085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
-    )
-    .unwrap();
-    let pubkey =
-        hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c").unwrap();
+impl HostDbGetWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let (contract, scope, table, mut rt) = seeded_host_runtime();
+        let mut itrs = [0u64; 64];
+        for (pk, slot) in itrs.iter_mut().enumerate() {
+            *slot = rt
+                .dispatch_id(
+                    IntrinsicId::DbFindI64,
+                    &[contract.as_u64(), scope.as_u64(), table.as_u64(), pk as u64],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+        }
+        Self {
+            meta,
+            rt,
+            itrs,
+            mem: vec![0u8; 65_536],
+        }
+    }
+}
 
-    let mut mem = vec![0u8; 65_536];
-    let msg_ptr = 64u64;
-    let sig_ptr = 128u64;
-    let pub_ptr = 256u64;
-    mem[msg_ptr as usize..msg_ptr as usize + msg.len()].copy_from_slice(&msg);
-    mem[sig_ptr as usize..sig_ptr as usize + sig.len()].copy_from_slice(&sig);
-    mem[pub_ptr as usize..pub_ptr as usize + pubkey.len()].copy_from_slice(&pubkey);
-    let args = [
-        msg_ptr,
-        msg.len() as u64,
-        sig_ptr,
-        sig.len() as u64,
-        pub_ptr,
-        pubkey.len() as u64,
-    ];
+impl BenchWorkload for HostDbGetWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
 
-    let backend = InMemoryHostBackend::new(n("benchext"));
-    let mut rt = HostRuntime::new(backend).with_modern_crypto_v1(true);
-    // Sanity check before timing.
-    assert_eq!(
-        rt.dispatch("ed25519_verify", &args, Some(&mut mem))
-            .unwrap(),
-        Some(0)
-    );
-
-    const OPS_PER_TRIAL: u64 = 1_500;
-
-    run_trials(
-        "extension_intrinsic_call",
-        "Extension intrinsic via HostRuntime::dispatch -> lookup_crypto_extension (ed25519_verify)",
-        OPS_PER_TRIAL,
-        warmup,
-        trials,
-        || {
-            let t0 = Instant::now();
-            let mut acc = 0u64;
-            for _ in 0..OPS_PER_TRIAL {
-                let rc = rt
-                    .dispatch(
-                        black_box("ed25519_verify"),
-                        black_box(&args),
-                        Some(&mut mem),
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for i in 0..32_000u64 {
+            let itr = self.itrs[(i & 63) as usize];
+            wake = wake.wrapping_add(
+                self.rt
+                    .dispatch_id(
+                        black_box(IntrinsicId::DbGetI64),
+                        &[itr, 256, 32],
+                        Some(&mut self.mem),
                     )
                     .unwrap()
-                    .unwrap();
-                acc = acc.wrapping_add(rc);
-            }
-            black_box(acc);
-            t0.elapsed().as_nanos() as u64
-        },
-    )
+                    .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..ops {
+            let itr = self.itrs[(i & 63) as usize];
+            let sz = self
+                .rt
+                .dispatch_id(
+                    black_box(IntrinsicId::DbGetI64),
+                    &[itr, 256, 32],
+                    Some(&mut self.mem),
+                )
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(sz).wrapping_add(u64::from(self.mem[256]));
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+struct HostSha256Workload {
+    meta: BenchMeta,
+    rt: HostRuntime<InMemoryHostBackend>,
+    mem: Vec<u8>,
+}
+
+impl HostSha256Workload {
+    fn new(meta: BenchMeta) -> Self {
+        let (_, _, _, rt) = seeded_host_runtime();
+        let mut mem = vec![0u8; 65_536];
+        for (i, b) in mem[64..128].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        Self { meta, rt, mem }
+    }
+}
+
+impl BenchWorkload for HostSha256Workload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for _ in 0..16_000u64 {
+            let _ = self
+                .rt
+                .dispatch_id(
+                    black_box(IntrinsicId::Sha256),
+                    &[64, 64, 512],
+                    Some(&mut self.mem),
+                )
+                .unwrap();
+            wake = wake.wrapping_add(u64::from(self.mem[512]));
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..ops {
+            let _ = self
+                .rt
+                .dispatch_id(
+                    black_box(IntrinsicId::Sha256),
+                    &[64, 64, 512],
+                    Some(&mut self.mem),
+                )
+                .unwrap();
+            acc = acc.wrapping_add(u64::from(self.mem[512]));
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
 }
 
 // =============================================================================
-// Shared Savanna Fixture Builder for Benchmarks 3, 5, and 6
+// Workloads 5 & 6: `extension_intrinsic_dispatch` & `extension_intrinsic_call`
+// =============================================================================
+
+/// Early-return extension dispatch benchmark (`dispatch.rs:79` -> `lookup_crypto_extension` ->
+/// `dispatch_crypto_extension` -> `try_dispatch_modern_crypto`).
+///
+/// Inspecting `antelope-crypto::verify_ed25519` shows `EdVerifyingKey::from_bytes(&pk)` performs
+/// Edwards point decompression *before* `verify_strict` checks canonical `S`. Passing a 63-byte
+/// signature (`sig_len = 63`) exercises the entire `HostRuntime::dispatch`,
+/// `lookup_crypto_extension`, activation-gate, `GuardPageSemantics::validate_span`, and
+/// `check_no_aliasing` path and returns `-1` (`0xffff_ffff`) strictly before any elliptic-curve
+/// math, isolating extension dispatch cost.
+struct ExtensionDispatchWorkload {
+    meta: BenchMeta,
+    rt: HostRuntime<InMemoryHostBackend>,
+    args: [u64; 6],
+    mem: Vec<u8>,
+}
+
+impl ExtensionDispatchWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let mut mem = vec![0u8; 65_536];
+        mem[64] = 0x72;
+        // 63-byte signature (upper bytes 0xFF) triggers early length rejection inside
+        // `try_dispatch_modern_crypto` after all dispatch, gate, guard-page, and aliasing checks.
+        mem[128..191].fill(0xFF);
+        let pubkey =
+            hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+                .unwrap();
+        mem[256..288].copy_from_slice(&pubkey);
+        let args = [64, 1, 128, 63, 256, 32];
+
+        let backend = InMemoryHostBackend::new(n("benchext"));
+        let mut rt = HostRuntime::new(backend).with_modern_crypto_v1(true);
+        let rc = rt
+            .dispatch("ed25519_verify", &args, Some(&mut mem))
+            .expect("ed25519_verify early return must succeed cleanly");
+        assert_eq!(rc, Some(u64::from((-1i32) as u32)));
+        Self {
+            meta,
+            rt,
+            args,
+            mem,
+        }
+    }
+}
+
+impl BenchWorkload for ExtensionDispatchWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for _ in 0..40_000u64 {
+            wake = wake.wrapping_add(
+                self.rt
+                    .dispatch(
+                        black_box("ed25519_verify"),
+                        black_box(&self.args),
+                        Some(&mut self.mem),
+                    )
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..ops {
+            let rc = self
+                .rt
+                .dispatch(
+                    black_box("ed25519_verify"),
+                    black_box(&self.args),
+                    Some(&mut self.mem),
+                )
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(rc);
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+struct ExtensionCallWorkload {
+    meta: BenchMeta,
+    rt: HostRuntime<InMemoryHostBackend>,
+    args: [u64; 6],
+    mem: Vec<u8>,
+}
+
+impl ExtensionCallWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        // Public RFC 8032 section 7.1 TEST 2 vector (zero private key material).
+        let msg = hex::decode("72").unwrap();
+        let sig = hex::decode(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+             085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        )
+        .unwrap();
+        let pubkey =
+            hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+                .unwrap();
+
+        let mut mem = vec![0u8; 65_536];
+        mem[64..64 + msg.len()].copy_from_slice(&msg);
+        mem[128..128 + sig.len()].copy_from_slice(&sig);
+        mem[256..256 + pubkey.len()].copy_from_slice(&pubkey);
+        let args = [
+            64,
+            msg.len() as u64,
+            128,
+            sig.len() as u64,
+            256,
+            pubkey.len() as u64,
+        ];
+
+        let backend = InMemoryHostBackend::new(n("benchext"));
+        let mut rt = HostRuntime::new(backend).with_modern_crypto_v1(true);
+        assert_eq!(
+            rt.dispatch("ed25519_verify", &args, Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        Self {
+            meta,
+            rt,
+            args,
+            mem,
+        }
+    }
+}
+
+impl BenchWorkload for ExtensionCallWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for _ in 0..40u64 {
+            wake = wake.wrapping_add(
+                self.rt
+                    .dispatch(
+                        black_box("ed25519_verify"),
+                        black_box(&self.args),
+                        Some(&mut self.mem),
+                    )
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..ops {
+            let rc = self
+                .rt
+                .dispatch(
+                    black_box("ed25519_verify"),
+                    black_box(&self.args),
+                    Some(&mut self.mem),
+                )
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(rc);
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+// =============================================================================
+// Shared Savanna Fixture Builder for Workloads 7, 9, and 10
 // =============================================================================
 
 fn bench_spec() -> ChainSpec {
@@ -830,619 +1228,984 @@ fn build_savanna_bench_state(spec: &ChainSpec, wasm_code: &[u8]) -> ChainState<M
 }
 
 // =============================================================================
-// Benchmark 3: `per_tx_apply` (full Spring transaction apply & receipt construction)
+// Workload 7: `per_tx_apply`
 // =============================================================================
 
-fn bench_per_tx_apply(warmup: usize, trials: usize) -> BenchStats {
-    let spec = bench_spec();
-    let wasm = build_kv_upsert_wasm();
-    let init_state = build_savanna_bench_state(&spec, &wasm);
+struct PerTxApplyWorkload {
+    meta: BenchMeta,
+    spec: ChainSpec,
+    base_snap: Vec<u8>,
+    prime_block: Vec<u8>,
+    timed_blocks: Vec<Vec<u8>>,
+}
 
-    let mut base_snap = Vec::new();
-    init_state
-        .export_to_v8_snapshot_writer(&mut base_snap)
-        .unwrap();
+impl PerTxApplyWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let spec = bench_spec();
+        let wasm = build_kv_upsert_wasm();
+        let init_state = build_savanna_bench_state(&spec, &wasm);
 
-    // Pre-generate 1 prime block (to seed KV keys & warm WASM cache) + 25 timed blocks * 20 txs = 500 txs.
-    const TIMED_BLOCKS: usize = 25;
-    const TXS_PER_BLOCK: usize = 20;
-    const OPS_PER_TRIAL: u64 = (TIMED_BLOCKS * TXS_PER_BLOCK) as u64;
-
-    let key = bench_producer_key();
-    let mut signer = LocalKeyStore::new();
-    signer.insert_block_key(key.clone());
-
-    let mut sync_ctrl = SavannaChainController::from_chain_state(spec.clone(), init_state).unwrap();
-    let mut all_raw_blocks: Vec<Vec<u8>> = Vec::with_capacity(TIMED_BLOCKS + 1);
-
-    for (slot, blk_idx) in (2_000_001u32..).zip(0..=TIMED_BLOCKS) {
-        let parent = sync_ctrl.header_state();
-        let parent_us = spec
-            .timing
-            .slot_to_timestamp_us(parent.timestamp())
+        let mut base_snap = Vec::new();
+        init_state
+            .export_to_v8_snapshot_writer(&mut base_snap)
             .unwrap();
-        let expiration = (parent_us / 1_000_000) as u32 + 300;
-        let ref_id = parent.block_id();
 
-        let mut candidates = Vec::with_capacity(TXS_PER_BLOCK);
-        for tx_i in 0..TXS_PER_BLOCK {
-            let mut payload = [0u8; 32];
-            let pk = tx_i as u64;
-            payload[0..8].copy_from_slice(&pk.to_le_bytes());
-            payload[8..16].copy_from_slice(&(blk_idx as u64).to_le_bytes());
-            payload[16..24].copy_from_slice(&(tx_i as u64 * 131 + blk_idx as u64).to_le_bytes());
+        const TIMED_BLOCKS: usize = 40;
+        const TXS_PER_BLOCK: usize = 20;
+        assert_eq!(meta.ops_per_trial, (TIMED_BLOCKS * TXS_PER_BLOCK) as u64);
 
-            let mut trx = Transaction {
-                header: TransactionHeader {
-                    expiration,
-                    ..Default::default()
-                },
-                context_free_actions: Vec::new(),
-                actions: vec![Action {
-                    account: n("benchacct"),
-                    name: n("upsert"),
-                    authorization: vec![PermissionLevel {
-                        actor: n("benchacct"),
-                        permission: n("active"),
-                    }],
-                    data: payload.to_vec(),
-                }],
-                transaction_extensions: Vec::new(),
-            };
-            trx.header.set_reference_block(&ref_id);
-            let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
-            let sig = key.sign_digest(&digest).unwrap();
-            candidates.push(
-                PackedTransaction::from_signed_transaction(
-                    &SignedTransaction {
-                        transaction: trx,
-                        signatures: vec![sig],
-                        context_free_data: Vec::new(),
-                    },
-                    CompressionType::None,
-                )
-                .unwrap(),
-            );
-        }
+        let key = bench_producer_key();
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(key.clone());
 
-        let mut scratch_snap = Vec::new();
-        sync_ctrl
-            .state()
-            .export_to_v8_snapshot_writer(&mut scratch_snap)
-            .unwrap();
-        let mut scratch_state = ChainState::new_in_memory(ReversibleLimits::default());
-        scratch_state
-            .load_from_v8_snapshot(SnapshotInput::Bytes(&scratch_snap))
-            .unwrap();
-        let mut scratch_ctrl =
-            SavannaChainController::from_chain_state(spec.clone(), scratch_state).unwrap();
+        let mut sync_ctrl =
+            SavannaChainController::from_chain_state(spec.clone(), init_state).unwrap();
+        let mut all_raw_blocks: Vec<Vec<u8>> = Vec::with_capacity(TIMED_BLOCKS + 1);
 
-        let produced = scratch_ctrl
-            .produce_block(
-                ProduceBlockRequest {
-                    slot: BlockSlot(slot),
-                    expected_producer: Some(EOSIO_ACCOUNT),
-                    qc: None,
-                    qc_proof: None,
-                    candidate_transactions: candidates,
-                    additional_protocol_feature_activations: Vec::new(),
-                    max_block_cpu_budget_us: None,
-                    max_transaction_time_us: Some(150_000),
-                    production_deadline: None,
-                },
-                &signer,
-                None,
-            )
-            .unwrap();
-        assert!(
-            produced.rejected_transactions.is_empty(),
-            "rejected transactions: {:?}",
-            produced.rejected_transactions
-        );
-        assert_eq!(produced.included_trx_ids.len(), TXS_PER_BLOCK);
-        // Normalize cpu_usage_us so replay is 100% deterministic.
-        let mut sb = SignedBlock::from_fc_bytes(&produced.raw_signed_block).unwrap();
-        for r in &mut sb.transactions {
-            r.header.cpu_usage_us = 200;
-        }
-        sb.signed_header.header.transaction_mroot = sb.compute_transaction_mroot().unwrap();
-        let bid = sb.block_id().unwrap();
-        sb.signed_header.producer_signature = key.sign_digest(&bid).unwrap();
-        let raw = sb.to_fc_bytes().unwrap();
-
-        sync_ctrl.apply_block_detailed(&raw).unwrap();
-        all_raw_blocks.push(raw);
-    }
-
-    let prime_block = &all_raw_blocks[0];
-    let timed_blocks = &all_raw_blocks[1..];
-
-    run_trials(
-        "per_tx_apply",
-        "Full Spring tx apply + K1 recovery + Wasmi KV upsert + receipt/mroot (500 txs/trial)",
-        OPS_PER_TRIAL,
-        warmup,
-        trials,
-        || {
-            // Untimed clean reset + prime block so PreparedCache is 100% warm and state is identical.
-            let mut st = ChainState::new_in_memory(ReversibleLimits::default());
-            st.load_from_v8_snapshot(SnapshotInput::Bytes(&base_snap))
+        for (slot, blk_idx) in (2_000_001u32..).zip(0..=TIMED_BLOCKS) {
+            let parent = sync_ctrl.header_state();
+            let parent_us = spec
+                .timing
+                .slot_to_timestamp_us(parent.timestamp())
                 .unwrap();
-            let mut ctrl = SavannaChainController::from_chain_state_with_tier(
-                spec.clone(),
-                st,
-                ExecutionTier::Wasmi,
-            )
-            .unwrap();
-            ctrl.apply_block_detailed(prime_block).unwrap();
+            let expiration = (parent_us / 1_000_000) as u32 + 300;
+            let ref_id = parent.block_id();
 
-            let t0 = Instant::now();
-            let mut applied = 0u64;
-            for raw in timed_blocks {
-                let out = ctrl.apply_block_detailed(raw).unwrap();
-                applied += u64::from(out.outcome.transactions_applied);
+            let mut candidates = Vec::with_capacity(TXS_PER_BLOCK);
+            for tx_i in 0..TXS_PER_BLOCK {
+                let mut payload = [0u8; 32];
+                let pk = tx_i as u64;
+                payload[0..8].copy_from_slice(&pk.to_le_bytes());
+                payload[8..16].copy_from_slice(&(blk_idx as u64).to_le_bytes());
+                payload[16..24]
+                    .copy_from_slice(&(tx_i as u64 * 131 + blk_idx as u64).to_le_bytes());
+
+                let mut trx = Transaction {
+                    header: TransactionHeader {
+                        expiration,
+                        ..Default::default()
+                    },
+                    context_free_actions: Vec::new(),
+                    actions: vec![Action {
+                        account: n("benchacct"),
+                        name: n("upsert"),
+                        authorization: vec![PermissionLevel {
+                            actor: n("benchacct"),
+                            permission: n("active"),
+                        }],
+                        data: payload.to_vec(),
+                    }],
+                    transaction_extensions: Vec::new(),
+                };
+                trx.header.set_reference_block(&ref_id);
+                let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
+                let sig = key.sign_digest(&digest).unwrap();
+                candidates.push(
+                    PackedTransaction::from_signed_transaction(
+                        &SignedTransaction {
+                            transaction: trx,
+                            signatures: vec![sig],
+                            context_free_data: Vec::new(),
+                        },
+                        CompressionType::None,
+                    )
+                    .unwrap(),
+                );
             }
-            black_box(applied);
-            t0.elapsed().as_nanos() as u64
-        },
-    )
+
+            let mut scratch_snap = Vec::new();
+            sync_ctrl
+                .state()
+                .export_to_v8_snapshot_writer(&mut scratch_snap)
+                .unwrap();
+            let mut scratch_state = ChainState::new_in_memory(ReversibleLimits::default());
+            scratch_state
+                .load_from_v8_snapshot(SnapshotInput::Bytes(&scratch_snap))
+                .unwrap();
+            let mut scratch_ctrl =
+                SavannaChainController::from_chain_state(spec.clone(), scratch_state).unwrap();
+
+            let produced = scratch_ctrl
+                .produce_block(
+                    ProduceBlockRequest {
+                        slot: BlockSlot(slot),
+                        expected_producer: Some(EOSIO_ACCOUNT),
+                        qc: None,
+                        qc_proof: None,
+                        candidate_transactions: candidates,
+                        additional_protocol_feature_activations: Vec::new(),
+                        max_block_cpu_budget_us: None,
+                        max_transaction_time_us: Some(150_000),
+                        production_deadline: None,
+                    },
+                    &signer,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                produced.rejected_transactions.is_empty(),
+                "rejected transactions: {:?}",
+                produced.rejected_transactions
+            );
+            assert_eq!(produced.included_trx_ids.len(), TXS_PER_BLOCK);
+            let mut sb = SignedBlock::from_fc_bytes(&produced.raw_signed_block).unwrap();
+            for r in &mut sb.transactions {
+                r.header.cpu_usage_us = 200;
+            }
+            sb.signed_header.header.transaction_mroot = sb.compute_transaction_mroot().unwrap();
+            let bid = sb.block_id().unwrap();
+            sb.signed_header.producer_signature = key.sign_digest(&bid).unwrap();
+            let raw = sb.to_fc_bytes().unwrap();
+
+            sync_ctrl.apply_block_detailed(&raw).unwrap();
+            all_raw_blocks.push(raw);
+        }
+
+        let prime_block = all_raw_blocks.remove(0);
+        Self {
+            meta,
+            spec,
+            base_snap,
+            prime_block,
+            timed_blocks: all_raw_blocks,
+        }
+    }
+}
+
+impl BenchWorkload for PerTxApplyWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+        st.load_from_v8_snapshot(SnapshotInput::Bytes(&self.base_snap))
+            .unwrap();
+        let mut ctrl = SavannaChainController::from_chain_state_with_tier(
+            self.spec.clone(),
+            st,
+            ExecutionTier::Wasmi,
+        )
+        .unwrap();
+        ctrl.apply_block_detailed(&self.prime_block).unwrap();
+
+        let t0 = Instant::now();
+        let mut applied = 0u64;
+        for raw in &self.timed_blocks {
+            let out = ctrl.apply_block_detailed(raw).unwrap();
+            applied += u64::from(out.outcome.transactions_applied);
+        }
+        black_box(applied);
+        t0.elapsed().as_nanos() as u64
+    }
 }
 
 // =============================================================================
-// Benchmark 4: `state_point_lookup` (ChainState / FinalizedBackend::get)
+// Workload 8: `state_point_lookup`
 // =============================================================================
 
-fn bench_state_point_lookup(warmup: usize, trials: usize) -> BenchStats {
-    const NUM_ROWS: usize = 4_096;
-    const OPS_PER_TRIAL: u64 = 400_000;
+struct StatePointLookupWorkload {
+    meta: BenchMeta,
+    state: ChainState<MemBackend>,
+    code: u64,
+    scope: u64,
+    table: u64,
+    lookup_order: Vec<u64>,
+}
 
-    let code = n("benchdb").as_u64();
-    let scope = n("benchdb").as_u64();
-    let table = n("records").as_u64();
-    let payer = n("benchdb").as_u64();
+impl StatePointLookupWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        const NUM_ROWS: usize = 4_096;
+        let code = n("benchdb").as_u64();
+        let scope = n("benchdb").as_u64();
+        let table = n("records").as_u64();
+        let payer = n("benchdb").as_u64();
 
-    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
-    let mut rng = SplitMix64::new(0x5733_0000_0000_0004);
-    let mut keys = Vec::with_capacity(NUM_ROWS);
-    for i in 0..NUM_ROWS {
-        let pk = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xA5A5_5A5A;
-        let mut payload = [0u8; 64];
-        rng.fill_words(&mut payload);
-        state
-            .kv_store(code, scope, table, payer, pk, &payload)
-            .unwrap();
-        keys.push(pk);
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut rng = SplitMix64::new(0x5733_0000_0000_0004);
+        let mut keys = Vec::with_capacity(NUM_ROWS);
+        for i in 0..NUM_ROWS {
+            let pk = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xA5A5_5A5A;
+            let mut payload = [0u8; 64];
+            rng.fill_words(&mut payload);
+            state
+                .kv_store(code, scope, table, payer, pk, &payload)
+                .unwrap();
+            keys.push(pk);
+        }
+        state.flush_uncommitted_to_finalized().unwrap();
+
+        for i in (1..keys.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            keys.swap(i, j);
+        }
+
+        Self {
+            meta,
+            state,
+            code,
+            scope,
+            table,
+            lookup_order: keys,
+        }
     }
-    state.flush_uncommitted_to_finalized().unwrap();
+}
 
-    // Deterministic Fisher-Yates lookup permutation.
-    let mut lookup_order = keys;
-    for i in (1..lookup_order.len()).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
-        lookup_order.swap(i, j);
+impl BenchWorkload for StatePointLookupWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
     }
 
-    run_trials(
-        "state_point_lookup",
-        "ChainState::kv_get -> FinalizedBackend::get across 4,096 populated KV rows",
-        OPS_PER_TRIAL,
-        warmup,
-        trials,
-        || {
-            let t0 = Instant::now();
-            let mut acc = 0u64;
-            let mask = NUM_ROWS - 1;
-            for i in 0..OPS_PER_TRIAL as usize {
-                let pk = lookup_order[i & mask];
-                let row = state
-                    .kv_get(code, scope, table, pk)
-                    .unwrap()
-                    .expect("seeded row exists");
-                acc = acc.wrapping_add(u64::from(row.value[0]));
-            }
-            black_box(acc);
-            t0.elapsed().as_nanos() as u64
-        },
-    )
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial as usize;
+        let mask = self.lookup_order.len() - 1;
+        let mut wake = 0u64;
+        for i in 0..8_192usize {
+            let pk = self.lookup_order[i & mask];
+            let row = self
+                .state
+                .kv_get(self.code, self.scope, self.table, pk)
+                .unwrap()
+                .expect("seeded row exists");
+            wake = wake.wrapping_add(u64::from(row.value[0]));
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..ops {
+            let pk = self.lookup_order[i & mask];
+            let row = self
+                .state
+                .kv_get(self.code, self.scope, self.table, pk)
+                .unwrap()
+                .expect("seeded row exists");
+            acc = acc.wrapping_add(u64::from(row.value[0]));
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
 }
 
 // =============================================================================
-// Benchmark 5: `ship_delta_build` (all 19 tables in SHIP_TABLE_ORDER)
+// Workload 9: `ship_delta_build` (all 19 tables in SHIP_TABLE_ORDER)
 // =============================================================================
 
-fn build_all_19_ship_table_diffs() -> (u32, Checksum256, Vec<OrderedTableDiff>) {
-    let spec = bench_spec();
-    let wasm = build_kv_upsert_wasm();
-    let mut state = build_savanna_bench_state(&spec, &wasm);
-    let code = n("benchacct").as_u64();
-    let scope = n("benchacct").as_u64();
-    let table = n("items").as_u64();
+struct ShipDeltaBuildWorkload {
+    meta: BenchMeta,
+    block_num: u32,
+    block_id: Checksum256,
+    diffs: Vec<OrderedTableDiff>,
+}
 
-    // Seed baseline rows so the timed diff batch contains created, modified, and removed entries
-    // across all 19 SHiP tables.
-    for i in 0u64..8 {
-        state
-            .kv_store(code, scope, table, code, i, &[i as u8; 48])
-            .unwrap();
-        state
-            .idx64_store(code, scope, table, code, i, i * 10)
-            .unwrap();
-        state
-            .idx128_store(code, scope, table, code, i, u128::from(i) * 100)
-            .unwrap();
-        state
-            .idx256_store(
+impl ShipDeltaBuildWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let spec = bench_spec();
+        let wasm = build_kv_upsert_wasm();
+        let mut state = build_savanna_bench_state(&spec, &wasm);
+        let code = n("benchacct").as_u64();
+        let scope = n("benchacct").as_u64();
+        let table = n("items").as_u64();
+
+        for i in 0u64..8 {
+            state
+                .kv_store(code, scope, table, code, i, &[i as u8; 48])
+                .unwrap();
+            state
+                .idx64_store(code, scope, table, code, i, i * 10)
+                .unwrap();
+            state
+                .idx128_store(code, scope, table, code, i, u128::from(i) * 100)
+                .unwrap();
+            state
+                .idx256_store(
+                    code,
+                    scope,
+                    table,
+                    code,
+                    i,
+                    Key256::from_le_bytes([i as u8; 32]),
+                )
+                .unwrap();
+            state
+                .idx_double_store(
+                    code,
+                    scope,
+                    table,
+                    code,
+                    i,
+                    Float64Key::new(i as f64 + 0.5).unwrap(),
+                )
+                .unwrap();
+            state
+                .idx_long_double_store(
+                    code,
+                    scope,
+                    table,
+                    code,
+                    i,
+                    Float128Key::from_bytes(
+                        (0x3fff_0000_0000_0000u128 + u128::from(i)).to_le_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        state.flush_uncommitted_to_finalized().unwrap();
+
+        let mut blk = state.open_block_session().unwrap();
+        let key = bench_producer_key();
+        let new_acct = n("shipuser1").as_u64();
+        blk.put_account(&AccountRow {
+            name: new_acct,
+            creation_date: 2_000_002,
+            abi: b"abi".to_vec(),
+        })
+        .unwrap();
+        blk.put_account_metadata(&AccountMetadataRow {
+            name: new_acct,
+            recv_sequence: 1,
+            auth_sequence: 1,
+            code_sequence: 1,
+            abi_sequence: 1,
+            code_hash: [0x11; 32],
+            last_code_update: 2_000_002,
+            flags: 0,
+            vm_type: 0,
+            vm_version: 0,
+        })
+        .unwrap();
+        blk.put_code(&CodeRow {
+            code_hash: [0x22; 32],
+            code: wasm,
+            code_ref_count: 1,
+            first_block_used: 2,
+            vm_type: 0,
+            vm_version: 0,
+        })
+        .unwrap();
+        let scope2 = n("shipscope").as_u64();
+        for i in 0u64..16 {
+            blk.kv_store(code, scope2, table, code, i, &[0xAB; 64])
+                .unwrap();
+            blk.idx64_store(code, scope2, table, code, i, i + 1000)
+                .unwrap();
+            blk.idx128_store(code, scope2, table, code, i, u128::from(i) + 10_000)
+                .unwrap();
+            blk.idx256_store(
                 code,
-                scope,
+                scope2,
                 table,
                 code,
                 i,
-                Key256::from_le_bytes([i as u8; 32]),
+                Key256::from_le_bytes([(i as u8).wrapping_add(1); 32]),
             )
             .unwrap();
-        state
-            .idx_double_store(
+            blk.idx_double_store(
                 code,
-                scope,
+                scope2,
                 table,
                 code,
                 i,
-                Float64Key::new(i as f64 + 0.5).unwrap(),
+                Float64Key::new((i as f64) * 1.25 + 1.0).unwrap(),
             )
             .unwrap();
-        state
-            .idx_long_double_store(
+            blk.idx_long_double_store(
                 code,
-                scope,
+                scope2,
                 table,
                 code,
                 i,
-                Float128Key::from_bytes((0x3fff_0000_0000_0000u128 + u128::from(i)).to_le_bytes())
+                Float128Key::from_bytes((0x4000_0000_0000_0000u128 + u128::from(i)).to_le_bytes())
                     .unwrap(),
             )
             .unwrap();
-    }
-    state.flush_uncommitted_to_finalized().unwrap();
-
-    // Open one BlockSession and mutate ALL 19 tables in SHIP_TABLE_ORDER!
-    let mut blk = state.open_block_session().unwrap();
-    let key = bench_producer_key();
-    let new_acct = n("shipuser1").as_u64();
-    blk.put_account(&AccountRow {
-        name: new_acct,
-        creation_date: 2_000_002,
-        abi: b"abi".to_vec(),
-    })
-    .unwrap();
-    blk.put_account_metadata(&AccountMetadataRow {
-        name: new_acct,
-        recv_sequence: 1,
-        auth_sequence: 1,
-        code_sequence: 1,
-        abi_sequence: 1,
-        code_hash: [0x11; 32],
-        last_code_update: 2_000_002,
-        flags: 0,
-        vm_type: 0,
-        vm_version: 0,
-    })
-    .unwrap();
-    blk.put_code(&CodeRow {
-        code_hash: [0x22; 32],
-        code: wasm,
-        code_ref_count: 1,
-        first_block_used: 2,
-        vm_type: 0,
-        vm_version: 0,
-    })
-    .unwrap();
-    // Contract tables (TableId + KeyValue + all 5 secondary indexes) on a new scope so TableId is created too!
-    let scope2 = n("shipscope").as_u64();
-    for i in 0u64..16 {
-        blk.kv_store(code, scope2, table, code, i, &[0xAB; 64])
-            .unwrap();
-        blk.idx64_store(code, scope2, table, code, i, i + 1000)
-            .unwrap();
-        blk.idx128_store(code, scope2, table, code, i, u128::from(i) + 10_000)
-            .unwrap();
-        blk.idx256_store(
-            code,
-            scope2,
-            table,
-            code,
-            i,
-            Key256::from_le_bytes([(i as u8).wrapping_add(1); 32]),
-        )
+        }
+        let mut gp = blk.get_global_property().unwrap().unwrap();
+        gp.configuration.max_transaction_cpu_usage = 155_000;
+        blk.put_global_property(&gp).unwrap();
+        blk.put_generated_transaction(&GeneratedTransactionRow {
+            trx_id: [0x44; 32],
+            sender: code,
+            sender_id: 99,
+            payer: code,
+            delay_until: 1_700_000_010_000_000,
+            expiration: 1_700_000_610_000_000,
+            published: 1_700_000_000_000_000,
+            packed_trx: vec![0x01, 0x02, 0x03, 0x04],
+        })
         .unwrap();
-        blk.idx_double_store(
-            code,
-            scope2,
-            table,
-            code,
-            i,
-            Float64Key::new((i as f64) * 1.25 + 1.0).unwrap(),
-        )
-        .unwrap();
-        blk.idx_long_double_store(
-            code,
-            scope2,
-            table,
-            code,
-            i,
-            Float128Key::from_bytes((0x4000_0000_0000_0000u128 + u128::from(i)).to_le_bytes())
-                .unwrap(),
-        )
-        .unwrap();
-    }
-    // GlobalProperty, GeneratedTransaction, ProtocolState, Permission, PermissionLink, Resource*
-    let mut gp = blk.get_global_property().unwrap().unwrap();
-    gp.configuration.max_transaction_cpu_usage = 155_000;
-    blk.put_global_property(&gp).unwrap();
-    blk.put_generated_transaction(&GeneratedTransactionRow {
-        trx_id: [0x44; 32],
-        sender: code,
-        sender_id: 99,
-        payer: code,
-        delay_until: 1_700_000_010_000_000,
-        expiration: 1_700_000_610_000_000,
-        published: 1_700_000_000_000_000,
-        packed_trx: vec![0x01, 0x02, 0x03, 0x04],
-    })
-    .unwrap();
-    let mut ps = blk.get_protocol_state().unwrap().unwrap();
-    ps.activated_protocol_features
-        .push(ActivatedProtocolFeature {
-            feature_digest: [0x55; 32],
-            activation_block_num: 2,
-        });
-    blk.put_protocol_state(&ps).unwrap();
-    put_chain_permission(
-        &mut blk,
-        &ChainPermissionRow {
-            owner: new_acct,
-            name: n("active").as_u64(),
-            parent: n("owner").as_u64(),
-            last_updated: 0,
-            last_used: 0,
-            auth: Authority {
-                threshold: 1,
-                keys: vec![KeyWeight {
-                    key: key.public_key(),
-                    weight: 1,
-                }],
-                accounts: Vec::new(),
-                waits: Vec::new(),
-            },
-        },
-    )
-    .unwrap();
-    blk.put_permission_link(&PermissionLinkRow {
-        account: new_acct,
-        code,
-        message_type: n("upsert").as_u64(),
-        required_permission: n("active").as_u64(),
-    })
-    .unwrap();
-    blk.put_resource_limits(&ResourceLimitsRow {
-        owner: new_acct,
-        net_weight: 1_000,
-        cpu_weight: 1_000,
-        ram_bytes: 65_536,
-    })
-    .unwrap();
-    blk.put_resource_usage(&ResourceUsageRow {
-        owner: new_acct,
-        net_usage: UsageAccumulator::default(),
-        cpu_usage: UsageAccumulator::default(),
-        ram_usage: 512,
-    })
-    .unwrap();
-    let mut rls = blk.get_resource_limits_state().unwrap().unwrap();
-    rls.total_ram_bytes = 65_536;
-    blk.put_resource_limits_state(&rls).unwrap();
-    let mut rlc = blk.get_resource_limits_config().unwrap().unwrap();
-    rlc.account_cpu_usage_average_window = 172_801;
-    blk.put_resource_limits_config(&rlc).unwrap();
-
-    let diffs = blk.uncommitted_table_diffs_ordered().unwrap();
-    let block_num = 2u32;
-    let block_id = sha256(b"step3-ship-delta-bench-block-2");
-
-    // Verify all 19 SHIP_TABLE_ORDER tables are emitted!
-    let built = build_ship_block_deltas_ordered(block_num, block_id, &diffs).unwrap();
-    assert_eq!(
-        built.tables.len(),
-        SHIP_TABLE_ORDER.len(),
-        "expected all 19 SHIP_TABLE_ORDER tables in bench workload, got {}",
-        built.tables.len()
-    );
-    (block_num, block_id, diffs)
-}
-
-fn bench_ship_delta_build(warmup: usize, trials: usize) -> BenchStats {
-    let (block_num, block_id, diffs) = build_all_19_ship_table_diffs();
-    const OPS_PER_TRIAL: u64 = 1_500;
-
-    run_trials(
-        "ship_delta_build",
-        "build_ship_block_deltas_ordered + to_ship_bytes across all 19 SHIP_TABLE_ORDER tables",
-        OPS_PER_TRIAL,
-        warmup,
-        trials,
-        || {
-            let t0 = Instant::now();
-            let mut total_bytes = 0u64;
-            for _ in 0..OPS_PER_TRIAL {
-                let deltas =
-                    build_ship_block_deltas_ordered(block_num, block_id, black_box(&diffs))
-                        .unwrap();
-                let wire = deltas.to_ship_bytes().unwrap();
-                total_bytes = total_bytes.wrapping_add(wire.len() as u64);
-            }
-            black_box(total_bytes);
-            t0.elapsed().as_nanos() as u64
-        },
-    )
-}
-
-// =============================================================================
-// Benchmark 6: `snapshot_export` (deterministic v8 snapshot export)
-// =============================================================================
-
-fn bench_snapshot_export(warmup: usize, trials: usize) -> BenchStats {
-    let spec = bench_spec();
-    let wasm = build_kv_upsert_wasm();
-    let mut state = build_savanna_bench_state(&spec, &wasm);
-    let key = bench_producer_key();
-    let auth = Authority {
-        threshold: 1,
-        keys: vec![KeyWeight {
-            key: key.public_key(),
-            weight: 1,
-        }],
-        accounts: Vec::new(),
-        waits: Vec::new(),
-    };
-
-    // Populate multi-table state: 64 accounts/permissions/links, 2,048 KV rows, 512 idx64,
-    // 256 idx128, 256 idx256, 256 idx_double, 256 idx_long_double.
-    let mut rng = SplitMix64::new(0x5733_0000_0000_0006);
-    for i in 0u64..64 {
-        let acct = Name::from_raw(n("useraaaaaaaa").as_u64().wrapping_add(i + 1));
-        state
-            .put_account(&AccountRow {
-                name: acct.as_u64(),
-                creation_date: 2_000_000,
-                abi: Vec::new(),
-            })
-            .unwrap();
-        state
-            .put_account_metadata(&AccountMetadataRow {
-                name: acct.as_u64(),
-                recv_sequence: i,
-                auth_sequence: i,
-                code_sequence: 0,
-                abi_sequence: 0,
-                code_hash: [0u8; 32],
-                last_code_update: 0,
-                flags: 0,
-                vm_type: 0,
-                vm_version: 0,
-            })
-            .unwrap();
+        let mut ps = blk.get_protocol_state().unwrap().unwrap();
+        ps.activated_protocol_features
+            .push(ActivatedProtocolFeature {
+                feature_digest: [0x55; 32],
+                activation_block_num: 2,
+            });
+        blk.put_protocol_state(&ps).unwrap();
         put_chain_permission(
-            &mut state,
+            &mut blk,
             &ChainPermissionRow {
-                owner: acct.as_u64(),
+                owner: new_acct,
                 name: n("active").as_u64(),
                 parent: n("owner").as_u64(),
                 last_updated: 0,
                 last_used: 0,
-                auth: auth.clone(),
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: key.public_key(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                },
             },
         )
         .unwrap();
-        state
-            .put_permission_link(&PermissionLinkRow {
-                account: acct.as_u64(),
-                code: n("benchacct").as_u64(),
-                message_type: n("upsert").as_u64(),
-                required_permission: n("active").as_u64(),
-            })
-            .unwrap();
-        state
-            .put_resource_limits(&ResourceLimitsRow {
-                owner: acct.as_u64(),
-                net_weight: 100,
-                cpu_weight: 100,
-                ram_bytes: 16_384,
-            })
-            .unwrap();
-        state
-            .put_resource_usage(&ResourceUsageRow {
-                owner: acct.as_u64(),
-                cpu_usage: UsageAccumulator::default(),
-                net_usage: UsageAccumulator::default(),
-                ram_usage: 256,
-            })
-            .unwrap();
+        blk.put_permission_link(&PermissionLinkRow {
+            account: new_acct,
+            code,
+            message_type: n("upsert").as_u64(),
+            required_permission: n("active").as_u64(),
+        })
+        .unwrap();
+        blk.put_resource_limits(&ResourceLimitsRow {
+            owner: new_acct,
+            net_weight: 1_000,
+            cpu_weight: 1_000,
+            ram_bytes: 65_536,
+        })
+        .unwrap();
+        blk.put_resource_usage(&ResourceUsageRow {
+            owner: new_acct,
+            net_usage: UsageAccumulator::default(),
+            cpu_usage: UsageAccumulator::default(),
+            ram_usage: 512,
+        })
+        .unwrap();
+        let mut rls = blk.get_resource_limits_state().unwrap().unwrap();
+        rls.total_ram_bytes = 65_536;
+        blk.put_resource_limits_state(&rls).unwrap();
+        let mut rlc = blk.get_resource_limits_config().unwrap().unwrap();
+        rlc.account_cpu_usage_average_window = 172_801;
+        blk.put_resource_limits_config(&rlc).unwrap();
+
+        let diffs = blk.uncommitted_table_diffs_ordered().unwrap();
+        let block_num = 2u32;
+        let block_id = sha256(b"step3-ship-delta-bench-block-2");
+
+        let built = build_ship_block_deltas_ordered(block_num, block_id, &diffs).unwrap();
+        assert_eq!(built.tables.len(), SHIP_TABLE_ORDER.len());
+        Self {
+            meta,
+            block_num,
+            block_id,
+            diffs,
+        }
+    }
+}
+
+impl BenchWorkload for ShipDeltaBuildWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
     }
 
-    let code = n("benchacct").as_u64();
-    let scope = n("benchacct").as_u64();
-    let table = n("items").as_u64();
-    for pk in 0u64..2_048 {
-        let mut payload = [0u8; 64];
-        rng.fill_words(&mut payload);
-        state
-            .kv_store(code, scope, table, code, pk, &payload)
-            .unwrap();
-    }
-    for pk in 0u64..512 {
-        state
-            .idx64_store(code, scope, table, code, pk, rng.next_u64())
-            .unwrap();
-    }
-    for pk in 0u64..256 {
-        let lo = u128::from(rng.next_u64());
-        let hi = u128::from(rng.next_u64());
-        state
-            .idx128_store(code, scope, table, code, pk, (hi << 64) | lo)
-            .unwrap();
-        let mut k256 = [0u8; 32];
-        rng.fill_words(&mut k256);
-        state
-            .idx256_store(code, scope, table, code, pk, Key256::from_le_bytes(k256))
-            .unwrap();
-        state
-            .idx_double_store(
-                code,
-                scope,
-                table,
-                code,
-                pk,
-                Float64Key::new((pk as f64) * 0.375 + 1.0).unwrap(),
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for _ in 0..40u64 {
+            let d = build_ship_block_deltas_ordered(
+                self.block_num,
+                self.block_id,
+                black_box(&self.diffs),
             )
             .unwrap();
-        state
-            .idx_long_double_store(
-                code,
-                scope,
-                table,
-                code,
-                pk,
-                Float128Key::from_bytes((0x3fff_0000_0000_0000u128 + u128::from(pk)).to_le_bytes())
-                    .unwrap(),
+            wake = wake.wrapping_add(d.to_ship_bytes().unwrap().len() as u64);
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut total_bytes = 0u64;
+        for _ in 0..ops {
+            let deltas = build_ship_block_deltas_ordered(
+                self.block_num,
+                self.block_id,
+                black_box(&self.diffs),
             )
             .unwrap();
+            let wire = deltas.to_ship_bytes().unwrap();
+            total_bytes = total_bytes.wrapping_add(wire.len() as u64);
+        }
+        black_box(total_bytes);
+        t0.elapsed().as_nanos() as u64
     }
-    state.flush_uncommitted_to_finalized().unwrap();
-
-    const OPS_PER_TRIAL: u64 = 25;
-    let mut buf = Vec::with_capacity(512 * 1024);
-
-    run_trials(
-        "snapshot_export",
-        "ChainState::export_to_v8_snapshot_writer across populated multi-table state (25 sections)",
-        OPS_PER_TRIAL,
-        warmup,
-        trials,
-        || {
-            let t0 = Instant::now();
-            let mut total_bytes = 0u64;
-            for _ in 0..OPS_PER_TRIAL {
-                buf.clear();
-                let summary = state.export_to_v8_snapshot_writer(&mut buf).unwrap();
-                total_bytes = total_bytes.wrapping_add(summary.uncompressed_bytes);
-            }
-            black_box(total_bytes);
-            t0.elapsed().as_nanos() as u64
-        },
-    )
 }
 
 // =============================================================================
-// Printing & Baseline Noise-Band Comparison
+// Workload 10: `snapshot_export`
+// =============================================================================
+
+struct SnapshotExportWorkload {
+    meta: BenchMeta,
+    state: ChainState<MemBackend>,
+    buf: Vec<u8>,
+}
+
+impl SnapshotExportWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let spec = bench_spec();
+        let wasm = build_kv_upsert_wasm();
+        let mut state = build_savanna_bench_state(&spec, &wasm);
+        let key = bench_producer_key();
+        let auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: key.public_key(),
+                weight: 1,
+            }],
+            accounts: Vec::new(),
+            waits: Vec::new(),
+        };
+
+        let mut rng = SplitMix64::new(0x5733_0000_0000_0006);
+        for i in 0u64..64 {
+            let acct = Name::from_raw(n("useraaaaaaaa").as_u64().wrapping_add(i + 1));
+            state
+                .put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 2_000_000,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+            state
+                .put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: i,
+                    auth_sequence: i,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: 0,
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+            put_chain_permission(
+                &mut state,
+                &ChainPermissionRow {
+                    owner: acct.as_u64(),
+                    name: n("active").as_u64(),
+                    parent: n("owner").as_u64(),
+                    last_updated: 0,
+                    last_used: 0,
+                    auth: auth.clone(),
+                },
+            )
+            .unwrap();
+            state
+                .put_permission_link(&PermissionLinkRow {
+                    account: acct.as_u64(),
+                    code: n("benchacct").as_u64(),
+                    message_type: n("upsert").as_u64(),
+                    required_permission: n("active").as_u64(),
+                })
+                .unwrap();
+            state
+                .put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: 100,
+                    cpu_weight: 100,
+                    ram_bytes: 16_384,
+                })
+                .unwrap();
+            state
+                .put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    cpu_usage: UsageAccumulator::default(),
+                    net_usage: UsageAccumulator::default(),
+                    ram_usage: 256,
+                })
+                .unwrap();
+        }
+
+        let code = n("benchacct").as_u64();
+        let scope = n("benchacct").as_u64();
+        let table = n("items").as_u64();
+        for pk in 0u64..2_048 {
+            let mut payload = [0u8; 64];
+            rng.fill_words(&mut payload);
+            state
+                .kv_store(code, scope, table, code, pk, &payload)
+                .unwrap();
+        }
+        for pk in 0u64..512 {
+            state
+                .idx64_store(code, scope, table, code, pk, rng.next_u64())
+                .unwrap();
+        }
+        for pk in 0u64..256 {
+            let lo = u128::from(rng.next_u64());
+            let hi = u128::from(rng.next_u64());
+            state
+                .idx128_store(code, scope, table, code, pk, (hi << 64) | lo)
+                .unwrap();
+            let mut k256 = [0u8; 32];
+            rng.fill_words(&mut k256);
+            state
+                .idx256_store(code, scope, table, code, pk, Key256::from_le_bytes(k256))
+                .unwrap();
+            state
+                .idx_double_store(
+                    code,
+                    scope,
+                    table,
+                    code,
+                    pk,
+                    Float64Key::new((pk as f64) * 0.375 + 1.0).unwrap(),
+                )
+                .unwrap();
+            state
+                .idx_long_double_store(
+                    code,
+                    scope,
+                    table,
+                    code,
+                    pk,
+                    Float128Key::from_bytes(
+                        (0x3fff_0000_0000_0000u128 + u128::from(pk)).to_le_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        state.flush_uncommitted_to_finalized().unwrap();
+
+        Self {
+            meta,
+            state,
+            buf: Vec::with_capacity(512 * 1024),
+        }
+    }
+}
+
+impl BenchWorkload for SnapshotExportWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        self.buf.clear();
+        let w = self
+            .state
+            .export_to_v8_snapshot_writer(&mut self.buf)
+            .unwrap();
+        black_box(w.uncompressed_bytes);
+
+        let t0 = Instant::now();
+        let mut total_bytes = 0u64;
+        for _ in 0..ops {
+            self.buf.clear();
+            let summary = self
+                .state
+                .export_to_v8_snapshot_writer(&mut self.buf)
+                .unwrap();
+            total_bytes = total_bytes.wrapping_add(summary.uncompressed_bytes);
+        }
+        black_box(total_bytes);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+// =============================================================================
+// Persistent Interleaved A/B Worker Protocol (`--ab-worker`)
+// =============================================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerPrepReply {
+    ops_per_trial: u64,
+    max_regression_pct: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerRunReply {
+    elapsed_ns: u64,
+}
+
+fn run_ab_worker() -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    let mut active: Option<Box<dyn BenchWorkload>> = None;
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res.context("reading worker command")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "QUIT" {
+            break;
+        } else if let Some(name) = trimmed.strip_prefix("PREP ") {
+            let w = build_workload(name.trim())?;
+            let meta = w.meta();
+            active = Some(w);
+            let reply = WorkerPrepReply {
+                ops_per_trial: meta.ops_per_trial,
+                max_regression_pct: meta.max_regression_pct,
+            };
+            serde_json::to_writer(&mut stdout, &reply)?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+        } else if trimmed == "RUN" {
+            let w = active
+                .as_mut()
+                .context("RUN received before PREP in --ab-worker")?;
+            let elapsed_ns = w.run_trial_ns();
+            let reply = WorkerRunReply { elapsed_ns };
+            serde_json::to_writer(&mut stdout, &reply)?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+        } else {
+            bail!("unknown --ab-worker command: {trimmed}");
+        }
+    }
+    Ok(())
+}
+
+struct WorkerHandle {
+    label: &'static str,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WorkerHandle {
+    fn spawn(label: &'static str, binary: &Path) -> Result<Self> {
+        let mut child = Command::new(binary)
+            .arg("--ab-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("spawning {label} worker {}", binary.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .with_context(|| format!("missing stdin on {label} worker"))?;
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .with_context(|| format!("missing stdout on {label} worker"))?,
+        );
+        Ok(Self {
+            label,
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn prep(&mut self, bench_name: &str) -> Result<WorkerPrepReply> {
+        writeln!(self.stdin, "PREP {bench_name}")?;
+        self.stdin.flush()?;
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line)?;
+        ensure!(
+            n > 0,
+            "{} worker exited unexpectedly during PREP {bench_name}",
+            self.label
+        );
+        serde_json::from_str(&line)
+            .with_context(|| format!("decoding PREP reply from {} worker", self.label))
+    }
+
+    fn run_trial(&mut self) -> Result<u64> {
+        writeln!(self.stdin, "RUN")?;
+        self.stdin.flush()?;
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line)?;
+        ensure!(
+            n > 0,
+            "{} worker exited unexpectedly during RUN",
+            self.label
+        );
+        let reply: WorkerRunReply = serde_json::from_str(&line)
+            .with_context(|| format!("decoding RUN reply from {} worker", self.label))?;
+        Ok(reply.elapsed_ns)
+    }
+
+    fn shutdown(mut self) -> Result<()> {
+        let _ = writeln!(self.stdin, "QUIT");
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let status = self.child.wait()?;
+        ensure!(
+            status.success(),
+            "{} worker exited with status {status}",
+            self.label
+        );
+        Ok(())
+    }
+}
+
+struct InterleavedRow {
+    base: BenchStats,
+    pr: BenchStats,
+    median_delta_pct: f64,
+    paired_median_delta_pct: f64,
+    regressed: bool,
+}
+
+fn run_interleaved_ab(
+    base_binary: &Path,
+    warmup: usize,
+    trials: usize,
+    json_out: Option<&Path>,
+) -> Result<bool> {
+    let self_binary = std::env::current_exe().context("locating current benchmark binary")?;
+    let mut base_worker = WorkerHandle::spawn("base", base_binary)?;
+    let mut pr_worker = WorkerHandle::spawn("pr", &self_binary)?;
+
+    let mut rows = Vec::with_capacity(BENCH_CATALOG.len());
+    let mut pr_stats_all = Vec::with_capacity(BENCH_CATALOG.len());
+
+    for &meta in BENCH_CATALOG {
+        let base_prep = base_worker.prep(meta.name)?;
+        let pr_prep = pr_worker.prep(meta.name)?;
+        ensure!(
+            base_prep.ops_per_trial == pr_prep.ops_per_trial,
+            "ops_per_trial mismatch for '{}': base={} vs pr={}",
+            meta.name,
+            base_prep.ops_per_trial,
+            pr_prep.ops_per_trial
+        );
+
+        let mut base_samples = Vec::with_capacity(trials);
+        let mut pr_samples = Vec::with_capacity(trials);
+        let mut paired_deltas = Vec::with_capacity(trials);
+
+        for round in 0..(warmup + trials) {
+            let (base_ns, pr_ns) = if round.is_multiple_of(2) {
+                let b = base_worker.run_trial()?;
+                let p = pr_worker.run_trial()?;
+                (b, p)
+            } else {
+                let p = pr_worker.run_trial()?;
+                let b = base_worker.run_trial()?;
+                (b, p)
+            };
+
+            if round >= warmup {
+                let b_per_op = base_ns as f64 / meta.ops_per_trial as f64;
+                let p_per_op = pr_ns as f64 / meta.ops_per_trial as f64;
+                base_samples.push(b_per_op);
+                pr_samples.push(p_per_op);
+                if b_per_op > 0.0 {
+                    paired_deltas.push(((p_per_op - b_per_op) / b_per_op) * 100.0);
+                }
+            }
+        }
+
+        let base_stats = compute_stats(meta, &base_samples);
+        let pr_stats = compute_stats(meta, &pr_samples);
+        let median_delta_pct = if base_stats.median_ns_per_op > 0.0 {
+            ((pr_stats.median_ns_per_op - base_stats.median_ns_per_op)
+                / base_stats.median_ns_per_op)
+                * 100.0
+        } else {
+            0.0
+        };
+        paired_deltas.sort_by(|a, b| a.total_cmp(b));
+        let paired_median_delta_pct = if paired_deltas.is_empty() {
+            0.0
+        } else {
+            percentile_sorted(&paired_deltas, 0.50)
+        };
+        let regressed = median_delta_pct > meta.max_regression_pct;
+        pr_stats_all.push(pr_stats.clone());
+        rows.push(InterleavedRow {
+            base: base_stats,
+            pr: pr_stats,
+            median_delta_pct,
+            paired_median_delta_pct,
+            regressed,
+        });
+    }
+
+    base_worker.shutdown()?;
+    pr_worker.shutdown()?;
+
+    let build_profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    println!(
+        "\nStep 3 Interleaved A/B Results (profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!(
+        "{:<30} {:>11} {:>11} {:>9} {:>10} {:>8} {:>8} {:>8} {:>10}",
+        "benchmark",
+        "base(ns)",
+        "pr(ns)",
+        "delta(%)",
+        "paired(%)",
+        "b_iqr%",
+        "p_iqr%",
+        "gate(%)",
+        "status"
+    );
+    println!("{}", "-".repeat(113));
+
+    let mut all_pass = true;
+    for r in &rows {
+        if r.regressed {
+            all_pass = false;
+        }
+        let status = if r.regressed {
+            "REGRESSION"
+        } else if r.median_delta_pct < -r.pr.max_regression_pct {
+            "FASTER"
+        } else {
+            "PASS"
+        };
+        println!(
+            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+10.2} {:>8.2} {:>8.2} {:>8.2} {:>10}",
+            r.pr.name,
+            r.base.median_ns_per_op,
+            r.pr.median_ns_per_op,
+            r.median_delta_pct,
+            r.paired_median_delta_pct,
+            r.base.iqr_pct,
+            r.pr.iqr_pct,
+            r.pr.max_regression_pct,
+            status
+        );
+    }
+
+    if let Some(out_path) = json_out {
+        let report = BenchReport {
+            schema_version: 2,
+            build_profile: build_profile.to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            warmup,
+            trials,
+            benchmarks: pr_stats_all,
+        };
+        fs::write(out_path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("writing JSON report to {}", out_path.display()))?;
+    }
+
+    Ok(all_pass)
+}
+
+// =============================================================================
+// Standalone Runner & `--compare` Quick Check
 // =============================================================================
 
 fn print_results_table(report: &BenchReport) {
@@ -1451,7 +2214,7 @@ fn print_results_table(report: &BenchReport) {
         report.build_profile, report.os, report.arch, report.warmup, report.trials
     );
     println!(
-        "{:<26} {:>10} {:>12} {:>12} {:>12} {:>12} {:>8} {:>8} {:>10}",
+        "{:<30} {:>10} {:>11} {:>11} {:>11} {:>11} {:>7} {:>7} {:>8}",
         "benchmark",
         "ops/trial",
         "median(ns)",
@@ -1460,12 +2223,12 @@ fn print_results_table(report: &BenchReport) {
         "max(ns)",
         "iqr(%)",
         "cv(%)",
-        "band(%)"
+        "gate(%)"
     );
-    println!("{}", "-".repeat(116));
+    println!("{}", "-".repeat(114));
     for b in &report.benchmarks {
         println!(
-            "{:<26} {:>10} {:>12.2} {:>12.2} {:>12.2} {:>12.2} {:>8.2} {:>8.2} {:>10.2}",
+            "{:<30} {:>10} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>7.2} {:>7.2} {:>8.2}",
             b.name,
             b.ops_per_trial,
             b.median_ns_per_op,
@@ -1474,21 +2237,21 @@ fn print_results_table(report: &BenchReport) {
             b.max_ns_per_op,
             b.iqr_pct,
             b.cv_pct,
-            b.noise_band_pct
+            b.max_regression_pct
         );
     }
 }
 
-fn compare_against_baseline(current: &BenchReport, baseline_path: &PathBuf) -> Result<bool> {
+fn compare_against_baseline(current: &BenchReport, baseline_path: &Path) -> Result<bool> {
     let raw = fs::read_to_string(baseline_path)
         .with_context(|| format!("reading baseline JSON {}", baseline_path.display()))?;
     let baseline: BenchReport = serde_json::from_str(&raw)
         .with_context(|| format!("parsing baseline JSON {}", baseline_path.display()))?;
 
-    println!("\nComparison vs. Baseline (gate: delta_pct <= +baseline.noise_band_pct)");
+    println!("\nQuick Comparison vs. Baseline JSON (gate: delta_pct <= +max_regression_pct)");
     println!(
-        "{:<26} {:>12} {:>12} {:>10} {:>10} {:>10}",
-        "benchmark", "base(ns)", "curr(ns)", "delta(%)", "band(%)", "status"
+        "{:<30} {:>11} {:>11} {:>10} {:>9} {:>10}",
+        "benchmark", "base(ns)", "curr(ns)", "delta(%)", "gate(%)", "status"
     );
     println!("{}", "-".repeat(86));
 
@@ -1502,28 +2265,72 @@ fn compare_against_baseline(current: &BenchReport, baseline_path: &PathBuf) -> R
         } else {
             0.0
         };
-        let regressed = delta_pct > base.noise_band_pct;
+        let limit = curr.max_regression_pct;
+        let regressed = delta_pct > limit;
         if regressed {
             all_pass = false;
         }
         let status = if regressed {
             "REGRESSION"
-        } else if delta_pct < -base.noise_band_pct {
+        } else if delta_pct < -limit {
             "FASTER"
         } else {
             "PASS"
         };
         println!(
-            "{:<26} {:>12.2} {:>12.2} {:>+10.2} {:>10.2} {:>10}",
-            curr.name,
-            base.median_ns_per_op,
-            curr.median_ns_per_op,
-            delta_pct,
-            base.noise_band_pct,
-            status
+            "{:<30} {:>11.2} {:>11.2} {:>+10.2} {:>9.2} {:>10}",
+            curr.name, base.median_ns_per_op, curr.median_ns_per_op, delta_pct, limit, status
         );
     }
     Ok(all_pass)
+}
+
+fn run_standalone(
+    warmup: usize,
+    trials: usize,
+    json_out: Option<&Path>,
+    compare: Option<&Path>,
+) -> Result<bool> {
+    let mut benchmarks = Vec::with_capacity(BENCH_CATALOG.len());
+    for &meta in BENCH_CATALOG {
+        let mut w = build_workload(meta.name)?;
+        for _ in 0..warmup {
+            black_box(w.run_trial_ns());
+        }
+        let mut samples = Vec::with_capacity(trials);
+        for _ in 0..trials {
+            let ns = w.run_trial_ns();
+            samples.push(ns as f64 / meta.ops_per_trial as f64);
+        }
+        benchmarks.push(compute_stats(meta, &samples));
+    }
+
+    let report = BenchReport {
+        schema_version: 2,
+        build_profile: if cfg!(debug_assertions) {
+            "debug".to_owned()
+        } else {
+            "release".to_owned()
+        },
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        warmup,
+        trials,
+        benchmarks,
+    };
+
+    print_results_table(&report);
+
+    if let Some(out_path) = json_out {
+        fs::write(out_path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("writing JSON report to {}", out_path.display()))?;
+    }
+
+    if let Some(baseline_path) = compare {
+        return compare_against_baseline(&report, baseline_path);
+    }
+
+    Ok(true)
 }
 
 fn main() -> ExitCode {
@@ -1531,7 +2338,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
             eprintln!(
-                "ERROR: One or more Step 3 hot paths regressed beyond baseline noise_band_pct."
+                "ERROR: One or more Step 3 hot paths regressed beyond fixed max_regression_pct gate."
             );
             ExitCode::FAILURE
         }
@@ -1544,44 +2351,25 @@ fn main() -> ExitCode {
 
 fn run() -> Result<bool> {
     let cli = Cli::parse();
+    if cli.ab_worker {
+        run_ab_worker()?;
+        return Ok(true);
+    }
     if cli.trials == 0 {
         bail!("--trials must be >= 1");
     }
-
-    let benchmarks = vec![
-        bench_host_call_by_id(cli.warmup, cli.trials),
-        bench_extension_intrinsic_call(cli.warmup, cli.trials),
-        bench_per_tx_apply(cli.warmup, cli.trials),
-        bench_state_point_lookup(cli.warmup, cli.trials),
-        bench_ship_delta_build(cli.warmup, cli.trials),
-        bench_snapshot_export(cli.warmup, cli.trials),
-    ];
-
-    let report = BenchReport {
-        schema_version: 1,
-        build_profile: if cfg!(debug_assertions) {
-            "debug".to_owned()
-        } else {
-            "release".to_owned()
-        },
-        os: std::env::consts::OS.to_owned(),
-        arch: std::env::consts::ARCH.to_owned(),
-        warmup: cli.warmup,
-        trials: cli.trials,
-        benchmarks,
-    };
-
-    print_results_table(&report);
-
-    if let Some(out_path) = &cli.json_out {
-        let json = serde_json::to_string_pretty(&report)?;
-        fs::write(out_path, json)
-            .with_context(|| format!("writing JSON report to {}", out_path.display()))?;
+    if cli.interleave_base.is_some() && cli.compare.is_some() {
+        bail!("--interleave-base and --compare are mutually exclusive");
     }
 
-    if let Some(baseline_path) = &cli.compare {
-        return compare_against_baseline(&report, baseline_path);
+    if let Some(base_binary) = &cli.interleave_base {
+        return run_interleaved_ab(base_binary, cli.warmup, cli.trials, cli.json_out.as_deref());
     }
 
-    Ok(true)
+    run_standalone(
+        cli.warmup,
+        cli.trials,
+        cli.json_out.as_deref(),
+        cli.compare.as_deref(),
+    )
 }
