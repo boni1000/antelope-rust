@@ -248,6 +248,10 @@ impl HostContext for RecordingHost {
         self.receiver
     }
 
+    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+        None
+    }
+
     fn check_deadline(&self) -> Result<(), TrapKind> {
         let count = self.deadline_polls.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(limit) = self.max_deadline_polls

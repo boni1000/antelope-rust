@@ -7,15 +7,25 @@
 //! backends) run plain MVP WebAssembly behind a uniform engine trait.
 
 pub mod config;
+pub mod host_registry;
 pub mod profile;
 pub mod rewriter;
 pub mod signatures;
 pub mod validator;
 
 pub use config::{ParserRelaxations, ValidationMode, WasmConfig, WasmConfigError};
+pub use host_registry::{
+    ALL_BUILTIN_EXTENSION_IDS, ALL_INTRINSIC_IDS, BUILTIN_EXTENSION_ID_COUNT,
+    BUILTIN_HOST_FUNCTION_COUNT, BuiltinExtensionId, HostActivation, HostActivationPolicy,
+    HostFunctionEntry, HostFunctionId, HostFunctionOwnership, HostFunctionRegistry,
+    HostRegistryError, INTRINSIC_ID_COUNT, IntrinsicId, ModuleHostFunctionSpec,
+    SPRING_INTRINSIC_ID_COUNT, UNKNOWN_INTRINSIC_ID, lookup_builtin_host_function_id,
+    lookup_intrinsic_id,
+};
 pub use profile::{
     ExecutionProfile, FrontendError, LegacyProfile, ModernProfile, PQ_ENV_HOST_SIGNATURES,
-    ProfileId, ValidatedModule, WasmFrontend, is_pq_intrinsic, lookup_pq_host_signature,
+    ProfileId, RegistryExecutionProfile, ValidatedModule, WasmFrontend, is_pq_intrinsic,
+    lookup_pq_host_signature,
 };
 pub use rewriter::{
     ActiveDataSegment, AntelopeModuleRewriter, CallDepthPolicy, InternalExportNames,

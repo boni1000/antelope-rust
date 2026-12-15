@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use antelope_wasm_engine::{Checksum256, EngineError};
+use antelope_wasm_engine::{Checksum256, EngineError, HostFunctionId};
 use antelope_wasm_frontend::InternalExportNames;
 use wasmtime::Engine;
 
@@ -110,6 +110,8 @@ pub(crate) struct TieredCompileJob {
     pub cache_dir: Option<PathBuf>,
     pub internal_exports: Arc<InternalExportNames>,
     pub initial_data: Arc<Vec<PreparedDataSegment>>,
+    pub host_registry_fingerprint: Option<Checksum256>,
+    pub resolved_env_imports: Arc<Vec<(String, HostFunctionId)>>,
     pub promotion_slot: Arc<OnceLock<PromotionOutcome>>,
     pub winch_pool: Arc<Mutex<Vec<PooledInstance>>>,
 }
@@ -295,6 +297,8 @@ fn worker_loop(
                 cl_module,
                 &job.internal_exports,
                 job.initial_data,
+                job.host_registry_fingerprint,
+                &job.resolved_env_imports,
             ) {
                 Ok(cl_backend) => {
                     if job

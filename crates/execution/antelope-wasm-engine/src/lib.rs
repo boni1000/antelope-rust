@@ -9,7 +9,12 @@ pub mod intrinsics;
 pub use antelope_primitives::{Checksum256, Name};
 use antelope_wasm_frontend::{ProfileId, RewrittenModule};
 pub use intrinsics::{
-    ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
+    ALL_BUILTIN_EXTENSION_IDS, ALL_INTRINSIC_IDS, BUILTIN_EXTENSION_ID_COUNT,
+    BUILTIN_HOST_FUNCTION_COUNT, BuiltinExtensionId, HostActivation, HostActivationPolicy,
+    HostFunctionEntry, HostFunctionId, HostFunctionOwnership, HostFunctionRegistry,
+    HostRegistryError, INTRINSIC_ID_COUNT, IntrinsicId, ModuleHostFunctionSpec,
+    SPRING_INTRINSIC_ID_COUNT, UNKNOWN_INTRINSIC_ID, lookup_builtin_host_function_id,
+    lookup_intrinsic_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -151,6 +156,11 @@ pub enum EngineError {
 pub trait HostContext {
     /// Returns the account currently receiving the action.
     fn receiver(&self) -> Name;
+
+    /// Returns the active [`HostFunctionRegistry`] governing numeric host-function IDs
+    /// for this host context, or `None` for minimal synthetic test doubles that dispatch
+    /// purely by symbol name.
+    fn host_registry(&self) -> Option<&HostFunctionRegistry>;
 
     /// Checks whether the transaction wall-clock deadline has been exceeded.
     fn check_deadline(&self) -> Result<(), TrapKind>;
@@ -305,6 +315,10 @@ mod tests {
         impl HostContext for DummyHost {
             fn receiver(&self) -> Name {
                 Name::EMPTY
+            }
+
+            fn host_registry(&self) -> Option<&HostFunctionRegistry> {
+                None
             }
 
             fn check_deadline(&self) -> Result<(), TrapKind> {

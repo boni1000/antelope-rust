@@ -2,7 +2,7 @@
 //! and unified [`WasmFrontend`] entry point.
 
 use core::fmt;
-use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 use antelope_primitives::Checksum256;
 use antelope_softfloat::SoftFloatOp;
@@ -10,18 +10,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{ParserRelaxations, ValidationMode, WasmConfig, WasmConfigError};
+use crate::host_registry::{HostActivationPolicy, HostFunctionId, HostFunctionRegistry};
 use crate::rewriter::{
     AntelopeModuleRewriter, CallDepthPolicy, ModuleRewriter, RewrittenModule, SoftFloatPlacement,
 };
-use crate::signatures::{
-    FEAT_GENESIS, HostFnSignature, RSA_SHA256_VERIFY_HOST_SIGNATURE, WasmValType,
-    is_modern_crypto_intrinsic, lookup_modern_crypto_host_signature,
-    lookup_modern_crypto_v2_host_signature,
-};
-use crate::validator::{
-    decode_mvp_module_unchecked_host, encode_mvp_module, validate_legacy_module,
-    validate_module_with_external_import_check,
-};
+use crate::signatures::{FEAT_GENESIS, HostFnSignature, WasmValType};
+use crate::validator::{validate_module_with_external_import_check, validate_module_with_registry};
 
 /// Consensus execution profile identifier carried on `setcode` and `code_object`.
 ///
@@ -200,16 +194,25 @@ pub struct ValidatedModule {
     pub uses_memory_grow: bool,
     /// Distinct SoftFloat operations referenced in the module body.
     pub used_softfloat_ops: Vec<SoftFloatOp>,
+    /// Deterministic SHA-256 fingerprint of the [`HostFunctionRegistry`] that validated
+    /// this module (`None` only for unchecked/external-import-check modules).
+    pub host_registry_fingerprint: Option<Checksum256>,
+    /// Link-time `"env"` host import numeric IDs resolved from the execution profile's
+    /// [`HostFunctionRegistry`].
+    pub resolved_env_imports: Vec<(String, HostFunctionId)>,
 }
 
 /// Frozen front-end consensus profile trait.
 ///
 /// An execution profile owns all consensus-visible module acceptance rules,
-/// parser relaxations, and call-depth semantics, isolating them from concrete
-/// execution engines.
+/// host-function registry membership, parser relaxations, and call-depth semantics,
+/// isolating them from concrete execution engines.
 pub trait ExecutionProfile: Send + Sync {
     /// Returns the consensus `(vm_type, vm_version)` identifier of this profile.
     fn profile_id(&self) -> ProfileId;
+
+    /// Returns the unified [`HostFunctionRegistry`] owned by this execution profile.
+    fn host_registry(&self) -> &HostFunctionRegistry;
 
     /// Returns the exact parser relaxations active for `mode`.
     fn parser_relaxations(&self, mode: ValidationMode) -> ParserRelaxations;
@@ -217,8 +220,21 @@ pub trait ExecutionProfile: Send + Sync {
     /// Returns the call-depth counting policy for this profile.
     fn call_depth_policy(&self) -> CallDepthPolicy;
 
+    /// Validates raw contract WASM under `mode`, `config`, the active `env.*`
+    /// intrinsic whitelist, and the active [`HostActivationPolicy`].
+    #[allow(clippy::too_many_arguments)]
+    fn validate_with_policy(
+        &self,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
+    ) -> Result<ValidatedModule, FrontendError>;
+
     /// Validates raw contract WASM under `mode`, `config`, and the active `env.*`
-    /// intrinsic whitelist.
+    /// intrinsic whitelist with [`HostActivationPolicy::EMPTY`].
     fn validate(
         &self,
         code_hash: Checksum256,
@@ -226,7 +242,16 @@ pub trait ExecutionProfile: Send + Sync {
         mode: ValidationMode,
         config: &WasmConfig,
         whitelisted_intrinsics: &[&str],
-    ) -> Result<ValidatedModule, FrontendError>;
+    ) -> Result<ValidatedModule, FrontendError> {
+        self.validate_with_policy(
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            &HostActivationPolicy::EMPTY,
+        )
+    }
 }
 
 /// Legacy Antelope execution profile (`ProfileId::LEGACY = (0, 0)`).
@@ -238,6 +263,10 @@ impl ExecutionProfile for LegacyProfile {
         ProfileId::LEGACY
     }
 
+    fn host_registry(&self) -> &HostFunctionRegistry {
+        HostFunctionRegistry::builtin()
+    }
+
     fn parser_relaxations(&self, mode: ValidationMode) -> ParserRelaxations {
         ParserRelaxations::for_mode(mode)
     }
@@ -246,40 +275,44 @@ impl ExecutionProfile for LegacyProfile {
         CallDepthPolicy::LEGACY
     }
 
-    fn validate(
+    fn validate_with_policy(
         &self,
         code_hash: Checksum256,
         wasm: &[u8],
         mode: ValidationMode,
         config: &WasmConfig,
         whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
     ) -> Result<ValidatedModule, FrontendError> {
-        validate_legacy_module(code_hash, wasm, mode, config, whitelisted_intrinsics)
+        validate_module_with_registry(
+            ProfileId::LEGACY,
+            self.host_registry(),
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            policy,
+        )
     }
 }
 
 /// Modern Antelope execution profile (`ProfileId::MODERN = (0, 1)`).
 ///
 /// Preserves all WebAssembly 1.0 MVP validation rules and `WasmConfig` deploy caps while
-/// permitting post-quantum (`env.mldsa_verify`, `env.lms_verify`) and Modern Crypto V1
-/// cross-chain verification (`env.ed25519_verify`, `env.schnorr_bip340_verify`,
-/// `env.p256_verify`) imports when whitelisted.
+/// permitting post-quantum (`env.mldsa_verify`, `env.lms_verify`, `env.fndsa_verify`) and
+/// Modern Crypto V1 cross-chain verification (`env.ed25519_verify`,
+/// `env.schnorr_bip340_verify`, `env.p256_verify`) imports when whitelisted.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ModernProfile;
-
-/// All extension `env.*` intrinsics eligible under [`ModernProfile`] `(0, 1)`.
-const MODERN_PROFILE_EXTENSION_INTRINSICS: [&str; 6] = [
-    "mldsa_verify",
-    "lms_verify",
-    "fndsa_verify",
-    "ed25519_verify",
-    "schnorr_bip340_verify",
-    "p256_verify",
-];
 
 impl ExecutionProfile for ModernProfile {
     fn profile_id(&self) -> ProfileId {
         ProfileId::MODERN
+    }
+
+    fn host_registry(&self) -> &HostFunctionRegistry {
+        HostFunctionRegistry::builtin()
     }
 
     fn parser_relaxations(&self, mode: ValidationMode) -> ParserRelaxations {
@@ -290,261 +323,183 @@ impl ExecutionProfile for ModernProfile {
         CallDepthPolicy::LEGACY
     }
 
-    fn validate(
+    fn validate_with_policy(
         &self,
         code_hash: Checksum256,
         wasm: &[u8],
         mode: ValidationMode,
         config: &WasmConfig,
         whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
     ) -> Result<ValidatedModule, FrontendError> {
-        validate_module_with_extension_policy(
+        validate_module_with_registry(
             ProfileId::MODERN,
+            self.host_registry(),
             code_hash,
             wasm,
             mode,
             config,
             whitelisted_intrinsics,
-            &MODERN_PROFILE_EXTENSION_INTRINSICS,
+            policy,
         )
     }
 }
 
-fn is_allowed_extension_for_profile(profile_id: ProfileId, name: &str) -> bool {
-    is_pq_intrinsic(name)
-        || name == RSA_SHA256_VERIFY_HOST_SIGNATURE.name
-        || lookup_modern_crypto_v2_host_signature("env", name).is_some()
-        || name == "ed25519_verify"
-        || (profile_id.is_modern() && is_modern_crypto_intrinsic(name))
-}
-
-fn lookup_extension_signature_for_profile(
+/// Custom [`ExecutionProfile`] backed by a caller-constructed [`HostFunctionRegistry`]
+/// (e.g. a non-Spring profile such as `test_v0` that registers additional module host
+/// functions while preserving all 200 core intrinsics untouched).
+#[derive(Clone, Debug)]
+pub struct RegistryExecutionProfile {
     profile_id: ProfileId,
-    module: &str,
-    name: &str,
-) -> Option<&'static HostFnSignature> {
-    if module == RSA_SHA256_VERIFY_HOST_SIGNATURE.module
-        && name == RSA_SHA256_VERIFY_HOST_SIGNATURE.name
-    {
-        return Some(&RSA_SHA256_VERIFY_HOST_SIGNATURE);
-    }
-    if let Some(sig) = lookup_pq_host_signature(module, name)
-        .or_else(|| lookup_modern_crypto_v2_host_signature(module, name))
-    {
-        return Some(sig);
-    }
-    if name == "ed25519_verify" || profile_id.is_modern() {
-        return lookup_modern_crypto_host_signature(module, name);
-    }
-    None
+    registry: Arc<HostFunctionRegistry>,
+    call_depth_policy: CallDepthPolicy,
 }
 
-fn validate_module_with_extension_policy(
-    profile_id: ProfileId,
-    code_hash: Checksum256,
-    wasm: &[u8],
-    mode: ValidationMode,
-    config: &WasmConfig,
-    whitelisted_intrinsics: &[&str],
-    enabled_custom_intrinsics: &[&str],
-) -> Result<ValidatedModule, FrontendError> {
-    if !profile_id.is_legacy() && !profile_id.is_modern() {
-        return Err(FrontendError::UnsupportedProfile(profile_id));
-    }
-    config.validate()?;
-    let enforce_deploy_caps = mode == ValidationMode::Setcode;
-    if enforce_deploy_caps && wasm.len() > config.max_module_bytes as usize {
-        return Err(FrontendError::ModuleTooLarge {
-            actual: wasm.len(),
-            limit: config.max_module_bytes,
-        });
-    }
-
-    let whitelist_set: BTreeSet<&str> = whitelisted_intrinsics.iter().copied().collect();
-    let allowed_ext: BTreeSet<&str> = enabled_custom_intrinsics
-        .iter()
-        .copied()
-        .filter(|name| {
-            is_allowed_extension_for_profile(profile_id, name)
-                && (!enforce_deploy_caps || whitelist_set.contains(name))
-        })
-        .collect();
-
-    if allowed_ext.is_empty() {
-        let mut validated =
-            validate_legacy_module(code_hash, wasm, mode, config, whitelisted_intrinsics)?;
-        validated.profile = profile_id;
-        return Ok(validated);
-    }
-
-    // Fast path: contracts that do not reference extension intrinsics run through the exact
-    // untouched legacy validator (preserving every Apply-mode relaxation bit-for-bit).
-    let legacy_err =
-        match validate_legacy_module(code_hash, wasm, mode, config, whitelisted_intrinsics) {
-            Ok(mut validated) => {
-                validated.profile = profile_id;
-                return Ok(validated);
-            }
-            Err(err) => err,
-        };
-
-    // Decode the canonical MVP structure to check whether the only delta from the 197
-    // Spring intrinsics is an explicitly allowed extension import.
-    let decoded = match decode_mvp_module_unchecked_host(wasm) {
-        Ok(m) => m,
-        Err(_) => return Err(legacy_err),
-    };
-
-    let has_ext_import = decoded
-        .imports
-        .iter()
-        .any(|imp| imp.module == "env" && is_allowed_extension_for_profile(profile_id, &imp.field));
-    if !has_ext_import {
-        return Err(legacy_err);
-    }
-
-    let mut surrogate = decoded.clone();
-    let mut used_surrogates = BTreeSet::new();
-    for imp in &mut surrogate.imports {
-        if imp.module == "env" && is_allowed_extension_for_profile(profile_id, &imp.field) {
-            if enforce_deploy_caps && (imp.field.len() as u32) > config.max_symbol_bytes {
-                return Err(FrontendError::ValidationFailed {
-                    reason: format!(
-                        "symbol byte length {} exceeds max_symbol_bytes ({})",
-                        imp.field.len(),
-                        config.max_symbol_bytes
-                    ),
-                });
-            }
-            if !allowed_ext.contains(imp.field.as_str()) {
-                return Err(FrontendError::ValidationFailed {
-                    reason: format!("no mapping for imported function env.{}", imp.field),
-                });
-            }
-            let expected =
-                lookup_extension_signature_for_profile(profile_id, &imp.module, &imp.field)
-                    .ok_or_else(|| FrontendError::ValidationFailed {
-                        reason: format!(
-                            "missing extension host signature for {}.{}",
-                            imp.module, imp.field
-                        ),
-                    })?;
-            let func_ty = decoded.types.get(imp.type_idx as usize).ok_or_else(|| {
-                FrontendError::ValidationFailed {
-                    reason: format!("import references out-of-bounds type {}", imp.type_idx),
-                }
-            })?;
-            if func_ty.params.as_slice() != expected.params
-                || func_ty.results.as_slice() != expected.results
-            {
-                return Err(FrontendError::ValidationFailed {
-                    reason: format!(
-                        "signature mismatch on imported function {}.{}",
-                        imp.module, imp.field
-                    ),
-                });
-            }
-            // Use a shorter Spring symbol of the same signature to retain all WasmConfig
-            // bounds and apply-export checks. Only the validation copy is changed.
-            let symbol = match expected.params.len() {
-                4 => "get_action",
-                6 => "k1_recover",
-                8 => "mod_exp",
-                _ => {
-                    return Err(FrontendError::ValidationFailed {
-                        reason: format!("unsupported extension signature for env.{}", imp.field),
-                    });
-                }
-            };
-            used_surrogates.insert(symbol);
-            imp.field = symbol.to_owned();
+impl RegistryExecutionProfile {
+    /// Constructs a new [`RegistryExecutionProfile`] with [`CallDepthPolicy::LEGACY`].
+    pub fn new(profile_id: ProfileId, registry: Arc<HostFunctionRegistry>) -> Self {
+        Self {
+            profile_id,
+            registry,
+            call_depth_policy: CallDepthPolicy::LEGACY,
         }
     }
 
-    // Allowing a surrogate for validation must never authorize a real import of that
-    // name. Check the original module before extending the temporary whitelist.
-    let mut surrogate_wl = whitelisted_intrinsics.to_vec();
-    for symbol in used_surrogates {
-        if whitelist_set.contains(symbol) {
-            continue;
-        }
-        if enforce_deploy_caps
-            && decoded
-                .imports
-                .iter()
-                .any(|imp| imp.module == "env" && imp.field == symbol)
-        {
-            return Err(FrontendError::ValidationFailed {
-                reason: format!("no mapping for imported function env.{symbol}"),
-            });
-        }
-        surrogate_wl.push(symbol);
+    /// Overrides the call-depth counting policy for this profile.
+    pub const fn with_call_depth_policy(mut self, policy: CallDepthPolicy) -> Self {
+        self.call_depth_policy = policy;
+        self
     }
-    let surrogate_wasm = encode_mvp_module(&surrogate);
-    let mut surrogate_cfg = *config;
-    // Original `wasm.len()` was already checked against `config.max_module_bytes` above.
-    surrogate_cfg.max_module_bytes = u32::MAX;
-    let surrogate_validated = validate_legacy_module(
-        code_hash,
-        &surrogate_wasm,
-        mode,
-        &surrogate_cfg,
-        &surrogate_wl,
-    )?;
 
-    Ok(ValidatedModule {
-        profile: profile_id,
-        code_hash,
-        mode,
-        raw_wasm: encode_mvp_module(&decoded),
-        uses_memory_grow: surrogate_validated.uses_memory_grow,
-        used_softfloat_ops: surrogate_validated.used_softfloat_ops,
-    })
+    /// Returns a cloned handle to the underlying [`HostFunctionRegistry`].
+    pub fn registry_arc(&self) -> Arc<HostFunctionRegistry> {
+        Arc::clone(&self.registry)
+    }
 }
 
-/// Ergonomic façade combining [`LegacyProfile`] / [`ModernProfile`] validation with
-/// [`AntelopeModuleRewriter`].
-#[derive(Copy, Clone, Debug)]
+impl ExecutionProfile for RegistryExecutionProfile {
+    fn profile_id(&self) -> ProfileId {
+        self.profile_id
+    }
+
+    fn host_registry(&self) -> &HostFunctionRegistry {
+        &self.registry
+    }
+
+    fn parser_relaxations(&self, mode: ValidationMode) -> ParserRelaxations {
+        ParserRelaxations::for_mode(mode)
+    }
+
+    fn call_depth_policy(&self) -> CallDepthPolicy {
+        self.call_depth_policy
+    }
+
+    fn validate_with_policy(
+        &self,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
+    ) -> Result<ValidatedModule, FrontendError> {
+        validate_module_with_registry(
+            self.profile_id,
+            &self.registry,
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            policy,
+        )
+    }
+}
+
+fn default_legacy_profile_arc() -> Arc<dyn ExecutionProfile> {
+    static LEGACY: OnceLock<Arc<dyn ExecutionProfile>> = OnceLock::new();
+    Arc::clone(LEGACY.get_or_init(|| Arc::new(LegacyProfile)))
+}
+
+/// Ergonomic façade combining an [`ExecutionProfile`] (backed by its unified
+/// [`HostFunctionRegistry`]) with [`AntelopeModuleRewriter`].
+#[derive(Clone)]
 pub struct WasmFrontend {
-    profile: LegacyProfile,
+    profile: Arc<dyn ExecutionProfile>,
     rewriter: AntelopeModuleRewriter,
 }
 
+impl fmt::Debug for WasmFrontend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasmFrontend")
+            .field("profile_id", &self.profile.profile_id())
+            .field(
+                "host_registry_fingerprint",
+                &self.profile.host_registry().fingerprint(),
+            )
+            .field("rewriter", &self.rewriter)
+            .finish()
+    }
+}
+
 impl WasmFrontend {
-    /// Constructs a [`WasmFrontend`] using the chosen [`SoftFloatPlacement`].
-    pub const fn new(placement: SoftFloatPlacement) -> Self {
-        Self {
-            profile: LegacyProfile,
-            rewriter: AntelopeModuleRewriter::new(placement),
-        }
+    /// Constructs a [`WasmFrontend`] using [`LegacyProfile`] and the chosen [`SoftFloatPlacement`].
+    pub fn new(placement: SoftFloatPlacement) -> Self {
+        Self::with_profile(default_legacy_profile_arc(), placement)
+    }
+
+    /// Constructs a [`WasmFrontend`] routed through an explicit [`ExecutionProfile`].
+    pub fn with_profile(profile: Arc<dyn ExecutionProfile>, placement: SoftFloatPlacement) -> Self {
+        let mut rewriter = AntelopeModuleRewriter::new(placement);
+        rewriter.call_depth_policy = profile.call_depth_policy();
+        Self { profile, rewriter }
     }
 
     /// Constructs the recommended frontend configuration for `wasmi` (Approach A: host calls +
     /// inline 6 bitwise sign ops, Q7 call-depth, and `memory.grow` shrink support).
-    pub const fn for_wasmi() -> Self {
+    pub fn for_wasmi() -> Self {
         Self::new(SoftFloatPlacement::HostCalls)
+    }
+
+    /// Constructs a `wasmi` frontend routed through an explicit [`ExecutionProfile`].
+    pub fn for_wasmi_with_profile(profile: Arc<dyn ExecutionProfile>) -> Self {
+        Self::with_profile(profile, SoftFloatPlacement::HostCalls)
     }
 
     /// Constructs the recommended frontend configuration for compiled engines (Approach B:
     /// in-module SoftFloat + inline 6 bitwise sign ops, Q7 call-depth, full software bounds).
-    pub const fn for_in_module_softfloat() -> Self {
+    pub fn for_in_module_softfloat() -> Self {
         Self::new(SoftFloatPlacement::InModulePureWasm)
+    }
+
+    /// Constructs an in-module-SoftFloat frontend routed through an explicit [`ExecutionProfile`].
+    pub fn for_in_module_softfloat_with_profile(profile: Arc<dyn ExecutionProfile>) -> Self {
+        Self::with_profile(profile, SoftFloatPlacement::InModulePureWasm)
     }
 
     /// Constructs the high-throughput compiled-engine frontend using IEEE-754 hardware float
     /// fast-paths with exact SoftFloat NaN fallback and native hardware guard pages (rewriting
     /// `memory.grow`/`memory.size` hooks only, with zero per-load/store software bounds checks;
     /// rare negative `memory.grow` triggers transparent action rollback & software-bounds fallback).
-    pub const fn for_native_compiled() -> Self {
-        Self {
-            profile: LegacyProfile,
-            rewriter: AntelopeModuleRewriter::for_native_compiled(),
-        }
+    pub fn for_native_compiled() -> Self {
+        Self::for_native_compiled_with_profile(default_legacy_profile_arc())
     }
 
-    /// Returns the active [`LegacyProfile`].
-    pub const fn profile(&self) -> &LegacyProfile {
-        &self.profile
+    /// Constructs a native-compiled frontend routed through an explicit [`ExecutionProfile`].
+    pub fn for_native_compiled_with_profile(profile: Arc<dyn ExecutionProfile>) -> Self {
+        let mut rewriter = AntelopeModuleRewriter::for_native_compiled();
+        rewriter.call_depth_policy = profile.call_depth_policy();
+        Self { profile, rewriter }
+    }
+
+    /// Returns the active [`ExecutionProfile`].
+    pub fn profile(&self) -> &dyn ExecutionProfile {
+        self.profile.as_ref()
+    }
+
+    /// Returns a cloned handle to the active [`ExecutionProfile`].
+    pub fn profile_arc(&self) -> Arc<dyn ExecutionProfile> {
+        Arc::clone(&self.profile)
     }
 
     /// Returns the active [`AntelopeModuleRewriter`].
@@ -552,9 +507,8 @@ impl WasmFrontend {
         &self.rewriter
     }
 
-    /// Validates raw contract WASM under `mode`, `config`, and `whitelisted_intrinsics`.
-    ///
-    /// Strictly uses [`LegacyProfile`] `(0, 0)` (exact 197 Spring intrinsics).
+    /// Validates raw contract WASM under `mode`, `config`, and `whitelisted_intrinsics`
+    /// through this frontend's [`ExecutionProfile`].
     pub fn validate(
         &self,
         code_hash: Checksum256,
@@ -567,17 +521,76 @@ impl WasmFrontend {
             .validate(code_hash, wasm, mode, config, whitelisted_intrinsics)
     }
 
+    /// Validates raw contract WASM under `mode`, `config`, `whitelisted_intrinsics`, and
+    /// `policy` through this frontend's [`ExecutionProfile`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_with_policy(
+        &self,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
+    ) -> Result<ValidatedModule, FrontendError> {
+        self.profile.validate_with_policy(
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            policy,
+        )
+    }
+
+    /// Validates raw contract WASM under an explicit [`ProfileId`] and [`HostActivationPolicy`]
+    /// routed through [`ExecutionProfile`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_for_profile_with_policy(
+        &self,
+        profile_id: ProfileId,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
+    ) -> Result<ValidatedModule, FrontendError> {
+        if profile_id == self.profile.profile_id() {
+            self.profile.validate_with_policy(
+                code_hash,
+                wasm,
+                mode,
+                config,
+                whitelisted_intrinsics,
+                policy,
+            )
+        } else if profile_id.is_legacy() {
+            LegacyProfile.validate_with_policy(
+                code_hash,
+                wasm,
+                mode,
+                config,
+                whitelisted_intrinsics,
+                policy,
+            )
+        } else if profile_id.is_modern() {
+            ModernProfile.validate_with_policy(
+                code_hash,
+                wasm,
+                mode,
+                config,
+                whitelisted_intrinsics,
+                policy,
+            )
+        } else {
+            Err(FrontendError::UnsupportedProfile(profile_id))
+        }
+    }
+
     /// Validates raw contract WASM under an explicit [`ProfileId`] and optional
-    /// `custom_intrinsics` allowlist (from `ChainSpec::extensions.custom_intrinsics`).
-    ///
-    /// - Legacy Profile `(0, 0)` with empty `custom_intrinsics` stays strictly locked to the
-    ///   exact 197 Spring intrinsics (`mldsa_verify` / `lms_verify` are rejected).
-    /// - Modern Profile `(0, 1)` OR explicit `custom_intrinsics` entries (`"mldsa_verify"`,
-    ///   `"lms_verify"`) permit those post-quantum intrinsics with strict `(i32*6) -> i32`
-    ///   signature validation.
-    /// - `verify_rsa_sha256_sig` requires explicit per-symbol opt-in for either VM version.
-    /// - Modern Crypto V2 always requires an exact entry in `custom_intrinsics`, supplied
-    ///   by the chain upon activation or by explicit per-symbol configuration.
+    /// `custom_intrinsics` allowlist (from `ChainSpec::extensions.custom_intrinsics`),
+    /// routed cleanly through [`ExecutionProfile`].
     #[allow(clippy::too_many_arguments)]
     pub fn validate_for_profile(
         &self,
@@ -589,33 +602,16 @@ impl WasmFrontend {
         whitelisted_intrinsics: &[&str],
         custom_intrinsics: &[&str],
     ) -> Result<ValidatedModule, FrontendError> {
-        if profile_id.is_modern() {
-            let mut effective: Vec<&str> = MODERN_PROFILE_EXTENSION_INTRINSICS.to_vec();
-            for &name in custom_intrinsics {
-                if !effective.contains(&name) {
-                    effective.push(name);
-                }
-            }
-            validate_module_with_extension_policy(
-                profile_id,
-                code_hash,
-                wasm,
-                mode,
-                config,
-                whitelisted_intrinsics,
-                &effective,
-            )
-        } else {
-            validate_module_with_extension_policy(
-                profile_id,
-                code_hash,
-                wasm,
-                mode,
-                config,
-                whitelisted_intrinsics,
-                custom_intrinsics,
-            )
-        }
+        let policy = HostActivationPolicy::with_custom_intrinsics(custom_intrinsics);
+        self.validate_for_profile_with_policy(
+            profile_id,
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            &policy,
+        )
     }
 
     /// Rewrites an already-validated module into engine-ready MVP WebAssembly.
@@ -623,7 +619,8 @@ impl WasmFrontend {
         self.rewriter.rewrite(validated)
     }
 
-    /// Validates and rewrites a raw contract WASM binary in one call under Legacy Profile `(0, 0)`.
+    /// Validates and rewrites a raw contract WASM binary in one call through this frontend's
+    /// [`ExecutionProfile`].
     pub fn validate_and_rewrite(
         &self,
         code_hash: Checksum256,
@@ -633,6 +630,54 @@ impl WasmFrontend {
         whitelisted_intrinsics: &[&str],
     ) -> Result<RewrittenModule, FrontendError> {
         let validated = self.validate(code_hash, wasm, mode, config, whitelisted_intrinsics)?;
+        self.rewrite(&validated)
+    }
+
+    /// Validates and rewrites a raw contract WASM binary with an explicit
+    /// [`HostActivationPolicy`] through this frontend's [`ExecutionProfile`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_rewrite_with_policy(
+        &self,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
+    ) -> Result<RewrittenModule, FrontendError> {
+        let validated = self.validate_with_policy(
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            policy,
+        )?;
+        self.rewrite(&validated)
+    }
+
+    /// Validates and rewrites a raw contract WASM binary under an explicit [`ProfileId`] and
+    /// [`HostActivationPolicy`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_rewrite_for_profile_with_policy(
+        &self,
+        profile_id: ProfileId,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+        policy: &HostActivationPolicy<'_>,
+    ) -> Result<RewrittenModule, FrontendError> {
+        let validated = self.validate_for_profile_with_policy(
+            profile_id,
+            code_hash,
+            wasm,
+            mode,
+            config,
+            whitelisted_intrinsics,
+            policy,
+        )?;
         self.rewrite(&validated)
     }
 
@@ -700,6 +745,8 @@ impl Default for WasmFrontend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signatures::lookup_modern_crypto_v2_host_signature;
+    use crate::validator::{decode_mvp_module_unchecked_host, encode_mvp_module};
 
     #[test]
     fn legacy_profile_id_is_zero_zero() {
@@ -1089,7 +1136,6 @@ mod tests {
 
         let frontend = WasmFrontend::for_wasmi();
         for profile in [ProfileId::LEGACY, ProfileId::MODERN] {
-            assert!(lookup_extension_signature_for_profile(profile, "other", name).is_none());
             for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
                 let validate = |bytes: &[u8], wl: &[&str], enabled: &[&str]| {
                     frontend.validate_and_rewrite_for_profile(

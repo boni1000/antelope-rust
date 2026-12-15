@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use antelope_softfloat::INJECTED_MODULE_NAME;
 use antelope_wasm_engine::{
     ApplyInvocation, Checksum256, EngineError, EngineKind, ExecutionOutcome, HostContext,
-    MemoryShrinkStrategy, PreparedModule, TrapKind, WasmEngine,
+    IntrinsicId, MemoryShrinkStrategy, PreparedModule, TrapKind, UNKNOWN_INTRINSIC_ID, WasmEngine,
+    lookup_intrinsic_id,
 };
 use antelope_wasm_frontend::{
     CallDepthPolicy, InternalExportNames, ProfileId, RewrittenModule, SoftFloatPlacement,
@@ -257,8 +258,14 @@ impl Default for WasmiEngineConfig {
 
 #[derive(Clone, Debug)]
 enum PreparedImport {
-    Env { name: String, func_ty: FuncType },
-    Injected { name: String },
+    Env {
+        name: String,
+        func_ty: FuncType,
+        host_fn_id: u16,
+    },
+    Injected {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +273,7 @@ struct EnvImportMeta {
     name: String,
     func_ty: FuncType,
     result_type: Option<ValType>,
+    host_fn_id: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +435,7 @@ pub struct WasmiPreparedModule {
     imports: Arc<Vec<PreparedImport>>,
     env_imports: Arc<Vec<EnvImportMeta>>,
     injected_imports: Arc<Vec<String>>,
+    host_registry_fingerprint: Option<Checksum256>,
     instance_pool: Arc<Mutex<Vec<PooledInstance>>>,
 }
 
@@ -695,15 +704,32 @@ impl WasmEngine for WasmiEngine {
             match import.module() {
                 "env" => {
                     let name = import.name().to_owned();
+                    let host_fn_id = if let Some(id) = module.resolved_env_import_id(&name) {
+                        id.as_u16()
+                    } else if module.host_registry_fingerprint.is_some() {
+                        return Err(EngineError::CompilationFailed {
+                            reason: format!(
+                                "env import `env.{name}` missing resolved numeric host function ID from validated registry"
+                            ),
+                        });
+                    } else {
+                        // Unfingerprinted module: bind immutable core IDs (0..200) only;
+                        // non-core imports stay `UNKNOWN_INTRINSIC_ID` so they dispatch by
+                        // name through the active host's dispatch table even if module
+                        // functions shift non-core numeric IDs.
+                        lookup_intrinsic_id(&name).map_or(UNKNOWN_INTRINSIC_ID, IntrinsicId::as_u16)
+                    };
                     let result_type = func_ty.results().first().copied();
                     env_imports.push(EnvImportMeta {
                         name: name.clone(),
                         func_ty: func_ty.clone(),
                         result_type,
+                        host_fn_id,
                     });
                     imports.push(PreparedImport::Env {
                         name,
                         func_ty: func_ty.clone(),
+                        host_fn_id,
                     });
                 }
                 INJECTED_MODULE_NAME => {
@@ -747,6 +773,7 @@ impl WasmEngine for WasmiEngine {
             imports: Arc::new(imports),
             env_imports: Arc::new(env_imports),
             injected_imports: Arc::new(injected_imports),
+            host_registry_fingerprint: module.host_registry_fingerprint,
             instance_pool: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -757,6 +784,18 @@ impl WasmEngine for WasmiEngine {
         invocation: &ApplyInvocation,
         host: &mut dyn HostContext,
     ) -> Result<ExecutionOutcome, EngineError> {
+        if let (Some(expected_fp), Some(host_reg)) =
+            (module.host_registry_fingerprint, host.host_registry())
+            && expected_fp != host_reg.fingerprint()
+        {
+            return Err(EngineError::InstantiationFailed {
+                reason: format!(
+                    "host function registry fingerprint mismatch: module expects {expected_fp}, host provides {}",
+                    host_reg.fingerprint()
+                ),
+            });
+        }
+
         if let Err(trap) = host.check_deadline() {
             return Ok(ExecutionOutcome::Trapped(trap));
         }
@@ -1060,13 +1099,15 @@ impl WasmiEngine {
                             let logical_len = (logical_pages as usize)
                                 .saturating_mul(WASM_PAGE_BYTES)
                                 .min(mem_bytes.len());
-                            host.call_host_with_memory(
+                            host.call_host_id(
+                                env_meta.host_fn_id,
                                 &env_meta.name,
                                 pending.args.as_slice(),
                                 Some(&mut mem_bytes[..logical_len]),
                             )
                         } else {
-                            host.call_host_with_memory(
+                            host.call_host_id(
+                                env_meta.host_fn_id,
                                 &env_meta.name,
                                 pending.args.as_slice(),
                                 None,
@@ -1165,8 +1206,12 @@ impl WasmiEngine {
 
         for imp in module.imports.iter() {
             match imp {
-                PreparedImport::Env { name, func_ty } => {
-                    register_env_import(&mut linker, name, func_ty)?;
+                PreparedImport::Env {
+                    name,
+                    func_ty,
+                    host_fn_id,
+                } => {
+                    register_env_import(&mut linker, name, func_ty, *host_fn_id)?;
                 }
                 PreparedImport::Injected { name } => {
                     register_injected_import(&mut linker, name)?;
@@ -1480,6 +1525,7 @@ fn register_env_import(
     linker: &mut Linker<StoreState<'_>>,
     name: &str,
     func_ty: &FuncType,
+    host_fn_id: u16,
 ) -> Result<(), EngineError> {
     let symbol = name.to_owned();
     let result_types: Vec<ValType> = func_ty.results().to_vec();
@@ -1549,12 +1595,12 @@ fn register_env_import(
                     let visible = &mut mem_bytes[..logical_len];
                     state
                         .host
-                        .call_host_with_memory(&symbol, &raw_args, Some(visible))
+                        .call_host_id(host_fn_id, &symbol, &raw_args, Some(visible))
                 } else {
                     caller
                         .data_mut()
                         .host
-                        .call_host_with_memory(&symbol, &raw_args, None)
+                        .call_host_id(host_fn_id, &symbol, &raw_args, None)
                 };
 
                 match outcome {
@@ -3475,6 +3521,9 @@ mod tests {
         impl HostContext for SlowHost {
             fn receiver(&self) -> Name {
                 self.receiver
+            }
+            fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+                None
             }
             fn check_deadline(&self) -> Result<(), TrapKind> {
                 Ok(())

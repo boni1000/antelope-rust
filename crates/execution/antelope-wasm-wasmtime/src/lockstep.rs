@@ -24,7 +24,8 @@ use std::cell::Cell;
 
 use antelope_wasm_engine::{
     ApplyInvocation, Checksum256, EngineError, EngineKind, ExecutionOutcome, HostContext,
-    MemoryShrinkStrategy, Name, PreparedModule, TrapKind, WasmEngine,
+    HostFunctionRegistry, MemoryShrinkStrategy, Name, PreparedModule, TrapKind,
+    UNKNOWN_INTRINSIC_ID, WasmEngine,
 };
 use antelope_wasm_frontend::{ProfileId, RewrittenModule, WasmConfig};
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
@@ -191,6 +192,7 @@ enum RecordedMemoryState {
 
 #[derive(Clone, Debug)]
 struct RecordedHostCall {
+    host_fn_id: u16,
     symbol: Cow<'static, str>,
     args: RecordedArgs,
     mem_state: RecordedMemoryState,
@@ -249,6 +251,10 @@ impl HostContext for RecordingHostProxy<'_> {
         self.receiver
     }
 
+    fn host_registry(&self) -> Option<&HostFunctionRegistry> {
+        self.inner.host_registry()
+    }
+
     fn check_deadline(&self) -> Result<(), TrapKind> {
         self.inner.check_deadline()
     }
@@ -259,11 +265,21 @@ impl HostContext for RecordingHostProxy<'_> {
         args: &[u64],
         linear_memory: &mut [u8],
     ) -> Result<Option<u64>, TrapKind> {
-        self.call_host_with_memory(symbol, args, Some(linear_memory))
+        self.call_host_id(UNKNOWN_INTRINSIC_ID, symbol, args, Some(linear_memory))
     }
 
     fn call_host_with_memory(
         &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, TrapKind> {
+        self.call_host_id(UNKNOWN_INTRINSIC_ID, symbol, args, linear_memory)
+    }
+
+    fn call_host_id(
+        &mut self,
+        intrinsic_id: u16,
         symbol: &str,
         args: &[u64],
         mut linear_memory: Option<&mut [u8]>,
@@ -274,7 +290,7 @@ impl HostContext for RecordingHostProxy<'_> {
         if let Some(profile) = classify_compiler_rt_builtin(symbol) {
             let result =
                 self.inner
-                    .call_host_with_memory(symbol, args, linear_memory.as_deref_mut());
+                    .call_host_id(intrinsic_id, symbol, args, linear_memory.as_deref_mut());
             let exit_code_after = self.inner.exit_code();
 
             let (static_sym, mem_state) = match (profile, linear_memory.as_deref()) {
@@ -307,6 +323,7 @@ impl HostContext for RecordingHostProxy<'_> {
             };
 
             self.calls.push(RecordedHostCall {
+                host_fn_id: intrinsic_id,
                 symbol: Cow::Borrowed(static_sym),
                 args: RecordedArgs::from_slice(args),
                 mem_state,
@@ -327,9 +344,9 @@ impl HostContext for RecordingHostProxy<'_> {
             None
         };
 
-        let result = self
-            .inner
-            .call_host_with_memory(symbol, args, linear_memory.as_deref_mut());
+        let result =
+            self.inner
+                .call_host_id(intrinsic_id, symbol, args, linear_memory.as_deref_mut());
         let exit_code_after = self.inner.exit_code();
 
         let mem_state = match (pre_meta, linear_memory.as_deref()) {
@@ -342,6 +359,7 @@ impl HostContext for RecordingHostProxy<'_> {
         };
 
         self.calls.push(RecordedHostCall {
+            host_fn_id: intrinsic_id,
             symbol: Cow::Owned(symbol.to_owned()),
             args: RecordedArgs::from_slice(args),
             mem_state,
@@ -359,6 +377,7 @@ impl HostContext for RecordingHostProxy<'_> {
 
 struct ReplayHostProxy<'a> {
     receiver: Name,
+    host_registry: Option<&'a HostFunctionRegistry>,
     calls: &'a [RecordedHostCall],
     cursor: usize,
     exit_code: Option<i32>,
@@ -369,11 +388,13 @@ struct ReplayHostProxy<'a> {
 impl<'a> ReplayHostProxy<'a> {
     fn new(
         receiver: Name,
+        host_registry: Option<&'a HostFunctionRegistry>,
         calls: &'a [RecordedHostCall],
         initial_deadline_trap: Option<TrapKind>,
     ) -> Self {
         Self {
             receiver,
+            host_registry,
             calls,
             cursor: 0,
             exit_code: None,
@@ -395,6 +416,10 @@ impl HostContext for ReplayHostProxy<'_> {
         self.receiver
     }
 
+    fn host_registry(&self) -> Option<&HostFunctionRegistry> {
+        self.host_registry
+    }
+
     fn check_deadline(&self) -> Result<(), TrapKind> {
         match &self.initial_deadline_trap {
             Some(trap) => Err(trap.clone()),
@@ -408,11 +433,21 @@ impl HostContext for ReplayHostProxy<'_> {
         args: &[u64],
         linear_memory: &mut [u8],
     ) -> Result<Option<u64>, TrapKind> {
-        self.call_host_with_memory(symbol, args, Some(linear_memory))
+        self.call_host_id(UNKNOWN_INTRINSIC_ID, symbol, args, Some(linear_memory))
     }
 
     fn call_host_with_memory(
         &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, TrapKind> {
+        self.call_host_id(UNKNOWN_INTRINSIC_ID, symbol, args, linear_memory)
+    }
+
+    fn call_host_id(
+        &mut self,
+        intrinsic_id: u16,
         symbol: &str,
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
@@ -425,6 +460,13 @@ impl HostContext for ReplayHostProxy<'_> {
             ));
         };
         self.cursor += 1;
+
+        if expected.host_fn_id != intrinsic_id {
+            return self.fail_divergence(format!(
+                "host call #{idx} (`{symbol}`) numeric host_fn_id mismatch: primary={}, secondary={intrinsic_id}",
+                expected.host_fn_id
+            ));
+        }
 
         if expected.symbol.as_ref() != symbol {
             return self.fail_divergence(format!(
@@ -525,6 +567,7 @@ fn replay_and_verify<S: WasmEngine>(
     primary_id: &str,
     primary_outcome: &ExecutionOutcome,
     receiver: Name,
+    host_registry: Option<&HostFunctionRegistry>,
     recorded_calls: &[RecordedHostCall],
     initial_deadline_trap: Option<TrapKind>,
     secondary: &S,
@@ -532,7 +575,12 @@ fn replay_and_verify<S: WasmEngine>(
     invocation: &ApplyInvocation,
 ) -> Result<(), EngineError> {
     let _lockstep_guard = LockstepScopeGuard::enter();
-    let mut replay = ReplayHostProxy::new(receiver, recorded_calls, initial_deadline_trap);
+    let mut replay = ReplayHostProxy::new(
+        receiver,
+        host_registry,
+        recorded_calls,
+        initial_deadline_trap,
+    );
     let secondary_outcome = secondary.execute(secondary_mod, invocation, &mut replay)?;
 
     if let Some(detail) = replay.first_divergence {
@@ -587,11 +635,13 @@ pub fn verify_lockstep_pair<P: WasmEngine, S: WasmEngine>(
 
     let primary_outcome = primary.execute(primary_mod, invocation, &mut recorder)?;
     let recorded_calls = recorder.calls;
+    let host_registry = host.host_registry();
 
     replay_and_verify(
         primary.engine_id(),
         &primary_outcome,
         receiver,
+        host_registry,
         &recorded_calls,
         initial_deadline_trap,
         secondary,
@@ -895,11 +945,13 @@ impl WasmEngine for LockstepEngine {
             .wasmi
             .execute(&module.wasmi, invocation, &mut recorder)?;
         let recorded_calls = recorder.calls;
+        let host_registry = host.host_registry();
 
         replay_and_verify(
             self.wasmi.engine_id(),
             &primary_outcome,
             receiver,
+            host_registry,
             &recorded_calls,
             initial_deadline_trap.clone(),
             &self.winch,
@@ -912,6 +964,7 @@ impl WasmEngine for LockstepEngine {
                 self.wasmi.engine_id(),
                 &primary_outcome,
                 receiver,
+                host_registry,
                 &recorded_calls,
                 initial_deadline_trap,
                 cl_engine,

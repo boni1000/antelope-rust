@@ -39,7 +39,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use antelope_softfloat::INJECTED_MODULE_NAME;
 use antelope_wasm_engine::{
     ApplyInvocation, Checksum256, EngineError, EngineKind, ExecutionOutcome, HostContext,
-    MemoryShrinkStrategy, PreparedModule, TrapKind, WasmEngine,
+    HostFunctionId, IntrinsicId, MemoryShrinkStrategy, PreparedModule, TrapKind,
+    UNKNOWN_INTRINSIC_ID, WasmEngine, lookup_intrinsic_id,
 };
 use antelope_wasm_frontend::{
     ActiveDataSegment, CallDepthPolicy, InternalExportNames, ProfileId, RewrittenModule,
@@ -704,6 +705,8 @@ pub(crate) fn build_compiled_backend(
     compiled_module: Arc<Module>,
     internal_exports: &InternalExportNames,
     initial_data: Arc<Vec<PreparedDataSegment>>,
+    host_registry_fingerprint: Option<Checksum256>,
+    resolved_env_imports: &[(String, HostFunctionId)],
 ) -> Result<CompiledBackend, EngineError> {
     let mut declared_initial_pages = None;
     let mut declared_max_pages = None;
@@ -733,9 +736,28 @@ pub(crate) fn build_compiled_backend(
         };
         match import.module() {
             "env" => {
+                let name = import.name();
+                let host_fn_id = if let Some((_, id)) =
+                    resolved_env_imports.iter().find(|(n, _)| n == name)
+                {
+                    id.as_u16()
+                } else if host_registry_fingerprint.is_some() {
+                    return Err(EngineError::CompilationFailed {
+                        reason: format!(
+                            "env import `env.{name}` missing resolved numeric host function ID from validated registry"
+                        ),
+                    });
+                } else {
+                    // Unfingerprinted module: bind immutable core IDs (0..200) only;
+                    // non-core imports stay `UNKNOWN_INTRINSIC_ID` so they dispatch by
+                    // name through the active host's dispatch table even if module
+                    // functions shift non-core numeric IDs.
+                    lookup_intrinsic_id(name).map_or(UNKNOWN_INTRINSIC_ID, IntrinsicId::as_u16)
+                };
                 env_imports.push(EnvImportMeta {
-                    name: import.name().to_owned(),
+                    name: name.to_owned(),
                     func_ty,
+                    host_fn_id,
                 });
             }
             INJECTED_MODULE_NAME => {
@@ -887,6 +909,7 @@ pub struct WasmtimePreparedModule {
     call_depth_policy: CallDepthPolicy,
     internal_exports: Arc<InternalExportNames>,
     initial_data_segments: Arc<Vec<ActiveDataSegment>>,
+    host_registry_fingerprint: Option<Checksum256>,
     backend: Arc<PreparedBackend>,
     promotion_slot: Option<Arc<OnceLock<PromotionOutcome>>>,
     stack_fallback_source: Arc<Mutex<Option<Box<RewrittenModule>>>>,
@@ -1564,6 +1587,7 @@ impl WasmEngine for WasmtimeEngine {
                 call_depth_policy: module.call_depth_policy,
                 internal_exports: Arc::new(module.internal_exports.clone()),
                 initial_data_segments: Arc::new(module.initial_data_segments.clone()),
+                host_registry_fingerprint: module.host_registry_fingerprint,
                 backend: Arc::new(PreparedBackend::InterpreterFallback { wasmi_module }),
                 promotion_slot: None,
                 stack_fallback_source: Arc::new(Mutex::new(None)),
@@ -1601,6 +1625,8 @@ impl WasmEngine for WasmtimeEngine {
                     Arc::new(compiled),
                     &internal_exports,
                     initial_data,
+                    module.host_registry_fingerprint,
+                    &module.resolved_env_imports,
                 )?;
                 Ok(WasmtimePreparedModule {
                     code_hash: module.code_hash,
@@ -1616,6 +1642,7 @@ impl WasmEngine for WasmtimeEngine {
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
                     initial_data_segments,
+                    host_registry_fingerprint: module.host_registry_fingerprint,
                     backend: Arc::new(PreparedBackend::Compiled(backend)),
                     promotion_slot: None,
                     stack_fallback_source,
@@ -1701,6 +1728,8 @@ impl WasmEngine for WasmtimeEngine {
                     compiled_module,
                     &internal_exports,
                     initial_data,
+                    module.host_registry_fingerprint,
+                    &module.resolved_env_imports,
                 )?;
                 Ok(WasmtimePreparedModule {
                     code_hash: module.code_hash,
@@ -1716,6 +1745,7 @@ impl WasmEngine for WasmtimeEngine {
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
                     initial_data_segments,
+                    host_registry_fingerprint: module.host_registry_fingerprint,
                     backend: Arc::new(PreparedBackend::Compiled(backend)),
                     promotion_slot: None,
                     stack_fallback_source,
@@ -1759,6 +1789,8 @@ impl WasmEngine for WasmtimeEngine {
                         cached_cl,
                         &internal_exports,
                         initial_data,
+                        module.host_registry_fingerprint,
+                        &module.resolved_env_imports,
                     )?;
                     worker.record_cache_hit();
                     return Ok(WasmtimePreparedModule {
@@ -1775,6 +1807,7 @@ impl WasmEngine for WasmtimeEngine {
                         call_depth_policy: module.call_depth_policy,
                         internal_exports,
                         initial_data_segments,
+                        host_registry_fingerprint: module.host_registry_fingerprint,
                         backend: Arc::new(PreparedBackend::Compiled(backend)),
                         promotion_slot: None,
                         stack_fallback_source,
@@ -1795,6 +1828,8 @@ impl WasmEngine for WasmtimeEngine {
                     Arc::new(winch_compiled),
                     &internal_exports,
                     Arc::clone(&initial_data),
+                    module.host_registry_fingerprint,
+                    &module.resolved_env_imports,
                 )?;
 
                 // PRR-038: If this exact `(code_hash, rewritten_sha256, config_fingerprint)`
@@ -1821,6 +1856,7 @@ impl WasmEngine for WasmtimeEngine {
                         call_depth_policy: module.call_depth_policy,
                         internal_exports,
                         initial_data_segments,
+                        host_registry_fingerprint: module.host_registry_fingerprint,
                         backend: Arc::new(PreparedBackend::Compiled(winch_backend)),
                         promotion_slot: None,
                         stack_fallback_source,
@@ -1842,6 +1878,8 @@ impl WasmEngine for WasmtimeEngine {
                         cache_dir: self.cache_dir.clone(),
                         internal_exports: Arc::clone(&internal_exports),
                         initial_data,
+                        host_registry_fingerprint: module.host_registry_fingerprint,
+                        resolved_env_imports: Arc::new(module.resolved_env_imports.clone()),
                         promotion_slot: Arc::clone(&slot),
                         winch_pool,
                     });
@@ -1863,6 +1901,7 @@ impl WasmEngine for WasmtimeEngine {
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
                     initial_data_segments,
+                    host_registry_fingerprint: module.host_registry_fingerprint,
                     backend: Arc::new(PreparedBackend::TieredCold(winch_holder)),
                     promotion_slot,
                     stack_fallback_source,
@@ -1879,6 +1918,17 @@ impl WasmEngine for WasmtimeEngine {
         host: &mut dyn HostContext,
     ) -> Result<ExecutionOutcome, EngineError> {
         let exec_depth = ExecDepthGuard::enter();
+        if let (Some(expected_fp), Some(host_reg)) =
+            (module.host_registry_fingerprint, host.host_registry())
+            && expected_fp != host_reg.fingerprint()
+        {
+            return Err(EngineError::InstantiationFailed {
+                reason: format!(
+                    "host function registry fingerprint mismatch: module expects {expected_fp}, host provides {}",
+                    host_reg.fingerprint()
+                ),
+            });
+        }
         if let Err(trap) = host.check_deadline() {
             return Ok(ExecutionOutcome::Trapped(trap));
         }
@@ -4332,6 +4382,8 @@ mod tests {
                 Arc::new(compiled),
                 &internal_exports,
                 Arc::clone(&initial_data),
+                rw.host_registry_fingerprint,
+                &rw.resolved_env_imports,
             )
             .expect("winch backend")
         };
@@ -4516,6 +4568,10 @@ mod tests {
                 impl HostContext for NestedDepthHost<'_> {
                     fn receiver(&self) -> Name {
                         Name::EMPTY
+                    }
+
+                    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+                        None
                     }
 
                     fn check_deadline(&self) -> Result<(), TrapKind> {
