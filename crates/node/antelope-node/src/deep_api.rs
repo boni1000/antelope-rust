@@ -471,7 +471,7 @@ pub fn finalized_scan_prefix_bounded(
     )
 }
 
-/// Byte-bounded `SCAN_PREFIX` page read routing raw `slot_id` strictly through `slot_map.resolve`.
+/// Byte-bounded `SCAN_PREFIX` page read routing raw `slot_id` strictly through `slot_map.resolve_core`.
 pub fn finalized_scan_prefix_bounded_with_slot_map(
     backend: &dyn FinalizedBackend,
     slot_map: &SlotMap,
@@ -481,24 +481,12 @@ pub fn finalized_scan_prefix_bounded_with_slot_map(
     limit: usize,
     max_bytes: usize,
 ) -> Result<DeepScanResult, DeepApiError> {
-    let slot = match slot_map.resolve(slot_id) {
-        Ok(ResolvedSlot::Core(slot)) => slot,
-        Ok(ResolvedSlot::Module(entry)) => {
-            return Err(DeepApiError::ServerError {
-                code: ERR_BAD_REQUEST,
-                message: format!(
-                    "module storage slot '{}' ({}) is not supported by core SCAN_PREFIX",
-                    entry.table_name, slot_id
-                ),
-            });
-        }
-        Err(err) => {
-            return Err(DeepApiError::ServerError {
-                code: ERR_BAD_REQUEST,
-                message: format!("unknown storage slot_id {slot_id}: {err}"),
-            });
-        }
-    };
+    let slot = slot_map
+        .resolve_core(slot_id)
+        .map_err(|_| DeepApiError::ServerError {
+            code: ERR_BAD_REQUEST,
+            message: format!("unsupported or unknown storage slot_id {slot_id}"),
+        })?;
     let page =
         backend.scan_prefix_at_watermark_bounded(slot, prefix, after_key, limit, max_bytes)?;
     Ok(deep_page_from_mvcc(page))
@@ -2958,8 +2946,10 @@ pub fn decode_subscribe_filter_with_slot_map(
     }
     let tables = r.read_exact_slice(tables_len)?.to_vec();
     for &table_id in &tables {
-        slot_map.resolve(table_id).map_err(|e| {
-            DeepApiError::Protocol(format!("invalid SUBSCRIBE_DELTAS table_id {table_id}: {e}"))
+        slot_map.resolve_core(table_id).map_err(|_| {
+            DeepApiError::Protocol(format!(
+                "unsupported or unknown SUBSCRIBE_DELTAS table_id {table_id}"
+            ))
         })?;
     }
 
@@ -3942,22 +3932,12 @@ async fn handle_deep_connection(
                         // Unknown, retired, or unsupported module slot ids are malformed requests
                         // (400) whatever the policy; known core slots outside the policy are
                         // refused (403).
-                        let slot = match config.slot_map.resolve(req.slot_id) {
-                            Ok(ResolvedSlot::Core(slot)) => slot,
-                            Ok(ResolvedSlot::Module(entry)) => {
+                        let slot = match config.slot_map.resolve_core(req.slot_id) {
+                            Ok(slot) => slot,
+                            Err(_) => {
                                 control_queue.push_back(OutFrame::error(
                                     ERR_BAD_REQUEST,
-                                    &format!(
-                                        "module storage slot '{}' ({}) is not supported by core SCAN_PREFIX",
-                                        entry.table_name, req.slot_id
-                                    ),
-                                ));
-                                continue;
-                            }
-                            Err(err) => {
-                                control_queue.push_back(OutFrame::error(
-                                    ERR_BAD_REQUEST,
-                                    &format!("unknown storage slot_id {}: {err}", req.slot_id),
+                                    &format!("unsupported or unknown storage slot_id {}", req.slot_id),
                                 ));
                                 continue;
                             }

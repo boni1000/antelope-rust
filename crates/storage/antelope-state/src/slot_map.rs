@@ -252,15 +252,39 @@ impl ProfileStorageSchema {
     };
 }
 
-/// Registry-assigned module storage slot entry persisted inside [`SlotMap`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Registry-assigned module storage slot entry in [`SlotMap`].
+///
+/// Only the persistent layout (`slot_id` and `table_name`) is persisted inside `slot_map:v1`
+/// and compared by [`PartialEq`] / [`Eq`] / [`Hash`]. The runtime [`Self::l1_cache`] policy
+/// lives solely in memory (derived from [`ModuleTableDeclaration`]) so a profile module can
+/// retune its L1 cache policy and still open its existing database cleanly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleSlotEntry {
     /// Numeric slot ID assigned by the core registry (`>= 64`).
     pub slot_id: u8,
     /// Stable persistent table / MDBX DBI name.
     pub table_name: String,
-    /// L1 hot-row cache policy (pass-through `Bypass` by default).
+    /// Runtime L1 hot-row cache policy (pass-through `Bypass` by default; NOT persisted in
+    /// `slot_map:v1` and excluded from slot-map layout equality).
+    #[serde(skip, default)]
     pub l1_cache: ModuleTableCachePolicy,
+}
+
+impl PartialEq for ModuleSlotEntry {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.slot_id == other.slot_id && self.table_name == other.table_name
+    }
+}
+
+impl Eq for ModuleSlotEntry {}
+
+impl std::hash::Hash for ModuleSlotEntry {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.slot_id.hash(state);
+        self.table_name.hash(state);
+    }
 }
 
 /// Result of resolving a raw `u8` storage slot identifier through [`SlotMap::resolve`].
@@ -450,14 +474,6 @@ pub enum SlotMapError {
         /// Offending slot ID.
         slot_id: u8,
     },
-    /// Unrecognized L1 cache policy tag byte in persisted module slot entry.
-    #[error("invalid L1 cache policy tag 0x{raw:02x} for module slot {slot_id}")]
-    InvalidCachePolicy {
-        /// Module slot ID carrying the invalid byte.
-        slot_id: u8,
-        /// Raw policy byte.
-        raw: u8,
-    },
     /// Unexpected trailing bytes remained before the CRC-32 trailer.
     #[error("persisted slot map record has {extra} unexpected trailing byte(s)")]
     TrailingBytes {
@@ -646,13 +662,16 @@ impl SlotMap {
             .map(ResolvedSlot::Module)
     }
 
-    /// Encodes `self` into its deterministic canonical binary `slot_map:v1` representation:
+    /// Encodes `self` into its deterministic canonical binary `slot_map:v1` layout representation:
     /// - `[0..8]`  [`PERSISTED_SLOT_MAP_MAGIC`] (`b"ANTSLOTM"`)
     /// - `[8..10]` `format_version: u16 LE` (`1`)
     /// - `core_slot_count: u8` (`34`) followed by `(slot_id: u8, name_len: u16 LE, name_utf8)`
     /// - `retired_count: u8` (`2`) followed by `[34, 35]`
-    /// - `module_slot_count: u8` followed by `(slot_id: u8, l1_cache: u8, name_len: u16 LE, name_utf8)`
+    /// - `module_slot_count: u8` followed by `(slot_id: u8, name_len: u16 LE, name_utf8)`
     /// - trailing `crc32: u32 LE` (IEEE 802.3 CRC-32 over all preceding bytes)
+    ///
+    /// Runtime L1 cache policy ([`ModuleTableCachePolicy`]) is intentionally excluded so a
+    /// profile module can retune caching without invalidating existing databases.
     pub fn encode(&self) -> Result<Vec<u8>, SlotMapError> {
         let mut out = Vec::with_capacity(768 + self.module_slots.len() * 32);
         out.extend_from_slice(&PERSISTED_SLOT_MAP_MAGIC);
@@ -679,7 +698,6 @@ impl SlotMap {
         out.push(mod_count);
         for entry in &self.module_slots {
             out.push(entry.slot_id);
-            out.push(entry.l1_cache.as_u8());
             write_len_prefixed_str(&mut out, &entry.table_name);
         }
 
@@ -692,10 +710,19 @@ impl SlotMap {
         Ok(out)
     }
 
-    /// Decodes a canonical binary `slot_map:v1` record, strictly verifying magic, CRC-32,
+    /// Decodes a canonical binary `slot_map:v1` layout record, strictly verifying magic, CRC-32,
     /// format version, exact core slot definitions (`0..=33`), exact permanently retired set
     /// (`[34, 35]`), strictly ascending module slot IDs (`>= 64`), valid unique table names,
-    /// valid L1 cache policy tags, and zero trailing bytes.
+    /// and zero trailing bytes.
+    ///
+    /// Decoded module entries default their runtime [`ModuleTableCachePolicy`] to
+    /// [`ModuleTableCachePolicy::Bypass`] because L1 cache policy is runtime-only and not
+    /// persisted in `slot_map:v1`.
+    ///
+    /// # Core-Slot Forward-Compatibility Invariant
+    /// If core ever allocates a new core slot (`36+`, strictly below [`CORE_SLOT_ID_LIMIT`]),
+    /// that change **MUST** ship with an update to `decode_exact` accepting the original 34-slot
+    /// core list (`0..=33`) as a valid prefix for existing stamped databases.
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, SlotMapError> {
         if bytes.len() > MAX_PERSISTED_SLOT_MAP_ENCODED_BYTES {
             return Err(SlotMapError::Oversized { len: bytes.len() });
@@ -799,14 +826,6 @@ impl SlotMap {
             }
             prev_slot_id = Some(slot_id);
 
-            let policy_raw = read_u8(body, &mut cursor, bytes.len())?;
-            let l1_cache = ModuleTableCachePolicy::from_u8(policy_raw).ok_or(
-                SlotMapError::InvalidCachePolicy {
-                    slot_id,
-                    raw: policy_raw,
-                },
-            )?;
-
             let table_name = read_len_prefixed_str(body, &mut cursor, bytes.len())?;
             validate_module_table_name(&table_name)?;
             if !seen_names.insert(table_name.clone()) {
@@ -818,7 +837,7 @@ impl SlotMap {
             module_slots.push(ModuleSlotEntry {
                 slot_id,
                 table_name,
-                l1_cache,
+                l1_cache: ModuleTableCachePolicy::Bypass,
             });
         }
 
@@ -854,25 +873,20 @@ impl SlotMap {
             match (self.module_slots.get(idx), found.module_slots.get(idx)) {
                 (Some(exp), Some(got)) if exp != got => {
                     diffs.push(format!(
-                        "entry[{idx}] (expected slot {} '{}' {:?}, found slot {} '{}' {:?})",
-                        exp.slot_id,
-                        exp.table_name,
-                        exp.l1_cache,
-                        got.slot_id,
-                        got.table_name,
-                        got.l1_cache
+                        "entry[{idx}] (expected slot {} '{}', found slot {} '{}')",
+                        exp.slot_id, exp.table_name, got.slot_id, got.table_name
                     ));
                 }
                 (Some(exp), None) => {
                     diffs.push(format!(
-                        "missing expected module slot {} '{}' ({:?})",
-                        exp.slot_id, exp.table_name, exp.l1_cache
+                        "missing expected module slot {} '{}'",
+                        exp.slot_id, exp.table_name
                     ));
                 }
                 (None, Some(got)) => {
                     diffs.push(format!(
-                        "unexpected persisted module slot {} '{}' ({:?})",
-                        got.slot_id, got.table_name, got.l1_cache
+                        "unexpected persisted module slot {} '{}'",
+                        got.slot_id, got.table_name
                     ));
                 }
                 _ => {}
@@ -1125,7 +1139,7 @@ mod tests {
         }
 
         // Tamper module slot_id from 64 to retired 34 with recomputed CRC -> must fail!
-        let mod_slot_pos = encoded.len() - 4 - (2 + "test_v0_state".len()) - 2;
+        let mod_slot_pos = encoded.len() - 4 - (2 + "test_v0_state".len()) - 1;
         assert_eq!(encoded[mod_slot_pos], 64);
         for illegal_id in [0u8, 33, 34, 35, 36, 63] {
             let mut tampered = encoded[..encoded.len() - 4].to_vec();
@@ -1179,5 +1193,68 @@ mod tests {
             ]),
             Err(SlotMapError::DuplicateTableName { .. })
         ));
+    }
+
+    #[test]
+    fn spring_encoded_bytes_match_pinned_base_886eaf84_and_l1_policy_is_excluded_from_layout() {
+        use sha2::{Digest, Sha256};
+
+        // Exact `SlotMap::spring().encode()` bytes & SHA-256 captured directly from unmodified
+        // base `main` (`886eaf8489e03324bd098a68222ca59b9ac06c8b`).
+        const BASE_SPRING_HEX: &str = "414e54534c4f544d0100220007006163636f756e740110006163636f756e745f6d657461646174610216006163636f756e745f72616d5f636f7272656374696f6e030f00676c6f62616c5f70726f7065727479040e0070726f746f636f6c5f737461746505170064796e616d69635f676c6f62616c5f70726f7065727479060d00626c6f636b5f73756d6d617279070b007472616e73616374696f6e08150067656e6572617465645f7472616e73616374696f6e0908007461626c655f69640a0400636f64650b0f0064617461626173655f6865616465720c09006b65795f76616c75650d0700696e64657836340e0800696e6465783132380f0800696e646578323536100c00696e6465785f646f75626c65111100696e6465785f6c6f6e675f646f75626c65120a007065726d697373696f6e1310007065726d697373696f6e5f7573616765140f007065726d697373696f6e5f6c696e6b150f007265736f757263655f6c696d697473160e007265736f757263655f75736167651715007265736f757263655f6c696d6974735f73746174651816007265736f757263655f6c696d6974735f636f6e666967190b00626c6f636b5f73746174651a0d00736e617073686f745f6d6574611b120069647836345f62795f7365636f6e646172791c13006964783132385f62795f7365636f6e646172791d13006964783235365f62795f7365636f6e646172791e17006964785f646f75626c655f62795f7365636f6e646172791f1c006964785f6c6f6e675f646f75626c655f62795f7365636f6e6461727920100074785f62795f65787069726174696f6e21130067656e5f74785f62795f73656e6465725f696402222300929b74c0";
+        const BASE_SPRING_SHA256: &str =
+            "1e8dc373249387ddda3ea95ec1dd7f6e037b700e2162c4f0f772bc75ebc91416";
+
+        let encoded = SlotMap::spring().encode().expect("encode spring");
+        assert_eq!(encoded.len(), 630);
+        let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
+        let sha: String = Sha256::digest(&encoded)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(hex, BASE_SPRING_HEX);
+        assert_eq!(sha, BASE_SPRING_SHA256);
+        assert_eq!(
+            SlotMap::decode_exact(&encoded).expect("decode spring"),
+            SlotMap::spring()
+        );
+
+        // Retuning a module table's L1 cache policy MUST NOT change persisted `slot_map:v1` bytes
+        // or trigger a layout mismatch on open.
+        let bypass = SlotMap::from_declarations(&[
+            ModuleTableDeclaration::new("test_v0_state"),
+            ModuleTableDeclaration::new("test_v0_hot"),
+        ])
+        .expect("bypass map");
+        let opted_in = SlotMap::from_declarations(&[
+            ModuleTableDeclaration::new("test_v0_state").with_l1_point_lookup_cache(),
+            ModuleTableDeclaration::new("test_v0_hot").with_l1_point_lookup_cache(),
+        ])
+        .expect("opted-in map");
+        assert_eq!(bypass, opted_in);
+        assert_eq!(bypass.describe_mismatch(&opted_in), None);
+        assert_eq!(
+            bypass.encode().expect("encode bypass"),
+            opted_in.encode().expect("encode opted-in")
+        );
+        // Runtime lookup still honors each declaration's own L1 cache policy.
+        assert!(
+            !bypass
+                .resolve(64)
+                .unwrap()
+                .as_module()
+                .unwrap()
+                .l1_cache
+                .caches_point_lookups()
+        );
+        assert!(
+            opted_in
+                .resolve(64)
+                .unwrap()
+                .as_module()
+                .unwrap()
+                .l1_cache
+                .caches_point_lookups()
+        );
     }
 }

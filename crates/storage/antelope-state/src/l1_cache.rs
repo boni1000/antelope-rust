@@ -2967,10 +2967,6 @@ impl<B: FinalizedBackend> FinalizedBackend for WriterFinalizedHandle<B> {
         self.shared.inner.read_persisted_slot_map()
     }
 
-    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
-        self.shared.inner.write_persisted_slot_map(slot_map)
-    }
-
     fn write_persisted_identity_and_slot_map(
         &self,
         identity: &antelope_primitives::PersistedIdentity,
@@ -3340,10 +3336,6 @@ impl<B: FinalizedBackend> FinalizedBackend for ReaderFinalizedHandle<B> {
         self.shared.inner.read_persisted_slot_map()
     }
 
-    fn write_persisted_slot_map(&self, _slot_map: &SlotMap) -> Result<(), StateError> {
-        Err(read_only_write_err("write_persisted_slot_map"))
-    }
-
     fn write_persisted_identity_and_slot_map(
         &self,
         _identity: &antelope_primitives::PersistedIdentity,
@@ -3591,10 +3583,6 @@ mod tests {
 
         fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
             self.inner.read_persisted_slot_map()
-        }
-
-        fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
-            self.inner.write_persisted_slot_map(slot_map)
         }
 
         fn write_persisted_identity_and_slot_map(

@@ -492,13 +492,6 @@ impl FinalizedBackend for TracingBackend {
         self.inner.read_persisted_slot_map()
     }
 
-    fn write_persisted_slot_map(
-        &self,
-        slot_map: &antelope_state::SlotMap,
-    ) -> Result<(), StateError> {
-        self.inner.write_persisted_slot_map(slot_map)
-    }
-
     fn write_persisted_identity_and_slot_map(
         &self,
         identity: &antelope_state::PersistedIdentity,
