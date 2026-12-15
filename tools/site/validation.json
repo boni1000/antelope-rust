@@ -40,19 +40,19 @@
   "wax": {
     "name": "WAX",
     "type": "Mainnet",
-    "reviewed": "2026-12-14",
+    "reviewed": "2026-12-15",
     "fingerprint": "0448f70bfee6652cff64e8b93c98ffa43a050f4ceae052972869d5dd3bc21fba",
     "checks": {
-      "snapshot": "partial",
-      "sync": "unknown",
-      "parity": "unknown",
+      "snapshot": "verified",
+      "sync": "verified",
+      "parity": "verified",
       "light": "unknown",
       "production": "unknown"
     },
-    "note": "The reader scanned 1,970 contracts from an older v8 snapshot. The public archives sampled in December 2026 offered v6 files, which the reader cannot load. The 25-section replay result belongs to WAX Testnet.",
+    "note": "From a Leap v6 snapshot at block 471,494,746, the node replayed 21,624 signed blocks. At 471,516,370 all 25 sections matched an independent mainnet snapshot, including strict code metadata. A separate live sync reached the network head across two restarts.",
     "sources": {
-      "Census": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/docs/research/phase0-mainnet-bytecode-census.md",
-      "v8 reader": "https://github.com/eosrio/antelope-rust/blob/53f3a82a86779f179cf3739efe1664a1648514ad/crates/storage/antelope-snapshot/src/lib.rs#L355"
+      "Mainnet replay and live sync": "https://github.com/eosrio/antelope-rust/blob/main/docs/storage.md#wax-mainnet-state-comparison",
+      "Leap v6 comparison": "https://github.com/eosrio/antelope-rust/pull/133"
     }
   },
   "alcor-testnet": {
