@@ -376,3 +376,22 @@ antelope-node run --spec specs/alcor-testnet.toml \
 On restart, keep the same chain spec, genesis and persistent MDBX or Redb data directory. The node resumes from the verified checkpoint and checks the link before applying later blocks. The archive tip measures available history. Finality is determined by replaying the chain's consensus evidence.
 
 The Alcor regression replays signed blocks 1–100 and compares the resulting state at blocks 85 and 98 with snapshots produced by Alcor's Spring release. To reproduce the reference, replay a Spring block log ending at the desired height with the original genesis and no peers, then call `/v1/producer/create_snapshot`. Compare the resulting file with the Rust export using `antelope-snapshot-diff --lhs spring.bin --rhs rust.bin --require-all-25 --strict-code-meta`. The comparison covers every snapshot section and normalizes chainbase row order. [Alcor Spring v1.2.2-alcor-testnet.5](https://github.com/alcorexchange/alcor-chain/releases/tag/v1.2.2-alcor-testnet.5).
+
+### WAX mainnet state comparison
+
+Starting from an [EOS Nation](https://snapshots.eosnation.io/) Leap v6 snapshot at block **471,494,746**, [the node](https://github.com/eosrio/antelope-rust/commit/5ceedf05f3352ced617e1056741343989ef17089) replayed 21,624 signed blocks offline with MDBX and the tiered runtime. The range covered 480,483 transactions and 1,395,843 actions. The Spring v8 export and an independent native Leap v6 snapshot at **471,516,370** had the same block ID: `1c1ac4d28250d83f18cdc3f94078852c775b97de7c8a5f069b3417cff81a2d2c`.
+
+The [direct comparator](https://github.com/eosrio/antelope-rust/pull/133) matched **25 of 25 logical sections and 700,147,783 rows** with zero differences in both modes. Neither input had trailing section bytes. The roots cover normalized state, not the differently encoded archive bytes.
+
+| Comparison | Canonical root on both sides |
+|---|---|
+| Standard | `d25b8958078ede8eda58ddd0affbeeb7021a7f8eeff94785ad4f862529274094` |
+| `--strict-code-meta` (includes `code.first_block_used`) | `6e441ebb172a0241b1be148d77596d9f3fb3835ce62c3cb679fdc4a95666a389` |
+
+| Replay input | SHA-256 |
+|---|---|
+| `snapshot-2026-12-14-08-wax-v6-0471494746.bin.zst` | `4a52715be2601269075aaf0e0da5093e48f8094de2b4b1ad05c5d2f8bd46560c` |
+| `wax-471494747-471516370.ablg` | `5c63100936db4c9d3e7c5a19a7b82abd3c869fcf985d26c4a7e4c7673d8d2a2f` |
+| Reference `snapshot-2026-12-14-11-wax-v6-0471516370.bin.zst` | `00fbd47369da3b240155aefe39404096bd0b244fb345f9f9916a9c176a50e112` |
+
+**Separate live sync:** Winch followed 7,711 consecutive blocks (471,494,747–471,502,457) to the network head across two clean restarts. Block IDs matched at 471,495,324, 471,498,278 and irreversible block 471,502,366. Neither run tested the light client or block production.
