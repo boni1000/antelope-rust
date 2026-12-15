@@ -24,9 +24,9 @@ use antelope_profile_test_v0::slot_map::{
 use antelope_profile_test_v0::{TEST_V0_MODULE, TEST_V0_PROFILE_ID};
 use antelope_state::types::{AccountRow, ChainConfig, GlobalPropertyRow, WasmConfig};
 use antelope_state::{
-    CachedFinalizedBackend, ChainState, DurabilityMode, IdentityAndSlotMapOutcome, L1CacheConfig,
-    MIN_MDBX_MAX_TABLES, MdbxBackend, MdbxOptions, MemBackend, NUM_STORAGE_SLOTS, ReversibleLimits,
-    is_resolved_slot_cacheable,
+    CachedFinalizedBackend, ChainState, DEFAULT_MDBX_MAX_TABLES, DurabilityMode,
+    IdentityAndSlotMapOutcome, L1CacheConfig, MIN_MDBX_MAX_TABLES, MdbxBackend, MdbxOptions,
+    MemBackend, NUM_STORAGE_SLOTS, ReversibleLimits, is_resolved_slot_cacheable,
 };
 use tempfile::TempDir;
 
@@ -112,7 +112,7 @@ fn registry_assigns_test_v0_module_slots_above_63_and_keeps_spring_empty() {
             .apply_to_mdbx_options(MdbxOptions::default())
             .unwrap()
             .max_tables,
-        MIN_MDBX_MAX_TABLES
+        DEFAULT_MDBX_MAX_TABLES
     );
 
     // `test_v0` gets deterministic registry-assigned slot IDs 64 and 65.
@@ -182,11 +182,11 @@ fn registry_assigns_test_v0_module_slots_above_63_and_keeps_spring_empty() {
         Err(SlotResolveError::UnknownModule { slot_id: 66 })
     );
 
-    // `test_v0` MDBX options apply dynamic `max_tables` (`37 + 2 = 39`) and `txn_dp_limit`.
+    // `test_v0` preserves the 64-table headroom (`max(64, 37 + 2) = 64`) and applies `txn_dp_limit`.
     let tv0_mdbx_opts = tv0_handle
         .apply_to_mdbx_options(MdbxOptions::default())
         .expect("apply test_v0 mdbx options");
-    assert_eq!(tv0_mdbx_opts.max_tables, MIN_MDBX_MAX_TABLES + 2);
+    assert_eq!(tv0_mdbx_opts.max_tables, DEFAULT_MDBX_MAX_TABLES);
     assert_eq!(
         tv0_mdbx_opts.txn_dp_limit,
         TEST_V0_STORAGE_OPTIONS.mdbx_txn_dp_limit
@@ -475,9 +475,24 @@ fn cross_profile_slot_map_isolation_and_pre_pr5_spring_compatibility() {
     )
     .expect("matching test_v0 identity + slot map passes RO preflight");
 
-    // Drifted slot map with IDENTICAL `test_v0` `PersistedIdentity` fails closed!
-    let drifted_map = SlotMap::from_declarations(&[
+    // Retuning runtime L1 cache policy with identical table layout MUST still open cleanly.
+    let retuned_l1_map = SlotMap::from_declarations(&[
         ModuleTableDeclaration::new(TEST_V0_STATE_TABLE_NAME).with_l1_point_lookup_cache(),
+        ModuleTableDeclaration::new(TEST_V0_HOT_LOOKUP_TABLE_NAME).with_l1_point_lookup_cache(),
+    ])
+    .unwrap();
+    verify_existing_state_db_with_slot_map_read_only(
+        ReplayBackendKind::Redb,
+        &tv0_redb,
+        &tv0_id,
+        &retuned_l1_map,
+        false,
+    )
+    .expect("retuning L1 cache policy must still match persisted slot-map layout");
+
+    // Drifted slot-map layout (renamed table) with IDENTICAL `test_v0` `PersistedIdentity` fails closed!
+    let drifted_map = SlotMap::from_declarations(&[
+        ModuleTableDeclaration::new("test_v0_state_renamed"),
         ModuleTableDeclaration::new(TEST_V0_HOT_LOOKUP_TABLE_NAME).with_l1_point_lookup_cache(),
     ])
     .unwrap();
@@ -488,7 +503,7 @@ fn cross_profile_slot_map_isolation_and_pre_pr5_spring_compatibility() {
         &drifted_map,
         false,
     )
-    .expect_err("drifted slot map with same PersistedIdentity must fail closed");
+    .expect_err("drifted slot-map layout with same PersistedIdentity must fail closed");
 
     // Spring refuses `test_v0` DB.
     verify_existing_state_db_with_slot_map_read_only(

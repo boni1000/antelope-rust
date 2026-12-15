@@ -169,7 +169,7 @@ impl ReversibleOverlay {
     }
 
     /// Replaces the active [`SlotMap`] governing WAL slot-ID resolution.
-    pub fn set_slot_map(&mut self, slot_map: SlotMap) {
+    pub(crate) fn set_slot_map(&mut self, slot_map: SlotMap) {
         self.slot_map = slot_map;
     }
 

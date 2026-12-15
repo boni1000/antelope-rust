@@ -820,15 +820,14 @@ pub trait FinalizedBackend: Send + Sync {
     /// bypass persisted slot-map verification.
     fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError>;
 
-    /// Durably writes the canonical encoded [`SlotMap`] (`slot_map:v1`) strictly outside
-    /// [`StorageSlot::ALL`].
-    ///
-    /// Read-only backends MUST fail closed and never mutate on-disk state.
-    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError>;
-
     /// Atomically and durably writes both [`PersistedIdentity`] (`identity:v1`) and
     /// [`SlotMap`] (`slot_map:v1`) strictly outside [`StorageSlot::ALL`] in a single backend
     /// write transaction (used when stamping a brand-new database).
+    ///
+    /// This is the ONLY way to persist `slot_map:v1`. There is deliberately no standalone
+    /// slot-map writer, so an existing database (including a pre-PR-5 Spring database that has
+    /// `identity:v1` but no `slot_map:v1`) can never be silently migrated by writing a slot map
+    /// on its own.
     ///
     /// Read-only backends MUST fail closed and never mutate on-disk state.
     fn write_persisted_identity_and_slot_map(
@@ -1051,10 +1050,6 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
 
     fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
         (**self).read_persisted_slot_map()
-    }
-
-    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
-        (**self).write_persisted_slot_map(slot_map)
     }
 
     fn write_persisted_identity_and_slot_map(
@@ -1376,17 +1371,6 @@ impl FinalizedBackend for MemBackend {
                 ))
             }),
         }
-    }
-
-    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
-        let encoded = slot_map.encode().map_err(|e| {
-            StateError::InvalidOperation(format!("invalid persisted state slot map: {e}"))
-        })?;
-        let mut guard = self.slot_map.write().map_err(|e| {
-            StateError::Backend(format!("MemBackend slot_map write lock poisoned: {e}"))
-        })?;
-        *guard = Some(encoded);
-        Ok(())
     }
 
     fn write_persisted_identity_and_slot_map(
@@ -2208,31 +2192,6 @@ impl FinalizedBackend for RedbBackend {
                 ))
             })
         })
-    }
-
-    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
-        let db = self.db.write_db("write_persisted_slot_map")?;
-        let encoded = slot_map.encode().map_err(|e| {
-            StateError::InvalidOperation(format!("invalid persisted state slot map: {e}"))
-        })?;
-        self.unpin_current_thread();
-        let mut write_txn = db
-            .begin_write()
-            .map_err(|e| map_redb_err("write_persisted_slot_map begin_write", e))?;
-        write_txn
-            .set_durability(RedbDurability::Immediate)
-            .map_err(|e| map_redb_err("write_persisted_slot_map set_durability", e))?;
-        {
-            let mut tbl = write_txn
-                .open_table(REDB_IDENTITY_META_TABLE)
-                .map_err(|e| map_redb_err("write_persisted_slot_map open_table", e))?;
-            tbl.insert(SLOT_MAP_META_KEY, encoded.as_slice())
-                .map_err(|e| map_redb_err("write_persisted_slot_map insert", e))?;
-        }
-        write_txn
-            .commit()
-            .map_err(|e| map_redb_err("write_persisted_slot_map commit", e))?;
-        Ok(())
     }
 
     fn write_persisted_identity_and_slot_map(

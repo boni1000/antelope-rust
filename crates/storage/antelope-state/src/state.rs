@@ -753,7 +753,11 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Sets the active in-memory [`SlotMap`] for this [`ChainState`] and its [`ReversibleOverlay`].
-    pub fn set_slot_map(&mut self, slot_map: SlotMap) {
+    ///
+    /// Restricted to `pub(crate)` so external callers can only activate a slot map through a
+    /// verified entry point ([`Self::verify_or_stamp_identity_and_activate_slot_map`] or
+    /// [`Self::verify_read_only_and_activate_slot_map`]).
+    pub(crate) fn set_slot_map(&mut self, slot_map: SlotMap) {
         self.reversible.set_slot_map(slot_map.clone());
         self.slot_map = slot_map;
     }
@@ -897,9 +901,10 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// and persisted [`SlotMap`] (`slot_map:v1`), NEVER writing or mutating on-disk metadata.
     ///
     /// # Pre-PR-5 Compatibility (Zero Silent Migration)
-    /// - If `slot_map:v1` is present on disk: fails closed on any corruption or mismatch against
-    ///   `expected_slot_map` (including core slot changes, retired slot tampering, module slot
-    ///   additions/removals/renames, or L1 cache policy drift).
+    /// - If `slot_map:v1` is present on disk: fails closed on any corruption or layout mismatch
+    ///   against `expected_slot_map` (including core slot changes, retired slot tampering, or
+    ///   module slot additions/removals/renames; runtime L1 cache policy is not part of persisted
+    ///   slot-map layout equality).
     /// - If `slot_map:v1` is absent and `identity:v1` already matches built-in `"spring"` (or
     ///   the database is an eligible unstamped pre-Step-3 Spring DB) and `expected_slot_map` is
     ///   canonical core-only Spring: returns a pre-PR-5 compatibility outcome so the caller
@@ -1003,6 +1008,90 @@ impl<B: FinalizedBackend> ChainState<B> {
             self.verify_or_stamp_identity_and_slot_map(expected_identity, expected_slot_map)?;
         self.set_slot_map(expected_slot_map.clone());
         Ok(outcome)
+    }
+
+    /// Strictly read-only verification of [`PersistedIdentity`] (`identity:v1`) and [`SlotMap`]
+    /// (`slot_map:v1`), activating `expected_slot_map` in memory ONLY if verification succeeds.
+    ///
+    /// Never writes or mutates on-disk metadata. When `allow_incomplete_snapshot_recovery` is
+    /// `true` (used by `--reset-from-snapshot` when recovering an interrupted snapshot import),
+    /// still fails closed on any persisted identity/slot-map mismatch, corrupt metadata bytes,
+    /// orphan `slot_map:v1` without `identity:v1`, retired slot 34/35 artifacts, non-Spring
+    /// missing slot map, non-Spring unstamped non-empty DB, or contradicting
+    /// `GlobalPropertyRow.chain_id`.
+    pub fn verify_read_only_and_activate_slot_map(
+        &mut self,
+        expected_identity: &PersistedIdentity,
+        expected_slot_map: &SlotMap,
+        allow_incomplete_snapshot_recovery: bool,
+    ) -> Result<(), StateError> {
+        expected_identity.validate().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid expected persisted identity: {e}"))
+        })?;
+
+        if allow_incomplete_snapshot_recovery {
+            let persisted = self.backend.read_persisted_identity()?;
+            let persisted_slot_map = self.backend.read_persisted_slot_map()?;
+            if let Some(found) = persisted {
+                if let Some(mismatch) = expected_identity.describe_mismatch(&found) {
+                    return Err(StateError::InvalidOperation(format!(
+                        "state database persisted identity mismatch: {mismatch} (found: {found}; expected: {expected_identity})"
+                    )));
+                }
+                match persisted_slot_map {
+                    Some(found_map) => {
+                        if let Some(mismatch) = expected_slot_map.describe_mismatch(&found_map) {
+                            return Err(StateError::InvalidOperation(format!(
+                                "state database persisted slot map mismatch: {mismatch}"
+                            )));
+                        }
+                    }
+                    None => {
+                        if !(expected_identity.is_builtin_spring()
+                            && expected_slot_map.is_canonical_spring())
+                        {
+                            return Err(StateError::InvalidOperation(format!(
+                                "refusing to reset or open non-Spring state database ({expected_identity}) without persisted slot map (`slot_map:v1`)"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                if persisted_slot_map.is_some() {
+                    return Err(StateError::InvalidOperation(
+                        "state database contains persisted slot map (`slot_map:v1`) without persisted identity (`identity:v1`); refusing inconsistent metadata".to_owned(),
+                    ));
+                }
+                if self.has_reserved_wire_artifacts()? {
+                    return Err(StateError::InvalidOperation(
+                        "refusing to reset or migrate unstamped state database: pre-#116 Wire storage artifacts (`wire_kv` / `wire_kv_index` slots 34/35 or `wire_kv_limits:v1`) are present"
+                            .to_owned(),
+                    ));
+                }
+                if !self.is_empty_state()? && !expected_identity.is_builtin_spring() {
+                    return Err(StateError::InvalidOperation(format!(
+                        "refusing to reset or migrate unstamped non-empty state database for non-Spring identity ({expected_identity}): only built-in Spring may migrate unstamped databases"
+                    )));
+                }
+            }
+            if let Some(gp) = self.get_global_property()? {
+                let found_cid = Checksum256::from_bytes(gp.chain_id);
+                if !found_cid.is_zero() && found_cid != expected_identity.chain_id {
+                    return Err(StateError::InvalidOperation(format!(
+                        "existing persistent state belongs to chain_id {found_cid}, refusing to run against expected chain_id {}",
+                        expected_identity.chain_id
+                    )));
+                }
+            }
+        } else {
+            let _ = self.check_identity_and_slot_map_without_stamping(
+                expected_identity,
+                expected_slot_map,
+            )?;
+        }
+
+        self.set_slot_map(expected_slot_map.clone());
+        Ok(())
     }
 
     /// Returns the highest block number persisted to the finalized backend.
@@ -7674,9 +7763,6 @@ mod tests {
             }
             fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
                 self.inner.read_persisted_slot_map()
-            }
-            fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
-                self.inner.write_persisted_slot_map(slot_map)
             }
             fn write_persisted_identity_and_slot_map(
                 &self,

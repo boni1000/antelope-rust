@@ -460,7 +460,9 @@ fn verify_existing_state_db_read_only_with_anchor(
             let has_import_marker = snapshot_import_marker_path(state_path).exists();
             ensure_no_interrupted_snapshot_import(state_path, reset_from_snapshot)?;
             let ro_opts = MdbxOptions {
-                max_tables: expected_slot_map.required_mdbx_max_tables(),
+                max_tables: MdbxOptions::default()
+                    .max_tables
+                    .max(expected_slot_map.required_mdbx_max_tables()),
                 ..MdbxOptions::default()
             };
             let ro = ChainState::open_mdbx_read_only_with_options(

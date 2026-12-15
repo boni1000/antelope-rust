@@ -22,8 +22,8 @@ use antelope_state::types::{
     WasmConfig,
 };
 use antelope_state::{
-    BlockReverseOp, CACHEABLE_SLOTS, CachedFinalizedBackend, ChainState, DurabilityMode,
-    FinalizedBackend, IDENTITY_META_TABLE_NAME, IdentityAndSlotMapCheckOutcome,
+    BlockReverseOp, CACHEABLE_SLOTS, CachedFinalizedBackend, ChainState, DEFAULT_MDBX_MAX_TABLES,
+    DurabilityMode, FinalizedBackend, IDENTITY_META_TABLE_NAME, IdentityAndSlotMapCheckOutcome,
     IdentityAndSlotMapOutcome, L1CacheConfig, MIN_MDBX_MAX_TABLES, MdbxBackend, MdbxOptions,
     MemBackend, ModuleTableDeclaration, NUM_STORAGE_SLOTS, OverlayEntry,
     PERSISTED_SLOT_MAP_FORMAT_VERSION, ProfileStorageOptions, RETIRED_SLOT_IDS, ResolvedSlot,
@@ -293,7 +293,6 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
         assert_eq!(state.persisted_slot_map().unwrap(), None);
 
         // Read-only split reader MUST fail closed on write attempts and never mutate.
-        assert!(reader.write_persisted_slot_map(&tv0_map).is_err());
         assert!(
             reader
                 .write_persisted_identity_and_slot_map(&tv0_id, &tv0_map)
@@ -321,13 +320,31 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
             IdentityAndSlotMapOutcome::Matched
         );
 
-        // Any slot-map mismatch (even with identical PersistedIdentity!) fails closed!
-        for bad_map in [
-            &spring_map,
-            &renamed_tv0_map,
-            &policy_drift_tv0_map,
-            &extra_table_tv0_map,
-        ] {
+        // Retuning a module's runtime L1 cache policy MUST still match the persisted layout!
+        assert_eq!(
+            state
+                .check_identity_and_slot_map_without_stamping(&tv0_id, &policy_drift_tv0_map)
+                .unwrap(),
+            IdentityAndSlotMapCheckOutcome::Matched
+        );
+        assert!(
+            state
+                .verify_read_only_and_activate_slot_map(&tv0_id, &policy_drift_tv0_map, false)
+                .is_ok()
+        );
+        assert!(
+            state
+                .slot_map()
+                .resolve(64)
+                .unwrap()
+                .as_module()
+                .unwrap()
+                .l1_cache
+                .caches_point_lookups()
+        );
+
+        // Any persistent layout mismatch (even with identical PersistedIdentity!) fails closed!
+        for bad_map in [&spring_map, &renamed_tv0_map, &extra_table_tv0_map] {
             assert!(
                 state
                     .check_identity_and_slot_map_without_stamping(&tv0_id, bad_map)
@@ -336,6 +353,11 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
             assert!(
                 state
                     .verify_or_stamp_identity_and_slot_map(&tv0_id, bad_map)
+                    .is_err()
+            );
+            assert!(
+                state
+                    .verify_read_only_and_activate_slot_map(&tv0_id, bad_map, true)
                     .is_err()
             );
         }
@@ -373,7 +395,6 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
                 ro.check_identity_and_slot_map_without_stamping(&tv0_id, &renamed_tv0_map)
                     .is_err()
             );
-            assert!(ro.backend().write_persisted_slot_map(&spring_map).is_err());
             assert!(
                 ro.backend()
                     .write_persisted_identity_and_slot_map(&spring_id, &spring_map)
@@ -394,7 +415,7 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
         let opts = test_mdbx_options()
             .with_profile_storage(&tv0_map, ProfileStorageOptions::DEFAULT)
             .unwrap();
-        assert_eq!(opts.max_tables, MIN_MDBX_MAX_TABLES + 2);
+        assert_eq!(opts.max_tables, DEFAULT_MDBX_MAX_TABLES);
         {
             let mut st = ChainState::open_mdbx_with_options(
                 &mdbx_dir,
@@ -410,7 +431,7 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
             );
             assert_eq!(
                 st.backend().max_tables_limit().unwrap(),
-                MIN_MDBX_MAX_TABLES + 2
+                DEFAULT_MDBX_MAX_TABLES
             );
         }
         {
@@ -425,11 +446,16 @@ fn persisted_slot_map_stamps_verifies_and_refuses_mismatches_across_all_backends
                     .unwrap(),
                 IdentityAndSlotMapCheckOutcome::Matched
             );
-            assert!(
+            // Runtime L1 cache retuning still opens cleanly; layout rename fails closed.
+            assert_eq!(
                 ro.check_identity_and_slot_map_without_stamping(&tv0_id, &policy_drift_tv0_map)
+                    .unwrap(),
+                IdentityAndSlotMapCheckOutcome::Matched
+            );
+            assert!(
+                ro.check_identity_and_slot_map_without_stamping(&tv0_id, &renamed_tv0_map)
                     .is_err()
             );
-            assert!(ro.backend().write_persisted_slot_map(&spring_map).is_err());
             assert!(
                 ro.backend()
                     .write_persisted_identity_and_slot_map(&spring_id, &spring_map)
@@ -522,9 +548,27 @@ fn corrupt_or_inconsistent_persisted_slot_map_fails_closed_everywhere() {
     }
 
     // Inconsistent metadata: `slot_map:v1` present WITHOUT `identity:v1` must fail closed.
-    let mem_orphan = MemBackend::new();
-    mem_orphan.write_persisted_slot_map(&spring_map).unwrap();
-    let orphan_st = ChainState::with_backend(mem_orphan, ReversibleLimits::default());
+    let orphan_tmp = TempDir::new().unwrap();
+    let orphan_redb = orphan_tmp.path().join("orphan_slot_map.redb");
+    {
+        let _ = ChainState::open_redb(
+            &orphan_redb,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+    }
+    write_raw_redb_meta(
+        &orphan_redb,
+        SLOT_MAP_META_KEY,
+        Some(&spring_map.encode().unwrap()),
+    );
+    let orphan_st = ChainState::open_redb(
+        &orphan_redb,
+        DurabilityMode::Durable,
+        ReversibleLimits::default(),
+    )
+    .unwrap();
     assert!(
         orphan_st
             .verify_or_stamp_identity_and_slot_map(&spring_id, &spring_map)
