@@ -1337,15 +1337,31 @@ pub(crate) fn lookup_cached_cwasm(
 
     let dir = cache_dir?;
     let path = dir.join(key.cache_filename());
-    let env = read_envelope_file(&path).ok()?;
-    let module = deserialize_verified_cwasm(
+    let env = match read_envelope_file(&path) {
+        Ok(env) => env,
+        Err(_) => {
+            // Remove a corrupt, truncated, or old-version file so repeated lookups do not
+            // re-parse it if a recompile is skipped or fails (best-effort; ignore I/O errors
+            // on missing or read-only files).
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+            return None;
+        }
+    };
+    let module = match deserialize_verified_cwasm(
         cranelift_engine,
         &env,
         &key.binding,
         expected_config_fingerprint,
         key.rewritten_sha256,
-    )
-    .ok()?;
+    ) {
+        Ok(module) => module,
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
 
     let cwasm_bytes = env.cwasm_bytes.len();
     let arc = Arc::new(module);

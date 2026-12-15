@@ -12,9 +12,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    CodeCacheBinding, EOSIO_ACCOUNT, ExecutionTier, ProtocolFeature, SavannaChainController,
+    ACCOUNT_FLAG_PRIVILEGED, CodeCacheBinding, EOSIO_ACCOUNT, ExecutionTier, ProduceBlockRequest,
+    ProtocolFeature, SavannaChainController,
 };
-use antelope_crypto::{PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed};
+use antelope_crypto::{
+    LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed,
+};
 use antelope_finality::{FinalityCore, FinalizerAuthority, FinalizerPolicy};
 use antelope_node::ProfileRegistry;
 use antelope_primitives::{
@@ -29,7 +32,8 @@ use antelope_profile_test_v0::{
 };
 use antelope_state::state::ChainState;
 use antelope_state::types::{
-    ActivatedProtocolFeature, BlockSummaryRow, DynamicGlobalPropertyRow, ProtocolStateRow,
+    AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, CodeRow,
+    DynamicGlobalPropertyRow, GlobalPropertyRow, ProtocolStateRow,
 };
 use antelope_state::{MemBackend, ReversibleLimits};
 use antelope_wasm_engine::WasmEngine;
@@ -207,7 +211,9 @@ fn resolved_profile_derives_canonical_code_cache_bindings_for_spring_and_test_v0
     let spring_spec = synthetic_spec(SPRING_PROFILE_ID);
     let spring_resolved = registry.resolve_spec(&spring_spec).expect("resolve spring");
     let builtin_fp = HostFunctionRegistry::builtin().fingerprint();
-    let spring_binding = spring_resolved.code_cache_binding(builtin_fp);
+    let spring_binding = spring_resolved
+        .code_cache_binding(builtin_fp)
+        .expect("spring code cache binding");
     assert_eq!(spring_binding.profile_id(), SPRING_PROFILE_ID);
     assert_eq!(spring_binding.module_name(), SPRING_MODULE_NAME);
     assert_eq!(spring_binding.module_version(), SPRING_MODULE_VERSION);
@@ -220,7 +226,9 @@ fn resolved_profile_derives_canonical_code_cache_bindings_for_spring_and_test_v0
         .expect("resolve test_v0");
     let (_profile, dispatch_table) =
         build_test_v0_execution_host().expect("test_v0 execution host");
-    let tv0_binding = test_v0_resolved.code_cache_binding(dispatch_table.fingerprint());
+    let tv0_binding = test_v0_resolved
+        .code_cache_binding(dispatch_table.fingerprint())
+        .expect("test_v0 code cache binding");
     assert_eq!(tv0_binding.profile_id(), TEST_V0_PROFILE_ID);
     assert_eq!(tv0_binding.module_name(), TEST_V0_MODULE_NAME);
     assert_eq!(tv0_binding.module_version(), TEST_V0_MODULE_VERSION);
@@ -263,7 +271,8 @@ fn spring_and_test_v0_shared_cache_dir_refuses_cross_profile_copy_and_recompiles
     let tv0_binding = registry
         .resolve_spec(&tv0_spec)
         .expect("resolve test_v0")
-        .code_cache_binding(tv0_table.fingerprint());
+        .code_cache_binding(tv0_table.fingerprint())
+        .expect("test_v0 code cache binding");
     let spring_binding = CodeCacheBinding::spring_builtin();
 
     let make_engine = |binding: &CodeCacheBinding, bin: &std::path::Path| {
@@ -335,10 +344,13 @@ fn chain_controller_with_execution_host_enforces_test_v0_code_cache_binding() {
     let (tv0_profile, tv0_table) = build_test_v0_execution_host().expect("test_v0 host");
     let registry = ProfileRegistry::new(&[&TEST_V0_MODULE]).expect("registry");
     let tv0_spec = synthetic_spec(TEST_V0_PROFILE_ID);
-    let tv0_binding = registry
-        .resolve_spec(&tv0_spec)
-        .expect("resolve test_v0")
-        .code_cache_binding(tv0_table.fingerprint());
+    let tv0_resolved = registry.resolve_spec(&tv0_spec).expect("resolve test_v0");
+    let tv0_feature_registry = registry
+        .build_feature_registry(tv0_resolved, &tv0_spec)
+        .expect("build test_v0 feature registry");
+    let tv0_binding = tv0_resolved
+        .code_cache_binding(tv0_table.fingerprint())
+        .expect("test_v0 code cache binding");
 
     // Mismatched binding (Spring builtin fingerprint vs test_v0 registry) must fail closed.
     let state_bad = build_minimal_savanna_state();
@@ -361,12 +373,14 @@ fn chain_controller_with_execution_host_enforces_test_v0_code_cache_binding() {
         "unexpected error: {err}"
     );
 
-    // Matching test_v0 binding succeeds and is reflected by `code_cache_binding()`.
+    // Matching test_v0 binding succeeds on a test_v0 spec and is reflected by `code_cache_binding()`.
     let state_ok = build_minimal_savanna_state();
-    let mut ctrl = SavannaChainController::from_chain_state_with_tier(
-        synthetic_spec(SPRING_PROFILE_ID),
+    let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        tv0_spec,
         state_ok,
         ExecutionTier::Wasmi,
+        None,
+        tv0_feature_registry,
     )
     .expect("controller")
     .with_execution_host(
@@ -388,4 +402,172 @@ fn chain_controller_with_execution_host_enforces_test_v0_code_cache_binding() {
     ctrl.set_code_cache_binding(bumped.clone())
         .expect("rebind version");
     assert_eq!(ctrl.code_cache_binding(), &bumped);
+
+    // Trying to bind a `test_v0` controller to `"spring"` must fail closed!
+    let wrong_profile = CodeCacheBinding::new(
+        SPRING_PROFILE_ID,
+        SPRING_MODULE_NAME,
+        SPRING_MODULE_VERSION,
+        tv0_binding.host_registry_fingerprint(),
+    )
+    .expect("spring binding");
+    let err = ctrl
+        .set_code_cache_binding(wrong_profile)
+        .expect_err("mismatched profile_id must fail closed");
+    assert!(
+        err.to_string().contains("spring") && err.to_string().contains("test_v0"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn unbound_test_v0_controller_refuses_to_prepare_rather_than_writing_spring_aclr() {
+    let _compiler = find_cranelift_compiler_bin();
+    let registry = ProfileRegistry::new(&[&TEST_V0_MODULE]).expect("registry");
+    let tv0_spec = synthetic_spec(TEST_V0_PROFILE_ID);
+    let tv0_resolved = registry.resolve_spec(&tv0_spec).expect("resolve test_v0");
+    let tv0_feature_registry = registry
+        .build_feature_registry(tv0_resolved, &tv0_spec)
+        .expect("build test_v0 feature registry");
+    let tv0_binding = tv0_resolved
+        .default_code_cache_binding()
+        .expect("default test_v0 binding");
+
+    let wasm = wat::parse_str(
+        r#"(module (memory 1) (export "memory" (memory 0)) (func (export "apply") (param i64 i64 i64)))"#,
+    )
+    .expect("wat");
+    let code_hash = sha256_checksum(&wasm);
+
+    let seed_state = || {
+        let mut state = build_minimal_savanna_state();
+        let wc = WasmConfig::SPRING_DEFAULT;
+        state
+            .put_global_property(&GlobalPropertyRow {
+                chain_id: tv0_spec.network.chain_id.0,
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wc.max_mutable_global_bytes,
+                    max_table_elements: wc.max_table_elements,
+                    max_section_elements: wc.max_section_elements,
+                    max_linear_memory_init: wc.max_linear_memory_init,
+                    max_func_local_bytes: wc.max_func_local_bytes,
+                    max_nested_structures: wc.max_nested_structures,
+                    max_symbol_bytes: wc.max_symbol_bytes,
+                    max_module_bytes: wc.max_module_bytes,
+                    max_code_bytes: wc.max_code_bytes,
+                    max_pages: wc.max_pages,
+                    max_call_depth: wc.max_call_depth,
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .put_account(&AccountRow {
+                name: EOSIO_ACCOUNT.as_u64(),
+                creation_date: 0,
+                abi: Vec::new(),
+            })
+            .unwrap();
+        state
+            .put_code(&CodeRow {
+                code_hash: code_hash.0,
+                vm_type: 0,
+                vm_version: 0,
+                code: wasm.clone(),
+                code_ref_count: 1,
+                first_block_used: 1,
+            })
+            .unwrap();
+        state
+            .put_account_metadata(&AccountMetadataRow {
+                name: EOSIO_ACCOUNT.as_u64(),
+                recv_sequence: 0,
+                auth_sequence: 0,
+                code_sequence: 1,
+                abi_sequence: 0,
+                code_hash: code_hash.0,
+                last_code_update: 0,
+                flags: ACCOUNT_FLAG_PRIVILEGED,
+                vm_type: 0,
+                vm_version: 0,
+            })
+            .unwrap();
+        state
+    };
+
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::from_k1_bytes([0x47u8; 32]).expect("k1 key"));
+    let req = ProduceBlockRequest {
+        slot: BlockSlot(3_000_001),
+        expected_producer: Some(EOSIO_ACCOUNT),
+        qc: None,
+        qc_proof: None,
+        candidate_transactions: Vec::new(),
+        additional_protocol_feature_activations: Vec::new(),
+        max_block_cpu_budget_us: None,
+        max_transaction_time_us: None,
+        production_deadline: None,
+    };
+
+    // 1. Unbound `test_v0` controller keeps the default `"spring"` binding: preparing `eosio`
+    //    during implicit `eosio::onblock` MUST fail closed and write ZERO `.aclr` files!
+    let unbound_cache = tempfile::tempdir().expect("unbound cache dir");
+    let mut unbound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        tv0_spec.clone(),
+        seed_state(),
+        ExecutionTier::Cranelift,
+        Some(unbound_cache.path().to_path_buf()),
+        Arc::clone(&tv0_feature_registry),
+    )
+    .expect("unbound controller");
+    let err = unbound_ctrl
+        .produce_block(req.clone(), &signer, None)
+        .expect_err("unbound test_v0 controller must refuse to prepare under spring binding");
+    assert!(
+        err.to_string().contains("spring") && err.to_string().contains("test_v0"),
+        "unexpected error: {err}"
+    );
+    let unbound_aclr_count = std::fs::read_dir(unbound_cache.path())
+        .expect("read unbound cache dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("aclr"))
+        .count();
+    assert_eq!(
+        unbound_aclr_count, 0,
+        "unbound non-Spring controller must never persist spring-labeled .aclr artifacts"
+    );
+
+    // 2. Binding the controller to `test_v0` allows block #2 to execute `eosio::onblock` on
+    //    Cranelift and writes a `test_v0`-bound `.aclr` artifact.
+    let bound_cache = tempfile::tempdir().expect("bound cache dir");
+    let bound_state = seed_state();
+    let mut bound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        tv0_spec,
+        bound_state,
+        ExecutionTier::Cranelift,
+        Some(bound_cache.path().to_path_buf()),
+        tv0_feature_registry,
+    )
+    .expect("bound controller");
+    bound_ctrl
+        .set_code_cache_binding(tv0_binding.clone())
+        .expect("bind test_v0");
+    let produced = bound_ctrl
+        .produce_block(req, &signer, None)
+        .expect("bound test_v0 controller produces block cleanly");
+    assert_eq!(produced.detailed.outcome.block_num, 2);
+    let aclr_files: Vec<PathBuf> = std::fs::read_dir(bound_cache.path())
+        .expect("read bound cache dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("aclr"))
+        .collect();
+    assert_eq!(
+        aclr_files.len(),
+        1,
+        "bound test_v0 controller must persist exactly one .aclr artifact, found {aclr_files:?}"
+    );
+    let env = parse_compile_response(&std::fs::read(&aclr_files[0]).expect("read .aclr"))
+        .expect("parse .aclr envelope");
+    assert_eq!(env.binding, tv0_binding);
 }

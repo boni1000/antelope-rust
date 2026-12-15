@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antelope_chain::{
-    CodeCacheBinding, CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistry,
-    ProtocolFeatureRegistryBuilder,
+    CodeCacheBinding, CodeCacheBindingError, CustomFeaturePolicy, FeatureRegistryError,
+    ProtocolFeatureRegistry, ProtocolFeatureRegistryBuilder,
 };
 use antelope_primitives::{
     ChainSpec, Checksum256, MAX_PERSISTED_IDENTITY_STRING_LEN, PROFILE_INTERFACE_VERSION,
@@ -447,15 +447,24 @@ impl ResolvedProfile {
     /// Constructs the compiled-code cache binding (`profile_id`, module `name` and `version`,
     /// `host_registry_fingerprint`) strictly from this resolved profile module's validated
     /// descriptor constants.
-    #[must_use]
-    pub fn code_cache_binding(&self, host_registry_fingerprint: Checksum256) -> CodeCacheBinding {
+    pub fn code_cache_binding(
+        &self,
+        host_registry_fingerprint: Checksum256,
+    ) -> Result<CodeCacheBinding, CodeCacheBindingError> {
         CodeCacheBinding::new(
             self.descriptor.profile_id,
             self.descriptor.module_name,
             self.descriptor.module_version,
             host_registry_fingerprint,
         )
-        .expect("profile descriptor fields validated at ProfileRegistry::new")
+    }
+
+    /// Constructs the compiled-code cache binding bound to the built-in host-function
+    /// registry fingerprint.
+    pub fn default_code_cache_binding(&self) -> Result<CodeCacheBinding, CodeCacheBindingError> {
+        self.code_cache_binding(
+            antelope_wasm_frontend::HostFunctionRegistry::builtin().fingerprint(),
+        )
     }
 
     /// Verifies that `spec` still targets this resolved profile handle (exact byte comparison).
@@ -1017,10 +1026,10 @@ fn validate_descriptor_str(
             ),
         });
     }
-    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if value.chars().any(char::is_control) {
         return Err(ProfileRegistryError::InvalidDescriptor {
             profile_id: profile_id.to_owned(),
-            reason: format!("{field} contains invalid ASCII control characters"),
+            reason: format!("{field} contains invalid control characters"),
         });
     }
     Ok(())
@@ -1208,5 +1217,36 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("unknown_profile_v0"), "{rendered}");
         assert!(rendered.contains("spring (spring v1)"), "{rendered}");
+    }
+
+    #[test]
+    fn descriptor_rejects_unicode_c1_control_characters_matching_code_cache_binding() {
+        let bad_c1_name = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "sample_v0",
+                module_name: "mod\u{0085}name",
+                module_version: "0.1.0",
+                interface_version: PROFILE_INTERFACE_VERSION,
+                storage_schema_version: 1,
+            },
+        };
+        assert!(matches!(
+            ProfileRegistry::new(&[&bad_c1_name]),
+            Err(ProfileRegistryError::InvalidDescriptor { .. })
+        ));
+
+        let bad_c1_ver = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "sample_v0",
+                module_name: "mod-name",
+                module_version: "0.1\u{0085}0",
+                interface_version: PROFILE_INTERFACE_VERSION,
+                storage_schema_version: 1,
+            },
+        };
+        assert!(matches!(
+            ProfileRegistry::new(&[&bad_c1_ver]),
+            Err(ProfileRegistryError::InvalidDescriptor { .. })
+        ));
     }
 }

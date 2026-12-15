@@ -959,6 +959,27 @@ impl PreparedCache {
         &self.code_binding
     }
 
+    /// Fails closed whenever the cache's compiled-code binding does not match the chain spec's
+    /// profile identifier so a non-Spring spec can never silently prepare or persist `.aclr`
+    /// artifacts under `"spring"`.
+    #[inline]
+    fn verify_binding_matches_spec_profile(
+        &self,
+        spec_profile: &str,
+        block_num: u32,
+    ) -> Result<(), ChainError> {
+        let bound = self.code_binding.profile_id();
+        if bound != spec_profile {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "compiled-code cache binding profile_id `{bound}` does not match chain spec profile `{spec_profile}`"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// In-memory prepared-module key of `(code_hash, vm_type, vm_version)` under the active
     /// compiled-code binding.
     #[inline]
@@ -1110,6 +1131,7 @@ impl PreparedCache {
             custom_intrinsics,
             &[],
             allow_modern_profile,
+            antelope_primitives::SPRING_PROFILE_ID,
             block_num,
             None,
         ) {
@@ -1143,9 +1165,11 @@ impl PreparedCache {
         custom_intrinsics: &[&str],
         active_feature_digests: &[Checksum256],
         allow_modern_profile: bool,
+        spec_profile: &str,
         block_num: u32,
         wait_until: Option<Instant>,
     ) -> Result<(usize, bool), PrepareMissError> {
+        self.verify_binding_matches_spec_profile(spec_profile, block_num)?;
         let profile = ProfileId::new(vm_type, vm_version);
         let valid_profile = profile.is_legacy()
             || (allow_modern_profile && profile.is_modern())
@@ -1328,9 +1352,11 @@ impl PreparedCache {
         whitelisted: &[&str],
         custom_intrinsics: &[&str],
         active_feature_digests: &[Checksum256],
+        spec_profile: &str,
         block_num: u32,
         wait_until: Option<Instant>,
     ) -> Result<usize, PrepareMissError> {
+        self.verify_binding_matches_spec_profile(spec_profile, block_num)?;
         let profile = ProfileId::new(vm_type, vm_version);
         let key = self.module_key(code_hash, vm_type, vm_version);
         let sw_frontend = match &self.execution_profile {
@@ -1654,6 +1680,32 @@ impl LegacyBlockExecutor {
         self.capture_tx_access_log
     }
 
+    /// Binds this executor's compiled-code caches (in-memory interned key and on-disk `.aclr`
+    /// envelopes) to `code_binding`.
+    pub fn set_code_cache_binding(
+        &mut self,
+        code_binding: CodeCacheBinding,
+    ) -> Result<(), ChainError> {
+        self.wasm_cache.set_code_cache_binding(code_binding)
+    }
+
+    /// Returns the active compiled-code cache binding for this executor.
+    #[must_use]
+    pub fn code_cache_binding(&self) -> &CodeCacheBinding {
+        self.wasm_cache.code_cache_binding()
+    }
+
+    /// Configures an on-disk directory for verified `.aclr` OOP Cranelift artifacts.
+    pub fn set_cranelift_cache_dir(&mut self, dir: PathBuf) -> Result<(), ChainError> {
+        self.wasm_cache.set_cranelift_cache_dir(dir)
+    }
+
+    /// Returns the configured on-disk `.aclr` Cranelift cache directory, if any.
+    #[must_use]
+    pub fn cranelift_cache_dir(&self) -> Option<&Path> {
+        self.wasm_cache.cranelift_cache_dir.as_deref()
+    }
+
     /// Execute in an open block session without committing it. The caller must pass the
     /// authenticated parent's feature set and the active schedule selected for this block.
     #[allow(clippy::too_many_arguments)]
@@ -1670,6 +1722,8 @@ impl LegacyBlockExecutor {
     ) -> Result<LegacyBlockExecution, ChainError> {
         let header = &block.signed_header.header;
         let block_num = block.block_num();
+        self.wasm_cache
+            .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
         let pending_slot = header.timestamp;
         let pending_block_time_us =
             spec.timing
@@ -2427,6 +2481,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         dispatch_table: Arc<HostDispatchTable>,
         code_binding: CodeCacheBinding,
     ) -> Result<Self, ChainError> {
+        let spec_profile = self.spec.extensions.profile.as_str();
+        if code_binding.profile_id() != spec_profile {
+            return Err(ChainError::Spec(format!(
+                "compiled-code binding profile_id `{}` does not match chain spec profile `{spec_profile}`",
+                code_binding.profile_id()
+            )));
+        }
         self.wasm_cache
             .set_execution_host(profile, dispatch_table, code_binding)?;
         Ok(self)
@@ -2435,12 +2496,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Binds this controller's compiled-code caches (in-memory interned key and on-disk
     /// `.aclr` envelopes) to `code_binding`.
     ///
-    /// Fails closed if `code_binding`'s host registry fingerprint does not match the active
-    /// execution host's registry. No-op when `code_binding` already matches.
+    /// Fails closed if `code_binding`'s `profile_id` does not match the chain spec's profile
+    /// or its host registry fingerprint does not match the active execution host's registry.
+    /// No-op when `code_binding` already matches.
     pub fn set_code_cache_binding(
         &mut self,
         code_binding: CodeCacheBinding,
     ) -> Result<(), ChainError> {
+        let spec_profile = self.spec.extensions.profile.as_str();
+        if code_binding.profile_id() != spec_profile {
+            return Err(ChainError::Spec(format!(
+                "compiled-code binding profile_id `{}` does not match chain spec profile `{spec_profile}`",
+                code_binding.profile_id()
+            )));
+        }
         self.wasm_cache.set_code_cache_binding(code_binding)
     }
 
@@ -9035,6 +9104,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             &custom_refs,
                             &active_feature_digests,
                             allow_modern_profile,
+                            env.spec.extensions.profile.as_str(),
                             env.block_num,
                             wait_until,
                         ) {
@@ -9176,6 +9246,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             wl_refs,
                             &custom_refs,
                             &active_feature_digests,
+                            env.spec.extensions.profile.as_str(),
                             env.block_num,
                             tx_deadline.hard_cap,
                         ) {
@@ -12127,6 +12198,7 @@ mod tests {
                 &[],
                 &digests,
                 false,
+                "test_v0",
                 1,
                 None,
             )
@@ -12176,6 +12248,7 @@ mod tests {
                 &[],
                 &[],
                 false,
+                "test_v0",
                 block_num,
                 None,
             );
@@ -12197,12 +12270,51 @@ mod tests {
                 &[],
                 &[Checksum256::from_bytes(PR4_GATE_DIGEST)],
                 false,
+                "test_v0",
                 12,
                 None,
             )
             .map_err(|_| "prepare")
             .expect("prepare after activation");
         assert_eq!(cache.stats().cached_modules, 1);
+    }
+
+    #[test]
+    fn step3_pr4_unbound_non_spring_spec_refuses_to_prepare() {
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let wasm = wat::parse_str(
+            r#"(module (memory 1) (export "memory" (memory 0)) (func (export "apply") (param i64 i64 i64)))"#,
+        )
+        .expect("wat");
+        let code_hash = Checksum256::from_bytes([0x55; 32]);
+        // A freshly constructed cache defaults to `spring_builtin()`.
+        let mut cache = PreparedCache::new(ExecutionTier::Wasmi, &cfg, None).expect("cache");
+        let err = cache
+            .prepare_on_miss_until(
+                code_hash,
+                0,
+                0,
+                &wasm,
+                &cfg,
+                &[],
+                &[],
+                &[],
+                false,
+                "test_v0",
+                1,
+                None,
+            )
+            .expect_err("unbound cache must refuse non-Spring spec profile");
+        match err {
+            PrepareMissError::Chain(ChainError::ValidationFailed { reason, .. }) => {
+                assert!(
+                    reason.contains("spring") && reason.contains("test_v0"),
+                    "unexpected error: {reason}"
+                );
+            }
+            _ => panic!("expected ValidationFailed on profile mismatch"),
+        }
+        assert_eq!(cache.stats().cached_modules, 0);
     }
 }
 

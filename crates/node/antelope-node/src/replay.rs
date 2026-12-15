@@ -1046,6 +1046,9 @@ where
     };
 
     let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
+    let code_binding = resolved_profile
+        .default_code_cache_binding()
+        .context("failed deriving replay compiled-code cache binding")?;
 
     // Strictly read-only block-log identity guard for offline `--blocks-file`:
     // never stamps an unstamped directory, and refuses a stamped block log directory (or sibling
@@ -1106,6 +1109,7 @@ where
                 &snapshot_path,
                 state,
                 feature_registry,
+                code_binding,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1142,6 +1146,7 @@ where
                 &snapshot_path,
                 state,
                 feature_registry,
+                code_binding,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1222,6 +1227,7 @@ where
                 &cfg,
                 state,
                 feature_registry,
+                code_binding,
                 load_summary,
                 t_load,
                 tx_access_writer,
@@ -1530,11 +1536,13 @@ fn accumulate_block_tx_exec_us(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_replay_with_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    code_binding: antelope_chain::CodeCacheBinding,
     tx_access_writer: Option<TxAccessLogWriter>,
     disk_guard: &PeriodicDiskGuard,
     after_block: F,
@@ -1562,6 +1570,7 @@ where
         cfg,
         state,
         feature_registry,
+        code_binding,
         load_summary,
         t_load,
         tx_access_writer,
@@ -1576,6 +1585,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     state: ChainState<B>,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    code_binding: antelope_chain::CodeCacheBinding,
     load_summary: antelope_state::SnapshotLoadSummary,
     t_load: Instant,
     tx_access_writer: Option<TxAccessLogWriter>,
@@ -1624,7 +1634,14 @@ where
         bail!("--end-block {end} precedes snapshot head block {snapshot_block_num}");
     }
 
-    let mut ctrl = ReplayController::new(cfg, state, &active_wasm_cfg, feature_registry)?;
+    let mut ctrl = ReplayController::new(
+        cfg,
+        state,
+        &active_wasm_cfg,
+        feature_registry,
+        code_binding,
+        None,
+    )?;
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to
     // enforce: the controller keeps its default in-line LIB commits (`set_defer_lib_commit`

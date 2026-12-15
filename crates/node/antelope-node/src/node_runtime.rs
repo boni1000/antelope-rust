@@ -11107,10 +11107,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 resumed_checkpoint.is_some(),
                 defer_ship_hybrid_cutoff_check,
             )?;
+            let code_binding = resolved_profile
+                .default_code_cache_binding()
+                .context("failed deriving compiled-code cache binding for legacy writer")?;
             let (mut writer, startup) = legacy_writer::LegacyWriter::start(
                 &config,
                 &storage_cfg,
                 Arc::clone(&feature_registry),
+                code_binding,
                 state,
                 cranelift_cache_dir,
                 log,
@@ -11169,7 +11173,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             .context("failed initializing SavannaChainController from state")?
         };
         let active_host_registry_fp = ctrl.code_cache_binding().host_registry_fingerprint();
-        ctrl.set_code_cache_binding(resolved_profile.code_cache_binding(active_host_registry_fp))
+        let code_binding = resolved_profile
+            .code_cache_binding(active_host_registry_fp)
+            .context("failed deriving compiled-code cache binding for resolved profile")?;
+        ctrl.set_code_cache_binding(code_binding)
             .context("failed binding compiled-code cache to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
 

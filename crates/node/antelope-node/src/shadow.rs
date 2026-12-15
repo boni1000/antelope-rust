@@ -1862,6 +1862,9 @@ pub(crate) async fn run_shadow_tuned_with_profile(
 
     let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
     let expected_slot_map = resolved_profile.slot_map();
+    let code_binding = resolved_profile
+        .default_code_cache_binding()
+        .context("failed deriving shadow compiled-code cache binding")?;
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
@@ -1883,6 +1886,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &snap_path,
                 state,
                 feature_registry,
+                code_binding,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1922,6 +1926,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &snap_path,
                 state,
                 feature_registry,
+                code_binding,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1969,6 +1974,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &snap_path,
                 state,
                 feature_registry,
+                code_binding,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1992,6 +1998,7 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     snapshot_path: &Path,
     mut state: ChainState<B>,
     feature_registry: Arc<ProtocolFeatureRegistry>,
+    code_binding: antelope_chain::CodeCacheBinding,
     rpc_client: &Client,
     max_rpc_bytes: usize,
     initial_ref_head: u32,
@@ -2056,6 +2063,8 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
         feature_registry,
     )
     .context("failed initializing SavannaChainController from v8 snapshot")?;
+    ctrl.set_code_cache_binding(code_binding)
+        .context("failed binding shadow controller compiled-code cache")?;
     ctrl.set_contracts_console(cfg.contracts_console);
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to

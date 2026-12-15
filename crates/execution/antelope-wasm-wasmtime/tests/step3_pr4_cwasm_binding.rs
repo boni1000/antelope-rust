@@ -271,6 +271,10 @@ fn refuse_case(
         .prepare(module_b)
         .expect("a mis-bound cache file must not fail the prepare");
     assert_refused_and_recompile_attempted(&prepared, label);
+    assert!(
+        !path_b.exists(),
+        "{label}: a refused mis-bound file must be unlinked instead of left on disk"
+    );
 
     // Cache miss + recompile: with a working compiler a fresh engine recompiles under B and
     // overwrites the mis-bound file with a correctly bound artifact.
@@ -401,6 +405,10 @@ fn old_format_version_envelope_is_a_miss_with_no_lenient_parse() {
         .prepare(&module)
         .expect("old file must not fail the prepare");
     assert_refused_and_recompile_attempted(&prepared, "version 1 envelope");
+    assert!(
+        !path.exists(),
+        "a refused old-version file must be unlinked instead of left on disk"
+    );
 
     let recompiling = engine(&cfg, &spring(), &compiler_bin_path(), dir.path());
     let prepared = recompiling.prepare(&module).expect("recompile");
