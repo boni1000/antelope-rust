@@ -9,16 +9,19 @@
 //!    & restart durability -> transient 502/503 retry backoff -> 401 auth fail-closed ->
 //!    Prometheus `/metrics` -> optional target-chain RPC broadcaster hook.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use antelope_crypto::{
     CanonicalCheckMode, MeshIdentitySecret, PrivateKey, base58_decode, recover_k1,
@@ -27,7 +30,7 @@ use antelope_crypto::{
 use antelope_mpc::cross_chain::{decode_taproot_address, taproot_script_pubkey};
 use antelope_mpc::devnet::SavannaDevnet;
 use antelope_mpc::frost_bip340::TaprootTweakMode;
-use antelope_mpc::net_node::{ADMIN_TOKEN_ENV, NetNodeConfig, PeerEntry};
+use antelope_mpc::net_node::{ADMIN_TOKEN_ENV, NetNodeConfig};
 use antelope_mpc::observer::{ObserverConfig, SavannaMpcObserver, SignActionPayload};
 use antelope_mpc::relayer::{
     MpcRelayer, PendingContractRequest, RelayerConfig, RelayerError, RespondActionPayload,
@@ -38,38 +41,16 @@ use antelope_mpc::service::{
     ThresholdOutput,
 };
 use antelope_primitives::{Checksum256, FcDecode, Name, Transaction, WirePublicKey};
+use common::{
+    CLUSTER_START_ATTEMPTS, ChildGuard, ReadyError, ReservedPorts, reserve_committee,
+    spawn_reserved_nodes,
+};
 use serde_json::Value;
 
 const ADMIN_TOKEN: &str = "stage2-taproot-relayer-bearer-token-0123456789abcdef";
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_antelope-mpc")
-}
-
-fn free_loopback_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
-}
-
-struct ChildGuard(Option<Child>);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn spawn_node(config_path: &std::path::Path) -> ChildGuard {
-    let child = Command::new(bin_path())
-        .args(["node", "--config", &config_path.to_string_lossy()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn antelope-mpc node");
-    ChildGuard(Some(child))
 }
 
 fn http_call(
@@ -111,18 +92,69 @@ fn http_call(
     (code, resp_body.to_owned())
 }
 
-fn wait_for_http(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if TcpStream::connect(addr).is_ok() {
-            let (code, _) = http_call(addr, "GET", "/v1/mpc/status", None, None);
-            if code == 200 {
-                return;
-            }
+struct StartedTaprootCluster {
+    nodes: [ChildGuard; 3],
+    http_addrs: [String; 3],
+}
+
+fn start_taproot_cluster(
+    dir: &Path,
+    chain_id: Checksum256,
+    secrets: &[MeshIdentitySecret; 3],
+) -> StartedTaprootCluster {
+    let mut last_err = String::new();
+    for attempt in 1..=CLUSTER_START_ATTEMPTS {
+        let (ports, peers) = reserve_committee(secrets);
+        let p2p_addrs = ports.each_ref().map(ReservedPorts::p2p_addr);
+        let http_addrs = ports.each_ref().map(ReservedPorts::http_addr);
+        let cfg_paths: [PathBuf; 3] = std::array::from_fn(|idx| {
+            let id = (idx + 1) as u16;
+            dir.join(format!("node{id}.toml"))
+        });
+
+        for idx in 0..3 {
+            let id = (idx + 1) as u16;
+            let vault = dir.join(format!("node{id}.vault.json"));
+            let cfg = NetNodeConfig {
+                participant_id: id,
+                threshold: 2,
+                cluster_id: "taproot-3node-e2e".into(),
+                chain_id: chain_id.to_string(),
+                mpc_contract: "mpc.signer".into(),
+                block_interval_ms: 200,
+                require_sign_receipt: false,
+                allow_direct_sign: true,
+                p2p_listen: p2p_addrs[idx].clone(),
+                http_listen: http_addrs[idx].clone(),
+                identity_secret: secrets[idx].to_prefixed_hex(),
+                vault_path: vault.to_string_lossy().into_owned(),
+                vault_passphrase: format!("taproot-pass-{id}!"),
+                antelope_rpc_url: None,
+                bootstrap_json_path: None,
+                trust_anchor: None,
+                observer_state_path: None,
+                admin_token: ADMIN_TOKEN.into(),
+                insecure_unauthenticated_admin: false,
+                public_observe_and_sign: false,
+                peer_io_timeout_secs: 60,
+                ceremony_io_timeout_secs: 300,
+                peers: peers.clone(),
+            };
+            fs::write(&cfg_paths[idx], toml::to_string_pretty(&cfg).unwrap()).unwrap();
         }
-        thread::sleep(Duration::from_millis(50));
+
+        match spawn_reserved_nodes(ports, 1, &cfg_paths, dir, &format!("attempt{attempt}")) {
+            Ok(nodes) => return StartedTaprootCluster { nodes, http_addrs },
+            Err(ReadyError::AddrInUse(detail)) => {
+                last_err = detail;
+            }
+            Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
+        }
     }
-    panic!("node at {addr} did not become ready within 15s");
+
+    panic!(
+        "taproot 3-node MPC cluster failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}"
+    );
 }
 
 // ===============================================================================================
@@ -315,64 +347,12 @@ fn three_process_networked_taproot_bip340_derive_sign_and_cli_e2e() {
     fs::create_dir_all(&dir).unwrap();
 
     let chain_id = Checksum256([0x74; 32]);
-    let mut secrets = Vec::new();
-    let mut p2p_addrs = Vec::new();
-    let mut http_addrs = Vec::new();
-    let mut peers = Vec::new();
-    for id in 1u16..=3 {
-        let sk = MeshIdentitySecret::generate().unwrap();
-        let p2p = format!("127.0.0.1:{}", free_loopback_port());
-        let http = format!("127.0.0.1:{}", free_loopback_port());
-        peers.push(PeerEntry {
-            participant_id: id,
-            addr: p2p.clone(),
-            public_key: sk.public_key().to_prefixed_hex(),
-        });
-        secrets.push(sk);
-        p2p_addrs.push(p2p);
-        http_addrs.push(http);
-    }
-
-    let mut cfg_paths = Vec::new();
-    for idx in 0..3 {
-        let id = (idx + 1) as u16;
-        let vault = dir.join(format!("node{id}.vault.json"));
-        let cfg = NetNodeConfig {
-            participant_id: id,
-            threshold: 2,
-            cluster_id: "taproot-3node-e2e".into(),
-            chain_id: chain_id.to_string(),
-            mpc_contract: "mpc.signer".into(),
-            block_interval_ms: 200,
-            require_sign_receipt: false,
-            allow_direct_sign: true,
-            p2p_listen: p2p_addrs[idx].clone(),
-            http_listen: http_addrs[idx].clone(),
-            identity_secret: secrets[idx].to_prefixed_hex(),
-            vault_path: vault.to_string_lossy().into_owned(),
-            vault_passphrase: format!("taproot-pass-{id}!"),
-            antelope_rpc_url: None,
-            bootstrap_json_path: None,
-            trust_anchor: None,
-            observer_state_path: None,
-            admin_token: ADMIN_TOKEN.into(),
-            insecure_unauthenticated_admin: false,
-            public_observe_and_sign: false,
-            peer_io_timeout_secs: 60,
-            ceremony_io_timeout_secs: 300,
-            peers: peers.clone(),
-        };
-        let cp = dir.join(format!("node{id}.toml"));
-        fs::write(&cp, toml::to_string_pretty(&cfg).unwrap()).unwrap();
-        cfg_paths.push(cp);
-    }
-
-    let mut n1 = spawn_node(&cfg_paths[0]);
-    let n2 = spawn_node(&cfg_paths[1]);
-    let n3 = spawn_node(&cfg_paths[2]);
-    for addr in &http_addrs {
-        wait_for_http(addr);
-    }
+    let secrets: [MeshIdentitySecret; 3] =
+        std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let StartedTaprootCluster {
+        nodes: [mut n1, n2, n3],
+        http_addrs,
+    } = start_taproot_cluster(&dir, chain_id, &secrets);
 
     let (code, body) = http_call(
         &http_addrs[0],
@@ -424,10 +404,7 @@ fn three_process_networked_taproot_bip340_derive_sign_and_cli_e2e() {
     );
 
     // Kill Node 1 to prove 2-of-3 failover signing over live AMPC01 TCP with {2, 3}!
-    if let Some(mut c1) = n1.0.take() {
-        let _ = c1.kill();
-        let _ = c1.wait();
-    }
+    n1.stop();
 
     // Sign in all 3 TaprootTweakMode variants (KeyPathOnly, ScriptTree, Untweaked).
     let sighash = [0x3du8; 32];
