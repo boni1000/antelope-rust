@@ -11115,6 +11115,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 &config,
                 &storage_cfg,
                 Arc::clone(&feature_registry),
+                Arc::clone(resolved_profile.ship_registry().tables()),
                 state,
                 cranelift_cache_dir,
                 log,
@@ -11394,6 +11395,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     write_ship_initial_state_at_startup(
                         &archive,
                         ctrl.state(),
+                        resolved_profile.ship_registry().tables(),
                         &base_head,
                         ctrl.header_state().header().previous,
                         storage_cfg.ship_initial_state,
@@ -11642,7 +11644,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_emit_ship_deltas(ctx.ship_archive.is_some() && ctx.ship_chain_state_history);
         ctx.ctrl
-            .set_ship_table_registry(Arc::clone(resolved_profile.ship_registry().tables()));
+            .set_ship_table_registry(Arc::clone(resolved_profile.ship_registry().tables()))
+            .context("failed configuring startup SHiP table registry")?;
         // PRR-012: configure the subjective transaction limits (resolved and validated in
         // `start_with_producer_and_storage`). The read-only limit is computed once, as in Spring.
         let read_only_trx = crate::trx_time_limits::ResolvedReadOnlyTrx {
@@ -12495,6 +12498,7 @@ impl Write for SharedCountingWriter<'_> {
 fn write_ship_initial_state_at_startup<B: FinalizedBackend>(
     archive: &ShipArchive,
     state: &ChainState<B>,
+    ship_table_registry: &antelope_chain::ShipTableRegistry,
     base_head: &HeadState,
     prev_block_id: Checksum256,
     mode: crate::config::ShipInitialStateMode,
@@ -12577,13 +12581,9 @@ fn write_ship_initial_state_at_startup<B: FinalizedBackend>(
                     );
                 }
             };
-            let result = antelope_chain::write_ship_full_state_deltas(
-                state,
-                block_num,
-                &mut sink,
-                &mut progress,
-            )
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let result = ship_table_registry
+                .write_full_state_deltas(state, block_num, &mut sink, &mut progress)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
             summary = Some(result);
             Ok(())
         });

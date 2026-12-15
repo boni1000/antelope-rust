@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainController, HeadState, ProtocolFeatureRegistry, SavannaChainController, TxAccessRecord,
+    ChainController, HeadState, ProtocolFeatureRegistry, SavannaChainController, ShipTableRegistry,
+    TxAccessRecord,
     exec::LegacyBlockExecutor,
     legacy_dpos::LegacyReplayState,
     ship::{ShipBlockDeltas, ShipTraceExtras},
@@ -32,6 +33,7 @@ pub(super) struct ReplayController<'a, B: FinalizedBackend> {
     phase: Option<Phase<B>>,
     need_deltas: bool,
     need_tx_access_log: bool,
+    ship_table_registry: Arc<ShipTableRegistry>,
 }
 
 impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
@@ -40,6 +42,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         mut state: ChainState<B>,
         wasm_cfg: &WasmConfig,
         feature_registry: Arc<ProtocolFeatureRegistry>,
+        ship_table_registry: Arc<ShipTableRegistry>,
     ) -> Result<Self> {
         let need_deltas = cfg.deltas_out.is_some() || cfg.verify_ship_deltas.is_some();
         let need_tx_access_log = cfg.tx_access_log.is_some();
@@ -77,13 +80,20 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 feature_registry,
             )
             .context("failed to initialize SavannaChainController from loaded snapshot")?;
-            Self::savanna(ctrl, cfg, need_deltas, need_tx_access_log)
+            Self::savanna(
+                ctrl,
+                cfg,
+                need_deltas,
+                need_tx_access_log,
+                &ship_table_registry,
+            )?
         };
         Ok(Self {
             cfg,
             phase: Some(phase),
             need_deltas,
             need_tx_access_log,
+            ship_table_registry,
         })
     }
 
@@ -92,11 +102,14 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         cfg: &ReplayConfig,
         need_deltas: bool,
         need_tx_access_log: bool,
-    ) -> Phase<B> {
+        ship_table_registry: &Arc<ShipTableRegistry>,
+    ) -> Result<Phase<B>> {
         ctrl.set_contracts_console(cfg.contracts_console);
         ctrl.set_emit_ship_deltas(need_deltas);
+        ctrl.set_ship_table_registry(Arc::clone(ship_table_registry))
+            .context("failed configuring SHiP table registry on replay controller")?;
         ctrl.set_capture_tx_access_log(need_tx_access_log);
-        Phase::Savanna(Box::new(ctrl))
+        Ok(Phase::Savanna(Box::new(ctrl)))
     }
 
     fn phase(&self) -> Result<&Phase<B>> {
@@ -236,7 +249,8 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     self.cfg,
                     self.need_deltas,
                     self.need_tx_access_log,
-                ));
+                    &self.ship_table_registry,
+                )?);
             }
             Phase::Savanna(ctrl) => {
                 ensure!(

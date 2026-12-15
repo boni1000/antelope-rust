@@ -117,8 +117,8 @@ pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
     IdentityAndSlotMapCheckOutcome, IdentityAndSlotMapOutcome, IdentityCheckOutcome,
     IdentityVerificationOutcome, KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY,
-    META_CHECKPOINT_V2_KEY, META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord,
-    StackRamDeltas, StateUndoSession,
+    META_CHECKPOINT_V2_KEY, META_SNAPSHOT_LOADING_KEY, OrderedModuleSlotDiff, OrderedTableDiff,
+    SecondaryIndexRecord, StackRamDeltas, StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,

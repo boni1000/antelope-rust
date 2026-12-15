@@ -18,6 +18,10 @@
 //!   [`ChainError::ValidationFailed`] a corrupt core row produces; rows are never skipped.
 //! - A state delta for a slot without a registered SHiP disposition (no module encoder, or a slot
 //!   that does not resolve) is an explicit error, never a silently skipped row.
+//! - Full-state and genesis SHiP streaming ([`ShipTableRegistry::write_full_state_deltas`],
+//!   [`ShipTableRegistry::write_genesis_deltas`]) verify `self.slot_map() == state.slot_map()` and
+//!   fail closed when module SHiP tables are registered (`!self.is_core_only()`) until physical
+//!   module-table full-state streaming lands, so module tables are never silently omitted.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -28,8 +32,8 @@ use std::sync::{Arc, OnceLock};
 
 use antelope_primitives::Checksum256;
 use antelope_state::{
-    ChainState, FIRST_MODULE_SLOT_ID, FinalizedBackend, MAX_MODULE_SLOTS, OrderedTableDiff,
-    ResolvedSlot, SlotMap, SlotResolveError, StorageSlot,
+    ChainState, FIRST_MODULE_SLOT_ID, FinalizedBackend, MAX_MODULE_SLOTS, OrderedModuleSlotDiff,
+    OrderedTableDiff, ResolvedSlot, SlotMap, SlotResolveError, StorageSlot,
 };
 use thiserror::Error;
 
@@ -219,25 +223,12 @@ impl Hash for ProfileShipTables {
 
 /// One raw-slot-keyed row diff fed to [`ShipTableRegistry::build_block_deltas`] for module
 /// storage slots (core slots arrive as typed [`OrderedTableDiff`]s).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShipSlotDiff {
-    /// Raw storage slot ID, resolved strictly through [`SlotMap::resolve`].
-    pub slot_id: u8,
-    /// Primary key bytes.
-    pub key: Vec<u8>,
-    /// Pre-block row bytes (`None` if created in this block).
-    pub pre_value: Option<Vec<u8>>,
-    /// Post-block row bytes (`None` if deleted in this block).
-    pub post_value: Option<Vec<u8>>,
-    /// Block-local sequence of the first modification.
-    pub first_modify_seq: Option<u64>,
-    /// Block-local sequence of the removal.
-    pub remove_seq: Option<u64>,
-    /// Block-local sequence of a creation following a same-block removal.
-    pub recreate_seq: Option<u64>,
-}
+///
+/// Directly aliases [`OrderedModuleSlotDiff`] so `ChainState::uncommitted_module_slot_diffs_ordered`
+/// feeds [`ShipTableRegistry::build_block_deltas`] with zero conversion or allocation.
+pub type ShipSlotDiff = OrderedModuleSlotDiff;
 
-impl ShipRowDiff for ShipSlotDiff {
+impl ShipRowDiff for OrderedModuleSlotDiff {
     #[inline]
     fn row_key(&self) -> &[u8] {
         &self.key
@@ -742,6 +733,10 @@ impl ShipTableRegistry {
 
     /// Streams full-state SHiP `table_delta_v0` snapshot entries through this registry's validated
     /// [`SlotMap`] and core table list.
+    ///
+    /// Fails closed if `self.slot_map() != state.slot_map()` or if this registry declares any
+    /// module SHiP tables (`!self.is_core_only()`), so module tables can never be silently omitted
+    /// before physical module-table full-state streaming is wired.
     pub fn write_full_state_deltas<B: FinalizedBackend, W: Write>(
         &self,
         state: &ChainState<B>,
@@ -749,6 +744,7 @@ impl ShipTableRegistry {
         out: &mut W,
         progress: &mut dyn FnMut(&'static str, u64),
     ) -> Result<ShipFullStateSummary, ChainError> {
+        self.verify_full_state_stream_supported(state.slot_map(), block_num)?;
         if !state.is_overlay_empty() {
             return Err(ChainError::ValidationFailed {
                 block_num,
@@ -758,6 +754,44 @@ impl ShipTableRegistry {
             });
         }
         write_ship_state_deltas(&self.slot_map, state, block_num, out, progress)
+    }
+
+    /// Streams block #1's genesis SHiP state (including seeded rows still in the genesis overlay)
+    /// through this registry's validated [`SlotMap`] and core table list.
+    ///
+    /// Fails closed if `self.slot_map() != state.slot_map()` or if `!self.is_core_only()`.
+    pub fn write_genesis_deltas<B: FinalizedBackend, W: Write>(
+        &self,
+        state: &ChainState<B>,
+        out: &mut W,
+    ) -> Result<ShipFullStateSummary, ChainError> {
+        self.verify_full_state_stream_supported(state.slot_map(), 1)?;
+        write_ship_state_deltas(&self.slot_map, state, 1, out, &mut |_, _| {})
+    }
+
+    fn verify_full_state_stream_supported(
+        &self,
+        state_slot_map: &SlotMap,
+        block_num: u32,
+    ) -> Result<(), ChainError> {
+        if let Some(mismatch) = self.slot_map.describe_mismatch(state_slot_map) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "SHiP full-state stream refused: registry slot map does not match chain state slot map ({mismatch})"
+                ),
+            });
+        }
+        if !self.is_core_only() {
+            let names: Vec<&str> = self.module_tables.iter().map(|t| t.name).collect();
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "SHiP full-state stream refused: profile registers module SHiP table(s) {names:?}, which cannot be silently omitted before physical module-table full-state streaming is implemented"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Encodes one row of raw storage slot `raw_slot` through its registered SHiP encoder

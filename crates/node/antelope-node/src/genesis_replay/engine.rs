@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use antelope_chain::{
-    BlockFinalityData, SavannaChainController,
+    BlockFinalityData, SavannaChainController, ShipTableRegistry,
     exec::{ExecutionTier, LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::LegacyReplayState,
-    ship::{ShipBlockDeltas, write_ship_genesis_deltas},
+    ship::ShipBlockDeltas,
 };
 #[cfg(test)]
 use antelope_finality::SavannaBootstrapState;
@@ -15,9 +15,7 @@ use antelope_primitives::Checksum256;
 use antelope_primitives::{ChainSpec, SignedBlock};
 use antelope_state::{ChainState, MemBackend, ReversibleLimits};
 use antelope_wasm_frontend::WasmConfig;
-#[cfg(test)]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::genesis::{LegacySpringGenesisState, seed_legacy_genesis_chain_state};
 
@@ -44,6 +42,7 @@ enum Phase {
 
 pub(super) struct Engine {
     phase: Phase,
+    ship_table_registry: Arc<ShipTableRegistry>,
 }
 
 pub(super) struct BlockHistory {
@@ -53,10 +52,20 @@ pub(super) struct BlockHistory {
 }
 
 impl Engine {
+    #[cfg(test)]
     pub(super) fn new(
         spec: &ChainSpec,
         genesis: &LegacySpringGenesisState,
         tier: ExecutionTier,
+    ) -> Result<Self> {
+        Self::new_with_ship_registry(spec, genesis, tier, ShipTableRegistry::spring_shared())
+    }
+
+    pub(super) fn new_with_ship_registry(
+        spec: &ChainSpec,
+        genesis: &LegacySpringGenesisState,
+        tier: ExecutionTier,
+        ship_table_registry: Arc<ShipTableRegistry>,
     ) -> Result<Self> {
         let mut db =
             ChainState::with_backend(Arc::new(MemBackend::new()), ReversibleLimits::default());
@@ -78,6 +87,7 @@ impl Engine {
                 db,
                 tier,
             })),
+            ship_table_registry,
         })
     }
 
@@ -150,11 +160,14 @@ impl Engine {
         let Phase::Legacy(legacy) = std::mem::replace(&mut self.phase, Phase::HandoffFailed) else {
             unreachable!("only legacy replay can reach the handoff")
         };
-        let controller = SavannaChainController::from_legacy_transition(
+        let mut controller = SavannaChainController::from_legacy_transition(
             legacy.db,
             legacy.replay.into_savanna()?,
             legacy.tier,
         )?;
+        controller
+            .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
+            .context("failed configuring SHiP table registry after genesis replay handoff")?;
         self.phase = Phase::Savanna {
             controller: Box::new(controller),
             #[cfg(test)]
@@ -168,7 +181,8 @@ impl Engine {
             anyhow::bail!("genesis deltas must be captured before the handoff");
         };
         let mut bytes = Vec::new();
-        write_ship_genesis_deltas(&legacy.db, &mut bytes)?;
+        self.ship_table_registry
+            .write_genesis_deltas(&legacy.db, &mut bytes)?;
         Ok(bytes)
     }
 

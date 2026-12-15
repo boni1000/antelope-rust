@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, ExecutionTier, SavannaChainController,
+    ChainError, ExecutionTier, SavannaChainController, ShipTableRegistry,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::{LegacyDposState, LegacyReplayState},
-    ship::{ShipBlockDeltas, write_ship_genesis_deltas},
+    ship::ShipBlockDeltas,
     state_wasm_config_to_frontend,
 };
 use antelope_primitives::{BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, SignedBlock};
@@ -39,15 +39,22 @@ pub(super) struct LegacyShipRecorder {
     archive: ShipArchive,
     cfg: LegacyShipConfig,
     spec: ChainSpec,
+    ship_table_registry: Arc<ShipTableRegistry>,
     pending: VecDeque<ShipBlockRecord>,
 }
 
 impl LegacyShipRecorder {
-    pub(super) fn new(archive: ShipArchive, cfg: LegacyShipConfig, spec: ChainSpec) -> Self {
+    pub(super) fn new(
+        archive: ShipArchive,
+        cfg: LegacyShipConfig,
+        spec: ChainSpec,
+        ship_table_registry: Arc<ShipTableRegistry>,
+    ) -> Self {
         Self {
             archive,
             cfg,
             spec,
+            ship_table_registry,
             pending: VecDeque::new(),
         }
     }
@@ -63,7 +70,8 @@ impl LegacyShipRecorder {
             .emit_deltas
             .then(|| {
                 let mut bytes = Vec::new();
-                write_ship_genesis_deltas(state, &mut bytes)?;
+                self.ship_table_registry
+                    .write_genesis_deltas(state, &mut bytes)?;
                 Ok::<_, anyhow::Error>(bytes)
             })
             .transpose()?;
@@ -285,6 +293,7 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     // cost again. Cleared whenever the selected branch changes.
     refused: RefusedIds,
     ship: Option<LegacyShipRecorder>,
+    ship_table_registry: Arc<ShipTableRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -396,6 +405,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             state,
             spec,
             feature_registry,
+            ShipTableRegistry::spring_shared(),
             tier,
             cache_dir,
             fork_db,
@@ -410,6 +420,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         mut state: ChainState<B>,
         spec: ChainSpec,
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+        ship_table_registry: Arc<ShipTableRegistry>,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
         fork_db: ForkDbStore,
@@ -438,6 +449,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             side_budget: SideBudget::default(),
             refused: RefusedIds::default(),
             ship,
+            ship_table_registry,
             gate: None,
             failed: false,
         };
@@ -646,7 +658,11 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             .into_savanna()?;
         drop(self.path);
         drop(self.executor);
-        let controller = SavannaChainController::from_legacy_transition(self.state, handoff, tier)?;
+        let mut controller =
+            SavannaChainController::from_legacy_transition(self.state, handoff, tier)?;
+        controller
+            .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
+            .context("failed configuring SHiP table registry after legacy handoff")?;
         // Transfer the original Arc owners to preserve published weak references.
         // Only popped DPoS heads are losing forks; proper descendants await replay.
         if !self.side_parents.is_empty() {

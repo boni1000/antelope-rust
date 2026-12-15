@@ -303,6 +303,27 @@ pub struct OrderedTableDiff {
     pub recreate_seq: Option<u64>,
 }
 
+/// Single uncommitted raw-slot diff for a registry-assigned module storage slot (`>= 64`),
+/// carrying the same chronological first-modification, removal, and same-block recreation
+/// sequence numbers as [`OrderedTableDiff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedModuleSlotDiff {
+    /// Raw storage slot ID, resolved strictly through [`crate::SlotMap::resolve`].
+    pub slot_id: u8,
+    /// Canonical primary/domain key bytes.
+    pub key: Vec<u8>,
+    /// Pre-block serialized row bytes (`None` if created in this block).
+    pub pre_value: Option<Vec<u8>>,
+    /// Post-block serialized row bytes (`None` if deleted in this block).
+    pub post_value: Option<Vec<u8>>,
+    /// Monotonic block-local sequence number of the first modification to this key.
+    pub first_modify_seq: Option<u64>,
+    /// Monotonic block-local sequence number of the removal of this key.
+    pub remove_seq: Option<u64>,
+    /// Monotonic block-local sequence number of a creation following a same-block removal.
+    pub recreate_seq: Option<u64>,
+}
+
 /// Single flat undo journal record capturing the prior overlay entry before one mutation.
 #[derive(Debug, Clone)]
 struct UndoEntry {
@@ -1262,6 +1283,60 @@ impl<B: FinalizedBackend> ChainState<B> {
             });
         }
         diffs.sort_unstable_by(|a, b| a.table.cmp(&b.table).then_with(|| a.key.cmp(&b.key)));
+        Ok(diffs)
+    }
+
+    /// Returns uncommitted chronologically sequenced diffs for registry-assigned module storage
+    /// slots (`>= 64`) in this block session.
+    ///
+    /// Scans uncommitted [`StorageSlot::SnapshotMeta`] mutations carrying the core-private
+    /// `mtbl:<slot_id>:<key>` prefix (`b"mtbl:"` + 1-byte `slot_id` + `b':'` + row key), strips
+    /// the prefix, and returns [`OrderedModuleSlotDiff`] entries preserving exact `pre_value`,
+    /// `post_value`, `first_modify_seq`, `remove_seq`, and `recreate_seq` semantics.
+    pub fn uncommitted_module_slot_diffs_ordered(
+        &self,
+    ) -> Result<Vec<OrderedModuleSlotDiff>, StateError> {
+        const MTBL_PREFIX: &[u8] = b"mtbl:";
+        let mut diffs = Vec::new();
+        for entry in &self.dirty_entries {
+            if entry.slot != StorageSlot::SnapshotMeta {
+                continue;
+            }
+            let Some(rest) = entry.key.as_slice().strip_prefix(MTBL_PREFIX) else {
+                continue;
+            };
+            if rest.len() < 2 || rest[1] != b':' {
+                continue;
+            }
+            if entry.first_modify_seq.is_none()
+                && entry.remove_seq.is_none()
+                && entry.recreate_seq.is_none()
+            {
+                continue;
+            }
+            let pre_value = match &entry.prev_at_start {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
+            };
+            let post_value = match self.live_overlay[entry.slot as usize].get(entry.key.as_slice())
+            {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
+            };
+            if pre_value.is_none() && post_value.is_none() {
+                continue;
+            }
+            diffs.push(OrderedModuleSlotDiff {
+                slot_id: rest[0],
+                key: rest[2..].to_vec(),
+                pre_value,
+                post_value,
+                first_modify_seq: entry.first_modify_seq,
+                remove_seq: entry.remove_seq,
+                recreate_seq: entry.recreate_seq,
+            });
+        }
+        diffs.sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id).then_with(|| a.key.cmp(&b.key)));
         Ok(diffs)
     }
 

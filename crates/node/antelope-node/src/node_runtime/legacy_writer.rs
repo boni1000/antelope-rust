@@ -20,6 +20,7 @@ fn build_legacy_ship_recorder(
     config: &NodeRuntimeConfig,
     storage: &NodeStorageConfig,
     prepared_ship: &PreparedShip,
+    ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
     origin: StateOrigin,
 ) -> Option<LegacyShipRecorder> {
     let (archive, _) = prepared_ship.archive.as_ref()?;
@@ -42,6 +43,7 @@ fn build_legacy_ship_recorder(
         archive.clone(),
         ship_cfg,
         config.spec.clone(),
+        ship_table_registry,
     ))
 }
 
@@ -85,6 +87,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         config: &NodeRuntimeConfig,
         storage: &NodeStorageConfig,
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+        ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
         state: ChainState<B>,
         cache_dir: Option<PathBuf>,
         mut log: BlockLog,
@@ -134,8 +137,13 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                 base.block_num
             );
         }
-        let ship_recorder =
-            build_legacy_ship_recorder(config, storage, &prepared_ship, base.origin);
+        let ship_recorder = build_legacy_ship_recorder(
+            config,
+            storage,
+            &prepared_ship,
+            Arc::clone(&ship_table_registry),
+            base.origin,
+        );
         if base.origin == StateOrigin::Genesis
             && let Some(recorder) = &ship_recorder
         {
@@ -148,6 +156,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             state,
             config.spec.clone(),
             feature_registry,
+            ship_table_registry,
             config.engine,
             cache_dir,
             forks,

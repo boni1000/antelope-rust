@@ -10,11 +10,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use antelope_chain::{
-    ChainError, CustomFeaturePolicy, FeatureRegistryError, MAX_SHIP_ROW_BYTES,
-    ModuleShipEncodeError, ModuleShipTable, ProfileShipTables, ProtocolFeatureRegistryBuilder,
-    SHIP_TABLE_ORDER, ShipAbiField, ShipAbiStruct, ShipBlockDeltas, ShipRegistryError,
+    ChainController, ChainError, CustomFeaturePolicy, EOSIO_ACCOUNT, ExecutionTier,
+    FeatureRegistryError, MAX_SHIP_ROW_BYTES, ModuleShipEncodeError, ModuleShipTable,
+    ProduceBlockRequest, ProfileShipTables, ProtocolFeatureRegistryBuilder, SHIP_TABLE_ORDER,
+    SavannaChainController, ShipAbiField, ShipAbiStruct, ShipBlockDeltas, ShipRegistryError,
     ShipSlotDiff, ShipSlotEncoder, ShipTableRegistry, build_ship_block_deltas_ordered,
+    write_ship_full_state_deltas,
 };
+use antelope_crypto::{LocalKeyStore, PrivateKey, bls_public_key_to_str, format_ecdsa_public_key};
+use antelope_finality::BlsSecretKey;
+use antelope_node::genesis::{parse_and_resolve_genesis_str, write_genesis_v8_snapshot_atomic};
 use antelope_node::ship_server::{
     BlockPosition, DEFAULT_SHIP_MAX_FRAME_BYTES, GetBlocksRequestV0, SHIP_ABI_JSON, ShipArchive,
     ShipBlockRecord, ShipRequest, ShipResult, ShipServer, ShipServerConfig, ShipWsClient,
@@ -28,7 +33,8 @@ use antelope_node::{
     ShipRegistry, SlotResolveError, reject_unclaimed_extension_keys,
 };
 use antelope_primitives::{
-    ChainSpec, Checksum256, FcEncode, FcWriter, PROFILE_INTERFACE_VERSION, ProtocolProfile,
+    BlockSlot, ChainSpec, Checksum256, FcEncode, FcWriter, PROFILE_INTERFACE_VERSION,
+    ProtocolProfile,
 };
 use antelope_profile_test_v0::ship::{
     TEST_V0_SHIP_ROW_STRUCT_NAME, TEST_V0_SHIP_TABLE_NAME, decode_test_v0_state_ship_row,
@@ -38,7 +44,10 @@ use antelope_profile_test_v0::slot_map::{
 };
 use antelope_profile_test_v0::{TEST_V0_MODULE, TEST_V0_PROFILE_ID};
 use antelope_state::types::AccountRow;
-use antelope_state::{ChainbaseTable, OrderedTableDiff, RETIRED_SLOT_IDS, StorageSlot};
+use antelope_state::{
+    ChainState, ChainbaseTable, OrderedTableDiff, RETIRED_SLOT_IDS, ReversibleLimits,
+    SnapshotInput, StorageSlot,
+};
 use tempfile::TempDir;
 
 const CHAIN_A: Checksum256 = Checksum256([0x88; 32]);
@@ -1313,4 +1322,314 @@ async fn invariant_5_ship_identity_isolates_history_between_test_v0_and_spring()
 
     // Confirm Arc<ShipTableRegistry> is Send + Sync and immutable once constructed.
     let _: Arc<ShipTableRegistry> = Arc::clone(tv0_ship.tables());
+}
+
+// ============================================================================
+// Controller slot-map / non-Spring fail-closed guards & fail-closed full-state
+// SHiP streaming when module SHiP tables are registered
+// ============================================================================
+
+#[test]
+fn controller_enforces_ship_registry_slot_map_and_full_state_stream_fails_closed() {
+    let reg = ProfileRegistry::new(&[&TEST_V0_MODULE]).unwrap();
+
+    // Build a real minimal Savanna genesis v8 snapshot for testing both `spring` and `test_v0`.
+    let mut scalar = [0u8; 32];
+    scalar[0] = 0x11;
+    scalar[1] = 0x22;
+    scalar[31] = 0x05;
+    let prod_sk = PrivateKey::from_k1_bytes(scalar).expect("k1 key");
+    let prod_pub = format_ecdsa_public_key(&prod_sk.public_key()).expect("k1 pub");
+    let mut fin_scalar = scalar;
+    fin_scalar[2] ^= 0x5A;
+    let fin_sk = BlsSecretKey::from_bytes(fin_scalar).expect("bls key");
+    let fin_pub = bls_public_key_to_str(&fin_sk.public_key());
+
+    let genesis_doc = serde_json::json!({
+        "initial_timestamp": "2026-01-10T00:00:00.000",
+        "initial_key": prod_pub,
+        "initial_configuration": {
+            "max_block_net_usage": 1048576,
+            "target_block_net_usage_pct": 1000,
+            "max_transaction_net_usage": 524288,
+            "base_per_transaction_net_usage": 12,
+            "net_usage_leeway": 500,
+            "context_free_discount_net_usage_num": 20,
+            "context_free_discount_net_usage_den": 100,
+            "max_block_cpu_usage": 200000,
+            "target_block_cpu_usage_pct": 1000,
+            "max_transaction_cpu_usage": 150000,
+            "min_transaction_cpu_usage": 100,
+            "max_transaction_lifetime": 3600,
+            "deferred_trx_expiration_window": 600,
+            "max_transaction_delay": 3888000,
+            "max_inline_action_size": 524288,
+            "max_inline_action_depth": 4,
+            "max_authority_depth": 6
+        },
+        "savanna": {
+            "initial_finalizers": [
+                {
+                    "description": "pr8-fin-0",
+                    "weight": 1,
+                    "public_key": fin_pub
+                }
+            ]
+        }
+    });
+    let base_spec =
+        ChainSpec::from_toml_file(workspace_root().join("specs/vaulta.toml")).expect("spec");
+    let resolved_gen =
+        parse_and_resolve_genesis_str(&genesis_doc.to_string(), &base_spec, &[]).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let snap_path = tmp.path().join("savanna_genesis.bin");
+    write_genesis_v8_snapshot_atomic(&resolved_gen, &snap_path).unwrap();
+    let snap_bytes = fs::read(&snap_path).unwrap();
+    let chain_id = resolved_gen.chain_id;
+
+    let spring_spec = load_spec_for_profile("spring", chain_id);
+    let tv0_spec = load_spec_for_profile(TEST_V0_PROFILE_ID, chain_id);
+    let spring_handle = reg.resolve_spec(&spring_spec).unwrap();
+    let tv0_handle = reg.resolve_spec(&tv0_spec).unwrap();
+    let tv0_feature_reg = reg.build_feature_registry(tv0_handle, &tv0_spec).unwrap();
+    let tv0_ship = tv0_handle.ship_registry();
+    let spring_ship = spring_handle.ship_registry();
+
+    // Load finalized state under `test_v0`'s SlotMap & PersistedIdentity.
+    let mut tv0_state = ChainState::new_in_memory(ReversibleLimits::default());
+    tv0_state
+        .verify_or_stamp_identity_and_activate_slot_map(
+            &tv0_handle.persisted_identity(chain_id),
+            &tv0_handle.slot_map(),
+        )
+        .unwrap();
+    tv0_state
+        .load_from_v8_snapshot(SnapshotInput::Bytes(&snap_bytes))
+        .unwrap();
+
+    // Load identical finalized state under `spring`'s SlotMap & PersistedIdentity.
+    let mut spring_state = ChainState::new_in_memory(ReversibleLimits::default());
+    spring_state
+        .verify_or_stamp_identity_and_activate_slot_map(
+            &spring_handle.persisted_identity(chain_id),
+            &spring_handle.slot_map(),
+        )
+        .unwrap();
+    spring_state
+        .load_from_v8_snapshot(SnapshotInput::Bytes(&snap_bytes))
+        .unwrap();
+
+    // (c) `write_full_state_deltas` & `write_genesis_deltas` fail closed when `!is_core_only()`
+    //     or when `registry.slot_map() != state.slot_map()`, while succeeding for Spring.
+    let mut buf = Vec::new();
+    let err_non_core = tv0_ship
+        .tables()
+        .write_full_state_deltas(&tv0_state, 1, &mut buf, &mut |_, _| {})
+        .expect_err("write_full_state_deltas must fail closed when module SHiP tables exist");
+    assert!(
+        err_non_core.to_string().contains("module SHiP table"),
+        "{err_non_core}"
+    );
+    assert!(
+        buf.is_empty(),
+        "failed full-state stream must write 0 bytes"
+    );
+
+    let err_genesis = tv0_ship
+        .tables()
+        .write_genesis_deltas(&tv0_state, &mut buf)
+        .expect_err("write_genesis_deltas must fail closed when module SHiP tables exist");
+    assert!(
+        err_genesis.to_string().contains("module SHiP table"),
+        "{err_genesis}"
+    );
+    assert!(buf.is_empty());
+
+    let err_slot_mismatch = spring_ship
+        .tables()
+        .write_full_state_deltas(&tv0_state, 1, &mut buf, &mut |_, _| {})
+        .expect_err("Spring full-state stream must refuse test_v0 SlotMap state");
+    assert!(
+        err_slot_mismatch.to_string().contains("slot map"),
+        "{err_slot_mismatch}"
+    );
+    assert!(buf.is_empty());
+
+    let mut spring_via_reg = Vec::new();
+    let mut spring_legacy = Vec::new();
+    spring_ship
+        .tables()
+        .write_full_state_deltas(&spring_state, 1, &mut spring_via_reg, &mut |_, _| {})
+        .expect("Spring full-state stream must succeed");
+    write_ship_full_state_deltas(&spring_state, 1, &mut spring_legacy, &mut |_, _| {}).unwrap();
+    assert_eq!(spring_via_reg, spring_legacy);
+
+    // (a) `set_ship_table_registry` rejects mismatched SlotMaps in both directions.
+    let mut spring_ctrl = SavannaChainController::from_chain_state(spring_spec, spring_state)
+        .expect("spring controller");
+    let err_spring_set = spring_ctrl
+        .set_ship_table_registry(Arc::clone(tv0_ship.tables()))
+        .expect_err("Spring controller must reject test_v0 ShipTableRegistry");
+    assert!(
+        err_spring_set.to_string().contains("slot map"),
+        "{err_spring_set}"
+    );
+
+    let mut tv0_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        tv0_spec,
+        tv0_state,
+        ExecutionTier::Wasmi,
+        None,
+        tv0_feature_reg,
+    )
+    .expect("test_v0 controller");
+    let err_tv0_set = tv0_ctrl
+        .set_ship_table_registry(ShipTableRegistry::spring_shared())
+        .expect_err("test_v0 controller must reject Spring ShipTableRegistry");
+    assert!(
+        err_tv0_set.to_string().contains("slot map"),
+        "{err_tv0_set}"
+    );
+
+    // (b) Non-Spring controller with `emit_ship_deltas = true` fails closed if SHiP deltas are
+    //     requested before installing its matching `ShipTableRegistry`.
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(prod_sk);
+    let next_slot = BlockSlot(tv0_ctrl.head().slot.as_u32() + 1);
+    let make_req = || ProduceBlockRequest {
+        slot: next_slot,
+        expected_producer: Some(EOSIO_ACCOUNT),
+        qc: None,
+        qc_proof: None,
+        candidate_transactions: Vec::new(),
+        additional_protocol_feature_activations: Vec::new(),
+        max_block_cpu_budget_us: None,
+        max_transaction_time_us: None,
+        production_deadline: None,
+    };
+    let err_unconfigured = tv0_ctrl
+        .produce_block(make_req(), &signer, None)
+        .expect_err("non-Spring controller must fail closed without installed ShipTableRegistry");
+    assert!(
+        err_unconfigured
+            .to_string()
+            .contains("set_ship_table_registry"),
+        "{err_unconfigured}"
+    );
+
+    // Once its matching `ShipTableRegistry` is installed, `set_ship_table_registry` succeeds and
+    // block production emits valid SHiP deltas cleanly.
+    tv0_ctrl
+        .set_ship_table_registry(Arc::clone(tv0_ship.tables()))
+        .expect("matching test_v0 ShipTableRegistry must install cleanly");
+    let produced = tv0_ctrl
+        .produce_block(make_req(), &signer, None)
+        .expect("test_v0 block production succeeds with matching ShipTableRegistry");
+    assert_eq!(produced.detailed.ship_deltas.block_num, 2);
+}
+
+#[test]
+fn uncommitted_module_slot_diffs_from_snapshot_meta_emit_or_fail_closed() {
+    let reg = ProfileRegistry::new(&[&TEST_V0_MODULE]).unwrap();
+    let tv0 = reg
+        .resolve_spec(&load_spec_for_profile(TEST_V0_PROFILE_ID, CHAIN_A))
+        .unwrap();
+    let tv0_ship = tv0.ship_registry();
+
+    let mtbl_key = |slot_id: u8, row_key: &[u8]| {
+        let mut out = Vec::with_capacity(5 + 2 + row_key.len());
+        out.extend_from_slice(b"mtbl:");
+        out.push(slot_id);
+        out.push(b':');
+        out.extend_from_slice(row_key);
+        out
+    };
+
+    // 1. Write a core Account row + a non-`mtbl:` SnapshotMeta key + a `test_v0_state` (slot 64)
+    //    module row inside a real BlockSession. `uncommitted_module_slot_diffs_ordered` must emit
+    //    ONLY the `mtbl:` slot-64 diff, and `build_block_deltas` must append `test_v0_state`
+    //    strictly after `account`.
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    state
+        .verify_or_stamp_identity_and_activate_slot_map(
+            &tv0.persisted_identity(CHAIN_A),
+            &tv0.slot_map(),
+        )
+        .unwrap();
+    let mut blk = state.open_block_session().unwrap();
+    blk.put_account(&AccountRow {
+        name: 0x0000_0000_5530_EA00,
+        creation_date: 1234,
+        abi: Vec::new(),
+    })
+    .unwrap();
+    // Non-module SnapshotMeta key must be ignored by `uncommitted_module_slot_diffs_ordered`.
+    blk.put_slot(
+        StorageSlot::SnapshotMeta,
+        b"ckpt:v1".to_vec(),
+        b"meta-bytes".to_vec(),
+    )
+    .unwrap();
+    let row_key_64 = 99u64.to_le_bytes();
+    blk.put_slot(
+        StorageSlot::SnapshotMeta,
+        mtbl_key(TEST_V0_STATE_SLOT_ID, &row_key_64),
+        b"overlay-module-row".to_vec(),
+    )
+    .unwrap();
+
+    let core_diffs = blk.uncommitted_table_diffs_ordered().unwrap();
+    let mod_diffs = blk.uncommitted_module_slot_diffs_ordered().unwrap();
+    assert_eq!(mod_diffs.len(), 1);
+    assert_eq!(mod_diffs[0].slot_id, TEST_V0_STATE_SLOT_ID);
+    assert_eq!(mod_diffs[0].key, row_key_64);
+    assert_eq!(mod_diffs[0].pre_value, None);
+    assert_eq!(
+        mod_diffs[0].post_value.as_deref(),
+        Some(b"overlay-module-row".as_slice())
+    );
+
+    let built = tv0_ship
+        .tables()
+        .build_block_deltas(3, sample_block_id(3, 0x33), &core_diffs, &mod_diffs)
+        .expect("block delta build with slot-64 mtbl row must succeed");
+    assert_eq!(built.tables.len(), 2);
+    assert_eq!(built.tables[0].name, "account");
+    assert_eq!(built.tables[1].name, TEST_V0_SHIP_TABLE_NAME);
+    assert_eq!(built.tables[1].rows.len(), 1);
+    assert!(built.tables[1].rows[0].present);
+    assert_eq!(
+        decode_test_v0_state_ship_row(&built.tables[1].rows[0].data).unwrap(),
+        (99, b"overlay-module-row".to_vec())
+    );
+    drop(blk);
+
+    // 2. Write a row to slot 65 (`test_v0_hot_lookup`, declared in SlotMap but unregistered in
+    //    SHiP) inside a BlockSession: `uncommitted_module_slot_diffs_ordered` surfaces slot 65 and
+    //    `build_block_deltas` MUST fail closed with `ChainError::ValidationFailed` (never skip).
+    let mut blk2 = state.open_block_session().unwrap();
+    let row_key_65 = 100u64.to_le_bytes();
+    blk2.put_slot(
+        StorageSlot::SnapshotMeta,
+        mtbl_key(TEST_V0_HOT_LOOKUP_SLOT_ID, &row_key_65),
+        b"unregistered-slot-row".to_vec(),
+    )
+    .unwrap();
+    let core_diffs2 = blk2.uncommitted_table_diffs_ordered().unwrap();
+    let mod_diffs2 = blk2.uncommitted_module_slot_diffs_ordered().unwrap();
+    assert_eq!(mod_diffs2.len(), 1);
+    assert_eq!(mod_diffs2[0].slot_id, TEST_V0_HOT_LOOKUP_SLOT_ID);
+
+    let err = tv0_ship
+        .tables()
+        .build_block_deltas(4, sample_block_id(4, 0x44), &core_diffs2, &mod_diffs2)
+        .expect_err("unregistered slot-65 mtbl row must fail closed in build_block_deltas");
+    assert!(
+        matches!(err, ChainError::ValidationFailed { block_num: 4, .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("no registered SHiP table encoder"),
+        "{err}"
+    );
 }

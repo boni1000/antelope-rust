@@ -1883,6 +1883,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &snap_path,
                 state,
                 feature_registry,
+                Arc::clone(resolved_profile.ship_registry().tables()),
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1922,6 +1923,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &snap_path,
                 state,
                 feature_registry,
+                Arc::clone(resolved_profile.ship_registry().tables()),
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1969,6 +1971,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 &snap_path,
                 state,
                 feature_registry,
+                Arc::clone(resolved_profile.ship_registry().tables()),
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1992,6 +1995,7 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     snapshot_path: &Path,
     mut state: ChainState<B>,
     feature_registry: Arc<ProtocolFeatureRegistry>,
+    ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
     rpc_client: &Client,
     max_rpc_bytes: usize,
     initial_ref_head: u32,
@@ -2056,6 +2060,8 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
         feature_registry,
     )
     .context("failed initializing SavannaChainController from v8 snapshot")?;
+    ctrl.set_ship_table_registry(ship_table_registry)
+        .context("failed configuring SHiP table registry on shadow controller")?;
     ctrl.set_contracts_console(cfg.contracts_console);
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to

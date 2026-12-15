@@ -203,7 +203,12 @@ where
         "archive block #1 differs from the specified genesis"
     );
 
-    let mut engine = engine::Engine::new(&spec, &genesis, engine)?;
+    let mut engine = engine::Engine::new_with_ship_registry(
+        &spec,
+        &genesis,
+        engine,
+        std::sync::Arc::clone(resolved_profile.ship_registry().tables()),
+    )?;
     disk_guard.check()?;
     std::fs::create_dir(&ship_dir).with_context(|| {
         format!(
@@ -393,7 +398,7 @@ mod tests {
                 let mut state = ChainState::new_in_memory(ReversibleLimits::default());
                 state.load_from_v8_snapshot(SnapshotInput::Bytes(&snapshot))?;
                 let mut full = Vec::new();
-                antelope_chain::write_ship_full_state_deltas(
+                antelope_chain::ShipTableRegistry::spring().write_full_state_deltas(
                     &state,
                     height,
                     &mut full,
