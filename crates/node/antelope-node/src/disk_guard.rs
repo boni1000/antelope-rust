@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -491,6 +492,8 @@ impl fmt::Display for DiskGuardTrip {
     }
 }
 
+impl std::error::Error for DiskGuardTrip {}
+
 /// Evaluates `snap` against both percentage and GiB thresholds (returning the first tripped rule).
 #[must_use]
 pub fn evaluate_snapshot(
@@ -586,6 +589,49 @@ pub fn collect_targets(
             path: p.to_path_buf(),
         });
     }
+    targets
+}
+
+fn resolve_output_target_path(path: &Path) -> PathBuf {
+    let candidate = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    if let Ok(existing_dir) = nearest_existing_dir(candidate) {
+        return existing_dir;
+    }
+    candidate
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(candidate)
+        .to_path_buf()
+}
+
+/// Resolves configured output paths for bulk CLI operations into candidate [`DiskGuardTarget`]s
+/// ordered by [`DiskGuardRole`] priority (`DataDir > State > Blocks > Ship > ReversibleWal >
+/// SnapshotDir > SnapshotTemp`).
+///
+/// Each entry — whether an existing directory, a not-yet-created directory, or an intended file
+/// path such as `--export-snapshot`, `--deltas-out`, `--tx-access-log`, or `--out` — resolves to
+/// its nearest existing ancestor directory (parent directory for files) so pre-flight probes run
+/// before any output file or directory is created or truncated. Duplicate resolved paths are
+/// collapsed while preserving the highest-priority role.
+#[must_use]
+pub fn collect_output_targets(entries: &[(DiskGuardRole, &Path)]) -> Vec<DiskGuardTarget> {
+    let mut targets: Vec<DiskGuardTarget> = entries
+        .iter()
+        .map(|&(role, path)| DiskGuardTarget {
+            role,
+            path: resolve_output_target_path(path),
+        })
+        .collect();
+    targets.sort_by_key(|t| t.role);
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(targets.len());
+    targets.retain(|t| {
+        let key = fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
+        seen.insert(key)
+    });
     targets
 }
 
@@ -1128,6 +1174,585 @@ pub fn run_preflight(
         targets: resolved,
         metrics,
     })
+}
+
+type SyncProbeReceiver = mpsc::Receiver<Result<DiskSpaceSnapshot>>;
+
+#[derive(Debug)]
+struct MonitorWakeState {
+    stop: bool,
+    completed_seq: u64,
+}
+
+fn spawn_sync_probe_thread(
+    prober: Arc<dyn DiskSpaceProber>,
+    path: PathBuf,
+    wake: Arc<(Mutex<MonitorWakeState>, Condvar)>,
+) -> SyncProbeReceiver {
+    let (tx, rx) = mpsc::channel();
+    let wake_clone = Arc::clone(&wake);
+    let spawn_res = std::thread::Builder::new()
+        .name("disk-guard-probe".to_owned())
+        .spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prober.probe(&path)
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("disk free-space probe thread panicked")),
+            };
+            let _ = tx.send(res);
+            let (lock, cv) = &*wake_clone;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.completed_seq = state.completed_seq.wrapping_add(1);
+            cv.notify_all();
+        });
+    match spawn_res {
+        Ok(_detached_handle) => rx,
+        Err(err) => {
+            let (err_tx, err_rx) = mpsc::channel();
+            let _ = err_tx.send(Err(anyhow::anyhow!(
+                "failed to spawn disk free-space probe thread: {err}"
+            )));
+            let (lock, cv) = &*wake;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.completed_seq = state.completed_seq.wrapping_add(1);
+            cv.notify_all();
+            err_rx
+        }
+    }
+}
+
+fn find_prefix_trip(
+    candidates: &[DiskGuardTarget],
+    completed: &[Option<Result<DiskSpaceSnapshot>>],
+    cfg: DiskGuardConfig,
+) -> Option<DiskGuardTrip> {
+    let mut seen_fs_ids: HashSet<u64> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    for (target, result) in candidates.iter().zip(completed.iter()) {
+        let Some(res) = result.as_ref() else {
+            break;
+        };
+        let dedup_path = fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
+        match res {
+            Ok(snap) => {
+                if let Some(fs_id) = snap.fs_id {
+                    if !seen_fs_ids.insert(fs_id) {
+                        continue;
+                    }
+                    seen_paths.insert(dedup_path);
+                } else if !seen_paths.insert(dedup_path) {
+                    continue;
+                }
+                if let Some(trip) = evaluate_snapshot(target.role, &target.path, *snap, cfg) {
+                    return Some(trip);
+                }
+            }
+            Err(_) => {
+                seen_paths.insert(dedup_path);
+            }
+        }
+    }
+    None
+}
+
+fn reap_ready_sync_probes(
+    targets: &[DiskGuardTarget],
+    in_flight: &mut [Option<SyncProbeReceiver>],
+    cfg: DiskGuardConfig,
+) -> Option<DiskGuardTrip> {
+    for idx in 0..targets.len() {
+        let Some(rx) = in_flight[idx].as_ref() else {
+            continue;
+        };
+        match rx.try_recv() {
+            Ok(Ok(snap)) => {
+                in_flight[idx] = None;
+                if let Some(trip) =
+                    evaluate_snapshot(targets[idx].role, &targets[idx].path, snap, cfg)
+                {
+                    return Some(trip);
+                }
+            }
+            Ok(Err(err)) => {
+                in_flight[idx] = None;
+                tracing::warn!(
+                    target: "node",
+                    role = targets[idx].role.as_str(),
+                    path = %targets[idx].path.display(),
+                    error = %err,
+                    "disk free-space probe failed; will retry on next check interval"
+                );
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                in_flight[idx] = None;
+                tracing::warn!(
+                    target: "node",
+                    role = targets[idx].role.as_str(),
+                    path = %targets[idx].path.display(),
+                    "disk free-space probe thread closed without sending a result; will retry on next check interval"
+                );
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    None
+}
+
+fn log_and_store_periodic_trip(
+    trip: DiskGuardTrip,
+    tripped: &AtomicBool,
+    trip_slot: &Mutex<Option<DiskGuardTrip>>,
+) {
+    tracing::error!(
+        target: "node",
+        role = trip.role.as_str(),
+        path = %trip.path.display(),
+        used_pct = trip.used_pct,
+        free_gb = trip.free_gb(),
+        total_gb = trip.total_gb(),
+        threshold = %trip.threshold,
+        "disk free-space guard tripped: {trip}"
+    );
+    {
+        let mut g = trip_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = Some(trip);
+    }
+    tripped.store(true, Ordering::Release);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_periodic_disk_guard_loop(
+    targets: Vec<DiskGuardTarget>,
+    mut in_flight: Vec<Option<SyncProbeReceiver>>,
+    prober: Arc<dyn DiskSpaceProber>,
+    cfg: DiskGuardConfig,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    tripped: Arc<AtomicBool>,
+    trip_slot: Arc<Mutex<Option<DiskGuardTrip>>>,
+    wake: Arc<(Mutex<MonitorWakeState>, Condvar)>,
+) {
+    in_flight.resize_with(targets.len(), || None);
+    let mut next_tick = Instant::now() + check_interval;
+
+    loop {
+        // Wait for `next_tick` while immediately waking on stop or any in-flight completion.
+        loop {
+            let seq_before = {
+                let g = wake
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.stop {
+                    return;
+                }
+                g.completed_seq
+            };
+            if let Some(trip) = reap_ready_sync_probes(&targets, &mut in_flight, cfg) {
+                log_and_store_periodic_trip(trip, &tripped, &trip_slot);
+                return;
+            }
+            let now = Instant::now();
+            if now >= next_tick {
+                break;
+            }
+            let remaining = next_tick.saturating_duration_since(now);
+            let g = wake
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.stop {
+                return;
+            }
+            if g.completed_seq == seq_before {
+                let (_g, _) = wake
+                    .1
+                    .wait_timeout(g, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        // Spawn at most one detached OS probe thread per non-busy mount.
+        for (idx, target) in targets.iter().enumerate() {
+            if in_flight[idx].is_none() {
+                in_flight[idx] = Some(spawn_sync_probe_thread(
+                    Arc::clone(&prober),
+                    target.path.clone(),
+                    Arc::clone(&wake),
+                ));
+            }
+        }
+
+        // Bound wait for this probe wave to `probe_timeout` while waking immediately on stop.
+        let probe_deadline = Instant::now() + probe_timeout;
+        loop {
+            let seq_before = {
+                let g = wake
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.stop {
+                    return;
+                }
+                g.completed_seq
+            };
+            if let Some(trip) = reap_ready_sync_probes(&targets, &mut in_flight, cfg) {
+                log_and_store_periodic_trip(trip, &tripped, &trip_slot);
+                return;
+            }
+            if !in_flight.iter().any(Option::is_some) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= probe_deadline {
+                for (idx, slot) in in_flight.iter().enumerate() {
+                    if slot.is_some() {
+                        tracing::warn!(
+                            target: "node",
+                            role = targets[idx].role.as_str(),
+                            path = %targets[idx].path.display(),
+                            timeout_ms = probe_timeout.as_millis(),
+                            "disk free-space probe timed out; capping at 1 in-flight thread and continuing"
+                        );
+                    }
+                }
+                break;
+            }
+            let remaining = probe_deadline.saturating_duration_since(now);
+            let g = wake
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.stop {
+                return;
+            }
+            if g.completed_seq == seq_before {
+                let (_g, _) = wake
+                    .1
+                    .wait_timeout(g, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        next_tick = Instant::now() + check_interval;
+    }
+}
+
+/// Reusable non-blocking periodic disk free-space guard for both synchronous and asynchronous
+/// bulk CLI commands (`replay`, `ship backfill`, `ship repack`, `blocks repack`, `snapshot sign`).
+///
+/// Requires no Tokio runtime: performs a bounded concurrent pre-flight on detached OS probe
+/// threads before callers create or truncate outputs, then monitors all deduplicated mounts on a
+/// lightweight `disk-guard-cli` background thread while exposing an inline `AtomicBool` fast path
+/// via [`PeriodicDiskGuard::check`]. Dropping the guard wakes and joins `disk-guard-cli` promptly
+/// without waiting on any stuck `disk-guard-probe` OS thread.
+pub struct PeriodicDiskGuard {
+    tripped: Arc<AtomicBool>,
+    trip: Arc<Mutex<Option<DiskGuardTrip>>>,
+    wake: Option<Arc<(Mutex<MonitorWakeState>, Condvar)>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl fmt::Debug for PeriodicDiskGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeriodicDiskGuard")
+            .field("tripped", &self.tripped.load(Ordering::Relaxed))
+            .field("active", &self.worker.is_some())
+            .finish()
+    }
+}
+
+impl PeriodicDiskGuard {
+    /// Returns a no-op disabled guard that spawns no threads and whose [`Self::check`] always
+    /// returns `Ok(())`.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            tripped: Arc::new(AtomicBool::new(false)),
+            trip: Arc::new(Mutex::new(None)),
+            wake: None,
+            worker: None,
+        }
+    }
+
+    /// Runs a bounded concurrent pre-flight over `targets` and spawns the periodic background
+    /// monitor using `cfg.probe_timeout()` (`min(check_interval, MAX_DISK_PROBE_TIMEOUT)`).
+    ///
+    /// Returns `Ok(Self::disabled())` with zero thread overhead when `!cfg.is_enabled()` or
+    /// `targets.is_empty()`.
+    pub fn start(
+        targets: Vec<DiskGuardTarget>,
+        prober: Arc<dyn DiskSpaceProber>,
+        cfg: DiskGuardConfig,
+    ) -> std::result::Result<Self, DiskGuardTrip> {
+        let probe_timeout =
+            Duration::from_secs(cfg.check_interval_secs).min(MAX_DISK_PROBE_TIMEOUT);
+        Self::start_with_timeout(targets, prober, cfg, probe_timeout)
+    }
+
+    /// Runs a bounded concurrent pre-flight over `targets` with an explicit `probe_timeout` and
+    /// spawns the periodic background monitor (`disk-guard-cli`).
+    pub fn start_with_timeout(
+        targets: Vec<DiskGuardTarget>,
+        prober: Arc<dyn DiskSpaceProber>,
+        cfg: DiskGuardConfig,
+        probe_timeout: Duration,
+    ) -> std::result::Result<Self, DiskGuardTrip> {
+        let check_interval = Duration::from_secs(cfg.check_interval_secs.max(1));
+        Self::start_with_cadence(targets, prober, cfg, check_interval, probe_timeout)
+    }
+
+    /// Internal constructor allowing sub-second check cadences in deterministic tests while
+    /// exercising the exact production pre-flight and `disk-guard-cli` monitoring path.
+    pub(crate) fn start_with_cadence(
+        candidates: Vec<DiskGuardTarget>,
+        prober: Arc<dyn DiskSpaceProber>,
+        cfg: DiskGuardConfig,
+        check_interval: Duration,
+        probe_timeout: Duration,
+    ) -> std::result::Result<Self, DiskGuardTrip> {
+        if !cfg.is_enabled() || candidates.is_empty() {
+            return Ok(Self::disabled());
+        }
+
+        let check_interval = check_interval.max(Duration::from_millis(1));
+        let wake = Arc::new((
+            Mutex::new(MonitorWakeState {
+                stop: false,
+                completed_seq: 0,
+            }),
+            Condvar::new(),
+        ));
+
+        let count = candidates.len();
+        let mut slots: Vec<Option<SyncProbeReceiver>> = Vec::with_capacity(count);
+        for target in &candidates {
+            slots.push(Some(spawn_sync_probe_thread(
+                Arc::clone(&prober),
+                target.path.clone(),
+                Arc::clone(&wake),
+            )));
+        }
+
+        let mut completed: Vec<Option<Result<DiskSpaceSnapshot>>> =
+            (0..count).map(|_| None).collect();
+        let deadline = Instant::now() + probe_timeout;
+
+        loop {
+            let seq_before = {
+                let g = wake
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.completed_seq
+            };
+
+            for idx in 0..count {
+                let Some(rx) = slots[idx].as_ref() else {
+                    continue;
+                };
+                match rx.try_recv() {
+                    Ok(res) => {
+                        slots[idx] = None;
+                        completed[idx] = Some(res);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        slots[idx] = None;
+                        completed[idx] = Some(Err(anyhow::anyhow!(
+                            "disk free-space probe thread exited unexpectedly"
+                        )));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+
+            if let Some(trip) = find_prefix_trip(&candidates, &completed, cfg) {
+                tracing::error!(
+                    target: "node",
+                    role = trip.role.as_str(),
+                    path = %trip.path.display(),
+                    used_pct = trip.used_pct,
+                    free_gb = trip.free_gb(),
+                    total_gb = trip.total_gb(),
+                    threshold = %trip.threshold,
+                    "disk free-space guard tripped during pre-flight: {trip}"
+                );
+                return Err(trip);
+            }
+
+            if !slots.iter().any(Option::is_some) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let g = wake
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.completed_seq == seq_before {
+                let (_g, _) = wake
+                    .1
+                    .wait_timeout(g, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(count);
+        let mut resolved_in_flight = Vec::with_capacity(count);
+        let mut seen_fs_ids: HashSet<u64> = HashSet::new();
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+        for ((target, result), slot) in candidates.into_iter().zip(completed).zip(slots) {
+            let dedup_path = fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
+            match result {
+                Some(Ok(snap)) => {
+                    if let Some(fs_id) = snap.fs_id {
+                        if !seen_fs_ids.insert(fs_id) {
+                            continue;
+                        }
+                        seen_paths.insert(dedup_path);
+                    } else if !seen_paths.insert(dedup_path) {
+                        continue;
+                    }
+                    if let Some(trip) = evaluate_snapshot(target.role, &target.path, snap, cfg) {
+                        tracing::error!(
+                            target: "node",
+                            role = trip.role.as_str(),
+                            path = %trip.path.display(),
+                            used_pct = trip.used_pct,
+                            free_gb = trip.free_gb(),
+                            total_gb = trip.total_gb(),
+                            threshold = %trip.threshold,
+                            "disk free-space guard tripped during pre-flight: {trip}"
+                        );
+                        return Err(trip);
+                    }
+                    resolved.push(target);
+                    resolved_in_flight.push(None);
+                }
+                Some(Err(err)) => {
+                    if !seen_paths.insert(dedup_path) {
+                        continue;
+                    }
+                    tracing::warn!(
+                        target: "node",
+                        role = target.role.as_str(),
+                        path = %target.path.display(),
+                        error = %err,
+                        "disk free-space probe failed during pre-flight; will retry in background"
+                    );
+                    resolved.push(target);
+                    resolved_in_flight.push(None);
+                }
+                None => {
+                    if !seen_paths.insert(dedup_path) {
+                        continue;
+                    }
+                    tracing::warn!(
+                        target: "node",
+                        role = target.role.as_str(),
+                        path = %target.path.display(),
+                        timeout_ms = probe_timeout.as_millis(),
+                        "disk free-space probe timed out during pre-flight (capping at 1 in-flight thread; continuing with other mounts)"
+                    );
+                    resolved.push(target);
+                    resolved_in_flight.push(slot);
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return Ok(Self::disabled());
+        }
+
+        let tripped = Arc::new(AtomicBool::new(false));
+        let trip = Arc::new(Mutex::new(None));
+        let tripped_bg = Arc::clone(&tripped);
+        let trip_bg = Arc::clone(&trip);
+        let wake_bg = Arc::clone(&wake);
+
+        let worker = match std::thread::Builder::new()
+            .name("disk-guard-cli".to_owned())
+            .spawn(move || {
+                run_periodic_disk_guard_loop(
+                    resolved,
+                    resolved_in_flight,
+                    prober,
+                    cfg,
+                    check_interval,
+                    probe_timeout,
+                    tripped_bg,
+                    trip_bg,
+                    wake_bg,
+                );
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(
+                    target: "node",
+                    error = %err,
+                    "failed to spawn disk-guard-cli monitoring thread; continuing after passing pre-flight"
+                );
+                None
+            }
+        };
+
+        Ok(Self {
+            tripped,
+            trip,
+            wake: Some(wake),
+            worker,
+        })
+    }
+
+    /// Non-blocking inline hot-path check: returns `Ok(())` in a single relaxed atomic load when
+    /// healthy, or `Err(DiskGuardTrip)` once the background monitor has recorded a threshold trip.
+    #[inline]
+    pub fn check(&self) -> std::result::Result<(), DiskGuardTrip> {
+        if !self.tripped.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.check_cold()
+    }
+
+    #[cold]
+    fn check_cold(&self) -> std::result::Result<(), DiskGuardTrip> {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let guard = self
+            .trip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(trip) = guard.as_ref() {
+            return Err(trip.clone());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PeriodicDiskGuard {
+    fn drop(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            let (lock, cv) = &*wake;
+            let mut g = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.stop = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1892,5 +2517,342 @@ mod tests {
         for m in &s_past.mounts {
             assert_eq!(m.last_good_probe_age_secs, 0.0);
         }
+    }
+
+    #[test]
+    fn collect_output_targets_resolves_ancestors_files_and_priority_order() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir_state = tmp.path().join("state-dir");
+        let dir_snaps = tmp.path().join("snaps-dir");
+        let dir_tmp = tmp.path().join("tmp-dir");
+        fs::create_dir_all(&dir_state).unwrap();
+        fs::create_dir_all(&dir_snaps).unwrap();
+        fs::create_dir_all(&dir_tmp).unwrap();
+
+        let existing_file = dir_state.join("state.redb");
+        fs::write(&existing_file, b"sentinel").unwrap();
+        let nested_missing_export = dir_snaps.join("sub").join("export.bin");
+        let missing_deltas = tmp.path().join("deltas.ndjson");
+        let missing_access = tmp.path().join("access.ndjson");
+        let nested_missing_tmp = dir_tmp.join("new-sub");
+
+        // Unsorted roles + duplicate resolved paths (`missing_deltas` and `missing_access` both
+        // resolve to `tmp.path()`, while `DataDir` outranks `SnapshotTemp` if sharing a dir).
+        let targets = collect_output_targets(&[
+            (DiskGuardRole::SnapshotTemp, nested_missing_tmp.as_path()),
+            (DiskGuardRole::SnapshotDir, nested_missing_export.as_path()),
+            (DiskGuardRole::State, existing_file.as_path()),
+            (DiskGuardRole::DataDir, missing_deltas.as_path()),
+            (DiskGuardRole::DataDir, missing_access.as_path()),
+            (DiskGuardRole::SnapshotDir, tmp.path()),
+        ]);
+
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[0].role, DiskGuardRole::DataDir);
+        assert_eq!(targets[0].path, tmp.path());
+        assert_eq!(targets[1].role, DiskGuardRole::State);
+        assert_eq!(targets[1].path, dir_state);
+        assert_eq!(targets[2].role, DiskGuardRole::SnapshotDir);
+        assert_eq!(targets[2].path, dir_snaps);
+        assert_eq!(targets[3].role, DiskGuardRole::SnapshotTemp);
+        assert_eq!(targets[3].path, dir_tmp);
+
+        // Bare relative file path resolves cleanly to cwd without panicking on empty parent.
+        let rel =
+            collect_output_targets(&[(DiskGuardRole::SnapshotDir, Path::new("snap.mldsa.json"))]);
+        assert_eq!(rel.len(), 1);
+        assert!(rel[0].path.is_dir());
+    }
+
+    #[test]
+    fn periodic_disk_guard_disabled_and_empty_targets_spawn_no_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProber(AtomicUsize);
+        impl DiskSpaceProber for CountingProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: 0,
+                    reserved_bytes: 0,
+                    fs_id: Some(1),
+                })
+            }
+        }
+
+        let g = PeriodicDiskGuard::disabled();
+        assert!(g.worker.is_none());
+        assert!(g.check().is_ok());
+
+        let prober = Arc::new(CountingProber(AtomicUsize::new(0)));
+        let targets = vec![DiskGuardTarget {
+            role: DiskGuardRole::DataDir,
+            path: PathBuf::from("data"),
+        }];
+        let g_disabled = PeriodicDiskGuard::start(
+            targets,
+            Arc::clone(&prober) as Arc<dyn DiskSpaceProber>,
+            DiskGuardConfig::disabled(),
+        )
+        .expect("disabled guard must never trip");
+        assert!(g_disabled.worker.is_none());
+        assert!(g_disabled.check().is_ok());
+        assert_eq!(prober.0.load(Ordering::SeqCst), 0);
+
+        let g_empty = PeriodicDiskGuard::start(
+            Vec::new(),
+            Arc::clone(&prober) as Arc<dyn DiskSpaceProber>,
+            DiskGuardConfig::default(),
+        )
+        .expect("empty targets guard must be disabled no-op");
+        assert!(g_empty.worker.is_none());
+        assert!(g_empty.check().is_ok());
+        assert_eq!(prober.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn periodic_disk_guard_preflight_trips_and_mid_run_check_detects_fill() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let healthy = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: 50 * GIB,
+            reserved_bytes: 0,
+            fs_id: Some(10),
+        };
+        let full = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: GIB, // 99% used
+            reserved_bytes: 0,
+            fs_id: Some(10),
+        };
+
+        // 1. Pre-flight immediate trip.
+        let path = PathBuf::from("bulk-out");
+        let full_prober = Arc::new(MapProber::new(vec![(path.clone(), Ok(full))]));
+        let trip = PeriodicDiskGuard::start_with_timeout(
+            vec![DiskGuardTarget {
+                role: DiskGuardRole::Ship,
+                path: path.clone(),
+            }],
+            full_prober,
+            DiskGuardConfig::default(),
+            Duration::from_millis(500),
+        )
+        .expect_err("99% full mount must trip pre-flight");
+        assert_eq!(trip.role, DiskGuardRole::Ship);
+        assert_eq!(trip.path, path);
+        assert_eq!(trip.threshold, DiskGuardThreshold::MaxUsagePct(98.0));
+
+        // 2. Mid-run trip: probe 0 (pre-flight) healthy, probe 1 transient error (no false trip),
+        //    probe 2 full (trips guard and surfaces via `check()`).
+        struct SequenceProber {
+            calls: AtomicUsize,
+            healthy: DiskSpaceSnapshot,
+            full: DiskSpaceSnapshot,
+        }
+        impl DiskSpaceProber for SequenceProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(self.healthy),
+                    1 => bail!("transient EIO"),
+                    _ => Ok(self.full),
+                }
+            }
+        }
+        let seq_prober = Arc::new(SequenceProber {
+            calls: AtomicUsize::new(0),
+            healthy,
+            full,
+        });
+        let guard = PeriodicDiskGuard::start_with_cadence(
+            vec![DiskGuardTarget {
+                role: DiskGuardRole::Blocks,
+                path: path.clone(),
+            }],
+            Arc::clone(&seq_prober) as Arc<dyn DiskSpaceProber>,
+            DiskGuardConfig::default(),
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        )
+        .expect("healthy pre-flight starts periodic guard");
+        assert!(guard.check().is_ok());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mid_trip = loop {
+            if let Err(t) = guard.check() {
+                break t;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for mid-run PeriodicDiskGuard trip (calls={})",
+                seq_prober.calls.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(mid_trip.role, DiskGuardRole::Blocks);
+        assert_eq!(mid_trip.path, path);
+        assert_eq!(mid_trip.threshold, DiskGuardThreshold::MaxUsagePct(98.0));
+        assert!(seq_prober.calls.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[test]
+    fn periodic_disk_guard_isolates_hung_mount_and_drops_fast() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Gate {
+            released: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Gate {
+            fn new() -> Self {
+                Self {
+                    released: Mutex::new(false),
+                    cv: Condvar::new(),
+                }
+            }
+            fn wait(&self) {
+                let mut g = self.released.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+            fn release(&self) {
+                let mut g = self.released.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+        struct DropRelease(Arc<Gate>);
+        impl Drop for DropRelease {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct HungSiblingProber {
+            hung_path: PathBuf,
+            hung_calls: AtomicUsize,
+            healthy_calls: AtomicUsize,
+            trip_healthy: AtomicBool,
+            gate: Arc<Gate>,
+        }
+        impl DiskSpaceProber for HungSiblingProber {
+            fn probe(&self, path: &Path) -> Result<DiskSpaceSnapshot> {
+                if path == self.hung_path {
+                    self.hung_calls.fetch_add(1, Ordering::SeqCst);
+                    self.gate.wait();
+                    return Ok(DiskSpaceSnapshot {
+                        total_bytes: 100 * GIB,
+                        available_bytes: 50 * GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(20),
+                    });
+                }
+                self.healthy_calls.fetch_add(1, Ordering::SeqCst);
+                let avail = if self.trip_healthy.load(Ordering::SeqCst) {
+                    GIB // 99% used
+                } else {
+                    50 * GIB
+                };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(10),
+                })
+            }
+        }
+
+        let healthy_path = PathBuf::from("healthy-out");
+        let hung_path = PathBuf::from("hung-nfs");
+        let targets = vec![
+            DiskGuardTarget {
+                role: DiskGuardRole::DataDir,
+                path: healthy_path.clone(),
+            },
+            DiskGuardTarget {
+                role: DiskGuardRole::SnapshotDir,
+                path: hung_path.clone(),
+            },
+        ];
+
+        // 1. Pre-flight bounds hung mount, keeps strictly <= 1 thread for hung mount across
+        //    background ticks, and still trips when healthy sibling fills up!
+        let gate1 = Arc::new(Gate::new());
+        let _rel1 = DropRelease(Arc::clone(&gate1));
+        let prober1 = Arc::new(HungSiblingProber {
+            hung_path: hung_path.clone(),
+            hung_calls: AtomicUsize::new(0),
+            healthy_calls: AtomicUsize::new(0),
+            trip_healthy: AtomicBool::new(false),
+            gate: gate1,
+        });
+        let guard1 = PeriodicDiskGuard::start_with_cadence(
+            targets.clone(),
+            Arc::clone(&prober1) as Arc<dyn DiskSpaceProber>,
+            DiskGuardConfig::default(),
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        )
+        .expect("healthy sibling with hung mount must pass bounded pre-flight");
+        assert!(guard1.check().is_ok());
+
+        // Wait for at least 2 healthy background ticks while hung mount stays capped at 1 probe.
+        let wait_ticks = Instant::now() + Duration::from_secs(3);
+        while prober1.healthy_calls.load(Ordering::SeqCst) < 3 {
+            assert!(Instant::now() < wait_ticks, "sibling ticks stalled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            prober1.hung_calls.load(Ordering::SeqCst),
+            1,
+            "hung mount must stay capped at <= 1 in-flight probe thread"
+        );
+
+        // Flip healthy sibling to 99% full -> guard trips even though hung mount is still blocked!
+        prober1.trip_healthy.store(true, Ordering::SeqCst);
+        let wait_trip = Instant::now() + Duration::from_secs(3);
+        let trip = loop {
+            if let Err(t) = guard1.check() {
+                break t;
+            }
+            assert!(Instant::now() < wait_trip, "sibling trip never fired");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(trip.role, DiskGuardRole::DataDir);
+        assert_eq!(trip.path, healthy_path);
+        drop(guard1);
+
+        // 2. Dropping an active guard with a permanently hung mount and a long check interval
+        //    must join `disk-guard-cli` promptly (< 2s).
+        let gate2 = Arc::new(Gate::new());
+        let _rel2 = DropRelease(Arc::clone(&gate2));
+        let prober2 = Arc::new(HungSiblingProber {
+            hung_path,
+            hung_calls: AtomicUsize::new(0),
+            healthy_calls: AtomicUsize::new(0),
+            trip_healthy: AtomicBool::new(false),
+            gate: gate2,
+        });
+        let guard2 = PeriodicDiskGuard::start_with_cadence(
+            targets,
+            Arc::clone(&prober2) as Arc<dyn DiskSpaceProber>,
+            DiskGuardConfig {
+                check_interval_secs: 60,
+                ..DiskGuardConfig::default()
+            },
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+        )
+        .expect("guard2 starts within 100ms timeout");
+        let drop_started = Instant::now();
+        drop(guard2);
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(2),
+            "PeriodicDiskGuard::drop blocked for {:?} on hung mount",
+            drop_started.elapsed()
+        );
     }
 }
