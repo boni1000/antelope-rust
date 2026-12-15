@@ -102,6 +102,8 @@ function vectors(asserting) {
       (asserting ? " Equality returns void." : " Legacy pack returns datastream::tellp(), 1 + 33 = 34, not the bare point size.") },
     unpack: rule(`${wire} io/datastream.hpp get/read throw on a missing tag byte or incomplete fixed array.`),
     variant: rule(`${wire} static_variant.hpp from_index throws assert_exception on a variant index outside the storage alternatives.`),
+    variant3: rule(`${host}: FC unpack rejects unassigned tags (see variant). If the chain assigns tag 3, ` +
+      "crypto.cpp:44-47,64-65 rejects it with only K1 and R1 active."),
     inactive: rule(`${host}: crypto.cpp:41-47,62-65 rejects decoded type 2 before recovery. ` +
       "chain/config.hpp:41 genesis_num_supported_key_types=2 until WEBAUTHN_KEY. " +
       `${fc}/include/fc/crypto/elliptic_webauthn.hpp and src/crypto/elliptic_webauthn.cpp:219-274: ` +
@@ -162,7 +164,10 @@ function vectors(asserting) {
 
   add("signature/empty", "unpack", { ...k, sig: { ptr: 128, len: 0 } }, other("missing signature tag"));
   add("signature/truncated-tag", "unpack", { ...k, sig: hex("80") }, other("missing continuation of signature tag"));
-  add("signature/unknown-tag", "variant", { ...k, sig: hex("03" + k1.sig.slice(2)) }, other("unknown signature variant index 3"));
+  // 127 is the largest one-byte FC unsigned_int, outside the known variant tables.
+  const tag3 = other("Variant 3 traps on every two-key genesis lane: unknown where unassigned, unactivated where assigned.");
+  add("signature/unknown-tag", "variant", { ...k, sig: hex("7f" + k1.sig.slice(2)) }, other("unknown signature variant index 127"));
+  add("signature/variant-3", "variant3", { ...k, sig: hex("03" + k1.sig.slice(2)) }, tag3);
   add("signature/webauthn-inactive", "inactive",
     { digest: k.digest, sig: hex(wa.sig), pub: hex(initial(wa.pub)) }, other("unactivated_signature_type"));
   add("signature/k1-tag-only", "unpack", { ...k, sig: hex("00") }, other("missing K1 compact signature"));
@@ -176,7 +181,8 @@ function vectors(asserting) {
     other("only 32 bytes for the R1 point after the tag"));
   if (asserting) {
     const mismatch = other("crypto_api_exception: expected key differs from recovered key");
-    add("key/unknown-tag", "variant", { ...k, pub: hex("03" + k1.pub.slice(2)) }, other("unknown public key variant index 3"));
+    add("key/unknown-tag", "variant", { ...k, pub: hex("7f" + k1.pub.slice(2)) }, other("unknown public key variant index 127"));
+    add("key/variant-3", "variant3", { ...k, pub: hex("03" + k1.pub.slice(2)) }, tag3);
     add("key/webauthn-inactive", "inactive", { ...k, pub: hex(wa.pub) }, other("unactivated_key_type"));
     add("key/k1-opposite-parity", "mismatch", { ...k, pub: hex(k1.negativePub) }, mismatch);
     add("key/r1-opposite-parity", "mismatch", { ...r, pub: hex(r1.negativePub) }, mismatch);
