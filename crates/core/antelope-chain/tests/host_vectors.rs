@@ -17,8 +17,8 @@
 //! 4. An unknown field, or an unresolved `blob` or `source` name, fails the load.
 //! 5. The files are vendored, and their SHA-256 is pinned below.
 //!
-//! What this runner does not support yet, and rejects when a file uses it: `out_span`
-//! arguments, `outputs`, and a result type other than `i32`.
+//! Draft 2 also supports single-pointer fixed spans and void imports. The generated
+//! contract checks output bytes and neighboring guards before leaving linear memory.
 //!
 //! Trap kinds: this implementation reports an out-of-bounds span and a module without memory
 //! through the same pointer check, and an overlap through a separate one, so the kinds
@@ -115,6 +115,51 @@ const ED25519_VERIFY_BATCH: Vendored = Vendored {
     text: include_str!("fixtures/host-vectors/ed25519_verify_batch.json"),
     sha256_lf: "52d7e456fbb9b260b63fad4262548aacfb86ce4f885bbc9012a13ebd6480d7b9",
 };
+
+// Keep the fixture path, pinned digest, and case count together. Compile one test
+// per import so failures in one intrinsic don't mask the remaining functions.
+macro_rules! core_vectors {
+    ($($name:ident, $count:literal, $sha:literal;)+) => {
+        $(
+            mod $name {
+                use super::*;
+                pub(super) const FILE: Vendored = Vendored {
+                    name: concat!(stringify!($name), ".json"),
+                    text: include_str!(concat!("fixtures/host-vectors/", stringify!($name), ".json")),
+                    sha256_lf: $sha,
+                };
+                #[test]
+                fn vectors_hold_on_every_tier() {
+                    let file = assert_vectors_hold_on_every_tier(&FILE, $count);
+                    assert_eq!(file.function, stringify!($name));
+                    if let Activation::ProtocolFeature { .. } = file.activation {
+                        let wasm = build_case_wasm(&file, &file.cases[0]);
+                        for tier in TIERS {
+                            let mut inactive = TierChain::new(tier, VectorChainSpec::Alcor, ActiveFeatures::None);
+                            let refusal = inactive.deploy(&wasm).expect_err("feature is inactive");
+                            assert!(refusal.contains(&file.function), "{tier:?}: {refusal}");
+                        }
+                    }
+                }
+            }
+        )+
+        const CORE_CRYPTO: &[&Vendored] = &[$(&$name::FILE),+];
+    };
+}
+
+core_vectors! {
+    sha1, 17, "1d60ee7ebdbdeac9c9adc601d83cc79ab5f020050f6903847e60b7f48c3ec28b";
+    sha256, 17, "4598251733b3bda501227deab42e82431a514b0c71dcc6bcbb613db6f77de546";
+    sha512, 17, "7a7cb5509fcba7b172b76c6342cb37f363fcb4ce478c7c95a0c10108b4dd68c0";
+    ripemd160, 17, "ee471b9240d62f6ce81e4fd0b093e5644fdc91e5ac5013e5df3f7e1acc60d3e1";
+    assert_sha1, 19, "0f5a4ef1143a18287c9ce0655207dfaff5e124c316e47c64c3624f0559383596";
+    assert_sha256, 19, "38dc6a16568c9f10cc2542c303f9b408cc2788af7fbdc6922aea44a7460bf494";
+    assert_sha512, 19, "bbc9dfcc02bf543abc32361b3e419c76b806649dfad8fb1eb3e12ce18cce5856";
+    assert_ripemd160, 19, "c44f3d9c3807454219e333c1cebaa4e31257c9d6bf4f210f73f00b022463476c";
+    sha3, 20, "626b037b9a62d40b67b050b19ed8a7ea8e5ed5882ed2af8cccbbd1d08ce75898";
+    blake2_f, 18, "bdd4f4a88a0c8c4962699ec977f3a679b05a41aa486d7a2d235cc29704cf6b52";
+    mod_exp, 19, "2a301b7015b9ca85b8f03a0b591fede5a920718526b008429e695269fecab028";
+}
 
 /// The account every generated case contract is deployed to.
 const CASE_ACCOUNT: &str = "hostvec";
@@ -745,9 +790,6 @@ fn make_signed_tx(
 // File format, read strictly: an unknown field anywhere is an error
 // ---------------------------------------------------------------------------------------------
 
-/// The only `schema_version` this runner reads.
-const SCHEMA_VERSION: u64 = 1;
-
 /// Upper bound on any single byte string a file may describe.
 const MAX_BYTE_STRING: usize = 1 << 24;
 
@@ -784,7 +826,7 @@ struct RawFile {
 #[serde(deny_unknown_fields)]
 struct RawSignature {
     params: Vec<String>,
-    result: String,
+    result: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -807,6 +849,7 @@ enum RawActivation {
 struct RawArg {
     name: String,
     kind: String,
+    fixed_bytes: Option<u32>,
     note: Option<String>,
 }
 
@@ -887,15 +930,37 @@ struct RawInput {
     value: Option<RawInt>,
 }
 
+// An explicit null is a successful void call. An absent return must be a trap.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum RawReturn {
+    Integer(RawInt),
+    Void,
+    #[default]
+    #[serde(skip)]
+    Absent,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct RawExpect {
-    #[serde(rename = "return")]
-    ret: Option<RawInt>,
-    outputs: Option<BTreeMap<String, RawBytes>>,
+    #[serde(default, rename = "return")]
+    ret: RawReturn,
+    outputs: Option<BTreeMap<String, String>>,
     trap: Option<String>,
     note: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExecutionMode {
+    #[default]
+    #[serde(skip)]
+    All,
+    Speculative,
+    #[serde(other)]
+    Unsupported,
 }
 
 #[derive(Deserialize)]
@@ -903,6 +968,8 @@ struct RawExpect {
 #[allow(dead_code)]
 struct RawCase {
     id: String,
+    #[serde(default)]
+    applies_to: ExecutionMode,
     description: Option<String>,
     tags: Option<Vec<String>>,
     memory: Option<RawMemory>,
@@ -917,7 +984,10 @@ struct RawCase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArgKind {
-    Span,
+    Span {
+        fixed_bytes: Option<u32>,
+        output: bool,
+    },
     I32,
     I64,
 }
@@ -948,6 +1018,7 @@ enum TrapKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Return(i32),
+    Void,
     Trap(TrapKind),
 }
 
@@ -974,6 +1045,8 @@ struct Case {
     image_base: u32,
     /// The bytes from the first to the last address the case writes, gaps zero.
     image: Vec<u8>,
+    /// Full post-call output spans plus in-bounds guard bytes, by wasm address.
+    outputs: Vec<(u32, Vec<u8>)>,
     expect: Outcome,
 }
 
@@ -983,6 +1056,7 @@ struct VectorFile {
     module: String,
     /// WebAssembly parameter types of the import.
     params: Vec<u8>,
+    result: Option<u8>,
     activation: Activation,
     cases: Vec<Case>,
 }
@@ -1066,10 +1140,12 @@ struct PlacedSpan {
 /// address at or after [`PLACE_BASE`] where it fits without touching any other span.
 fn plan_call(
     args: &[(String, ArgKind)],
-    inputs: &BTreeMap<String, RawInput>,
+    case: &RawCase,
+    expect: Outcome,
     memory: Memory,
     blobs: &BTreeMap<String, Vec<u8>>,
-) -> Result<(Vec<WasmArg>, u32, Vec<u8>), String> {
+) -> Result<Case, String> {
+    let inputs = &case.inputs;
     for name in inputs.keys() {
         if !args.iter().any(|(declared, _)| declared == name) {
             return Err(format!("input `{name}` is not a declared argument"));
@@ -1090,7 +1166,7 @@ fn plan_call(
             .get(name)
             .ok_or_else(|| format!("argument `{name}` has no input"))?;
         let read = match kind {
-            ArgKind::Span => {
+            ArgKind::Span { fixed_bytes, .. } => {
                 if input.value.is_some() {
                     return Err(format!("span `{name}` cannot take `value`"));
                 }
@@ -1100,7 +1176,20 @@ fn plan_call(
                     .map(|raw| resolve_bytes(raw, blobs))
                     .transpose()
                     .map_err(|e| format!("`{name}`: {e}"))?;
-                match (input.ptr, input.len, data) {
+                if let Some(size) = fixed_bytes
+                    && (input.len.is_some()
+                        || data.as_ref().is_some_and(|d| d.len() != *size as usize))
+                {
+                    return Err(format!(
+                        "`{name}`: fixed pointer takes {size} bytes and no len"
+                    ));
+                }
+                let len = if input.ptr.is_some() {
+                    fixed_bytes.or(input.len)
+                } else {
+                    input.len
+                };
+                match (input.ptr, len, data) {
                     (Some(ptr), len, data) => {
                         let len = match (len, &data) {
                             (Some(len), _) => len,
@@ -1159,15 +1248,24 @@ fn plan_call(
     }
 
     // Pass 2: place the remaining spans and collect the writes in argument order.
-    let mut wasm_args = Vec::new();
+    let mut call = Case {
+        id: case.id.clone(),
+        memory,
+        args: Vec::with_capacity(args.len()),
+        image_base: 0,
+        image: Vec::new(),
+        outputs: Vec::new(),
+        expect,
+    };
     let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut cursor = PLACE_BASE;
-    for ((name, _), read) in args.iter().zip(reads) {
-        match read {
-            Read::Scalar(arg) => wasm_args.push(arg),
+    for ((name, kind), read) in args.iter().zip(reads) {
+        let (ptr, len) = match read {
+            Read::Scalar(arg) => {
+                call.args.push(arg);
+                continue;
+            }
             Read::Explicit(span) => {
-                wasm_args.push(WasmArg::I32(span.ptr));
-                wasm_args.push(WasmArg::I32(span.len));
                 if let Some(data) = span.write {
                     // Written only if it fits; a span that reaches outside memory is the
                     // point of such a case, and there is nowhere to put its bytes.
@@ -1175,17 +1273,16 @@ fn plan_call(
                         writes.push((u64::from(span.ptr), data));
                     }
                 }
+                (span.ptr, span.len)
+            }
+            Read::Placed(data) if memory == Memory::None => {
+                if !data.is_empty() {
+                    return Err(format!("`{name}`: cannot place bytes without memory"));
+                }
+                (0, 0)
             }
             Read::Placed(data) => {
                 let len = data.len() as u64;
-                if memory == Memory::None {
-                    if len != 0 {
-                        return Err(format!("`{name}`: cannot place bytes without memory"));
-                    }
-                    wasm_args.push(WasmArg::I32(0));
-                    wasm_args.push(WasmArg::I32(0));
-                    continue;
-                }
                 let mut addr = cursor.next_multiple_of(8);
                 if len > 0 {
                     while let Some(&(_, end)) = taken
@@ -1203,14 +1300,75 @@ fn plan_call(
                     writes.push((addr, data));
                 }
                 cursor = addr + len + 8;
-                wasm_args.push(WasmArg::I32(addr as u32));
-                wasm_args.push(WasmArg::I32(len as u32));
+                (addr as u32, len as u32)
             }
+        };
+        let ArgKind::Span {
+            fixed_bytes,
+            output,
+        } = kind
+        else {
+            unreachable!()
+        };
+        call.args.push(WasmArg::I32(ptr));
+        if fixed_bytes.is_none() {
+            call.args.push(WasmArg::I32(len));
+        }
+        if *output && !matches!(expect, Outcome::Trap(_)) {
+            let text = case
+                .expect
+                .outputs
+                .as_ref()
+                .and_then(|m| m.get(name))
+                .ok_or_else(|| format!("missing output `{name}`"))?;
+            let bytes = decode_hex(text, name)?;
+            if bytes.len() != len as usize || u64::from(ptr) + u64::from(len) > mem_len {
+                return Err(format!(
+                    "`{name}`: output must cover the complete in-bounds span"
+                ));
+            }
+            call.outputs.push((ptr, bytes));
+        }
+    }
+    if let Some(outputs) = &case.expect.outputs
+        && (matches!(expect, Outcome::Trap(_)) || outputs.len() != call.outputs.len())
+    {
+        return Err("unexpected output or outputs on trap".to_owned());
+    }
+
+    // Never change adjacent inputs, overlapping spans or the byte past the page.
+    let spans = call.outputs.len();
+    for i in 0..spans {
+        let (ptr, bytes) = &call.outputs[i];
+        let start = u64::from(*ptr);
+        for at in [start.checked_sub(1), Some(start + bytes.len() as u64)]
+            .into_iter()
+            .flatten()
+        {
+            if at >= mem_len
+                || call.outputs[..spans].iter().any(|(p, data)| {
+                    (u64::from(*p)..u64::from(*p) + data.len() as u64).contains(&at)
+                })
+            {
+                continue;
+            }
+            let guard = if taken.iter().any(|&(lo, hi)| lo <= at && at < hi) {
+                // An adjacent input is itself the guard, with last-write-wins placement.
+                writes
+                    .iter()
+                    .rev()
+                    .find_map(|(base, data)| data.get(at.checked_sub(*base)? as usize).copied())
+                    .unwrap_or(0)
+            } else {
+                writes.push((at, vec![0xa5]));
+                0xa5
+            };
+            call.outputs.push((at as u32, vec![guard]));
         }
     }
 
     let Some(base) = writes.iter().map(|(addr, _)| *addr).min() else {
-        return Ok((wasm_args, 0, Vec::new()));
+        return Ok(call);
     };
     let end = writes
         .iter()
@@ -1228,7 +1386,9 @@ fn plan_call(
         let at = (addr - base) as usize;
         image[at..at + data.len()].copy_from_slice(&data);
     }
-    Ok((wasm_args, base as u32, image))
+    call.image_base = base as u32;
+    call.image = image;
+    Ok(call)
 }
 
 fn wasm_type(name: &str) -> Result<u8, String> {
@@ -1247,10 +1407,10 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
     {
-        Some(SCHEMA_VERSION) => {}
+        Some(1 | 2) => {}
         other => {
             return Err(format!(
-                "schema_version {other:?} is not supported; this runner reads {SCHEMA_VERSION}"
+                "schema_version {other:?} is not supported; this runner reads 1 and 2"
             ));
         }
     }
@@ -1262,10 +1422,26 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         if args.iter().any(|(name, _)| name == &arg.name) {
             return Err(format!("argument `{}` is declared twice", arg.name));
         }
+        if arg.fixed_bytes.is_some()
+            && (raw.schema_version < 2
+                || arg.fixed_bytes == Some(0)
+                || !matches!(arg.kind.as_str(), "span" | "out_span"))
+        {
+            return Err(format!(
+                "`{}`: fixed_bytes requires a v2 span and a positive width",
+                arg.name
+            ));
+        }
         let kind = match arg.kind.as_str() {
-            "span" => {
-                expected_params.extend([TY_I32, TY_I32]);
-                ArgKind::Span
+            "span" | "out_span" => {
+                expected_params.push(TY_I32);
+                if arg.fixed_bytes.is_none() {
+                    expected_params.push(TY_I32);
+                }
+                ArgKind::Span {
+                    fixed_bytes: arg.fixed_bytes,
+                    output: arg.kind == "out_span",
+                }
             }
             "i32" => {
                 expected_params.push(TY_I32);
@@ -1274,12 +1450,6 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
             "i64" => {
                 expected_params.push(TY_I64);
                 ArgKind::I64
-            }
-            "out_span" => {
-                return Err(format!(
-                    "argument `{}`: out_span is not supported by this runner yet",
-                    arg.name
-                ));
             }
             other => return Err(format!("argument `{}`: unknown kind `{other}`", arg.name)),
         };
@@ -1294,12 +1464,16 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
     if params != expected_params {
         return Err("signature.params does not match the declared args".to_owned());
     }
-    if raw.signature.result != "i32" {
-        return Err(format!(
-            "result type `{}` is not supported by this runner yet",
-            raw.signature.result
-        ));
-    }
+    let result = match &raw.signature.result {
+        serde_json::Value::Null if raw.schema_version == 2 => None,
+        serde_json::Value::String(s) if s == "i32" => Some(TY_I32),
+        value => {
+            return Err(format!(
+                "result type `{}` is not supported",
+                value.as_str().unwrap_or("null")
+            ));
+        }
+    };
 
     let activation = match &raw.activation {
         RawActivation::ProtocolFeature {
@@ -1335,6 +1509,19 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
     let mut cases = Vec::with_capacity(raw.cases.len());
     for case in &raw.cases {
         let id = &case.id;
+        // This runner executes calls via push_transaction_speculative, not block application.
+        match case.applies_to {
+            ExecutionMode::All => {}
+            _ if raw.schema_version == 1 => {
+                return Err(format!("case `{id}`: applies_to requires schema v2"));
+            }
+            ExecutionMode::Speculative => {}
+            ExecutionMode::Unsupported => {
+                return Err(format!(
+                    "case `{id}`: applies_to mode not supported by this runner"
+                ));
+            }
+        }
         let well_formed = id.bytes().enumerate().all(|(at, b)| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (at > 0 && b"_./-".contains(&b))
         });
@@ -1351,13 +1538,9 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
             Some(memory) => resolve_memory(memory).map_err(|e| format!("case `{id}`: {e}"))?,
             None => default_memory,
         };
-        if case.expect.outputs.as_ref().is_some_and(|o| !o.is_empty()) {
-            return Err(format!(
-                "case `{id}`: outputs are not supported by this runner yet"
-            ));
-        }
         let expect = match (&case.expect.ret, case.expect.trap.as_deref()) {
-            (Some(value), None) => {
+            (RawReturn::Void, None) if result.is_none() => Outcome::Void,
+            (RawReturn::Integer(value), None) if result.is_some() => {
                 let value = value
                     .value()
                     .map_err(|e| format!("case `{id}`: return {e}"))?;
@@ -1366,31 +1549,34 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
                         .map_err(|_| format!("case `{id}`: return {value} is not an i32"))?,
                 )
             }
-            (None, Some("access_violation")) => Outcome::Trap(TrapKind::AccessViolation),
-            (None, Some("aliasing")) => Outcome::Trap(TrapKind::Aliasing),
-            (None, Some("other")) => {
+            (RawReturn::Absent, Some("access_violation")) => {
+                Outcome::Trap(TrapKind::AccessViolation)
+            }
+            (RawReturn::Absent, Some("aliasing")) => Outcome::Trap(TrapKind::Aliasing),
+            (RawReturn::Absent, Some("other")) => {
                 if case.expect.note.as_deref().is_none_or(str::is_empty) {
                     return Err(format!("case `{id}`: trap `other` needs a note"));
                 }
                 Outcome::Trap(TrapKind::Other)
             }
-            (None, Some(kind)) => return Err(format!("case `{id}`: unknown trap `{kind}`")),
+            (RawReturn::Absent, Some(kind)) => {
+                return Err(format!("case `{id}`: unknown trap `{kind}`"));
+            }
+            (RawReturn::Void | RawReturn::Integer(_), None) => {
+                return Err(format!(
+                    "case `{id}`: return does not match signature.result"
+                ));
+            }
             _ => {
                 return Err(format!(
                     "case `{id}`: expect needs exactly one of return, trap"
                 ));
             }
         };
-        let (wasm_args, image_base, image) = plan_call(&args, &case.inputs, memory, &blobs)
-            .map_err(|e| format!("case `{id}`: {e}"))?;
-        cases.push(Case {
-            id: id.clone(),
-            memory,
-            args: wasm_args,
-            image_base,
-            image,
-            expect,
-        });
+        cases.push(
+            plan_call(&args, case, expect, memory, &blobs)
+                .map_err(|e| format!("case `{id}`: {e}"))?,
+        );
     }
     if cases.is_empty() {
         return Err("the file has no cases".to_owned());
@@ -1400,6 +1586,7 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         function: raw.function,
         module: raw.module.unwrap_or_else(|| "env".to_owned()),
         params,
+        result,
         activation,
         cases,
     })
@@ -1412,14 +1599,41 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
 /// Marks an `eosio_assert_code` value raised by a case contract. The low 32 bits carry the
 /// value the host function returned, so a wrong result is reported, not just detected.
 const REPORT_CODE_BASE: u64 = 0x4856 << 32;
+const OUTPUT_CODE_BASE: u64 = 0x4857 << 32;
+
+/// Compare unaligned chunks in the calling module. Report the address separately
+/// from the return code so an output failure cannot satisfy an expected trap.
+fn check_output(ops: &mut Vec<u8>, mut ptr: u32, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        ops.push(0x41);
+        push_leb_i32(ops, ptr as i32);
+        let width = if let Some(chunk) = bytes.first_chunk::<8>() {
+            ops.extend([0x29, 0, 0, 0x42]); // i64.load, align=1; i64.const
+            push_leb_i64(ops, i64::from_le_bytes(*chunk));
+            ops.push(0x51); // i64.eq
+            8
+        } else {
+            ops.extend([0x2d, 0, 0, 0x41]); // i32.load8_u; i32.const
+            push_leb_i32(ops, i32::from(bytes[0]));
+            ops.push(0x46); // i32.eq
+            1
+        };
+        ops.push(0x42);
+        push_leb_i64(ops, (OUTPUT_CODE_BASE | u64::from(ptr)) as i64);
+        ops.extend([0x10, 0x01]); // eosio_assert_code
+        ptr = ptr.wrapping_add(width);
+        bytes = &bytes[width as usize..];
+    }
+}
 
 /// Builds the module for one case:
 ///
 /// ```text
 /// apply:
 ///     read_action_data(image_base, image_len)     ;; only if the case writes memory
-///     rc = <function>(args...)
-///     eosio_assert_code(rc == expected, REPORT_CODE_BASE | rc)
+///     [rc] = <function>(args...)
+///     eosio_assert_code(rc == expected, REPORT_CODE_BASE | rc)    ;; i32 only
+///     eosio_assert_code(load(ptr) == expected, OUTPUT_CODE_BASE | ptr)
 /// ```
 ///
 /// For a case that expects a trap the condition is constant false, so a call that returns is
@@ -1431,7 +1645,7 @@ fn build_case_wasm(file: &VectorFile, case: &Case) -> Vec<u8> {
     // Types: 0 = the function, 1 = eosio_assert_code, 2 = read_action_data, 3 = apply.
     let mut type_sec = Vec::new();
     push_leb_u32(&mut type_sec, 4);
-    push_func_type(&mut type_sec, &file.params, &[TY_I32]);
+    push_func_type(&mut type_sec, &file.params, file.result.as_slice());
     push_func_type(&mut type_sec, &[TY_I32, TY_I64], &[]);
     push_func_type(&mut type_sec, &[TY_I32, TY_I32], &[TY_I32]);
     push_func_type(&mut type_sec, &[TY_I64, TY_I64, TY_I64], &[]);
@@ -1491,22 +1705,30 @@ fn build_case_wasm(file: &VectorFile, case: &Case) -> Vec<u8> {
         }
     }
     ops.extend([0x10, 0x00]); // call the function
-    ops.extend([0x21, 0x03]); // local.set 3
-    match case.expect {
-        Outcome::Return(expected) => {
-            ops.extend([0x20, 0x03]); // local.get 3
-            ops.push(0x41);
-            push_leb_i32(&mut ops, expected);
-            ops.push(0x46); // i32.eq
-        }
-        Outcome::Trap(_) => ops.extend([0x41, 0x00]), // i32.const 0
+    if file.result.is_some() {
+        ops.extend([0x21, 0x03]); // local.set 3
     }
-    ops.push(0x42);
-    push_leb_i64(&mut ops, REPORT_CODE_BASE as i64);
-    ops.extend([0x20, 0x03]); // local.get 3
-    ops.push(0xAD); // i64.extend_i32_u
-    ops.push(0x84); // i64.or
-    ops.extend([0x10, 0x01]); // call eosio_assert_code
+    if case.expect != Outcome::Void {
+        match case.expect {
+            Outcome::Return(expected) => {
+                ops.extend([0x20, 0x03]); // local.get 3
+                ops.push(0x41);
+                push_leb_i32(&mut ops, expected);
+                ops.push(0x46); // i32.eq
+            }
+            Outcome::Void => unreachable!(),
+            Outcome::Trap(_) => ops.extend([0x41, 0x00]), // i32.const 0
+        }
+        ops.push(0x42);
+        push_leb_i64(&mut ops, REPORT_CODE_BASE as i64);
+        ops.extend([0x20, 0x03]); // local.get 3
+        ops.push(0xAD); // i64.extend_i32_u
+        ops.push(0x84); // i64.or
+        ops.extend([0x10, 0x01]); // call eosio_assert_code
+    }
+    for (ptr, bytes) in &case.outputs {
+        check_output(&mut ops, *ptr, bytes);
+    }
 
     let mut body = Vec::new();
     push_leb_u32(&mut body, 1);
@@ -1537,6 +1759,7 @@ const TIERS: [ExecutionTier; 3] = [
 /// What this node knows about a function a vector file may describe.
 struct KnownFunction {
     params: Vec<u8>,
+    result: Option<u8>,
     activation: Activation,
     spec: VectorChainSpec,
     features: ActiveFeatures,
@@ -1544,8 +1767,36 @@ struct KnownFunction {
 
 fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
     match (module, function) {
+        (
+            "env",
+            "sha1" | "sha256" | "sha512" | "ripemd160" | "assert_sha1" | "assert_sha256"
+            | "assert_sha512" | "assert_ripemd160",
+        ) => Some(KnownFunction {
+            params: vec![TY_I32; 3],
+            result: None,
+            activation: Activation::Genesis,
+            spec: VectorChainSpec::Alcor,
+            features: ActiveFeatures::None,
+        }),
+        ("env", "sha3" | "blake2_f" | "mod_exp") => Some(KnownFunction {
+            params: vec![
+                TY_I32;
+                match function {
+                    "sha3" => 5,
+                    "blake2_f" => 12,
+                    _ => 8,
+                }
+            ],
+            result: (function != "sha3").then_some(TY_I32),
+            activation: Activation::ProtocolFeature {
+                digest: ProtocolFeature::CryptoPrimitives.default_digest(),
+            },
+            spec: VectorChainSpec::Alcor,
+            features: ActiveFeatures::Standard,
+        }),
         ("env", "mldsa_verify") => Some(KnownFunction {
             params: vec![TY_I32; 8],
+            result: Some(TY_I32),
             activation: Activation::ProtocolFeature {
                 digest: alcor_mldsa_verify_feature_digest(),
             },
@@ -1561,6 +1812,7 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
             .any(|name| name == "ed25519_verify")
             .then(|| KnownFunction {
                 params: vec![TY_I32; 6],
+                result: Some(TY_I32),
                 activation: Activation::Genesis,
                 spec: VectorChainSpec::Alcor,
                 features: ActiveFeatures::None,
@@ -1573,6 +1825,7 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
             .any(|name| name == "fndsa_verify")
             .then(|| KnownFunction {
                 params: vec![TY_I32; 6],
+                result: Some(TY_I32),
                 activation: Activation::Genesis,
                 spec: VectorChainSpec::PqDevnet,
                 features: ActiveFeatures::None,
@@ -1585,12 +1838,14 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
             .any(|name| name == "lms_verify")
             .then(|| KnownFunction {
                 params: vec![TY_I32; 6],
+                result: Some(TY_I32),
                 activation: Activation::Genesis,
                 spec: VectorChainSpec::PqDevnet,
                 features: ActiveFeatures::None,
             }),
         ("env", "bip340_verify") => Some(KnownFunction {
             params: vec![TY_I32; 6],
+            result: Some(TY_I32),
             activation: Activation::ProtocolFeature {
                 digest: ProtocolFeature::ModernCryptoV2.default_digest(),
             },
@@ -1599,6 +1854,7 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
         }),
         ("env", "ed25519_verify_batch") => Some(KnownFunction {
             params: vec![TY_I32; 8],
+            result: Some(TY_I32),
             activation: Activation::ProtocolFeature {
                 digest: ProtocolFeature::ModernCryptoV2.default_digest(),
             },
@@ -1714,9 +1970,9 @@ impl TierChain {
             &self.k1_sk,
         );
         match self.ctrl.push_transaction_speculative(&tx, false) {
-            // The contract's last step asserts `rc == expected`, so success means exactly that.
+            // Success requires the return and every declared output and guard to match.
             Ok(_) => match case.expect {
-                Outcome::Return(value) => Ok(Outcome::Return(value)),
+                Outcome::Return(_) | Outcome::Void => Ok(case.expect),
                 Outcome::Trap(_) => Err("the transaction succeeded, which the contract for a \
                                          trap case never allows"
                     .to_owned()),
@@ -1742,6 +1998,9 @@ fn classify_failure(message: &str) -> Result<Outcome, String> {
         let code: u64 = digits
             .parse()
             .map_err(|_| format!("unreadable assert code in: {message}"))?;
+        if code >> 32 == OUTPUT_CODE_BASE >> 32 {
+            return Err(format!("output mismatch at address {}", code as u32));
+        }
         if code >> 32 != REPORT_CODE_BASE >> 32 {
             return Err(format!(
                 "assert code {code} did not come from a case contract"
@@ -1850,6 +2109,11 @@ fn load_vendored(vendored: &Vendored) -> VectorFile {
         )
     });
     assert_eq!(
+        file.result, known.result,
+        "{}: wrong import result type",
+        vendored.name
+    );
+    assert_eq!(
         file.params, known.params,
         "{}: signature differs from this node's import",
         vendored.name
@@ -1877,7 +2141,7 @@ fn vendored_vector_files_match_their_pinned_hashes() {
         &BIP340_VERIFY,
         &ED25519_VERIFY_BATCH,
     ];
-    for vendored in files.iter() {
+    for vendored in files.iter().chain(CORE_CRYPTO) {
         let lf_text = vendored.text.replace("\r\n", "\n");
         assert_eq!(
             hex::encode(sha256(lf_text.as_bytes()).0),
@@ -2074,6 +2338,7 @@ fn ed25519_verify_batch_matches_and_of_single_ed25519_verify() {
                                 ],
                                 image_base: msg_base as u32,
                                 image,
+                                outputs: Vec::new(),
                                 expect: Outcome::Return(0),
                             };
                             let ok = match chain.run(&single_file, &single_case) {
@@ -2217,6 +2482,33 @@ fn pq_genesis_intrinsics_cannot_be_deployed_on_non_pq_chain() {
                 )
             });
         }
+    }
+}
+
+#[test]
+fn runner_detects_wrong_output_guard_and_void_expectation_on_every_tier() {
+    let file = load_vendored(&sha256::FILE);
+    let case = file
+        .cases
+        .iter()
+        .find(|c| c.expect == Outcome::Void && c.outputs.len() == 3)
+        .expect("successful fixed digest with two guards");
+    let mut wrong_digest = case.clone();
+    wrong_digest.outputs[0].1[0] ^= 1;
+    let mut wrong_guard = case.clone();
+    wrong_guard.outputs[2].1[0] ^= 1;
+    let mut wrong_void = case.clone();
+    wrong_void.expect = Outcome::Trap(TrapKind::Other);
+    let cases = [wrong_digest, wrong_guard, wrong_void];
+    for tier in TIERS {
+        let wrong = mismatches_on_tier(tier, &file, &cases);
+        assert_eq!(wrong.len(), 3, "{tier:?}: {wrong:?}");
+        assert!(wrong[0].contains("output mismatch"), "{wrong:?}");
+        assert!(wrong[1].contains("output mismatch"), "{wrong:?}");
+        assert!(
+            wrong[2].contains("expected Trap(Other), observed Return"),
+            "{wrong:?}"
+        );
     }
 }
 
@@ -2426,12 +2718,25 @@ fn loader_writes_explicit_spans_in_argument_order_and_skips_what_does_not_fit() 
 
 #[test]
 fn loader_rejects_an_unknown_schema_version() {
-    let e = load_error(|v| v["schema_version"] = 2.into());
+    let e = load_error(|v| v["schema_version"] = 3.into());
     assert!(e.contains("schema_version"), "{e}");
     let e = load_error(|v| {
         v.as_object_mut().unwrap().remove("schema_version");
     });
     assert!(e.contains("schema_version"), "{e}");
+}
+
+#[test]
+fn loader_never_runs_an_expectation_in_the_wrong_mode() {
+    let e = load_error(|v| v["cases"][0]["applies_to"] = "speculative".into());
+    assert!(e.contains("requires schema v2"), "{e}");
+    for mode in ["block_validation", "other"] {
+        let e = load_error(|v| {
+            v["schema_version"] = 2.into();
+            v["cases"][0]["applies_to"] = mode.into();
+        });
+        assert!(e.contains("applies_to mode not supported"), "{e}");
+    }
 }
 
 #[test]
@@ -2564,13 +2869,35 @@ fn loader_reads_integers_written_as_numbers_or_decimal_strings() {
 }
 
 #[test]
-fn loader_rejects_what_this_runner_does_not_support_yet() {
+fn loader_checks_output_names_lengths_and_return_types() {
     let e = load_error(|v| v["args"][0]["kind"] = "out_span".into());
-    assert!(e.contains("out_span is not supported"), "{e}");
+    assert!(e.contains("missing output"), "{e}");
     let e = load_error(|v| v["signature"]["result"] = "i64".into());
     assert!(e.contains("result type `i64` is not supported"), "{e}");
     let e = load_error(|v| {
-        v["cases"][0]["expect"]["outputs"] = serde_json::json!({ "a": { "hex": "00" } });
+        v["cases"][0]["expect"]["outputs"] = serde_json::json!({ "a": "00" });
     });
-    assert!(e.contains("outputs are not supported"), "{e}");
+    assert!(e.contains("unexpected output"), "{e}");
+    let e = load_error(|v| {
+        v["args"][0]["kind"] = "out_span".into();
+        v["cases"][0]["expect"]["outputs"] = serde_json::json!({ "a": "00" });
+    });
+    assert!(e.contains("complete in-bounds span"), "{e}");
+    for void in [true, false] {
+        let e = load_error(|v| {
+            v["schema_version"] = 2.into();
+            if void {
+                v["signature"]["result"] = serde_json::Value::Null;
+            } else {
+                v["cases"][0]["expect"]["return"] = serde_json::Value::Null;
+            }
+        });
+        assert!(e.contains("return does not match"), "{e}");
+    }
+    let e = load_error(|v| {
+        v["schema_version"] = 2.into();
+        v["signature"]["params"] = serde_json::json!(["i32", "i32", "i32"]);
+        v["args"][1]["fixed_bytes"] = 2.into();
+    });
+    assert!(e.contains("no len"), "{e}");
 }

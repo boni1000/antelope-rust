@@ -2,13 +2,42 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "host-vectors.schema.json",
   "title": "Host function test vectors",
-  "description": "One file per WebAssembly host function. Each case gives the arguments and linear memory of one call and the single outcome every implementation must produce. Draft 1.",
+  "description": "One file per WebAssembly host function. Draft 2 adds fixed-size pointers and void success.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "function", "signature", "activation", "args", "memory", "sources", "cases"],
+  "allOf": [
+    {
+      "if": { "properties": { "schema_version": { "const": 1 } } },
+      "then": {
+        "properties": {
+          "args": { "items": { "not": { "required": ["fixed_bytes"] } } },
+          "signature": { "properties": { "result": { "$ref": "#/$defs/valtype" } } },
+          "cases": {
+            "items": {
+              "not": { "required": ["applies_to"] },
+              "properties": {
+                "inputs": {
+                  "additionalProperties": {
+                    "if": { "required": ["ptr"] },
+                    "then": { "anyOf": [{ "required": ["data"] }, { "required": ["len"] }] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "signature": { "properties": { "result": { "type": "null" } } } } },
+      "then": { "properties": { "cases": { "items": { "properties": { "expect": { "properties": { "return": { "type": "null" } } } } } } } },
+      "else": { "properties": { "cases": { "items": { "properties": { "expect": { "properties": { "return": { "not": { "type": "null" } } } } } } } } }
+    }
+  ],
   "properties": {
     "$schema": { "type": "string" },
-    "schema_version": { "const": 1 },
+    "schema_version": { "enum": [1, 2] },
     "function": {
       "description": "Import name of the host function.",
       "type": "string",
@@ -31,7 +60,7 @@
     },
     "activation": { "$ref": "#/$defs/activation" },
     "args": {
-      "description": "Logical arguments in call order. A span uses two wasm params (pointer, length); a scalar uses one.",
+      "description": "Logical arguments in call order. A variable span uses a pointer and length. Scalars and fixed-size pointers use one parameter.",
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/arg" }
@@ -104,12 +133,15 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "kind"],
+      "if": { "required": ["fixed_bytes"] },
+      "then": { "properties": { "kind": { "enum": ["span", "out_span"] } } },
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
         "kind": {
           "description": "span: bytes the function reads. out_span: bytes the function writes. i32, i64: a scalar.",
           "enum": ["span", "out_span", "i32", "i64"]
         },
+        "fixed_bytes": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "note": { "type": "string" }
       }
     },
@@ -181,7 +213,7 @@
       ]
     },
     "span_input": {
-      "description": "A span argument. Placed form: only `data`; the runner chooses the address. Explicit form: `ptr`, with `len` or `data`; the runner must pass exactly these values.",
+      "description": "Placed form: data only. Explicit form: ptr plus len or data. For fixed_bytes pass ptr with optional data, never len. Runners enforce lengths against the argument declaration.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -191,7 +223,7 @@
       },
       "anyOf": [
         { "required": ["data"] },
-        { "required": ["ptr", "len"] }
+        { "required": ["ptr"] }
       ],
       "dependentRequired": { "len": ["ptr"] }
     },
@@ -212,7 +244,7 @@
           "additionalProperties": false,
           "required": ["return"],
           "properties": {
-            "return": { "oneOf": [{ "type": "integer" }, { "type": "string", "pattern": "^-?[0-9]+$" }] },
+            "return": { "oneOf": [{ "type": "null" }, { "type": "integer" }, { "type": "string", "pattern": "^-?[0-9]+$" }] },
             "outputs": {
               "description": "Bytes each out_span must hold after the call, by argument name.",
               "type": "object",
@@ -247,6 +279,10 @@
           "pattern": "^[a-z0-9][a-z0-9_./-]*$"
         },
         "description": { "type": "string" },
+        "applies_to": {
+          "description": "Execution mode for this expectation. Omit when the outcome is the same in every mode.",
+          "enum": ["speculative", "block_validation"]
+        },
         "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "memory": { "$ref": "#/$defs/memory" },
         "inputs": {

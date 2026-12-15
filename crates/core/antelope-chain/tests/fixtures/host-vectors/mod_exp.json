@@ -1,0 +1,679 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "mod_exp",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "CRYPTO_PRIMITIVES",
+  "feature_digest": "6bcb40a24e49c26d0a60513b6aeb8551d264e4717f306b81a37a5afb3b47cedc",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "base",
+   "kind": "span"
+  },
+  {
+   "name": "exp",
+   "kind": "span"
+  },
+  {
+   "name": "modulus",
+   "kind": "span"
+  },
+  {
+   "name": "out",
+   "kind": "out_span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "sources": {
+  "eip198": {
+   "kind": "standard",
+   "ref": "EIP-198 examples: 3^(p-1) and empty base raised to p-1, modulo p = 2^256 - 2^32 - 977, cross-checked by modPow."
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_blake2_modexp.mjs modPow: ECMAScript BigInt square-and-multiply, unsigned big-endian, padded to modulus width; checked against EIP-198."
+  },
+  "host": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::mod_exp and libraries/libfc/src/crypto/modular_arithmetic.cpp fc::modexp: empty exponent means zero; empty modulus or short out fails without copying; nonempty zero modulus yields zeros. Only modulus-width bytes are written. See spans for empty intersections and modPow for arithmetic."
+  },
+  "speculative": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::mod_exp, speculative blocks only: for e = exp length and n = max(base, modulus lengths), require e <= n and 5*ceil_log2(e) + 8*ceil_log2(n) <= 106. At e=4, n=2049 the cost is 106; result from modPow."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/runtimes/eos-vm.cpp REGISTER_CF_HOST_FUNCTION (not legacy): webassembly/preconditions.hpp core_precondition/is_aliasing forbids any nonempty intersection, even between inputs; libraries/eos-vm/include/eosio/vm/execution_interface.hpp validate_pointer checks span bounds."
+  }
+ },
+ "cases": [
+  {
+   "id": "eip198/fermat",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0000000000000000000000000000000000000000000000000000000000000001"
+    }
+   },
+   "source": "eip198"
+  },
+  {
+   "id": "eip198/empty-base",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "eip198"
+  },
+  {
+   "id": "arithmetic/padded-even-modulus",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "fe012345"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "010203"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0000fedc"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "ffff25ba"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0000da45"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "arithmetic/zero-to-zero",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "00"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "00"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0f"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "fe"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "01"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "arithmetic/modulus-one",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "ff"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "00"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "01"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "ff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "00"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "memory/empty-exp-inside-out",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "ptr": 257,
+     "len": 0
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "ptr": 256,
+     "data": {
+      "hex": "fffe"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0001"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "arithmetic/zero-modulus",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0000"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "ffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0000"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/empty-modulus",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-one-short",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-empty",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": ""
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/large-out-at-end",
+   "inputs": {
+    "base": {
+     "ptr": 0,
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "ptr": 65533,
+     "data": {
+      "hex": "ff0ca5"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "00f3a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "speculative/cost-106",
+   "inputs": {
+    "base": {
+     "data": {
+      "repeat": {
+       "byte": "01",
+       "count": 2049
+      }
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "01000001"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "fffe"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0001"
+    }
+   },
+   "source": "speculative"
+  },
+  {
+   "id": "speculative/cost-107",
+   "applies_to": "speculative",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "repeat": {
+       "byte": "01",
+       "count": 65
+      }
+     }
+    },
+    "modulus": {
+     "data": {
+      "repeat": {
+       "byte": "01",
+       "count": 257
+      }
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 257
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "subjective_block_production_exception: 5 * 7 + 8 * 9 = 107 exceeds 106"
+   },
+   "source": "speculative"
+  },
+  {
+   "id": "speculative/exp-too-long",
+   "applies_to": "speculative",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "0005"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "11"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 1
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "subjective_block_production_exception: exponent length exceeds both base and modulus lengths, even with a leading zero"
+   },
+   "source": "speculative"
+  },
+  {
+   "id": "memory/inputs-alias",
+   "inputs": {
+    "base": {
+     "ptr": 128,
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "ptr": 128,
+     "len": 1
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 2
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/out-overlaps-modulus",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "ptr": 128,
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "ptr": 129,
+     "len": 2
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/empty-exp-past-end",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "ptr": 65537,
+     "len": 0
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 2
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/out-oob",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "05"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "0101"
+     }
+    },
+    "out": {
+     "ptr": 65535,
+     "len": 2
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "base": {
+     "ptr": 0,
+     "len": 0
+    },
+    "exp": {
+     "ptr": 0,
+     "len": 0
+    },
+    "modulus": {
+     "ptr": 0,
+     "len": 0
+    },
+    "out": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}

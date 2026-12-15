@@ -1,0 +1,427 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "ripemd160",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": null
+ },
+ "activation": {
+  "kind": "genesis"
+ },
+ "args": [
+  {
+   "name": "data",
+   "kind": "span"
+  },
+  {
+   "name": "hash_val",
+   "kind": "out_span",
+   "fixed_bytes": 20
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "sources": {
+  "standard": {
+   "kind": "standard",
+   "ref": "Bosselaers, RIPEMD-160 test vectors (AB-9601), message \"a\""
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "Node.js 26.4.0 node:crypto createHash('ripemd160')"
+  },
+  "memory": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::ripemd160: legacy_span and 20-byte legacy_ptr; eos-vm include/eosio/vm/execution_interface.hpp validate_pointer: spans must fit in linear memory; digests from Node.js 26.4.0 node:crypto createHash('ripemd160')"
+  },
+  "null": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::ripemd160: Spring libraries/chain/include/eosio/chain/webassembly/common.hpp from_wasm rejects legacy_ptr offset 0"
+  },
+  "overlap": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::ripemd160: hash before write; Spring webassembly/runtimes/eos-vm.cpp REGISTER_LEGACY_CF_HOST_FUNCTION uses legacy_static_check_wl_args, not core_precondition; Node.js 26.4.0 node:crypto createHash('ripemd160')"
+  }
+ },
+ "cases": [
+  {
+   "id": "hash/abc",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "714df7081fa2678564fbb57167394f780ea5f403"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "hash/short-message",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "61"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "f42362d2da94c1162551cb84190b237ca5b98001"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "0bdc9d2d256b3ee9daae347be6f4dc835a467ffe"
+    }
+   },
+   "source": "standard"
+  },
+  {
+   "id": "memory/empty-at-end",
+   "inputs": {
+    "data": {
+     "ptr": 65536,
+     "data": {
+      "hex": ""
+     }
+    },
+    "hash_val": {
+     "ptr": 65516,
+     "data": {
+      "hex": "63ee7a5a3a1603ab9ed7f76881170ab74dda72ce"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "9c1185a5c5e9fc54612808977ee8f548b2258d31"
+    }
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/data-at-zero-unaligned-digest",
+   "inputs": {
+    "data": {
+     "ptr": 0,
+     "data": {
+      "hex": "0080ff"
+     }
+    },
+    "hash_val": {
+     "ptr": 3,
+     "data": {
+      "hex": "ecac74aac602ee7cdb1136d3e638ab3527bbb50f"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "13538b5539fd118324eec92c19c754cad8444af0"
+    }
+   },
+   "source": "memory"
+  },
+  {
+   "id": "padding/message-55",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "f275736f9c5b7a89583681606adac591ac00989a"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "0d8a8c9063a48576a7c97e9f95253a6e53ff6765"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "padding/message-56",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "18dccb4b937c338f4106861eabac8f936a477741"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "e72334b46c83cc70bef979e15453706c95b888be"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "padding/message-63",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "19bffbed6c0199c4640c073de001353fc7e6194d"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "e640041293fe663b9bf3f8c21ffecac03819e6b2"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "padding/message-64",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "620482c8b526db0c0772169d6e3cc165412ac1cd"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "9dfb7d374ad924f3f88de96291c33e9abed53e32"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "padding/message-65",
+   "inputs": {
+    "data": {
+     "data": {
+      "hex": "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "668db44ee7ee18e9950c7098e495f7d2754b69f4"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "99724bb11811e7166af38f671b6a082d8ab4960b"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "hash/checktime-block-plus-one",
+   "inputs": {
+    "data": {
+     "data": {
+      "repeat": {
+       "byte": "61",
+       "count": 10241
+      }
+     }
+    },
+    "hash_val": {
+     "ptr": 32768,
+     "data": {
+      "hex": "2cdaba72ad247dfd264971dd5a7acbfdce34e9b4"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "d325458d52db8202d9b68e22a585340231cb164b"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "memory/in-place",
+   "inputs": {
+    "data": {
+     "ptr": 256,
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    },
+    "hash_val": {
+     "ptr": 256,
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "b18a5bdfbbceb61b1f403aac0b784406d6e697f2"
+    }
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "memory/one-byte-overlap",
+   "inputs": {
+    "data": {
+     "ptr": 254,
+     "data": {
+      "hex": "0001d5"
+     }
+    },
+    "hash_val": {
+     "ptr": 256,
+     "data": {
+      "hex": "d5a72385d70475bbb05837a75fe3011897fdce77"
+     }
+    }
+   },
+   "expect": {
+    "return": null,
+    "outputs": {
+     "hash_val": "2a58dc7a28fb8a444fa7c858a01cfee768023188"
+    }
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "memory/null-digest",
+   "inputs": {
+    "data": {
+     "ptr": 256,
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "hash_val": {
+     "ptr": 0,
+     "data": {
+      "hex": "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "wasm_execution_error: references cannot be created for null pointers"
+   },
+   "source": "null"
+  },
+  {
+   "id": "memory/data-past-end",
+   "inputs": {
+    "data": {
+     "ptr": 65535,
+     "len": 2
+    },
+    "hash_val": {
+     "ptr": 256
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/empty-past-end",
+   "inputs": {
+    "data": {
+     "ptr": 65537,
+     "len": 0
+    },
+    "hash_val": {
+     "ptr": 256
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/digest-past-end",
+   "inputs": {
+    "data": {
+     "ptr": 256,
+     "data": {
+      "hex": "616263"
+     }
+    },
+    "hash_val": {
+     "ptr": 65517
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "data": {
+     "ptr": 16,
+     "len": 1
+    },
+    "hash_val": {
+     "ptr": 256
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  }
+ ]
+}
