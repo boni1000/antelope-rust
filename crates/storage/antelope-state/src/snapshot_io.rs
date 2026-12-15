@@ -245,7 +245,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// read-only through the exact Step 3 PR 5 rule
     /// ([`ChainState::check_identity_and_slot_map_without_stamping`]):
     /// - A brand-new empty database is stamped atomically with `expected_identity` and
-    ///   `registry.slot_map()` ONLY AFTER the snapshot import succeeds.
+    ///   `registry.slot_map()` immediately after the snapshot import finalizes its checkpoint
+    ///   (safe because a crash between checkpoint finalization and stamping leaves a non-empty
+    ///   unstamped database that fails closed on reopen).
     /// - An existing database already stamped for the exact matching profile and slot map is
     ///   accepted without re-stamping.
     /// - An existing pre-PR-5 built-in Spring database (`identity:v1` matched Spring,
@@ -1507,6 +1509,22 @@ impl<B: FinalizedBackend> ChainState<B> {
             legacy_v6::require_sections(&seen_sections)?;
         }
 
+        // Every module snapshot section registered by the active profile MUST be present in the
+        // imported snapshot; otherwise fail closed before committing the checkpoint or clearing
+        // `snap_loading:v1` (preventing e.g. a plain Spring snapshot from silently initializing
+        // empty module tables under a non-Spring profile).
+        let missing_module_sections: Vec<&str> = registry
+            .module_section_names()
+            .filter(|&name| !seen_sections.contains(name))
+            .collect();
+        if !missing_module_sections.is_empty() {
+            return Err(StateError::Snapshot(format!(
+                "snapshot is missing required module section(s) for active profile '{}': {}",
+                registry.profile_id(),
+                missing_module_sections.join(", ")
+            )));
+        }
+
         // Flush final bulk chunk and restore original MDBX sync flags & geometry before the
         // final durable checkpoint commit (`PRR-058`).
         bulk.finish()?;
@@ -1768,8 +1786,18 @@ impl<B: FinalizedBackend> ChainState<B> {
         let source = StateModuleRowSource { state: self };
         let reader = ModuleTableReader::new(registry, section, &source);
         let mut out = ModuleSectionOutput::default();
-        (section.decl.write)(&reader, &mut out)
-            .map_err(|e| module_section_error(registry, section.decl.name, "writer", &e))?;
+        let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (section.decl.write)(&reader, &mut out)
+        }))
+        .map_err(|payload| {
+            StateError::Snapshot(format!(
+                "module snapshot section '{}' (profile '{}') writer panicked: {}",
+                section.decl.name,
+                registry.profile_id(),
+                format_panic_payload(payload.as_ref())
+            ))
+        })?;
+        write_res.map_err(|e| module_section_error(registry, section.decl.name, "writer", &e))?;
         let (rows, payload) = out.into_parts();
         Ok((section.decl.name, rows, payload))
     }
@@ -2123,7 +2151,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             if !k.starts_with(META_UNKNOWN_PREFIX) {
                 return Ok(());
             }
-            let (rows, name, payload) = decode_unknown_meta(v)?;
+            let (rows, name, payload) = decode_and_check_unknown_meta(registry, v)?;
             let mut sec = sink.begin_section(name)?;
             sec.write_bytes(payload)?;
             sec.finish(rows)?;
@@ -2220,7 +2248,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             if !k.starts_with(META_UNKNOWN_PREFIX) {
                 return Ok(());
             }
-            let (rows, name, payload) = decode_unknown_meta(v)?;
+            let (rows, name, payload) = decode_and_check_unknown_meta(&registry, v)?;
             sink.write_section_header(name, rows, payload.len() as u64)?;
             sink.write_payload(payload)
         })?;
@@ -2529,6 +2557,16 @@ impl<B: FinalizedBackend> ModuleRowSource for StateModuleRowSource<'_, B> {
     }
 }
 
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
 fn module_section_error(
     registry: &SnapshotSectionRegistry,
     section: &str,
@@ -2541,11 +2579,34 @@ fn module_section_error(
     ))
 }
 
+/// Decodes a preserved `unk:` entry and refuses to export it if the section name now routes to
+/// a core section, an active module section, or a foreign compiled-in module section (preventing
+/// duplicate or cross-profile section emission after an upgrade).
+fn decode_and_check_unknown_meta<'a>(
+    registry: &SnapshotSectionRegistry,
+    v: &'a [u8],
+) -> Result<(u64, &'a str, &'a [u8]), StateError> {
+    let (rows, name, payload) = decode_unknown_meta(v)?;
+    match registry.route(name) {
+        SectionRoute::Unknown => Ok((rows, name, payload)),
+        SectionRoute::Core(_) => Err(StateError::Snapshot(format!(
+            "refusing export: preserved unknown section '{name}' collides with a core snapshot section"
+        ))),
+        SectionRoute::Module(_) => Err(StateError::Snapshot(format!(
+            "refusing export: preserved unknown section '{name}' is registered as a module section of active profile '{}'",
+            registry.profile_id()
+        ))),
+        SectionRoute::Foreign(owner) => Err(StateError::Snapshot(format!(
+            "refusing export: preserved unknown section '{name}' belongs to compiled-in profile module '{owner}'"
+        ))),
+    }
+}
+
 /// Reads one registered module section with core-enforced bounds: the payload is capped by
 /// [`MAX_MODULE_SECTION_PAYLOAD_BYTES`] (the existing singleton / unknown-section cap), the
 /// declared row count by payload capacity, and buffered rows by the import's sort memory
-/// budget. Rows reach storage only after the reader fully succeeded; any failure leaves the
-/// durable `snap_loading:v1` sentinel in place, so no partial import is ever usable.
+/// budget. Rows reach storage only after the reader fully succeeded; any failure or panic
+/// leaves the durable `snap_loading:v1` sentinel in place, so no partial import is ever usable.
 fn load_module_section(
     registry: &SnapshotSectionRegistry,
     idx: usize,
@@ -2565,8 +2626,17 @@ fn load_module_section(
     }
     let mut input = ModuleSectionInput::new(sec_rows, &payload);
     let mut writer = ModuleTableWriter::new(registry, section, sort_mem);
-    (section.decl.read)(&mut input, &mut writer)
-        .map_err(|e| module_section_error(registry, name, "reader", &e))?;
+    let read_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (section.decl.read)(&mut input, &mut writer)
+    }))
+    .map_err(|payload| {
+        StateError::Snapshot(format!(
+            "module snapshot section '{name}' (profile '{}') reader panicked: {}",
+            registry.profile_id(),
+            format_panic_payload(payload.as_ref())
+        ))
+    })?;
+    read_res.map_err(|e| module_section_error(registry, name, "reader", &e))?;
     if !input.is_empty() {
         return Err(StateError::Snapshot(format!(
             "{name}: module reader left {} unparsed trailing bytes",

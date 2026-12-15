@@ -1615,3 +1615,313 @@ fn snapshot_import_identity_and_slot_map_stamping_discipline() {
     // Confirm `META_SNAPSHOT_LOADING_KEY` is still listed in `CORE_SNAPSHOT_META_KEYS`.
     assert!(CORE_SNAPSHOT_META_KEYS.contains(&META_SNAPSHOT_LOADING_KEY));
 }
+
+#[test]
+fn plain_spring_snapshot_missing_active_module_section_refused_under_test_v0() {
+    let (_reg, resolved, tv0_id, tv0_snap_reg, _tv0_bytes) = make_test_v0_populated_snapshot();
+
+    // Build a plain Spring v8 snapshot (carrying ZERO `test_v0` module sections).
+    let mut spring_src = ChainState::new_in_memory(ReversibleLimits::default());
+    populate_minimal_core_singletons(&mut spring_src);
+    let mut plain_spring_bytes = Vec::new();
+    spring_src
+        .export_to_v8_snapshot_writer(&mut plain_spring_bytes)
+        .expect("export plain spring snapshot");
+
+    // 1. In-memory import under `test_v0` MUST fail closed (never silently initialize empty
+    //    module tables or stamp DB).
+    let mut mem_state = ChainState::new_in_memory(ReversibleLimits::default());
+    let mem_err = mem_state
+        .load_snapshot_for_profile(
+            SnapshotInput::Bytes(&plain_spring_bytes),
+            SnapshotLoadOptions::default(),
+            &tv0_id,
+            Arc::clone(&tv0_snap_reg),
+        )
+        .expect_err("plain Spring snapshot missing test_v0 section must be refused under test_v0");
+    let mem_msg = mem_err.to_string();
+    assert!(
+        mem_msg.contains("missing required module section")
+            && mem_msg.contains(TEST_V0_PROFILE_ID)
+            && mem_msg.contains(TEST_V0_SNAPSHOT_SECTION_NAME),
+        "unexpected missing-section error: {mem_msg}"
+    );
+    assert!(mem_state.has_incomplete_snapshot_load().unwrap());
+    assert!(mem_state.get_finalized_checkpoint().is_err());
+    assert!(mem_state.persisted_identity().unwrap().is_none());
+    assert!(mem_state.persisted_slot_map().unwrap().is_none());
+
+    // 2. Persistent MDBX + `SnapshotImportMarker`: leaves `snap_loading:v1` persisted, zero
+    //    checkpoint, and DB unstamped so resume is refused.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mdbx_dir = tmp.path().join("missing_mod_sec_mdbx");
+    let mdbx_opts = resolved
+        .apply_to_mdbx_options(MdbxOptions::default())
+        .unwrap();
+    let _marker = SnapshotImportMarker::begin(&mdbx_dir).expect("begin marker");
+    let mut mdbx_state = ChainState::open_mdbx_with_options(
+        &mdbx_dir,
+        DurabilityMode::Durable,
+        mdbx_opts,
+        ReversibleLimits::default(),
+    )
+    .expect("open mdbx");
+    let mdbx_err = mdbx_state
+        .load_snapshot_for_profile(
+            SnapshotInput::Bytes(&plain_spring_bytes),
+            SnapshotLoadOptions::default(),
+            &tv0_id,
+            Arc::clone(&tv0_snap_reg),
+        )
+        .expect_err("MDBX import of plain Spring snapshot under test_v0 must fail closed");
+    assert!(mdbx_err.to_string().contains(TEST_V0_SNAPSHOT_SECTION_NAME));
+    assert!(mdbx_state.has_incomplete_snapshot_load().unwrap());
+    assert!(
+        mdbx_state
+            .get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)
+            .unwrap()
+            .is_none()
+    );
+    assert!(mdbx_state.persisted_identity().unwrap().is_none());
+    assert!(mdbx_state.persisted_slot_map().unwrap().is_none());
+    ensure_no_interrupted_snapshot_import(&mdbx_dir, false).expect_err("marker must refuse resume");
+    ensure_no_incomplete_snapshot_load(&mdbx_state, &mdbx_dir, false)
+        .expect_err("sentinel must refuse resume");
+}
+
+#[test]
+fn panicking_module_reader_and_writer_caught_as_snapshot_errors() {
+    fn panicking_read(
+        _input: &mut ModuleSnapshotSectionInput<'_>,
+        writer: &mut ModuleSnapshotTableWriter<'_>,
+    ) -> Result<(), ModuleSnapshotError> {
+        // Buffer a row before panicking to verify zero partial module rows leak on unwind.
+        writer.put("panic_tbl", b"partial", b"must-not-commit")?;
+        panic!("boom-in-module-reader");
+    }
+
+    fn panicking_write(
+        _reader: &ModuleSnapshotTableReader<'_>,
+        _out: &mut ModuleSectionOutput,
+    ) -> Result<(), ModuleSnapshotError> {
+        panic!("boom-in-module-writer");
+    }
+
+    static PANIC_TABLES: &[ModuleTableDeclaration] = &[ModuleTableDeclaration::new("panic_tbl")];
+    static PANIC_SECTIONS: &[ModuleSnapshotSection] = &[ModuleSnapshotSection {
+        name: "panic_prof::panic_object",
+        tables: &["panic_tbl"],
+        read: panicking_read,
+        write: panicking_write,
+    }];
+    let slot_map = SlotMap::from_declarations(PANIC_TABLES).unwrap();
+    let schema = ProfileSnapshotSchema {
+        sections: PANIC_SECTIONS,
+        meta_keys: &[],
+    };
+    let snap_reg = Arc::new(
+        SnapshotSectionRegistry::for_profile(
+            "panic_prof",
+            &slot_map,
+            &schema,
+            &[("panic_prof", schema)],
+        )
+        .unwrap(),
+    );
+    let identity = PersistedIdentity {
+        profile_id: "panic_prof".to_owned(),
+        module_name: "panic-mod".to_owned(),
+        module_version: "0.1.0".to_owned(),
+        interface_version: PROFILE_INTERFACE_VERSION,
+        storage_schema_version: 1,
+        chain_id: test_chain_id(),
+    };
+
+    // Build a snapshot carrying `panic_prof::panic_object`.
+    let mut spring_src = ChainState::new_in_memory(ReversibleLimits::default());
+    populate_minimal_core_singletons(&mut spring_src);
+    let mut base_bytes = Vec::new();
+    spring_src
+        .export_to_v8_snapshot_writer(&mut base_bytes)
+        .unwrap();
+    let panic_snap = append_raw_section(&base_bytes, "panic_prof::panic_object", 1, &[0x01]);
+
+    // 1. Panicking reader is caught and converted to `StateError::Snapshot`, leaving sentinel set,
+    //    zero committed checkpoint, zero partial module rows, and unstamped DB.
+    let mut rx_state = ChainState::new_in_memory(ReversibleLimits::default());
+    let read_err = rx_state
+        .load_snapshot_for_profile(
+            SnapshotInput::Bytes(&panic_snap),
+            SnapshotLoadOptions::default(),
+            &identity,
+            Arc::clone(&snap_reg),
+        )
+        .expect_err("panicking module reader must convert to StateError::Snapshot");
+    let read_msg = read_err.to_string();
+    assert!(
+        read_msg.contains("reader panicked") && read_msg.contains("boom-in-module-reader"),
+        "unexpected panicking reader error: {read_msg}"
+    );
+    assert!(rx_state.has_incomplete_snapshot_load().unwrap());
+    assert!(
+        rx_state
+            .get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)
+            .unwrap()
+            .is_none()
+    );
+    assert!(rx_state.persisted_identity().unwrap().is_none());
+    assert!(rx_state.persisted_slot_map().unwrap().is_none());
+    assert!(
+        rx_state
+            .get_module_table_row("panic_tbl", b"partial")
+            .unwrap()
+            .is_none(),
+        "buffered row from panicking reader must never be persisted"
+    );
+
+    // 2. Panicking writer is caught and converted to `StateError::Snapshot` on both streaming
+    //    and seekable exports (never crashes the node).
+    let mut tx_state = ChainState::new_in_memory(ReversibleLimits::default());
+    tx_state
+        .verify_or_stamp_identity_and_activate_slot_map(&identity, &slot_map)
+        .unwrap();
+    tx_state
+        .activate_snapshot_registry(Arc::clone(&snap_reg))
+        .unwrap();
+    populate_minimal_core_singletons(&mut tx_state);
+
+    let mut out = Vec::new();
+    let stream_err = tx_state
+        .export_to_v8_snapshot_writer(&mut out)
+        .expect_err("panicking module writer must fail cleanly on streaming export");
+    assert!(
+        stream_err.to_string().contains("writer panicked")
+            && stream_err.to_string().contains("boom-in-module-writer"),
+        "unexpected streaming writer panic error: {stream_err}"
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file_err = tx_state
+        .export_to_v8_snapshot_file(tmp.path().join("panic_export.bin"))
+        .expect_err("panicking module writer must fail cleanly on seekable export");
+    assert!(
+        file_err.to_string().contains("writer panicked")
+            && file_err.to_string().contains("boom-in-module-writer"),
+        "unexpected seekable writer panic error: {file_err}"
+    );
+}
+
+#[test]
+fn preserved_unknown_section_colliding_with_registered_section_refused_on_export() {
+    let encode_unk = |rows: u64, name: &str, payload: &[u8]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(12 + name.len() + payload.len());
+        buf.extend_from_slice(&rows.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(payload);
+        buf
+    };
+
+    let dual_reg = ProfileRegistry::new(&[&TEST_V0_MODULE]).expect("register test_v0");
+    let spring_snap_reg = dual_reg
+        .snapshot_registry(dual_reg.builtin_spring())
+        .unwrap();
+    let mut tv0_spec = ChainSpec::from_toml_file(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs/vaulta.toml"),
+    )
+    .unwrap();
+    tv0_spec.extensions.profile = ProtocolProfile::parse(TEST_V0_PROFILE_ID).unwrap();
+    let tv0_resolved = dual_reg.resolve_spec(&tv0_spec).unwrap();
+    let tv0_id = tv0_resolved.persisted_identity(test_chain_id());
+    let tv0_snap_reg = dual_reg.snapshot_registry(tv0_resolved).unwrap();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Case A: preserved `unk:` colliding with a core section.
+    let mut st_core = ChainState::new_in_memory(ReversibleLimits::default());
+    st_core
+        .activate_snapshot_registry(Arc::clone(&spring_snap_reg))
+        .unwrap();
+    populate_minimal_core_singletons(&mut st_core);
+    st_core
+        .put_slot(
+            StorageSlot::SnapshotMeta,
+            b"unk:\x00\x00\x00\x00".to_vec(),
+            encode_unk(0, "eosio::chain::account_object", &[]),
+        )
+        .unwrap();
+    let mut buf = Vec::new();
+    let err_stream = st_core
+        .export_to_v8_snapshot_writer(&mut buf)
+        .expect_err("streaming export must refuse unk: colliding with core section");
+    assert!(err_stream.to_string().contains("collides with a core"));
+    let err_seek = st_core
+        .export_to_v8_snapshot_file(tmp.path().join("unk_core.bin"))
+        .expect_err("seekable export must refuse unk: colliding with core section");
+    assert!(err_seek.to_string().contains("collides with a core"));
+
+    // Case B: preserved `unk:` colliding with an active module section (`test_v0`).
+    let mut st_mod = ChainState::new_in_memory(ReversibleLimits::default());
+    st_mod
+        .verify_or_stamp_identity_and_activate_slot_map(&tv0_id, tv0_snap_reg.slot_map())
+        .unwrap();
+    st_mod
+        .activate_snapshot_registry(Arc::clone(&tv0_snap_reg))
+        .unwrap();
+    populate_minimal_core_singletons(&mut st_mod);
+    st_mod
+        .put_slot(
+            StorageSlot::SnapshotMeta,
+            b"unk:\x00\x00\x00\x00".to_vec(),
+            encode_unk(0, TEST_V0_SNAPSHOT_SECTION_NAME, &[]),
+        )
+        .unwrap();
+    buf.clear();
+    let err_mod_stream = st_mod
+        .export_to_v8_snapshot_writer(&mut buf)
+        .expect_err("streaming export must refuse unk: colliding with active module section");
+    assert!(
+        err_mod_stream
+            .to_string()
+            .contains("registered as a module section")
+    );
+    let err_mod_seek = st_mod
+        .export_to_v8_snapshot_file(tmp.path().join("unk_mod.bin"))
+        .expect_err("seekable export must refuse unk: colliding with active module section");
+    assert!(
+        err_mod_seek
+            .to_string()
+            .contains("registered as a module section")
+    );
+
+    // Case C: preserved `unk:` colliding with a foreign compiled-in module section under Spring.
+    let mut st_foreign = ChainState::new_in_memory(ReversibleLimits::default());
+    st_foreign
+        .activate_snapshot_registry(Arc::clone(&spring_snap_reg))
+        .unwrap();
+    populate_minimal_core_singletons(&mut st_foreign);
+    st_foreign
+        .put_slot(
+            StorageSlot::SnapshotMeta,
+            b"unk:\x00\x00\x00\x00".to_vec(),
+            encode_unk(0, TEST_V0_SNAPSHOT_SECTION_NAME, &[]),
+        )
+        .unwrap();
+    buf.clear();
+    let err_for_stream = st_foreign
+        .export_to_v8_snapshot_writer(&mut buf)
+        .expect_err("streaming export must refuse unk: belonging to foreign compiled-in module");
+    assert!(
+        err_for_stream
+            .to_string()
+            .contains("belongs to compiled-in profile module")
+    );
+    let err_for_seek = st_foreign
+        .export_to_v8_snapshot_file(tmp.path().join("unk_foreign.bin"))
+        .expect_err("seekable export must refuse unk: belonging to foreign compiled-in module");
+    assert!(
+        err_for_seek
+            .to_string()
+            .contains("belongs to compiled-in profile module")
+    );
+}
