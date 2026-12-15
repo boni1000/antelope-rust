@@ -742,7 +742,7 @@ fn gate_wax_mainnet_testnet_legacy_v6_and_deferred() {
         verify_block_body_integrity(&blk).unwrap();
         let mut features = FeatureSet::from_spec(spec);
         for &digest in state.activated_protocol_features() {
-            features.activate_digest(digest);
+            features.activate_digest(digest).unwrap();
         }
         let next = state
             .apply_block(

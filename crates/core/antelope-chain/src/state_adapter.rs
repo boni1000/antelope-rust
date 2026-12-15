@@ -2326,7 +2326,7 @@ mod tests {
             refund + 50
         );
 
-        features.activate_digest_at(replace, 2);
+        features.activate_digest_at(replace, 2).unwrap();
         let mut ps = state.get_protocol_state().unwrap().unwrap();
         let disable = ProtocolFeature::DisableDeferredTrxsStage2.default_digest();
         ps.preactivated_protocol_features.push(disable.0);

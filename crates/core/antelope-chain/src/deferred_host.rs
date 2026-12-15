@@ -286,7 +286,7 @@ mod tests {
     fn features(active: &[ProtocolFeature]) -> FeatureSet {
         let mut set = FeatureSet::empty();
         for feature in active {
-            set.activate_digest_at(feature.default_digest(), 1);
+            set.activate_digest_at(feature.default_digest(), 1).unwrap();
         }
         set
     }

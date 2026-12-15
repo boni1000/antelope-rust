@@ -597,8 +597,8 @@ fn protocol_features_pq_gating_preserves_exact_23_spring_features() {
     assert_eq!(non_pq.activated_count(), 23);
     assert!(!non_pq.is_activated(ProtocolFeature::PqSignatures));
     assert!(!non_pq.is_activated(ProtocolFeature::PqSavannaFinality));
-    assert!(!non_pq.is_pq_signatures_enabled());
-    assert!(!non_pq.is_pq_savanna_finality_enabled());
+    assert!(!non_pq.rule_flags().is_pq_signatures_enabled());
+    assert!(!non_pq.rule_flags().is_pq_savanna_finality_enabled());
 
     // Non-PQ mainnets (Vaulta, Telos, Alcor) MUST treat PQ feature digests as Unrecognized!
     assert_eq!(

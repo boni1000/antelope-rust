@@ -154,8 +154,8 @@ impl Engine {
                         onblock_trace_extras: out.onblock_trace_extras,
                         transaction_traces: out.transaction_traces,
                         ship_trace_extras: out.ship_trace_extras,
-                        no_dup_deferred_id_active: controller
-                            .features()
+                        no_dup_deferred_id_active: out
+                            .rule_flags
                             .no_duplicate_deferred_id_enabled(),
                         rule_flags: out.rule_flags,
                         tx_access_records: out.tx_access_records,

@@ -12328,7 +12328,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::IngestPqVote { vote, reply } => {
                 // Non-Goal #2 guardrail: unconditionally drop variant 14 PQ votes on classical chains.
-                if !ctx.ctrl.features().is_pq_savanna_finality_enabled() {
+                if !ctx.ctrl.rule_flags().is_pq_savanna_finality_enabled() {
                     let _ = reply.send(Ok(ForkVoteOutcome::UnknownFinalizer));
                 } else {
                     let pq_vote: antelope_finality::PqVoteMessage = vote.into();
@@ -14432,7 +14432,7 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
                     .timing
                     .slot_to_timestamp_us(header_timestamp)
                     .unwrap_or_default(),
-                no_dup_deferred_id_active: ctx.ctrl.features().no_duplicate_deferred_id_enabled(),
+                no_dup_deferred_id_active: ctx.ctrl.rule_flags().no_duplicate_deferred_id_enabled(),
                 onblock_trace: payload.onblock_trace,
                 onblock_trace_extras: payload.onblock_trace_extras,
                 transaction_traces: payload.transaction_traces,

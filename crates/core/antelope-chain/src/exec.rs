@@ -1743,9 +1743,14 @@ impl LegacyBlockExecutor {
                 activations.extend(pfa.protocol_features);
             }
         }
-        let updated_features = features_for_block(features, &activations, block_num);
         apply_protocol_feature_activations_checked(blk, features, &activations, block_num)?;
-        let rule_flags = RuleFlags::compute_for_block(features, &activations);
+        let updated_features = features_for_block(features, &activations, block_num)?;
+        let rule_flags = RuleFlags::compute_for_block(features, &activations).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num,
+                reason: e.to_string(),
+            }
+        })?;
         let system_accounts = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
             ChainError::ValidationFailed {
                 block_num,
@@ -1817,15 +1822,19 @@ fn features_for_block(
     parent: &FeatureSet,
     activations: &[Checksum256],
     block_num: u32,
-) -> Option<FeatureSet> {
+) -> Result<Option<FeatureSet>, ChainError> {
     if activations.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut next = parent.clone();
     for &digest in activations {
-        next.activate_digest_at(digest, block_num);
+        next.activate_digest_at(digest, block_num)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: e.to_string(),
+            })?;
     }
-    Some(next)
+    Ok(Some(next))
 }
 
 struct ValidatedBlockBody {
@@ -2690,14 +2699,22 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             let mut fs = FeatureSet::from_registry(feature_registry);
             if let Some(ps) = &ps_opt {
                 for f in &ps.activated_protocol_features {
-                    fs.activate_digest_at(
+                    fs.load_persisted_activation(
                         Checksum256::from_bytes(f.feature_digest),
                         f.activation_block_num,
-                    );
+                    )
+                    .map_err(|reason| ChainError::ValidationFailed {
+                        block_num: header_state.block_num(),
+                        reason,
+                    })?;
                 }
             }
             for &digest in header_state.activated_protocol_features() {
-                fs.activate_digest_at(digest, header_state.block_num());
+                fs.load_persisted_activation(digest, header_state.block_num())
+                    .map_err(|reason| ChainError::ValidationFailed {
+                        block_num: header_state.block_num(),
+                        reason,
+                    })?;
             }
             fs
         } else {
@@ -2960,7 +2977,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &mut self,
         active_policy: PqFinalizerPolicy,
     ) -> Result<(), ChainError> {
-        if !self.features.is_pq_savanna_finality_enabled() {
+        if !self.rule_flags().is_pq_savanna_finality_enabled() {
             return Err(ChainError::ValidationFailed {
                 block_num: self.header_state.block_num(),
                 reason: "install_pq_finality_policy requires PQ_SAVANNA_FINALITY activation"
@@ -3791,7 +3808,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // Speculative/read-only/dry-run transactions execute against the fork head's pending
         // block (no header activations of its own), so every predicate below reads the same
         // head-derived flags that the execution env carries.
-        let rule_flags = RuleFlags::compute_for_block(&self.features, &[]);
+        let rule_flags = self.features.rule_flags();
         let billed_accounts = if read_only || dry_run {
             Vec::new()
         } else {
@@ -4406,7 +4423,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 None
             }
         });
-        let applied = if self.features.is_pq_savanna_finality_enabled()
+        let applied = if self.rule_flags().is_pq_savanna_finality_enabled()
             && let Some(ref pq_state) = self.pq_finality
         {
             self.header_state
@@ -4518,7 +4535,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         }
 
         let mut updated_features =
-            features_for_block(&self.features, &new_feature_activations, block_num);
+            features_for_block(&self.features, &new_feature_activations, block_num)?;
         let next_features_ref = updated_features.as_ref().unwrap_or(&self.features);
 
         let active_producers = &applied
@@ -4548,7 +4565,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &new_feature_activations,
             block_num,
         )?;
-        let rule_flags = RuleFlags::compute_for_block(&self.features, &new_feature_activations);
+        let rule_flags = RuleFlags::compute_for_block(&self.features, &new_feature_activations)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: e.to_string(),
+            })?;
 
         let exec_env = BlockExecEnv::new(
             &self.spec,
@@ -4904,25 +4925,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             .map_err(|e| e.to_string())
     }
 
-    /// Returns `true` iff `digest` is already activated in the canonical head's header state,
-    /// [`FeatureSet`], or persisted `protocol_state_object`.
+    /// Returns `true` iff `digest` is activated in this controller's canonical head [`RuleFlags`]
+    /// according to its startup [`ProtocolFeatureRegistry`] (single digest lookup, zero state scan).
     #[must_use]
     pub fn is_feature_digest_activated(&self, digest: &Checksum256) -> bool {
-        if self
-            .header_state
-            .activated_protocol_features()
-            .contains(digest)
-            || self.features.is_digest_activated(digest)
-        {
-            return true;
-        }
-        if let Ok(Some(ps)) = self.state.get_protocol_state() {
-            return ps
-                .activated_protocol_features
-                .iter()
-                .any(|f| f.feature_digest == *digest.as_bytes());
-        }
-        false
+        self.features
+            .rule_flags()
+            .is_digest_active(digest, self.features.registry())
     }
 
     /// Validates protocol feature digests scheduled via `/v1/producer/schedule_protocol_feature_activations`
@@ -5127,7 +5136,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 });
             }
             (None, Some(pqc)) => {
-                if !self.features.is_pq_savanna_finality_enabled() {
+                if !self.rule_flags().is_pq_savanna_finality_enabled() {
                     return Err(ChainError::ValidationFailed {
                         block_num,
                         reason: "PqQc attachment requires PQ_SAVANNA_FINALITY activation".into(),
@@ -5224,7 +5233,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         } else {
             let mut f = self.features.clone();
             for &digest in &new_feature_activations {
-                f.activate_digest_at(digest, block_num);
+                f.activate_digest_at(digest, block_num).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: e.to_string(),
+                    }
+                })?;
             }
             Some(f)
         };
@@ -5260,7 +5274,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &new_feature_activations,
             block_num,
         )?;
-        let rule_flags = RuleFlags::compute_for_block(&self.features, &new_feature_activations);
+        let rule_flags = RuleFlags::compute_for_block(&self.features, &new_feature_activations)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: e.to_string(),
+            })?;
 
         let tx_deadline_us = req
             .max_transaction_time_us
@@ -6373,7 +6391,7 @@ impl<'a> BlockExecEnv<'a> {
             .iter()
             .map(String::as_str)
             .collect();
-        for name in activated_extension_names(self.features) {
+        for name in activated_extension_names(self.rule_flags) {
             if !refs.contains(&name) {
                 refs.push(name);
             }
@@ -6386,7 +6404,7 @@ impl<'a> BlockExecEnv<'a> {
         state: &ChainState<B>,
     ) -> Result<(), ChainError> {
         if self.cached_whitelisted_intrinsics.borrow().is_none() {
-            let loaded = load_whitelisted_intrinsics_for_spec(state, self.spec, self.features)?;
+            let loaded = load_whitelisted_intrinsics_for_spec(state, self.spec, self.rule_flags)?;
             *self.cached_whitelisted_intrinsics.borrow_mut() = Some(loaded);
         }
         Ok(())
@@ -6745,11 +6763,11 @@ fn load_whitelisted_intrinsics<B: FinalizedBackend>(
 
 // Apply and setcode must recognize the same protocol-activated extensions even
 // when a restored protocol state carries an older whitelist.
-fn activated_extension_names(features: &FeatureSet) -> impl Iterator<Item = &'static str> {
-    let mldsa = features
+fn activated_extension_names(rule_flags: RuleFlags) -> impl Iterator<Item = &'static str> {
+    let mldsa = rule_flags
         .is_alcor_mldsa_verify_activated()
         .then_some("mldsa_verify");
-    let crypto_v2 = features
+    let crypto_v2 = rule_flags
         .is_modern_crypto_v2_activated()
         .then_some(&MODERN_CRYPTO_V2_HOST_SIGNATURES);
     mldsa
@@ -6760,7 +6778,7 @@ fn activated_extension_names(features: &FeatureSet) -> impl Iterator<Item = &'st
 fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
     state: &ChainState<B>,
     spec: &ChainSpec,
-    features: &FeatureSet,
+    rule_flags: RuleFlags,
 ) -> Result<Vec<String>, ChainError> {
     let mut wl = load_whitelisted_intrinsics(state)?;
     for custom in &spec.extensions.custom_intrinsics {
@@ -6768,7 +6786,7 @@ fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
             wl.push(custom.clone());
         }
     }
-    for name in activated_extension_names(features) {
+    for name in activated_extension_names(rule_flags) {
         if !wl.iter().any(|existing| existing == name) {
             wl.push(name.to_owned());
         }
