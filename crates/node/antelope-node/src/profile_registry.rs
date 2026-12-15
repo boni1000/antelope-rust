@@ -1,0 +1,924 @@
+//! Immutable startup profile registry and profile module descriptor/validation interfaces.
+//!
+//! # Invariants
+//! - Built **once** at node startup (`ProfileRegistry::new(modules)`) before any directory is
+//!   created, any store is opened or stamped, or any network listener is bound. Immutable
+//!   thereafter — no global registry, no runtime registration, no dynamic loading.
+//! - Profile selection comes **solely** from the chain specification (`[extensions].profile`),
+//!   defaulting to core's reserved built-in `"spring"` profile when omitted.
+//! - Profile identifiers are validated using exact byte comparison against `^[a-z][a-z0-9_]*$`
+//!   (`1..=64` bytes, no trimming, no case folding) on both module registration and chain specs.
+//! - Resolving a spec produces a compact [`ResolvedProfile`] handle (`Copy`, `u16` index +
+//!   `is_spring` bool + constant descriptor) passed once into runtime components, avoiding string
+//!   lookups on any per-block or per-transaction hot path.
+//! - [`PersistedIdentity`] is constructed solely from [`ResolvedProfile::persisted_identity`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use antelope_primitives::{
+    ChainSpec, Checksum256, MAX_PERSISTED_IDENTITY_STRING_LEN, PROFILE_INTERFACE_VERSION,
+    PersistedIdentity, ProfileIdError, SPRING_MODULE_NAME, SPRING_MODULE_VERSION,
+    SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION, SpecError, validate_profile_id,
+};
+use thiserror::Error;
+
+use crate::config::{ConfigBackend, ConfigEngine, ResolvedRunOptions};
+
+/// Canonical registration descriptor for core's built-in `"spring"` profile.
+///
+/// Uses the exact Step 3 PR 1a constants (`"spring"`, `"spring"`, `"1"`,
+/// `PROFILE_INTERFACE_VERSION = 1`, `SPRING_STORAGE_SCHEMA_VERSION = 1`) so Spring
+/// [`PersistedIdentity`] encodings stay byte-identical across releases.
+pub const SPRING_MODULE_DESCRIPTOR: ProfileModuleDescriptor = ProfileModuleDescriptor {
+    profile_id: SPRING_PROFILE_ID,
+    module_name: SPRING_MODULE_NAME,
+    module_version: SPRING_MODULE_VERSION,
+    interface_version: PROFILE_INTERFACE_VERSION,
+    storage_schema_version: SPRING_STORAGE_SCHEMA_VERSION,
+};
+
+/// Constant metadata supplied by a compiled-in [`ProfileModule`] at startup registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProfileModuleDescriptor {
+    /// Strict profile identifier (`^[a-z][a-z0-9_]*$`, `1..=64` bytes).
+    pub profile_id: &'static str,
+    /// Stable module name stamped into [`PersistedIdentity::module_name`].
+    pub module_name: &'static str,
+    /// Stable schema/consensus module version stamped into [`PersistedIdentity::module_version`].
+    pub module_version: &'static str,
+    /// Profile module interface version (must equal [`PROFILE_INTERFACE_VERSION`]).
+    pub interface_version: u32,
+    /// Storage schema version (must be `>= 1`).
+    pub storage_schema_version: u32,
+}
+
+impl fmt::Display for ProfileModuleDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({} v{})",
+            self.profile_id, self.module_name, self.module_version
+        )
+    }
+}
+
+/// Errors returned by a [`ProfileModule`]'s read-only spec or node-config validation hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProfileValidationError {
+    /// Chain spec `[extensions]` contained key(s) not claimed by the resolved profile module.
+    #[error(
+        "unclaimed [extensions] key(s) for profile '{profile_id}': {}",
+        keys.join(", ")
+    )]
+    UnclaimedExtensionKeys {
+        /// Profile identifier whose validation hook rejected the keys.
+        profile_id: &'static str,
+        /// Sorted unclaimed `[extensions]` key names.
+        keys: Vec<String>,
+    },
+    /// Chain spec violated a profile-specific invariant.
+    #[error("invalid chain spec for profile '{profile_id}': {reason}")]
+    InvalidSpec {
+        /// Profile identifier whose validation hook rejected the spec.
+        profile_id: &'static str,
+        /// Human-readable validation failure reason.
+        reason: String,
+    },
+    /// Node configuration violated a profile-specific invariant.
+    #[error("invalid node configuration for profile '{profile_id}': {reason}")]
+    InvalidNodeConfig {
+        /// Profile identifier whose validation hook rejected the node configuration.
+        profile_id: &'static str,
+        /// Human-readable validation failure reason.
+        reason: String,
+    },
+}
+
+/// Helper for [`ProfileModule::validate_spec`] implementations: refuses any key in
+/// `spec.extensions.profile_extensions` that is not explicitly listed in `claimed_keys`.
+pub fn reject_unclaimed_extension_keys(
+    profile_id: &'static str,
+    spec: &ChainSpec,
+    claimed_keys: &[&str],
+) -> Result<(), ProfileValidationError> {
+    let unclaimed: Vec<String> = spec
+        .extensions
+        .profile_extensions
+        .keys()
+        .filter(|key| !claimed_keys.iter().any(|claimed| claimed == key))
+        .cloned()
+        .collect();
+    if !unclaimed.is_empty() {
+        return Err(ProfileValidationError::UnclaimedExtensionKeys {
+            profile_id,
+            keys: unclaimed,
+        });
+    }
+    Ok(())
+}
+
+/// Read-only view of resolved node startup options passed to
+/// [`ProfileModule::validate_node_config`].
+///
+/// Exposes strictly shared references so profile validation hooks can inspect core node settings
+/// after core validation succeeds without mutating any core field.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeProfileConfigView<'a> {
+    options: &'a ResolvedRunOptions,
+}
+
+impl<'a> NodeProfileConfigView<'a> {
+    /// Wraps already-validated [`ResolvedRunOptions`] in a read-only profile validation view.
+    #[must_use]
+    pub const fn new(options: &'a ResolvedRunOptions) -> Self {
+        Self { options }
+    }
+
+    /// Returns a shared reference to the underlying resolved run options.
+    #[must_use]
+    pub const fn options(&self) -> &'a ResolvedRunOptions {
+        self.options
+    }
+
+    /// Configured finalized state backend (`mem`, `redb`, or `mdbx`).
+    #[must_use]
+    pub const fn backend(&self) -> ConfigBackend {
+        self.options.backend
+    }
+
+    /// Configured WASM execution engine tier.
+    #[must_use]
+    pub const fn engine(&self) -> ConfigEngine {
+        self.options.engine
+    }
+
+    /// Root node data directory path.
+    #[must_use]
+    pub fn data_dir(&self) -> &'a Path {
+        &self.options.data_dir
+    }
+
+    /// Optional explicit `--chain-id` override string.
+    #[must_use]
+    pub fn chain_id_override(&self) -> Option<&'a str> {
+        self.options.chain_id.as_deref()
+    }
+
+    /// Returns `true` iff a snapshot source is configured.
+    #[must_use]
+    pub const fn has_snapshot(&self) -> bool {
+        self.options.snapshot.is_some()
+    }
+
+    /// Returns `true` iff a `genesis.json` source is configured.
+    #[must_use]
+    pub const fn has_genesis_json(&self) -> bool {
+        self.options.genesis_json.is_some()
+    }
+
+    /// Returns `true` iff a `--genesis-block-log` source is configured.
+    #[must_use]
+    pub const fn has_genesis_block_log(&self) -> bool {
+        self.options.genesis_block_log.is_some()
+    }
+
+    /// Configured local block producer account names.
+    #[must_use]
+    pub fn producer_names(&self) -> &'a [String] {
+        &self.options.producer_names
+    }
+
+    /// Configured P2P listener address, if any.
+    #[must_use]
+    pub const fn p2p_listen(&self) -> Option<SocketAddr> {
+        self.options.p2p_listen
+    }
+
+    /// Configured HTTP Chain API listener address, if any.
+    #[must_use]
+    pub const fn http_listen(&self) -> Option<SocketAddr> {
+        self.options.http_listen
+    }
+
+    /// Configured SHiP WebSocket listener address, if any.
+    #[must_use]
+    pub const fn ship_listen(&self) -> Option<SocketAddr> {
+        self.options.ship_listen
+    }
+}
+
+/// Compiled-in protocol profile module registered into [`ProfileRegistry`] at startup.
+pub trait ProfileModule: Send + Sync {
+    /// Constant registration metadata for this profile module.
+    fn descriptor(&self) -> ProfileModuleDescriptor;
+
+    /// Read-only chain specification validation hook invoked strictly AFTER core
+    /// [`ChainSpec::validate`] succeeds.
+    ///
+    /// Implementations MUST explicitly claim any profile-specific keys under
+    /// `spec.extensions.profile_extensions` and refuse any unclaimed key.
+    fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError>;
+
+    /// Read-only node configuration validation hook invoked strictly AFTER core node
+    /// configuration resolution and spec validation succeed.
+    fn validate_node_config(
+        &self,
+        spec: &ChainSpec,
+        config: &NodeProfileConfigView<'_>,
+    ) -> Result<(), ProfileValidationError> {
+        let _ = (spec, config);
+        Ok(())
+    }
+}
+
+/// Core's built-in `"spring"` profile module, always registered at index `0`.
+struct BuiltinSpringProfileModule;
+
+static BUILTIN_SPRING_MODULE: BuiltinSpringProfileModule = BuiltinSpringProfileModule;
+
+impl ProfileModule for BuiltinSpringProfileModule {
+    fn descriptor(&self) -> ProfileModuleDescriptor {
+        SPRING_MODULE_DESCRIPTOR
+    }
+
+    fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
+        reject_unclaimed_extension_keys(SPRING_PROFILE_ID, spec, &[])?;
+        if spec.identity.system_account.to_string() != "eosio"
+            || spec.identity.system_account_prefix != "eosio."
+        {
+            return Err(ProfileValidationError::InvalidSpec {
+                profile_id: SPRING_PROFILE_ID,
+                reason: format!(
+                    "built-in 'spring' profile requires system_account='eosio' and system_account_prefix='eosio.', got '{}' / '{}'",
+                    spec.identity.system_account, spec.identity.system_account_prefix
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Compact, copyable handle to a profile resolved once at startup from [`ProfileRegistry`].
+///
+/// Passed down into runtime components so hot paths never perform string lookups or map queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResolvedProfile {
+    profile_index: u16,
+    is_spring: bool,
+    descriptor: ProfileModuleDescriptor,
+}
+
+impl ResolvedProfile {
+    /// Compact 0-based index in the startup [`ProfileRegistry`] (`0` is always built-in Spring).
+    #[must_use]
+    pub const fn profile_index(&self) -> u16 {
+        self.profile_index
+    }
+
+    /// Returns `true` iff this resolved handle refers to core's built-in `"spring"` profile.
+    #[must_use]
+    pub const fn is_spring(&self) -> bool {
+        self.is_spring
+    }
+
+    /// Returns the constant registration descriptor of this resolved profile module.
+    #[must_use]
+    pub const fn descriptor(&self) -> ProfileModuleDescriptor {
+        self.descriptor
+    }
+
+    /// Returns the resolved profile identifier string.
+    #[must_use]
+    pub const fn profile_id(&self) -> &'static str {
+        self.descriptor.profile_id
+    }
+
+    /// Returns the resolved module name.
+    #[must_use]
+    pub const fn module_name(&self) -> &'static str {
+        self.descriptor.module_name
+    }
+
+    /// Returns the resolved module schema/consensus version.
+    #[must_use]
+    pub const fn module_version(&self) -> &'static str {
+        self.descriptor.module_version
+    }
+
+    /// Returns the resolved profile module interface version.
+    #[must_use]
+    pub const fn interface_version(&self) -> u32 {
+        self.descriptor.interface_version
+    }
+
+    /// Returns the resolved physical storage schema version.
+    #[must_use]
+    pub const fn storage_schema_version(&self) -> u32 {
+        self.descriptor.storage_schema_version
+    }
+
+    /// Constructs the canonical [`PersistedIdentity`] for `chain_id` strictly from this resolved
+    /// profile module's descriptor constants.
+    #[must_use]
+    pub fn persisted_identity(&self, chain_id: Checksum256) -> PersistedIdentity {
+        PersistedIdentity {
+            profile_id: self.descriptor.profile_id.to_owned(),
+            module_name: self.descriptor.module_name.to_owned(),
+            module_version: self.descriptor.module_version.to_owned(),
+            interface_version: self.descriptor.interface_version,
+            storage_schema_version: self.descriptor.storage_schema_version,
+            chain_id,
+        }
+    }
+
+    /// Verifies that `spec` still targets this resolved profile handle (exact byte comparison).
+    pub fn verify_matches_spec(&self, spec: &ChainSpec) -> Result<(), ProfileRegistryError> {
+        if spec.extensions.profile.as_str() != self.descriptor.profile_id {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: self.descriptor.profile_id,
+                spec_profile_id: spec.extensions.profile.as_str().to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Errors returned when constructing [`ProfileRegistry`] or resolving/validating a chain spec.
+#[derive(Debug, Error)]
+pub enum ProfileRegistryError {
+    /// A module supplied a syntactically invalid `profile_id`.
+    #[error("profile module registration failed for profile_id '{profile_id}': {source}")]
+    InvalidProfileId {
+        /// Raw `profile_id` supplied by the module.
+        profile_id: String,
+        /// Underlying strict grammar error.
+        #[source]
+        source: ProfileIdError,
+    },
+    /// An external module attempted to register core's reserved `"spring"` profile ID.
+    #[error(
+        "profile module '{module_name}' v{module_version} cannot register reserved built-in profile_id '{profile_id}'"
+    )]
+    ReservedProfileId {
+        /// Reserved profile ID (`"spring"`).
+        profile_id: String,
+        /// Offending module name.
+        module_name: String,
+        /// Offending module version.
+        module_version: String,
+    },
+    /// Two compiled-in modules claimed the same `profile_id`.
+    #[error(
+        "duplicate registration for profile_id '{profile_id}': already registered by {first_module}, conflicted with {duplicate_module}"
+    )]
+    DuplicateProfileId {
+        /// Conflicting profile ID.
+        profile_id: String,
+        /// First module that registered `profile_id`.
+        first_module: String,
+        /// Conflicting second module.
+        duplicate_module: String,
+    },
+    /// Module descriptor metadata field (`module_name` or `module_version`) was invalid.
+    #[error("invalid descriptor metadata for profile '{profile_id}': {reason}")]
+    InvalidDescriptor {
+        /// Profile ID of the invalid module.
+        profile_id: String,
+        /// Description of the invalid descriptor field.
+        reason: String,
+    },
+    /// Module compiled against an incompatible profile module interface version.
+    #[error(
+        "profile module '{module_name}' v{module_version} (profile '{profile_id}') targets interface_version {found}, but this node requires {expected}"
+    )]
+    IncompatibleInterfaceVersion {
+        /// Profile ID of the incompatible module.
+        profile_id: String,
+        /// Module name.
+        module_name: String,
+        /// Module version.
+        module_version: String,
+        /// Module's declared interface version.
+        found: u32,
+        /// Interface version required by this node build.
+        expected: u32,
+    },
+    /// Module declared `storage_schema_version == 0`.
+    #[error(
+        "profile module '{module_name}' v{module_version} (profile '{profile_id}') declared invalid storage_schema_version {found} (must be >= 1)"
+    )]
+    InvalidStorageSchemaVersion {
+        /// Profile ID of the invalid module.
+        profile_id: String,
+        /// Module name.
+        module_name: String,
+        /// Module version.
+        module_version: String,
+        /// Declared schema version (`0`).
+        found: u32,
+    },
+    /// Registry exceeded the `u16` handle index ceiling.
+    #[error("too many profile modules registered (maximum {max})")]
+    TooManyModules {
+        /// Maximum supported module count.
+        max: usize,
+    },
+    /// Failed to load or parse a chain specification TOML file.
+    #[error("failed to load chain spec from {}: {source}", path.display())]
+    SpecLoad {
+        /// Spec file path.
+        path: PathBuf,
+        /// Underlying [`SpecError`].
+        #[source]
+        source: Box<SpecError>,
+    },
+    /// Chain specification failed core validation before profile hooks ran.
+    #[error("invalid chain specification: {0}")]
+    InvalidSpec(#[from] Box<SpecError>),
+    /// Chain specification requested a profile ID not compiled into this binary.
+    #[error(
+        "unknown chain spec profile '{requested}': no matching profile module is compiled into this binary (available compiled-in profiles: {available})"
+    )]
+    UnknownProfile {
+        /// Exact profile ID requested by `[extensions].profile`.
+        requested: String,
+        /// Formatted list of all compiled-in profile IDs with their module names and versions.
+        available: String,
+    },
+    /// Resolved profile module rejected the chain specification.
+    #[error(
+        "profile '{profile_id}' ({module_name} v{module_version}) rejected chain spec: {source}"
+    )]
+    SpecValidationFailed {
+        /// Resolved profile ID.
+        profile_id: &'static str,
+        /// Resolved module name.
+        module_name: &'static str,
+        /// Resolved module version.
+        module_version: &'static str,
+        /// Underlying validation error.
+        #[source]
+        source: ProfileValidationError,
+    },
+    /// Resolved profile module rejected the node configuration.
+    #[error(
+        "profile '{profile_id}' ({module_name} v{module_version}) rejected node configuration: {source}"
+    )]
+    NodeConfigValidationFailed {
+        /// Resolved profile ID.
+        profile_id: &'static str,
+        /// Resolved module name.
+        module_name: &'static str,
+        /// Resolved module version.
+        module_version: &'static str,
+        /// Underlying validation error.
+        #[source]
+        source: ProfileValidationError,
+    },
+    /// A [`ResolvedProfile`] handle did not match the [`ChainSpec`] or registry entry.
+    #[error(
+        "resolved profile handle '{handle_profile_id}' does not match chain spec profile '{spec_profile_id}'"
+    )]
+    ProfileHandleMismatch {
+        /// Profile ID carried by the handle.
+        handle_profile_id: &'static str,
+        /// Profile ID carried by the chain spec.
+        spec_profile_id: String,
+    },
+}
+
+struct RegisteredProfile<'a> {
+    resolved: ResolvedProfile,
+    module: &'a dyn ProfileModule,
+}
+
+/// Immutable startup registry mapping validated profile IDs to compiled-in [`ProfileModule`]s.
+pub struct ProfileRegistry<'a> {
+    entries: Vec<RegisteredProfile<'a>>,
+    by_id: BTreeMap<&'static str, usize>,
+}
+
+impl fmt::Debug for ProfileRegistry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let descriptors: Vec<ProfileModuleDescriptor> =
+            self.entries.iter().map(|e| e.resolved.descriptor).collect();
+        f.debug_struct("ProfileRegistry")
+            .field("profiles", &descriptors)
+            .finish()
+    }
+}
+
+impl<'a> ProfileRegistry<'a> {
+    /// Builds an immutable [`ProfileRegistry`] containing core's built-in `"spring"` profile
+    /// followed by `modules`.
+    ///
+    /// Fails closed on:
+    /// - invalid `profile_id` grammar (exact byte check `^[a-z][a-z0-9_]*$`, `1..=64` bytes),
+    /// - any attempt to register reserved `"spring"`,
+    /// - duplicate `profile_id` claims across modules,
+    /// - empty/oversized/control-char `module_name` or `module_version`,
+    /// - `interface_version != PROFILE_INTERFACE_VERSION`,
+    /// - `storage_schema_version == 0`.
+    pub fn new(modules: &[&'a dyn ProfileModule]) -> Result<Self, ProfileRegistryError> {
+        let max_modules = usize::from(u16::MAX);
+        if modules.len() >= max_modules {
+            return Err(ProfileRegistryError::TooManyModules { max: max_modules });
+        }
+
+        let spring_resolved = ResolvedProfile {
+            profile_index: 0,
+            is_spring: true,
+            descriptor: SPRING_MODULE_DESCRIPTOR,
+        };
+        let mut entries = Vec::with_capacity(modules.len() + 1);
+        let mut by_id = BTreeMap::new();
+        entries.push(RegisteredProfile {
+            resolved: spring_resolved,
+            module: &BUILTIN_SPRING_MODULE,
+        });
+        by_id.insert(SPRING_PROFILE_ID, 0);
+
+        for &module in modules {
+            let desc = module.descriptor();
+            validate_profile_id(desc.profile_id).map_err(|source| {
+                ProfileRegistryError::InvalidProfileId {
+                    profile_id: desc.profile_id.to_owned(),
+                    source,
+                }
+            })?;
+            if desc.profile_id == SPRING_PROFILE_ID {
+                return Err(ProfileRegistryError::ReservedProfileId {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                });
+            }
+            validate_descriptor_str(desc.profile_id, "module_name", desc.module_name)?;
+            validate_descriptor_str(desc.profile_id, "module_version", desc.module_version)?;
+            if desc.interface_version != PROFILE_INTERFACE_VERSION {
+                return Err(ProfileRegistryError::IncompatibleInterfaceVersion {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                    found: desc.interface_version,
+                    expected: PROFILE_INTERFACE_VERSION,
+                });
+            }
+            if desc.storage_schema_version == 0 {
+                return Err(ProfileRegistryError::InvalidStorageSchemaVersion {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                    found: desc.storage_schema_version,
+                });
+            }
+            if let Some(&existing_idx) = by_id.get(desc.profile_id) {
+                let first = entries[existing_idx].resolved.descriptor;
+                return Err(ProfileRegistryError::DuplicateProfileId {
+                    profile_id: desc.profile_id.to_owned(),
+                    first_module: format!("{} v{}", first.module_name, first.module_version),
+                    duplicate_module: format!("{} v{}", desc.module_name, desc.module_version),
+                });
+            }
+
+            let idx = entries.len();
+            let profile_index = u16::try_from(idx)
+                .map_err(|_| ProfileRegistryError::TooManyModules { max: max_modules })?;
+            entries.push(RegisteredProfile {
+                resolved: ResolvedProfile {
+                    profile_index,
+                    is_spring: false,
+                    descriptor: desc,
+                },
+                module,
+            });
+            by_id.insert(desc.profile_id, idx);
+        }
+
+        Ok(Self { entries, by_id })
+    }
+
+    /// Constructs the stock built-in Spring-only [`ProfileRegistry`].
+    #[must_use]
+    pub fn builtin_spring_only() -> Self {
+        Self::new(&[]).expect("built-in Spring profile descriptor is always valid")
+    }
+
+    /// Returns the resolved handle for core's built-in `"spring"` profile.
+    #[must_use]
+    pub fn builtin_spring(&self) -> ResolvedProfile {
+        self.entries[0].resolved
+    }
+
+    /// Returns all compiled-in profile descriptors in deterministic registration order (always
+    /// starting with built-in `"spring"`).
+    #[must_use]
+    pub fn descriptors(&self) -> Vec<ProfileModuleDescriptor> {
+        self.entries.iter().map(|e| e.resolved.descriptor).collect()
+    }
+
+    /// Formats all compiled-in profiles with their module names and versions, e.g.
+    /// `"spring (spring v1), test_v0 (antelope-profile-test-v0 v0.1.0)"`.
+    #[must_use]
+    pub fn available_modules_summary(&self) -> String {
+        self.entries
+            .iter()
+            .map(|e| e.resolved.descriptor.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Validates core [`ChainSpec`] invariants first, resolves `spec.extensions.profile` by exact
+    /// byte match against compiled-in modules, and runs the resolved module's read-only
+    /// [`ProfileModule::validate_spec`] hook.
+    pub fn resolve_spec(&self, spec: &ChainSpec) -> Result<ResolvedProfile, ProfileRegistryError> {
+        // Core validation ALWAYS runs strictly before profile resolution/hooks (Constraint #11).
+        spec.validate().map_err(Box::new)?;
+
+        let requested = spec.extensions.profile.as_str();
+        let Some(&idx) = self.by_id.get(requested) else {
+            return Err(ProfileRegistryError::UnknownProfile {
+                requested: requested.to_owned(),
+                available: self.available_modules_summary(),
+            });
+        };
+
+        let entry = &self.entries[idx];
+        entry.module.validate_spec(spec).map_err(|source| {
+            ProfileRegistryError::SpecValidationFailed {
+                profile_id: entry.resolved.descriptor.profile_id,
+                module_name: entry.resolved.descriptor.module_name,
+                module_version: entry.resolved.descriptor.module_version,
+                source,
+            }
+        })?;
+        Ok(entry.resolved)
+    }
+
+    /// Loads a [`ChainSpec`] TOML file from disk (read-only) and resolves it through
+    /// [`Self::resolve_spec`].
+    pub fn load_and_resolve_spec(
+        &self,
+        path: &Path,
+    ) -> Result<(ChainSpec, ResolvedProfile), ProfileRegistryError> {
+        let spec =
+            ChainSpec::from_toml_file(path).map_err(|source| ProfileRegistryError::SpecLoad {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })?;
+        let resolved = self.resolve_spec(&spec)?;
+        Ok((spec, resolved))
+    }
+
+    /// Runs the resolved module's read-only [`ProfileModule::validate_node_config`] hook strictly
+    /// after core configuration resolution and spec validation succeed.
+    pub fn validate_node_config(
+        &self,
+        resolved: ResolvedProfile,
+        spec: &ChainSpec,
+        config: &NodeProfileConfigView<'_>,
+    ) -> Result<(), ProfileRegistryError> {
+        resolved.verify_matches_spec(spec)?;
+        let Some(entry) = self.entries.get(usize::from(resolved.profile_index)) else {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: spec.extensions.profile.as_str().to_owned(),
+            });
+        };
+        if entry.resolved != resolved {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: spec.extensions.profile.as_str().to_owned(),
+            });
+        }
+        entry
+            .module
+            .validate_node_config(spec, config)
+            .map_err(|source| ProfileRegistryError::NodeConfigValidationFailed {
+                profile_id: entry.resolved.descriptor.profile_id,
+                module_name: entry.resolved.descriptor.module_name,
+                module_version: entry.resolved.descriptor.module_version,
+                source,
+            })
+    }
+
+    /// Emits the single startup `tracing::info!` visibility banner recording the active profile ID
+    /// and all compiled-in profile modules with their versions (Constraint #17).
+    pub fn log_startup_banner(&self, active: ResolvedProfile) {
+        let compiled_modules = self.available_modules_summary();
+        tracing::info!(
+            target: "node",
+            active_profile = active.profile_id(),
+            active_module = active.module_name(),
+            active_module_version = active.module_version(),
+            compiled_modules = %compiled_modules,
+            "PROFILE active={} ({} v{}), compiled_in=[{}]",
+            active.profile_id(),
+            active.module_name(),
+            active.module_version(),
+            compiled_modules,
+        );
+    }
+}
+
+fn validate_descriptor_str(
+    profile_id: &str,
+    field: &'static str,
+    value: &str,
+) -> Result<(), ProfileRegistryError> {
+    if value.is_empty() {
+        return Err(ProfileRegistryError::InvalidDescriptor {
+            profile_id: profile_id.to_owned(),
+            reason: format!("{field} must not be empty"),
+        });
+    }
+    if value.len() > MAX_PERSISTED_IDENTITY_STRING_LEN {
+        return Err(ProfileRegistryError::InvalidDescriptor {
+            profile_id: profile_id.to_owned(),
+            reason: format!(
+                "{field} length {} exceeds maximum {MAX_PERSISTED_IDENTITY_STRING_LEN} bytes",
+                value.len()
+            ),
+        });
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ProfileRegistryError::InvalidDescriptor {
+            profile_id: profile_id.to_owned(),
+            reason: format!("{field} contains invalid ASCII control characters"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    struct StaticDescriptorModule {
+        desc: ProfileModuleDescriptor,
+    }
+
+    impl ProfileModule for StaticDescriptorModule {
+        fn descriptor(&self) -> ProfileModuleDescriptor {
+            self.desc
+        }
+
+        fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
+            reject_unclaimed_extension_keys(self.desc.profile_id, spec, &[])
+        }
+    }
+
+    fn vaulta_spec() -> ChainSpec {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs/vaulta.toml");
+        ChainSpec::from_toml_file(&path).expect("load vaulta spec")
+    }
+
+    #[test]
+    fn spring_handle_matches_pre_pr2_persisted_identity_bytes_exactly() {
+        const PRE_PR2_FIXED_0X11_HEX: &str = "414e544944454e5401000600737072696e670600737072696e67010031010000000100000011111111111111111111111111111111111111111111111111111111111111115b8c4e52";
+        const PRE_PR2_FIXED_0X11_SHA256: &str =
+            "c26dee6b794f141a7a3a06533a2b39e99305ecb9048a767d952620f9bc6d2398";
+        const PRE_PR2_VAULTA_HEX: &str = "414e544944454e5401000600737072696e670600737072696e670100310100000001000000aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906d386ea50";
+        const PRE_PR2_VAULTA_SHA256: &str =
+            "9a136e88097f3ff400cfbe9771cd38f433ccafb10745a3b610aa23a76f6d6a5b";
+
+        let registry = ProfileRegistry::builtin_spring_only();
+        let spec = vaulta_spec();
+        let resolved = registry.resolve_spec(&spec).expect("resolve spring");
+        assert!(resolved.is_spring());
+        assert_eq!(resolved.profile_index(), 0);
+        assert_eq!(resolved.descriptor(), SPRING_MODULE_DESCRIPTOR);
+
+        let fixed_bytes = resolved
+            .persisted_identity(Checksum256::from_bytes([0x11; 32]))
+            .encode()
+            .expect("encode fixed_0x11");
+        assert_eq!(hex::encode(&fixed_bytes), PRE_PR2_FIXED_0X11_HEX);
+        assert_eq!(
+            hex::encode(Sha256::digest(&fixed_bytes)),
+            PRE_PR2_FIXED_0X11_SHA256
+        );
+
+        let vaulta_bytes = resolved
+            .persisted_identity(spec.network.chain_id)
+            .encode()
+            .expect("encode vaulta");
+        assert_eq!(hex::encode(&vaulta_bytes), PRE_PR2_VAULTA_HEX);
+        assert_eq!(
+            hex::encode(Sha256::digest(&vaulta_bytes)),
+            PRE_PR2_VAULTA_SHA256
+        );
+    }
+
+    #[test]
+    fn registration_rejects_reserved_duplicate_bad_grammar_and_bad_versions() {
+        let spring_hijack = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "spring",
+                module_name: "rogue",
+                module_version: "1",
+                interface_version: PROFILE_INTERFACE_VERSION,
+                storage_schema_version: 1,
+            },
+        };
+        assert!(matches!(
+            ProfileRegistry::new(&[&spring_hijack]),
+            Err(ProfileRegistryError::ReservedProfileId { ref profile_id, .. }) if profile_id == "spring"
+        ));
+
+        let dup_a = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "sample_v0",
+                module_name: "mod-a",
+                module_version: "0.1.0",
+                interface_version: PROFILE_INTERFACE_VERSION,
+                storage_schema_version: 1,
+            },
+        };
+        let dup_b = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "sample_v0",
+                module_name: "mod-b",
+                module_version: "0.2.0",
+                interface_version: PROFILE_INTERFACE_VERSION,
+                storage_schema_version: 1,
+            },
+        };
+        assert!(matches!(
+            ProfileRegistry::new(&[&dup_a, &dup_b]),
+            Err(ProfileRegistryError::DuplicateProfileId { ref profile_id, .. }) if profile_id == "sample_v0"
+        ));
+
+        for bad_id in ["", " Spring", "SPRING", "1abc", "a-b", "_bad"] {
+            let bad = StaticDescriptorModule {
+                desc: ProfileModuleDescriptor {
+                    profile_id: bad_id,
+                    module_name: "mod-bad",
+                    module_version: "0.1.0",
+                    interface_version: PROFILE_INTERFACE_VERSION,
+                    storage_schema_version: 1,
+                },
+            };
+            assert!(
+                matches!(
+                    ProfileRegistry::new(&[&bad]),
+                    Err(ProfileRegistryError::InvalidProfileId { .. })
+                ),
+                "bad_id={bad_id:?}"
+            );
+        }
+
+        let bad_iface = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "sample_v0",
+                module_name: "mod-iface",
+                module_version: "0.1.0",
+                interface_version: PROFILE_INTERFACE_VERSION + 1,
+                storage_schema_version: 1,
+            },
+        };
+        assert!(matches!(
+            ProfileRegistry::new(&[&bad_iface]),
+            Err(ProfileRegistryError::IncompatibleInterfaceVersion { .. })
+        ));
+
+        let zero_schema = StaticDescriptorModule {
+            desc: ProfileModuleDescriptor {
+                profile_id: "sample_v0",
+                module_name: "mod-schema",
+                module_version: "0.1.0",
+                interface_version: PROFILE_INTERFACE_VERSION,
+                storage_schema_version: 0,
+            },
+        };
+        assert!(matches!(
+            ProfileRegistry::new(&[&zero_schema]),
+            Err(ProfileRegistryError::InvalidStorageSchemaVersion { found: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_profile_error_names_requested_and_compiled_in_modules() {
+        let registry = ProfileRegistry::builtin_spring_only();
+        let mut spec = vaulta_spec();
+        spec.extensions.profile = "unknown_profile_v0".parse().expect("valid grammar");
+
+        let err = registry
+            .resolve_spec(&spec)
+            .expect_err("unknown profile must be refused");
+        assert!(matches!(
+            err,
+            ProfileRegistryError::UnknownProfile {
+                ref requested,
+                ref available
+            } if requested == "unknown_profile_v0" && available == "spring (spring v1)"
+        ));
+        let rendered = err.to_string();
+        assert!(rendered.contains("unknown_profile_v0"), "{rendered}");
+        assert!(rendered.contains("spring (spring v1)"), "{rendered}");
+    }
+}

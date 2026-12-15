@@ -18,6 +18,7 @@ members = [
     "crates/tools/antelope-playground",
     "crates/tools/antelope-mpc",
     "crates/harness/antelope-conformance",
+    "crates/harness/antelope-profile-test-v0",
     "crates/harness/antelope-vm-suite",
     "spikes/bytecode-census",
     "spikes/winch-probe",

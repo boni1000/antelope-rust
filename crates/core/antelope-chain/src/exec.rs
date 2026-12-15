@@ -25,11 +25,10 @@ use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader,
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
     HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, PqQc,
-    PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy,
-    ProtocolProfile, Qc, QuorumCertificateExtension, SavannaValidState, SignedBlock,
-    SignedBlockHeader, Transaction, TransactionHeader, TransactionReceipt,
-    TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey,
-    WireSignature, savanna_merkle_root,
+    PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc,
+    QuorumCertificateExtension, SavannaValidState, SignedBlock, SignedBlockHeader, Transaction,
+    TransactionHeader, TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx,
+    TransactionStatus, VarUint32, WirePublicKey, WireSignature, savanna_merkle_root,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
@@ -2301,7 +2300,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             fs
         };
-        if spec.extensions.profile == ProtocolProfile::Spring {
+        if spec.extensions.profile.is_spring() {
             for custom in &spec.extensions.custom_features {
                 features.enable_custom_feature(custom.clone());
             }

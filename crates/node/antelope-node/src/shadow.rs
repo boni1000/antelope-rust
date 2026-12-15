@@ -1742,18 +1742,45 @@ fn print_shadow_summary(report: &ShadowReport) {
 /// see [`crate::exec_stack`]); the `antelope-node` binary provides one, and a smaller
 /// thread is reported with a warning once the snapshot's `wasm_config` is known.
 pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
+    let resolved_profile =
+        crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    run_shadow_with_profile(cfg, resolved_profile).await
+}
+
+/// Same as [`run_shadow`] using an explicitly resolved startup
+/// [`crate::profile_registry::ResolvedProfile`].
+pub async fn run_shadow_with_profile(
+    cfg: ShadowConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+) -> Result<ShadowReport> {
+    resolved_profile.verify_matches_spec(&cfg.spec)?;
     let (_tx, rx, sig_handle) = spawn_shutdown_signal_listener();
-    let res = run_shadow_tuned(cfg, ShadowRuntimeTuning::default(), rx).await;
+    let res =
+        run_shadow_tuned_with_profile(cfg, ShadowRuntimeTuning::default(), rx, resolved_profile)
+            .await;
     sig_handle.abort();
     res
 }
 
+#[cfg(test)]
 pub(crate) async fn run_shadow_tuned(
     cfg: ShadowConfig,
     tuning: ShadowRuntimeTuning,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ShadowReport> {
+    let resolved_profile =
+        crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
+    run_shadow_tuned_with_profile(cfg, tuning, shutdown_rx, resolved_profile).await
+}
+
+pub(crate) async fn run_shadow_tuned_with_profile(
+    cfg: ShadowConfig,
+    tuning: ShadowRuntimeTuning,
+    shutdown_rx: watch::Receiver<bool>,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+) -> Result<ShadowReport> {
     cfg.spec.validate().context("invalid chain specification")?;
+    resolved_profile.verify_matches_spec(&cfg.spec)?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
         "chain_id must not be all zeros"
@@ -1813,10 +1840,7 @@ pub(crate) async fn run_shadow_tuned(
     )
     .await?;
 
-    let expected_identity = antelope_primitives::PersistedIdentity::for_profile(
-        cfg.spec.extensions.profile,
-        cfg.chain_id,
-    );
+    let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
 
     match cfg.backend {
         ReplayBackendKind::Mem => {

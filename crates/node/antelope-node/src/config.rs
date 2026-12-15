@@ -25,7 +25,9 @@ use antelope_chain::{
     ExecutionTier, ResourceGreylist, SubjectiveBillingConfig, TransactionFilterLists,
     parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
 };
-use antelope_primitives::{ChainSpec, Checksum256, Name};
+#[cfg(test)]
+use antelope_primitives::ChainSpec;
+use antelope_primitives::{Checksum256, Name};
 use antelope_state::{
     ChainbaseTable, DEFAULT_L1_MAX_ENTRY_BYTES, DEFAULT_L1_NEGATIVE_PCT, L1CacheConfig,
     MAX_L1_NEGATIVE_PCT, StorageSlot,
@@ -2381,6 +2383,7 @@ fn check_legacy_spring_genesis_for_run(
     path: &Path,
     spec_path: &Path,
     explicit_chain_id: Option<&str>,
+    registry: &crate::profile_registry::ProfileRegistry<'_>,
 ) -> Result<bool> {
     let json = fs::read_to_string(path)
         .with_context(|| format!("failed reading genesis.json from {}", path.display()))?;
@@ -2391,8 +2394,13 @@ fn check_legacy_spring_genesis_for_run(
     if document.get("savanna").is_some() {
         return Ok(false);
     }
-    let spec = ChainSpec::from_toml_file(spec_path)
-        .with_context(|| format!("failed to load chain spec from {}", spec_path.display()))?;
+    let (spec, resolved_profile) = registry.load_and_resolve_spec(spec_path)?;
+    if !resolved_profile.is_spring() {
+        bail!(
+            "plain legacy Spring genesis.json is only supported for the built-in 'spring' profile (got '{}')",
+            resolved_profile.profile_id()
+        );
+    }
     let explicit_chain_id = explicit_chain_id
         .map(|id| {
             Checksum256::from_str(id).with_context(|| format!("invalid --chain-id hex '{id}'"))
@@ -2403,10 +2411,25 @@ fn check_legacy_spring_genesis_for_run(
     Ok(true)
 }
 
-/// Merges an optional TOML [`NodeConfigFile`] with explicit CLI overrides (`CLI > config > defaults`).
+/// Merges an optional TOML [`NodeConfigFile`] with explicit CLI overrides (`CLI > config > defaults`)
+/// using the stock built-in Spring-only profile registry.
 pub fn resolve_run_options(
     file: Option<NodeConfigFile>,
     cli: RunCliOverrides,
+) -> Result<ResolvedRunOptions> {
+    resolve_run_options_with_registry(
+        file,
+        cli,
+        &crate::profile_registry::ProfileRegistry::builtin_spring_only(),
+    )
+}
+
+/// Merges an optional TOML [`NodeConfigFile`] with explicit CLI overrides (`CLI > config > defaults`),
+/// resolving any chain spec touched during validation strictly through `registry`.
+pub fn resolve_run_options_with_registry(
+    file: Option<NodeConfigFile>,
+    cli: RunCliOverrides,
+    registry: &crate::profile_registry::ProfileRegistry<'_>,
 ) -> Result<ResolvedRunOptions> {
     let cfg = file.unwrap_or_default();
 
@@ -3010,7 +3033,7 @@ pub fn resolve_run_options(
     let chain_id = cli.chain_id.or(cfg.chain.chain_id);
     let plain_genesis = match &genesis_json {
         Some(path) if genesis_finalizer_keys.is_empty() => {
-            check_legacy_spring_genesis_for_run(path, &spec, chain_id.as_deref())?
+            check_legacy_spring_genesis_for_run(path, &spec, chain_id.as_deref(), registry)?
         }
         _ => false,
     };

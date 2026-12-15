@@ -15,7 +15,7 @@ use flate2::Crc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Checksum256, ProtocolProfile};
+use crate::Checksum256;
 
 /// Canonical profile identifier for the built-in Spring protocol family.
 pub const SPRING_PROFILE_ID: &str = "spring";
@@ -174,15 +174,6 @@ impl PersistedIdentity {
             interface_version: PROFILE_INTERFACE_VERSION,
             storage_schema_version: SPRING_STORAGE_SCHEMA_VERSION,
             chain_id,
-        }
-    }
-
-    /// Constructs the canonical [`PersistedIdentity`] corresponding to a [`ProtocolProfile`] and
-    /// `chain_id`.
-    #[must_use]
-    pub fn for_profile(profile: ProtocolProfile, chain_id: Checksum256) -> Self {
-        match profile {
-            ProtocolProfile::Spring => Self::spring(chain_id),
         }
     }
 
@@ -614,5 +605,64 @@ mod tests {
         assert!(desc.contains("interface_version"), "{desc}");
         assert!(desc.contains("storage_schema_version"), "{desc}");
         assert!(desc.contains("belongs to chain_id"), "{desc}");
+    }
+
+    #[test]
+    fn spring_persisted_identity_bytes_match_pre_pr2_pinned_fixtures() {
+        use sha2::{Digest, Sha256};
+
+        // Exact pre-PR-2 wire bytes & SHA-256 captured directly from unmodified base `06494482`
+        // (Step 3 PR 1a/PR 1b) before introducing the dynamic ProfileId and ProfileRegistry.
+        const PRE_PR2_FIXED_0X11_HEX: &str = "414e544944454e5401000600737072696e670600737072696e67010031010000000100000011111111111111111111111111111111111111111111111111111111111111115b8c4e52";
+        const PRE_PR2_FIXED_0X11_SHA256: &str =
+            "c26dee6b794f141a7a3a06533a2b39e99305ecb9048a767d952620f9bc6d2398";
+
+        const PRE_PR2_VAULTA_HEX: &str = "414e544944454e5401000600737072696e670600737072696e670100310100000001000000aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906d386ea50";
+        const PRE_PR2_VAULTA_SHA256: &str =
+            "9a136e88097f3ff400cfbe9771cd38f433ccafb10745a3b610aa23a76f6d6a5b";
+
+        const PRE_PR2_TELOS_HEX: &str = "414e544944454e5401000600737072696e670600737072696e6701003101000000010000004667b205c6838ef70ff7988f6e8257e8be0e1284a2f59699054a018f743b1d1179a36de3";
+        const PRE_PR2_TELOS_SHA256: &str =
+            "2b85bff9dc266c9cb8c9de059da46c4ca05511158e4ed8c1e42ac22e31eab0e4";
+
+        let cases: [(&str, Checksum256, &str, &str); 3] = [
+            (
+                "fixed_0x11",
+                Checksum256::from_bytes([0x11; 32]),
+                PRE_PR2_FIXED_0X11_HEX,
+                PRE_PR2_FIXED_0X11_SHA256,
+            ),
+            (
+                "vaulta",
+                "aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906"
+                    .parse()
+                    .expect("vaulta chain_id"),
+                PRE_PR2_VAULTA_HEX,
+                PRE_PR2_VAULTA_SHA256,
+            ),
+            (
+                "telos",
+                "4667b205c6838ef70ff7988f6e8257e8be0e1284a2f59699054a018f743b1d11"
+                    .parse()
+                    .expect("telos chain_id"),
+                PRE_PR2_TELOS_HEX,
+                PRE_PR2_TELOS_SHA256,
+            ),
+        ];
+
+        for (label, chain_id, expected_hex, expected_sha256) in cases {
+            let encoded = PersistedIdentity::spring(chain_id)
+                .encode()
+                .expect("encode spring identity");
+            assert_eq!(encoded.len(), 73, "{label} encoded length");
+            assert_eq!(hex::encode(&encoded), expected_hex, "{label} exact bytes");
+            assert_eq!(
+                hex::encode(Sha256::digest(&encoded)),
+                expected_sha256,
+                "{label} sha256"
+            );
+            let decoded = PersistedIdentity::decode_exact(&encoded).expect("decode pinned fixture");
+            assert_eq!(decoded, PersistedIdentity::spring(chain_id));
+        }
     }
 }

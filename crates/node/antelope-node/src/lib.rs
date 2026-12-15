@@ -13,6 +13,7 @@ pub mod block_log;
 pub mod block_log_spring;
 pub mod bootstrap;
 pub mod bp_peering;
+pub mod cli;
 pub mod config;
 pub mod deep_api;
 pub mod disk_guard;
@@ -21,7 +22,9 @@ pub mod exec_stack;
 mod finalizer_worker;
 pub mod genesis;
 mod genesis_replay;
-pub use genesis_replay::{ShipBackfillOptions, backfill_ship, backfill_ship_with_prober};
+pub use genesis_replay::{
+    ShipBackfillOptions, backfill_ship, backfill_ship_with_prober, backfill_ship_with_profile,
+};
 pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;
@@ -36,6 +39,7 @@ pub mod p2p_admission;
 pub mod p2p_server;
 pub mod pq_tls;
 pub mod producer;
+pub mod profile_registry;
 pub mod read_view;
 pub mod repack;
 pub mod replay;
@@ -58,3 +62,10 @@ pub mod trx_time_limits;
 mod vote_processor;
 pub mod wormwire;
 pub mod zstd_segment;
+
+pub use cli::{Cli, Commands, run, run_with_registry};
+pub use profile_registry::{
+    NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileRegistry,
+    ProfileRegistryError, ProfileValidationError, ResolvedProfile, SPRING_MODULE_DESCRIPTOR,
+    reject_unclaimed_extension_keys,
+};

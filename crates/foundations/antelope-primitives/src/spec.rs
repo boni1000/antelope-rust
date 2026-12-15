@@ -1,12 +1,62 @@
 //! Data-driven chain specification loaded from `specs/*.toml`.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Checksum256, Name, TimeError, TimingSpec};
+use crate::{Checksum256, Name, SPRING_PROFILE_ID, TimeError, TimingSpec};
+
+/// Maximum UTF-8 byte length of a validated protocol profile identifier.
+pub const MAX_PROFILE_ID_LEN: usize = 64;
+
+/// Error returned when parsing or validating a [`ProtocolProfile`] identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProfileIdError {
+    /// Profile identifier was empty.
+    #[error("profile identifier must not be empty")]
+    Empty,
+    /// Profile identifier exceeded [`MAX_PROFILE_ID_LEN`] bytes.
+    #[error("profile identifier length {len} exceeds maximum {MAX_PROFILE_ID_LEN} bytes")]
+    TooLong {
+        /// Observed UTF-8 byte length.
+        len: usize,
+    },
+    /// Profile identifier violated the strict `^[a-z][a-z0-9_]*$` ASCII grammar.
+    #[error(
+        "invalid profile identifier '{value}': must match ^[a-z][a-z0-9_]*$ (lowercase ASCII letters, digits, and '_', starting with a lowercase ASCII letter, with no whitespace or uppercase characters)"
+    )]
+    InvalidFormat {
+        /// Exact raw value that failed validation.
+        value: String,
+    },
+}
+
+/// Validates a protocol profile identifier using exact byte checks (`^[a-z][a-z0-9_]*$`,
+/// length `1..=64`) with no trimming and no case folding.
+pub fn validate_profile_id(raw: &str) -> Result<(), ProfileIdError> {
+    if raw.is_empty() {
+        return Err(ProfileIdError::Empty);
+    }
+    if raw.len() > MAX_PROFILE_ID_LEN {
+        return Err(ProfileIdError::TooLong { len: raw.len() });
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_lowercase()
+        || bytes[1..]
+            .iter()
+            .any(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_'))
+    {
+        return Err(ProfileIdError::InvalidFormat {
+            value: raw.to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// Error returned when loading or validating a [`ChainSpec`].
 #[derive(Debug, Error)]
@@ -20,6 +70,20 @@ pub enum SpecError {
     /// Timing specification failed validation.
     #[error("invalid timing spec: {0}")]
     Timing(#[from] TimeError),
+    /// `[extensions].profile` violated the strict profile identifier grammar.
+    #[error("invalid chain spec extensions.profile: {0}")]
+    InvalidProfileId(#[from] ProfileIdError),
+    /// `[extensions]` contained key(s) not claimed by the selected profile.
+    #[error(
+        "chain spec [extensions] contains unclaimed key(s) for profile '{profile}': {}",
+        keys.join(", ")
+    )]
+    UnclaimedExtensions {
+        /// Active profile identifier.
+        profile: String,
+        /// Unclaimed TOML key names in sorted order.
+        keys: Vec<String>,
+    },
     /// Required string field was empty.
     #[error("chain spec field '{field}' must not be empty")]
     EmptyField {
@@ -46,16 +110,92 @@ pub enum SpecError {
     },
 }
 
-/// Selects a coherent wire protocol. Never infer it from a network name or a peer.
+/// Validated protocol profile identifier selected by `[extensions].profile`.
 ///
-/// This build supports only the Spring family. A chain spec naming any other profile fails to
-/// parse, so a node never processes a non-Spring chain under Spring rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProtocolProfile {
-    /// Spring and compatible fork codecs.
-    #[default]
-    Spring,
+/// Core reserves `"spring"` ([`SPRING_PROFILE_ID`]). Identifiers are validated strictly against
+/// `^[a-z][a-z0-9_]*$` (`1..=64` bytes) with exact byte comparison (no trimming, no case folding)
+/// and resolved at startup against the immutable profile registry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ProtocolProfile(String);
+
+impl ProtocolProfile {
+    /// Returns the built-in Spring protocol profile identifier (`"spring"`).
+    #[must_use]
+    pub fn spring() -> Self {
+        Self(SPRING_PROFILE_ID.to_owned())
+    }
+
+    /// Parses and validates a protocol profile identifier using exact byte comparison.
+    pub fn parse(raw: &str) -> Result<Self, ProfileIdError> {
+        validate_profile_id(raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Re-validates the stored profile identifier against the strict grammar.
+    pub fn validate(&self) -> Result<(), ProfileIdError> {
+        validate_profile_id(&self.0)
+    }
+
+    /// Returns the validated profile identifier string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` iff this profile identifier is core's built-in `"spring"` profile.
+    #[must_use]
+    pub fn is_spring(&self) -> bool {
+        self.0 == SPRING_PROFILE_ID
+    }
+}
+
+impl Default for ProtocolProfile {
+    fn default() -> Self {
+        Self::spring()
+    }
+}
+
+impl fmt::Display for ProtocolProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ProtocolProfile {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for ProtocolProfile {
+    type Err = ProfileIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl PartialEq<str> for ProtocolProfile {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for ProtocolProfile {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<'de> Deserialize<'de> for ProtocolProfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Public network identity metadata (`[network]`).
@@ -122,10 +262,9 @@ impl IdentitySpec {
 }
 
 /// Fork-specific protocol extensions (`[extensions]`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ForkExtensions {
-    /// Block, transport and execution dialect selected before parsing input.
+    /// Block, transport and execution dialect selected before parsing input (defaults to `"spring"`).
     #[serde(default, skip_serializing_if = "ProtocolProfile::is_spring")]
     pub profile: ProtocolProfile,
     /// Supported key types in variant order (e.g. `["K1", "R1", "WA", "BLS"]` or with `"EM"`, `"ED"`).
@@ -137,13 +276,12 @@ pub struct ForkExtensions {
     /// Optional non-standard protocol features (e.g. `priority_actions`, `em_ed_keys`).
     #[serde(default)]
     pub custom_features: Vec<String>,
-}
-
-impl ProtocolProfile {
-    #[must_use]
-    pub const fn is_spring(&self) -> bool {
-        matches!(self, Self::Spring)
-    }
+    /// Additional profile-specific extension keys captured under `[extensions]`.
+    ///
+    /// Built-in `"spring"` refuses any extra key. Non-Spring profile modules must explicitly claim
+    /// every key they recognize in their spec validation hook and refuse any unclaimed key.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_extensions: BTreeMap<String, toml::Value>,
 }
 
 fn canonical_key_type_alias(key_type: &str) -> Option<&'static str> {
@@ -187,7 +325,7 @@ impl ForkExtensions {
 }
 
 /// Complete public consensus chain specification (`specs/*.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChainSpec {
     /// Network name and consensus chain ID.
@@ -201,10 +339,50 @@ pub struct ChainSpec {
     pub extensions: ForkExtensions,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChainSpec {
+    network: NetworkSpec,
+    timing: TimingSpec,
+    identity: IdentitySpec,
+    #[serde(default)]
+    extensions: RawForkExtensions,
+}
+
+#[derive(Default, Deserialize)]
+struct RawForkExtensions {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    key_types: Vec<String>,
+    #[serde(default)]
+    custom_intrinsics: Vec<String>,
+    #[serde(default)]
+    custom_features: Vec<String>,
+    #[serde(flatten)]
+    profile_extensions: BTreeMap<String, toml::Value>,
+}
+
 impl ChainSpec {
     /// Parses a [`ChainSpec`] from a TOML string and validates its invariants.
     pub fn from_toml_str(input: &str) -> Result<Self, SpecError> {
-        let spec: Self = toml::from_str(input)?;
+        let raw: RawChainSpec = toml::from_str(input)?;
+        let profile = match raw.extensions.profile {
+            Some(raw_profile) => ProtocolProfile::parse(&raw_profile)?,
+            None => ProtocolProfile::spring(),
+        };
+        let spec = Self {
+            network: raw.network,
+            timing: raw.timing,
+            identity: raw.identity,
+            extensions: ForkExtensions {
+                profile,
+                key_types: raw.extensions.key_types,
+                custom_intrinsics: raw.extensions.custom_intrinsics,
+                custom_features: raw.extensions.custom_features,
+                profile_extensions: raw.extensions.profile_extensions,
+            },
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -222,7 +400,7 @@ impl ChainSpec {
         self.extensions.supports_key_type(key_type)
     }
 
-    /// Validates consensus-critical spec invariants.
+    /// Validates consensus-critical core spec invariants.
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.network.name.trim().is_empty() {
             return Err(SpecError::EmptyField {
@@ -233,6 +411,7 @@ impl ChainSpec {
             return Err(SpecError::ZeroChainId);
         }
         self.timing.validate()?;
+        self.extensions.profile.validate()?;
         if self.identity.system_account.is_empty() {
             return Err(SpecError::EmptySystemAccount);
         }
@@ -250,20 +429,25 @@ impl ChainSpec {
                 ),
             });
         }
-        let (profile_account, profile_prefix) = match self.extensions.profile {
-            ProtocolProfile::Spring => ("eosio", "eosio."),
-        };
-        if self.identity.system_account.to_string() != profile_account
-            || self.identity.system_account_prefix != profile_prefix
-        {
-            return Err(SpecError::ConflictingIdentity {
-                reason: format!(
-                    "profile {:?} requires system_account='{profile_account}' and system_account_prefix='{profile_prefix}', got '{}' / '{}'",
-                    self.extensions.profile,
-                    self.identity.system_account,
-                    self.identity.system_account_prefix
-                ),
-            });
+        if self.extensions.profile.is_spring() {
+            if self.identity.system_account.to_string() != "eosio"
+                || self.identity.system_account_prefix != "eosio."
+            {
+                return Err(SpecError::ConflictingIdentity {
+                    reason: format!(
+                        "profile '{}' requires system_account='eosio' and system_account_prefix='eosio.', got '{}' / '{}'",
+                        self.extensions.profile,
+                        self.identity.system_account,
+                        self.identity.system_account_prefix
+                    ),
+                });
+            }
+            if !self.extensions.profile_extensions.is_empty() {
+                return Err(SpecError::UnclaimedExtensions {
+                    profile: self.extensions.profile.as_str().to_owned(),
+                    keys: self.extensions.profile_extensions.keys().cloned().collect(),
+                });
+            }
         }
         for suffix in ["prods", "null", "any", "code", "roa"] {
             self.identity.derived_system_name(suffix)?;

@@ -1372,10 +1372,12 @@ async fn fresh_hybrid_genesis_archive_interrupt_midway_resumes_cleanly() -> Resu
     {
         let mut storage_init = hybrid_storage.clone();
         storage_init.blocks_hybrid_cutoff_block = Some(98);
+        let resolved_profile = crate::profile_registry::ProfileRegistry::builtin_spring_only()
+            .resolve_spec(&cfg.spec)?;
         let bl_cfg = runtime_block_log_config(
             &blocks_dir,
             &storage_init,
-            PersistedIdentity::for_profile(cfg.spec.extensions.profile, cfg.chain_id),
+            resolved_profile.persisted_identity(cfg.chain_id),
             Some(genesis.spring_genesis.to_fc_bytes()?),
         )?;
         let _log = BlockLog::open_with_config(&blocks_dir, bl_cfg)?;

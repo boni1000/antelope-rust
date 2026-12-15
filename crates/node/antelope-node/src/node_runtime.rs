@@ -5688,9 +5688,11 @@ struct PreparedShip {
     ship_store_raw_block: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_runtime_ship(
     config: &NodeRuntimeConfig,
     storage: &NodeStorageConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
     provider: Option<&Arc<RuntimeBlockProvider>>,
     base_height: u32,
     committed: u32,
@@ -5703,7 +5705,7 @@ fn prepare_runtime_ship(
     let mut ship_hybrid_cutoff = None;
     let archive = if let Some(dir) = &config.ship_dir {
         let checkpoint = (!defer_hybrid_cutoff_check).then_some((base_height, committed));
-        let disk = open_runtime_ship_store(config, storage, dir, checkpoint)?;
+        let disk = open_runtime_ship_store(config, storage, resolved_profile, dir, checkpoint)?;
         ship_hybrid_cutoff = disk.hybrid_cutoff().map(|m| m.cutoff_block);
         if !resumed
             && !defer_hybrid_cutoff_check
@@ -5967,8 +5969,11 @@ fn open_and_probe_state(
     config: &NodeRuntimeConfig,
     wal_settings: &ReversibleWalSettings,
 ) -> Result<(OpenedChainState, ResumeDecision, ReversibleWalGuard)> {
+    let resolved_profile = crate::profile_registry::ProfileRegistry::builtin_spring_only()
+        .resolve_spec(&config.spec)?;
     open_and_probe_state_with_options(
         config,
+        resolved_profile,
         wal_settings,
         MdbxOptions::default(),
         NodeDurabilityConfig::default(),
@@ -5978,26 +5983,33 @@ fn open_and_probe_state(
 
 fn open_and_probe_state_with_options(
     config: &NodeRuntimeConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
     wal_settings: &ReversibleWalSettings,
     mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
     l1_cache_cfg: Option<L1CacheConfig>,
 ) -> Result<(OpenedChainState, ResumeDecision, ReversibleWalGuard)> {
     let (limits, wal_guard) = open_node_reversible_wal(wal_settings)?;
-    let (opened, decision) =
-        open_and_probe_state_with_limits(config, limits, mdbx_options, durability, l1_cache_cfg)?;
+    let (opened, decision) = open_and_probe_state_with_limits(
+        config,
+        resolved_profile,
+        limits,
+        mdbx_options,
+        durability,
+        l1_cache_cfg,
+    )?;
     Ok((opened, decision, wal_guard))
 }
 
 fn open_and_probe_state_with_limits(
     config: &NodeRuntimeConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
     limits: ReversibleLimits,
     mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
     l1_cache_cfg: Option<L1CacheConfig>,
 ) -> Result<(OpenedChainState, ResumeDecision)> {
-    let expected_identity =
-        PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
+    let expected_identity = resolved_profile.persisted_identity(config.chain_id);
     match config.backend {
         ReplayBackendKind::Mem => {
             let opened = if let Some(l1_cfg) = l1_cache_cfg {
@@ -6266,6 +6278,25 @@ impl NodeRuntime {
         .await
     }
 
+    /// Full runtime entrypoint using a startup-resolved [`crate::profile_registry::ResolvedProfile`]
+    /// obtained from [`crate::profile_registry::ProfileRegistry`].
+    pub async fn start_with_profile_and_storage(
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
+        storage_cfg: NodeStorageConfig,
+        resolved_profile: crate::profile_registry::ResolvedProfile,
+    ) -> Result<NodeRuntimeHandle> {
+        Self::start_with_producer_storage_profile_prober_and_timeout(
+            config,
+            producer_cfg,
+            storage_cfg,
+            resolved_profile,
+            Arc::new(OsDiskSpaceProber),
+            None,
+        )
+        .await
+    }
+
     /// Internal runtime entrypoint accepting an injectable [`DiskSpaceProber`] for deterministic
     /// disk free-space guard tests.
     #[cfg(test)]
@@ -6288,17 +6319,41 @@ impl NodeRuntime {
     /// Internal runtime entrypoint accepting both an injectable [`DiskSpaceProber`] and an
     /// optional per-mount probe timeout override (defaulting to `disk_guard.probe_timeout()`).
     async fn start_with_producer_storage_prober_and_timeout(
-        mut config: NodeRuntimeConfig,
-        mut producer_cfg: ProducerNodeConfig,
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
         storage_cfg: NodeStorageConfig,
         disk_prober: Arc<dyn DiskSpaceProber>,
         probe_timeout_override: Option<Duration>,
     ) -> Result<NodeRuntimeHandle> {
-        storage_cfg.disk_guard.validate()?;
+        let resolved_profile = crate::profile_registry::ProfileRegistry::builtin_spring_only()
+            .resolve_spec(&config.spec)?;
+        Self::start_with_producer_storage_profile_prober_and_timeout(
+            config,
+            producer_cfg,
+            storage_cfg,
+            resolved_profile,
+            disk_prober,
+            probe_timeout_override,
+        )
+        .await
+    }
+
+    /// Internal runtime entrypoint carrying a startup-resolved
+    /// [`crate::profile_registry::ResolvedProfile`].
+    async fn start_with_producer_storage_profile_prober_and_timeout(
+        mut config: NodeRuntimeConfig,
+        mut producer_cfg: ProducerNodeConfig,
+        storage_cfg: NodeStorageConfig,
+        resolved_profile: crate::profile_registry::ResolvedProfile,
+        disk_prober: Arc<dyn DiskSpaceProber>,
+        probe_timeout_override: Option<Duration>,
+    ) -> Result<NodeRuntimeHandle> {
         config
             .spec
             .validate()
             .context("invalid chain specification")?;
+        resolved_profile.verify_matches_spec(&config.spec)?;
+        storage_cfg.disk_guard.validate()?;
         let blocks_dir = storage_cfg
             .blocks_dir
             .clone()
@@ -6671,11 +6726,10 @@ impl NodeRuntime {
             );
         }
 
-        // Step 3 PR 1a + PR 1b: verify ALL co-located stores (BlockLog, ForkDbStore,
+        // Step 3 PR 1a + PR 1b + PR 2: verify ALL co-located stores (BlockLog, ForkDbStore,
         // ShipDiskStore, and existing persistent state DB) strictly read-only BEFORE opening any
         // store read-write or stamping any persisted identity.
-        let expected_identity =
-            PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
+        let expected_identity = resolved_profile.persisted_identity(config.chain_id);
         let preflight_outcome = {
             let preflight_expected = expected_identity.clone();
             let preflight_backend = probe_cfg.backend;
@@ -6719,6 +6773,7 @@ impl NodeRuntime {
             tokio::task::spawn_blocking(move || {
                 open_and_probe_state_with_options(
                     &probe_cfg,
+                    resolved_profile,
                     &wal_settings,
                     mdbx_options,
                     state_durability,
@@ -7228,6 +7283,7 @@ impl NodeRuntime {
                             ready_tx,
                             ship_critical_failure,
                             preflight_outcome,
+                            resolved_profile,
                         )
                     },
                 );
@@ -8519,6 +8575,7 @@ fn run_writer_thread(
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
     preflight_outcome: crate::store_identity::ColocatedPreflightOutcome,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
 ) {
     // PRR-012: however the writer ends (return, startup failure or panic), API callers still
     // waiting in its queue are answered at once and later requests fail fast.
@@ -8562,6 +8619,7 @@ fn run_writer_thread(
                 ready_tx,
                 critical_failure,
                 preflight_outcome,
+                resolved_profile,
             );
         }
         OpenedChainState::MemCached {
@@ -8604,6 +8662,7 @@ fn run_writer_thread(
                 ready_tx,
                 critical_failure,
                 preflight_outcome,
+                resolved_profile,
             );
         }
         OpenedChainState::Redb {
@@ -8644,6 +8703,7 @@ fn run_writer_thread(
                 ready_tx,
                 critical_failure,
                 preflight_outcome,
+                resolved_profile,
             );
         }
         OpenedChainState::RedbCached {
@@ -8686,6 +8746,7 @@ fn run_writer_thread(
                 ready_tx,
                 critical_failure,
                 preflight_outcome,
+                resolved_profile,
             );
         }
         OpenedChainState::Mdbx {
@@ -8726,6 +8787,7 @@ fn run_writer_thread(
                 ready_tx,
                 critical_failure,
                 preflight_outcome,
+                resolved_profile,
             );
         }
         OpenedChainState::MdbxCached {
@@ -8768,6 +8830,7 @@ fn run_writer_thread(
                 ready_tx,
                 critical_failure,
                 preflight_outcome,
+                resolved_profile,
             );
         }
     }
@@ -10286,6 +10349,7 @@ fn has_rotated_spring_ship_segments_in_dir(dir: &Path) -> bool {
 pub(crate) fn open_runtime_ship_store(
     config: &NodeRuntimeConfig,
     storage_cfg: &NodeStorageConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
     ship_dir: &Path,
     checkpoint: Option<(u32, u32)>,
 ) -> Result<ShipDiskStore> {
@@ -10308,8 +10372,7 @@ pub(crate) fn open_runtime_ship_store(
     } else {
         storage_cfg.ship_format
     };
-    let expected_identity =
-        PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
+    let expected_identity = resolved_profile.persisted_identity(config.chain_id);
     let ship_opts = ShipDiskStoreOptions {
         format: ship_effective_format,
         retain_blocks,
@@ -10478,11 +10541,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
     preflight_outcome: crate::store_identity::ColocatedPreflightOutcome,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
 ) {
     let mut ready_tx = Some(ready_tx);
     let init_res = (|| -> Result<Option<(Box<WriterContext<B>>, WriterStartupState)>> {
-        let expected_identity =
-            PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
+        let expected_identity = resolved_profile.persisted_identity(config.chain_id);
         let mut boot_is_genesis = false;
         let mut genesis_raw_block: Option<Vec<u8>> = None;
         let resumed_checkpoint = match bootstrap_source {
@@ -10914,6 +10977,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let ship = prepare_runtime_ship(
                 &config,
                 &storage_cfg,
+                resolved_profile,
                 None,
                 anchor.block_num,
                 anchor.block_num,
@@ -11163,6 +11227,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             None => prepare_runtime_ship(
                 &config,
                 &storage_cfg,
+                resolved_profile,
                 Some(&provider),
                 base_head.block_num,
                 initial_committed_lib,
@@ -22000,7 +22065,9 @@ mod prr052_prr078_runtime_tests {
             handle.shutdown();
             handle.wait_stopped().await?;
 
-            let store = open_runtime_ship_store(&cfg, &storage, &dir, None)?;
+            let resolved_profile = crate::profile_registry::ProfileRegistry::builtin_spring_only()
+                .resolve_spec(&cfg.spec)?;
+            let store = open_runtime_ship_store(&cfg, &storage, resolved_profile, &dir, None)?;
             assert_eq!(store.get_block_id(1)?, None);
             assert_eq!(store.trace_block_range(), (0, 0));
             assert_eq!(store.delta_block_range(), (0, 0));
@@ -22033,12 +22100,14 @@ mod prr052_prr078_runtime_tests {
         let archive = root.path().join("blocks");
         fs::create_dir(&archive)?;
         write_alcor_fixture_archive(&archive, &genesis, 100)?;
+        let resolved_profile =
+            crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&spec)?;
         let source = crate::genesis_replay::open_archive(
             &NodeStorageConfig {
                 genesis_block_log: Some(archive.clone()),
                 ..Default::default()
             },
-            &PersistedIdentity::for_profile(spec.extensions.profile, genesis.chain_id),
+            &resolved_profile.persisted_identity(genesis.chain_id),
             &genesis,
         )?
         .unwrap();
@@ -30203,8 +30272,12 @@ mod durability_cadence_tests {
         let wal = NodeStorageConfig::default().reversible_wal_settings(&cfg.data_dir);
 
         // Disabled (`None`): raw Mdbx variant, no L1 wrapper allocated.
+        let resolved_off = crate::profile_registry::ProfileRegistry::builtin_spring_only()
+            .resolve_spec(&cfg.spec)
+            .unwrap();
         let (opened_off, _, _wal_guard_off) = open_and_probe_state_with_options(
             &cfg,
+            resolved_off,
             &wal,
             MdbxOptions::default(),
             NodeDurabilityConfig::default(),
@@ -30218,8 +30291,12 @@ mod durability_cadence_tests {
         // Enabled (`Some`): MdbxCached variant with split writer + reader handles.
         let cfg_on = test_config(root.path().join("mdbx-on"), ReplayBackendKind::Mdbx);
         let wal_on = NodeStorageConfig::default().reversible_wal_settings(&cfg_on.data_dir);
+        let resolved_on = crate::profile_registry::ProfileRegistry::builtin_spring_only()
+            .resolve_spec(&cfg_on.spec)
+            .unwrap();
         let (opened_on, _, _wal_guard_on) = open_and_probe_state_with_options(
             &cfg_on,
+            resolved_on,
             &wal_on,
             MdbxOptions::default(),
             NodeDurabilityConfig::default(),
