@@ -1,0 +1,882 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "bls_g2_weighted_sum",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "BLS_PRIMITIVES2",
+  "feature_digest": "63320dd4a58212e4d32d1f58926b73ca33a247326c2a5e9fd39268d2384e011a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "points",
+   "kind": "span"
+  },
+  {
+   "name": "scalars",
+   "kind": "span"
+  },
+  {
+   "name": "n",
+   "kind": "i32"
+  },
+  {
+   "name": "out",
+   "kind": "out_span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "sources": {
+  "host": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring@e6a99f68b libraries/chain/webassembly/crypto.cpp interface::bls_g2_weighted_sum (lines 263-432): exact lengths, positive count where applicable, check_valid on decoded fields and points. Return -1 without writing on failure. Scalars are unsigned little-endian integers, not field encodings."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring@e6a99f68b libraries/chain/webassembly/runtimes/eos-vm.cpp registers BLS with REGISTER_CF_HOST_FUNCTION. webassembly/preconditions.hpp core_precondition forbids any nonempty span intersection; EOS VM validate_pointer checks bounds and requires memory."
+  },
+  "spring": {
+   "kind": "standard",
+   "ref": "Spring e6a99f68b unittests/bls_primitives_tests.cpp:320-323 bls_testg2weightedsum"
+  },
+  "algebra": {
+   "kind": "oracle",
+   "ref": "BLS12-381 group law, generator order r and affine negation (x,-y); G and 2G from Spring e6a99f68b unittests/bls_primitives_tests.cpp:127-129"
+  }
+ },
+ "cases": [
+  {
+   "id": "unit",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "4742de3e37a97f2b1044fa57d9fc53f4882e1c859bf4ae4bfdc4bf052b851b39aeef3ad2d8faf7d96ef5700f4d5db5fd81d4fba2fa82531aa8a26beced0eb3ccb6af8023449e254ae549df662f2f94a69ab0d8775f2c53829f608ead9fd41fecfed747f779ab6c1e765d53c43336c56dd32e9fae9665bd92582c427355640252e5cad12539323673ee91828dd82a1af34186a00fa0f856555ee213a3d8f2c8c05466d1a8546d8bd9509c587a81d7c13466743dd44f2d53cd33cb58d15f3bf9f9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "zero_weight",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "double",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "ac5fd8473555ad3687e49e0cf4b40e7e5124ffb2e1e1151ef1a17d476a463fc4792a8133e8f0c82d56bf2aa8c6acc7e988ca3cb873d7879ed538814a097937398deae1fc2eeb7e8d8bef45fb569df928b0edf58cb8f1ad608d80123e0621b1f56667b3e1286a6266420cb489161372177555b8e1dd42194063ff6e409625996587a9add4357214f59c4f7df2bb0497fb0c33c991740221539876635a5fe5d1bd0af73cec85c0ff68e9be933926accd5bc98e77c0ab9e4cc7d9229a05adba92f0"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "53a027b8caaa52c9781b61f30b4bf181aedb004d1e1eeae10e5e82b895b9c03b86d57ecc170f37d2a940d557395338167735c3478c2878612ac77eb5f686c8c672151e03d11481727410ba04a96206d74f120a73470e529f727fedc1f9de4e0a99984c1ed7959d99bdf34b76e9ec8de88aaa471e22bde6bf9c0091bf69da669a7856522bca8deb0a63b0820d44fb6804f3cc366e8bfddeac67899ca5a01a2e42f508c3137a3f009716416cc6d95332a43671883f5461b33826dd65fa52456d0f"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "order_minus_one",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "00000000fffffffffe5bfeff02a4bd5305d8a10908d83933487d9d2953a7ed73"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "4742de3e37a97f2b1044fa57d9fc53f4882e1c859bf4ae4bfdc4bf052b851b39aeef3ad2d8faf7d96ef5700f4d5db5fd81d4fba2fa82531aa8a26beced0eb3ccb6af8023449e254ae549df662f2f94a69ab0d8775f2c53829f608ead9fd41fec557db808865494278aa2588acdc98e7308dbaf5ac8c71106e8c03899255086494388e2961026ae417787fd383dc3e4f212cf5ff05f07aaf0a11d98ab280d8b2087a37d600ac043bfef502292f9dcc666c2de76e8f92a91e7314e27f5b5b205ec"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be013aa8247f779ab6bd8755da7753236718cf72450a53738eef9173fc766daaf79b6bc771d69efd951be887802c7c23c1b0ded30a00fa0f8550f5ee26754d7f274df785c829ff53fbc4010afdd6d062339993d21891706d56e18ceb1d80a4a4dfa13"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "order",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "01000000fffffffffe5bfeff02a4bd5305d8a10908d83933487d9d2953a7ed73"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "order_plus_one",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "02000000fffffffffe5bfeff02a4bd5305d8a10908d83933487d9d2953a7ed73"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "hex": "4742de3e37a97f2b1044fa57d9fc53f4882e1c859bf4ae4bfdc4bf052b851b39aeef3ad2d8faf7d96ef5700f4d5db5fd81d4fba2fa82531aa8a26beced0eb3ccb6af8023449e254ae549df662f2f94a69ab0d8775f2c53829f608ead9fd41fecfed747f779ab6c1e765d53c43336c56dd32e9fae9665bd92582c427355640252e5cad12539323673ee91828dd82a1af34186a00fa0f856555ee213a3d8f2c8c05466d1a8546d8bd9509c587a81d7c13466743dd44f2d53cd33cb58d15f3bf9f9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "cancel",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "53a027b8caaa52c9781b61f30b4bf181aedb004d1e1eeae10e5e82b895b9c03b86d57ecc170f37d2a940d557395338167735c3478c2878612ac77eb5f686c8c672151e03d11481727410ba04a96206d74f120a73470e529f727fedc1f9de4e0a99984c1ed7959d99bdf34b76e9ec8de88aaa471e22bde6bf9c0091bf69da669a7856522bca8deb0a63b0820d44fb6804f3cc366e8bfddeac67899ca5a01a2e42f508c3137a3f009716416cc6d95332a43671883f5461b33826dd65fa52456d0fb8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be013aa8247f779ab6bd8755da7753236718cf72450a53738eef9173fc766daaf79b6bc771d69efd951be887802c7c23c1b0ded30a00fa0f8550f5ee26754d7f274df785c829ff53fbc4010afdd6d062339993d21891706d56e18ceb1d80a4a4dfa13"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 2
+    },
+    "out": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "little_endian",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c4060653a027b8caaa52c9781b61f30b4bf181aedb004d1e1eeae10e5e82b895b9c03b86d57ecc170f37d2a940d557395338167735c3478c2878612ac77eb5f686c8c672151e03d11481727410ba04a96206d74f120a73470e529f727fedc1f9de4e0a1212b3e1286a6120420c083b15131e36994b69d87e154aa72212f4331b7110ca5e56f917ec1930403736fd2ba6169815b8ddc8917402200d9876b70b5ee57ddc2eedede2269330d0a8d1182dabf744c0a03bc3036246681274091a3f97cc930a"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "02010000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 2
+    },
+    "out": {
+     "data": {
+      "hex": "ac5fd8473555ad3687e49e0cf4b40e7e5124ffb2e1e1151ef1a17d476a463fc4792a8133e8f0c82d56bf2aa8c6acc7e988ca3cb873d7879ed538814a097937398deae1fc2eeb7e8d8bef45fb569df928b0edf58cb8f1ad608d80123e0621b1f56667b3e1286a6266420cb489161372177555b8e1dd42194063ff6e409625996587a9add4357214f59c4f7df2bb0497fb0c33c991740221539876635a5fe5d1bd0af73cec85c0ff68e9be933926accd5bc98e77c0ab9e4cc7d9229a05adba92f0"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "53a027b8caaa52c9781b61f30b4bf181aedb004d1e1eeae10e5e82b895b9c03b86d57ecc170f37d2a940d557395338167735c3478c2878612ac77eb5f686c8c672151e03d11481727410ba04a96206d74f120a73470e529f727fedc1f9de4e0a99984c1ed7959d99bdf34b76e9ec8de88aaa471e22bde6bf9c0091bf69da669a7856522bca8deb0a63b0820d44fb6804f3cc366e8bfddeac67899ca5a01a2e42f508c3137a3f009716416cc6d95332a43671883f5461b33826dd65fa52456d0f"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "full_width",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c4060653a027b8caaa52c9781b61f30b4bf181aedb004d1e1eeae10e5e82b895b9c03b86d57ecc170f37d2a940d557395338167735c3478c2878612ac77eb5f686c8c672151e03d11481727410ba04a96206d74f120a73470e529f727fedc1f9de4e0a1212b3e1286a6120420c083b15131e36994b69d87e154aa72212f4331b7110ca5e56f917ec1930403736fd2ba6169815b8ddc8917402200d9876b70b5ee57ddc2eedede2269330d0a8d1182dabf744c0a03bc3036246681274091a3f97cc930a"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    },
+    "n": {
+     "value": 2
+    },
+    "out": {
+     "data": {
+      "hex": "4742de3e37a97f2b1044fa57d9fc53f4882e1c859bf4ae4bfdc4bf052b851b39aeef3ad2d8faf7d96ef5700f4d5db5fd81d4fba2fa82531aa8a26beced0eb3ccb6af8023449e254ae549df662f2f94a69ab0d8775f2c53829f608ead9fd41fecfed747f779ab6c1e765d53c43336c56dd32e9fae9665bd92582c427355640252e5cad12539323673ee91828dd82a1af34186a00fa0f856555ee213a3d8f2c8c05466d1a8546d8bd9509c587a81d7c13466743dd44f2d53cd33cb58d15f3bf9f9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "mixed",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000053a027b8caaa52c9781b61f30b4bf181aedb004d1e1eeae10e5e82b895b9c03b86d57ecc170f37d2a940d557395338167735c3478c2878612ac77eb5f686c8c672151e03d11481727410ba04a96206d74f120a73470e529f727fedc1f9de4e0a99984c1ed7959d99bdf34b76e9ec8de88aaa471e22bde6bf9c0091bf69da669a7856522bca8deb0a63b0820d44fb6804f3cc366e8bfddeac67899ca5a01a2e42f508c3137a3f009716416cc6d95332a43671883f5461b33826dd65fa52456d0fb8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be013aa8247f779ab6bd8755da7753236718cf72450a53738eef9173fc766daaf79b6bc771d69efd951be887802c7c23c1b0ded30a00fa0f8550f5ee26754d7f274df785c829ff53fbc4010afdd6d062339993d21891706d56e18ceb1d80a4a4dfa13b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 4
+    },
+    "out": {
+     "data": {
+      "hex": "4742de3e37a97f2b1044fa57d9fc53f4882e1c859bf4ae4bfdc4bf052b851b39aeef3ad2d8faf7d96ef5700f4d5db5fd81d4fba2fa82531aa8a26beced0eb3ccb6af8023449e254ae549df662f2f94a69ab0d8775f2c53829f608ead9fd41fecfed747f779ab6c1e765d53c43336c56dd32e9fae9665bd92582c427355640252e5cad12539323673ee91828dd82a1af34186a00fa0f856555ee213a3d8f2c8c05466d1a8546d8bd9509c587a81d7c13466743dd44f2d53cd33cb58d15f3bf9f9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+    }
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "empty",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "n": {
+     "value": 0
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "wrong_count",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 2
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "short_points",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c406"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "long_points",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c4060600"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "short_scalars",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "long_scalars",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "010000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "off_curve",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "x_at_p",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "abaafffffffffeb9ffff53b1feffab1e24f6b0f6a0d23067bf1285f3844b7764d7ac4b43b6a71b4b9ae67f39ea11011a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "invalid_zero_weight",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50c69245ff05f07a864a11d400e260de35dcf8fdf4d4c65a58d6e762c790374b52f71380e6f667ac87d661b27688ad60720"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 2
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 192
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-191",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 191
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-193",
+   "inputs": {
+    "points": {
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 193
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "inputs": {
+    "points": {
+     "ptr": 65120,
+     "data": {
+      "hex": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+     }
+    },
+    "scalars": {
+     "ptr": 65312,
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65344,
+     "data": {
+      "hex": "4742de3e37a97f2b1044fa57d9fc53f4882e1c859bf4ae4bfdc4bf052b851b39aeef3ad2d8faf7d96ef5700f4d5db5fd81d4fba2fa82531aa8a26beced0eb3ccb6af8023449e254ae549df662f2f94a69ab0d8775f2c53829f608ead9fd41fecfed747f779ab6c1e765d53c43336c56dd32e9fae9665bd92582c427355640252e5cad12539323673ee91828dd82a1af34186a00fa0f856555ee213a3d8f2c8c05466d1a8546d8bd9509c587a81d7c13466743dd44f2d53cd33cb58d15f3bf9f9"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a027e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be0130128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50cbe795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "memory/out-overlap",
+   "inputs": {
+    "points": {
+     "ptr": 65120,
+     "len": 192
+    },
+    "scalars": {
+     "ptr": 65312,
+     "len": 32
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65343,
+     "len": 192
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/inputs-overlap",
+   "inputs": {
+    "points": {
+     "ptr": 65120,
+     "len": 192
+    },
+    "scalars": {
+     "ptr": 65311,
+     "len": 32
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65344,
+     "len": 192
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/out-oob",
+   "inputs": {
+    "points": {
+     "ptr": 65120,
+     "len": 192
+    },
+    "scalars": {
+     "ptr": 65312,
+     "len": 32
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65345,
+     "len": 192
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/input-oob",
+   "inputs": {
+    "points": {
+     "ptr": 65536,
+     "len": 192
+    },
+    "scalars": {
+     "ptr": 65312,
+     "len": 32
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 65344,
+     "len": 192
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "points": {
+     "ptr": 0,
+     "len": 0
+    },
+    "scalars": {
+     "ptr": 0,
+     "len": 0
+    },
+    "n": {
+     "value": 1
+    },
+    "out": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}

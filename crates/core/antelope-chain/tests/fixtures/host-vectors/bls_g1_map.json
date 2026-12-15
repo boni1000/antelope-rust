@@ -1,0 +1,432 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "bls_g1_map",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "BLS_PRIMITIVES2",
+  "feature_digest": "63320dd4a58212e4d32d1f58926b73ca33a247326c2a5e9fd39268d2384e011a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "e",
+   "kind": "span"
+  },
+  {
+   "name": "out",
+   "kind": "out_span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "sources": {
+  "host": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring@e6a99f68b libraries/chain/webassembly/crypto.cpp interface::bls_g1_map (lines 263-432): exact lengths, positive count where applicable, check_valid on decoded fields and points. Return -1 without writing on failure. Scalars are unsigned little-endian integers, not field encodings."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring@e6a99f68b libraries/chain/webassembly/runtimes/eos-vm.cpp registers BLS with REGISTER_CF_HOST_FUNCTION. webassembly/preconditions.hpp core_precondition forbids any nonempty span intersection; EOS VM validate_pointer checks bounds and requires memory."
+  },
+  "spring": {
+   "kind": "standard",
+   "ref": "AntelopeIO/spring@e6a99f68b unittests/bls_primitives_tests.cpp:489-511. Little-endian, uncompressed affine points."
+  },
+  "field": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b crypto.cpp:377-397 checks every Fp component before mapToCurve; bls12-381@472a13f1 src/fp.cpp fromBytesLE requires each coefficient below the field modulus."
+  }
+ },
+ "cases": [
+  {
+   "id": "spring/zero",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "ea5bf182f378e6fa24bc53eee8d1d0a653436c04290d68af050d2abab3058cd5c8afb12e6521cfa3d2cc70d4c85f56eeccdedd8c189156156020d41d172bd0c69c32b8954317e9aebb730aaa946d00bf1d72875cb43dae608e5f9bbe66f0d3f6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "15a40e7d0c871905db43ac11172e2f59acbc93fbd6f29750faf2d5454cfa732a37504ed19ade305c2d338f2b37a0a91133212273e76ea9ea9fdf2be2e8d42f3963cd476abce81651448cf5556b92ff40e28d78a34bc2519f71a06441990f2c09"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "spring/map-1",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "6de1c03023f2b4e454559b97266ebc1f96cd5510c4f48e2acafbe73a536a1477f2c8d1c9b5f6615d01968ea59ef4fd07"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "d38c6f2b4041f3345516966554aba729d092e556e6c74f54f8e8db65276df634eb1171289b576adbeac7d2440210dced2a4d6774e128196f828c10dcca345806d9c49cffc1005bb547297fa2912f0f72786e6dcf0f34ba2613ca4d1f9ea26df0"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "2c7390d4bfbe0ccbaae9699aab5458d62f6d1aa91938b0ab0717249ad89209cb14ee8ed764a8952415382dbbfdef2312d5b2988b1ed7e6907d73ef2335cba7f9263b63003effa44ab8d6805d6ed0f08d87919230f0cb45d9ec35b2e0615d920f"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "spring/map-2",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "d2e51018d97c13b16f9ad81abb6197f8368434b501c6f8b2d690fef722d806f49cb469d61f4bed69a124f8db3aab7512"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "29f035230f65f6fc25e8bfbfc9d93b9c18494502b26b1c4edb6b054e4e22f9777dc0045e31f952c55be2044b2fc062e81b7c4be56fda04b95518d54522b5e0b3846059904c49663230df97c3b21980c2410edce2f9d40d0a3f6a2b394e83fcf2"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "d60fcadcf09a0903da1740403626c463e7b6bafd4d94e3b12494fab1b1dd0688823ffba1ce06ad3aa41dfbb4d03f9d17e483b41a9025fb46aae72abadd4a1f4c7b9fa66fb3b699cdcf20683c4de67f3dbef1231d062bf2f5c095d4c6b17c030d"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "spring/map-3",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "094956e84809a27f467de542a0149629866eb5b9ec353e267b0bef3e0836effe055c6f85278857b8846dde301dd1930e"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "50fbcfe26d7eb624a9f7b32f1d5de8f9047287fef4c29773495805c58c79490725b6454e176b4962df2e2181389955ea77485755157fbdc5c1ec2ddd85483aaeb175c5a69f17507917a19ab8c2bf7acd25b32886f522fe2d2e628c9ed044adf6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "af04301d928149db56084cd0e2a21706fb8d78010b3d688cb6a7fa3a7386b6f8da49bab1e894b69d20d1de7ec766aa1588b7a8aaea80423a3e13d2227ab7c5514e8a3a5960e8af86e85e65473d408532da4cd7790add01d2d19d73612fbb5209"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "spring/map-4",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "3a1acb866b91c2cb46858c70509b9789363b34479bbd65e216c9d91c52512a63464decd8e60bd27470d1551148415a01"
+     }
+    },
+    "out": {
+     "data": {
+      "hex": "1178fb572d6aab58dcb37a666c72b90521ba6a524596fcb9a055cfd6b69dd1bd8c0b65427b2517ca867c91ef1a73cdf935f402d8398dbe88a0e2cf819f8b5acfc4cc66e0ec0b57379b8e853179b4ce0e5c678b69ffa5c4bcb8dbaac10102b4f6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "ee8704a8d29554a7234c8599938d46fade4595adba6903465faa302949622e4273f49abd84dae83579836e10e58c3206ca0bfd27c67241775f1d307e6074a5303b33991f13f4a8c864717ace864b31f1a3987496005a3b434724553efefd4b09"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "field/first-modulus",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "abaafffffffffeb9ffff53b1feffab1e24f6b0f6a0d23067bf1285f3844b7764d7ac4b43b6a71b4b9ae67f39ea11011a"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "field"
+  },
+  {
+   "id": "field/noncanonical",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "field"
+  },
+  {
+   "id": "size/empty",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/input-short",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/input-long",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-95",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 95
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/out-97",
+   "inputs": {
+    "e": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 97
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "inputs": {
+    "e": {
+     "ptr": 65392,
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "out": {
+     "ptr": 65440,
+     "data": {
+      "hex": "ea5bf182f378e6fa24bc53eee8d1d0a653436c04290d68af050d2abab3058cd5c8afb12e6521cfa3d2cc70d4c85f56eeccdedd8c189156156020d41d172bd0c69c32b8954317e9aebb730aaa946d00bf1d72875cb43dae608e5f9bbe66f0d3f6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "15a40e7d0c871905db43ac11172e2f59acbc93fbd6f29750faf2d5454cfa732a37504ed19ade305c2d338f2b37a0a91133212273e76ea9ea9fdf2be2e8d42f3963cd476abce81651448cf5556b92ff40e28d78a34bc2519f71a06441990f2c09"
+    }
+   },
+   "source": "spring"
+  },
+  {
+   "id": "memory/out-overlap",
+   "inputs": {
+    "e": {
+     "ptr": 65392,
+     "len": 48
+    },
+    "out": {
+     "ptr": 65439,
+     "len": 96
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/out-oob",
+   "inputs": {
+    "e": {
+     "ptr": 65392,
+     "len": 48
+    },
+    "out": {
+     "ptr": 65441,
+     "len": 96
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/input-oob",
+   "inputs": {
+    "e": {
+     "ptr": 65536,
+     "len": 48
+    },
+    "out": {
+     "ptr": 65440,
+     "len": 96
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "e": {
+     "ptr": 0,
+     "len": 0
+    },
+    "out": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}

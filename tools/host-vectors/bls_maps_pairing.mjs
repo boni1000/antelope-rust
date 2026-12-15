@@ -1,0 +1,189 @@
+// Published little-endian answers from AntelopeIO/spring@e6a99f68b,
+// unittests/bls_primitives_tests.cpp (MIT). No runtime reference library needed.
+
+// bls_testpairing:410-414, 418-422.
+export const g1 =
+  "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117" +
+  "e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308";
+export const g2 =
+  "b8bd21c1c85680d4efbb05a82603ac0b77d1e37a640b51b4023b40fad47ae4c65110c52d27050826910a8ff0b2a24a02" +
+  "7e2b045d057dace5575d941312f14c3349507fdcbb61dab51ab62099d0d06b59654f2788a0d3ac7d609f7152602be013" +
+  "0128b808865493e189a2ac3bccc93a922cd16051699a426da7d3bd8caa9bfdad1a352edac6cdc98c116e7d7227d5e50c" +
+  "be795ff05f07a9aaa11dec5c270d373fab992e57ab927426af63a7857e283ecb998bc22bb0d2ac32cc34a72ea0c40606";
+const generatorPair =
+  "b68917caaa0543a808c53908f694d1b6e7b38de90ce9d83d505ca1ef1b442d2727d7d06831d8b2a7920afc71d8eb5012" +
+  "0f17a0ea982a88591d9f43503e94a8f1abaf2e4589f65aafb7923c484540a868883432a5c60e75860b11e5465b1c9a08" +
+  "873ec29e844c1c888cb396933057ffdd541b03a5220eda16b2b3a6728ea678034ce39c6839f20397202d7c5c44bb6813" +
+  "4f93193cec215031b17399577a1de5ff1f5b0666bdd8907c61a7651e4e79e0372951505a07fa73c25788db6eb8023519" +
+  "a5aa97b51f1cad1d43d8aabbff4dc319c79a58cafc035218747c2f75daf8f2fb7c00c44da85b129113173d4722f5b201" +
+  "b6b4454062e9ea8ba78c5ca3cadaf7238b47bace5ce561804ae16b8f4b63da4645b8457a93793cbd64a7254f15078101" +
+  "9de87ee42682940f3e70a88683d512bb2c3fb7b2434da5dedbb2d0b3fb8487c84da0d5c315bdd69c46fb05d23763f219" +
+  "1aabd5d5c2e12a10b8f002ff681bfd1b2ee0bf619d80d2a795eb22f2aa7b85d5ffb671a70c94809f0dafc5b73ea2fb06" +
+  "57bae23373b4931bc9fa321e8848ef78894e987bff150d7d671aee30b3931ac8c50e0b3b0868effc38bf48cd24b4b811" +
+  "a2995ac2a09122bed9fd9fa0c510a87b10290836ad06c8203397b56a78e9a0c61c77e56ccb4f1bc3d3fcaea7550f3503" +
+  "efe30f2d24f00891cb45620605fcfaa4292687b3a7db7c1c0554a93579e889a121fd8f72649b2402996a084d2381c504" +
+  "3166673b3849e4fd1e7ee4af24aa8ed443f56dfd6b68ffde4435a92cd7a4ac3bc77e1ad0cb728606cf08bf6386e5410f";
+const fourG1 =
+  "9242b29b93c61f033f960880f1f1fd98ab7a0973f4af51e116ccf7fddef30e969f81171672612d1b9e17506df16d9415" +
+  "2f8ee0d5dd3659c8411d717dd03d0d9600597470cfe1d8acc3772d8ffad57152e78cd05ec59b3d5c8e0b1c8c89ede40a" +
+  "1c3ba9cddda02dd8bbc15562bdcaf2f1216c3c3763cf2578b2fb1dbd473b15e464c1e5060c1ce1985af46393c896c90f" +
+  "53593395b3830e85f203e559c191bbeda8e67b263cb1b0d2a9fe8232e2d513b25c90d42fff59770583546adb2f6de813" +
+  "3d2570b6ce051e42cef043f59838540ddd57d825d6b31bf85852059e0027f3cde7acd48d01ab7ff6a243a73046098702" +
+  "fe0ea3661ebd03aba475f8305bc40e2334e1affbba4fe683d9d86a82fbee2415899ef14edb8831393ba0dcc3bd496e12" +
+  "f6e44ef94f44de4fa3586008125e3f351c54e5c106339f26db74b4d5c675fce7471f9bb6ce6249d59b2b98dcd5b0e601" +
+  "35c42c797b19115242f897977e1980f1ee5f9687af05223da07d5a6012730ff07c735c3995e842bc09cbd4ff535cfe0d";
+const fourG2 =
+  "e3e8508bf6727b1b0999f8b65ffbfd71ad2ecb67b9bee6c57467e97b1769d22d89f821fa9233a93f87c991e6f1671214" +
+  "abd95421f0ec7a3a805e890b204e78d9344121045507a28684b93993d223b7d977a318613be2dcf326353d067fed1f09" +
+  "bec07dfab6eebf20e14af2d2fc7935b4779e85dc255d9f87a4e7732767803abde70a794154a8eaa69ff36ac04db6f70b" +
+  "a27c17660b56b15a6f0b42e5b9e2a0031e371827a41be40416818490eae20ac3402387c543e456272bf477b4e6646c13" +
+  "fc29abad46163be661b80d8a99f8243c946702131a32695d0bebbf26ba23bae9e9cb6926544ac895e0ecf9e2ff9e1207" +
+  "e743434a148da90f6163bdcb0eaf78a877d2ded8445ad37f88428ace820a0e300ea8653a3dabdb402f3c1438a7549c09" +
+  "7436783a40f6177716f0561785b1edd02a83b43d04a4b3858b158de8b74d334421dc9b2d8873b22ec51797142b6c9104" +
+  "948fa5c4746251791febf4cc62ed7afed4d4d5301168e0b5d5b7ada253f3f18988c3c8d3d4e06d1b819120068b2d5913" +
+  "1e8e77e518d8cb791e3c022d88d3f8a6a78b7f6b31b54bad80ca6d5c74a24e2fc2514581bcaa06b4a4ce38f9aa390617" +
+  "3a1557bb089dcc5f4a0bb739610fbe5cf247dfe4eda2fede230efa823e772483cc4c1a1161ec617876db25a37e156002" +
+  "e8cb0b3dc76313c84429621452fe30b3dd1b160e7dd4f477ff8bea01d86786831f95d1c3d40e40cb0acddcdfcb9d3912" +
+  "1af50414e4ac7a4d148c641c13d620c08b139b33d31f0d14e7fdd7b8afafa7385f7aac7b200d26e1ab6686b92c58dd17" +
+  "098b370dcc1b6257476dc3fa9e02bce297706cbd67eee816e3df38556a6bdd6f6c07187e4b51426734470a052d7fbe08" +
+  "fdee46b80f60ffb4a5337403c5a1f9f133a9c744a2e122e68e03ea41a6bdc00e0413030b065224f23ce7e3ebd99f2614" +
+  "24bef4e4bbb4d31808c204c4c643da0a121a17a009043905a1dbab772d170df99031b46bb89acb0f57b6aab535287617" +
+  "13f00547c1c45afd31017b8f6477522461b28714e2c0f8643de662489ac0e01f33a8aaba642f48de3e04432e5ec7e203";
+const fourPair =
+  "3accf1d0f0e50270fc76410f57eaf2a96acc165eebce48e3c6cec5932cadfed270a698919156a54f923a262e3ef79417" +
+  "96c8cb3693d4365349fd2eee88dfd1e6b594582dddc512c32a780bcc426a97d87e1f76d7c6a15a559d2029fe6e0f3317" +
+  "be03dc9c4de6d95b33600d89f5f7210527e98c4533e4c6a2bcf19a460ea2a6cea375a2623647b05c643aa5f2c3a3f10f" +
+  "2bb589eaeabbf087cf5080a17f7a360ac9db7210eeaac2f02a52a571e37d8645c1217324cf657cb50ce73181512c0b0e" +
+  "ccda43a3593cb2cbfa3bda81c31e16b7ec0cc8df0cd51d0871defa799d261baa652b2d56032ee9894c7c0d695c89250e" +
+  "4b83ecc53f2fbb6da14cf9c3d53f3936c16e050b0407e7bdaf7f47b7cfb814bee9d45addb7229d81e6e278aae4d1e30d" +
+  "a342ac502f0d329ff2ce4abf72374fa858aa594bfa793c0baade9d54cc497dcb849dbc65f51d50fae34111e1e55eae0c" +
+  "0da4a2a5762a9acc594e8ce9a2a304b236b28b092762d6feca7765c42dbb06c11ce6c04ebedf8c11fabe2e473d6efe06" +
+  "ec39692962464216a1d30730aadc370f2fe59ebae19913890f14ee942f89f5f13471bc00b91be0c57280ffc253a8960e" +
+  "74bd6f1d13ca101094d917778b4d90381a64dc786630fe58359f9ac634efa11d10b4f2408357b8be3963a768d99ca301" +
+  "e7ae8e9df45be75cc3ba4f2968129cc6a9b0db9cb9c63e592dd6972c84f9b73c70653d7d4b89961746c68e23c49bde19" +
+  "fecfcdf6dc5c7fb3237aa448059428c4c136bde48a8ff5d748a7ce294514c507980d6b805fed1604d1c3b321f152b107";
+
+// bls_testg1map:489-511 and bls_testg2map:558-580.
+const g1Map = [
+  [
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "15a40e7d0c871905db43ac11172e2f59acbc93fbd6f29750faf2d5454cfa732a37504ed19ade305c2d338f2b37a0a911" +
+    "33212273e76ea9ea9fdf2be2e8d42f3963cd476abce81651448cf5556b92ff40e28d78a34bc2519f71a06441990f2c09",
+  ],
+  [
+    "6de1c03023f2b4e454559b97266ebc1f96cd5510c4f48e2acafbe73a536a1477f2c8d1c9b5f6615d01968ea59ef4fd07",
+    "2c7390d4bfbe0ccbaae9699aab5458d62f6d1aa91938b0ab0717249ad89209cb14ee8ed764a8952415382dbbfdef2312" +
+    "d5b2988b1ed7e6907d73ef2335cba7f9263b63003effa44ab8d6805d6ed0f08d87919230f0cb45d9ec35b2e0615d920f",
+  ],
+  [
+    "d2e51018d97c13b16f9ad81abb6197f8368434b501c6f8b2d690fef722d806f49cb469d61f4bed69a124f8db3aab7512",
+    "d60fcadcf09a0903da1740403626c463e7b6bafd4d94e3b12494fab1b1dd0688823ffba1ce06ad3aa41dfbb4d03f9d17" +
+    "e483b41a9025fb46aae72abadd4a1f4c7b9fa66fb3b699cdcf20683c4de67f3dbef1231d062bf2f5c095d4c6b17c030d",
+  ],
+  [
+    "094956e84809a27f467de542a0149629866eb5b9ec353e267b0bef3e0836effe055c6f85278857b8846dde301dd1930e",
+    "af04301d928149db56084cd0e2a21706fb8d78010b3d688cb6a7fa3a7386b6f8da49bab1e894b69d20d1de7ec766aa15" +
+    "88b7a8aaea80423a3e13d2227ab7c5514e8a3a5960e8af86e85e65473d408532da4cd7790add01d2d19d73612fbb5209",
+  ],
+  [
+    "3a1acb866b91c2cb46858c70509b9789363b34479bbd65e216c9d91c52512a63464decd8e60bd27470d1551148415a01",
+    "ee8704a8d29554a7234c8599938d46fade4595adba6903465faa302949622e4273f49abd84dae83579836e10e58c3206" +
+    "ca0bfd27c67241775f1d307e6074a5303b33991f13f4a8c864717ace864b31f1a3987496005a3b434724553efefd4b09",
+  ],
+];
+const g2Map = [
+  [
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "cebf24b3a427ffb720bdd7a6db5d078bf161cd790cec449d9b1dd32dd013f466e29cc28d8419e6d5f9eec96e89208301" +
+    "928865ac51d20bb4d44daec3277a8a42fa6fe995fa25706db09fe33db90d41237efaebb3862e2db05ba3b51821d1670a" +
+    "4159c35b8671620078d842a0c743b14f6034d3a00651f55df8e6cb9038d1ca95b8d2ba46326b2521c3a2d14436e06002" +
+    "5cdfaa769a6e8030aebdee3c9a26c627ae764f9b196d26707fac12617c0e4ecf183fe605589d6707da0b3fa47797c604",
+  ],
+  [
+    "1449dbb73bbcb48b3b752e02dfa0edb5ede9419d8b601d3caf6d4298447b1db2fad35b44e4203eb885f3ad27785d770e" +
+    "ca5e3e2d0530cf2d49254ead13700b8277167500205e7f30efce24ae70d4b1fb160aa7ca820ce7b767a21b7107bc5f02",
+    "4d9e217a0f270f7b3857dade18b09df0ac351a80a32e9317d58c730cfdf2681e37c763c4ae047ef0f9470bdafa4b7e02" +
+    "b89873bfd72bd20a5e9a64d6c191db420f002d04c951f7715a7e44b154c8ecd133220028a93cfa9d9fbfec7bb733430d" +
+    "a73dd04ed8249a290af8e2f7877127c09382737d1206b023f17eab887fe27dc4e62473b3ed8f21dc6d51efa9cb743605" +
+    "db76e8502a1adf2b1cc72e8a5499084e7ef4cc166727fcd9e8846874b6af1f7b0a7af30410a4027e440dea77c76dc70c",
+  ],
+  [
+    "db4f64b6ead6e1a545fc454e24f0ee0cc9335ee6ee1b8eb70550c8d32312cd663a064fb651284b7cbaa8b5e41cb35a04" +
+    "cbbd1c96af164e0a97ce331daacd180ff7d3308d364aa956799902525dbf4180590fb246355a0174eb1d2afddba77018",
+    "7bf905347dcb42821d7deb674a9fc052835f12dba6b04fcd7ac581160ac31c45435354385ad4dc8954e5b2b51c9f3409" +
+    "7827945d3c30a398927583560ba680f70dc872012cd034370cb5c2c1824e5292c53485f4ba5d9156c067af407bf8f018" +
+    "11b89684098a5e9914b5247a6a1f612b9885c8613ba4c1439577397d9d2742ea83fdf00b23b8f5122574c7b2ded9f202" +
+    "c0631f446ee9afaa967fc4da3bd02b3ac59207ab71b452d62bd37b06abca7ae19bf36ece41797b94ab89c61b34baa210",
+  ],
+  [
+    "b4108d552274d175fd4e52dd766ff396a4f365c102e0ef7b4d266f220ec67eefab48ac15d1db0d98ba31cda435616e0b" +
+    "deb51952b044ce0f64b5d42199d9560ed0175f3d2c58af07909d29db4480c1b417dfbf7f1af274648adb54b029e38f08",
+    "f74a6a357dc6a1fb33344f60898ab9eb29c68170727136b26d943249fbbd9393bd893846ea0d43250d4fd37737e49f14" +
+    "63d11827561e80cda0f6ead2cd3c84d4be6d99d61fa4cbc41cce534af2cf3d1b3fc31ccecc1259cfc7530a93c58e8019" +
+    "51454f38f693d2d763e0f993c202151d873eefec3e90507cea6232cb3c0061f254a2f4b5872098b23362763a79d6c004" +
+    "333e0e02ad077c8a3683d63827becf20c88a9b7a63bbac739bc3a4f659d119df2f5853e371a25c803fc8301c393e7804",
+  ],
+  [
+    "7e4dda81ee149d8b6b43a1a89c6f80d07b5fa93bff73215bd3c8677c671348b477a8912deba95a298574d64706b5450f" +
+    "b6fb07b9be96d4b87d677eeab47bc473ad7dc44c286b9e63b949ac64fb5b56e09638f48847238c18c1e4056aa616df03",
+    "5255e92a8a5338d96668c82f7303900657c50e4e4eed48a79808d7bed8321fa27c2db96a79d1d79a667484bf2c150408" +
+    "3ac69f5e8625b05e1b5a16513a98b119eb297ba5474ebe89b7fa0498ebc787a0a6134626b62e3770784886c894008e0b" +
+    "3abe627685e82eec72618f1e10afa131defa621dc57eb6d95ab25f251600776791f1f34afe032cd31a28d72d24c8e509" +
+    "493406a4e3f38b15bbf3f648ad03d1d1a2232db91a781fc109e8dd9d8d4e5bf76639883c0cb06b93a315ce8e060fc814",
+  ],
+];
+
+const known = (lines) => ({
+  kind: "standard",
+  ref: `AntelopeIO/spring@e6a99f68b unittests/bls_primitives_tests.cpp:${lines}. Little-endian, uncompressed affine points.`,
+});
+
+export function mapAndPairingCases({ vectors, le, p }) {
+  for (const [name, answers, lines] of [["bls_g1_map", g1Map, "489-511"], ["bls_g2_map", g2Map, "558-580"]]) {
+    const input = answers[0][0];
+    const v = vectors(name, ["e"], input.length, {
+      spring: known(lines),
+      field: { kind: "rule", ref: "Spring e6a99f68b crypto.cpp:377-397 checks every Fp component before mapToCurve; " +
+        "bls12-381@472a13f1 src/fp.cpp fromBytesLE requires each coefficient below the field modulus." },
+    });
+    answers.forEach(([e, out], i) => v.ok(i === 0 ? "spring/zero" : `spring/map-${i}`, [e], out, "spring"));
+    v.fail("field/first-modulus", [le(p) + input.slice(96)], "field");
+    v.fail("field/noncanonical", ["ff".repeat(input.length / 2)], "field");
+    if (name === "bls_g2_map") v.fail("field/second-modulus", [le(0n) + le(p)], "field");
+    v.fail("size/empty", [""]);
+    v.fail("size/input-short", [input.slice(2)]);
+    v.fail("size/input-long", [input + "00"]);
+  }
+
+  const pair = vectors("bls_pairing", ["g1_points", "g2_points", "n"], 576, {
+    spring: known("410-422"),
+    identity: { kind: "oracle", ref: "Bilinearity: e(P,Q)e(-P,Q)=1 and an infinity argument contributes 1. " +
+      "Spring bls12-381@472a13f1 src/pairing.cpp add_pair/calculate; src/fp.cpp fp12::one, toBytesLE put c0 first." },
+    points: { kind: "rule", ref: "Spring e6a99f68b crypto.cpp:357-375 decodes both points of every pair before add_pair. " +
+      "bls12-381@472a13f1 src/g.cpp fromAffineBytesLE checks canonical components and the curve equation." },
+  });
+  pair.ok("spring/generators", [g1, g2, 1], generatorPair, "spring");
+  pair.ok("spring/four-pairs", [fourG1, fourG2, 4], fourPair, "spring");
+  const infinity1 = "00".repeat(96);
+  const infinity2 = "00".repeat(192);
+  const one = le(1n, 576);
+  const y = BigInt("0x" + Buffer.from(g1.slice(96), "hex").reverse().toString("hex"));
+  const negative = g1.slice(0, 96) + le(p - y);
+  pair.ok("identity/g1-infinity", [infinity1, g2, 1], one, "identity");
+  pair.ok("identity/g2-infinity", [g1, infinity2, 1], one, "identity");
+  pair.ok("identity/cancel", [g1 + negative, g2 + g2, 2], one, "identity");
+  pair.ok("identity/skip-infinity", [infinity1 + g1, g2 + g2, 2], generatorPair, "identity");
+  const invalid1 = le(1n) + le(1n);
+  const invalid2 = (le(1n) + le(0n)).repeat(2);
+  pair.fail("point/off-curve-g1", [invalid1, g2, 1], "points");
+  pair.fail("point/off-curve-g2", [g1, invalid2, 1], "points");
+  pair.fail("point/invalid-opposite-infinity", [infinity1, invalid2, 1], "points");
+  pair.fail("point/second-g1-modulus", [g1 + le(p) + g1.slice(96), g2 + g2, 2], "points");
+  pair.fail("point/second-g2-modulus", [g1 + g1, g2 + g2.slice(0, -96) + le(p), 2], "points");
+  pair.fail("size/zero-pairs", ["", "", 0]);
+  pair.fail("size/zero-count", [g1, g2, 0]);
+  pair.fail("size/count-too-large", [g1, g2, 2]);
+  pair.fail("size/g1-short", [g1.slice(2), g2, 1]);
+  pair.fail("size/g2-long", [g1, g2 + "00", 1]);
+}
