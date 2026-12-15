@@ -6373,6 +6373,30 @@ impl TxDeadline {
         self.is_cancelled() || self.hard_cap.is_some_and(|cap| Instant::now() >= cap)
     }
 
+    /// Returns `true` iff a node-imposed cutoff, not the transaction's own budget, is the
+    /// limit this deadline stops the transaction at: the transaction was cancelled, or the
+    /// hard cap falls strictly before the end of `own_budget_us` of billed time counted from
+    /// `tx_start`. A compile pause moves the end of the transaction's budget and leaves the
+    /// hard cap where it is.
+    ///
+    /// The answer comes from the limits and never from the clock, so a trap that is delivered
+    /// late cannot turn the node's cutoff into a failure of the transaction. Spring decides
+    /// the same way, when it arms the timer and when it resumes it after a pause
+    /// (`transaction_context.cpp:220`, `resume_billing_timer`): the block deadline replaces
+    /// the transaction's own only when it is strictly earlier.
+    fn node_cutoff_binds(&self, tx_start: Instant, own_budget_us: u64) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        let Some(cap) = self.hard_cap else {
+            return false;
+        };
+        tx_start
+            .checked_add(Duration::from_micros(own_budget_us))
+            .and_then(|end| end.checked_add(self.paused))
+            .is_none_or(|own_end| cap < own_end)
+    }
+
     #[inline]
     fn host_deadline(&self) -> Option<Instant> {
         self.deadline
@@ -6472,18 +6496,26 @@ fn classify_deadline_err(
     if let TxCpuBillingMode::Producing {
         tx_start,
         tx_self_cap_us,
+        own_budget_us,
         greylist_cpu_cap_us,
         subjective_cpu_cap_us,
+        remaining_block_cpu_us,
         ..
     } = billing_mode
     {
-        let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
-        if tx_deadline.hit_node_cutoff() && elapsed_us < *tx_self_cap_us {
+        // A limit of the block, not of the transaction, comes first: the production cutoff
+        // or the CPU left in the block. The transaction is deferred however late it was
+        // stopped. Spring reports the limit its timer was armed from in the same way
+        // (`deadline_exception_code`), and on a tie the transaction's own limit wins.
+        if tx_deadline.node_cutoff_binds(*tx_start, *own_budget_us)
+            || *remaining_block_cpu_us < *own_budget_us
+        {
             return TxExecError::TransientBudget(ChainError::ValidationFailed {
                 block_num,
                 reason,
             });
         }
+        let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
         if elapsed_us >= *tx_self_cap_us {
             return TxExecError::Permanent(ChainError::ValidationFailed { block_num, reason });
         }
@@ -6750,6 +6782,10 @@ enum TxCpuBillingMode<'a> {
         tx_start: Instant,
         min_cpu_us: u32,
         tx_self_cap_us: u64,
+        /// The billed time the transaction's own limits allow it: the least of
+        /// `tx_self_cap_us`, the subjective cap and the greylist cap with its leeway. The
+        /// deadline is armed from this, the CPU left in the block and the production cutoff.
+        own_budget_us: u64,
         greylist_cpu_cap_us: Option<u64>,
         subjective_cpu_cap_us: Option<u64>,
         remaining_block_cpu_us: u64,
@@ -7402,17 +7438,20 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         None => u64::MAX,
     };
 
-    let mut effective_budget_us = tx_self_cap_us
-        .min(remaining_block_cpu_us)
-        .min(remaining_prod_us);
+    // The transaction's own limits first, kept apart from the block's: which of the two the
+    // deadline was armed from decides whether a stop defers the transaction or fails it.
+    let mut own_budget_us = tx_self_cap_us;
     // `effective_subjective_cap` already includes `+ leeway_us` (Spring transaction_context.cpp:229).
     if let Some(sub_cap) = effective_subjective_cap {
-        effective_budget_us = effective_budget_us.min(sub_cap);
+        own_budget_us = own_budget_us.min(sub_cap);
     }
     if let Some(gl_cpu) = greylist_cpu_limit {
-        effective_budget_us = effective_budget_us.min(gl_cpu.saturating_add(leeway_us));
+        own_budget_us = own_budget_us.min(gl_cpu.saturating_add(leeway_us));
     }
-    let effective_budget_us = effective_budget_us.max(1);
+    let effective_budget_us = own_budget_us
+        .min(remaining_block_cpu_us)
+        .min(remaining_prod_us)
+        .max(1);
     let tx_deadline = TxDeadline::from_budget(tx_start, effective_budget_us, production_deadline);
 
     execute_transaction_body(
@@ -7431,6 +7470,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             tx_start,
             min_cpu_us: cfg.min_transaction_cpu_usage,
             tx_self_cap_us,
+            own_budget_us,
             greylist_cpu_cap_us: greylist_cpu_limit,
             subjective_cpu_cap_us: effective_subjective_cap,
             remaining_block_cpu_us,
@@ -7961,6 +8001,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             tx_start,
             min_cpu_us,
             tx_self_cap_us,
+            own_budget_us: _,
             greylist_cpu_cap_us,
             subjective_cpu_cap_us,
             remaining_block_cpu_us,
@@ -9183,6 +9224,7 @@ mod tests {
             tx_start: start,
             min_cpu_us: 100,
             tx_self_cap_us,
+            own_budget_us: tx_self_cap_us,
             greylist_cpu_cap_us: None,
             subjective_cpu_cap_us: None,
             remaining_block_cpu_us: 1_000_000,
@@ -9192,6 +9234,7 @@ mod tests {
             tx_start: start,
             min_cpu_us: 100,
             tx_self_cap_us: 1_000_000,
+            own_budget_us: 0,
             greylist_cpu_cap_us: Some(0),
             subjective_cpu_cap_us: None,
             remaining_block_cpu_us: 1_000_000,
@@ -9251,6 +9294,86 @@ mod tests {
             other.into_tx_error(&speculative, &deadline, 7, alice, &act, ""),
             TxExecError::NonDeterministic(_)
         ));
+    }
+
+    /// Block production decides what stopped a transaction from the limits its deadline was
+    /// armed from. Every case here classifies the stop long after every limit has passed,
+    /// as happens when a trap is delivered late on a busy machine.
+    #[test]
+    fn block_production_classifies_a_late_stop_by_the_limit_that_was_armed() {
+        const LATE: Duration = Duration::from_millis(500);
+        let tx_start = Instant::now()
+            .checked_sub(LATE)
+            .expect("the clock has run for half a second");
+        let at = |us| tx_start + Duration::from_micros(us);
+        let producing = |own_budget_us, subjective, remaining_block_cpu_us, cutoff| {
+            TxCpuBillingMode::Producing {
+                tx_start,
+                min_cpu_us: 100,
+                tx_self_cap_us: 30_000,
+                own_budget_us,
+                greylist_cpu_cap_us: None,
+                subjective_cpu_cap_us: subjective,
+                remaining_block_cpu_us,
+                production_deadline: cutoff,
+            }
+        };
+        let classify = |mode: &TxCpuBillingMode<'_>, deadline: &TxDeadline| {
+            classify_deadline_err(mode, deadline, 7, "DeadlineExceeded".into())
+        };
+        let deferred = |e: TxExecError| matches!(e, TxExecError::TransientBudget(_));
+        let failed = |e: TxExecError| matches!(e, TxExecError::Permanent(_));
+
+        // The production cutoff comes before the transaction's own 30 ms: deferred, although
+        // by now the transaction has also run past its own cap.
+        let cutoff = Some(at(5_000));
+        let deadline = TxDeadline::from_budget(tx_start, 5_000, cutoff);
+        assert!(deferred(classify(
+            &producing(30_000, None, 1_000_000, cutoff),
+            &deadline
+        )));
+
+        // The CPU left in the block comes first, and there is no cutoff: deferred.
+        let deadline = TxDeadline::from_budget(tx_start, 5_000, None);
+        assert!(deferred(classify(
+            &producing(30_000, None, 5_000, None),
+            &deadline
+        )));
+
+        // The transaction's subjective cap comes before the cutoff: it fails, although the
+        // cutoff has passed as well by the time the stop is classified.
+        let cutoff = Some(at(12_000));
+        let deadline = TxDeadline::from_budget(tx_start, 10_000, cutoff);
+        assert!(failed(classify(
+            &producing(10_000, Some(10_000), 1_000_000, cutoff),
+            &deadline
+        )));
+
+        // A tie goes to the transaction's own limit, as in Spring.
+        let cutoff = Some(at(10_000));
+        let deadline = TxDeadline::from_budget(tx_start, 10_000, cutoff);
+        assert!(failed(classify(
+            &producing(10_000, Some(10_000), 10_000, cutoff),
+            &deadline
+        )));
+
+        // A compile pause moves the end of the transaction's budget past the cutoff, which
+        // stays where it is: deferred.
+        let cutoff = Some(at(12_000));
+        let mut deadline = TxDeadline::from_budget(tx_start, 10_000, cutoff);
+        deadline.pause_for(Duration::from_micros(5_000));
+        assert!(deferred(classify(
+            &producing(10_000, Some(10_000), 1_000_000, cutoff),
+            &deadline
+        )));
+
+        // A cancelled transaction is deferred whatever its limits are.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let deadline = TxDeadline::from_budget_with_cancel(tx_start, 10_000, None, Some(cancelled));
+        assert!(deferred(classify(
+            &producing(10_000, Some(10_000), 1_000_000, None),
+            &deadline
+        )));
     }
 
     #[test]
