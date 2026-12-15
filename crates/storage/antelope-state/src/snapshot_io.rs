@@ -94,38 +94,27 @@ impl Default for SnapshotLoadOptions {
     }
 }
 
-const SEC_HEADER: &str = "eosio::chain::chain_snapshot_header";
-const SEC_BLOCK_STATE: &str = "eosio::chain::block_state";
-const SEC_ACCOUNT: &str = "eosio::chain::account_object";
-const SEC_ACCOUNT_META: &str = "eosio::chain::account_metadata_object";
-const SEC_ACCOUNT_RAM_CORR: &str = "eosio::chain::account_ram_correction_object";
-const SEC_GLOBAL_PROP: &str = "eosio::chain::global_property_object";
-const SEC_PROTOCOL_STATE: &str = "eosio::chain::protocol_state_object";
-const SEC_DYN_GLOBAL_PROP: &str = "eosio::chain::dynamic_global_property_object";
-const SEC_BLOCK_SUMMARY: &str = "eosio::chain::block_summary_object";
-const SEC_TRANSACTION: &str = "eosio::chain::transaction_object";
-const SEC_GEN_TRANSACTION: &str = "eosio::chain::generated_transaction_object";
-const SEC_TABLE_ID: &str = "eosio::chain::table_id_object";
-const SEC_CODE: &str = "eosio::chain::code_object";
-const SEC_KEY_VALUE: &str = "eosio::chain::key_value_object";
-const SEC_INDEX64: &str = "eosio::chain::index64_object";
-const SEC_INDEX128: &str = "eosio::chain::index128_object";
-const SEC_INDEX256: &str = "eosio::chain::index256_object";
-const SEC_INDEX_DOUBLE: &str = "eosio::chain::index_double_object";
-const SEC_INDEX_LONG_DOUBLE: &str = "eosio::chain::index_long_double_object";
-// Spring permission ID 0 refers to the usage object created for the first real permission.
-const META_FIRST_PERMISSION: &[u8] = b"spring_first_permission:v1";
-const SEC_PERMISSION: &str = "eosio::chain::permission_object";
-const SEC_PERMISSION_LINK: &str = "eosio::chain::permission_link_object";
-const SEC_RESOURCE_LIMITS: &str = "eosio::chain::resource_limits::resource_limits_object";
-const SEC_RESOURCE_USAGE: &str = "eosio::chain::resource_limits::resource_usage_object";
-const SEC_RESOURCE_LIMITS_STATE: &str =
-    "eosio::chain::resource_limits::resource_limits_state_object";
-const SEC_RESOURCE_LIMITS_CONFIG: &str =
-    "eosio::chain::resource_limits::resource_limits_config_object";
-
-const META_TRAIL_PREFIX: &[u8] = b"trail:";
-const META_UNKNOWN_PREFIX: &[u8] = b"unk:";
+mod registry;
+use registry::names::*;
+pub use registry::{
+    CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,
+    CoreSectionDescriptor, MAX_MODULE_META_KEY_SUFFIX_LEN, MAX_MODULE_META_KEYS,
+    MAX_MODULE_ROW_KEY_LEN, MAX_MODULE_ROW_VALUE_LEN, MAX_MODULE_SECTION_PAYLOAD_BYTES,
+    MAX_MODULE_SNAPSHOT_SECTIONS, MAX_SNAPSHOT_SECTION_NAME_LEN, MODULE_META_KEY_PREFIX,
+    MODULE_ROW_BUDGET_OVERHEAD_BYTES, MODULE_TABLE_ROW_META_PREFIX, ModuleMetaKey,
+    ModuleSectionOutput, ModuleSectionReadFn, ModuleSectionWriteFn, ModuleSnapshotError,
+    ModuleSnapshotSection, ProfileSnapshotSchema, SNAPSHOT_HEADER_SECTION, SPRING_CORE_SECTIONS,
+    SnapshotRegistryError, SnapshotSectionRegistry, normalize_section_name,
+    validate_meta_key_suffix,
+};
+use registry::{
+    CoreSection, ModuleRowSource, ModuleSectionInput, ModuleTableReader, ModuleTableWriter,
+    SectionRoute,
+};
+pub use registry::{
+    ModuleSectionInput as ModuleSnapshotSectionInput,
+    ModuleTableReader as ModuleSnapshotTableReader, ModuleTableWriter as ModuleSnapshotTableWriter,
+};
 
 /// Input source for [`ChainState::load_from_v8_snapshot`].
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +154,9 @@ pub struct SnapshotLoadSummary {
     pub standard_sections_loaded: usize,
     /// Number of fork-specific unknown sections preserved verbatim.
     pub unknown_sections_preserved: usize,
+    /// Number of sections read by the active profile's registered module section readers.
+    #[serde(default)]
+    pub module_sections_loaded: usize,
     /// Number of singletons carrying fork trailing extension bytes.
     pub trailing_extensions_preserved: usize,
     /// Total logical rows loaded across all standard sections.
@@ -204,6 +196,241 @@ impl<B: FinalizedBackend> ChainState<B> {
         )
     }
 
+    /// Returns the active startup-fixed snapshot section registry.
+    #[must_use]
+    pub fn snapshot_registry(&self) -> &Arc<SnapshotSectionRegistry> {
+        &self.snapshot_registry
+    }
+
+    /// Activates the startup-built snapshot section registry of the active profile.
+    ///
+    /// Fails closed when the registry was resolved against a different [`crate::SlotMap`] than
+    /// the state's active slot map, or when the database is stamped for another profile.
+    pub fn activate_snapshot_registry(
+        &mut self,
+        registry: Arc<SnapshotSectionRegistry>,
+    ) -> Result<(), StateError> {
+        if registry.slot_map() != &self.slot_map {
+            return Err(StateError::InvalidOperation(format!(
+                "snapshot section registry of profile '{}' was built against a different slot map than the active state slot map",
+                registry.profile_id()
+            )));
+        }
+        if let Some(identity) = self.backend.read_persisted_identity()?
+            && identity.profile_id != registry.profile_id()
+        {
+            return Err(StateError::InvalidOperation(format!(
+                "snapshot section registry of profile '{}' cannot be activated on state stamped for profile '{}'",
+                registry.profile_id(),
+                identity.profile_id
+            )));
+        }
+        self.snapshot_registry = registry;
+        Ok(())
+    }
+
+    fn ensure_snapshot_registry_matches_slot_map(&self) -> Result<(), StateError> {
+        if self.snapshot_registry.slot_map() != &self.slot_map {
+            return Err(StateError::InvalidOperation(format!(
+                "active snapshot section registry (profile '{}') does not match the active slot map; activate the profile's registry before snapshot import or export",
+                self.snapshot_registry.profile_id()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Imports a snapshot under the profile described by `expected_identity` and `registry`.
+    ///
+    /// Before any state is cleared, verifies the persisted identity and slot map strictly
+    /// read-only through the exact Step 3 PR 5 rule
+    /// ([`ChainState::check_identity_and_slot_map_without_stamping`]):
+    /// - A brand-new empty database is stamped atomically with `expected_identity` and
+    ///   `registry.slot_map()` immediately after the snapshot import finalizes its checkpoint
+    ///   (safe because a crash between checkpoint finalization and stamping leaves a non-empty
+    ///   unstamped database that fails closed on reopen).
+    /// - An existing database already stamped for the exact matching profile and slot map is
+    ///   accepted without re-stamping.
+    /// - An existing pre-PR-5 built-in Spring database (`identity:v1` matched Spring,
+    ///   `slot_map:v1` absent) is accepted for canonical Spring with **zero silent migration**
+    ///   (`slot_map:v1` is never written).
+    /// - An existing non-empty unstamped database, or any database stamped for another profile
+    ///   or slot map, is refused fail-closed before touching any state.
+    pub fn load_snapshot_for_profile<'a>(
+        &mut self,
+        source: impl Into<SnapshotInput<'a>>,
+        options: SnapshotLoadOptions,
+        expected_identity: &antelope_primitives::PersistedIdentity,
+        registry: Arc<SnapshotSectionRegistry>,
+    ) -> Result<SnapshotLoadSummary, StateError> {
+        if expected_identity.profile_id != registry.profile_id() {
+            return Err(StateError::InvalidOperation(format!(
+                "snapshot import identity profile '{}' does not match the snapshot section registry profile '{}'",
+                expected_identity.profile_id,
+                registry.profile_id()
+            )));
+        }
+        let pre_outcome = self
+            .check_identity_and_slot_map_without_stamping(expected_identity, registry.slot_map())?;
+        if matches!(
+            pre_outcome,
+            crate::state::IdentityAndSlotMapCheckOutcome::UnstampedSpringMigratableWithoutSlotMap
+        ) {
+            return Err(StateError::InvalidOperation(
+                "refusing to stamp persisted identity/slot map during snapshot import into a non-empty unstamped database; snapshot import stamps only into a new, empty database".to_owned(),
+            ));
+        }
+
+        self.set_slot_map(registry.slot_map().clone());
+        self.snapshot_registry = Arc::clone(&registry);
+
+        let summary = self.load_from_v8_snapshot_with_options(source, options)?;
+        if matches!(
+            pre_outcome,
+            crate::state::IdentityAndSlotMapCheckOutcome::UnstampedEmpty
+        ) {
+            self.backend
+                .write_persisted_identity_and_slot_map(expected_identity, registry.slot_map())?;
+        }
+        Ok(summary)
+    }
+
+    fn resolve_active_module_slot(&self, table: &str) -> Result<u8, StateError> {
+        let Some(crate::slot_map::ResolvedSlot::Module(entry)) =
+            self.slot_map.resolve_by_name(table)
+        else {
+            return Err(StateError::InvalidOperation(format!(
+                "'{table}' is not a module table of the active slot map"
+            )));
+        };
+        let slot_id = entry.slot_id;
+        match self.slot_map.resolve(slot_id) {
+            Ok(crate::slot_map::ResolvedSlot::Module(resolved)) if resolved.table_name == table => {
+                Ok(slot_id)
+            }
+            _ => Err(StateError::InvalidOperation(format!(
+                "'{table}' failed SlotMap::resolve validation as a module slot"
+            ))),
+        }
+    }
+
+    /// Reads one `(key -> value)` row from the active profile's module table `table` (resolved
+    /// strictly through [`crate::SlotMap::resolve`]). Core and retired tables are refused.
+    pub fn get_module_table_row(
+        &self,
+        table: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, StateError> {
+        let slot_id = self.resolve_active_module_slot(table)?;
+        if key.is_empty() || key.len() > MAX_MODULE_ROW_KEY_LEN {
+            return Err(StateError::InvalidOperation(format!(
+                "module row key length {} outside 1..={MAX_MODULE_ROW_KEY_LEN}",
+                key.len()
+            )));
+        }
+        let full_key = registry::module_row_key(slot_id, key);
+        self.get_slot(StorageSlot::SnapshotMeta, &full_key)
+    }
+
+    /// Writes one `(key -> value)` row into the active profile's module table `table` (resolved
+    /// strictly through [`crate::SlotMap::resolve`]). Core and retired tables are refused.
+    pub fn put_module_table_row(
+        &mut self,
+        table: &str,
+        key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(), StateError> {
+        let slot_id = self.resolve_active_module_slot(table)?;
+        if key.is_empty() || key.len() > MAX_MODULE_ROW_KEY_LEN {
+            return Err(StateError::InvalidOperation(format!(
+                "module row key length {} outside 1..={MAX_MODULE_ROW_KEY_LEN}",
+                key.len()
+            )));
+        }
+        if value.len() > MAX_MODULE_ROW_VALUE_LEN {
+            return Err(StateError::InvalidOperation(format!(
+                "module row value length {} exceeds {MAX_MODULE_ROW_VALUE_LEN}",
+                value.len()
+            )));
+        }
+        let full_key = registry::module_row_key(slot_id, key);
+        self.put_slot(StorageSlot::SnapshotMeta, full_key, value)
+    }
+
+    /// Deletes one row from the active profile's module table `table`, returning whether it
+    /// existed. Core and retired tables are refused.
+    pub fn delete_module_table_row(&mut self, table: &str, key: &[u8]) -> Result<bool, StateError> {
+        let slot_id = self.resolve_active_module_slot(table)?;
+        if key.is_empty() || key.len() > MAX_MODULE_ROW_KEY_LEN {
+            return Err(StateError::InvalidOperation(format!(
+                "module row key length {} outside 1..={MAX_MODULE_ROW_KEY_LEN}",
+                key.len()
+            )));
+        }
+        let full_key = registry::module_row_key(slot_id, key);
+        self.delete_slot(StorageSlot::SnapshotMeta, &full_key)
+    }
+
+    /// Visits every `(key, value)` row of the active profile's module table `table` in
+    /// ascending key order (resolved strictly through the active [`crate::SlotMap`]).
+    pub fn for_each_module_table_row(
+        &self,
+        table: &str,
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        let slot_id = self.resolve_active_module_slot(table)?;
+        let prefix = registry::module_row_prefix(slot_id);
+        self.for_each_merged_in_slot(StorageSlot::SnapshotMeta, |k, v| {
+            if let Some(row_key) = k.strip_prefix(prefix.as_slice()) {
+                f(row_key, v)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn check_module_meta_key(&self, key: &ModuleMetaKey) -> Result<(), StateError> {
+        if key.profile_id() != self.snapshot_registry.profile_id() {
+            return Err(StateError::InvalidOperation(format!(
+                "module meta key of profile '{}' cannot be used while profile '{}' is active",
+                key.profile_id(),
+                self.snapshot_registry.profile_id()
+            )));
+        }
+        debug_assert!(
+            key.as_bytes()
+                .starts_with(MODULE_META_KEY_PREFIX.as_bytes())
+        );
+        Ok(())
+    }
+
+    /// Reads a profile-scoped module meta value (`module/<profile_id>/<suffix>`).
+    pub fn module_meta_get(&self, key: &ModuleMetaKey) -> Result<Option<Vec<u8>>, StateError> {
+        self.check_module_meta_key(key)?;
+        self.get_slot(StorageSlot::SnapshotMeta, key.as_bytes())
+    }
+
+    /// Writes a profile-scoped module meta value (`module/<profile_id>/<suffix>`).
+    pub fn module_meta_put(
+        &mut self,
+        key: &ModuleMetaKey,
+        value: Vec<u8>,
+    ) -> Result<(), StateError> {
+        self.check_module_meta_key(key)?;
+        if value.len() > MAX_MODULE_ROW_VALUE_LEN {
+            return Err(StateError::InvalidOperation(format!(
+                "module meta value length {} exceeds {MAX_MODULE_ROW_VALUE_LEN}",
+                value.len()
+            )));
+        }
+        self.put_slot(StorageSlot::SnapshotMeta, key.as_bytes().to_vec(), value)
+    }
+
+    /// Deletes a profile-scoped module meta value, returning whether it existed.
+    pub fn module_meta_delete(&mut self, key: &ModuleMetaKey) -> Result<bool, StateError> {
+        self.check_module_meta_key(key)?;
+        self.delete_slot(StorageSlot::SnapshotMeta, key.as_bytes())
+    }
+
     /// Loads a Leap v6 or Spring v8 snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or bytes) into
     /// this [`ChainState`], replacing all existing state cleanly using default
     /// [`SnapshotLoadOptions`].
@@ -227,6 +454,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         options: SnapshotLoadOptions,
     ) -> Result<SnapshotLoadSummary, StateError> {
         let input = source.into();
+        self.ensure_snapshot_registry_matches_slot_map()?;
         let (mut reader, progress_counters, seekable_raw_bin) = open_snapshot_stream(input)?;
 
         // Verify file magic & container version.
@@ -316,8 +544,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut finalized_ckpt: Option<FinalizedCheckpoint> = None;
         let mut standard_sections_loaded = 1usize; // chain_snapshot_header
         let mut unknown_sections_preserved = 0usize;
+        let mut module_sections_loaded = 0usize;
         let mut trailing_extensions_preserved = 0usize;
         let mut total_rows_loaded = 1u64;
+        // Section dispatch comes strictly from the startup-fixed registry of the active profile.
+        let registry = Arc::clone(&self.snapshot_registry);
 
         while let Some((sec_name, sec_rows, mut sec)) = read_next_section(&mut reader)? {
             if !seen_sections.insert(sec_name.clone()) {
@@ -332,8 +563,8 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
             let sec_started = Instant::now();
             let rows_before = total_rows_loaded;
-            match sec_name.as_str() {
-                SEC_BLOCK_STATE => {
+            match registry.route(&sec_name) {
+                SectionRoute::Core(CoreSection::BlockState) => {
                     if sec_rows != 1 {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_BLOCK_STATE}: expected 1 row, found {sec_rows}"
@@ -376,7 +607,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
-                SEC_GLOBAL_PROP => {
+                SectionRoute::Core(CoreSection::GlobalProperty) => {
                     if sec_rows != 1 {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_GLOBAL_PROP}: expected 1 row, found {sec_rows}"
@@ -407,7 +638,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
-                SEC_PROTOCOL_STATE => {
+                SectionRoute::Core(CoreSection::ProtocolState) => {
                     if sec_rows != 1 {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_PROTOCOL_STATE}: expected 1 row, found {sec_rows}"
@@ -436,7 +667,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
-                SEC_DYN_GLOBAL_PROP => {
+                SectionRoute::Core(CoreSection::DynamicGlobalProperty) => {
                     if sec_rows != 1 {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_DYN_GLOBAL_PROP}: expected 1 row, found {sec_rows}"
@@ -465,7 +696,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
-                SEC_RESOURCE_LIMITS_STATE => {
+                SectionRoute::Core(CoreSection::ResourceLimitsState) => {
                     if sec_rows != 1 {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_RESOURCE_LIMITS_STATE}: expected 1 row, found {sec_rows}"
@@ -495,7 +726,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
-                SEC_RESOURCE_LIMITS_CONFIG => {
+                SectionRoute::Core(CoreSection::ResourceLimitsConfig) => {
                     if sec_rows != 1 {
                         return Err(StateError::Snapshot(format!(
                             "{SEC_RESOURCE_LIMITS_CONFIG}: expected 1 row, found {sec_rows}"
@@ -525,7 +756,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += 1;
                 }
-                SEC_ACCOUNT => {
+                SectionRoute::Core(CoreSection::Account) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let name = sec.read_account_raw_into(&mut scratch)?;
@@ -544,7 +775,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_ACCOUNT_META => {
+                SectionRoute::Core(CoreSection::AccountMetadata) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let raw = sec.read_array::<86>("account_metadata_row")?;
@@ -564,7 +795,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_ACCOUNT_RAM_CORR => {
+                SectionRoute::Core(CoreSection::AccountRamCorrection) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let raw = sec.read_array::<16>("account_ram_correction_row")?;
@@ -584,7 +815,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_BLOCK_SUMMARY => {
+                SectionRoute::Core(CoreSection::BlockSummary) => {
                     if sec_rows > 65_536 {
                         return Err(StateError::Snapshot(format!(
                             "block_summary_object has {sec_rows} rows (max 65536)"
@@ -604,7 +835,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     standard_sections_loaded += 1;
                     total_rows_loaded += sec_rows;
                 }
-                SEC_TRANSACTION => {
+                SectionRoute::Core(CoreSection::Transaction) => {
                     let mut pri_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
                     let mut exp_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
@@ -635,7 +866,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_GEN_TRANSACTION => {
+                SectionRoute::Core(CoreSection::GeneratedTransaction) => {
                     let mut pri_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
                     let mut snd_sorter = SlotSorter::new(half_sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
@@ -664,7 +895,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                legacy_tables::SECTION => {
+                SectionRoute::Core(CoreSection::LegacyContractTables) => {
                     if !leap {
                         return Err(StateError::Snapshot(
                             "unexpected Leap contract_tables section in Spring v8 snapshot"
@@ -683,7 +914,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_TABLE_ID => {
+                SectionRoute::Core(CoreSection::TableId) => {
                     table_id_map.clear();
                     let max_possible = sec.remaining / 36;
                     if sec_rows > max_possible {
@@ -721,7 +952,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_CODE => {
+                SectionRoute::Core(CoreSection::Code) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let (code_hash, vm_type, vm_version) =
@@ -741,7 +972,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_KEY_VALUE => {
+                SectionRoute::Core(CoreSection::KeyValue) => {
                     // Seekable uncompressed local `.bin` zero-spill fast path: when payload
                     // exceeds `sort_mem`, scan chunk offsets once and stream non-overlapping
                     // ascending chunks directly from the `.bin` file in sorted `tid_rank` order!
@@ -829,7 +1060,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     standard_sections_loaded += 1;
                 }
-                SEC_INDEX64 => {
+                SectionRoute::Core(CoreSection::Index64) => {
                     let mut bucketer = IndexBucketer::<Idx64Entry>::new(
                         Arc::clone(&tid_ranks),
                         num_tid_ranks,
@@ -886,7 +1117,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     standard_sections_loaded += 1;
                 }
-                SEC_INDEX128 => {
+                SectionRoute::Core(CoreSection::Index128) => {
                     let mut bucketer = IndexBucketer::<Idx128Entry>::new(
                         Arc::clone(&tid_ranks),
                         num_tid_ranks,
@@ -943,7 +1174,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     standard_sections_loaded += 1;
                 }
-                SEC_INDEX256 => {
+                SectionRoute::Core(CoreSection::Index256) => {
                     let mut bucketer = IndexBucketer::<Idx256Entry>::new(
                         Arc::clone(&tid_ranks),
                         num_tid_ranks,
@@ -1002,7 +1233,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     standard_sections_loaded += 1;
                 }
-                SEC_INDEX_DOUBLE => {
+                SectionRoute::Core(CoreSection::IndexDouble) => {
                     let mut bucketer = IndexBucketer::<IdxDoubleEntry>::new(
                         Arc::clone(&tid_ranks),
                         num_tid_ranks,
@@ -1058,7 +1289,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     standard_sections_loaded += 1;
                 }
-                SEC_INDEX_LONG_DOUBLE => {
+                SectionRoute::Core(CoreSection::IndexLongDouble) => {
                     let mut bucketer = IndexBucketer::<IdxLongDoubleEntry>::new(
                         Arc::clone(&tid_ranks),
                         num_tid_ranks,
@@ -1115,7 +1346,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     })?;
                     standard_sections_loaded += 1;
                 }
-                SEC_PERMISSION => {
+                SectionRoute::Core(CoreSection::Permission) => {
                     // 2-for-1 optimization: Permission and PermissionUsage share the exact same
                     // 16-byte key, and `last_used` sits at fixed offset `32..40` inside raw
                     // permission bytes (`parent:8 | owner:8 | name:8 | last_updated:8 | last_used:8`).
@@ -1164,7 +1395,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     }
                     standard_sections_loaded += 1;
                 }
-                SEC_PERMISSION_LINK => {
+                SectionRoute::Core(CoreSection::PermissionLink) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let raw = sec.read_array::<32>("permission_link_row")?;
@@ -1190,7 +1421,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_RESOURCE_LIMITS => {
+                SectionRoute::Core(CoreSection::ResourceLimits) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let raw = sec.read_array::<32>("resource_limits_row")?;
@@ -1210,7 +1441,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                SEC_RESOURCE_USAGE => {
+                SectionRoute::Core(CoreSection::ResourceUsage) => {
                     let mut sorter = SlotSorter::new(sort_mem, temp_base.clone());
                     for _ in 0..sec_rows {
                         let raw = sec.read_array::<56>("resource_usage_row")?;
@@ -1230,7 +1461,19 @@ impl<B: FinalizedBackend> ChainState<B> {
                     )?;
                     standard_sections_loaded += 1;
                 }
-                _ => {
+                SectionRoute::Module(idx) => {
+                    total_rows_loaded += load_module_section(
+                        &registry, idx, &mut sec, sec_rows, sort_mem, &mut *bulk,
+                    )?;
+                    module_sections_loaded += 1;
+                }
+                SectionRoute::Foreign(owner) => {
+                    return Err(StateError::Snapshot(format!(
+                        "snapshot section '{sec_name}' belongs to profile module '{owner}' and cannot be imported under profile '{}'; refusing (registered module sections are never preserved as unknown sections)",
+                        registry.profile_id()
+                    )));
+                }
+                SectionRoute::Unknown => {
                     // Fork-specific unknown section (e.g. Ultra account_free_actions_object):
                     // preserve verbatim in SnapshotMeta for lossless v8 round-trip export.
                     let payload = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS)?;
@@ -1266,6 +1509,22 @@ impl<B: FinalizedBackend> ChainState<B> {
             legacy_v6::require_sections(&seen_sections)?;
         }
 
+        // Every module snapshot section registered by the active profile MUST be present in the
+        // imported snapshot; otherwise fail closed before committing the checkpoint or clearing
+        // `snap_loading:v1` (preventing e.g. a plain Spring snapshot from silently initializing
+        // empty module tables under a non-Spring profile).
+        let missing_module_sections: Vec<&str> = registry
+            .module_section_names()
+            .filter(|&name| !seen_sections.contains(name))
+            .collect();
+        if !missing_module_sections.is_empty() {
+            return Err(StateError::Snapshot(format!(
+                "snapshot is missing required module section(s) for active profile '{}': {}",
+                registry.profile_id(),
+                missing_module_sections.join(", ")
+            )));
+        }
+
         // Flush final bulk chunk and restore original MDBX sync flags & geometry before the
         // final durable checkpoint commit (`PRR-058`).
         bulk.finish()?;
@@ -1296,6 +1555,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             head_block_num,
             standard_sections_loaded,
             unknown_sections_preserved,
+            module_sections_loaded,
             trailing_extensions_preserved,
             total_rows_loaded,
         })
@@ -1309,6 +1569,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         path: impl AsRef<Path>,
     ) -> Result<SnapshotExportSummary, StateError> {
         let path = path.as_ref();
+        self.ensure_snapshot_registry_matches_slot_map()?;
         let file = File::create(path).map_err(|e| {
             StateError::Snapshot(format!("create snapshot '{}': {e}", path.display()))
         })?;
@@ -1369,6 +1630,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<(SnapshotExportSummary, W), StateError> {
         // Use a temporary seekable buffer? No: stream directly using two-pass count-then-write
         // per section so RAM stays strictly O(1) even for >1 GiB snapshots into .bin.gz!
+        self.ensure_snapshot_registry_matches_slot_map()?;
         let mut sink = StreamingV8Sink::new(writer)?;
         let (head_block_num, total_rows) = self.write_all_sections_streaming(&mut sink)?;
         let (inner, bytes, sha, sections_written) = sink.finish()?;
@@ -1409,9 +1671,90 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         sink: &mut SeekableV8Sink<W>,
     ) -> Result<(Option<u32>, u64), StateError> {
+        let registry = Arc::clone(&self.snapshot_registry);
         let mut total_rows = 1u64; // chain_snapshot_header written by SeekableV8Sink::new
+        let mut head_block_num = None;
+        let mut tid_map: Option<HashMap<(u64, u64, u64), i64>> = None;
 
-        // 1. block_state
+        // Core sections strictly in the startup registry's fixed Spring order.
+        for desc in registry.core_sections().iter().filter(|d| d.exported) {
+            total_rows += match desc.kind {
+                CoreSection::BlockState => {
+                    let (bs_bytes, num) = self.export_block_state()?;
+                    head_block_num = num;
+                    let bs_trail = self.trailing_for(desc.name)?;
+                    sink.write_singleton(desc.name, &bs_bytes, &bs_trail)?;
+                    1
+                }
+                CoreSection::GlobalProperty
+                | CoreSection::ProtocolState
+                | CoreSection::DynamicGlobalProperty
+                | CoreSection::ResourceLimitsState
+                | CoreSection::ResourceLimitsConfig => {
+                    self.write_singleton_slot_seekable(sink, desc.name, desc.primary_table())?
+                }
+                CoreSection::Account
+                | CoreSection::AccountMetadata
+                | CoreSection::AccountRamCorrection
+                | CoreSection::Transaction
+                | CoreSection::GeneratedTransaction
+                | CoreSection::TableId
+                | CoreSection::Code
+                | CoreSection::PermissionLink
+                | CoreSection::ResourceLimits
+                | CoreSection::ResourceUsage => {
+                    self.write_flat_slot_seekable(sink, desc.name, desc.primary_table())?
+                }
+                CoreSection::BlockSummary => self.write_block_summary_seekable(sink)?,
+                CoreSection::KeyValue => {
+                    let map = self.export_tid_map(&mut tid_map)?;
+                    self.write_chunked_kv_seekable(sink, map)?
+                }
+                CoreSection::Index64
+                | CoreSection::Index128
+                | CoreSection::Index256
+                | CoreSection::IndexDouble
+                | CoreSection::IndexLongDouble => {
+                    let val_len = match desc.kind {
+                        CoreSection::Index64 | CoreSection::IndexDouble => 16,
+                        CoreSection::Index128 | CoreSection::IndexLongDouble => 24,
+                        _ => 40,
+                    };
+                    let map = self.export_tid_map(&mut tid_map)?;
+                    self.write_chunked_fixed_sec_seekable(
+                        sink,
+                        desc.name,
+                        desc.primary_table(),
+                        map,
+                        val_len,
+                    )?
+                }
+                CoreSection::Permission => self.write_permissions_seekable(sink)?,
+                CoreSection::LegacyContractTables => {
+                    return Err(StateError::Snapshot(format!(
+                        "import-only section '{}' cannot be exported",
+                        desc.name
+                    )));
+                }
+            };
+        }
+
+        // Active profile's module sections, in registration order.
+        for idx in 0..registry.module_section_count() {
+            let (name, rows, payload) = self.encode_module_section(&registry, idx)?;
+            let mut sec = sink.begin_section(name)?;
+            sec.write_bytes(&payload)?;
+            sec.finish(rows)?;
+            total_rows += rows;
+        }
+
+        // Preserved unknown fork sections.
+        self.write_unknown_sections_seekable(sink, &registry)?;
+
+        Ok((head_block_num, total_rows))
+    }
+
+    fn export_block_state(&self) -> Result<(Vec<u8>, Option<u32>), StateError> {
         let bs_bytes = self
             .get_slot(StorageSlot::BlockState, &SINGLETON_KEY)?
             .ok_or_else(|| StateError::Snapshot("missing block_state for export".to_owned()))?;
@@ -1421,114 +1764,42 @@ impl<B: FinalizedBackend> ChainState<B> {
                 .map_err(|e| StateError::Snapshot(format!("decode stored block_state: {e}")))?
                 .block_num()
         };
-        let bs_trail = self.trailing_for(SEC_BLOCK_STATE)?;
-        sink.write_singleton(SEC_BLOCK_STATE, &bs_bytes, &bs_trail)?;
-        total_rows += 1;
+        Ok((bs_bytes, head_block_num))
+    }
 
-        // 2-4. account, account_metadata, account_ram_correction
-        total_rows += self.write_flat_slot_seekable(sink, SEC_ACCOUNT, StorageSlot::Account)?;
-        total_rows +=
-            self.write_flat_slot_seekable(sink, SEC_ACCOUNT_META, StorageSlot::AccountMetadata)?;
-        total_rows += self.write_flat_slot_seekable(
-            sink,
-            SEC_ACCOUNT_RAM_CORR,
-            StorageSlot::AccountRamCorrection,
-        )?;
+    fn export_tid_map<'m>(
+        &self,
+        cache: &'m mut Option<HashMap<(u64, u64, u64), i64>>,
+    ) -> Result<&'m HashMap<(u64, u64, u64), i64>, StateError> {
+        if cache.is_none() {
+            *cache = Some(self.collect_table_id_lookup()?);
+        }
+        Ok(cache.as_ref().expect("table_id lookup populated"))
+    }
 
-        // 5-7. global_property, protocol_state, dynamic_global_property
-        total_rows +=
-            self.write_singleton_slot_seekable(sink, SEC_GLOBAL_PROP, StorageSlot::GlobalProperty)?;
-        total_rows += self.write_singleton_slot_seekable(
-            sink,
-            SEC_PROTOCOL_STATE,
-            StorageSlot::ProtocolState,
-        )?;
-        total_rows += self.write_singleton_slot_seekable(
-            sink,
-            SEC_DYN_GLOBAL_PROP,
-            StorageSlot::DynamicGlobalProperty,
-        )?;
-
-        // 8. block_summary_object (always 65,536 slots in 0..65536 order)
-        total_rows += self.write_block_summary_seekable(sink)?;
-
-        // 9-12. transaction, generated_transaction, table_id, code
-        total_rows +=
-            self.write_flat_slot_seekable(sink, SEC_TRANSACTION, StorageSlot::Transaction)?;
-        total_rows += self.write_flat_slot_seekable(
-            sink,
-            SEC_GEN_TRANSACTION,
-            StorageSlot::GeneratedTransaction,
-        )?;
-        let tid_map = self.collect_table_id_lookup()?;
-        total_rows += self.write_flat_slot_seekable(sink, SEC_TABLE_ID, StorageSlot::TableId)?;
-        total_rows += self.write_flat_slot_seekable(sink, SEC_CODE, StorageSlot::Code)?;
-
-        // 13-18. 6 chunked contract database sections
-        total_rows += self.write_chunked_kv_seekable(sink, &tid_map)?;
-        total_rows += self.write_chunked_fixed_sec_seekable(
-            sink,
-            SEC_INDEX64,
-            StorageSlot::Index64,
-            &tid_map,
-            16,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_seekable(
-            sink,
-            SEC_INDEX128,
-            StorageSlot::Index128,
-            &tid_map,
-            24,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_seekable(
-            sink,
-            SEC_INDEX256,
-            StorageSlot::Index256,
-            &tid_map,
-            40,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_seekable(
-            sink,
-            SEC_INDEX_DOUBLE,
-            StorageSlot::IndexDouble,
-            &tid_map,
-            16,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_seekable(
-            sink,
-            SEC_INDEX_LONG_DOUBLE,
-            StorageSlot::IndexLongDouble,
-            &tid_map,
-            24,
-        )?;
-
-        // 19. permission_object (joining current permission_usage_object::last_used!)
-        total_rows += self.write_permissions_seekable(sink)?;
-
-        // 20-22. permission_link, resource_limits, resource_usage
-        total_rows +=
-            self.write_flat_slot_seekable(sink, SEC_PERMISSION_LINK, StorageSlot::PermissionLink)?;
-        total_rows +=
-            self.write_flat_slot_seekable(sink, SEC_RESOURCE_LIMITS, StorageSlot::ResourceLimits)?;
-        total_rows +=
-            self.write_flat_slot_seekable(sink, SEC_RESOURCE_USAGE, StorageSlot::ResourceUsage)?;
-
-        // 23-24. resource_limits_state, resource_limits_config
-        total_rows += self.write_singleton_slot_seekable(
-            sink,
-            SEC_RESOURCE_LIMITS_STATE,
-            StorageSlot::ResourceLimitsState,
-        )?;
-        total_rows += self.write_singleton_slot_seekable(
-            sink,
-            SEC_RESOURCE_LIMITS_CONFIG,
-            StorageSlot::ResourceLimitsConfig,
-        )?;
-
-        // 25+. Preserved unknown fork sections
-        self.write_unknown_sections_seekable(sink)?;
-
-        Ok((head_block_num, total_rows))
+    fn encode_module_section(
+        &self,
+        registry: &SnapshotSectionRegistry,
+        idx: usize,
+    ) -> Result<(&'static str, u64, Vec<u8>), StateError> {
+        let section = registry.module_section(idx);
+        let source = StateModuleRowSource { state: self };
+        let reader = ModuleTableReader::new(registry, section, &source);
+        let mut out = ModuleSectionOutput::default();
+        let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (section.decl.write)(&reader, &mut out)
+        }))
+        .map_err(|payload| {
+            StateError::Snapshot(format!(
+                "module snapshot section '{}' (profile '{}') writer panicked: {}",
+                section.decl.name,
+                registry.profile_id(),
+                format_panic_payload(payload.as_ref())
+            ))
+        })?;
+        write_res.map_err(|e| module_section_error(registry, section.decl.name, "writer", &e))?;
+        let (rows, payload) = out.into_parts();
+        Ok((section.decl.name, rows, payload))
     }
 
     fn write_singleton_slot_seekable<W: Write + Seek>(
@@ -1872,12 +2143,15 @@ impl<B: FinalizedBackend> ChainState<B> {
     fn write_unknown_sections_seekable<W: Write + Seek>(
         &self,
         sink: &mut SeekableV8Sink<W>,
+        registry: &SnapshotSectionRegistry,
     ) -> Result<(), StateError> {
+        let module_prefix = registry.meta_key_prefix();
         self.for_each_merged_in_slot(StorageSlot::SnapshotMeta, |k, v| {
+            ensure_meta_key_owned_by_active_profile(registry, &module_prefix, k)?;
             if !k.starts_with(META_UNKNOWN_PREFIX) {
                 return Ok(());
             }
-            let (rows, name, payload) = decode_unknown_meta(v)?;
+            let (rows, name, payload) = decode_and_check_unknown_meta(registry, v)?;
             let mut sec = sink.begin_section(name)?;
             sec.write_bytes(payload)?;
             sec.finish(rows)?;
@@ -1891,121 +2165,90 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         sink: &mut StreamingV8Sink<W>,
     ) -> Result<(Option<u32>, u64), StateError> {
+        let registry = Arc::clone(&self.snapshot_registry);
         let mut total_rows = 1u64;
+        let mut head_block_num = None;
+        let mut tid_map: Option<HashMap<(u64, u64, u64), i64>> = None;
 
-        let bs_bytes = self
-            .get_slot(StorageSlot::BlockState, &SINGLETON_KEY)?
-            .ok_or_else(|| StateError::Snapshot("missing block_state for export".to_owned()))?;
-        let head_block_num = {
-            let mut r = BinReader::new(&bs_bytes);
-            BlockStateDataV8::decode(&mut r)
-                .map_err(|e| StateError::Snapshot(format!("decode stored block_state: {e}")))?
-                .block_num()
-        };
-        let bs_trail = self.trailing_for(SEC_BLOCK_STATE)?;
-        sink.write_singleton(SEC_BLOCK_STATE, &bs_bytes, &bs_trail)?;
-        total_rows += 1;
+        // Core sections strictly in the startup registry's fixed Spring order.
+        for desc in registry.core_sections().iter().filter(|d| d.exported) {
+            total_rows += match desc.kind {
+                CoreSection::BlockState => {
+                    let (bs_bytes, num) = self.export_block_state()?;
+                    head_block_num = num;
+                    let bs_trail = self.trailing_for(desc.name)?;
+                    sink.write_singleton(desc.name, &bs_bytes, &bs_trail)?;
+                    1
+                }
+                CoreSection::GlobalProperty
+                | CoreSection::ProtocolState
+                | CoreSection::DynamicGlobalProperty
+                | CoreSection::ResourceLimitsState
+                | CoreSection::ResourceLimitsConfig => {
+                    self.write_singleton_slot_streaming(sink, desc.name, desc.primary_table())?
+                }
+                CoreSection::Account
+                | CoreSection::AccountMetadata
+                | CoreSection::AccountRamCorrection
+                | CoreSection::Transaction
+                | CoreSection::GeneratedTransaction
+                | CoreSection::TableId
+                | CoreSection::Code
+                | CoreSection::PermissionLink
+                | CoreSection::ResourceLimits
+                | CoreSection::ResourceUsage => {
+                    self.write_flat_slot_streaming(sink, desc.name, desc.primary_table())?
+                }
+                CoreSection::BlockSummary => self.write_block_summary_streaming(sink)?,
+                CoreSection::KeyValue => {
+                    let map = self.export_tid_map(&mut tid_map)?;
+                    self.write_chunked_kv_streaming(sink, map)?
+                }
+                CoreSection::Index64
+                | CoreSection::Index128
+                | CoreSection::Index256
+                | CoreSection::IndexDouble
+                | CoreSection::IndexLongDouble => {
+                    let val_len = match desc.kind {
+                        CoreSection::Index64 | CoreSection::IndexDouble => 16,
+                        CoreSection::Index128 | CoreSection::IndexLongDouble => 24,
+                        _ => 40,
+                    };
+                    let map = self.export_tid_map(&mut tid_map)?;
+                    self.write_chunked_fixed_sec_streaming(
+                        sink,
+                        desc.name,
+                        desc.primary_table(),
+                        map,
+                        val_len,
+                    )?
+                }
+                CoreSection::Permission => self.write_permissions_streaming(sink)?,
+                CoreSection::LegacyContractTables => {
+                    return Err(StateError::Snapshot(format!(
+                        "import-only section '{}' cannot be exported",
+                        desc.name
+                    )));
+                }
+            };
+        }
 
-        total_rows += self.write_flat_slot_streaming(sink, SEC_ACCOUNT, StorageSlot::Account)?;
-        total_rows +=
-            self.write_flat_slot_streaming(sink, SEC_ACCOUNT_META, StorageSlot::AccountMetadata)?;
-        total_rows += self.write_flat_slot_streaming(
-            sink,
-            SEC_ACCOUNT_RAM_CORR,
-            StorageSlot::AccountRamCorrection,
-        )?;
+        // Active profile's module sections, in registration order.
+        for idx in 0..registry.module_section_count() {
+            let (name, rows, payload) = self.encode_module_section(&registry, idx)?;
+            sink.write_section_header(name, rows, payload.len() as u64)?;
+            sink.write_payload(&payload)?;
+            total_rows += rows;
+        }
 
-        total_rows += self.write_singleton_slot_streaming(
-            sink,
-            SEC_GLOBAL_PROP,
-            StorageSlot::GlobalProperty,
-        )?;
-        total_rows += self.write_singleton_slot_streaming(
-            sink,
-            SEC_PROTOCOL_STATE,
-            StorageSlot::ProtocolState,
-        )?;
-        total_rows += self.write_singleton_slot_streaming(
-            sink,
-            SEC_DYN_GLOBAL_PROP,
-            StorageSlot::DynamicGlobalProperty,
-        )?;
-
-        // block_summary_object (always 65,536 slots * 32 bytes in 0..65536 order)
-        total_rows += self.write_block_summary_streaming(sink)?;
-
-        total_rows +=
-            self.write_flat_slot_streaming(sink, SEC_TRANSACTION, StorageSlot::Transaction)?;
-        total_rows += self.write_flat_slot_streaming(
-            sink,
-            SEC_GEN_TRANSACTION,
-            StorageSlot::GeneratedTransaction,
-        )?;
-        let tid_map = self.collect_table_id_lookup()?;
-        total_rows += self.write_flat_slot_streaming(sink, SEC_TABLE_ID, StorageSlot::TableId)?;
-        total_rows += self.write_flat_slot_streaming(sink, SEC_CODE, StorageSlot::Code)?;
-
-        total_rows += self.write_chunked_kv_streaming(sink, &tid_map)?;
-        total_rows += self.write_chunked_fixed_sec_streaming(
-            sink,
-            SEC_INDEX64,
-            StorageSlot::Index64,
-            &tid_map,
-            16,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_streaming(
-            sink,
-            SEC_INDEX128,
-            StorageSlot::Index128,
-            &tid_map,
-            24,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_streaming(
-            sink,
-            SEC_INDEX256,
-            StorageSlot::Index256,
-            &tid_map,
-            40,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_streaming(
-            sink,
-            SEC_INDEX_DOUBLE,
-            StorageSlot::IndexDouble,
-            &tid_map,
-            16,
-        )?;
-        total_rows += self.write_chunked_fixed_sec_streaming(
-            sink,
-            SEC_INDEX_LONG_DOUBLE,
-            StorageSlot::IndexLongDouble,
-            &tid_map,
-            24,
-        )?;
-
-        total_rows += self.write_permissions_streaming(sink)?;
-        total_rows +=
-            self.write_flat_slot_streaming(sink, SEC_PERMISSION_LINK, StorageSlot::PermissionLink)?;
-        total_rows +=
-            self.write_flat_slot_streaming(sink, SEC_RESOURCE_LIMITS, StorageSlot::ResourceLimits)?;
-        total_rows +=
-            self.write_flat_slot_streaming(sink, SEC_RESOURCE_USAGE, StorageSlot::ResourceUsage)?;
-
-        total_rows += self.write_singleton_slot_streaming(
-            sink,
-            SEC_RESOURCE_LIMITS_STATE,
-            StorageSlot::ResourceLimitsState,
-        )?;
-        total_rows += self.write_singleton_slot_streaming(
-            sink,
-            SEC_RESOURCE_LIMITS_CONFIG,
-            StorageSlot::ResourceLimitsConfig,
-        )?;
-
+        // Preserved unknown fork sections.
+        let module_prefix = registry.meta_key_prefix();
         self.for_each_merged_in_slot(StorageSlot::SnapshotMeta, |k, v| {
+            ensure_meta_key_owned_by_active_profile(&registry, &module_prefix, k)?;
             if !k.starts_with(META_UNKNOWN_PREFIX) {
                 return Ok(());
             }
-            let (rows, name, payload) = decode_unknown_meta(v)?;
+            let (rows, name, payload) = decode_and_check_unknown_meta(&registry, v)?;
             sink.write_section_header(name, rows, payload.len() as u64)?;
             sink.write_payload(payload)
         })?;
@@ -2282,6 +2525,152 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
         Ok(logical_rows)
     }
+}
+
+// ============================================================================
+// Module snapshot sections (registry-dispatched)
+// ============================================================================
+
+/// Core-side read access for module section writers over `live_overlay ∪ finalized_backend`.
+struct StateModuleRowSource<'a, B: FinalizedBackend> {
+    state: &'a ChainState<B>,
+}
+
+impl<B: FinalizedBackend> ModuleRowSource for StateModuleRowSource<'_, B> {
+    fn for_each_prefixed(
+        &self,
+        prefix: &[u8],
+        f: crate::backend::SlotVisitor<'_>,
+    ) -> Result<(), StateError> {
+        self.state
+            .for_each_merged_in_slot(StorageSlot::SnapshotMeta, |k, v| {
+                if k.starts_with(prefix) {
+                    f(k, v)
+                } else {
+                    Ok(())
+                }
+            })
+    }
+
+    fn get_meta(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        self.state.get_slot(StorageSlot::SnapshotMeta, key)
+    }
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn module_section_error(
+    registry: &SnapshotSectionRegistry,
+    section: &str,
+    phase: &str,
+    err: &ModuleSnapshotError,
+) -> StateError {
+    StateError::Snapshot(format!(
+        "module snapshot section '{section}' (profile '{}') {phase} failed: {err}",
+        registry.profile_id()
+    ))
+}
+
+/// Decodes a preserved `unk:` entry and refuses to export it if the section name now routes to
+/// a core section, an active module section, or a foreign compiled-in module section (preventing
+/// duplicate or cross-profile section emission after an upgrade).
+fn decode_and_check_unknown_meta<'a>(
+    registry: &SnapshotSectionRegistry,
+    v: &'a [u8],
+) -> Result<(u64, &'a str, &'a [u8]), StateError> {
+    let (rows, name, payload) = decode_unknown_meta(v)?;
+    match registry.route(name) {
+        SectionRoute::Unknown => Ok((rows, name, payload)),
+        SectionRoute::Core(_) => Err(StateError::Snapshot(format!(
+            "refusing export: preserved unknown section '{name}' collides with a core snapshot section"
+        ))),
+        SectionRoute::Module(_) => Err(StateError::Snapshot(format!(
+            "refusing export: preserved unknown section '{name}' is registered as a module section of active profile '{}'",
+            registry.profile_id()
+        ))),
+        SectionRoute::Foreign(owner) => Err(StateError::Snapshot(format!(
+            "refusing export: preserved unknown section '{name}' belongs to compiled-in profile module '{owner}'"
+        ))),
+    }
+}
+
+/// Reads one registered module section with core-enforced bounds: the payload is capped by
+/// [`MAX_MODULE_SECTION_PAYLOAD_BYTES`] (the existing singleton / unknown-section cap), the
+/// declared row count by payload capacity, and buffered rows by the import's sort memory
+/// budget. Rows reach storage only after the reader fully succeeded; any failure or panic
+/// leaves the durable `snap_loading:v1` sentinel in place, so no partial import is ever usable.
+fn load_module_section(
+    registry: &SnapshotSectionRegistry,
+    idx: usize,
+    sec: &mut BoundedSectionReader<'_, '_>,
+    sec_rows: u64,
+    sort_mem: usize,
+    bulk: &mut dyn BulkLoadWriter,
+) -> Result<u64, StateError> {
+    let section = registry.module_section(idx);
+    let name = section.decl.name;
+    let payload = sec.read_all_bounded(MAX_MODULE_SECTION_PAYLOAD_BYTES)?;
+    if sec_rows > payload.len() as u64 {
+        return Err(StateError::Snapshot(format!(
+            "{name}: declared {sec_rows} rows exceeds payload capacity ({} bytes)",
+            payload.len()
+        )));
+    }
+    let mut input = ModuleSectionInput::new(sec_rows, &payload);
+    let mut writer = ModuleTableWriter::new(registry, section, sort_mem);
+    let read_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (section.decl.read)(&mut input, &mut writer)
+    }))
+    .map_err(|payload| {
+        StateError::Snapshot(format!(
+            "module snapshot section '{name}' (profile '{}') reader panicked: {}",
+            registry.profile_id(),
+            format_panic_payload(payload.as_ref())
+        ))
+    })?;
+    read_res.map_err(|e| module_section_error(registry, name, "reader", &e))?;
+    if !input.is_empty() {
+        return Err(StateError::Snapshot(format!(
+            "{name}: module reader left {} unparsed trailing bytes",
+            input.remaining()
+        )));
+    }
+    for (key, value) in writer.into_rows() {
+        bulk.put_unsorted(StorageSlot::SnapshotMeta, &key, &value)?;
+    }
+    Ok(sec_rows)
+}
+
+/// Refuses to export state carrying module rows or module metadata that the active profile
+/// does not own (fail closed instead of silently dropping another profile's data).
+fn ensure_meta_key_owned_by_active_profile(
+    registry: &SnapshotSectionRegistry,
+    module_prefix: &[u8],
+    key: &[u8],
+) -> Result<(), StateError> {
+    if let Some(rest) = key.strip_prefix(META_MODULE_TABLE_PREFIX) {
+        if rest.len() < 2 || rest[1] != b':' || !registry.owns_module_slot(rest[0]) {
+            return Err(StateError::Snapshot(format!(
+                "refusing export: state carries module table rows (slot {}) not owned by active profile '{}'",
+                rest.first().copied().unwrap_or_default(),
+                registry.profile_id()
+            )));
+        }
+    } else if key.starts_with(META_MODULE_PREFIX) && !key.starts_with(module_prefix) {
+        return Err(StateError::Snapshot(format!(
+            "refusing export: state carries module metadata not owned by active profile '{}'",
+            registry.profile_id()
+        )));
+    }
+    Ok(())
 }
 
 // ============================================================================

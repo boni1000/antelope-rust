@@ -40,6 +40,7 @@ use crate::reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
 };
 use crate::slot_map::SlotMap;
+use crate::snapshot_io::SnapshotSectionRegistry;
 use crate::store::{
     BlockWriteSet, DeltaSink, KeyValuePair, ReversibleLimits, StateCommitmentHook, StateError,
     StateStore, TableMutation, UndoLevel, UndoSession,
@@ -363,6 +364,9 @@ pub struct ChainState<B: FinalizedBackend> {
     next_undo_id: u64,
     pub(crate) reversible: ReversibleOverlay,
     pub(crate) slot_map: SlotMap,
+    /// Startup-fixed snapshot section registry of the active profile (built-in Spring by
+    /// default); drives snapshot import routing and v8 export order.
+    pub(crate) snapshot_registry: std::sync::Arc<SnapshotSectionRegistry>,
     pub(crate) committed_lib: u32,
     lib_sync_interval: u32,
     lib_commits_since_sync: u32,
@@ -681,6 +685,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             next_undo_id: 1,
             reversible: ReversibleOverlay::new(limits),
             slot_map: SlotMap::spring(),
+            snapshot_registry: SnapshotSectionRegistry::spring(),
             committed_lib: 0,
             lib_sync_interval: 1,
             lib_commits_since_sync: 0,

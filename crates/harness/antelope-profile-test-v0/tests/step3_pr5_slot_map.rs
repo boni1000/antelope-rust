@@ -73,6 +73,10 @@ impl ProfileModule for CustomStorageModule {
         self.schema
     }
 
+    fn snapshot_schema(&self) -> antelope_node::ProfileSnapshotSchema {
+        antelope_node::ProfileSnapshotSchema::SPRING
+    }
+
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
         reject_unclaimed_extension_keys(self.desc.profile_id, spec, &[])
     }

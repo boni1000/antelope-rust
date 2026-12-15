@@ -110,8 +110,17 @@ pub use slot_map::{
     SlotMap, SlotMapError, SlotResolveError, is_retired_slot_id, validate_module_table_name,
 };
 pub use snapshot_io::{
-    DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES, SnapshotExportSummary, SnapshotInput, SnapshotLoadOptions,
-    SnapshotLoadSummary, decode_legacy_sort_tagged_key,
+    CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,
+    CoreSectionDescriptor, DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES, MAX_MODULE_META_KEY_SUFFIX_LEN,
+    MAX_MODULE_META_KEYS, MAX_MODULE_ROW_KEY_LEN, MAX_MODULE_ROW_VALUE_LEN,
+    MAX_MODULE_SECTION_PAYLOAD_BYTES, MAX_MODULE_SNAPSHOT_SECTIONS, MAX_SNAPSHOT_SECTION_NAME_LEN,
+    MODULE_META_KEY_PREFIX, MODULE_ROW_BUDGET_OVERHEAD_BYTES, MODULE_TABLE_ROW_META_PREFIX,
+    ModuleMetaKey, ModuleSectionOutput, ModuleSectionReadFn, ModuleSectionWriteFn,
+    ModuleSnapshotError, ModuleSnapshotSection, ModuleSnapshotSectionInput,
+    ModuleSnapshotTableReader, ModuleSnapshotTableWriter, ProfileSnapshotSchema,
+    SNAPSHOT_HEADER_SECTION, SPRING_CORE_SECTIONS, SnapshotExportSummary, SnapshotInput,
+    SnapshotLoadOptions, SnapshotLoadSummary, SnapshotRegistryError, SnapshotSectionRegistry,
+    decode_legacy_sort_tagged_key, normalize_section_name, validate_meta_key_suffix,
 };
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,

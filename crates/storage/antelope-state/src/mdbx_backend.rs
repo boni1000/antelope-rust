@@ -2471,11 +2471,37 @@ impl MdbxBackend {
     /// runs. Preserves full `PRR-058` crash safety: `META_SNAPSHOT_LOADING_KEY = "in_progress"` is
     /// durably synced before bulk writes begin, `MDBX_UTTERLY_NOSYNC` is never enabled, and the
     /// loading sentinel is atomically cleared alongside `META_CHECKPOINT_KEY` + `sync(true)`.
+    /// Opens `path` exclusively for one-shot bulk snapshot import, loads `input`, fsyncs, and
+    /// closes the environment cleanly using the built-in Spring [`crate::SnapshotSectionRegistry`].
     pub fn bulk_import_v8_snapshot_into_dir<'a>(
         path: impl AsRef<Path>,
         options: MdbxOptions,
         input: impl Into<SnapshotInput<'a>>,
         load_options: SnapshotLoadOptions,
+    ) -> Result<SnapshotLoadSummary, StateError> {
+        Self::bulk_import_v8_snapshot_into_dir_with_registry(
+            path,
+            options,
+            input,
+            load_options,
+            crate::SnapshotSectionRegistry::spring(),
+        )
+    }
+
+    /// Opens `path` exclusively for one-shot bulk snapshot import using the active profile's
+    /// startup-fixed [`crate::SnapshotSectionRegistry`], loads `input`, fsyncs, and closes the
+    /// environment cleanly.
+    ///
+    /// **Precondition:** No other handle in this process may have `path` open while this method
+    /// runs. Preserves full `PRR-058` crash safety: `META_SNAPSHOT_LOADING_KEY = "in_progress"` is
+    /// durably synced before bulk writes begin, `MDBX_UTTERLY_NOSYNC` is never enabled, and the
+    /// loading sentinel is atomically cleared alongside `META_CHECKPOINT_KEY` + `sync(true)`.
+    pub fn bulk_import_v8_snapshot_into_dir_with_registry<'a>(
+        path: impl AsRef<Path>,
+        options: MdbxOptions,
+        input: impl Into<SnapshotInput<'a>>,
+        load_options: SnapshotLoadOptions,
+        snapshot_registry: Arc<crate::SnapshotSectionRegistry>,
     ) -> Result<SnapshotLoadSummary, StateError> {
         let dir_path = path.as_ref().to_path_buf();
         fs::create_dir_all(&dir_path).map_err(|e| {
@@ -2534,6 +2560,8 @@ impl MdbxBackend {
 
         let backend = MdbxWriteMapBulkBackend { env, dir_path };
         let mut state = ChainState::with_backend(backend, ReversibleLimits::default());
+        state.set_slot_map(snapshot_registry.slot_map().clone());
+        state.activate_snapshot_registry(snapshot_registry)?;
         let result = state.load_from_v8_snapshot_with_options(input, load_options);
         // Drop `state` (and its `WriteMapBulkEnv`) before returning so the caller can immediately
         // reopen `mdbx.dat` in normal `NoWriteMap` + `NoMetaSync` mode, then trim retained glibc

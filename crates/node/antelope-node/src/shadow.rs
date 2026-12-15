@@ -1765,6 +1765,28 @@ pub async fn run_shadow_with_profile_and_features(
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<ProtocolFeatureRegistry>,
 ) -> Result<ShadowReport> {
+    anyhow::ensure!(
+        resolved_profile.is_spring(),
+        "non-Spring profile '{}' requires an explicit startup SnapshotSectionRegistry",
+        resolved_profile.profile_id()
+    );
+    run_shadow_with_profile_features_and_snapshot_registry(
+        cfg,
+        resolved_profile,
+        feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
+    )
+    .await
+}
+
+/// Same as [`run_shadow_with_profile_and_features`] using an explicitly constructed startup
+/// [`antelope_state::SnapshotSectionRegistry`].
+pub async fn run_shadow_with_profile_features_and_snapshot_registry(
+    cfg: ShadowConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
+) -> Result<ShadowReport> {
     resolved_profile.verify_matches_spec(&cfg.spec)?;
     let (_tx, rx, sig_handle) = spawn_shutdown_signal_listener();
     let res = run_shadow_tuned_with_profile(
@@ -1773,6 +1795,7 @@ pub async fn run_shadow_with_profile_and_features(
         rx,
         resolved_profile,
         feature_registry,
+        snapshot_registry,
     )
     .await;
     sig_handle.abort();
@@ -1788,8 +1811,15 @@ pub(crate) async fn run_shadow_tuned(
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
     let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
-    run_shadow_tuned_with_profile(cfg, tuning, shutdown_rx, resolved_profile, feature_registry)
-        .await
+    run_shadow_tuned_with_profile(
+        cfg,
+        tuning,
+        shutdown_rx,
+        resolved_profile,
+        feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
+    )
+    .await
 }
 
 pub(crate) async fn run_shadow_tuned_with_profile(
@@ -1798,9 +1828,21 @@ pub(crate) async fn run_shadow_tuned_with_profile(
     shutdown_rx: watch::Receiver<bool>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
 ) -> Result<ShadowReport> {
     cfg.spec.validate().context("invalid chain specification")?;
     resolved_profile.verify_matches_spec(&cfg.spec)?;
+    anyhow::ensure!(
+        snapshot_registry.profile_id() == resolved_profile.profile_id(),
+        "snapshot section registry was built for profile '{}', but the resolved profile is '{}'",
+        snapshot_registry.profile_id(),
+        resolved_profile.profile_id()
+    );
+    anyhow::ensure!(
+        snapshot_registry.slot_map() == &resolved_profile.slot_map(),
+        "snapshot section registry slot map does not match resolved profile '{}'",
+        resolved_profile.profile_id()
+    );
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
         "chain_id must not be all zeros"
@@ -1878,6 +1920,9 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                     &expected_slot_map,
                 )
                 .context("in-memory shadow state identity/slot-map verification failed")?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .context("in-memory shadow state snapshot registry activation failed")?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
@@ -1914,6 +1959,14 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 .with_context(|| {
                     format!(
                         "shadow redb state identity/slot-map verification failed at {}",
+                        path.display()
+                    )
+                })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "shadow redb state snapshot registry activation failed at {}",
                         path.display()
                     )
                 })?;
@@ -1961,6 +2014,14 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 .with_context(|| {
                     format!(
                         "shadow mdbx state identity/slot-map verification failed at {}",
+                        path.display()
+                    )
+                })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "shadow mdbx state snapshot registry activation failed at {}",
                         path.display()
                     )
                 })?;

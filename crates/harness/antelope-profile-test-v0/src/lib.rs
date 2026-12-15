@@ -9,12 +9,13 @@
 pub mod features;
 pub mod host_registry;
 pub mod slot_map;
+pub mod snapshot;
 
 use antelope_chain::{CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistryBuilder};
 use antelope_node::config::ConfigBackend;
 use antelope_node::{
-    NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileStorageSchema,
-    ProfileValidationError, reject_unclaimed_extension_keys,
+    NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileSnapshotSchema,
+    ProfileStorageSchema, ProfileValidationError, reject_unclaimed_extension_keys,
 };
 use antelope_primitives::{ChainSpec, PROFILE_INTERFACE_VERSION};
 
@@ -66,6 +67,10 @@ impl ProfileModule for TestV0ProfileModule {
 
     fn storage_schema(&self) -> ProfileStorageSchema {
         slot_map::TEST_V0_STORAGE_SCHEMA
+    }
+
+    fn snapshot_schema(&self) -> ProfileSnapshotSchema {
+        snapshot::TEST_V0_SNAPSHOT_SCHEMA
     }
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
