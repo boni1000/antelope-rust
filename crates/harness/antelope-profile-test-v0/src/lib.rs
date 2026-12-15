@@ -16,6 +16,8 @@ use antelope_node::{
 };
 use antelope_primitives::{ChainSpec, PROFILE_INTERFACE_VERSION};
 
+pub mod http_routes;
+
 /// Profile identifier registered by the dev-only test module.
 pub const TEST_V0_PROFILE_ID: &str = "test_v0";
 
@@ -128,5 +130,9 @@ impl ProfileModule for TestV0ProfileModule {
             });
         }
         Ok(())
+    }
+
+    fn http_routes(&self) -> antelope_node::http_routes::ProfileHttpRoutes {
+        http_routes::TEST_V0_HTTP_ROUTES
     }
 }

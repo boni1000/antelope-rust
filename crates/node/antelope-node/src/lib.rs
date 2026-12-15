@@ -27,6 +27,7 @@ pub use genesis_replay::{
 };
 pub mod ha_mesh;
 pub mod http_api;
+pub mod http_routes;
 pub mod light_client;
 pub mod light_stream;
 pub mod light_webtransport;

@@ -6397,6 +6397,16 @@ impl NodeRuntime {
             .validate()
             .context("invalid chain specification")?;
         resolved_profile.verify_matches_spec(&config.spec)?;
+        // The chain route registry must have been built for the resolved profile (fail closed
+        // before touching disk or binding any listener).
+        if let Some(routes) = &producer_cfg.http_route_registry {
+            anyhow::ensure!(
+                routes.profile_id() == resolved_profile.profile_id(),
+                "chain HTTP route registry was built for profile '{}', but the resolved profile is '{}'",
+                routes.profile_id(),
+                resolved_profile.profile_id()
+            );
+        }
         storage_cfg.disk_guard.validate()?;
         let blocks_dir = storage_cfg
             .blocks_dir
@@ -8059,6 +8069,9 @@ impl NodeRuntime {
             http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
             http_cfg.max_response_time = http_max_response_time;
+            if let Some(routes) = &producer_cfg.http_route_registry {
+                http_cfg.route_registry = Arc::clone(routes);
+            }
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
