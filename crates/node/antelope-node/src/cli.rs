@@ -2614,6 +2614,12 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
     // Profile node-config validation hook runs strictly AFTER core config validation succeeds,
     // and still BEFORE initializing file logging or touching disk/network (Constraint #11).
     registry.validate_node_config(resolved_profile, &spec, &NodeProfileConfigView::new(&opts))?;
+    // Chain HTTP route declarations of every compiled-in module are validated fail closed here,
+    // still BEFORE touching disk or network; the registry is immutable thereafter.
+    let http_route_registry = std::sync::Arc::new(
+        crate::http_routes::ChainRouteRegistry::build(registry, resolved_profile)
+            .context("invalid profile chain HTTP route registration")?,
+    );
 
     let log_cfg = opts.log_config();
     logging::init_logging_with_config(
@@ -2623,6 +2629,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         std::io::stderr().is_terminal(),
     )?;
     registry.log_startup_banner(resolved_profile);
+    http_route_registry.log_startup_banner();
     if let Some(path) = &config_path {
         tracing::info!(
             target: "node",
@@ -2760,6 +2767,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
             write_window_time_us: opts.read_only_trx.write_window_time_us,
             read_window_time_us: opts.read_only_trx.read_window_time_us,
         },
+        http_route_registry: Some(http_route_registry),
         ..ProducerNodeConfig::default()
     };
 
