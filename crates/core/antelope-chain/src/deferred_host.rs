@@ -83,7 +83,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         sender_id: u128,
         trx: &mut Transaction,
     ) -> Result<(), HostError> {
-        if !self.tx.features.no_duplicate_deferred_id_enabled() {
+        if !self.tx.rule_flags.no_duplicate_deferred_id_enabled() {
             let head_slot = self.tx.block_num.wrapping_sub(1) as u16;
             let head = self
                 .state
@@ -143,7 +143,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         delay_us: i64,
     ) -> Result<(), HostError> {
         if payer != self.frame.receiver {
-            let restricted = self.tx.features.ram_restrictions_enabled();
+            let restricted = self.tx.rule_flags.ram_restrictions_enabled();
             let act_account = self.action_ctx("send_deferred")?.act.account;
             if self.frame.receiver != act_account && (restricted || self.tx.is_speculative_block) {
                 return Err(execution_error(
@@ -164,7 +164,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         // Pre-RESTRICT_ACTION_TO_SELF the authority failure was subjective for
         // an all-self transaction. Historical blocks still replay under that rule.
         if !self.tx.is_speculative_block
-            && !self.tx.features.restrict_action_to_self_enabled()
+            && !self.tx.rule_flags.restrict_action_to_self_enabled()
             && actions.iter().all(|a| a.account == self.frame.receiver)
         {
             return Ok(());
@@ -179,7 +179,10 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: delay_us,
             allow_unused_keys: false,
-            fix_linkauth_restriction_activated: self.tx.features.fix_linkauth_restriction_enabled(),
+            fix_linkauth_restriction_activated: self
+                .tx
+                .rule_flags
+                .fix_linkauth_restriction_enabled(),
             block_num: self.tx.block_num,
         };
         check_actions_authorization_for_system(
@@ -211,7 +214,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 ));
             }
             let refund = generated_trx_billable_size(old.packed_trx.len());
-            if self.tx.features.replace_deferred_enabled() {
+            if self.tx.rule_flags.replace_deferred_enabled() {
                 deltas.push(old.payer, -(refund as i64));
             } else {
                 if self.tx.is_speculative_block {
@@ -733,6 +736,92 @@ mod tests {
         );
         h.send_deferred(SENDER_ID, bob, &bytes, false).unwrap();
         assert_eq!(h.into_outputs().deferred_net_usage, 45);
+    }
+
+    // Step 3 PR 7b: every deferred predicate reads the per-block `RuleFlags` carried on the host
+    // context, never the `FeatureSet`. Each case below deliberately disagrees the two (a state
+    // the executor can never build) and asserts the outcome follows `RuleFlags` on both sides.
+
+    #[test]
+    fn rule_flags_drive_restrict_action_to_self_bypass() {
+        let parent = transaction();
+        let mut trx = transaction();
+        // One second is below the two-second wait the code authority requires.
+        trx.header.delay_sec = VarUint32(1);
+        let bytes = trx.to_fc_bytes().unwrap();
+        let legacy = FeatureSet::empty();
+        let restricted = features(&[RestrictActionToSelf]);
+        for (set, flags, accepted) in [
+            (&legacy, restricted.rule_flags(), false),
+            (&restricted, legacy.rule_flags(), true),
+        ] {
+            let mut state = state();
+            let mut h = host(&mut state, set, &parent).with_rule_flags(flags);
+            assert_eq!(
+                h.send_deferred(SENDER_ID, h.frame.receiver, &bytes, false)
+                    .is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
+    fn rule_flags_drive_ram_restrictions_payer_rules() {
+        let bob = well_known_name("bob");
+        let mut parent = transaction();
+        // Notify context: `alice` receives an action of `bob`, authorized by `bob`.
+        parent.actions[0].account = bob;
+        parent.actions[0].authorization[0].actor = bob;
+        let bytes = transaction().to_fc_bytes().unwrap();
+        let legacy = FeatureSet::empty();
+        let restricted = features(&[RamRestrictions]);
+        for (set, flags, accepted) in [
+            (&legacy, restricted.rule_flags(), false),
+            (&restricted, legacy.rule_flags(), true),
+        ] {
+            let mut state = state();
+            let mut h = host(&mut state, set, &parent).with_rule_flags(flags);
+            assert_eq!(
+                h.send_deferred(SENDER_ID, bob, &bytes, false).is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
+    fn rule_flags_drive_replace_deferred_and_no_duplicate_deferred_id() {
+        let parent = transaction();
+        let legacy = FeatureSet::empty();
+        let modern = features(&[ReplaceDeferred, NoDuplicateDeferredId]);
+        for (set, flags, modern_rules) in [
+            (&legacy, modern.rule_flags(), true),
+            (&modern, legacy.rule_flags(), false),
+        ] {
+            let mut state = state();
+            let mut h = host(&mut state, set, &parent).with_rule_flags(flags);
+            let alice = h.frame.receiver;
+            let mut trx = transaction();
+            h.send_deferred(SENDER_ID, alice, &trx.to_fc_bytes().unwrap(), false)
+                .unwrap();
+            let first = scheduled(&h);
+            let generated = Transaction::from_fc_bytes(&first.packed_trx).unwrap();
+            // NO_DUPLICATE_DEFERRED_ID: generation context vs legacy TaPoS header.
+            assert_eq!(
+                generated.transaction_extensions.len(),
+                usize::from(modern_rules)
+            );
+            assert_eq!(generated.header.expiration == 0, modern_rules);
+            // REPLACE_DEFERRED: replacement re-keys the row vs legacy id retention.
+            trx.actions[0].data.push(1);
+            h.send_deferred(SENDER_ID, alice, &trx.to_fc_bytes().unwrap(), true)
+                .unwrap();
+            let replaced = scheduled(&h);
+            assert_eq!(replaced.trx_id != first.trx_id, modern_rules);
+            assert_eq!(
+                replaced.trx_id == antelope_crypto::sha256(&replaced.packed_trx).0,
+                modern_rules
+            );
+        }
     }
 
     #[test]

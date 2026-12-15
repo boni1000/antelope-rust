@@ -1806,7 +1806,7 @@ impl LegacyBlockExecutor {
                 onblock_trace_extras,
                 transaction_traces,
                 ship_trace_extras,
-                no_dup_deferred_id_active: exec_env.features.no_duplicate_deferred_id_enabled(),
+                no_dup_deferred_id_active: rule_flags.no_duplicate_deferred_id_enabled(),
                 rule_flags,
                 tx_access_records,
             },
@@ -1857,7 +1857,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     let block_num = exec_env.block_num;
     let pending_slot = exec_env.pending_slot;
     let pending_block_time_us = exec_env.pending_block_time_us;
-    let next_features_ref = exec_env.features;
+    let rule_flags = exec_env.rule_flags;
     let active_producers = exec_env.active_producers;
     let mut block_action_receipt_digests = ActionReceiptDigests::with_capacity(
         block.transactions.len().saturating_add(1),
@@ -1871,7 +1871,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     let onblock_trx = build_onblock_transaction_for(
         sys_accounts.system_account,
         prev_header,
-        next_features_ref.no_duplicate_deferred_id_enabled(),
+        rule_flags.no_duplicate_deferred_id_enabled(),
         pending_block_time_us,
         prev_block_id,
     )?;
@@ -1990,7 +1990,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
 
                 // 7b. Enforce `delay_until <= pending_block_time` only BEFORE `DISABLE_DEFERRED_TRXS_STAGE_1`
                 //     (`controller.cpp:2837-2840`).
-                let stage1_active = next_features_ref.disable_deferred_trxs_stage1_enabled();
+                let stage1_active = rule_flags.disable_deferred_trxs_stage1_enabled();
                 if !stage1_active && gto.delay_until > pending_block_time_us {
                     return Err(ChainError::ValidationFailed {
                         block_num,
@@ -2145,7 +2145,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         if let Some(collector) = body_access_collector {
                             let billed = collect_billed_accounts(
                                 &trx,
-                                next_features_ref.only_bill_first_authorizer_enabled(),
+                                rule_flags.only_bill_first_authorizer_enabled(),
                             );
                             tx_access_records.push(collector.into_record(
                                 block_num,
@@ -2202,7 +2202,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                 sender_name,
                                 gto.sender_id,
                                 &gto.packed_trx,
-                                next_features_ref.no_duplicate_deferred_id_enabled(),
+                                rule_flags.no_duplicate_deferred_id_enabled(),
                                 pending_block_time_us,
                                 prev_block_id,
                                 block_num,
@@ -2293,7 +2293,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                     if let Some(collector) = onerror_access_collector {
                                         let billed = collect_billed_accounts(
                                             &etrx,
-                                            next_features_ref.only_bill_first_authorizer_enabled(),
+                                            rule_flags.only_bill_first_authorizer_enabled(),
                                         );
                                         tx_access_records.push(collector.into_record(
                                             block_num,
@@ -2354,7 +2354,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         } else {
                             collect_billed_accounts(
                                 &trx,
-                                next_features_ref.only_bill_first_authorizer_enabled(),
+                                rule_flags.only_bill_first_authorizer_enabled(),
                             )
                         };
                         add_transaction_resource_usage_with_limits(
@@ -3725,10 +3725,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // SB-08: explicitly reset `authorization_verified = false` at the start of every
         // non-read-only transaction attempt; set `true` ONLY after `check_authorization` succeeds.
         let mut authorization_verified = false;
+        // Speculative/read-only/dry-run transactions execute against the fork head's pending
+        // block (no header activations of its own), so every predicate below reads the same
+        // head-derived flags that the execution env carries.
+        let rule_flags = RuleFlags::compute_for_block(&self.features, &[]);
         let billed_accounts = if read_only || dry_run {
             Vec::new()
         } else {
-            collect_billed_accounts(trx, self.features.only_bill_first_authorizer_enabled())
+            collect_billed_accounts(trx, rule_flags.only_bill_first_authorizer_enabled())
         };
         let (
             initial_net_usage,
@@ -3777,7 +3781,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         reason: e.to_string(),
                     })?;
             }
-            if self.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
+            if rule_flags.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
                 return Err(ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
@@ -3826,9 +3830,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 max_transaction_delay_sec: cfg.max_transaction_delay,
                 provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
                 allow_unused_keys: false,
-                fix_linkauth_restriction_activated: self
-                    .features
-                    .fix_linkauth_restriction_enabled(),
+                fix_linkauth_restriction_activated: rule_flags.fix_linkauth_restriction_enabled(),
                 block_num,
             };
             let sys = self.system_accounts;
@@ -3893,7 +3895,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             let (acct_cpu_limit, greylist_cpu_limit, subjective_cpu_limit) =
                 compute_min_billed_account_cpu_limit(
                     &tx_session,
-                    &self.features,
+                    rule_flags,
                     trx,
                     pending_slot.as_u32(),
                     block_num,
@@ -4007,7 +4009,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             )
         };
 
-        let rule_flags = RuleFlags::compute_for_block(&self.features, &[]);
         let mut exec_env = BlockExecEnv::new(
             &self.spec,
             self.system_accounts,
@@ -5223,7 +5224,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let onblock_trx = build_onblock_transaction_for(
             sys_accounts.system_account,
             prev_header,
-            next_features_ref.no_duplicate_deferred_id_enabled(),
+            rule_flags.no_duplicate_deferred_id_enabled(),
             pending_block_time_us,
             &prev_block_id,
         )?;
@@ -5407,8 +5408,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .get(tx_idx)
                 .copied()
                 .unwrap_or(SubjectiveBillingLane::Api);
-            let billed_accounts =
-                collect_billed_accounts(trx, self.features.only_bill_first_authorizer_enabled());
+            // Subjective failure-throttle pre-check: keeps today's timing (fork-head flags,
+            // i.e. the parent of the block being produced); consensus billing for the included
+            // transaction reads `exec_env.rule_flags` inside `execute_packed_input_transaction_*`.
+            let billed_accounts = collect_billed_accounts(
+                trx,
+                self.features
+                    .rule_flags()
+                    .only_bill_first_authorizer_enabled(),
+            );
             if let Some((throttled_acct, count)) =
                 self.subjective_billing
                     .check_failure_throttle(tx_lane, &billed_accounts, block_num)
@@ -6166,7 +6174,7 @@ impl<'a> BlockExecEnv<'a> {
             Ok(()),
             "per-block RuleFlags diverged from FeatureSet at block #{block_num}"
         );
-        let allow_modern_profile = features.is_pq_signatures_enabled()
+        let allow_modern_profile = rule_flags.is_pq_signatures_enabled()
             || spec
                 .extensions
                 .custom_intrinsics
@@ -7067,7 +7075,7 @@ impl TransactionNetUsage {
         let mut account_limit = u64::MAX;
         let mut greylist_account_limit: Option<u64> = None;
         if !read_only && rl_state.is_some_and(|s| s.total_net_weight != 0) {
-            let only_first = env.features.only_bill_first_authorizer_enabled();
+            let only_first = env.rule_flags.only_bill_first_authorizer_enabled();
             for auth in trx.actions.iter().flat_map(|a| &a.authorization) {
                 let limits = env.rl_limits_cached(state, auth.actor.as_u64())?;
                 if let Some(available) = compute_account_net_limit_with_row(
@@ -7259,7 +7267,7 @@ struct SubjectiveCpuQuery<'a> {
 #[allow(clippy::too_many_arguments)]
 fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
     state: &ChainState<B>,
-    features: &FeatureSet,
+    rule_flags: RuleFlags,
     trx: &Transaction,
     pending_slot: u32,
     block_num: u32,
@@ -7325,7 +7333,7 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
         }
         Ok(())
     };
-    if features.only_bill_first_authorizer_enabled() {
+    if rule_flags.only_bill_first_authorizer_enabled() {
         if let Some(first) = trx.first_authorizer() {
             check_acct(first)?;
         }
@@ -7422,7 +7430,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         (None, None) => unreachable!("sync_unpacked populated whenever matched_pre is None"),
     };
 
-    if env.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
+    if env.rule_flags.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
         return Err(ChainError::ValidationFailed {
             block_num: env.block_num,
             reason: format!(
@@ -7475,7 +7483,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         max_transaction_delay_sec: cfg.max_transaction_delay,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: false,
-        fix_linkauth_restriction_activated: env.features.fix_linkauth_restriction_enabled(),
+        fix_linkauth_restriction_activated: env.rule_flags.fix_linkauth_restriction_enabled(),
         block_num: env.block_num,
     };
     check_actions_authorization_for_system(
@@ -7518,7 +7526,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     .map_err(TxExecError::into_chain_error)?;
     let access_record = collector.map(|c| {
         let billed =
-            collect_billed_accounts(trx, env.features.only_bill_first_authorizer_enabled());
+            collect_billed_accounts(trx, env.rule_flags.only_bill_first_authorizer_enabled());
         c.into_record(
             env.block_num,
             tx_index as u32,
@@ -7602,7 +7610,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         (None, Some(cfd)) => cfd.as_slice(),
         (None, None) => unreachable!("sync_cfd populated whenever verified_pre is None"),
     };
-    if env.features.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
+    if env.rule_flags.disable_deferred_trxs_stage1_enabled() && trx.header.delay_sec.0 != 0 {
         return Err(make_fail(
             TxExecError::Permanent(ChainError::ValidationFailed {
                 block_num: env.block_num,
@@ -7679,7 +7687,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         max_transaction_delay_sec: cfg.max_transaction_delay,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: false,
-        fix_linkauth_restriction_activated: env.features.fix_linkauth_restriction_enabled(),
+        fix_linkauth_restriction_activated: env.rule_flags.fix_linkauth_restriction_enabled(),
         block_num: env.block_num,
     };
     check_actions_authorization_for_system(
@@ -7708,7 +7716,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     let (acct_cpu_limit, greylist_cpu_limit, subjective_cpu_limit) =
         compute_min_billed_account_cpu_limit(
             state,
-            env.features,
+            env.rule_flags,
             trx,
             env.pending_slot.as_u32(),
             env.block_num,
@@ -8173,7 +8181,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     // Spring `transaction_context::init` (`transaction_context.cpp:171-185`) decays the billed
     // accounts' usage before any action runs; SHiP row order depends on this write.
     if !read_only && let Some(rl_cfg) = env.rl_config(state)? {
-        let only_bill_first = env.features.only_bill_first_authorizer_enabled();
+        let only_bill_first = env.rule_flags.only_bill_first_authorizer_enabled();
         update_account_usage(
             state,
             &rl_cfg,
@@ -8489,7 +8497,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             }
             env.rl_limits_cached(st, owner)
         };
-        if env.features.only_bill_first_authorizer_enabled() {
+        if env.rule_flags.only_bill_first_authorizer_enabled() {
             let billed_arr: [Name; 1];
             let billed_slice: &[Name] = if let Some(first) = trx.first_authorizer() {
                 billed_arr = [first];
@@ -9412,7 +9420,7 @@ fn execute_action_tree<B: FinalizedBackend>(
         }
 
         // 3. Enforce `RAM_RESTRICTIONS` (`apply_context.cpp:111-132`).
-        if !privileged && env.features.ram_restrictions_enabled() {
+        if !privileged && env.rule_flags.ram_restrictions_enabled() {
             let not_in_notify = cur_receiver == act.account;
             for (&acct, &delta) in &action_ram_deltas {
                 if delta > 0 && acct != cur_receiver {
@@ -9442,7 +9450,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             if let Some(cached) = base_act_digest_cache {
                 cached
             } else {
-                let d = if env.features.action_return_value_enabled() {
+                let d = if env.rule_flags.action_return_value_enabled() {
                     act.digest(&[])
                 } else {
                     act.digest_legacy()
@@ -9454,7 +9462,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 base_act_digest_cache = Some(d);
                 d
             }
-        } else if env.features.action_return_value_enabled() {
+        } else if env.rule_flags.action_return_value_enabled() {
             act.digest(&return_value)
                 .map_err(|e| ChainError::ValidationFailed {
                     block_num: env.block_num,
