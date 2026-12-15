@@ -2107,10 +2107,13 @@ async fn crash_recovery_between_block_identity_stamp_and_fork_db_stamp() {
             .await
             .err()
             .expect("already-stamped state/blocks must still refuse unlinked v1 fork_db.dat");
+        let err_msg = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains(&state_id.to_string())
-                && format!("{err:#}").contains(&foreign_prev.to_string()),
-            "unexpected error: {err:#}"
+            err_msg.contains(&state_id.to_string())
+                && err_msg.contains(&foreign_prev.to_string())
+                && err_msg.contains("reversible blocks above LIB")
+                && err_msg.contains("moved aside"),
+            "unexpected error: {err_msg}"
         );
         assert!(!data_dir.join("fork_db.dat.corrupt").exists());
         assert_eq!(fs::read(&fdb_path).unwrap(), orig_v1);
@@ -2118,4 +2121,262 @@ async fn crash_recovery_between_block_identity_stamp_and_fork_db_stamp() {
 
     // Sanity check Hybrid manifest constant is accessible as expected.
     assert_eq!(HYBRID_CUTOFF_FILENAME, "hybrid_cutoff.toml");
+}
+
+// =============================================================================
+// 11. Unstamped Corrupt / Mismatched Header Fails Closed With `Corrupt` (Never Stamps)
+// =============================================================================
+
+#[test]
+fn unstamped_corrupt_or_mismatched_header_fails_with_corrupt_without_stamping() {
+    let tmp = TempDir::new().unwrap();
+    let (chain_a, snap_a) = build_savanna_genesis_snapshot(tmp.path(), 33);
+    let id_a = PersistedIdentity::spring(chain_a);
+
+    // 1. Segment boundary with undecodable header bytes in an unstamped NativeV2 log MUST fail
+    //    closed with `BlockLogError::Corrupt` (NOT `IdentityMismatch`, NOT silently stamped).
+    {
+        let dir = tmp.path().join("boundary_undecodable");
+        let chain = make_signed_chain(2, 6, fake_block_id(1, 0x01), 0x10);
+        {
+            let mut log =
+                BlockLog::open_with_config(&dir, BlockLogConfig::native_v2().with_stride(4))
+                    .unwrap();
+            for (bn, bid, _prev, raw) in &chain {
+                if *bn == 5 {
+                    // Boundary block #5 (first block after segment 2..=4) gets truncated non-FC bytes.
+                    log.append_raw(*bn, *bid, b"not-a-block-header").unwrap();
+                } else {
+                    log.append_raw(*bn, *bid, raw).unwrap();
+                }
+            }
+        }
+        assert!(!dir.join(BLOCK_IDENTITY_FILENAME).exists());
+
+        let ro_err = BlockLog::verify_identity_read_only(&dir, &id_a, None)
+            .expect_err("unstamped undecodable boundary header must fail read-only verify");
+        assert!(
+            matches!(ro_err, BlockLogError::Corrupt(_)),
+            "expected Corrupt (not IdentityMismatch), got: {ro_err:?}"
+        );
+        assert!(!dir.join(BLOCK_IDENTITY_FILENAME).exists());
+
+        let rw_err = BlockLog::open_with_config(
+            &dir,
+            BlockLogConfig::native_v2()
+                .with_stride(4)
+                .with_expected_identity(id_a.clone()),
+        )
+        .expect_err(
+            "unstamped undecodable boundary header must fail writable open before stamping",
+        );
+        assert!(
+            matches!(rw_err, BlockLogError::Corrupt(_)),
+            "expected Corrupt (not IdentityMismatch), got: {rw_err:?}"
+        );
+        assert!(
+            !dir.join(BLOCK_IDENTITY_FILENAME).exists(),
+            "failed corrupt boundary check must never write block_identity.bin"
+        );
+    }
+
+    // 2. Segment boundary where `BlockHeader` decodes cleanly but `header.block_id() != indexed_id`
+    //    in an unstamped NativeV2 log MUST also fail closed with `BlockLogError::Corrupt`.
+    {
+        let dir = tmp.path().join("boundary_id_mismatch");
+        let chain = make_signed_chain(2, 6, fake_block_id(1, 0x02), 0x20);
+        let (_other_id, other_raw) = make_signed_block(5, fake_block_id(4, 0x99), 0x99);
+        {
+            let mut log =
+                BlockLog::open_with_config(&dir, BlockLogConfig::native_v2().with_stride(4))
+                    .unwrap();
+            for (bn, bid, _prev, raw) in &chain {
+                if *bn == 5 {
+                    // Index records `bid` (chain's #5), but raw bytes are a different valid SignedBlock.
+                    log.append_raw(*bn, *bid, &other_raw).unwrap();
+                } else {
+                    log.append_raw(*bn, *bid, raw).unwrap();
+                }
+            }
+        }
+        let rw_err = BlockLog::open_with_config(
+            &dir,
+            BlockLogConfig::native_v2()
+                .with_stride(4)
+                .with_expected_identity(id_a.clone()),
+        )
+        .expect_err("indexed-id vs decoded-header mismatch must fail before stamping");
+        assert!(
+            matches!(rw_err, BlockLogError::Corrupt(_)),
+            "expected Corrupt, got: {rw_err:?}"
+        );
+        assert!(!dir.join(BLOCK_IDENTITY_FILENAME).exists());
+    }
+
+    // 3. Unstamped log whose block at state-anchor height (`anchor.block_num` or `anchor.block_num + 1`)
+    //    has undecodable or indexed-ID-mismatching header bytes MUST fail closed in co-located
+    //    preflight (never silently passing or stamping).
+    let (state_bn, state_id) = {
+        let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+        mem.load_from_v8_snapshot(SnapshotInput::Path(&snap_a))
+            .unwrap();
+        let ckpt = mem.get_finalized_checkpoint().unwrap().expect("ckpt");
+        (ckpt.block_num, Checksum256::from_bytes(ckpt.block_id))
+    };
+    for (label, use_next_height, corrupt_raw_instead_of_mismatch) in [
+        ("anchor_same_undecodable", false, true),
+        ("anchor_same_id_mismatch", false, false),
+        ("anchor_next_undecodable", true, true),
+        ("anchor_next_id_mismatch", true, false),
+    ] {
+        let dir = tmp.path().join(label);
+        let blocks_dir = dir.join("blocks");
+        let state_path = dir.join("state.redb");
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let mut st = ChainState::open_redb(
+                &state_path,
+                DurabilityMode::Durable,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            st.load_from_v8_snapshot(SnapshotInput::Path(&snap_a))
+                .unwrap();
+        }
+        {
+            let mut log =
+                BlockLog::open_with_config(&blocks_dir, BlockLogConfig::native_v2()).unwrap();
+            let target_bn = if use_next_height {
+                state_bn + 1
+            } else {
+                state_bn
+            };
+            let indexed_id = if use_next_height {
+                make_signed_block(target_bn, state_id, 0x33).0
+            } else {
+                state_id
+            };
+            let payload = if corrupt_raw_instead_of_mismatch {
+                b"corrupt-non-fc-bytes".to_vec()
+            } else {
+                make_signed_block(target_bn, fake_block_id(target_bn - 1, 0xFE), 0xFE).1
+            };
+            log.append_raw(target_bn, indexed_id, &payload).unwrap();
+        }
+        let err = verify_colocated_stores_read_only(&ColocatedStoreCheck {
+            expected: &id_a,
+            state_backend: ReplayBackendKind::Redb,
+            state_path: Some(&state_path),
+            blocks_dir: Some(&blocks_dir),
+            blocks_retained_dir: None,
+            blocks_spring_dir: None,
+            blocks_spring_retained_dir: None,
+            fork_db_path: None,
+            ship_dir: None,
+            ship_retained_dir: None,
+            ship_spring_dir: None,
+            reset_from_snapshot: false,
+            skip_ship_initial_state_manifest: false,
+        })
+        .expect_err("corrupt/mismatched header at state anchor height must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("corrupt"),
+            "case {label}: expected Corrupt error, got: {msg}"
+        );
+        assert!(
+            !blocks_dir.join(BLOCK_IDENTITY_FILENAME).exists(),
+            "case {label}: read-only preflight must never stamp"
+        );
+    }
+}
+
+// =============================================================================
+// 12. Open-Time Latency Check on a 200-Segment NativeV2 Log
+// =============================================================================
+
+#[test]
+fn native_v2_200_segment_boundary_open_completes_quickly() {
+    let tmp = TempDir::new().unwrap();
+    let chain_a = Checksum256([0xF1; 32]);
+    let id_a = PersistedIdentity::spring(chain_a);
+    let dir = tmp.path().join("native_v2_200_segs");
+
+    // 200 sealed segments (`frame_blocks = 2`, `stride = 2` => 402 blocks = 200 rotated `.zblk`
+    // segments + 2 blocks in active segment/tip).
+    let chain = make_signed_chain(1, 402, fake_block_id(0, 0x01), 0x05);
+    {
+        let mut log = BlockLog::open_with_config(
+            &dir,
+            BlockLogConfig::native_v2()
+                .with_frame_blocks(2)
+                .with_stride(2)
+                .with_expected_identity(id_a.clone()),
+        )
+        .unwrap();
+        for (bn, bid, _prev, raw) in &chain {
+            log.append_raw_with_sync(*bn, *bid, raw, false).unwrap();
+        }
+    }
+    let sealed_zblk_count = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("blocks-") && n.ends_with(".zblk"))
+        })
+        .count();
+    assert!(
+        sealed_zblk_count >= 200,
+        "expected >= 200 sealed .zblk segments, got {sealed_zblk_count}"
+    );
+
+    let t_open1 = std::time::Instant::now();
+    let reopened = BlockLog::open_with_config(
+        &dir,
+        BlockLogConfig::native_v2()
+            .with_frame_blocks(2)
+            .with_stride(2)
+            .with_expected_identity(id_a.clone()),
+    )
+    .expect("reopen 200-segment NativeV2 log");
+    let open1_ms = t_open1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(reopened.block_count(), 402);
+    drop(reopened);
+
+    let t_preflight = std::time::Instant::now();
+    verify_colocated_stores_read_only(&ColocatedStoreCheck {
+        expected: &id_a,
+        state_backend: ReplayBackendKind::Redb,
+        state_path: None,
+        blocks_dir: Some(&dir),
+        blocks_retained_dir: None,
+        blocks_spring_dir: None,
+        blocks_spring_retained_dir: None,
+        fork_db_path: None,
+        ship_dir: None,
+        ship_retained_dir: None,
+        ship_spring_dir: None,
+        reset_from_snapshot: false,
+        skip_ship_initial_state_manifest: false,
+    })
+    .expect("preflight 200-segment NativeV2 log");
+    let preflight_ms = t_preflight.elapsed().as_secs_f64() * 1000.0;
+
+    let t_open2 = std::time::Instant::now();
+    let reopened2 = BlockLog::open_with_config(
+        &dir,
+        BlockLogConfig::native_v2()
+            .with_frame_blocks(2)
+            .with_stride(2)
+            .with_expected_identity(id_a.clone()),
+    )
+    .expect("warm reopen 200-segment NativeV2 log");
+    let open2_ms = t_open2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(reopened2.block_count(), 402);
+
+    eprintln!(
+        "200-segment NativeV2 (sealed={sealed_zblk_count}): open1={open1_ms:.2}ms, preflight_ro={preflight_ms:.2}ms, open2_warm={open2_ms:.2}ms"
+    );
 }

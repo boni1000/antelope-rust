@@ -77,6 +77,27 @@ pub(crate) struct StateFinalizedAnchor {
     pub previous_block_id: Option<Checksum256>,
 }
 
+/// Whether an existing `BlockLog` was cryptographically bound to a co-located finalized state
+/// checkpoint by an overlapping or adjacent block ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockLogAnchorBinding {
+    /// Verified direct overlap or `header.previous` linkage against a finalized state block.
+    BoundByBlockId { height: u32, block_id: Checksum256 },
+    /// No overlapping or adjacent finalized state block was available to bind against.
+    Unbound,
+}
+
+/// Detailed result of [`verify_colocated_stores_read_only_detailed`], allowing `NodeRuntime` to
+/// avoid redundant multi-segment boundary scans on startup and distinguish bound vs. unbound
+/// unstamped native-log migrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColocatedPreflightOutcome {
+    pub block_log_boundaries_verified: bool,
+    pub block_log_anchor_binding: BlockLogAnchorBinding,
+}
+
+const FORK_DB_V1_MIGRATION_HINT: &str = "; note: fork_db.dat holds only reversible blocks above LIB and can safely be moved aside so reversible blocks re-sync from peers";
+
 /// Strictly read-only inspection of a block log directory returning its persisted non-zero
 /// `chain_id`, if one is recorded (Spring v1/v2/v3 `blocks.log`, `Hybrid` `hybrid_cutoff.toml`,
 /// or `block_identity.bin`).
@@ -391,6 +412,9 @@ fn verify_existing_state_db_read_only_with_anchor(
 fn open_block_log_ro_for_cross_check(
     blocks_dir: &Path,
     retained_dir: Option<&Path>,
+    expected_chain_id: Option<Checksum256>,
+    verify_boundaries: bool,
+    strict_header_check: bool,
 ) -> Result<Option<BlockLog>> {
     if !blocks_dir.is_dir() {
         return Ok(None);
@@ -405,6 +429,7 @@ fn open_block_log_ro_for_cross_check(
         return Ok(None);
     };
     let mut cfg = BlockLogConfig::default().with_read_only(true);
+    cfg.chain_id = expected_chain_id;
     if let Some(ret) = retained_dir {
         cfg.retained_dir = Some(ret.to_path_buf());
     } else if detected == BlockLogFormat::Spring
@@ -413,8 +438,8 @@ fn open_block_log_ro_for_cross_check(
     {
         cfg.retained_dir = Some(PathBuf::from("retained"));
     }
-    match BlockLog::open_with_config(blocks_dir, cfg) {
-        Ok(log) => Ok(Some(log)),
+    let log = match BlockLog::open_with_config_and_options(blocks_dir, cfg, false, false) {
+        Ok(log) => log,
         Err(BlockLogError::IdentityMismatch(msg)) => {
             bail!(
                 "co-located block log identity/continuity check failed at {}: {msg}",
@@ -422,8 +447,18 @@ fn open_block_log_ro_for_cross_check(
             );
         }
         // Torn tail / pending writable recovery in RO mode is handled by writable open.
-        Err(_) => Ok(None),
+        Err(_) => return Ok(None),
+    };
+    if verify_boundaries {
+        log.verify_segment_boundaries(strict_header_check)
+            .with_context(|| {
+                format!(
+                    "co-located block log segment boundary verification failed at {}",
+                    blocks_dir.display()
+                )
+            })?;
     }
+    Ok(Some(log))
 }
 
 /// Strictly read-only check verifying that an existing `BlockLog` links to `anchor` before
@@ -432,18 +467,111 @@ pub(crate) fn verify_block_log_links_to_anchor_ro(
     blocks_dir: &Path,
     retained_dir: Option<&Path>,
     anchor: StateFinalizedAnchor,
-) -> Result<()> {
-    if let Some(ro_log) = open_block_log_ro_for_cross_check(blocks_dir, retained_dir)? {
-        verify_block_log_links_to_state_anchor(blocks_dir, &ro_log, anchor)?;
+    strict_header_check: bool,
+) -> Result<BlockLogAnchorBinding> {
+    if let Some(ro_log) =
+        open_block_log_ro_for_cross_check(blocks_dir, retained_dir, None, false, false)?
+    {
+        return verify_block_log_links_to_state_anchor(
+            blocks_dir,
+            &ro_log,
+            anchor,
+            strict_header_check,
+        );
     }
-    Ok(())
+    Ok(BlockLogAnchorBinding::Unbound)
+}
+
+fn verify_block_header_matches_indexed_id(
+    blocks_dir: &Path,
+    log: &BlockLog,
+    block_num: u32,
+    indexed_id: Checksum256,
+    strict_header_check: bool,
+) -> Result<Option<BlockHeader>> {
+    let Some(raw) = log.get_raw_block_by_num(block_num)? else {
+        if strict_header_check {
+            return Err(BlockLogError::Corrupt(format!(
+                "corrupt block log at {}: indexed block #{block_num} ({indexed_id}) has no readable payload",
+                blocks_dir.display()
+            ))
+            .into());
+        }
+        tracing::warn!(
+            dir = %blocks_dir.display(),
+            block_num,
+            indexed_id = %indexed_id,
+            "skipping header verification against finalized state anchor: raw block payload unavailable"
+        );
+        return Ok(None);
+    };
+    let mut reader = FcReader::new(&raw);
+    let header = match BlockHeader::fc_decode(&mut reader) {
+        Ok(h) => h,
+        Err(err) => {
+            if strict_header_check {
+                return Err(BlockLogError::Corrupt(format!(
+                    "corrupt block #{block_num} header in unstamped block log at {} (indexed {indexed_id}): {err}",
+                    blocks_dir.display()
+                ))
+                .into());
+            }
+            tracing::warn!(
+                dir = %blocks_dir.display(),
+                block_num,
+                indexed_id = %indexed_id,
+                error = %err,
+                "skipping header verification against finalized state anchor: payload is not a decodable signed block header"
+            );
+            return Ok(None);
+        }
+    };
+    let decoded_id = match header.block_id() {
+        Ok(id) => id,
+        Err(err) => {
+            if strict_header_check {
+                return Err(BlockLogError::Corrupt(format!(
+                    "corrupt block #{block_num} header in unstamped block log at {} (indexed {indexed_id}): failed computing block_id: {err}",
+                    blocks_dir.display()
+                ))
+                .into());
+            }
+            tracing::warn!(
+                dir = %blocks_dir.display(),
+                block_num,
+                indexed_id = %indexed_id,
+                error = %err,
+                "skipping header verification against finalized state anchor: failed computing header block_id"
+            );
+            return Ok(None);
+        }
+    };
+    if decoded_id != indexed_id {
+        if strict_header_check {
+            return Err(BlockLogError::Corrupt(format!(
+                "corrupt block #{block_num} in unstamped block log at {}: indexed block_id {indexed_id} disagrees with decoded header block_id {decoded_id}",
+                blocks_dir.display()
+            ))
+            .into());
+        }
+        tracing::warn!(
+            dir = %blocks_dir.display(),
+            block_num,
+            indexed_id = %indexed_id,
+            decoded_id = %decoded_id,
+            "skipping header verification against finalized state anchor: indexed block_id disagrees with decoded header block_id"
+        );
+        return Ok(None);
+    }
+    Ok(Some(header))
 }
 
 fn verify_block_log_links_to_state_anchor(
     blocks_dir: &Path,
     log: &BlockLog,
     anchor: StateFinalizedAnchor,
-) -> Result<()> {
+    strict_header_check: bool,
+) -> Result<BlockLogAnchorBinding> {
     // 1. Direct overlap at the state's finalized checkpoint height.
     if let Some(log_id) = log.get_block_id_by_num(anchor.block_num)? {
         if log_id != anchor.block_id {
@@ -455,22 +583,37 @@ fn verify_block_log_links_to_state_anchor(
                 anchor.block_id
             );
         }
-        return Ok(());
+        if strict_header_check {
+            let _ = verify_block_header_matches_indexed_id(
+                blocks_dir,
+                log,
+                anchor.block_num,
+                log_id,
+                true,
+            )?;
+        }
+        return Ok(BlockLogAnchorBinding::BoundByBlockId {
+            height: anchor.block_num,
+            block_id: anchor.block_id,
+        });
     }
 
     // 2. Snapshot-forward case: block log starts immediately at `anchor.block_num + 1`.
     let next_bn = anchor.block_num.saturating_add(1);
     if log.first_block_num() == Some(next_bn)
-        && let (Some(next_id), Some(next_raw)) = (
-            log.get_block_id_by_num(next_bn)?,
-            log.get_raw_block_by_num(next_bn)?,
-        )
+        && let Some(next_id) = log.get_block_id_by_num(next_bn)?
     {
-        let mut reader = FcReader::new(&next_raw);
-        if let Ok(header) = BlockHeader::fc_decode(&mut reader)
-            && header.block_id().ok() == Some(next_id)
-            && header.previous != anchor.block_id
-        {
+        let Some(header) = verify_block_header_matches_indexed_id(
+            blocks_dir,
+            log,
+            next_bn,
+            next_id,
+            strict_header_check,
+        )?
+        else {
+            return Ok(BlockLogAnchorBinding::Unbound);
+        };
+        if header.previous != anchor.block_id {
             bail!(
                 "co-located block log at {} starts at block #{next_bn} ({next_id}) with previous_id {}, contradicting co-located finalized state block #{} block_id {}; refusing to start or stamp stores",
                 blocks_dir.display(),
@@ -479,25 +622,42 @@ fn verify_block_log_links_to_state_anchor(
                 anchor.block_id
             );
         }
-        return Ok(());
+        return Ok(BlockLogAnchorBinding::BoundByBlockId {
+            height: next_bn,
+            block_id: next_id,
+        });
     }
 
     // 3. Direct overlap at `anchor.block_num - 1` when state carries `header.previous`.
     if anchor.block_num > 1
         && let Some(expected_prev) = anchor.previous_block_id
         && let Some(log_prev_id) = log.get_block_id_by_num(anchor.block_num - 1)?
-        && log_prev_id != expected_prev
     {
-        bail!(
-            "co-located block log at {} block #{} has block_id {log_prev_id}, contradicting co-located finalized state parent block_id {expected_prev} (child #{} {}); refusing to start or stamp stores",
-            blocks_dir.display(),
-            anchor.block_num - 1,
-            anchor.block_num,
-            anchor.block_id
-        );
+        if log_prev_id != expected_prev {
+            bail!(
+                "co-located block log at {} block #{} has block_id {log_prev_id}, contradicting co-located finalized state parent block_id {expected_prev} (child #{} {}); refusing to start or stamp stores",
+                blocks_dir.display(),
+                anchor.block_num - 1,
+                anchor.block_num,
+                anchor.block_id
+            );
+        }
+        if strict_header_check {
+            let _ = verify_block_header_matches_indexed_id(
+                blocks_dir,
+                log,
+                anchor.block_num - 1,
+                log_prev_id,
+                true,
+            )?;
+        }
+        return Ok(BlockLogAnchorBinding::BoundByBlockId {
+            height: anchor.block_num - 1,
+            block_id: expected_prev,
+        });
     }
 
-    Ok(())
+    Ok(BlockLogAnchorBinding::Unbound)
 }
 
 /// Strictly read-only root-vs-state/block-log reconciliation for an unstamped legacy `ANTFRKDB` v1
@@ -538,7 +698,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
             // Case A: v1 fork DB root starts immediately above state finalized checkpoint.
             if !roots.iter().any(|(_, _, prev)| *prev == anchor.block_id) {
                 bail!(
-                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located finalized state block #{} (block_id {})",
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located finalized state block #{} (block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                     fork_db_path.display(),
                     sample_root.1,
                     sample_root.2,
@@ -560,7 +720,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
                     .find(|(h, _, _)| *h == anchor.block_num)
                     .map_or(sample_root.1, |(_, bid, _)| *bid);
                 bail!(
-                    "refusing to migrate unstamped v1 fork_db.dat at {}: height #{} block_id {observed} (root #{min_h} previous_id {}) does not match co-located finalized state block #{} (block_id {})",
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: height #{} block_id {observed} (root #{min_h} previous_id {}) does not match co-located finalized state block #{} (block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                     fork_db_path.display(),
                     anchor.block_num,
                     sample_root.2,
@@ -574,7 +734,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
                 && !roots.iter().any(|(_, _, prev)| *prev == log_parent_id)
             {
                 bail!(
-                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {})",
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                     fork_db_path.display(),
                     sample_root.1,
                     sample_root.2,
@@ -592,7 +752,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
             {
                 if !roots.iter().any(|(_, _, prev)| *prev == log_parent_id) {
                     bail!(
-                        "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {}, state finalized #{} block_id {})",
+                        "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {}, state finalized #{} block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                         fork_db_path.display(),
                         sample_root.1,
                         sample_root.2,
@@ -605,7 +765,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
                 return Ok(());
             }
             bail!(
-                "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) cannot be linked to co-located finalized state block #{} (block_id {}) or co-located block log",
+                "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) cannot be linked to co-located finalized state block #{} (block_id {}) or co-located block log{FORK_DB_V1_MIGRATION_HINT}",
                 fork_db_path.display(),
                 sample_root.1,
                 sample_root.2,
@@ -627,7 +787,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
                             .find(|(h, _, _)| *h == check_h)
                             .map_or(sample_root.1, |(_, bid, _)| *bid);
                         bail!(
-                            "refusing to migrate unstamped v1 fork_db.dat at {}: block #{check_h} block_id {observed} does not match co-located block log block #{check_h} (block_id {}, state finalized #{} block_id {})",
+                            "refusing to migrate unstamped v1 fork_db.dat at {}: block #{check_h} block_id {observed} does not match co-located block log block #{check_h} (block_id {}, state finalized #{} block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                             fork_db_path.display(),
                             log_id,
                             anchor.block_num,
@@ -650,7 +810,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
                     .find(|(h, _, _)| *h == max_h)
                     .map_or(sample_root.1, |(_, bid, _)| *bid);
                 bail!(
-                    "refusing to migrate unstamped v1 fork_db.dat at {}: block #{max_h} block_id {observed} does not match co-located finalized state parent block_id {expected_prev} (state finalized #{} block_id {})",
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: block #{max_h} block_id {observed} does not match co-located finalized state parent block_id {expected_prev} (state finalized #{} block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                     fork_db_path.display(),
                     anchor.block_num,
                     anchor.block_id
@@ -659,7 +819,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
             return Ok(());
         }
         bail!(
-            "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h}..=#{max_h} (block_id {}, previous_id {}) sits below and does not link to co-located finalized state block #{} (block_id {})",
+            "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h}..=#{max_h} (block_id {}, previous_id {}) sits below and does not link to co-located finalized state block #{} (block_id {}){FORK_DB_V1_MIGRATION_HINT}",
             fork_db_path.display(),
             sample_root.1,
             sample_root.2,
@@ -675,7 +835,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
         {
             if !roots.iter().any(|(_, _, prev)| *prev == log_parent_id) {
                 bail!(
-                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {})",
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: root block #{min_h} (block_id {}, previous_id {}) does not link to co-located block log block #{} (block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                     fork_db_path.display(),
                     sample_root.1,
                     sample_root.2,
@@ -699,7 +859,7 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
                     .find(|(h, _, _)| *h == overlap_start)
                     .map_or(sample_root.1, |(_, bid, _)| *bid);
                 bail!(
-                    "refusing to migrate unstamped v1 fork_db.dat at {}: block #{overlap_start} block_id {observed} does not match co-located block log block #{overlap_start} (block_id {})",
+                    "refusing to migrate unstamped v1 fork_db.dat at {}: block #{overlap_start} block_id {observed} does not match co-located block log block #{overlap_start} (block_id {}){FORK_DB_V1_MIGRATION_HINT}",
                     fork_db_path.display(),
                     log_id
                 );
@@ -714,6 +874,15 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
 /// State DB) strictly read-only BEFORE opening any store read-write or stamping any persisted
 /// identity.
 pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Result<()> {
+    verify_colocated_stores_read_only_detailed(check).map(|_| ())
+}
+
+/// Detailed read-only co-located store preflight returning whether `BlockLog` segment boundaries
+/// were already verified and whether an existing `BlockLog` was bound to the finalized state
+/// anchor by block ID.
+pub(crate) fn verify_colocated_stores_read_only_detailed(
+    check: &ColocatedStoreCheck<'_>,
+) -> Result<ColocatedPreflightOutcome> {
     check
         .expected
         .validate()
@@ -721,10 +890,13 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
 
     // 1. Co-located BlockLog (`block_identity.bin`, Spring preamble, `hybrid_cutoff.toml`,
     //    Spring-only migration, and retained-segment boundary continuity) + configured Hybrid RO
-    //    Spring source.
+    //    Spring source. Open the read-only `BlockLog` handle AT MOST ONCE and reuse it for
+    //    Steps 3b and 3c so rotated multi-segment logs are never scanned multiple times.
     let mut block_log_outcome: Option<BlockLogIdentityCheckOutcome> = None;
+    let mut ro_block_log: Option<BlockLog> = None;
+    let mut block_log_boundaries_verified = false;
     if let Some(blocks_dir) = check.blocks_dir {
-        let outcome = BlockLog::verify_identity_read_only(
+        let outcome = BlockLog::verify_identity_metadata_read_only(
             blocks_dir,
             check.expected,
             check.blocks_retained_dir,
@@ -736,6 +908,22 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
             )
         })?;
         block_log_outcome = Some(outcome);
+        if matches!(
+            outcome,
+            BlockLogIdentityCheckOutcome::Matched
+                | BlockLogIdentityCheckOutcome::UnstampedSpringMigratable
+        ) {
+            let strict_header_check =
+                outcome == BlockLogIdentityCheckOutcome::UnstampedSpringMigratable;
+            ro_block_log = open_block_log_ro_for_cross_check(
+                blocks_dir,
+                check.blocks_retained_dir,
+                Some(check.expected.chain_id),
+                true,
+                strict_header_check,
+            )?;
+            block_log_boundaries_verified = ro_block_log.is_some();
+        }
     }
     if let Some(spring_blocks_dir) = check
         .blocks_spring_dir
@@ -879,21 +1067,21 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
     };
 
     // 3b. Cross-store block-ID binding for co-located BlockLog and unstamped v1 `fork_db.dat`
-    //     against the finalized state anchor BEFORE stamping any store.
-    let need_ro_block_log = check.blocks_dir.is_some()
-        && ((state_anchor.is_some() && !check.reset_from_snapshot)
-            || fork_db_outcome == Some(ForkDbIdentityCheckOutcome::UnstampedV1SpringMigratable));
-    let ro_block_log = if need_ro_block_log && let Some(blocks_dir) = check.blocks_dir {
-        open_block_log_ro_for_cross_check(blocks_dir, check.blocks_retained_dir)?
-    } else {
-        None
-    };
-
+    //     against the finalized state anchor BEFORE stamping any store (reusing the single RO
+    //     `BlockLog` handle opened in Step 1).
+    let mut block_log_anchor_binding = BlockLogAnchorBinding::Unbound;
     if let (Some(blocks_dir), Some(ro_log), Some(anchor)) =
         (check.blocks_dir, ro_block_log.as_ref(), state_anchor)
         && !check.reset_from_snapshot
     {
-        verify_block_log_links_to_state_anchor(blocks_dir, ro_log, anchor)?;
+        let strict_header_check =
+            block_log_outcome == Some(BlockLogIdentityCheckOutcome::UnstampedSpringMigratable);
+        block_log_anchor_binding = verify_block_log_links_to_state_anchor(
+            blocks_dir,
+            ro_log,
+            anchor,
+            strict_header_check,
+        )?;
     }
 
     // 3c. Unstamped v1 `fork_db.dat` root-vs-state/block-log reconciliation BEFORE stamping.
@@ -915,5 +1103,8 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
         )?;
     }
 
-    Ok(())
+    Ok(ColocatedPreflightOutcome {
+        block_log_boundaries_verified,
+        block_log_anchor_binding,
+    })
 }

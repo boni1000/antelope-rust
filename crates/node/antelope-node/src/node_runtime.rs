@@ -6676,7 +6676,7 @@ impl NodeRuntime {
         // store read-write or stamping any persisted identity.
         let expected_identity =
             PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
-        {
+        let preflight_outcome = {
             let preflight_expected = expected_identity.clone();
             let preflight_backend = probe_cfg.backend;
             let preflight_state_path = persistent_state_path(&probe_cfg);
@@ -6689,7 +6689,7 @@ impl NodeRuntime {
             let preflight_reset = probe_cfg.reset_from_snapshot;
             let preflight_skip_ship_init = storage_cfg.ship_delete_state_history;
             tokio::task::spawn_blocking(move || {
-                crate::store_identity::verify_colocated_stores_read_only(
+                crate::store_identity::verify_colocated_stores_read_only_detailed(
                     &crate::store_identity::ColocatedStoreCheck {
                         expected: &preflight_expected,
                         state_backend: preflight_backend,
@@ -6708,8 +6708,8 @@ impl NodeRuntime {
                 )
             })
             .await
-            .map_err(|e| anyhow!("co-located store identity preflight task panicked: {e}"))??;
-        }
+            .map_err(|e| anyhow!("co-located store identity preflight task panicked: {e}"))??
+        };
 
         let mdbx_options = storage_cfg.mdbx_options()?;
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
@@ -7227,6 +7227,7 @@ impl NodeRuntime {
                             writer_api_queue,
                             ready_tx,
                             ship_critical_failure,
+                            preflight_outcome,
                         )
                     },
                 );
@@ -8517,6 +8518,7 @@ fn run_writer_thread(
     api_queue: Arc<WriterApiQueue>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
+    preflight_outcome: crate::store_identity::ColocatedPreflightOutcome,
 ) {
     // PRR-012: however the writer ends (return, startup failure or panic), API callers still
     // waiting in its queue are answered at once and later requests fail fast.
@@ -8559,6 +8561,7 @@ fn run_writer_thread(
                 api_queue,
                 ready_tx,
                 critical_failure,
+                preflight_outcome,
             );
         }
         OpenedChainState::MemCached {
@@ -8600,6 +8603,7 @@ fn run_writer_thread(
                 api_queue,
                 ready_tx,
                 critical_failure,
+                preflight_outcome,
             );
         }
         OpenedChainState::Redb {
@@ -8639,6 +8643,7 @@ fn run_writer_thread(
                 api_queue,
                 ready_tx,
                 critical_failure,
+                preflight_outcome,
             );
         }
         OpenedChainState::RedbCached {
@@ -8680,6 +8685,7 @@ fn run_writer_thread(
                 api_queue,
                 ready_tx,
                 critical_failure,
+                preflight_outcome,
             );
         }
         OpenedChainState::Mdbx {
@@ -8719,6 +8725,7 @@ fn run_writer_thread(
                 api_queue,
                 ready_tx,
                 critical_failure,
+                preflight_outcome,
             );
         }
         OpenedChainState::MdbxCached {
@@ -8760,6 +8767,7 @@ fn run_writer_thread(
                 api_queue,
                 ready_tx,
                 critical_failure,
+                preflight_outcome,
             );
         }
     }
@@ -10469,6 +10477,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     api_queue: Arc<WriterApiQueue>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
+    preflight_outcome: crate::store_identity::ColocatedPreflightOutcome,
 ) {
     let mut ready_tx = Some(ready_tx);
     let init_res = (|| -> Result<Option<(Box<WriterContext<B>>, WriterStartupState)>> {
@@ -10755,19 +10764,35 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     initial_committed_lib,
                 )?;
             }
+            let is_unstamped = !blocks_dir
+                .join(crate::block_log::BLOCK_IDENTITY_FILENAME)
+                .exists();
+            let mut state_anchor_bound = matches!(
+                preflight_outcome.block_log_anchor_binding,
+                crate::store_identity::BlockLogAnchorBinding::BoundByBlockId { .. }
+            );
             if let Some(anchor) = state_anchor
-                && !blocks_dir
-                    .join(crate::block_log::BLOCK_IDENTITY_FILENAME)
-                    .exists()
+                && is_unstamped
             {
-                crate::store_identity::verify_block_log_links_to_anchor_ro(
+                let binding = crate::store_identity::verify_block_log_links_to_anchor_ro(
                     &blocks_dir,
-                    None,
+                    block_log_cfg.retained_dir.as_deref(),
                     anchor,
+                    true,
                 )?;
+                state_anchor_bound = matches!(
+                    binding,
+                    crate::store_identity::BlockLogAnchorBinding::BoundByBlockId { .. }
+                );
             }
-            let block_log = BlockLog::open_with_config(&blocks_dir, block_log_cfg)
-                .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
+            let verify_boundaries = !preflight_outcome.block_log_boundaries_verified;
+            let block_log = BlockLog::open_with_config_and_options(
+                &blocks_dir,
+                block_log_cfg,
+                state_anchor_bound,
+                verify_boundaries,
+            )
+            .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
             let blocks_hybrid_cutoff = if block_log.format() == BlockLogFormat::Hybrid {
                 read_blocks_hybrid_cutoff(&blocks_dir)?
             } else {

@@ -124,6 +124,10 @@ pub enum BlockLogError {
     /// Header, checksum, format mismatch, or record corruption.
     #[error("corrupt block log data: {0}")]
     Corrupt(String),
+    /// Read-only open encountered a torn tail or missing/unreadable index that requires writable
+    /// recovery (the store is never mutated in read-only mode).
+    #[error("read-only block log requires writable recovery: {0}")]
+    ReadOnlyRecoveryRequired(String),
     /// Persisted chain/profile identity mismatch, unsupported future `fork_db.dat` version,
     /// invalid embedded identity block (with intact outer framing/CRC), cross-segment hash-chain
     /// discontinuity, or disallowed non-Spring migration of an unstamped pre-Step-3 store.
@@ -1950,7 +1954,7 @@ impl HybridBlockLog {
             && manifest_chain_id != Checksum256::ZERO
             && cfg_cid != manifest_chain_id
         {
-            return Err(BlockLogError::Corrupt(format!(
+            return Err(BlockLogError::IdentityMismatch(format!(
                 "Hybrid chain_id mismatch: config {cfg_cid}, {} records {manifest_chain_id}",
                 HYBRID_CUTOFF_FILENAME
             )));
@@ -2481,6 +2485,8 @@ impl BlockLog {
             dir.as_ref(),
             BlockLogConfig::default(),
             BlockLogFormat::NativeV1,
+            false,
+            true,
         )
     }
 
@@ -2495,7 +2501,25 @@ impl BlockLog {
         dir: impl AsRef<Path>,
         config: BlockLogConfig,
     ) -> Result<Self, BlockLogError> {
-        Self::open_internal(dir.as_ref(), config, BlockLogFormat::NativeV2)
+        Self::open_internal(dir.as_ref(), config, BlockLogFormat::NativeV2, false, true)
+    }
+
+    /// Internal opener allowing callers that already completed read-only segment-boundary
+    /// verification or finalized-state anchor binding to avoid redundant boundary scans and emit
+    /// accurate bound-vs-unbound migration warnings.
+    pub(crate) fn open_with_config_and_options(
+        dir: impl AsRef<Path>,
+        config: BlockLogConfig,
+        state_anchor_bound: bool,
+        verify_boundaries: bool,
+    ) -> Result<Self, BlockLogError> {
+        Self::open_internal(
+            dir.as_ref(),
+            config,
+            BlockLogFormat::NativeV2,
+            state_anchor_bound,
+            verify_boundaries,
+        )
     }
 
     /// Strictly read-only inspection of `block_identity.bin` inside `dir`.
@@ -2545,7 +2569,28 @@ impl BlockLog {
         expected: &PersistedIdentity,
         retained_dir: Option<&Path>,
     ) -> Result<BlockLogIdentityCheckOutcome, BlockLogError> {
-        verify_block_log_identity_read_only_inner(dir.as_ref(), expected, retained_dir)
+        verify_block_log_identity_read_only_inner(dir.as_ref(), expected, retained_dir, true)
+    }
+
+    /// Strictly read-only metadata verification (`block_identity.bin`, Hybrid RO Spring source,
+    /// Spring-only migration rule, and Spring/Hybrid embedded `chain_id`) without opening every
+    /// rotated segment to scan boundary frames. Callers that subsequently open the log run
+    /// boundary linkage once on the opened handle.
+    pub(crate) fn verify_identity_metadata_read_only(
+        dir: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+        retained_dir: Option<&Path>,
+    ) -> Result<BlockLogIdentityCheckOutcome, BlockLogError> {
+        verify_block_log_identity_read_only_inner(dir.as_ref(), expected, retained_dir, false)
+    }
+
+    /// Verifies cryptographic `header.previous == prev_block_id` continuity across every visible
+    /// segment boundary on an already-opened [`BlockLog`].
+    pub(crate) fn verify_segment_boundaries(
+        &self,
+        strict_header_check: bool,
+    ) -> Result<(), BlockLogError> {
+        verify_segment_boundary_linkage(self.backend.as_ref(), strict_header_check)
     }
 
     /// Atomically writes `block_identity.bin` inside `dir` (temp file inside `dir`, `sync_all`,
@@ -2568,9 +2613,13 @@ impl BlockLog {
         dir: &Path,
         mut config: BlockLogConfig,
         empty_default: BlockLogFormat,
+        state_anchor_bound: bool,
+        verify_boundaries: bool,
     ) -> Result<Self, BlockLogError> {
-        // Verify persisted identity strictly BEFORE opening or creating any format files so
-        // mismatched, corrupt, or non-Spring-migrated directories fail closed untouched.
+        // Verify persisted identity metadata strictly BEFORE opening or creating any format files
+        // so mismatched, corrupt, or non-Spring-migrated directories fail closed untouched.
+        // Segment-boundary linkage runs ONCE on the opened backend below (before stamping) so we
+        // never open the directory twice or double-scan rotated segments.
         let (identity_plan, active_identity) = if let Some(ref expected) = config.expected_identity
         {
             expected.validate().map_err(|e| {
@@ -2589,8 +2638,11 @@ impl BlockLog {
             let had_embedded_chain_id =
                 inspect_block_log_embedded_chain_id_ro(dir, config.retained_dir.as_deref())?
                     .is_some();
-            let outcome =
-                Self::verify_identity_read_only(dir, expected, config.retained_dir.as_deref())?;
+            let outcome = Self::verify_identity_metadata_read_only(
+                dir,
+                expected,
+                config.retained_dir.as_deref(),
+            )?;
             // Also verify configured Hybrid RO Spring source (strictly read-only; NEVER stamp it).
             if let Some(ref spring_dir) = config.spring_dir
                 && !spring_dir.as_os_str().is_empty()
@@ -2684,8 +2736,21 @@ impl BlockLog {
         };
 
         // Verify cryptographic hash-chain continuity across every retained/active/Hybrid segment
-        // boundary BEFORE stamping `block_identity.bin`.
-        verify_segment_boundary_linkage(backend.as_ref())?;
+        // boundary BEFORE stamping `block_identity.bin`. When an unstamped log is about to be
+        // stamped, require decodable block headers matching their indexed block_id (failing closed
+        // with `Corrupt` rather than silently stamping over corrupt boundary payloads).
+        let strict_header_check = !config.read_only
+            && matches!(
+                identity_plan,
+                Some((
+                    _,
+                    BlockLogIdentityCheckOutcome::UnstampedSpringMigratable,
+                    _
+                ))
+            );
+        if verify_boundaries {
+            verify_segment_boundary_linkage(backend.as_ref(), strict_header_check)?;
+        }
 
         if !config.read_only
             && let Some((expected, outcome, had_embedded_chain_id)) = identity_plan
@@ -2698,12 +2763,23 @@ impl BlockLog {
             if outcome == BlockLogIdentityCheckOutcome::UnstampedSpringMigratable
                 && !had_embedded_chain_id
             {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    format = ?backend.format(),
-                    chain_id = %expected.chain_id,
-                    "stamping unstamped non-empty Spring BlockLog without a pre-existing Spring/Hybrid chain_id; identity bound from configured chain_id"
-                );
+                if state_anchor_bound {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        format = ?backend.format(),
+                        chain_id = %expected.chain_id,
+                        binding = "bound_to_finalized_state",
+                        "stamping unstamped non-empty Spring BlockLog (no pre-existing Spring/Hybrid chain_id; bound to co-located finalized state by block ID)"
+                    );
+                } else {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        format = ?backend.format(),
+                        chain_id = %expected.chain_id,
+                        binding = "unbound",
+                        "stamping unstamped non-empty Spring BlockLog UNBOUND (no pre-existing Spring/Hybrid chain_id and no overlapping/adjacent finalized state block ID available); identity bound solely from configured chain_id"
+                    );
+                }
             }
             cleanup_stale_block_identity_tmp_files(dir);
             write_block_identity_atomic(dir, &expected)?;
@@ -3132,7 +3208,10 @@ fn detect_zstd_frame_blocks(
 // Persisted BlockLog Identity Sidecar (`block_identity.bin`) & Boundary Linkage
 // =============================================================================
 
-fn verify_segment_boundary_linkage(backend: &dyn AppendOnlyBackend) -> Result<(), BlockLogError> {
+fn verify_segment_boundary_linkage(
+    backend: &dyn AppendOnlyBackend,
+    strict_header_check: bool,
+) -> Result<(), BlockLogError> {
     for (prev_bn, next_bn) in backend.segment_boundary_heights() {
         let (Some(prev_id), Some(next_id), Some(next_raw)) = (
             backend.get_block_id_by_num(prev_bn)?,
@@ -3142,10 +3221,58 @@ fn verify_segment_boundary_linkage(backend: &dyn AppendOnlyBackend) -> Result<()
             continue;
         };
         let mut reader = FcReader::new(&next_raw);
-        if let Ok(header) = BlockHeader::fc_decode(&mut reader)
-            && header.block_id().ok() == Some(next_id)
-            && header.previous != prev_id
-        {
+        let header = match BlockHeader::fc_decode(&mut reader) {
+            Ok(h) => h,
+            Err(err) => {
+                if strict_header_check {
+                    return Err(BlockLogError::Corrupt(format!(
+                        "corrupt block #{next_bn} header at segment boundary #{prev_bn}->#{next_bn} while verifying unstamped block log: {err}"
+                    )));
+                }
+                tracing::warn!(
+                    prev_bn,
+                    next_bn,
+                    indexed_id = %next_id,
+                    error = %err,
+                    "skipping cross-segment header.previous continuity check: block payload is not a decodable signed block header"
+                );
+                continue;
+            }
+        };
+        let decoded_id = match header.block_id() {
+            Ok(id) => id,
+            Err(err) => {
+                if strict_header_check {
+                    return Err(BlockLogError::Corrupt(format!(
+                        "corrupt block #{next_bn} header at segment boundary #{prev_bn}->#{next_bn}: failed computing block_id: {err}"
+                    )));
+                }
+                tracing::warn!(
+                    prev_bn,
+                    next_bn,
+                    indexed_id = %next_id,
+                    error = %err,
+                    "skipping cross-segment header.previous continuity check: failed computing header block_id"
+                );
+                continue;
+            }
+        };
+        if decoded_id != next_id {
+            if strict_header_check {
+                return Err(BlockLogError::Corrupt(format!(
+                    "corrupt block #{next_bn} at segment boundary #{prev_bn}->#{next_bn}: indexed block_id {next_id} disagrees with decoded header block_id {decoded_id}"
+                )));
+            }
+            tracing::warn!(
+                prev_bn,
+                next_bn,
+                indexed_id = %next_id,
+                decoded_id = %decoded_id,
+                "skipping cross-segment header.previous continuity check: indexed block_id disagrees with decoded header block_id"
+            );
+            continue;
+        }
+        if header.previous != prev_id {
             return Err(BlockLogError::IdentityMismatch(format!(
                 "block log segment boundary continuity failure between block #{prev_bn} ({prev_id}) and block #{next_bn} ({next_id}, header.previous={}): retained or active segment belongs to a different chain or fork",
                 header.previous
@@ -3249,9 +3376,7 @@ fn inspect_spring_block_log_chain_id_ro(
     let cfg = build_spring_ro_config_for_inspection(spring_dir, retained_dir);
     match SpringBlockLog::open_ro(cfg) {
         Ok(spring) => Ok(spring.chain_id().filter(|c| !c.is_zero())),
-        Err(BlockLogError::Corrupt(msg))
-            if msg.contains("corrupt tail or unreadable index in read-only mode") =>
-        {
+        Err(BlockLogError::ReadOnlyRecoveryRequired(_)) => {
             // Active `blocks.log` has a torn tail awaiting writable bounded recovery, so still
             // verify its preamble `chain_id` directly read-only.
             let active_path = spring_dir.join("blocks.log");
@@ -3334,6 +3459,7 @@ fn verify_segment_boundaries_read_only_if_readable(
     detected: Option<BlockLogFormat>,
     retained_dir: Option<&Path>,
     expected_chain_id: Checksum256,
+    strict_header_check: bool,
 ) -> Result<(), BlockLogError> {
     match detected {
         Some(BlockLogFormat::NativeV2) => {
@@ -3342,34 +3468,29 @@ fn verify_segment_boundaries_read_only_if_readable(
             if let Some(fb) = detect_zstd_frame_blocks(dir, retained_dir)? {
                 ro_cfg.frame_blocks = fb;
             }
-            match NativeV2BlockLog::open(dir, &ro_cfg) {
-                Ok(v2) => verify_segment_boundary_linkage(&v2),
+            let backend = match NativeV2BlockLog::open(dir, &ro_cfg) {
+                Ok(v2) => v2,
                 Err(BlockLogError::IdentityMismatch(msg)) => {
-                    Err(BlockLogError::IdentityMismatch(msg))
+                    return Err(BlockLogError::IdentityMismatch(msg));
                 }
                 // Torn tail / pending writable recovery in RO mode is deferred to writable open.
-                Err(_) => Ok(()),
-            }
+                Err(_) => return Ok(()),
+            };
+            verify_segment_boundary_linkage(&backend, strict_header_check)
         }
         Some(BlockLogFormat::Spring) => {
             let mut scfg = build_spring_ro_config_for_inspection(dir, retained_dir);
             scfg.chain_id = Some(expected_chain_id);
-            match SpringBlockLog::open_ro(scfg) {
-                Ok(spring) => {
-                    let backend = SpringBlockLogBackend { inner: spring };
-                    verify_segment_boundary_linkage(&backend)
-                }
+            let spring = match SpringBlockLog::open_ro(scfg) {
+                Ok(spring) => spring,
                 Err(BlockLogError::IdentityMismatch(msg)) => {
-                    Err(BlockLogError::IdentityMismatch(msg))
+                    return Err(BlockLogError::IdentityMismatch(msg));
                 }
-                Err(BlockLogError::Corrupt(msg))
-                    if msg.contains("chain_id")
-                        && msg.contains("disagrees with expected chain_id") =>
-                {
-                    Err(BlockLogError::IdentityMismatch(msg))
-                }
-                Err(_) => Ok(()),
-            }
+                Err(BlockLogError::ReadOnlyRecoveryRequired(_)) => return Ok(()),
+                Err(_) => return Ok(()),
+            };
+            let backend = SpringBlockLogBackend { inner: spring };
+            verify_segment_boundary_linkage(&backend, strict_header_check)
         }
         Some(BlockLogFormat::Hybrid) => {
             let mut ro_cfg = BlockLogConfig::default()
@@ -3377,19 +3498,15 @@ fn verify_segment_boundaries_read_only_if_readable(
                 .with_chain_id(expected_chain_id);
             ro_cfg.format = BlockLogFormat::Hybrid;
             ro_cfg.retained_dir = retained_dir.map(Path::to_path_buf);
-            match HybridBlockLog::open(dir, &ro_cfg, true) {
-                Ok(hy) => verify_segment_boundary_linkage(&hy),
+            let hy = match HybridBlockLog::open(dir, &ro_cfg, true) {
+                Ok(hy) => hy,
                 Err(BlockLogError::IdentityMismatch(msg)) => {
-                    Err(BlockLogError::IdentityMismatch(msg))
+                    return Err(BlockLogError::IdentityMismatch(msg));
                 }
-                Err(BlockLogError::Corrupt(msg))
-                    if msg.contains("chain_id")
-                        && (msg.contains("mismatch") || msg.contains("disagrees")) =>
-                {
-                    Err(BlockLogError::IdentityMismatch(msg))
-                }
-                Err(_) => Ok(()),
-            }
+                Err(BlockLogError::ReadOnlyRecoveryRequired(_)) => return Ok(()),
+                Err(_) => return Ok(()),
+            };
+            verify_segment_boundary_linkage(&hy, strict_header_check)
         }
         Some(BlockLogFormat::NativeV1 | BlockLogFormat::Auto) | None => Ok(()),
     }
@@ -3399,6 +3516,7 @@ fn verify_block_log_identity_read_only_inner(
     dir: &Path,
     expected: &PersistedIdentity,
     retained_dir: Option<&Path>,
+    verify_boundaries: bool,
 ) -> Result<BlockLogIdentityCheckOutcome, BlockLogError> {
     expected.validate().map_err(|e| {
         BlockLogError::IdentityMismatch(format!("invalid expected block log identity: {e}"))
@@ -3440,12 +3558,15 @@ fn verify_block_log_identity_read_only_inner(
                 expected.chain_id
             )));
         }
-        verify_segment_boundaries_read_only_if_readable(
-            dir,
-            detected,
-            retained_dir,
-            expected.chain_id,
-        )?;
+        if verify_boundaries {
+            verify_segment_boundaries_read_only_if_readable(
+                dir,
+                detected,
+                retained_dir,
+                expected.chain_id,
+                false,
+            )?;
+        }
         return Ok(BlockLogIdentityCheckOutcome::Matched);
     }
 
@@ -3475,12 +3596,15 @@ fn verify_block_log_identity_read_only_inner(
         )));
     }
 
-    verify_segment_boundaries_read_only_if_readable(
-        dir,
-        detected,
-        retained_dir,
-        expected.chain_id,
-    )?;
+    if verify_boundaries {
+        verify_segment_boundaries_read_only_if_readable(
+            dir,
+            detected,
+            retained_dir,
+            expected.chain_id,
+            true,
+        )?;
+    }
 
     Ok(BlockLogIdentityCheckOutcome::UnstampedSpringMigratable)
 }
@@ -3521,8 +3645,7 @@ fn write_block_identity_atomic(
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp_path, &dst_path)?;
-        #[cfg(unix)]
-        sync_dir(dir).map_err(map_catalog_error)?;
+        sync_dir(dir)?;
         Ok(())
     })();
     if write_res.is_err() {
@@ -3631,9 +3754,15 @@ pub fn repair_block_log(
     }
     // Fail closed on corrupt `block_identity.bin` or mismatched expected identity BEFORE creating
     // any backup directory or mutating/truncating any file. Never stamps an unstamped log.
+    // Metadata-only verification avoids rejecting the very corrupt active block record that
+    // `repair_block_log` is being asked to repair.
     let _ = BlockLog::read_persisted_identity(dir)?;
     if let Some(ref expected) = opts.expected_identity {
-        let _ = BlockLog::verify_identity_read_only(dir, expected, opts.retained_dir.as_deref())?;
+        let _ = BlockLog::verify_identity_metadata_read_only(
+            dir,
+            expected,
+            opts.retained_dir.as_deref(),
+        )?;
     }
 
     let candidates: &[&str] = match detected {

@@ -63,7 +63,7 @@ use antelope_node::ship_diff::{
 use antelope_node::ship_store::{
     ShipRepairOptions, ShipStorageFormat, ShipStreamMask, repair_ship_store,
 };
-use antelope_primitives::{ChainSpec, Checksum256, Name};
+use antelope_primitives::{ChainSpec, Checksum256, Name, PersistedIdentity};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -257,21 +257,81 @@ pub struct BlocksRepairArgs {
     #[arg(long, value_name = "DIR")]
     pub backup_dir: Option<PathBuf>,
 
+    /// Optional chain specification TOML; when provided, verifies the block log's persisted
+    /// identity (`profile_id`, module metadata, and `chain_id`) before creating any backup
+    /// directory or truncating files.
+    #[arg(long, value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+
+    /// Optional 64-character hex chain ID; when provided without `--spec`, verifies built-in
+    /// Spring identity for this chain ID before creating any backup or truncating files. When
+    /// combined with `--spec`, must match the spec's non-zero `chain_id`.
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
 }
 
 impl BlocksRepairArgs {
-    /// Builds library repair options from the CLI arguments.
-    #[must_use]
-    pub fn to_options(&self) -> BlockLogRepairOptions {
+    /// Builds library repair options from the CLI arguments, resolving any explicit `--spec`
+    /// and/or `--chain-id` into an expected canonical [`PersistedIdentity`].
+    pub fn to_options(&self) -> Result<BlockLogRepairOptions> {
         let dir = match (&self.blocks_dir, &self.data_dir) {
             (Some(blocks), _) => blocks.clone(),
             (None, Some(data)) => data.join("blocks"),
             (None, None) => PathBuf::from("node-data").join("blocks"),
         };
-        BlockLogRepairOptions {
+        let cli_chain_id = match self.chain_id.as_deref() {
+            Some(raw) => {
+                let parsed = Checksum256::from_str(raw.trim()).with_context(|| {
+                    format!("invalid --chain-id '{raw}' (expected 64 hex chars)")
+                })?;
+                if parsed.is_zero() {
+                    bail!("--chain-id must be non-zero");
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let expected_identity = match (&self.spec, cli_chain_id) {
+            (Some(spec_path), maybe_cli_cid) => {
+                let spec = load_spring_spec(spec_path)?;
+                let chain_id = match (spec.network.chain_id.is_zero(), maybe_cli_cid) {
+                    (false, Some(cli_cid)) => {
+                        if spec.network.chain_id != cli_cid {
+                            bail!(
+                                "--chain-id {cli_cid} disagrees with --spec {} chain_id {}",
+                                spec_path.display(),
+                                spec.network.chain_id
+                            );
+                        }
+                        cli_cid
+                    }
+                    (false, None) => spec.network.chain_id,
+                    (true, Some(cli_cid)) => cli_cid,
+                    (true, None) => {
+                        bail!(
+                            "--spec {} has zero chain_id; pass --chain-id <HEX> alongside --spec",
+                            spec_path.display()
+                        );
+                    }
+                };
+                let id = PersistedIdentity::for_profile(spec.extensions.profile, chain_id);
+                id.validate()
+                    .map_err(|e| anyhow::anyhow!("invalid expected block log identity: {e}"))?;
+                Some(id)
+            }
+            (None, Some(cli_cid)) => {
+                let id = PersistedIdentity::spring(cli_cid);
+                id.validate()
+                    .map_err(|e| anyhow::anyhow!("invalid expected block log identity: {e}"))?;
+                Some(id)
+            }
+            (None, None) => None,
+        };
+        Ok(BlockLogRepairOptions {
             dir,
             format: match self.format {
                 StorageFormatArg::Auto => BlockLogFormat::Auto,
@@ -283,8 +343,8 @@ impl BlocksRepairArgs {
             retained_dir: self.retained_dir.clone(),
             stride: self.stride,
             backup_dir: self.backup_dir.clone(),
-            expected_identity: None,
-        }
+            expected_identity,
+        })
     }
 }
 
@@ -3406,7 +3466,7 @@ async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
             Ok(())
         }
         BlocksCommands::Repair(repair_args) => {
-            let opts = repair_args.to_options();
+            let opts = repair_args.to_options()?;
             let report = repair_block_log(&opts)
                 .with_context(|| format!("blocks repair failed for '{}'", opts.dir.display()))?;
             if repair_args.json {
@@ -4038,7 +4098,7 @@ mod tests {
         match cli.command {
             Some(Commands::Blocks(args)) => {
                 if let BlocksCommands::Repair(repair) = &args.command {
-                    let opts = repair.to_options();
+                    let opts = repair.to_options().expect("repair options");
                     assert_eq!(opts.dir, blocks_dir);
                     assert_eq!(opts.format, BlockLogFormat::NativeV1);
                     assert_eq!(opts.backup_dir.as_deref(), Some(backup_dir.as_path()));
@@ -4061,6 +4121,137 @@ mod tests {
             log.get_raw_block_by_num(2).expect("read"),
             Some(vec![0x82u8; 200])
         );
+    }
+
+    #[tokio::test]
+    async fn blocks_repair_cli_verifies_spec_and_chain_id_before_backup_or_truncation() {
+        use antelope_node::block_log::{BLOCK_IDENTITY_FILENAME, BlockLog, BlockLogConfig};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tmp.path().join("blocks");
+        let spec_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../specs/telos-testnet.toml");
+        let spec = ChainSpec::from_toml_file(&spec_path).expect("load telos-testnet spec");
+        let expected_id =
+            PersistedIdentity::for_profile(spec.extensions.profile, spec.network.chain_id);
+        let wrong_chain_id = Checksum256::from_bytes([0xEE; 32]);
+
+        let id = |bn: u32| {
+            let mut bytes = [0x51u8; 32];
+            bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+            Checksum256::from_bytes(bytes)
+        };
+        {
+            let mut log = BlockLog::open_with_config(
+                &blocks_dir,
+                BlockLogConfig::native_v1().with_expected_identity(expected_id.clone()),
+            )
+            .expect("open stamped NativeV1");
+            for bn in 1..=5u32 {
+                log.append_raw(bn, id(bn), &[bn as u8 | 0x80; 200])
+                    .expect("append");
+            }
+        }
+        // Corrupt record 3 deeply so repair would truncate back to block 2.
+        let index = std::fs::read(blocks_dir.join("blocks.index")).expect("read index");
+        let rec3 = u64::from_le_bytes(index[88..96].try_into().unwrap()) as usize;
+        let log_path = blocks_dir.join("blocks.log");
+        let mut damaged_bytes = std::fs::read(&log_path).expect("read log");
+        damaged_bytes[rec3 + 120] ^= 0xFF;
+        std::fs::write(&log_path, &damaged_bytes).expect("write damaged log");
+
+        // 1. Conflicting `--spec` + `--chain-id` fails closed in `to_options()`.
+        let conflict_backup = tmp.path().join("conflict-backup");
+        let cli_conflict = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repair",
+            "--blocks-dir",
+            blocks_dir.to_str().unwrap(),
+            "--backup-dir",
+            conflict_backup.to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--chain-id",
+            &wrong_chain_id.to_string(),
+        ])
+        .expect("parse conflict CLI");
+        let Some(Commands::Blocks(conflict_args)) = cli_conflict.command else {
+            panic!("expected Blocks");
+        };
+        let conflict_err = run_blocks_cmd(conflict_args)
+            .await
+            .expect_err("conflicting --spec and --chain-id must fail closed");
+        assert!(
+            format!("{conflict_err:#}").contains("disagrees"),
+            "unexpected conflict error: {conflict_err:#}"
+        );
+        assert!(!conflict_backup.exists());
+
+        // 2. Wrong `--chain-id` refuses BEFORE creating backup dir or truncating `blocks.log`.
+        let wrong_backup = tmp.path().join("wrong-chain-backup");
+        let cli_wrong = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repair",
+            "--blocks-dir",
+            blocks_dir.to_str().unwrap(),
+            "--backup-dir",
+            wrong_backup.to_str().unwrap(),
+            "--chain-id",
+            &wrong_chain_id.to_string(),
+        ])
+        .expect("parse wrong chain-id CLI");
+        let Some(Commands::Blocks(wrong_args)) = cli_wrong.command else {
+            panic!("expected Blocks");
+        };
+        let wrong_err = run_blocks_cmd(wrong_args)
+            .await
+            .expect_err("wrong --chain-id must refuse blocks repair");
+        assert!(
+            format!("{wrong_err:#}").contains("identity mismatch")
+                || format!("{wrong_err:#}").contains("chain_id"),
+            "unexpected wrong chain-id error: {wrong_err:#}"
+        );
+        assert!(
+            !wrong_backup.exists(),
+            "refused blocks repair must not create backup_dir"
+        );
+        assert_eq!(
+            std::fs::read(&log_path).expect("read untouched log"),
+            damaged_bytes,
+            "refused blocks repair must leave blocks.log untouched"
+        );
+
+        // 3. Matching `--spec` succeeds, backs up originals (including `block_identity.bin`),
+        //    repairs to block 2, and preserves `block_identity.bin`.
+        let ok_backup = tmp.path().join("ok-backup");
+        let cli_ok = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repair",
+            "--blocks-dir",
+            blocks_dir.to_str().unwrap(),
+            "--backup-dir",
+            ok_backup.to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--json",
+        ])
+        .expect("parse matching --spec CLI");
+        let Some(Commands::Blocks(ok_args)) = cli_ok.command else {
+            panic!("expected Blocks");
+        };
+        run_blocks_cmd(ok_args)
+            .await
+            .expect("matching --spec blocks repair must succeed");
+        assert!(ok_backup.join(BLOCK_IDENTITY_FILENAME).is_file());
+        assert_eq!(
+            BlockLog::read_persisted_identity(&blocks_dir).expect("read identity after repair"),
+            Some(expected_id)
+        );
+        let repaired = BlockLog::open(&blocks_dir).expect("reopen repaired log");
+        assert_eq!(repaired.last_block_num(), Some(2));
     }
 
     #[test]

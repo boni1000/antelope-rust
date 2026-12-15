@@ -1869,7 +1869,7 @@ fn open_existing_active_segment(
 
     // Tier 4 (RW fallback): BOTH `blocks.index` missing/corrupt AND `blocks.log` has a torn tail.
     if read_only {
-        return Err(BlockLogError::Corrupt(
+        return Err(BlockLogError::ReadOnlyRecoveryRequired(
             "Spring blocks.log has corrupt tail or unreadable index in read-only mode".into(),
         ));
     }
@@ -2715,7 +2715,7 @@ fn reconcile_chain_identity(
             && preamble.chain_id != Checksum256::ZERO
             && expected_cid != preamble.chain_id
         {
-            return Err(BlockLogError::Corrupt(format!(
+            return Err(BlockLogError::IdentityMismatch(format!(
                 "Spring blocks.log chain_id {} disagrees with expected chain_id {expected_cid}",
                 preamble.chain_id
             )));
