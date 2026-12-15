@@ -44,8 +44,9 @@ pub use antelope_primitives::{
 };
 pub use backend::{
     BulkLoadWriter, DurabilityMode, FinalizedBackend, IDENTITY_META_KEY, IDENTITY_META_TABLE_NAME,
-    MemBackend, MvccScanPage, MvccWatermark, RESERVED_WIRE_SLOT_TABLE_NAMES, RedbBackend,
-    SlotVisitor, StorageWriteOp, get_finalized_account_abi, scan_contract_kv_at_watermark,
+    MemBackend, MvccScanPage, MvccWatermark, RESERVED_WIRE_KV_LIMITS_META_KEY,
+    RESERVED_WIRE_SLOT_TABLE_NAMES, RedbBackend, SlotVisitor, StorageWriteOp,
+    get_finalized_account_abi, scan_contract_kv_at_watermark,
     scan_contract_kv_at_watermark_bounded,
 };
 pub use deep_pipeline::{

@@ -42,6 +42,12 @@ pub const IDENTITY_META_KEY: &[u8] = b"identity:v1";
 /// during Spring migration (never stamped as Spring).
 pub const RESERVED_WIRE_SLOT_TABLE_NAMES: [&str; 2] = ["wire_kv", "wire_kv_index"];
 
+/// Permanently retired pre-#116 Wire metadata key stored in [`StorageSlot::SnapshotMeta`].
+///
+/// Unstamped databases that still contain this key MUST be refused during Spring migration
+/// even when [`RESERVED_WIRE_SLOT_TABLE_NAMES`] have zero rows.
+pub const RESERVED_WIRE_KV_LIMITS_META_KEY: &[u8] = b"wire_kv_limits:v1";
+
 /// Commit durability policy for embedded persistent backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -797,9 +803,10 @@ pub trait FinalizedBackend: Send + Sync {
     /// Returns `true` iff either permanently retired pre-#116 Wire table
     /// ([`RESERVED_WIRE_SLOT_TABLE_NAMES`], slots 34 and 35) exists in the underlying database
     /// and contains at least one row.
-    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
-        Ok(false)
-    }
+    ///
+    /// Intentionally required (no default `Ok(false)`) so wrapper backends cannot silently
+    /// disable the pre-#116 Wire database guard.
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError>;
 }
 
 impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
@@ -1298,6 +1305,10 @@ impl FinalizedBackend for MemBackend {
             .read()
             .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
         Ok(guard.iter().all(BTreeMap::is_empty))
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        Ok(false)
     }
 
     fn lower_bound_while(

@@ -162,6 +162,10 @@ impl FinalizedBackend for SyntheticBackend {
     fn is_empty_finalized(&self) -> Result<bool, StateError> {
         Ok(true)
     }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        Ok(false)
+    }
 }
 
 #[test]

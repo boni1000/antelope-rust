@@ -17,8 +17,8 @@ use antelope_state::types::{
 use antelope_state::{
     CachedFinalizedBackend, ChainState, DurabilityMode, FinalizedBackend, IDENTITY_META_KEY,
     IDENTITY_META_TABLE_NAME, IdentityCheckOutcome, IdentityVerificationOutcome, L1CacheConfig,
-    MdbxBackend, MdbxOptions, MemBackend, RedbBackend, ReversibleLimits, SnapshotInput,
-    SnapshotLoadOptions, StorageSlot,
+    MdbxBackend, MdbxOptions, MemBackend, RESERVED_WIRE_KV_LIMITS_META_KEY, RedbBackend,
+    ReversibleLimits, SnapshotInput, SnapshotLoadOptions, StorageSlot, StorageWriteOp,
 };
 use libmdbx::WriteFlags;
 use redb::{Database as RawRedbDatabase, TableDefinition};
@@ -1193,4 +1193,164 @@ fn mdbx_bulk_import_v8_snapshot_supports_immediate_identity_stamp_and_reopen() {
         );
     }
     assert_eq!(SPRING_PROFILE_ID, "spring");
+}
+
+#[test]
+fn stamped_db_contradicting_global_property_chain_id_fails_closed() {
+    let expected_a = PersistedIdentity::spring(CHAIN_A);
+    let tmp = TempDir::new().unwrap();
+
+    // 1. MemBackend
+    let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+    assert_eq!(
+        mem.verify_or_stamp_identity(&expected_a).unwrap(),
+        IdentityVerificationOutcome::StampedNew
+    );
+    populate_minimal_finalized_spring_state(&mut mem, CHAIN_B);
+    let err = mem
+        .check_identity_without_stamping(&expected_a)
+        .expect_err("stamped DB contradicting GlobalPropertyRow.chain_id must fail closed");
+    assert!(
+        err.to_string().contains("contradicts") && err.to_string().contains("belongs to chain_id"),
+        "unexpected MemBackend error: {err}"
+    );
+    assert!(mem.verify_or_stamp_identity(&expected_a).is_err());
+
+    // 2. RedbBackend (RO + RW)
+    let redb_path = tmp.path().join("contradict_gp.redb");
+    {
+        let mut st = ChainState::open_redb(
+            &redb_path,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        st.verify_or_stamp_identity(&expected_a).unwrap();
+        populate_minimal_finalized_spring_state(&mut st, CHAIN_B);
+    }
+    {
+        let ro = ChainState::open_redb_read_only(&redb_path, ReversibleLimits::default()).unwrap();
+        let err = ro
+            .check_identity_without_stamping(&expected_a)
+            .expect_err("Redb RO must refuse stamped DB contradicting GlobalPropertyRow.chain_id");
+        assert!(err.to_string().contains("contradicts"), "unexpected: {err}");
+    }
+    {
+        let rw = ChainState::open_redb(
+            &redb_path,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert!(rw.verify_or_stamp_identity(&expected_a).is_err());
+    }
+
+    // 3. MdbxBackend (RO + RW)
+    let mdbx_dir = tmp.path().join("contradict_gp_mdbx");
+    {
+        let mut st = open_test_mdbx(&mdbx_dir);
+        st.verify_or_stamp_identity(&expected_a).unwrap();
+        populate_minimal_finalized_spring_state(&mut st, CHAIN_B);
+    }
+    {
+        let ro = ChainState::open_mdbx_read_only(&mdbx_dir, ReversibleLimits::default()).unwrap();
+        let err = ro
+            .check_identity_without_stamping(&expected_a)
+            .expect_err("Mdbx RO must refuse stamped DB contradicting GlobalPropertyRow.chain_id");
+        assert!(err.to_string().contains("contradicts"), "unexpected: {err}");
+    }
+    {
+        let rw = open_test_mdbx(&mdbx_dir);
+        assert!(rw.verify_or_stamp_identity(&expected_a).is_err());
+    }
+}
+
+#[test]
+fn pre_pr116_wire_kv_limits_meta_key_refuses_migration_even_with_empty_wire_tables() {
+    let expected = PersistedIdentity::spring(CHAIN_A);
+    let wire_meta_op = StorageWriteOp::Put {
+        slot: StorageSlot::SnapshotMeta,
+        key: RESERVED_WIRE_KV_LIMITS_META_KEY.to_vec(),
+        value: vec![0u8; 12],
+    };
+    let tmp = TempDir::new().unwrap();
+
+    // 1. MemBackend
+    let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+    populate_minimal_finalized_spring_state(&mut mem, CHAIN_A);
+    mem.backend()
+        .apply_batch(std::slice::from_ref(&wire_meta_op), None)
+        .unwrap();
+    let err = mem
+        .verify_or_stamp_identity(&expected)
+        .expect_err("wire_kv_limits:v1 marker must refuse Spring migration on MemBackend");
+    assert!(
+        err.to_string().contains("wire_kv_limits:v1"),
+        "unexpected err: {err}"
+    );
+    assert_eq!(mem.persisted_identity().unwrap(), None);
+
+    // 2. RedbBackend (empty wire_kv/wire_kv_index tables + wire_kv_limits:v1 meta key)
+    let redb_path = tmp.path().join("wire_meta_only.redb");
+    {
+        let mut st = ChainState::open_redb(
+            &redb_path,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        populate_minimal_finalized_spring_state(&mut st, CHAIN_A);
+        st.backend()
+            .apply_batch(
+                std::slice::from_ref(&wire_meta_op),
+                Some(DurabilityMode::Durable),
+            )
+            .unwrap();
+    }
+    write_raw_redb_table(&redb_path, "wire_kv", b"", None);
+    write_raw_redb_table(&redb_path, "wire_kv_index", b"", None);
+    {
+        let ro = ChainState::open_redb_read_only(&redb_path, ReversibleLimits::default()).unwrap();
+        let err = ro
+            .check_identity_without_stamping(&expected)
+            .expect_err("RO Redb must refuse wire_kv_limits:v1 marker");
+        assert!(err.to_string().contains("wire_kv_limits:v1"), "err: {err}");
+    }
+    {
+        let rw = ChainState::open_redb(
+            &redb_path,
+            DurabilityMode::Durable,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert!(rw.verify_or_stamp_identity(&expected).is_err());
+        assert_eq!(rw.persisted_identity().unwrap(), None);
+    }
+
+    // 3. MdbxBackend (empty wire_kv/wire_kv_index tables + wire_kv_limits:v1 meta key)
+    let mdbx_dir = tmp.path().join("wire_meta_only_mdbx");
+    {
+        let mut st = open_test_mdbx(&mdbx_dir);
+        populate_minimal_finalized_spring_state(&mut st, CHAIN_A);
+        st.backend()
+            .apply_batch(
+                std::slice::from_ref(&wire_meta_op),
+                Some(DurabilityMode::Durable),
+            )
+            .unwrap();
+    }
+    write_raw_mdbx_table(&mdbx_dir, "wire_kv", b"", None);
+    write_raw_mdbx_table(&mdbx_dir, "wire_kv_index", b"", None);
+    {
+        let ro = ChainState::open_mdbx_read_only(&mdbx_dir, ReversibleLimits::default()).unwrap();
+        let err = ro
+            .check_identity_without_stamping(&expected)
+            .expect_err("RO MDBX must refuse wire_kv_limits:v1 marker");
+        assert!(err.to_string().contains("wire_kv_limits:v1"), "err: {err}");
+    }
+    {
+        let rw = open_test_mdbx(&mdbx_dir);
+        assert!(rw.verify_or_stamp_identity(&expected).is_err());
+        assert_eq!(rw.persisted_identity().unwrap(), None);
+    }
 }

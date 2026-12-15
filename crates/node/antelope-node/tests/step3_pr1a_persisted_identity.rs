@@ -24,6 +24,7 @@ use std::time::Duration;
 use antelope_chain::ExecutionTier;
 use antelope_crypto::{PrivateKey, bls_public_key_to_str, format_ecdsa_public_key};
 use antelope_finality::BlsSecretKey;
+use antelope_node::block_log::{BlockLog, BlockLogConfig, BlockLogFormat};
 use antelope_node::block_log_spring::{SpringBlockLog, SpringBlockLogConfig};
 use antelope_node::config::NodeStorageConfig;
 use antelope_node::disk_guard::DiskGuardConfig;
@@ -41,6 +42,7 @@ use antelope_node::ship_store::{
 };
 use antelope_node::store_identity::{
     ColocatedStoreCheck, verify_colocated_stores_read_only, verify_existing_state_db_read_only,
+    verify_state_identity_read_only,
 };
 use antelope_primitives::{
     ChainSpec, Checksum256, FcEncode, FcWriter, Name, PROFILE_INTERFACE_VERSION, PersistedIdentity,
@@ -48,8 +50,8 @@ use antelope_primitives::{
     SignedBlockHeader,
 };
 use antelope_state::{
-    ChainState, DurabilityMode, IdentityVerificationOutcome, MdbxOptions, ReversibleLimits,
-    SnapshotInput,
+    ChainState, DurabilityMode, FinalizedBackend, IdentityVerificationOutcome, MdbxOptions,
+    RESERVED_WIRE_KV_LIMITS_META_KEY, ReversibleLimits, SnapshotInput, StorageSlot, StorageWriteOp,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1091,4 +1093,196 @@ fn replay_and_shadow_preflight_refuses_wrong_chain_state_db_without_clobbering()
         None,
         "read-only preflight must never stamp an unstamped MDBX DB"
     );
+}
+
+#[test]
+fn incomplete_snapshot_recovery_still_refuses_non_spring_and_wire_meta_key() {
+    let tmp = TempDir::new().unwrap();
+    let (chain_a, snap_a) = build_savanna_genesis_snapshot(tmp.path(), 7);
+    let non_spring = PersistedIdentity {
+        profile_id: "wire_sysio_v1".to_owned(),
+        module_name: SPRING_MODULE_NAME.to_owned(),
+        module_version: SPRING_MODULE_VERSION.to_owned(),
+        interface_version: PROFILE_INTERFACE_VERSION,
+        storage_schema_version: SPRING_STORAGE_SCHEMA_VERSION,
+        chain_id: chain_a,
+    };
+
+    // 1. Unstamped non-empty DB with `allow_incomplete_snapshot_recovery = true` MUST still
+    //    refuse a non-Spring identity (cannot bypass Spring-only migration via --reset-from-snapshot).
+    let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+    mem.load_from_v8_snapshot(SnapshotInput::Path(&snap_a))
+        .unwrap();
+    let err = verify_state_identity_read_only(&mem, &non_spring, true, "test-mem").expect_err(
+        "incomplete snapshot recovery must refuse non-Spring on unstamped non-empty DB",
+    );
+    assert!(
+        format!("{err:#}").contains("non-Spring"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(mem.persisted_identity().unwrap(), None);
+
+    // 2. Unstamped DB carrying `wire_kv_limits:v1` MUST also be refused even under
+    //    `allow_incomplete_snapshot_recovery = true` for Spring.
+    mem.backend()
+        .apply_batch(
+            &[StorageWriteOp::Put {
+                slot: StorageSlot::SnapshotMeta,
+                key: RESERVED_WIRE_KV_LIMITS_META_KEY.to_vec(),
+                value: vec![0u8; 12],
+            }],
+            None,
+        )
+        .unwrap();
+    let err = verify_state_identity_read_only(
+        &mem,
+        &PersistedIdentity::spring(chain_a),
+        true,
+        "test-mem",
+    )
+    .expect_err("incomplete snapshot recovery must refuse pre-#116 wire_kv_limits:v1 marker");
+    assert!(
+        format!("{err:#}").contains("wire_kv_limits:v1"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn colocated_native_block_log_and_unstamped_ship_overlap_mismatch_fails_closed_before_stamping()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (chain_a, snap_a) = build_savanna_genesis_snapshot(tmp.path(), 8);
+
+    // Case 1: NativeV2 BlockLog (no chain_id recorded) with block #10 = id_a co-located with
+    // unstamped NativeV2 ShipDiskStore (no manifest chain_id) with block #10 = id_b != id_a
+    // MUST fail closed BEFORE stamping either the state DB or ship_identity.bin!
+    {
+        let data_dir = tmp.path().join("native_overlap_mismatch");
+        let blocks_dir = data_dir.join("blocks");
+        let ship_dir = data_dir.join("ship");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        {
+            let mut st = ChainState::open_redb(
+                data_dir.join("state.redb"),
+                DurabilityMode::Durable,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            st.load_from_v8_snapshot(SnapshotInput::Path(&snap_a))
+                .unwrap();
+        }
+        let (bid_a, raw_a) = sample_signed_block_raw(10, block_id(9, 0xA1), 0xA1);
+        {
+            let blk_opts = BlockLogConfig {
+                format: BlockLogFormat::NativeV2,
+                ..BlockLogConfig::default()
+            };
+            let mut blog = BlockLog::open_with_config(&blocks_dir, blk_opts).unwrap();
+            blog.append_raw(10, bid_a, &raw_a).unwrap();
+            blog.sync_all().unwrap();
+        }
+        {
+            let ship_opts = ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            };
+            let mut ship = ShipDiskStore::open_with_options(&ship_dir, ship_opts).unwrap();
+            let mut rec = sample_ship_record(10, 0xB2); // Different block_id than bid_a!
+            assert_ne!(rec.block_id, bid_a);
+            rec.prev_block_id = None;
+            ship.append(&rec).unwrap();
+            ship.sync_all().unwrap();
+        }
+
+        let cfg = make_runtime_cfg(
+            chain_a,
+            data_dir.clone(),
+            ReplayBackendKind::Redb,
+            Some(ship_dir.clone()),
+        );
+        let err = NodeRuntime::start_with_storage_options(cfg, test_storage_cfg())
+            .await
+            .err()
+            .expect("overlapping NativeV2 BlockLog vs unstamped SHiP block_id mismatch must fail closed");
+        assert!(
+            format!("{err:#}").contains("conflicts with unstamped SHiP store"),
+            "unexpected error: {err:#}"
+        );
+
+        // Neither store was stamped!
+        let ro_state = ChainState::open_redb_read_only(
+            data_dir.join("state.redb"),
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(ro_state.persisted_identity().unwrap(), None);
+        assert!(!ship_dir.join(SHIP_IDENTITY_FILENAME).exists());
+    }
+
+    // Case 2: Matching overlapping block #10 (`bid_a == bid_a`) passes read-only preflight cleanly!
+    {
+        let data_dir = tmp.path().join("native_overlap_match");
+        let blocks_dir = data_dir.join("blocks");
+        let ship_dir = data_dir.join("ship");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let state_path = data_dir.join("state.redb");
+        {
+            let mut st = ChainState::open_redb(
+                &state_path,
+                DurabilityMode::Durable,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            st.load_from_v8_snapshot(SnapshotInput::Path(&snap_a))
+                .unwrap();
+        }
+        let (bid_a, raw_a) = sample_signed_block_raw(10, block_id(9, 0xA1), 0xA1);
+        {
+            let blk_opts = BlockLogConfig {
+                format: BlockLogFormat::NativeV2,
+                ..BlockLogConfig::default()
+            };
+            let mut blog = BlockLog::open_with_config(&blocks_dir, blk_opts).unwrap();
+            blog.append_raw(10, bid_a, &raw_a).unwrap();
+            blog.sync_all().unwrap();
+        }
+        {
+            let ship_opts = ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            };
+            let mut ship = ShipDiskStore::open_with_options(&ship_dir, ship_opts).unwrap();
+            let mut rec = sample_ship_record(10, 0xA1);
+            rec.block_id = bid_a;
+            rec.prev_block_id = None;
+            ship.append(&rec).unwrap();
+            ship.sync_all().unwrap();
+        }
+
+        verify_colocated_stores_read_only(&ColocatedStoreCheck {
+            expected: &PersistedIdentity::spring(chain_a),
+            state_backend: ReplayBackendKind::Redb,
+            state_path: Some(&state_path),
+            blocks_dir: Some(&blocks_dir),
+            blocks_retained_dir: None,
+            blocks_spring_dir: None,
+            blocks_spring_retained_dir: None,
+            ship_dir: Some(&ship_dir),
+            ship_retained_dir: None,
+            ship_spring_dir: None,
+            reset_from_snapshot: false,
+            skip_ship_initial_state_manifest: false,
+        })
+        .expect("matching NativeV2 BlockLog and unstamped SHiP overlap must pass preflight");
+
+        // Strictly read-only preflight must NOT stamp either store!
+        let ro_state =
+            ChainState::open_redb_read_only(&state_path, ReversibleLimits::default()).unwrap();
+        assert_eq!(ro_state.persisted_identity().unwrap(), None);
+        assert!(!ship_dir.join(SHIP_IDENTITY_FILENAME).exists());
+    }
 }

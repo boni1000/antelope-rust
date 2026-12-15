@@ -4728,9 +4728,13 @@ impl ShipDiskStore {
                 )));
             }
             options.chain_id = Some(expected.chain_id);
+            let had_manifest_chain_id = Self::inspect_existing_chain_id(dir)?.is_some();
             let outcome =
                 Self::verify_identity_read_only(dir, expected, options.retained_dir.as_deref())?;
-            (Some((expected.clone(), outcome)), Some(expected.clone()))
+            (
+                Some((expected.clone(), outcome, had_manifest_chain_id)),
+                Some(expected.clone()),
+            )
         } else {
             let existing = Self::read_persisted_identity(dir)?;
             if let (Some(found), Some(opt_cid)) = (&existing, options.chain_id)
@@ -4824,13 +4828,22 @@ impl ShipDiskStore {
             persisted_identity: active_identity,
         };
         store.load_initial_state()?;
-        if let Some((expected, outcome)) = identity_plan
+        if let Some((expected, outcome, had_manifest_chain_id)) = identity_plan
             && matches!(
                 outcome,
                 ShipIdentityCheckOutcome::UnstampedEmpty
                     | ShipIdentityCheckOutcome::UnstampedSpringMigratable
             )
         {
+            if outcome == ShipIdentityCheckOutcome::UnstampedSpringMigratable
+                && !had_manifest_chain_id
+            {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    chain_id = %expected.chain_id,
+                    "stamping unstamped non-empty Spring SHiP store without a pre-existing SHiP manifest chain_id (`hybrid_cutoff.toml` or `ship_initial_state.toml`); identity bound from configured chain_id"
+                );
+            }
             cleanup_stale_identity_tmp_files(dir);
             write_ship_identity_atomic(dir, &expected)?;
         }
@@ -5927,7 +5940,7 @@ fn discard_pending_spring_initial_state(
 // Multi-Format Detection, Path, Manifest & Range Helpers
 // ============================================================================
 
-fn detect_ship_storage_format_with_retained(
+pub(crate) fn detect_ship_storage_format_with_retained(
     dir: &Path,
     retained_dir_hint: Option<&Path>,
 ) -> Result<Option<ShipStorageFormat>, ShipStoreError> {

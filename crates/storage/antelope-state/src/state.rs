@@ -713,15 +713,32 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.backend.is_empty_finalized()
     }
 
+    /// Returns `true` iff any permanently retired pre-#116 Wire database artifact is present:
+    /// either a non-empty reserved Wire table (`wire_kv` / `wire_kv_index`, slots 34/35) OR the
+    /// retired `wire_kv_limits:v1` metadata key inside [`StorageSlot::SnapshotMeta`].
+    pub fn has_reserved_wire_artifacts(&self) -> Result<bool, StateError> {
+        if self.backend.has_non_empty_reserved_wire_slots()? {
+            return Ok(true);
+        }
+        Ok(self
+            .get_slot(
+                StorageSlot::SnapshotMeta,
+                crate::backend::RESERVED_WIRE_KV_LIMITS_META_KEY,
+            )?
+            .is_some())
+    }
+
     /// Strictly read-only identity check that NEVER writes a stamp.
     ///
     /// - Validates `expected` (non-empty strings, non-zero `chain_id`).
-    /// - If an identity record is already persisted: fails closed on corruption or ANY field
+    /// - If an identity record is already persisted: fails closed on corruption, ANY field
     ///   mismatch (`profile_id`, `module_name`, `module_version`, `interface_version`,
-    ///   `storage_schema_version`, `chain_id`).
+    ///   `storage_schema_version`, `chain_id`), OR a non-zero `GlobalPropertyRow.chain_id`
+    ///   contradicting `expected.chain_id`.
     /// - If unstamped:
-    ///   - Refuses immediately if either permanently retired pre-#116 Wire table
-    ///     (`wire_kv` / `wire_kv_index`, slots 34/35) exists and is non-empty.
+    ///   - Refuses immediately if any permanently retired pre-#116 Wire artifact is present
+    ///     (non-empty `wire_kv` / `wire_kv_index` slots 34/35 OR `wire_kv_limits:v1` in
+    ///     [`StorageSlot::SnapshotMeta`]).
     ///   - If the state DB is empty (zero finalized, reversible, and live-overlay rows): returns
     ///     [`IdentityCheckOutcome::UnstampedEmpty`].
     ///   - If non-empty: enforces Spring-only migration (refuses any non-Spring `expected`
@@ -741,14 +758,24 @@ impl<B: FinalizedBackend> ChainState<B> {
                     "state database persisted identity mismatch: {mismatch} (found: {found}; expected: {expected})"
                 )));
             }
+            if let Some(gp) = self.get_global_property()? {
+                let gp_chain_id = Checksum256::from_bytes(gp.chain_id);
+                if !gp_chain_id.is_zero() && gp_chain_id != expected.chain_id {
+                    return Err(StateError::InvalidOperation(format!(
+                        "state database persisted identity chain_id {} contradicts global_property_object (belongs to chain_id {gp_chain_id})",
+                        expected.chain_id
+                    )));
+                }
+            }
             return Ok(IdentityCheckOutcome::Matched);
         }
 
         // Pre-#116 Wire DB guard: permanently retired slots 34 (`wire_kv`) and 35
-        // (`wire_kv_index`) MUST be absent or empty before accepting or stamping an unstamped DB.
-        if self.backend.has_non_empty_reserved_wire_slots()? {
+        // (`wire_kv_index`) MUST be absent or empty AND `wire_kv_limits:v1` MUST be absent
+        // before accepting or stamping an unstamped DB.
+        if self.has_reserved_wire_artifacts()? {
             return Err(StateError::InvalidOperation(
-                "refusing to open or migrate unstamped state database: non-empty reserved Wire storage slot table(s) (`wire_kv` / `wire_kv_index`, slots 34/35) are present"
+                "refusing to open or migrate unstamped state database: pre-#116 Wire storage artifacts (`wire_kv` / `wire_kv_index` slots 34/35 or `wire_kv_limits:v1`) are present"
                     .to_owned(),
             ));
         }

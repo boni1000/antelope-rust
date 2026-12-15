@@ -190,17 +190,24 @@ pub fn verify_state_identity_read_only<B: FinalizedBackend>(
         .map_err(|e| anyhow::anyhow!("invalid expected persisted identity: {e}"))?;
 
     if allow_incomplete_snapshot_recovery {
-        if let Some(found) = state.persisted_identity()?
-            && let Some(mismatch) = expected.describe_mismatch(&found)
-        {
-            bail!(
-                "existing persistent state ({state_label}) persisted identity mismatch: {mismatch} (found: {found}; expected: {expected})"
-            );
-        }
-        if state.backend().has_non_empty_reserved_wire_slots()? {
-            bail!(
-                "refusing to reset or migrate unstamped state database ({state_label}): non-empty reserved Wire storage slot table(s) (`wire_kv` / `wire_kv_index`, slots 34/35) are present"
-            );
+        let persisted = state.persisted_identity()?;
+        if let Some(found) = persisted {
+            if let Some(mismatch) = expected.describe_mismatch(&found) {
+                bail!(
+                    "existing persistent state ({state_label}) persisted identity mismatch: {mismatch} (found: {found}; expected: {expected})"
+                );
+            }
+        } else {
+            if state.has_reserved_wire_artifacts()? {
+                bail!(
+                    "refusing to reset or migrate unstamped state database ({state_label}): pre-#116 Wire storage artifacts (`wire_kv` / `wire_kv_index` slots 34/35 or `wire_kv_limits:v1`) are present"
+                );
+            }
+            if !state.is_empty_state()? && !expected.is_builtin_spring() {
+                bail!(
+                    "refusing to reset or migrate unstamped non-empty state database ({state_label}) for non-Spring identity ({expected}): only built-in Spring may migrate unstamped databases"
+                );
+            }
         }
         if let Some(gp) = state.get_global_property()? {
             let found_cid = Checksum256::from_bytes(gp.chain_id);
@@ -353,6 +360,32 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
             "configured Hybrid Spring SHiP source at {} belongs to chain_id {found_cid}, refusing to start or stamp stores against expected chain_id {}",
             spring_ship_dir.display(),
             check.expected.chain_id
+        );
+    }
+
+    // 2b. Co-located BlockLog <-> unstamped SHiP overlapping block_id cross-check (read-only):
+    // when an unstamped SHiP store carries neither `ship_identity.bin` nor a manifest `chain_id`
+    // (`hybrid_cutoff.toml` / `ship_initial_state.toml`), cheaply compare an overlapping block's
+    // `block_id` against the co-located block log before stamping any store.
+    if !check.skip_ship_initial_state_manifest
+        && let (Some(blocks_dir), Some(ship_dir)) = (check.blocks_dir, check.ship_dir)
+        && blocks_dir.is_dir()
+        && ship_dir.is_dir()
+        && ShipDiskStore::read_persisted_identity(ship_dir)?.is_none()
+        && ShipDiskStore::inspect_existing_chain_id(ship_dir)?.is_none()
+        && let Some((height, block_log_id, ship_id)) =
+            crate::repack::probe_colocated_block_log_ship_overlap_ro(
+                blocks_dir,
+                check.blocks_retained_dir,
+                ship_dir,
+                check.ship_retained_dir,
+            )
+        && block_log_id != ship_id
+    {
+        bail!(
+            "co-located block log at {} (block #{height} id {block_log_id}) conflicts with unstamped SHiP store at {} (block #{height} id {ship_id}); refusing to start or stamp stores",
+            blocks_dir.display(),
+            ship_dir.display()
         );
     }
 
