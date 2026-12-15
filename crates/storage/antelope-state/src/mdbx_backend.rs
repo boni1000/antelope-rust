@@ -28,10 +28,13 @@ use crate::backend::{
     MvccScanPage, MvccWatermark, RESERVED_WIRE_SLOT_TABLE_NAMES, SCAN_PAGE_INITIAL_CAP_MAX,
     SlotScanVisitor, SlotVisitor, StorageWriteOp, decode_watermark_pair,
 };
+use crate::slot_map::{
+    MIN_CORE_MDBX_MAX_TABLES, ProfileStorageOptions, SLOT_MAP_META_KEY, SlotMap,
+};
 use crate::snapshot_io::{SnapshotInput, SnapshotLoadOptions, SnapshotLoadSummary};
 use crate::state::{ChainState, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY};
 use crate::store::{KeyValuePair, ReversibleLimits, StateError};
-use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
+use crate::tables::StorageSlot;
 
 /// Number of cache-isolated shards in the parked `RO` transaction pool.
 const RO_POOL_SHARDS: usize = 32;
@@ -53,13 +56,28 @@ const DEFAULT_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024;
 /// Default maximum simultaneous MVCC readers (`126` standard MDBX reader-table slots).
 const DEFAULT_MAX_READERS: u32 = 126;
 
-/// Minimum named tables required by MDBX: all 34 physical [`StorageSlot`]s + 1 dedicated
-/// [`IDENTITY_META_TABLE_NAME`] DBI + 2 permanently retired Wire DBIs (`wire_kv`,
-/// `wire_kv_index`) probed during unstamped Spring migration checks.
-const MIN_MDBX_MAX_TABLES: u64 = (NUM_STORAGE_SLOTS + 3) as u64;
+/// Minimum named tables required by MDBX for core storage: all 34 physical [`StorageSlot`]s +
+/// 1 dedicated [`IDENTITY_META_TABLE_NAME`] DBI + 2 permanently retired slot probe DBIs (`37`).
+pub const MIN_MDBX_MAX_TABLES: u64 = MIN_CORE_MDBX_MAX_TABLES;
 
-/// Default maximum named tables (`64 >= MIN_MDBX_MAX_TABLES (37)`).
-const DEFAULT_MAX_TABLES: u64 = 64;
+/// Default maximum named tables for core-only Spring databases (`37` — zero extra module tables;
+/// profiles declaring module tables dynamically size `max_tables` to `core + declared module tables`).
+const DEFAULT_MAX_TABLES: u64 = MIN_MDBX_MAX_TABLES;
+
+/// Snapshot of an open MDBX environment's on-disk geometry parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdbxGeometry {
+    /// Configured minimum database size in bytes (`mi_geo.lower`).
+    pub lower: u64,
+    /// Current mapped database size in bytes (`mi_geo.current`).
+    pub current: u64,
+    /// Configured maximum database size in bytes (`mi_geo.upper`).
+    pub upper: u64,
+    /// Configured growth increment in bytes (`mi_geo.grow`).
+    pub grow: u64,
+    /// Active on-disk page size in bytes.
+    pub page_size: u32,
+}
 
 /// Configuration options for opening an [`MdbxBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +90,8 @@ pub struct MdbxOptions {
     pub growth_step_bytes: usize,
     /// Maximum concurrent MVCC readers (default: `126`).
     pub max_readers: u32,
-    /// Maximum named tables (clamped to `>= NUM_STORAGE_SLOTS + 3`; default: `64`).
+    /// Maximum named tables (clamped to `>= MIN_MDBX_MAX_TABLES` (`37`); dynamically sized to
+    /// `core + declared module tables` via [`Self::with_profile_storage`]).
     pub max_tables: u64,
     /// Optional page size in bytes when creating a brand-new MDBX environment (`None` = OS
     /// default page size, preserving exact existing Spring-family database layout). Ignored
@@ -85,6 +104,36 @@ pub struct MdbxOptions {
     /// Optional `MDBX_opt_txn_dp_limit` dirty-page-list threshold override applied after open
     /// (`None` = libmdbx default).
     pub txn_dp_limit: Option<u64>,
+}
+
+impl MdbxOptions {
+    /// Sizes `max_tables` dynamically to `core + declared module tables` for `slot_map`
+    /// (`37` on built-in Spring; `37 + N` for a profile declaring `N` module tables) and
+    /// applies profile-declared [`ProfileStorageOptions`].
+    ///
+    /// Changing `max_tables` never alters an existing MDBX environment's on-disk geometry on open,
+    /// and creation-only options such as `mdbx_page_size` are ignored whenever `mdbx.dat` already
+    /// exists on disk.
+    pub fn with_profile_storage(
+        mut self,
+        slot_map: &SlotMap,
+        storage: ProfileStorageOptions,
+    ) -> Result<Self, StateError> {
+        storage.validate().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid profile storage options: {e}"))
+        })?;
+        self.max_tables = self.max_tables.max(slot_map.required_mdbx_max_tables());
+        if storage.mdbx_page_size.is_some() {
+            self.page_size = storage.mdbx_page_size;
+        }
+        if storage.mdbx_min_max_key_size_bytes.is_some() {
+            self.min_max_key_size_bytes = storage.mdbx_min_max_key_size_bytes;
+        }
+        if storage.mdbx_txn_dp_limit.is_some() {
+            self.txn_dp_limit = storage.mdbx_txn_dp_limit;
+        }
+        Ok(self)
+    }
 }
 
 impl Default for MdbxOptions {
@@ -726,6 +775,28 @@ mod ffi_bridge {
                 ))
             } else {
                 Err(map_mdbx_err("env_info_ex", MdbxError::from_err_code(rc)))
+            }
+        }
+
+        /// Returns the active runtime `MDBX_opt_max_db` named-table ceiling for this handle.
+        #[allow(clippy::unnecessary_cast)]
+        pub(super) fn get_max_tables(&self) -> Result<u64, StateError> {
+            let mut val: u64 = 0;
+            // SAFETY: `self.db.ptr().0` is a valid open `MDBX_env*` and `val` is writable memory.
+            let rc = unsafe {
+                mdbx_sys::mdbx_env_get_option(
+                    self.db.ptr().0,
+                    mdbx_sys::MDBX_opt_max_db as _,
+                    &mut val,
+                )
+            };
+            if rc == mdbx_sys::MDBX_SUCCESS {
+                Ok(val)
+            } else {
+                Err(map_mdbx_err(
+                    "env_get_option(max_db)",
+                    MdbxError::from_err_code(rc),
+                ))
             }
         }
 
@@ -2129,6 +2200,104 @@ impl FinalizedBackend for MdbxWriteMapBulkBackend {
         }
         Ok(false)
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+        let ro = self
+            .env
+            .db()
+            .begin_ro_txn()
+            .map_err(|e| map_mdbx_err("writemap read_persisted_slot_map begin_ro_txn", e))?;
+        match ro.open_table(Some(IDENTITY_META_TABLE_NAME)) {
+            Ok(tbl) => {
+                let val: Option<Cow<'_, [u8]>> = ro
+                    .get(&tbl, SLOT_MAP_META_KEY)
+                    .map_err(|e| map_mdbx_err("writemap read_persisted_slot_map get", e))?;
+                match val {
+                    None => Ok(None),
+                    Some(raw) => SlotMap::decode_exact(raw.as_ref()).map(Some).map_err(|e| {
+                        StateError::InvalidOperation(format!(
+                            "corrupt persisted state slot map in '{}': {e}",
+                            self.dir_path.display()
+                        ))
+                    }),
+                }
+            }
+            Err(libmdbx::Error::NotFound) => Ok(None),
+            Err(e) => Err(map_mdbx_err(
+                "writemap read_persisted_slot_map open_table",
+                e,
+            )),
+        }
+    }
+
+    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
+        let encoded = slot_map.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state slot map: {e}"))
+        })?;
+        let rw = self
+            .env
+            .db()
+            .begin_rw_txn()
+            .map_err(|e| map_mdbx_err("writemap write_persisted_slot_map begin_rw_txn", e))?;
+        let tbl = rw
+            .create_table(Some(IDENTITY_META_TABLE_NAME), libmdbx::TableFlags::empty())
+            .map_err(|e| map_mdbx_err("writemap write_persisted_slot_map create_table", e))?;
+        rw.put(&tbl, SLOT_MAP_META_KEY, &encoded, WriteFlags::UPSERT)
+            .map_err(|e| map_mdbx_err("writemap write_persisted_slot_map put", e))?;
+        rw.commit()
+            .map_err(|e| map_mdbx_err("writemap write_persisted_slot_map commit", e))?;
+        let _ = self
+            .env
+            .db()
+            .sync(true)
+            .map_err(|e| map_mdbx_err("writemap write_persisted_slot_map sync", e))?;
+        Ok(())
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &PersistedIdentity,
+        slot_map: &SlotMap,
+    ) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
+        let encoded_id = identity.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state identity: {e}"))
+        })?;
+        let encoded_map = slot_map.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state slot map: {e}"))
+        })?;
+        let rw = self.env.db().begin_rw_txn().map_err(|e| {
+            map_mdbx_err(
+                "writemap write_persisted_identity_and_slot_map begin_rw_txn",
+                e,
+            )
+        })?;
+        let tbl = rw
+            .create_table(Some(IDENTITY_META_TABLE_NAME), libmdbx::TableFlags::empty())
+            .map_err(|e| {
+                map_mdbx_err(
+                    "writemap write_persisted_identity_and_slot_map create_table",
+                    e,
+                )
+            })?;
+        rw.put(&tbl, IDENTITY_META_KEY, &encoded_id, WriteFlags::UPSERT)
+            .map_err(|e| {
+                map_mdbx_err("writemap write_persisted_identity_and_slot_map put id", e)
+            })?;
+        rw.put(&tbl, SLOT_MAP_META_KEY, &encoded_map, WriteFlags::UPSERT)
+            .map_err(|e| {
+                map_mdbx_err("writemap write_persisted_identity_and_slot_map put map", e)
+            })?;
+        rw.commit().map_err(|e| {
+            map_mdbx_err("writemap write_persisted_identity_and_slot_map commit", e)
+        })?;
+        let _ =
+            self.env.db().sync(true).map_err(|e| {
+                map_mdbx_err("writemap write_persisted_identity_and_slot_map sync", e)
+            })?;
+        Ok(())
+    }
 }
 
 /// Production `libmdbx 0.9` embedded writable-mmap B+tree finalized backend with MVCC across all
@@ -2407,6 +2576,24 @@ impl MdbxBackend {
     /// Returns the active MDBX environment page size in bytes.
     pub fn page_size(&self) -> Result<u32, StateError> {
         self.env.page_size()
+    }
+
+    /// Returns the active MDBX environment on-disk geometry `(lower, current, upper, grow, page_size)`.
+    pub fn geometry(&self) -> Result<MdbxGeometry, StateError> {
+        let (lower, current, upper, grow) = self.env.env_geo_bytes()?;
+        let page_size = self.env.page_size()?;
+        Ok(MdbxGeometry {
+            lower,
+            current,
+            upper,
+            grow,
+            page_size,
+        })
+    }
+
+    /// Returns the runtime named-table ceiling (`MDBX_opt_max_db`) configured on this handle.
+    pub fn max_tables_limit(&self) -> Result<u64, StateError> {
+        self.env.get_max_tables()
     }
 
     /// Returns the MDBX environment's maximum key size in bytes for default tables.
@@ -3384,6 +3571,95 @@ impl FinalizedBackend for MdbxBackend {
             }
             Ok(false)
         })
+    }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+        self.env
+            .with_ro_txn(|txn| match txn.open_table(Some(IDENTITY_META_TABLE_NAME)) {
+                Ok(tbl) => {
+                    let val: Option<Cow<'_, [u8]>> = txn
+                        .get(&tbl, SLOT_MAP_META_KEY)
+                        .map_err(|e| map_mdbx_err("read_persisted_slot_map get", e))?;
+                    match val {
+                        None => Ok(None),
+                        Some(raw) => SlotMap::decode_exact(raw.as_ref()).map(Some).map_err(|e| {
+                            StateError::InvalidOperation(format!(
+                                "corrupt persisted state slot map in '{}': {e}",
+                                self.dir_path.display()
+                            ))
+                        }),
+                    }
+                }
+                Err(libmdbx::Error::NotFound) => Ok(None),
+                Err(e) => Err(map_mdbx_err("read_persisted_slot_map open_table", e)),
+            })
+    }
+
+    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
+        self.env.ensure_writable("write_persisted_slot_map")?;
+        self.env.ensure_not_bulk_poisoned()?;
+        let encoded = slot_map.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state slot map: {e}"))
+        })?;
+        self.env.unpin_current_thread();
+        let rw = self
+            .env
+            .db()
+            .begin_rw_txn()
+            .map_err(|e| map_mdbx_err("write_persisted_slot_map begin_rw_txn", e))?;
+        let tbl = rw
+            .create_table(Some(IDENTITY_META_TABLE_NAME), libmdbx::TableFlags::empty())
+            .map_err(|e| map_mdbx_err("write_persisted_slot_map create_table", e))?;
+        rw.put(&tbl, SLOT_MAP_META_KEY, &encoded, WriteFlags::UPSERT)
+            .map_err(|e| map_mdbx_err("write_persisted_slot_map put", e))?;
+        rw.commit()
+            .map_err(|e| map_mdbx_err("write_persisted_slot_map commit", e))?;
+        if self.durability != DurabilityMode::Durable {
+            let _ = self
+                .env
+                .db()
+                .sync(true)
+                .map_err(|e| map_mdbx_err("write_persisted_slot_map sync", e))?;
+        }
+        Ok(())
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &PersistedIdentity,
+        slot_map: &SlotMap,
+    ) -> Result<(), StateError> {
+        self.env
+            .ensure_writable("write_persisted_identity_and_slot_map")?;
+        self.env.ensure_not_bulk_poisoned()?;
+        let encoded_id = identity.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state identity: {e}"))
+        })?;
+        let encoded_map = slot_map.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state slot map: {e}"))
+        })?;
+        self.env.unpin_current_thread();
+        let rw =
+            self.env.db().begin_rw_txn().map_err(|e| {
+                map_mdbx_err("write_persisted_identity_and_slot_map begin_rw_txn", e)
+            })?;
+        let tbl = rw
+            .create_table(Some(IDENTITY_META_TABLE_NAME), libmdbx::TableFlags::empty())
+            .map_err(|e| map_mdbx_err("write_persisted_identity_and_slot_map create_table", e))?;
+        rw.put(&tbl, IDENTITY_META_KEY, &encoded_id, WriteFlags::UPSERT)
+            .map_err(|e| map_mdbx_err("write_persisted_identity_and_slot_map put id", e))?;
+        rw.put(&tbl, SLOT_MAP_META_KEY, &encoded_map, WriteFlags::UPSERT)
+            .map_err(|e| map_mdbx_err("write_persisted_identity_and_slot_map put map", e))?;
+        rw.commit()
+            .map_err(|e| map_mdbx_err("write_persisted_identity_and_slot_map commit", e))?;
+        if self.durability != DurabilityMode::Durable {
+            let _ = self
+                .env
+                .db()
+                .sync(true)
+                .map_err(|e| map_mdbx_err("write_persisted_identity_and_slot_map sync", e))?;
+        }
+        Ok(())
     }
 }
 

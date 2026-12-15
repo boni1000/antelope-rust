@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use antelope_primitives::{BlockHeader, Checksum256, FcDecode, FcReader, PersistedIdentity};
-use antelope_state::{ChainState, FinalizedBackend, ReversibleLimits};
+use antelope_state::{ChainState, FinalizedBackend, MdbxOptions, ReversibleLimits, SlotMap};
 use anyhow::{Context, Result, bail};
 
 use crate::block_log::{
@@ -273,15 +273,38 @@ pub(crate) fn extract_state_finalized_anchor<B: FinalizedBackend>(
     ))
 }
 
-/// Strictly read-only identity check on an already-opened [`ChainState`], never writing a stamp.
+/// Strictly read-only identity + slot-map check on an already-opened [`ChainState`], never
+/// writing or mutating any metadata.
 ///
-/// Handles the `--reset-from-snapshot` recovery path for an interrupted snapshot import
-/// (`META_SNAPSHOT_LOADING_KEY` present) while STILL failing closed on any existing persisted
-/// identity mismatch, corrupt identity bytes, non-empty reserved Wire slots 34/35, or mismatched
-/// `GlobalPropertyRow.chain_id`.
+/// Uses canonical Spring [`SlotMap::spring_ref`]; callers resolving a startup [`ResolvedProfile`]
+/// should prefer [`verify_state_identity_and_slot_map_read_only`].
 pub fn verify_state_identity_read_only<B: FinalizedBackend>(
     state: &ChainState<B>,
     expected: &PersistedIdentity,
+    allow_incomplete_snapshot_recovery: bool,
+    state_label: &str,
+) -> Result<()> {
+    verify_state_identity_and_slot_map_read_only(
+        state,
+        expected,
+        SlotMap::spring_ref(),
+        allow_incomplete_snapshot_recovery,
+        state_label,
+    )
+}
+
+/// Strictly read-only verification of BOTH [`PersistedIdentity`] (`identity:v1`) and [`SlotMap`]
+/// (`slot_map:v1`) on an already-opened [`ChainState`], never writing a stamp or performing
+/// silent migration.
+///
+/// Handles the `--reset-from-snapshot` recovery path for an interrupted snapshot import
+/// (`META_SNAPSHOT_LOADING_KEY` present) while STILL failing closed on any persisted identity
+/// or slot-map mismatch, corrupt metadata bytes, non-empty retired slots 34/35, missing slot map
+/// on non-Spring profiles, or mismatched `GlobalPropertyRow.chain_id`.
+pub fn verify_state_identity_and_slot_map_read_only<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    expected: &PersistedIdentity,
+    expected_slot_map: &SlotMap,
     allow_incomplete_snapshot_recovery: bool,
     state_label: &str,
 ) -> Result<()> {
@@ -291,13 +314,35 @@ pub fn verify_state_identity_read_only<B: FinalizedBackend>(
 
     if allow_incomplete_snapshot_recovery {
         let persisted = state.persisted_identity()?;
+        let persisted_slot_map = state.persisted_slot_map()?;
         if let Some(found) = persisted {
             if let Some(mismatch) = expected.describe_mismatch(&found) {
                 bail!(
                     "existing persistent state ({state_label}) persisted identity mismatch: {mismatch} (found: {found}; expected: {expected})"
                 );
             }
+            match persisted_slot_map {
+                Some(found_map) => {
+                    if let Some(mismatch) = expected_slot_map.describe_mismatch(&found_map) {
+                        bail!(
+                            "existing persistent state ({state_label}) persisted slot map mismatch: {mismatch}"
+                        );
+                    }
+                }
+                None => {
+                    if !(expected.is_builtin_spring() && expected_slot_map.is_canonical_spring()) {
+                        bail!(
+                            "refusing to reset or open non-Spring persistent state ({state_label}) without persisted slot map (`slot_map:v1`)"
+                        );
+                    }
+                }
+            }
         } else {
+            if persisted_slot_map.is_some() {
+                bail!(
+                    "existing persistent state ({state_label}) has persisted slot map (`slot_map:v1`) without persisted identity (`identity:v1`)"
+                );
+            }
             if state.has_reserved_wire_artifacts()? {
                 bail!(
                     "refusing to reset or migrate unstamped state database ({state_label}): pre-#116 Wire storage artifacts (`wire_kv` / `wire_kv_index` slots 34/35 or `wire_kv_limits:v1`) are present"
@@ -322,12 +367,15 @@ pub fn verify_state_identity_read_only<B: FinalizedBackend>(
     }
 
     state
-        .check_identity_without_stamping(expected)
-        .with_context(|| format!("state database identity verification failed ({state_label})"))?;
+        .check_identity_and_slot_map_without_stamping(expected, expected_slot_map)
+        .with_context(|| {
+            format!("state database identity/slot-map verification failed ({state_label})")
+        })?;
     Ok(())
 }
 
-/// Strictly read-only identity verification of an existing persistent state DB on disk.
+/// Strictly read-only identity verification of an existing persistent state DB on disk using the
+/// canonical Spring [`SlotMap`].
 ///
 /// Returns `Ok(())` without creating files if the database does not exist yet. Never writes a
 /// stamp.
@@ -337,10 +385,31 @@ pub fn verify_existing_state_db_read_only(
     expected: &PersistedIdentity,
     reset_from_snapshot: bool,
 ) -> Result<()> {
+    verify_existing_state_db_with_slot_map_read_only(
+        backend,
+        state_path,
+        expected,
+        SlotMap::spring_ref(),
+        reset_from_snapshot,
+    )
+}
+
+/// Strictly read-only identity + slot-map verification of an existing persistent state DB on disk.
+///
+/// Returns `Ok(())` without creating files if the database does not exist yet. Never writes a
+/// stamp or mutates `slot_map:v1`.
+pub fn verify_existing_state_db_with_slot_map_read_only(
+    backend: ReplayBackendKind,
+    state_path: &Path,
+    expected: &PersistedIdentity,
+    expected_slot_map: &SlotMap,
+    reset_from_snapshot: bool,
+) -> Result<()> {
     let _ = verify_existing_state_db_read_only_with_anchor(
         backend,
         state_path,
         expected,
+        expected_slot_map,
         reset_from_snapshot,
     )?;
     Ok(())
@@ -350,6 +419,7 @@ fn verify_existing_state_db_read_only_with_anchor(
     backend: ReplayBackendKind,
     state_path: &Path,
     expected: &PersistedIdentity,
+    expected_slot_map: &SlotMap,
     reset_from_snapshot: bool,
 ) -> Result<Option<StateFinalizedAnchor>> {
     expected
@@ -374,9 +444,10 @@ fn verify_existing_state_db_read_only_with_anchor(
             ensure_no_incomplete_snapshot_load(&ro, state_path, reset_from_snapshot)?;
             let allow_incomplete =
                 reset_from_snapshot && (has_import_marker || ro.has_incomplete_snapshot_load()?);
-            verify_state_identity_read_only(
+            verify_state_identity_and_slot_map_read_only(
                 &ro,
                 expected,
+                expected_slot_map,
                 allow_incomplete,
                 &state_path.display().to_string(),
             )?;
@@ -388,19 +459,28 @@ fn verify_existing_state_db_read_only_with_anchor(
             }
             let has_import_marker = snapshot_import_marker_path(state_path).exists();
             ensure_no_interrupted_snapshot_import(state_path, reset_from_snapshot)?;
-            let ro = ChainState::open_mdbx_read_only(state_path, ReversibleLimits::default())
-                .with_context(|| {
-                    format!(
-                        "failed opening mdbx state read-only at {}",
-                        state_path.display()
-                    )
-                })?;
+            let ro_opts = MdbxOptions {
+                max_tables: expected_slot_map.required_mdbx_max_tables(),
+                ..MdbxOptions::default()
+            };
+            let ro = ChainState::open_mdbx_read_only_with_options(
+                state_path,
+                ro_opts,
+                ReversibleLimits::default(),
+            )
+            .with_context(|| {
+                format!(
+                    "failed opening mdbx state read-only at {}",
+                    state_path.display()
+                )
+            })?;
             ensure_no_incomplete_snapshot_load(&ro, state_path, reset_from_snapshot)?;
             let allow_incomplete =
                 reset_from_snapshot && (has_import_marker || ro.has_incomplete_snapshot_load()?);
-            verify_state_identity_read_only(
+            verify_state_identity_and_slot_map_read_only(
                 &ro,
                 expected,
+                expected_slot_map,
                 allow_incomplete,
                 &state_path.display().to_string(),
             )?;
@@ -872,9 +952,18 @@ pub(crate) fn verify_v1_fork_db_links_to_anchor(
 
 /// Verifies ALL co-located stores (`BlockLog`, `ForkDbStore`, `ShipDiskStore`, and existing
 /// State DB) strictly read-only BEFORE opening any store read-write or stamping any persisted
-/// identity.
+/// identity (using the canonical Spring [`SlotMap`]).
 pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Result<()> {
-    verify_colocated_stores_read_only_detailed(check).map(|_| ())
+    verify_colocated_stores_with_slot_map_read_only(check, SlotMap::spring_ref())
+}
+
+/// Verifies ALL co-located stores strictly read-only against `check.expected` AND
+/// `expected_slot_map` BEFORE opening any store read-write or stamping any metadata.
+pub fn verify_colocated_stores_with_slot_map_read_only(
+    check: &ColocatedStoreCheck<'_>,
+    expected_slot_map: &SlotMap,
+) -> Result<()> {
+    verify_colocated_stores_read_only_detailed(check, expected_slot_map).map(|_| ())
 }
 
 /// Detailed read-only co-located store preflight returning whether `BlockLog` segment boundaries
@@ -882,6 +971,7 @@ pub fn verify_colocated_stores_read_only(check: &ColocatedStoreCheck<'_>) -> Res
 /// anchor by block ID.
 pub(crate) fn verify_colocated_stores_read_only_detailed(
     check: &ColocatedStoreCheck<'_>,
+    expected_slot_map: &SlotMap,
 ) -> Result<ColocatedPreflightOutcome> {
     check
         .expected
@@ -1060,6 +1150,7 @@ pub(crate) fn verify_colocated_stores_read_only_detailed(
             check.state_backend,
             state_path,
             check.expected,
+            expected_slot_map,
             check.reset_from_snapshot,
         )?
     } else {

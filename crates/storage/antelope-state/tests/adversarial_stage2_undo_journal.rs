@@ -29,7 +29,7 @@ use antelope_primitives::Checksum256;
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_softfloat::i64_to_f128;
 use antelope_state::backend::{DurabilityMode, FinalizedBackend};
-use antelope_state::tables::{NUM_STORAGE_SLOTS, StorageSlot};
+use antelope_state::tables::StorageSlot;
 use antelope_state::types::{
     AccountRow, BlockHeader, BlockRef, BlockStateDataV8, BlockStateV8, ChainConfig,
     DynamicGlobalPropertyRow, ElasticLimitParameters, FinalityCore, FinalizerAuthority,
@@ -270,8 +270,7 @@ fn assert_all_34_slots_identical<B1: FinalizedBackend, B2: FinalizedBackend>(
     b: &ChainState<B2>,
     label: &str,
 ) {
-    for raw in 0..NUM_STORAGE_SLOTS {
-        let slot = StorageSlot::from_u8(raw as u8).expect("valid StorageSlot");
+    for slot in StorageSlot::ALL {
         let mut rows_a = Vec::new();
         let mut rows_b = Vec::new();
         a.for_each_merged_in_slot(slot, |k, v| {

@@ -311,9 +311,9 @@ pub enum StorageSlot {
     TransactionByExpiration = 32,
     /// `(sender: u64 BE, sender_id: u128 BE)` -> `trx_id: [u8; 32]`.
     GeneratedTransactionBySenderId = 33,
-    // Slot ids 34 and 35 were used by an earlier out-of-tree key-value layout. They stay
-    // reserved and must never be reassigned: a database or WAL carrying them is refused by
-    // `from_u8` instead of being misread as another table.
+    // Slot ids 34 and 35 are permanently retired and must never be reassigned to core or any
+    // profile module: any database, WAL, wire payload, or sort key carrying them is refused by
+    // `SlotMap::resolve`.
 }
 
 /// Total number of physical [`StorageSlot`]s.
@@ -433,10 +433,13 @@ impl StorageSlot {
         }
     }
 
-    /// Decodes a raw `u8` tag into a [`StorageSlot`].
+    /// Internal core slot decoder strictly restricted to [`crate::slot_map::SlotMap::resolve`].
+    ///
+    /// External and persisted raw slot IDs MUST resolve through [`crate::SlotMap::resolve`] so
+    /// there is never a second slot-ID resolution path in the workspace.
     #[inline]
     #[must_use]
-    pub const fn from_u8(raw: u8) -> Option<Self> {
+    pub(crate) const fn from_core_u8(raw: u8) -> Option<Self> {
         if (raw as usize) < NUM_STORAGE_SLOTS {
             Some(Self::ALL[raw as usize])
         } else {
@@ -614,9 +617,10 @@ mod tests {
     #[test]
     fn storage_slots_round_trip_and_names_are_unique() {
         let mut names = std::collections::BTreeSet::new();
+        let spring_map = crate::slot_map::SlotMap::spring();
         for (idx, slot) in StorageSlot::ALL.iter().enumerate() {
             assert_eq!(*slot as usize, idx);
-            assert_eq!(StorageSlot::from_u8(idx as u8), Some(*slot));
+            assert_eq!(spring_map.resolve_core(idx as u8), Ok(*slot));
             assert!(names.insert(slot.table_name()));
         }
         for table in ChainbaseTable::ALL {

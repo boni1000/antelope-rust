@@ -10,6 +10,7 @@ use antelope_primitives::Checksum256;
 use sha2::{Digest, Sha256};
 
 use crate::backend::StorageWriteOp;
+use crate::slot_map::SlotMap;
 use crate::store::{ReversibleLimits, StateError};
 use crate::tables::StorageSlot;
 
@@ -126,6 +127,7 @@ pub struct SpilloverStats {
 /// spillover for prolonged Savanna finality stalls.
 pub struct ReversibleOverlay {
     limits: ReversibleLimits,
+    slot_map: SlotMap,
     hot_blocks: VecDeque<ReversibleBlock>,
     spilled_blocks: VecDeque<SpilledBlockMeta>,
     current_ram_bytes: usize,
@@ -136,11 +138,20 @@ pub struct ReversibleOverlay {
 }
 
 impl ReversibleOverlay {
-    /// Creates a new [`ReversibleOverlay`] enforcing `limits`.
+    /// Creates a new [`ReversibleOverlay`] enforcing `limits` with the canonical Spring
+    /// [`SlotMap`].
     #[must_use]
     pub fn new(limits: ReversibleLimits) -> Self {
+        Self::new_with_slot_map(limits, SlotMap::spring())
+    }
+
+    /// Creates a new [`ReversibleOverlay`] enforcing `limits` and resolving spilled WAL slot
+    /// bytes strictly through `slot_map`.
+    #[must_use]
+    pub fn new_with_slot_map(limits: ReversibleLimits, slot_map: SlotMap) -> Self {
         Self {
             limits,
+            slot_map,
             hot_blocks: VecDeque::new(),
             spilled_blocks: VecDeque::new(),
             current_ram_bytes: 0,
@@ -149,6 +160,17 @@ impl ReversibleOverlay {
             wal_path: None,
             wal_writer: None,
         }
+    }
+
+    /// Returns the active [`SlotMap`] used to validate WAL slot tags on decode.
+    #[must_use]
+    pub const fn slot_map(&self) -> &SlotMap {
+        &self.slot_map
+    }
+
+    /// Replaces the active [`SlotMap`] governing WAL slot-ID resolution.
+    pub fn set_slot_map(&mut self, slot_map: SlotMap) {
+        self.slot_map = slot_map;
     }
 
     /// Returns the configured [`ReversibleLimits`].
@@ -608,7 +630,7 @@ impl ReversibleOverlay {
         reader
             .read_exact(&mut buf)
             .map_err(|e| StateError::Backend(format!("read WAL frame: {e}")))?;
-        let blk = decode_wal_frame(&buf)?;
+        let blk = decode_wal_frame_with_slot_map(&buf, &self.slot_map)?;
         if blk.block_num != meta.block_num {
             return Err(StateError::Backend(format!(
                 "WAL frame block_num mismatch: expected {}, got {}",
@@ -631,7 +653,8 @@ fn write_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), StateError> {
     Ok(())
 }
 
-fn encode_wal_frame(block: &ReversibleBlock) -> Result<Vec<u8>, StateError> {
+/// Encodes one [`ReversibleBlock`] into a checksummed `AWAL` v1 WAL frame.
+pub fn encode_wal_frame(block: &ReversibleBlock) -> Result<Vec<u8>, StateError> {
     let mut payload = Vec::with_capacity(block.approx_bytes);
     write_u32(&mut payload, block.block_num);
     payload.extend_from_slice(block.block_id.as_bytes());
@@ -718,7 +741,12 @@ fn read_bytes(buf: &[u8], pos: &mut usize) -> Result<Vec<u8>, StateError> {
     Ok(read_exact_slice(buf, pos, len)?.to_vec())
 }
 
-fn decode_wal_frame(frame: &[u8]) -> Result<ReversibleBlock, StateError> {
+/// Decodes and validates a checksummed `AWAL` v1 WAL frame, routing every persisted raw slot
+/// byte strictly through [`SlotMap::resolve`].
+pub fn decode_wal_frame_with_slot_map(
+    frame: &[u8],
+    slot_map: &SlotMap,
+) -> Result<ReversibleBlock, StateError> {
     if frame.len() < 4 + 1 + 4 + 8 {
         return Err(StateError::Backend("WAL frame too short".to_owned()));
     }
@@ -750,12 +778,13 @@ fn decode_wal_frame(frame: &[u8]) -> Result<ReversibleBlock, StateError> {
     let block_id = Checksum256::from_bytes(block_id_arr);
 
     let fwd_count = read_u32(payload, &mut pos)? as usize;
-    let mut forward_ops = Vec::with_capacity(fwd_count);
+    let mut forward_ops = Vec::with_capacity(fwd_count.min(4_096));
     for _ in 0..fwd_count {
         let kind = read_u8(payload, &mut pos)?;
         let slot_raw = read_u8(payload, &mut pos)?;
-        let slot = StorageSlot::from_u8(slot_raw)
-            .ok_or_else(|| StateError::Backend(format!("invalid WAL slot {slot_raw}")))?;
+        let slot = slot_map
+            .resolve_core(slot_raw)
+            .map_err(|e| StateError::Backend(format!("invalid WAL slot {slot_raw}: {e}")))?;
         let key = read_bytes(payload, &mut pos)?;
         match kind {
             0 => forward_ops.push(StorageWriteOp::Delete { slot, key }),
@@ -772,11 +801,12 @@ fn decode_wal_frame(frame: &[u8]) -> Result<ReversibleBlock, StateError> {
     }
 
     let rev_count = read_u32(payload, &mut pos)? as usize;
-    let mut reverse_ops = Vec::with_capacity(rev_count);
+    let mut reverse_ops = Vec::with_capacity(rev_count.min(4_096));
     for _ in 0..rev_count {
         let slot_raw = read_u8(payload, &mut pos)?;
-        let slot = StorageSlot::from_u8(slot_raw)
-            .ok_or_else(|| StateError::Backend(format!("invalid WAL reverse slot {slot_raw}")))?;
+        let slot = slot_map.resolve_core(slot_raw).map_err(|e| {
+            StateError::Backend(format!("invalid WAL reverse slot {slot_raw}: {e}"))
+        })?;
         let key = read_bytes(payload, &mut pos)?;
         let prev_tag = read_u8(payload, &mut pos)?;
         let prev_entry = match prev_tag {

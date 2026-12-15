@@ -62,6 +62,7 @@ use crate::backend::{
     BulkLoadWriter, DurabilityMode, FinalizedBackend, MvccScanPage, MvccWatermark, SlotScanVisitor,
     SlotVisitor, StorageWriteOp,
 };
+use crate::slot_map::{ModuleTableCachePolicy, ResolvedSlot, SlotMap, SlotResolveError};
 use crate::store::{KeyValuePair, StateError};
 use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
 
@@ -205,6 +206,23 @@ pub const fn cacheable_slot_index(slot: StorageSlot) -> Option<usize> {
 #[must_use]
 pub const fn is_slot_cacheable(slot: StorageSlot) -> bool {
     cacheable_slot_index(slot).is_some()
+}
+
+/// Returns `true` iff a slot resolved through [`SlotMap::resolve`] is eligible for L1
+/// point-lookup caching.
+///
+/// - Core [`StorageSlot`]s preserve the exact fixed-array [`CACHEABLE_SLOT_LUT`] allowlist.
+/// - Module-owned tables default to L1 pass-through ([`ModuleTableCachePolicy::Bypass`]) and
+///   are eligible ONLY when explicitly opted in via [`ModuleTableCachePolicy::PointLookupOptIn`].
+#[inline]
+#[must_use]
+pub const fn is_resolved_slot_cacheable(slot: ResolvedSlot<'_>) -> bool {
+    match slot {
+        ResolvedSlot::Core(core_slot) => is_slot_cacheable(core_slot),
+        ResolvedSlot::Module(entry) => {
+            matches!(entry.l1_cache, ModuleTableCachePolicy::PointLookupOptIn)
+        }
+    }
 }
 
 /// Extracts the big-endian `code: u64` contract account from eligible contract-table keys
@@ -2075,19 +2093,47 @@ enum ShardProbeBytesResult {
 pub struct CachedFinalizedBackend<B: FinalizedBackend> {
     inner: B,
     core: Arc<L1CacheCore>,
+    slot_map: SlotMap,
 }
 
 impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
-    /// Creates a new [`CachedFinalizedBackend`] taking exclusive ownership of `inner`.
+    /// Creates a new [`CachedFinalizedBackend`] taking exclusive ownership of `inner` using the
+    /// canonical Spring core-only [`SlotMap`].
     ///
     /// `inner` MUST be an owned concrete backend (e.g. `MdbxBackend`, `RedbBackend`, `MemBackend`)
     /// with no external `Arc` clones or separate processes writing directly to the underlying store.
     #[must_use]
     pub fn new(inner: B, cfg: L1CacheConfig) -> Arc<Self> {
+        Self::new_with_slot_map(inner, cfg, SlotMap::spring())
+    }
+
+    /// Creates a new [`CachedFinalizedBackend`] bound to a specific startup-validated [`SlotMap`]
+    /// so module-table L1 pass-through defaults vs. explicit point-lookup opt-ins are resolved
+    /// through [`SlotMap::resolve`] while keeping core `NUM_STORAGE_SLOTS` hot-path arrays
+    /// strictly core-sized.
+    #[must_use]
+    pub fn new_with_slot_map(inner: B, cfg: L1CacheConfig, slot_map: SlotMap) -> Arc<Self> {
         Arc::new(Self {
             inner,
             core: Arc::new(L1CacheCore::new(cfg)),
+            slot_map,
         })
+    }
+
+    /// Returns the active startup [`SlotMap`] governing slot-ID resolution and module-table L1
+    /// pass-through policies.
+    #[must_use]
+    pub const fn slot_map(&self) -> &SlotMap {
+        &self.slot_map
+    }
+
+    /// Resolves `raw_slot_id` strictly through [`SlotMap::resolve`] and reports whether point
+    /// lookups on that slot are eligible for L1 caching (module tables bypass L1 by default
+    /// unless explicitly opted in).
+    pub fn is_raw_slot_cacheable(&self, raw_slot_id: u8) -> Result<bool, SlotResolveError> {
+        self.slot_map
+            .resolve(raw_slot_id)
+            .map(is_resolved_slot_cacheable)
     }
 
     /// Splits ownership into:
@@ -2916,6 +2962,24 @@ impl<B: FinalizedBackend> FinalizedBackend for WriterFinalizedHandle<B> {
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         self.shared.inner.has_non_empty_reserved_wire_slots()
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+        self.shared.inner.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
+        self.shared.inner.write_persisted_slot_map(slot_map)
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &antelope_primitives::PersistedIdentity,
+        slot_map: &SlotMap,
+    ) -> Result<(), StateError> {
+        self.shared
+            .inner
+            .write_persisted_identity_and_slot_map(identity, slot_map)
+    }
 }
 
 /// Read-only handle passed to off-thread finalized state consumers (`FinalizedReadView`,
@@ -3271,6 +3335,36 @@ impl<B: FinalizedBackend> FinalizedBackend for ReaderFinalizedHandle<B> {
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         self.shared.inner.has_non_empty_reserved_wire_slots()
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+        self.shared.inner.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(&self, _slot_map: &SlotMap) -> Result<(), StateError> {
+        Err(read_only_write_err("write_persisted_slot_map"))
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        _identity: &antelope_primitives::PersistedIdentity,
+        _slot_map: &SlotMap,
+    ) -> Result<(), StateError> {
+        Err(read_only_write_err("write_persisted_identity_and_slot_map"))
+    }
+}
+
+impl<B: FinalizedBackend> ReaderFinalizedHandle<B> {
+    /// Returns the active [`SlotMap`] bound to this cached backend.
+    #[must_use]
+    pub fn slot_map(&self) -> &SlotMap {
+        self.shared.slot_map()
+    }
+
+    /// Resolves `raw_slot_id` through [`SlotMap::resolve`] and reports whether point lookups
+    /// are eligible for L1 caching (module tables default to L1 pass-through `Bypass`).
+    pub fn is_raw_slot_cacheable(&self, raw_slot_id: u8) -> Result<bool, SlotResolveError> {
+        self.shared.is_raw_slot_cacheable(raw_slot_id)
+    }
 }
 
 #[cfg(test)]
@@ -3493,6 +3587,23 @@ mod tests {
 
         fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
             self.inner.has_non_empty_reserved_wire_slots()
+        }
+
+        fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+            self.inner.read_persisted_slot_map()
+        }
+
+        fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
+            self.inner.write_persisted_slot_map(slot_map)
+        }
+
+        fn write_persisted_identity_and_slot_map(
+            &self,
+            identity: &antelope_primitives::PersistedIdentity,
+            slot_map: &SlotMap,
+        ) -> Result<(), StateError> {
+            self.inner
+                .write_persisted_identity_and_slot_map(identity, slot_map)
         }
     }
 

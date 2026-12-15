@@ -82,8 +82,7 @@ type SlotDump = Vec<(StorageSlot, Vec<SlotRow>)>;
 
 fn dump_all_34_slots<B: FinalizedBackend>(state: &ChainState<B>) -> SlotDump {
     let mut out = Vec::with_capacity(NUM_STORAGE_SLOTS);
-    for raw in 0..NUM_STORAGE_SLOTS {
-        let slot = StorageSlot::from_u8(raw as u8).expect("valid storage slot");
+    for slot in StorageSlot::ALL {
         let mut rows = Vec::new();
         state
             .for_each_merged_in_slot(slot, |k, v| {
@@ -662,8 +661,7 @@ fn mdbx_lockstep_parity_mem_redb_mdbx_across_1000_nested_undo_ops_and_ro_pool() 
     assert_all_34_slots_identical(&mem, &mdbx, "post-final-LIB Mem vs Mdbx");
 
     // Exercise direct FinalizedBackend cursor methods across Mem == Redb == Mdbx!
-    for raw in 0..NUM_STORAGE_SLOTS {
-        let slot = StorageSlot::from_u8(raw as u8).unwrap();
+    for slot in StorageSlot::ALL {
         assert_eq!(
             mem.backend().slot_len(slot).unwrap(),
             mdbx.backend().slot_len(slot).unwrap(),

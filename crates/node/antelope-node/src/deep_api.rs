@@ -54,7 +54,7 @@ use std::time::Duration;
 use antelope_primitives::Checksum256;
 use antelope_state::keys::{decode_primary_row_key, decode_table_key};
 use antelope_state::{
-    FinalizedBackend, MvccScanPage, StateError, StorageSlot, TableMutation,
+    FinalizedBackend, MvccScanPage, ResolvedSlot, SlotMap, StateError, StorageSlot, TableMutation,
     scan_contract_kv_at_watermark_bounded,
 };
 use rs_abieos::{AbiHandle, CodecOptions};
@@ -449,7 +449,9 @@ fn deep_page_from_mvcc(page: MvccScanPage) -> DeepScanResult {
 }
 
 /// Byte-bounded `SCAN_PREFIX` page read in one MVCC read transaction of a finalized backend
-/// (`max_bytes == 0` disables the byte cap). Unknown slot ids map to [`ERR_BAD_REQUEST`].
+/// (`max_bytes == 0` disables the byte cap). Routes raw `slot_id` strictly through
+/// [`SlotMap::resolve`] (using canonical Spring [`SlotMap`]); unknown, retired, or non-core
+/// slot IDs map to [`ERR_BAD_REQUEST`].
 pub fn finalized_scan_prefix_bounded(
     backend: &dyn FinalizedBackend,
     slot_id: u8,
@@ -458,10 +460,45 @@ pub fn finalized_scan_prefix_bounded(
     limit: usize,
     max_bytes: usize,
 ) -> Result<DeepScanResult, DeepApiError> {
-    let slot = StorageSlot::from_u8(slot_id).ok_or_else(|| DeepApiError::ServerError {
-        code: ERR_BAD_REQUEST,
-        message: format!("unknown storage slot_id {slot_id}"),
-    })?;
+    finalized_scan_prefix_bounded_with_slot_map(
+        backend,
+        SlotMap::spring_ref(),
+        slot_id,
+        prefix,
+        after_key,
+        limit,
+        max_bytes,
+    )
+}
+
+/// Byte-bounded `SCAN_PREFIX` page read routing raw `slot_id` strictly through `slot_map.resolve`.
+pub fn finalized_scan_prefix_bounded_with_slot_map(
+    backend: &dyn FinalizedBackend,
+    slot_map: &SlotMap,
+    slot_id: u8,
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<DeepScanResult, DeepApiError> {
+    let slot = match slot_map.resolve(slot_id) {
+        Ok(ResolvedSlot::Core(slot)) => slot,
+        Ok(ResolvedSlot::Module(entry)) => {
+            return Err(DeepApiError::ServerError {
+                code: ERR_BAD_REQUEST,
+                message: format!(
+                    "module storage slot '{}' ({}) is not supported by core SCAN_PREFIX",
+                    entry.table_name, slot_id
+                ),
+            });
+        }
+        Err(err) => {
+            return Err(DeepApiError::ServerError {
+                code: ERR_BAD_REQUEST,
+                message: format!("unknown storage slot_id {slot_id}: {err}"),
+            });
+        }
+    };
     let page =
         backend.scan_prefix_at_watermark_bounded(slot, prefix, after_key, limit, max_bytes)?;
     Ok(deep_page_from_mvcc(page))
@@ -1271,13 +1308,14 @@ impl DeepDeltaArchive {
 // Server-Side Filtering & Optional `rs_abieos` ABI Decoding
 // ============================================================================
 
-/// Returns `true` if `table_id` corresponds to a contract-owned storage slot whose canonical key
-/// starts with the 24-byte big-endian `(code, scope, table)` tuple (`keys.rs`).
+/// Returns `true` if `table_id` resolves through `slot_map.resolve` to a core contract-owned
+/// storage slot whose canonical key starts with the 24-byte big-endian `(code, scope, table)`
+/// tuple (`keys.rs`). Retired, unmapped, and module slots always return `false`.
 #[inline]
-const fn is_contract_table_slot(table_id: u8) -> bool {
+pub fn is_contract_table_slot_with_slot_map(slot_map: &SlotMap, table_id: u8) -> bool {
     matches!(
-        StorageSlot::from_u8(table_id),
-        Some(
+        slot_map.resolve(table_id),
+        Ok(ResolvedSlot::Core(
             StorageSlot::TableId
                 | StorageSlot::KeyValue
                 | StorageSlot::Index64
@@ -1290,8 +1328,15 @@ const fn is_contract_table_slot(table_id: u8) -> bool {
                 | StorageSlot::Index256BySecondary
                 | StorageSlot::IndexDoubleBySecondary
                 | StorageSlot::IndexLongDoubleBySecondary
-        )
+        ))
     )
+}
+
+/// Returns `true` if `table_id` corresponds to a contract-owned storage slot in the canonical
+/// Spring [`SlotMap`] (routed strictly through [`SlotMap::resolve`]).
+#[inline]
+fn is_contract_table_slot(table_id: u8) -> bool {
+    is_contract_table_slot_with_slot_map(SlotMap::spring_ref(), table_id)
 }
 
 /// Storage slots that `SCAN_PREFIX` may read ([`DeepApiConfig::scan_slots`]).
@@ -1623,6 +1668,10 @@ pub struct DeepApiConfig {
     /// abi_serializer_max_time_ms`, Spring `abi-serializer-max-time-ms`; default `15`, `None` =
     /// no deadline). A row or action that does not decode in time is sent undecoded.
     pub abi_serializer_max_time_ms: Option<u64>,
+    /// Active startup-validated [`SlotMap`] governing every external raw slot-ID resolution on
+    /// `SCAN_PREFIX`, `SUBSCRIBE_DELTAS`, and mutation stream decoding (defaults to canonical
+    /// Spring core-only [`SlotMap::spring`]).
+    pub slot_map: SlotMap,
 }
 
 impl fmt::Debug for DeepApiConfig {
@@ -1653,6 +1702,7 @@ impl fmt::Debug for DeepApiConfig {
                 "abi_serializer_max_time_ms",
                 &self.abi_serializer_max_time_ms,
             )
+            .field("slot_map", &self.slot_map)
             .finish()
     }
 }
@@ -1675,6 +1725,7 @@ impl DeepApiConfig {
             max_total_buffered_bytes: None,
             allow_unauthenticated_remote: false,
             abi_serializer_max_time_ms: Some(crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
+            slot_map: SlotMap::spring(),
         }
     }
 
@@ -2876,9 +2927,20 @@ fn encode_subscribe_filter(
 }
 
 /// Decoded `SUBSCRIBE_DELTAS` request: the filter plus the optional resume anchor.
+#[cfg(test)]
 type SubscribeRequest = (DeepSubscriptionFilter, Option<(u32, Checksum256)>);
 
+#[cfg(test)]
 fn decode_subscribe_filter(payload: &[u8]) -> Result<SubscribeRequest, DeepApiError> {
+    decode_subscribe_filter_with_slot_map(payload, SlotMap::spring_ref())
+}
+
+/// Decodes a `SUBSCRIBE_DELTAS` wire payload, validating every raw `tables` slot byte strictly
+/// through [`SlotMap::resolve`].
+pub fn decode_subscribe_filter_with_slot_map(
+    payload: &[u8],
+    slot_map: &SlotMap,
+) -> Result<(DeepSubscriptionFilter, Option<(u32, Checksum256)>), DeepApiError> {
     let mut r = WireReader::new(payload);
     let start_block_num = r.read_u32()?;
     let initial_credits = r.read_u32()?;
@@ -2895,6 +2957,11 @@ fn decode_subscribe_filter(payload: &[u8]) -> Result<SubscribeRequest, DeepApiEr
         )));
     }
     let tables = r.read_exact_slice(tables_len)?.to_vec();
+    for &table_id in &tables {
+        slot_map.resolve(table_id).map_err(|e| {
+            DeepApiError::Protocol(format!("invalid SUBSCRIBE_DELTAS table_id {table_id}: {e}"))
+        })?;
+    }
 
     let codes_len = r.read_u32()? as usize;
     if codes_len > MAX_SUBSCRIPTION_FILTER_ITEMS || codes_len > r.remaining() / 8 {
@@ -3053,9 +3120,15 @@ fn write_mutation_record(w: &mut WireWriter, m: &DeepMutationRecord) -> Result<(
     w.write_opt_str(m.decoded_json.as_deref())
 }
 
-fn read_mutation_record(r: &mut WireReader<'_>) -> Result<DeepMutationRecord, DeepApiError> {
+fn read_mutation_record(
+    r: &mut WireReader<'_>,
+    slot_map: &SlotMap,
+) -> Result<DeepMutationRecord, DeepApiError> {
     let is_delete = r.read_bool()?;
     let table_id = r.read_u8()?;
+    slot_map.resolve(table_id).map_err(|e| {
+        DeepApiError::Protocol(format!("invalid mutation table_id {table_id}: {e}"))
+    })?;
     let key = r.read_bytes()?;
     let value = r.read_bytes()?;
     let decoded_json = r.read_opt_string()?;
@@ -3068,7 +3141,18 @@ fn read_mutation_record(r: &mut WireReader<'_>) -> Result<DeepMutationRecord, De
     })
 }
 
+#[cfg(test)]
 fn decode_stream_event(msg_type: u8, payload: &[u8]) -> Result<DeepStreamEvent, DeepApiError> {
+    decode_stream_event_with_slot_map(msg_type, payload, SlotMap::spring_ref())
+}
+
+/// Decodes a Deep API stream event frame (`BLOCK_APPLIED`, `BLOCK_REVERTED`, `LIB_ADVANCED`),
+/// validating every raw mutation `table_id` byte strictly through [`SlotMap::resolve`].
+pub fn decode_stream_event_with_slot_map(
+    msg_type: u8,
+    payload: &[u8],
+    slot_map: &SlotMap,
+) -> Result<DeepStreamEvent, DeepApiError> {
     let mut r = WireReader::new(payload);
     match msg_type {
         MSG_BLOCK_APPLIED => {
@@ -3089,7 +3173,7 @@ fn decode_stream_event(msg_type: u8, payload: &[u8]) -> Result<DeepStreamEvent, 
             }
             let mut mutations = Vec::with_capacity(m_len.min(1_024));
             for _ in 0..m_len {
-                mutations.push(read_mutation_record(&mut r)?);
+                mutations.push(read_mutation_record(&mut r, slot_map)?);
             }
 
             let a_len = r.read_u32()? as usize;
@@ -3152,7 +3236,7 @@ fn decode_stream_event(msg_type: u8, payload: &[u8]) -> Result<DeepStreamEvent, 
                 }
                 restore.reserve(r_len.min(1_024));
                 for _ in 0..r_len {
-                    restore.push(read_mutation_record(&mut r)?);
+                    restore.push(read_mutation_record(&mut r, slot_map)?);
                 }
             }
             r.finish("BLOCK_REVERTED")?;
@@ -3855,14 +3939,28 @@ async fn handle_deep_connection(
                                 continue;
                             }
                         };
-                        // Unknown slot ids are malformed requests (400) whatever the policy;
-                        // known slots outside the policy are refused (403).
-                        let Some(slot) = StorageSlot::from_u8(req.slot_id) else {
-                            control_queue.push_back(OutFrame::error(
-                                ERR_BAD_REQUEST,
-                                &format!("unknown storage slot_id {}", req.slot_id),
-                            ));
-                            continue;
+                        // Unknown, retired, or unsupported module slot ids are malformed requests
+                        // (400) whatever the policy; known core slots outside the policy are
+                        // refused (403).
+                        let slot = match config.slot_map.resolve(req.slot_id) {
+                            Ok(ResolvedSlot::Core(slot)) => slot,
+                            Ok(ResolvedSlot::Module(entry)) => {
+                                control_queue.push_back(OutFrame::error(
+                                    ERR_BAD_REQUEST,
+                                    &format!(
+                                        "module storage slot '{}' ({}) is not supported by core SCAN_PREFIX",
+                                        entry.table_name, req.slot_id
+                                    ),
+                                ));
+                                continue;
+                            }
+                            Err(err) => {
+                                control_queue.push_back(OutFrame::error(
+                                    ERR_BAD_REQUEST,
+                                    &format!("unknown storage slot_id {}: {err}", req.slot_id),
+                                ));
+                                continue;
+                            }
                         };
                         if !config.scan_slots.allows(slot) {
                             stats.scan_denied_total.fetch_add(1, Ordering::Relaxed);
@@ -3906,7 +4004,10 @@ async fn handle_deep_connection(
                     }
 
                     MSG_SUBSCRIBE_DELTAS => {
-                        let (filter, anchor) = match decode_subscribe_filter(&frame.payload) {
+                        let (filter, anchor) = match decode_subscribe_filter_with_slot_map(
+                            &frame.payload,
+                            &config.slot_map,
+                        ) {
                             Ok(req) => req,
                             Err(e) => {
                                 control_queue
@@ -4096,6 +4197,7 @@ pub struct DeepApiClient {
     terminal: Option<ClientTerminal>,
     /// `true` while the server holds a subscription for this connection.
     server_sub_active: bool,
+    slot_map: SlotMap,
 }
 
 impl DeepApiClient {
@@ -4160,6 +4262,7 @@ impl DeepApiClient {
             verify_continuity: true,
             terminal: None,
             server_sub_active: false,
+            slot_map: SlotMap::spring(),
         };
 
         if let Some(token) = auth_token {
@@ -4210,7 +4313,11 @@ impl DeepApiClient {
                         return Err(DeepApiError::ServerError { code, message });
                     }
                     MSG_BLOCK_APPLIED | MSG_BLOCK_REVERTED | MSG_LIB_ADVANCED => {
-                        let ev = decode_stream_event(frame.msg_type, &frame.payload)?;
+                        let ev = decode_stream_event_with_slot_map(
+                            frame.msg_type,
+                            &frame.payload,
+                            &self.slot_map,
+                        )?;
                         if self.terminal.is_some() {
                             // The subscription already ended (or broke); nothing after that
                             // point may be handed to the application.
@@ -4468,7 +4575,11 @@ impl DeepApiClient {
         let frame = self.reader.read_frame().await?;
         match frame.msg_type {
             MSG_BLOCK_APPLIED | MSG_BLOCK_REVERTED | MSG_LIB_ADVANCED => {
-                let ev = decode_stream_event(frame.msg_type, &frame.payload)?;
+                let ev = decode_stream_event_with_slot_map(
+                    frame.msg_type,
+                    &frame.payload,
+                    &self.slot_map,
+                )?;
                 self.track_event(ev)
             }
             MSG_ERROR => {

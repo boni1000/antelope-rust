@@ -12,6 +12,7 @@ pub mod l1_cache;
 pub mod mdbx_backend;
 pub mod ram;
 pub mod reversible;
+pub mod slot_map;
 pub mod snapshot_io;
 pub mod state;
 pub mod store;
@@ -76,9 +77,11 @@ pub use l1_cache::{
     L1_NUM_SHARDS, L1_WARM_CONTRACTS_CAP, L1_WARM_SKETCH_SAMPLE_STRIDE, L1CacheConfig,
     L1CacheStats, L1CacheStatsHandle, MAX_L1_NEGATIVE_PCT, NUM_CACHEABLE_SLOTS,
     ReaderFinalizedHandle, WarmContractEntry, WriterFinalizedHandle, cacheable_slot_index,
-    is_slot_cacheable,
+    is_resolved_slot_cacheable, is_slot_cacheable,
 };
-pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
+pub use mdbx_backend::{
+    MIN_MDBX_MAX_TABLES, MdbxBackend, MdbxGeometry, MdbxOptions, MdbxRoPoolStats,
+};
 pub use ram::{
     BILLABLE_ALIGNMENT, BILLABLE_SIZE_GENERATED_TRANSACTION, BILLABLE_SIZE_INDEX_DOUBLE,
     BILLABLE_SIZE_INDEX_LONG_DOUBLE, BILLABLE_SIZE_INDEX64, BILLABLE_SIZE_INDEX128,
@@ -95,16 +98,26 @@ pub use ram::{
 };
 pub use reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
+    decode_wal_frame_with_slot_map, encode_wal_frame,
+};
+pub use slot_map::{
+    CORE_MDBX_TABLE_OVERHEAD, CORE_SLOT_ID_LIMIT, FIRST_MODULE_SLOT_ID, MAX_MDBX_PAGE_SIZE_BYTES,
+    MAX_MODULE_SLOTS, MAX_MODULE_TABLE_NAME_LEN, MAX_PERSISTED_SLOT_MAP_ENCODED_BYTES,
+    MIN_CORE_MDBX_MAX_TABLES, MIN_MDBX_PAGE_SIZE_BYTES, ModuleSlotEntry, ModuleTableCachePolicy,
+    ModuleTableDeclaration, PERSISTED_SLOT_MAP_FORMAT_VERSION, PERSISTED_SLOT_MAP_MAGIC,
+    ProfileStorageOptions, ProfileStorageSchema, RETIRED_SLOT_IDS, ResolvedSlot, SLOT_MAP_META_KEY,
+    SlotMap, SlotMapError, SlotResolveError, is_retired_slot_id, validate_module_table_name,
 };
 pub use snapshot_io::{
     DEFAULT_SNAPSHOT_SORT_MEMORY_BYTES, SnapshotExportSummary, SnapshotInput, SnapshotLoadOptions,
-    SnapshotLoadSummary,
+    SnapshotLoadSummary, decode_legacy_sort_tagged_key,
 };
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
-    IdentityCheckOutcome, IdentityVerificationOutcome, KvProbeResult, KvScanMatch,
-    META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY, META_SNAPSHOT_LOADING_KEY, OrderedTableDiff,
-    SecondaryIndexRecord, StackRamDeltas, StateUndoSession,
+    IdentityAndSlotMapCheckOutcome, IdentityAndSlotMapOutcome, IdentityCheckOutcome,
+    IdentityVerificationOutcome, KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY,
+    META_CHECKPOINT_V2_KEY, META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord,
+    StackRamDeltas, StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,

@@ -50,7 +50,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antelope_primitives::Checksum256;
-use antelope_state::{BlockWriteSet, StorageSlot, TableMutation, decode_table_key};
+use antelope_state::{
+    BlockWriteSet, ResolvedSlot, SlotMap, StorageSlot, TableMutation, decode_table_key,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1194,6 +1196,10 @@ pub struct WormDbPushConfig {
     pub initial_backoff_ms: u64,
     /// Maximum capped exponential reconnect backoff in milliseconds (default `5_000 ms`).
     pub max_backoff_ms: u64,
+    /// Active startup-validated [`SlotMap`] governing raw `table_id` validation on configuration
+    /// filters and binary EXEC payload decoding (defaults to canonical Spring [`SlotMap::spring`]).
+    #[serde(skip)]
+    pub slot_map: SlotMap,
 }
 
 impl Default for WormDbPushConfig {
@@ -1222,6 +1228,7 @@ impl Default for WormDbPushConfig {
             max_frame_bytes: MAX_WORMWIRE_FRAME_BYTES,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            slot_map: SlotMap::spring(),
         }
     }
 }
@@ -1255,6 +1262,7 @@ impl fmt::Debug for WormDbPushConfig {
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("initial_backoff_ms", &self.initial_backoff_ms)
             .field("max_backoff_ms", &self.max_backoff_ms)
+            .field("slot_map", &self.slot_map)
             .finish()
     }
 }
@@ -1328,17 +1336,25 @@ impl WormDbPushConfig {
                 }
             }
         }
+        for &table_id in &self.tables {
+            self.slot_map.resolve(table_id).map_err(|e| {
+                WormWireError::InvalidConfig(format!("invalid table_id {table_id} in tables: {e}"))
+            })?;
+        }
         Ok(())
     }
 
     /// Evaluates whether a table mutation matches `tables` and `contract_codes` filters.
     #[must_use]
     pub fn matches_mutation(&self, mutation: &WormDbMutationRecord) -> bool {
+        if self.slot_map.resolve(mutation.table_id).is_err() {
+            return false;
+        }
         if !self.tables.is_empty() && !self.tables.contains(&mutation.table_id) {
             return false;
         }
         if !self.contract_codes.is_empty() {
-            if !is_contract_table_slot(mutation.table_id) {
+            if !is_contract_table_slot_with_slot_map(&self.slot_map, mutation.table_id) {
                 return false;
             }
             let Some((code, _, _)) = decode_table_key(&mutation.key) else {
@@ -1417,13 +1433,14 @@ impl WormDbPushConfig {
     }
 }
 
-/// Returns `true` when `table_id` is a contract-scoped table whose canonical key begins
-/// with the 24-byte big-endian `(code, scope, table)` prefix (`antelope_state::keys`).
+/// Returns `true` when `table_id` resolves through `slot_map.resolve` to a core contract-scoped
+/// table whose canonical key begins with the 24-byte big-endian `(code, scope, table)` prefix
+/// (`antelope_state::keys`). Retired, unmapped, and module slots always return `false`.
 #[must_use]
-pub const fn is_contract_table_slot(table_id: u8) -> bool {
+pub fn is_contract_table_slot_with_slot_map(slot_map: &SlotMap, table_id: u8) -> bool {
     matches!(
-        StorageSlot::from_u8(table_id),
-        Some(
+        slot_map.resolve(table_id),
+        Ok(ResolvedSlot::Core(
             StorageSlot::TableId
                 | StorageSlot::KeyValue
                 | StorageSlot::Index64
@@ -1436,8 +1453,15 @@ pub const fn is_contract_table_slot(table_id: u8) -> bool {
                 | StorageSlot::Index256BySecondary
                 | StorageSlot::IndexDoubleBySecondary
                 | StorageSlot::IndexLongDoubleBySecondary
-        )
+        ))
     )
+}
+
+/// Returns `true` when `table_id` is a contract-scoped table in the canonical Spring [`SlotMap`]
+/// (routed strictly through [`SlotMap::resolve`]).
+#[must_use]
+pub fn is_contract_table_slot(table_id: u8) -> bool {
+    is_contract_table_slot_with_slot_map(SlotMap::spring_ref(), table_id)
 }
 
 // ============================================================================
@@ -1767,8 +1791,18 @@ pub fn encode_exec_block_applied(
     Ok(out)
 }
 
-/// Decodes `EXEC` `arg[3]` (`payload_bytes`) for `BlockApplied`.
+/// Decodes `EXEC` `arg[3]` (`payload_bytes`) for `BlockApplied`, validating every raw mutation
+/// `table_id` byte strictly through [`SlotMap::resolve`] (canonical Spring [`SlotMap`]).
 pub fn decode_exec_block_applied(bytes: &[u8]) -> Result<WormDbExecBlockApplied, WormWireError> {
+    decode_exec_block_applied_with_slot_map(bytes, SlotMap::spring_ref())
+}
+
+/// Decodes `EXEC` `arg[3]` (`payload_bytes`) for `BlockApplied`, validating every raw mutation
+/// `table_id` byte strictly through `slot_map.resolve`.
+pub fn decode_exec_block_applied_with_slot_map(
+    bytes: &[u8],
+    slot_map: &SlotMap,
+) -> Result<WormDbExecBlockApplied, WormWireError> {
     let mut cursor = BinaryCursor::new(bytes);
     let ver = cursor.read_u8()?;
     if ver != EXEC_PAYLOAD_VERSION_V1 {
@@ -1792,6 +1826,11 @@ pub fn decode_exec_block_applied(bytes: &[u8]) -> Result<WormDbExecBlockApplied,
     for _ in 0..mut_count {
         let is_delete = cursor.read_u8()? != 0;
         let table_id = cursor.read_u8()?;
+        slot_map.resolve(table_id).map_err(|e| {
+            WormWireError::Codec(format!(
+                "invalid EXEC BlockApplied mutation table_id {table_id}: {e}"
+            ))
+        })?;
         let key = cursor.read_len_bytes()?;
         let value = cursor.read_len_bytes()?;
         mutations.push(WormDbMutationRecord {

@@ -13,6 +13,7 @@ use crate::keys::{
     encode_idx64_secondary_key_with_prefix, encode_idx128_secondary_key_with_prefix,
     encode_idx256_secondary_key_with_prefix, encode_primary_row_key_with_prefix, encode_table_key,
 };
+use crate::slot_map::SlotMap;
 use crate::store::StateError;
 use crate::tables::StorageSlot;
 
@@ -26,11 +27,30 @@ const GROUPS: [StorageSlot; 6] = [
     StorageSlot::IndexLongDouble,
 ];
 
+/// Decodes a tagged Leap v6 `contract_tables` sort key (`[slot_tag: u8][key_bytes...]`),
+/// routing the raw slot tag strictly through [`SlotMap::resolve`] (via [`SlotMap::resolve_core`])
+/// and refusing empty keys, retired IDs `34`/`35`, unmapped core/module IDs, and non-core slots.
+#[inline]
+pub fn decode_legacy_sort_tagged_key<'a>(
+    slot_map: &SlotMap,
+    tagged: &'a [u8],
+) -> Result<(StorageSlot, &'a [u8]), StateError> {
+    let (&tag, key) = tagged
+        .split_first()
+        .ok_or_else(|| StateError::Snapshot(format!("{SECTION}: missing sort key slot")))?;
+    let slot = slot_map.resolve_core(tag).map_err(|e| {
+        StateError::Snapshot(format!("{SECTION}: invalid sort key slot {tag}: {e}"))
+    })?;
+    Ok((slot, key))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load(
     sec: &mut BoundedSectionReader<'_, '_>,
     declared: u64,
     sort_mem: usize,
     temp_base: Option<&Path>,
+    slot_map: &SlotMap,
     bulk: &mut dyn BulkLoadWriter,
     progress: &mut ProgressTracker,
     total_rows_loaded: &mut u64,
@@ -88,12 +108,7 @@ pub(super) fn load(
     // Fail before the caller can finish the bulk load or publish its checkpoint.
     let mut merged = 0u64;
     let (_, duplicates) = sorter.drain_into_counted(|tagged, value| {
-        let (&tag, key) = tagged
-            .split_first()
-            .ok_or_else(|| StateError::Snapshot(format!("{SECTION}: missing sort key slot")))?;
-        let slot = StorageSlot::from_u8(tag).ok_or_else(|| {
-            StateError::Snapshot(format!("{SECTION}: invalid sort key slot {tag}"))
-        })?;
+        let (slot, key) = decode_legacy_sort_tagged_key(slot_map, tagged)?;
         bulk.append_sorted(slot, key, value)?;
         merged += 1;
         if merged & PROGRESS_ROW_MASK == 0 {
