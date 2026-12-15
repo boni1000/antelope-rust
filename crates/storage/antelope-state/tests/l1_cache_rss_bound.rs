@@ -171,13 +171,6 @@ impl FinalizedBackend for SyntheticBackend {
         Ok(None)
     }
 
-    fn write_persisted_slot_map(
-        &self,
-        _slot_map: &antelope_state::SlotMap,
-    ) -> Result<(), StateError> {
-        Ok(())
-    }
-
     fn write_persisted_identity_and_slot_map(
         &self,
         _identity: &antelope_state::PersistedIdentity,

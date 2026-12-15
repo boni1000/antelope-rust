@@ -145,6 +145,12 @@ fn deep_api_exhaustive_raw_slot_bytes_0_to_255_and_corrupt_payloads() {
                 ),
                 "test_v0 scan raw slot {raw} must fail with ERR_BAD_REQUEST, got {tv0_scan:?}"
             );
+            if let Err(DeepApiError::ServerError { message, .. }) = &tv0_scan {
+                assert!(
+                    !message.contains("test_v0_state") && !message.contains("test_v0_hot_lookup"),
+                    "SCAN_PREFIX error must not leak internal module table names: {message}"
+                );
+            }
         }
 
         // 2. `is_contract_table_slot_with_slot_map`: strictly the 12 core contract slots.
@@ -160,7 +166,7 @@ fn deep_api_exhaustive_raw_slot_bytes_0_to_255_and_corrupt_payloads() {
             "test_v0 is_contract_table_slot({raw})"
         );
 
-        // 3. `decode_subscribe_filter_with_slot_map`:
+        // 3. `decode_subscribe_filter_with_slot_map` (core-only, matching SCAN_PREFIX):
         let sub_payload = build_raw_subscribe_payload(raw);
         let spring_sub = decode_subscribe_filter_with_slot_map(&sub_payload, &spring_map);
         let tv0_sub = decode_subscribe_filter_with_slot_map(&sub_payload, &tv0_map);
@@ -172,17 +178,10 @@ fn deep_api_exhaustive_raw_slot_bytes_0_to_255_and_corrupt_payloads() {
                 spring_sub.is_err(),
                 "Spring subscribe must refuse retired/unmapped slot {raw}"
             );
-            if raw == 64 || raw == 65 {
-                assert!(
-                    tv0_sub.is_ok(),
-                    "test_v0 subscribe must accept registered module slot {raw}"
-                );
-            } else {
-                assert!(
-                    tv0_sub.is_err(),
-                    "test_v0 subscribe must refuse retired/unmapped slot {raw}"
-                );
-            }
+            assert!(
+                tv0_sub.is_err(),
+                "test_v0 subscribe must refuse non-core/retired/unmapped slot {raw}"
+            );
         }
 
         // 4. `decode_stream_event_with_slot_map` (`BLOCK_APPLIED` + `BLOCK_REVERTED` restore):
@@ -342,6 +341,12 @@ async fn deep_api_live_server_refuses_all_retired_and_unknown_slot_ids_0_to_255(
                 ),
                 "live SCAN_PREFIX slot {raw} must fail with ERR_BAD_REQUEST, got {res:?}"
             );
+            if let Err(DeepApiError::ServerError { message, .. }) = &res {
+                assert!(
+                    !message.contains("test_v0_state") && !message.contains("test_v0_hot_lookup"),
+                    "live SCAN_PREFIX error must not leak internal module table names: {message}"
+                );
+            }
         }
     }
 

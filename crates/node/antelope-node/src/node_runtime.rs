@@ -6248,14 +6248,13 @@ fn verify_or_stamp_opened_state<B: FinalizedBackend>(
     state_label: &str,
 ) -> Result<()> {
     if reset_from_snapshot && (has_import_marker || state.has_incomplete_snapshot_load()?) {
-        crate::store_identity::verify_state_identity_and_slot_map_read_only(
-            state,
-            expected_identity,
-            expected_slot_map,
-            true,
-            state_label,
-        )?;
-        state.set_slot_map(expected_slot_map.clone());
+        state
+            .verify_read_only_and_activate_slot_map(expected_identity, expected_slot_map, true)
+            .with_context(|| {
+                format!(
+                    "state database identity/slot-map verification failed during snapshot recovery ({state_label})"
+                )
+            })?;
         Ok(())
     } else {
         state
