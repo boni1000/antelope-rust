@@ -8,6 +8,10 @@
 //!   2. `host_call_db_find_i64`  — `IntrinsicId::DbFindI64` (64-row table)
 //!   3. `host_call_db_get_i64`   — `IntrinsicId::DbGetI64` (32-byte row read into linear memory)
 //!   4. `host_call_sha256_64b`   — `IntrinsicId::Sha256` (64-byte linear-memory digest)
+//!   5. `host_call_is_feature_activated_known` — `IntrinsicId::IsFeatureActivated` via
+//!      `ApplyHostBackend` for an active registered Spring digest
+//!   6. `host_call_is_feature_activated_unknown` — `IntrinsicId::IsFeatureActivated` via
+//!      `ApplyHostBackend` for an unknown digest (single registry lookup, zero scan/hashing)
 //! - Extension intrinsic dispatch (`dispatch.rs:79` -> `lookup_crypto_extension`):
 //!   - `extension_intrinsic_dispatch` — `HostRuntime::dispatch("ed25519_verify", ...)` with
 //!     `sig_len = 63` (returns `-1` inside `try_dispatch_modern_crypto` before curve math,
@@ -33,6 +37,7 @@
 //!     --warmup 5 --trials 30 --compare baseline.json
 //! ```
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
@@ -41,9 +46,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use antelope_chain::{
-    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
-    ProduceBlockRequest, ProtocolFeature, SHIP_TABLE_ORDER, SavannaChainController,
-    build_ship_block_deltas_ordered, eos_percent, put_chain_permission, well_known_name as n,
+    ACCOUNT_FLAG_PRIVILEGED, ApplyActionParams, ApplyHostBackend, Authority, ChainPermissionRow,
+    EOSIO_ACCOUNT, ExecutionTier, FeatureSet, ProduceBlockRequest, ProtocolFeature, RuleFlags,
+    SHIP_TABLE_ORDER, SavannaChainController, build_ship_block_deltas_ordered, eos_percent,
+    put_chain_permission, well_known_name as n,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
@@ -111,6 +117,18 @@ const BENCH_CATALOG: &[BenchMeta] = &[
         name: "host_call_sha256_64b",
         description: "Built-in IntrinsicId::Sha256 host dispatch over 64B linear-memory slice",
         ops_per_trial: 800_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "host_call_is_feature_activated_known",
+        description: "ApplyHostBackend::is_feature_activated for an active registered digest (RuleFlags lookup)",
+        ops_per_trial: 2_000_000,
+        max_regression_pct: GATE_STRICT_PCT,
+    },
+    BenchMeta {
+        name: "host_call_is_feature_activated_unknown",
+        description: "ApplyHostBackend::is_feature_activated for an unknown digest (single lookup, zero scan/hash)",
+        ops_per_trial: 2_000_000,
         max_regression_pct: GATE_STRICT_PCT,
     },
     BenchMeta {
@@ -463,6 +481,12 @@ fn build_workload(name: &str) -> Result<Box<dyn BenchWorkload>> {
         "host_call_db_find_i64" => Box::new(HostDbFindWorkload::new(meta)),
         "host_call_db_get_i64" => Box::new(HostDbGetWorkload::new(meta)),
         "host_call_sha256_64b" => Box::new(HostSha256Workload::new(meta)),
+        "host_call_is_feature_activated_known" => {
+            Box::new(HostIsFeatureActivatedWorkload::new(meta, true))
+        }
+        "host_call_is_feature_activated_unknown" => {
+            Box::new(HostIsFeatureActivatedWorkload::new(meta, false))
+        }
         "extension_intrinsic_dispatch" => Box::new(ExtensionDispatchWorkload::new(meta)),
         "extension_intrinsic_call" => Box::new(ExtensionCallWorkload::new(meta)),
         "per_tx_apply" => Box::new(PerTxApplyWorkload::new(meta)),
@@ -725,6 +749,201 @@ impl BenchWorkload for HostSha256Workload {
                 .unwrap();
             acc = acc.wrapping_add(u64::from(self.mem[512]));
         }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+struct HostIsFeatureActivatedWorkload {
+    meta: BenchMeta,
+    state: ChainState<MemBackend>,
+    features: FeatureSet,
+    rule_flags: RuleFlags,
+    act: Action,
+    trx: Transaction,
+    mem: Vec<u8>,
+    expected: u64,
+}
+
+impl HostIsFeatureActivatedWorkload {
+    fn new(meta: BenchMeta, known: bool) -> Self {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        state
+            .put_protocol_state(&ProtocolStateRow {
+                activated_protocol_features: ProtocolFeature::ALL
+                    .into_iter()
+                    .map(|f| ActivatedProtocolFeature {
+                        feature_digest: *f.default_digest().as_bytes(),
+                        activation_block_num: 1,
+                    })
+                    .collect(),
+                preactivated_protocol_features: Vec::new(),
+                whitelisted_intrinsics: whitelisted_intrinsics_for_mask(FEAT_ALL)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                num_supported_key_types: 3,
+            })
+            .expect("seed protocol_state_object");
+        state.flush_uncommitted_to_finalized().unwrap();
+
+        let features = FeatureSet::all_savanna_active(1);
+        let rule_flags = features.rule_flags();
+        let digest = if known {
+            ProtocolFeature::ActionReturnValue.default_digest()
+        } else {
+            Checksum256::from_bytes([0xA5; 32])
+        };
+        let mut mem = vec![0u8; 65_536];
+        mem[64..96].copy_from_slice(digest.as_bytes());
+
+        let act = Action {
+            account: n("benchhost"),
+            name: n("noop"),
+            authorization: Vec::new(),
+            data: Vec::new(),
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_800_000_000,
+                ref_block_num: 0,
+                ref_block_prefix: 0,
+                max_net_usage_words: Default::default(),
+                max_cpu_usage_ms: 0,
+                delay_sec: Default::default(),
+            },
+            context_free_actions: Vec::new(),
+            actions: Vec::new(),
+            transaction_extensions: Vec::new(),
+        };
+
+        let mut workload = Self {
+            meta,
+            state,
+            features,
+            rule_flags,
+            act,
+            trx,
+            mem,
+            expected: u64::from(known),
+        };
+        let check = workload.run_one_call();
+        assert_eq!(check, workload.expected);
+        workload
+    }
+
+    fn run_one_call(&mut self) -> u64 {
+        let backend = ApplyHostBackend::new(
+            &mut self.state,
+            ApplyActionParams {
+                features: &self.features,
+                timing: TimingSpec {
+                    block_interval_ms: 500,
+                    epoch_ms: 946_684_800_000,
+                    blocks_per_round: 12,
+                },
+                active_producers: &[],
+                last_proposed_producers: &[],
+                next_proposer_version: 1,
+                receiver: n("benchhost"),
+                act: &self.act,
+                sender: Name::EMPTY,
+                context_free: false,
+                privileged: false,
+                read_only: true,
+                block_num: 1,
+                pending_block_time_us: 1_000_000,
+                publication_time_us: 1_000_000,
+                trx: &self.trx,
+                context_free_data: &[],
+                max_action_return_value_size: 256,
+                max_inline_action_size: 524_288,
+                max_authority_depth: 6,
+                max_transaction_delay_sec: 3_888_000,
+                contracts_console: false,
+                is_speculative_block: false,
+                already_notified: BTreeSet::new(),
+            },
+        )
+        .with_rule_flags(self.rule_flags);
+        let mut rt = HostRuntime::new(backend);
+        rt.dispatch_id(IntrinsicId::IsFeatureActivated, &[64], Some(&mut self.mem))
+            .unwrap()
+            .unwrap()
+    }
+}
+
+impl BenchWorkload for HostIsFeatureActivatedWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let expected = self.expected;
+        let backend = ApplyHostBackend::new(
+            &mut self.state,
+            ApplyActionParams {
+                features: &self.features,
+                timing: TimingSpec {
+                    block_interval_ms: 500,
+                    epoch_ms: 946_684_800_000,
+                    blocks_per_round: 12,
+                },
+                active_producers: &[],
+                last_proposed_producers: &[],
+                next_proposer_version: 1,
+                receiver: n("benchhost"),
+                act: &self.act,
+                sender: Name::EMPTY,
+                context_free: false,
+                privileged: false,
+                read_only: true,
+                block_num: 1,
+                pending_block_time_us: 1_000_000,
+                publication_time_us: 1_000_000,
+                trx: &self.trx,
+                context_free_data: &[],
+                max_action_return_value_size: 256,
+                max_inline_action_size: 524_288,
+                max_authority_depth: 6,
+                max_transaction_delay_sec: 3_888_000,
+                contracts_console: false,
+                is_speculative_block: false,
+                already_notified: BTreeSet::new(),
+            },
+        )
+        .with_rule_flags(self.rule_flags);
+        let mut rt = HostRuntime::new(backend);
+
+        let mut wake = 0u64;
+        for _ in 0..32_000u64 {
+            wake = wake.wrapping_add(
+                rt.dispatch_id(
+                    black_box(IntrinsicId::IsFeatureActivated),
+                    &[64],
+                    Some(&mut self.mem),
+                )
+                .unwrap()
+                .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..ops {
+            let v = rt
+                .dispatch_id(
+                    black_box(IntrinsicId::IsFeatureActivated),
+                    &[64],
+                    Some(&mut self.mem),
+                )
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(v);
+        }
+        assert_eq!(acc, expected * ops);
         black_box(acc);
         t0.elapsed().as_nanos() as u64
     }
@@ -2148,7 +2367,7 @@ fn run_interleaved_ab(
         std::env::consts::ARCH
     );
     println!(
-        "{:<30} {:>11} {:>11} {:>9} {:>10} {:>8} {:>8} {:>8} {:>10}",
+        "{:<40} {:>11} {:>11} {:>9} {:>10} {:>8} {:>8} {:>8} {:>10}",
         "benchmark",
         "base(ns)",
         "pr(ns)",
@@ -2159,7 +2378,7 @@ fn run_interleaved_ab(
         "gate(%)",
         "status"
     );
-    println!("{}", "-".repeat(113));
+    println!("{}", "-".repeat(123));
 
     let mut all_pass = true;
     for r in &rows {
@@ -2174,7 +2393,7 @@ fn run_interleaved_ab(
             "PASS"
         };
         println!(
-            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+10.2} {:>8.2} {:>8.2} {:>8.2} {:>10}",
+            "{:<40} {:>11.2} {:>11.2} {:>+9.2} {:>+10.2} {:>8.2} {:>8.2} {:>8.2} {:>10}",
             r.pr.name,
             r.base.median_ns_per_op,
             r.pr.median_ns_per_op,
@@ -2214,7 +2433,7 @@ fn print_results_table(report: &BenchReport) {
         report.build_profile, report.os, report.arch, report.warmup, report.trials
     );
     println!(
-        "{:<30} {:>10} {:>11} {:>11} {:>11} {:>11} {:>7} {:>7} {:>8}",
+        "{:<40} {:>10} {:>11} {:>11} {:>11} {:>11} {:>7} {:>7} {:>8}",
         "benchmark",
         "ops/trial",
         "median(ns)",
@@ -2225,10 +2444,10 @@ fn print_results_table(report: &BenchReport) {
         "cv(%)",
         "gate(%)"
     );
-    println!("{}", "-".repeat(114));
+    println!("{}", "-".repeat(124));
     for b in &report.benchmarks {
         println!(
-            "{:<30} {:>10} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>7.2} {:>7.2} {:>8.2}",
+            "{:<40} {:>10} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>7.2} {:>7.2} {:>8.2}",
             b.name,
             b.ops_per_trial,
             b.median_ns_per_op,
@@ -2250,10 +2469,10 @@ fn compare_against_baseline(current: &BenchReport, baseline_path: &Path) -> Resu
 
     println!("\nQuick Comparison vs. Baseline JSON (gate: delta_pct <= +max_regression_pct)");
     println!(
-        "{:<30} {:>11} {:>11} {:>10} {:>9} {:>10}",
+        "{:<40} {:>11} {:>11} {:>10} {:>9} {:>10}",
         "benchmark", "base(ns)", "curr(ns)", "delta(%)", "gate(%)", "status"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(96));
 
     let mut all_pass = true;
     for curr in &current.benchmarks {
@@ -2278,7 +2497,7 @@ fn compare_against_baseline(current: &BenchReport, baseline_path: &Path) -> Resu
             "PASS"
         };
         println!(
-            "{:<30} {:>11.2} {:>11.2} {:>+10.2} {:>9.2} {:>10}",
+            "{:<40} {:>11.2} {:>11.2} {:>+10.2} {:>9.2} {:>10}",
             curr.name, base.median_ns_per_op, curr.median_ns_per_op, delta_pct, limit, status
         );
     }

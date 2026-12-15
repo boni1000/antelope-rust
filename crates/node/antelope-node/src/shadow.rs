@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
-    AccountQueryInfo, ChainController, ExecutionTier, ProtocolFeatureRegistry,
+    AccountQueryInfo, ChainController, ExecutionTier, ProtocolFeatureRegistry, RuleFlags,
     SavannaChainController, TableIndexKind, TableRowsRequest, get_abi_bytes, symbol_code_to_u64,
 };
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode, Name, TimingSpec};
@@ -2902,6 +2902,49 @@ async fn apply_and_maybe_check<B: FinalizedBackend + Send>(
                 detailed.outcome.block_num
             ))
         })?;
+    // Independent per-block shadow check: recompute `RuleFlags` directly from the committed
+    // state's activated protocol-feature digests (`protocol_state_object` when populated, else
+    // `ctrl.features().activated_digest_set()` for implicit v8 snapshots) and compare with the
+    // exact `RuleFlags` the block ran with.
+    let state_digests: Vec<Checksum256> = ctrl
+        .state()
+        .get_protocol_state()
+        .map_err(|e| {
+            P2pShadowErr::Fatal(anyhow!(
+                "failed reading protocol_state_object for RuleFlags shadow check at block #{}: {e}",
+                detailed.outcome.block_num
+            ))
+        })?
+        .map(|ps| {
+            ps.activated_protocol_features
+                .into_iter()
+                .map(|f| Checksum256::from_bytes(f.feature_digest))
+                .collect()
+        })
+        .unwrap_or_default();
+    let recomputed = if !state_digests.is_empty() {
+        RuleFlags::compute_from_digests(ctrl.features().registry(), &state_digests, &[])
+    } else {
+        RuleFlags::compute_from_digests(
+            ctrl.features().registry(),
+            ctrl.features().activated_digest_set(),
+            &[],
+        )
+    }
+    .map_err(|e| {
+        P2pShadowErr::Fatal(anyhow!(
+            "failed recomputing RuleFlags from state digests during live shadow at block #{}: {e}",
+            detailed.outcome.block_num
+        ))
+    })?;
+    if detailed.rule_flags != recomputed {
+        return Err(P2pShadowErr::Fatal(anyhow!(
+            "per-block RuleFlags diverged from state-digest recomputation during live shadow at block #{}: ran={:?} != recomputed={:?}",
+            detailed.outcome.block_num,
+            detailed.rule_flags,
+            recomputed
+        )));
+    }
 
     // Publish updated head/LIB to the P2P transport immediately so any incoming
     // heartbeat `handshake_message` carries our latest head even during HTTP checks.

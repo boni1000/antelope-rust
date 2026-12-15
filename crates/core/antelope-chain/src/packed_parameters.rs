@@ -5,7 +5,7 @@ use antelope_host::HostError;
 use antelope_primitives::{CodecError, FcDecode, FcReader, FcWriter};
 use antelope_state::types::ChainConfig;
 
-use super::FeatureSet;
+use super::RuleFlags;
 
 /// Number of Spring `chain_config` parameter ids (`0..=17`).
 const SPRING_PARAMS_COUNT: u32 = 18;
@@ -38,15 +38,15 @@ impl Field<'_> {
 }
 
 struct Selection<'a> {
-    features: &'a FeatureSet,
+    rule_flags: RuleFlags,
     cfg: &'a mut ChainConfig,
     seen: [bool; SPRING_PARAMS_COUNT as usize],
 }
 
 impl<'a> Selection<'a> {
-    fn new(features: &'a FeatureSet, cfg: &'a mut ChainConfig) -> Self {
+    fn new(rule_flags: RuleFlags, cfg: &'a mut ChainConfig) -> Self {
         Self {
-            features,
+            rule_flags,
             cfg,
             seen: [false; SPRING_PARAMS_COUNT as usize],
         }
@@ -84,7 +84,7 @@ impl<'a> Selection<'a> {
             14 => U32(&mut cfg.max_inline_action_size),
             15 => U16(&mut cfg.max_inline_action_depth),
             16 => U16(&mut cfg.max_authority_depth),
-            17 if !self.features.action_return_value_enabled() => {
+            17 if !self.rule_flags.action_return_value_enabled() => {
                 return Err(HostError::Execution {
                     reason: "config id 17 requires ACTION_RETURN_VALUE protocol feature".into(),
                 });
@@ -96,14 +96,14 @@ impl<'a> Selection<'a> {
 }
 
 pub(super) fn get(
-    features: &FeatureSet,
+    rule_flags: RuleFlags,
     cfg: &mut ChainConfig,
     ids: &[u8],
 ) -> Result<Vec<u8>, HostError> {
     let err = |e: CodecError| HostError::Execution {
         reason: format!("unpack parameter ids: {e}"),
     };
-    let mut selection = Selection::new(features, cfg);
+    let mut selection = Selection::new(rule_flags, cfg);
     let mut reader = FcReader::new(ids);
     let count = reader.read_varuint32().map_err(err)?;
     let mut writer = FcWriter::new();
@@ -118,14 +118,14 @@ pub(super) fn get(
 }
 
 pub(super) fn apply(
-    features: &FeatureSet,
+    rule_flags: RuleFlags,
     cfg: &mut ChainConfig,
     packed: &[u8],
 ) -> Result<(), HostError> {
     let err = |e: CodecError| HostError::Execution {
         reason: format!("unpack chain_config parameter: {e}"),
     };
-    let mut selection = Selection::new(features, cfg);
+    let mut selection = Selection::new(rule_flags, cfg);
     let mut reader = FcReader::new(packed);
     let count = reader.read_varuint32().map_err(err)?;
     for _ in 0..count {

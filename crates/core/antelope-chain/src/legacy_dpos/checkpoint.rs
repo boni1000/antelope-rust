@@ -371,7 +371,7 @@ mod tests {
                 features.is_known_digest(&digest),
                 "unrecognized feature {digest}"
             );
-            features.activate_digest(digest);
+            features.activate_digest(digest).unwrap();
         }
         let mut forged = block.clone();
         forged.signed_header.header.action_mroot = Checksum256::ZERO;

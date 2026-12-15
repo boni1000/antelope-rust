@@ -1009,7 +1009,7 @@ fn replace_deferred_before_and_after_activation_block() {
 #[test]
 fn no_duplicate_deferred_id_before_and_after_activation_block() {
     let mut h = Harness::new(ProtocolFeature::NoDuplicateDeferredId);
-    assert!(h.producer.features().replace_deferred_enabled());
+    assert!(h.producer.rule_flags().replace_deferred_enabled());
 
     // N - 1: the scheduled header carries TaPoS/expiration and no generation context.
     let before = h.tx(vec![probe_action("senddef", vec![1])], 0);

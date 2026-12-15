@@ -208,7 +208,7 @@ impl LegacyReplayState {
                 return Err(invalid(height, "inconsistent legacy feature activation"));
             }
             features.validate_header_activations(time, &Default::default(), &[digest])?;
-            features.activate_digest_at(digest, entry.activation_block_num);
+            features.activate_digest_at(digest, entry.activation_block_num)?;
             previous = entry.activation_block_num;
         }
         state.set_committed_lib_block_num(height);
@@ -448,7 +448,7 @@ impl LegacyReplayState {
         let mut features = Arc::clone(&self.features);
         if !Arc::ptr_eq(&legacy.activated, &self.legacy.activated) {
             for &digest in legacy.activated.difference(&self.legacy.activated) {
-                Arc::make_mut(&mut features).activate_digest_at(digest, height);
+                Arc::make_mut(&mut features).activate_digest_at(digest, height)?;
             }
         }
         session.record_block_summary(height, legacy.block_id().0)?;

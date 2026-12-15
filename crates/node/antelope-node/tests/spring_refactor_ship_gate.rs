@@ -145,7 +145,7 @@ fn ship_gate_telos_testnet_savanna_v8() {
                 block: &block,
                 block_time_us,
                 prev_block_id: &header.previous,
-                no_dup_deferred_id_active: ctrl.features().no_duplicate_deferred_id_enabled(),
+                no_dup_deferred_id_active: out.rule_flags.no_duplicate_deferred_id_enabled(),
                 onblock: out.onblock_trace.as_ref(),
                 onblock_extras: out.onblock_trace_extras.as_ref(),
                 traces: &out.transaction_traces,

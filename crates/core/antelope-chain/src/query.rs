@@ -1786,7 +1786,9 @@ pub fn get_required_keys_for_system<B: FinalizedBackend>(
         max_transaction_delay_sec: max_delay_sec,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: true,
-        fix_linkauth_restriction_activated: features.fix_linkauth_restriction_enabled(),
+        fix_linkauth_restriction_activated: features
+            .rule_flags()
+            .fix_linkauth_restriction_enabled(),
         block_num: head_block_num,
     };
 

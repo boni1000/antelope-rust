@@ -1259,12 +1259,14 @@ fn competing_forks_same_block_height_distinct_rule_flags_savanna_and_legacy() {
             ProtocolFeature::PreactivateFeature.default_digest(),
             fork_a_digest,
         ],
-    );
+    )
+    .expect("compute legacy_fork_a rule flags");
     let legacy_fork_b = RuleFlags::compute_from_digests(
         &registry,
         legacy_parent.features().activated_digest_set(),
         &[fork_b_digest],
-    );
+    )
+    .expect("compute legacy_fork_b rule flags");
     assert!(legacy_fork_a.preactivate_feature_enabled());
     assert!(legacy_fork_a.is_token_active(token_a));
     assert!(!legacy_fork_a.is_token_active(token_b));
@@ -1380,7 +1382,8 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
                 ctrl.feature_registry(),
                 &parent_digests,
                 &header_activations,
-            );
+            )
+            .expect("compute cold Savanna rule flags");
             assert_eq!(
                 out.rule_flags, expected_cold,
                 "Savanna block #{bn} RuleFlags must match cold digest recomputation"
@@ -1405,7 +1408,8 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
                 &parent_registry,
                 &parent_digests,
                 &header_activations,
-            );
+            )
+            .expect("compute cold Legacy rule flags");
             assert_eq!(
                 traces.rule_flags, expected_cold,
                 "Legacy block #{bn} RuleFlags must match cold digest recomputation"
@@ -1479,7 +1483,8 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
             ctrl.feature_registry(),
             &parent_digests,
             &header_activations,
-        );
+        )
+        .expect("compute cold post-handoff rule flags");
         assert_eq!(out.rule_flags, expected_cold);
         prev_flags = out.rule_flags;
     }

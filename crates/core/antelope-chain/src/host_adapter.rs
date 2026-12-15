@@ -1357,7 +1357,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             return Ok(());
         }
         let enforce_pre_ram_restrictions =
-            !self.frame.privileged && !self.tx.features.ram_restrictions_enabled();
+            !self.frame.privileged && !self.tx.rule_flags.ram_restrictions_enabled();
         // Coalesce `add_pending_ram_usage` when both deltas apply to the exact same account
         // (same-sign table create or table erase), while preserving both individual events in
         // `self.frame.ram_deltas`.
@@ -1531,12 +1531,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn is_feature_activated(&self, feature_digest: &Checksum256) -> bool {
-        if self.tx.features.is_digest_activated(feature_digest) {
-            return true;
-        }
-        self.state
-            .is_protocol_feature_activated(feature_digest.as_bytes())
-            .unwrap_or(false)
+        self.tx
+            .rule_flags
+            .is_digest_active(feature_digest, self.tx.features.registry())
     }
 
     fn get_code_hash(&self, account: Name) -> Result<CodeHashInfo, HostError> {
@@ -1609,7 +1606,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn is_modern_crypto_v2_active(&self, name: &str) -> bool {
-        self.tx.features.is_modern_crypto_v2_activated()
+        self.tx.rule_flags.is_modern_crypto_v2_activated()
             || self
                 .tx
                 .custom_intrinsics
@@ -1752,7 +1749,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
             allow_unused_keys: false,
-            fix_linkauth_restriction_activated: self.tx.features.fix_linkauth_restriction_enabled(),
+            fix_linkauth_restriction_activated: self
+                .tx
+                .rule_flags
+                .fix_linkauth_restriction_enabled(),
             block_num: self.tx.block_num,
         };
         check_actions_authorization_for_host_for_system(
@@ -1818,7 +1818,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.tx.max_transaction_delay_sec,
             provided_delay_us: delay_i64,
             allow_unused_keys: false,
-            fix_linkauth_restriction_activated: self.tx.features.fix_linkauth_restriction_enabled(),
+            fix_linkauth_restriction_activated: self
+                .tx
+                .rule_flags
+                .fix_linkauth_restriction_enabled(),
             block_num: self.tx.block_num,
         };
         check_permission_authorization(
@@ -1979,7 +1982,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     allow_unused_keys: false,
                     fix_linkauth_restriction_activated: self
                         .tx
-                        .features
+                        .rule_flags
                         .fix_linkauth_restriction_enabled(),
                     block_num: self.tx.block_num,
                 };
@@ -2052,7 +2055,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: format!("send_deferred failed to unpack transaction: {e}"),
             }
         })?;
-        if self.tx.features.disable_deferred_trxs_stage1_enabled() {
+        if self.tx.rule_flags.disable_deferred_trxs_stage1_enabled() {
             return Ok(());
         }
         self.require_writable("send_deferred")?;
@@ -2061,7 +2064,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn cancel_deferred(&mut self, sender_id: u128) -> Result<bool, HostError> {
         let _ = self.action_ctx("cancel_deferred")?;
-        if self.tx.features.disable_deferred_trxs_stage1_enabled() {
+        if self.tx.rule_flags.disable_deferred_trxs_stage1_enabled() {
             return Ok(false);
         }
         self.require_writable("cancel_deferred")?;
@@ -2303,7 +2306,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "global_property_object missing".into(),
             })?;
         packed_parameters::get(
-            self.tx.features,
+            self.tx.rule_flags,
             &mut gp.configuration,
             packed_parameter_ids,
         )
@@ -3648,7 +3651,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        packed_parameters::apply(self.tx.features, &mut gp.configuration, packed_parameters)?;
+        packed_parameters::apply(self.tx.rule_flags, &mut gp.configuration, packed_parameters)?;
         validate_packed_chain_config(&gp.configuration, self.tx.block_num).map_err(|e| {
             HostError::Execution {
                 reason: e.to_string(),
@@ -3732,7 +3735,11 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
 
         let is_savanna = self.tx.legacy_producer_proposals.is_none();
         if producers.is_empty() {
-            if self.tx.features.disallow_empty_producer_schedule_enabled() {
+            if self
+                .tx
+                .rule_flags
+                .disallow_empty_producer_schedule_enabled()
+            {
                 return Err(HostError::Execution {
                     reason: "producer schedule cannot be empty".into(),
                 });
@@ -4271,7 +4278,9 @@ mod tests {
     fn savanna_without_empty_schedule_feature_does_not_propose_empty_schedule() {
         let mut state = ChainState::new_in_memory(ReversibleLimits::default());
         let mut features = FeatureSet::empty();
-        features.activate_digest_at(ProtocolFeature::Savanna.default_digest(), 1);
+        features
+            .activate_digest_at(ProtocolFeature::Savanna.default_digest(), 1)
+            .unwrap();
         let trx = dummy_trx();
         let eosio = well_known_name("eosio");
         let act = Action {
@@ -4521,5 +4530,261 @@ mod tests {
                 .set_finalizers(0, &encode_policy(1, &bad_key))
                 .is_err()
         );
+    }
+
+    // Step 3 PR 7c: prove every per-host-call rule predicate reads `self.tx.rule_flags` by value
+    // (never `self.tx.features.*` or `self.state.is_protocol_feature_activated`) by deliberately
+    // disagreeing `RuleFlags` against both `FeatureSet` and persisted `ProtocolStateRow`.
+    #[test]
+    fn host_call_sites_follow_rule_flags_not_feature_set_or_state_scan() {
+        use std::sync::Arc;
+
+        use antelope_state::types::{
+            AccountRow, ActivatedProtocolFeature, GlobalPropertyRow, ProtocolStateRow,
+        };
+
+        use crate::features::{
+            MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProtocolFeatureRegistration, ProtocolFeatureRegistry,
+        };
+
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+
+        // 1. `is_feature_activated`: single registry lookup + RuleFlags bit check (zero state scan).
+        {
+            let custom_digest = Checksum256::from_bytes([0x99; 32]);
+            let unknown_digest = Checksum256::from_bytes([0xee; 32]);
+            let mut builder = ProtocolFeatureRegistry::builder();
+            let custom_token = builder
+                .register(ProtocolFeatureRegistration::new(
+                    custom_digest,
+                    "HOST_ADAPTER_TEST_CUSTOM",
+                ))
+                .unwrap();
+            let registry = Arc::new(builder.build().unwrap());
+
+            let empty_fs = FeatureSet::from_registry(Arc::clone(&registry));
+            let mut active_fs = FeatureSet::from_registry(Arc::clone(&registry));
+            active_fs
+                .activate_digest_at(ProtocolFeature::ActionReturnValue.default_digest(), 1)
+                .unwrap();
+            active_fs.activate_digest_at(custom_digest, 1).unwrap();
+            let active_flags = active_fs.rule_flags();
+            assert!(active_flags.is_token_active(custom_token));
+
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            // Deliberately seed `ProtocolStateRow` with BOTH a known digest and an unknown digest.
+            state
+                .put_protocol_state(&ProtocolStateRow {
+                    activated_protocol_features: vec![
+                        ActivatedProtocolFeature {
+                            feature_digest: *ProtocolFeature::ActionReturnValue
+                                .default_digest()
+                                .as_bytes(),
+                            activation_block_num: 1,
+                        },
+                        ActivatedProtocolFeature {
+                            feature_digest: *custom_digest.as_bytes(),
+                            activation_block_num: 1,
+                        },
+                        ActivatedProtocolFeature {
+                            feature_digest: *unknown_digest.as_bytes(),
+                            activation_block_num: 1,
+                        },
+                    ],
+                    preactivated_protocol_features: vec![],
+                    whitelisted_intrinsics: vec![],
+                    num_supported_key_types: 3,
+                })
+                .unwrap();
+
+            // With empty `RuleFlags`, even digests written into `ProtocolStateRow` MUST return false.
+            let host_off =
+                ApplyHostBackend::new(&mut state, dummy_params(&empty_fs, &act, &trx, alice))
+                    .with_rule_flags(RuleFlags::default());
+            assert!(
+                !host_off
+                    .is_feature_activated(&ProtocolFeature::ActionReturnValue.default_digest())
+            );
+            assert!(!host_off.is_feature_activated(&custom_digest));
+            assert!(!host_off.is_feature_activated(&unknown_digest));
+
+            // With active `RuleFlags` on an empty `FeatureSet`, registered active digests MUST return
+            // true while unknown digests ALWAYS return false.
+            let host_on =
+                ApplyHostBackend::new(&mut state, dummy_params(&empty_fs, &act, &trx, alice))
+                    .with_rule_flags(active_flags);
+            assert!(
+                host_on.is_feature_activated(&ProtocolFeature::ActionReturnValue.default_digest())
+            );
+            assert!(host_on.is_feature_activated(&custom_digest));
+            assert!(!host_on.is_feature_activated(&unknown_digest));
+        }
+
+        // 2. `is_modern_crypto_v2_active` follows `RuleFlags`.
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let empty_fs = FeatureSet::empty();
+            let mut v2_fs = FeatureSet::all_savanna_active(1);
+            v2_fs.enable_custom_feature(MODERN_CRYPTO_V2_CUSTOM_FEATURE);
+            v2_fs
+                .activate_digest_at(ProtocolFeature::ModernCryptoV2.default_digest(), 2)
+                .unwrap();
+            let v2_flags = v2_fs.rule_flags();
+
+            let host_on =
+                ApplyHostBackend::new(&mut state, dummy_params(&empty_fs, &act, &trx, alice))
+                    .with_rule_flags(v2_flags);
+            assert!(host_on.is_modern_crypto_v2_active("ed25519_verify_batch"));
+
+            let host_off =
+                ApplyHostBackend::new(&mut state, dummy_params(&v2_fs, &act, &trx, alice))
+                    .with_rule_flags(RuleFlags::default());
+            assert!(!host_off.is_modern_crypto_v2_active("ed25519_verify_batch"));
+        }
+
+        // 3. `get_parameters_packed` / `set_parameters_packed` id 17 (`ACTION_RETURN_VALUE`).
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            state
+                .put_global_property(&GlobalPropertyRow {
+                    proposed_schedule_block_num: None,
+                    proposed_schedule: Default::default(),
+                    configuration: expected_config(),
+                    chain_id: [0; 32],
+                    wasm_configuration: Default::default(),
+                })
+                .unwrap();
+            let empty_fs = FeatureSet::empty();
+            let full_fs = FeatureSet::all_savanna_active(1);
+
+            let mut host_on =
+                ApplyHostBackend::new(&mut state, dummy_params(&empty_fs, &act, &trx, alice))
+                    .with_rule_flags(full_fs.rule_flags());
+            assert!(host_on.get_parameters_packed(&[1, 17]).is_ok());
+            assert!(host_on.set_parameters_packed(&[1, 17, 0, 1, 0, 0]).is_ok());
+
+            let mut host_off =
+                ApplyHostBackend::new(&mut state, dummy_params(&full_fs, &act, &trx, alice))
+                    .with_rule_flags(RuleFlags::default());
+            assert!(host_off.get_parameters_packed(&[1, 17]).is_err());
+            assert!(
+                host_off
+                    .set_parameters_packed(&[1, 17, 0, 1, 0, 0])
+                    .is_err()
+            );
+        }
+
+        // 4. `set_proposed_producers` empty schedule (`DISALLOW_EMPTY_PRODUCER_SCHEDULE`).
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let empty_fs = FeatureSet::empty();
+            let full_fs = FeatureSet::all_savanna_active(1);
+            let empty_packed = vec![0u8]; // varuint32(0)
+
+            let mut host_reject =
+                ApplyHostBackend::new(&mut state, dummy_params(&empty_fs, &act, &trx, alice))
+                    .with_rule_flags(full_fs.rule_flags());
+            assert!(host_reject.set_proposed_producers(&empty_packed).is_err());
+
+            let mut host_allow =
+                ApplyHostBackend::new(&mut state, dummy_params(&full_fs, &act, &trx, alice))
+                    .with_rule_flags(RuleFlags::default());
+            assert_eq!(
+                host_allow.set_proposed_producers(&empty_packed).unwrap(),
+                -1
+            );
+        }
+
+        // 5. `send_deferred` / `cancel_deferred` (`DISABLE_DEFERRED_TRXS_STAGE_1`).
+        {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let empty_fs = FeatureSet::empty();
+            let full_fs = FeatureSet::all_savanna_active(1);
+            let packed_trx = trx.to_fc_bytes().unwrap();
+
+            // `FeatureSet` is empty, `RuleFlags` has Stage 1 active, AND frame is read-only:
+            // Stage 1 must return no-op BEFORE `require_writable` fires.
+            let mut params = dummy_params(&empty_fs, &act, &trx, alice);
+            params.read_only = true;
+            let mut host_noop =
+                ApplyHostBackend::new(&mut state, params).with_rule_flags(full_fs.rule_flags());
+            assert!(
+                host_noop
+                    .send_deferred(7, alice, &packed_trx, false)
+                    .is_ok()
+            );
+            assert!(!host_noop.cancel_deferred(7).unwrap());
+
+            // Conversely, `FeatureSet` has Stage 1 active, `RuleFlags` is empty, frame is read-only:
+            // must NOT no-op — reaches `require_writable` and errors.
+            let mut params2 = dummy_params(&full_fs, &act, &trx, alice);
+            params2.read_only = true;
+            let mut host_active =
+                ApplyHostBackend::new(&mut state, params2).with_rule_flags(RuleFlags::default());
+            assert!(
+                host_active
+                    .send_deferred(7, alice, &packed_trx, false)
+                    .is_err()
+            );
+            assert!(host_active.cancel_deferred(7).is_err());
+        }
+
+        // 6. `record_stack_ram_deltas` (`RAM_RESTRICTIONS` pre-activation immediate auth check).
+        {
+            let mut state = iterator_test_state(alice);
+            state
+                .put_account(&AccountRow {
+                    name: bob.as_u64(),
+                    creation_date: 0,
+                    abi: vec![],
+                })
+                .unwrap();
+            state
+                .put_resource_usage(&ResourceUsageRow {
+                    owner: bob.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+
+            let empty_fs = FeatureSet::empty();
+            let full_fs = FeatureSet::all_savanna_active(1);
+
+            // Unprivileged `alice` charging RAM to `bob` (without `bob`'s auth):
+            // - When `RuleFlags::ram_restrictions_enabled() == false`, pre-RAM_RESTRICTIONS check
+            //   enforces `require_auth(bob)` immediately inside `db_store_i64` -> Err!
+            let mut params_pre = dummy_params(&full_fs, &act, &trx, alice);
+            params_pre.privileged = false;
+            let mut host_pre =
+                ApplyHostBackend::new(&mut state, params_pre).with_rule_flags(RuleFlags::default());
+            assert!(
+                host_pre
+                    .db_store_i64(alice, well_known_name("t"), bob, 1, b"v")
+                    .is_err(),
+                "pre-RAM_RESTRICTIONS must enforce immediate require_auth(bob)"
+            );
+
+            // - When `RuleFlags::ram_restrictions_enabled() == true` (even on empty `FeatureSet`),
+            //   the immediate pre-RAM_RESTRICTIONS check is skipped (deferred to post-action check).
+            let mut params_post = dummy_params(&empty_fs, &act, &trx, alice);
+            params_post.privileged = false;
+            let mut host_post = ApplyHostBackend::new(&mut state, params_post)
+                .with_rule_flags(full_fs.rule_flags());
+            assert!(
+                host_post
+                    .db_store_i64(alice, well_known_name("t"), bob, 2, b"v")
+                    .is_ok(),
+                "post-RAM_RESTRICTIONS skips immediate pre-activation check"
+            );
+        }
     }
 }
