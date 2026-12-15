@@ -1751,25 +1751,82 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
     );
 }
 
-/// Spring checks the billed accounts up front with the subjective leeway added ("Add leeway to
-/// allow powerup", `transaction_context.cpp:227`) and the objective limits once the actions have
-/// run: an account with no CPU left may rent some in the very transaction it signs. Privileged
-/// `eosio` stands in for `eosio::powerup` and gives `zerocpu` CPU weight. Without that raise the
-/// same account is refused (`prr012_and_prr039_zero_cpu_rejected_...`).
-#[test]
-fn prr012_zero_cpu_account_rents_cpu_in_its_own_transaction() {
-    let mut env = build_e2e_env(ExecutionTier::Wasmi);
-    let powerup_wasm = wat::parse_str(format!(
+/// Builds a mock privileged `eosio` contract that grants `zerocpu` CPU/NET weight ONLY on
+/// `eosio::powerup` (never on implicit `eosio::onblock`). If action data starts with a 4-byte
+/// little-endian `u32` iteration count, it executes that many loop iterations before granting
+/// limits so tests can calibrate deterministic execution cost.
+fn build_mock_powerup_contract(target: Name) -> Vec<u8> {
+    wat::parse_str(format!(
         r#"(module
+             (import "env" "action_data_size" (func $action_data_size (result i32)))
+             (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
              (import "env" "set_resource_limits" (func $set_resource_limits (param i64 i64 i64 i64)))
              (memory (export "memory") 1)
              (func (export "apply") (param i64 i64 i64)
-               (call $set_resource_limits
-                 (i64.const {zerocpu}) (i64.const -1) (i64.const 100000) (i64.const 100000))))"#,
-        zerocpu = n("zerocpu").as_u64() as i64,
+               (local $iters i32)
+               (if (i64.eq (local.get 2) (i64.const {powerup}))
+                 (then
+                   (if (i32.ge_u (call $action_data_size) (i32.const 4))
+                     (then
+                       (drop (call $read_action_data (i32.const 0) (i32.const 4)))
+                       (local.set $iters (i32.load (i32.const 0)))
+                       (block $done
+                         (loop $spin
+                           (br_if $done (i32.eqz (local.get $iters)))
+                           (local.set $iters (i32.sub (local.get $iters) (i32.const 1)))
+                           (br $spin)))))
+                   (call $set_resource_limits
+                     (i64.const {target}) (i64.const -1) (i64.const 100000) (i64.const 100000))))))"#,
+        powerup = n("powerup").as_u64() as i64,
+        target = target.as_u64() as i64,
     ))
-    .expect("valid WAT");
+    .expect("valid WAT")
+}
+
+/// Spring checks the billed accounts up front with the subjective leeway added ("Add leeway to
+/// allow powerup", `transaction_context.cpp:227`) and the objective limits once the actions have
+/// run: an account with no CPU left may rent some in the very transaction it signs. Privileged
+/// `eosio` stands in for `eosio::powerup` and gives `zerocpu` CPU weight ONLY on `action ==
+/// powerup` so implicit `eosio::onblock` leaves `zerocpu` at zero CPU before producer admission.
+#[test]
+fn prr012_zero_cpu_account_rents_cpu_in_its_own_transaction() {
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let powerup_wasm = build_mock_powerup_contract(n("zerocpu"));
     deploy_direct(&mut env.ctrl, n("eosio"), &powerup_wasm);
+
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+
+    // Confirm implicit `eosio::onblock` does NOT grant `zerocpu` CPU.
+    let empty_prod = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert!(empty_prod.included_trx_ids.is_empty());
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        0,
+        "implicit eosio::onblock must leave zerocpu at cpu_weight == 0"
+    );
 
     let powerup = Action {
         account: n("eosio"),
@@ -1792,14 +1849,24 @@ fn prr012_zero_cpu_account_rents_cpu_in_its_own_transaction() {
         receipt.cpu_usage_us
     );
 
-    // A producer takes it into a block the same way.
-    let mut signer = LocalKeyStore::new();
-    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+    // Explicitly verify `zerocpu` still has `cpu_weight == 0` right before producer admission.
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        0,
+        "zerocpu must still have cpu_weight == 0 immediately before produce_block"
+    );
+
+    // A producer admits `zerocpu` at 0 CPU via leeway and includes the renewal.
     let prod = env
         .ctrl
         .produce_block(
             ProduceBlockRequest {
-                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 2),
                 expected_producer: Some(n("eosio")),
                 qc: None,
                 qc_proof: None,
@@ -1819,6 +1886,563 @@ fn prr012_zero_cpu_account_rents_cpu_in_its_own_transaction() {
         prod.rejected_transactions
     );
     assert_eq!(prod.included_trx_ids.len(), 1);
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        100_000,
+        "committed powerup block must raise zerocpu cpu_weight to 100_000"
+    );
+}
+
+/// Regression for PR #127 review Finding 3: a zero-CPU account that signs an action without
+/// renting CPU (`bob::noop`) MUST be permanently rejected during `produce_block` by the final
+/// objective CPU billing check (never left queued for retries).
+#[test]
+fn prr012_zero_cpu_noop_permanently_rejected_during_produce_block() {
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+
+    let zero_act = Action {
+        account: n("bob"),
+        name: n("noop"),
+        authorization: vec![PermissionLevel {
+            actor: n("zerocpu"),
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let zero_packed = sign_pack_trx(&env, vec![zero_act], &[env.zero_cpu_sk]);
+
+    let produced = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![zero_packed],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert!(produced.included_trx_ids.is_empty());
+    assert_eq!(produced.rejected_transactions.len(), 1);
+    assert!(
+        produced.rejected_transactions[0].permanent,
+        "zero-CPU noop rejection during produce_block must be permanent, got {:?}",
+        produced.rejected_transactions[0]
+    );
+    assert!(
+        produced.rejected_transactions[0]
+            .reason
+            .contains("billed CPU time"),
+        "expected final objective CPU billing error, got {:?}",
+        produced.rejected_transactions[0]
+    );
+}
+
+/// Regression for PR #127 review Finding 3: with `subjective_cpu_leeway_us == 0`, both speculative
+/// push and `produce_block` reject a zero-CPU `powerup` up front BEFORE WASM executes.
+#[test]
+fn prr012_zero_leeway_rejects_zero_cpu_powerup_upfront() {
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let powerup_wasm = build_mock_powerup_contract(n("zerocpu"));
+    deploy_direct(&mut env.ctrl, n("eosio"), &powerup_wasm);
+    env.ctrl.set_subjective_cpu_leeway_us(0).unwrap();
+
+    let powerup = Action {
+        account: n("eosio"),
+        name: n("powerup"),
+        authorization: vec![PermissionLevel {
+            actor: n("zerocpu"),
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let packed = sign_pack_trx(&env, vec![powerup], &[env.zero_cpu_sk]);
+
+    let spec_err = env
+        .ctrl
+        .push_transaction_speculative(&packed, false)
+        .expect_err("zero leeway must reject zero-CPU powerup up front speculatively");
+    assert!(
+        spec_err.to_string().contains("CPU limit"),
+        "expected up-front CPU limit rejection, got: {spec_err}"
+    );
+    assert!(
+        spec_err.to_string().contains("leeway"),
+        "expected leeway details in up-front rejection, got: {spec_err}"
+    );
+
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+    let produced = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![packed],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert!(produced.included_trx_ids.is_empty());
+    assert_eq!(produced.rejected_transactions.len(), 1);
+    assert!(
+        produced.rejected_transactions[0].permanent,
+        "zero-leeway up-front rejection in produce_block must be permanent, got {:?}",
+        produced.rejected_transactions[0]
+    );
+    assert!(
+        produced.rejected_transactions[0]
+            .reason
+            .contains("CPU limit"),
+        "expected up-front CPU limit rejection, got {:?}",
+        produced.rejected_transactions[0]
+    );
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        0,
+        "powerup WASM must never have run when rejected up front"
+    );
+}
+
+/// Regression for PR #127 review Finding 2: when subjective billing is enabled, `produce_block`
+/// MUST exclude the candidate transaction's own pending speculative bill when computing its
+/// production CPU cap, while STILL counting other pending transactions for the same account.
+#[test]
+fn prr012_produce_block_excludes_candidate_own_pending_subjective_bill() {
+    use antelope_chain::{
+        SpeculativeTrxOptions, SubjectiveBillingConfig, SubjectiveBillingLane,
+        SubjectiveBillingUpdate,
+    };
+
+    let make_powerup = |env: &E2eEnv, iters: u32, nonce: u32| {
+        let mut data = Vec::with_capacity(8);
+        data.extend_from_slice(&iters.to_le_bytes());
+        data.extend_from_slice(&nonce.to_le_bytes());
+        sign_pack_trx(
+            env,
+            vec![Action {
+                account: n("eosio"),
+                name: n("powerup"),
+                authorization: vec![PermissionLevel {
+                    actor: n("zerocpu"),
+                    permission: n("active"),
+                }],
+                data,
+            }],
+            &[env.zero_cpu_sk],
+        )
+    };
+
+    // Part A: Zero-CPU renewal accepted speculatively with API subjective billing enabled is
+    // included by `produce_block` even when leeway < 2 * pending_cpu_us (so double-counting its
+    // own pending bill would starve and evict it).
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let powerup_wasm = build_mock_powerup_contract(n("zerocpu"));
+    deploy_direct(&mut env.ctrl, n("eosio"), &powerup_wasm);
+
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+
+    // Warm WASM cache via an empty block (`eosio::onblock`) and verify zerocpu stays at 0 CPU.
+    env.ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        0
+    );
+
+    // Calibrate a deterministic Wasmi loop taking ~10-20ms on this machine via dry_run.
+    env.ctrl.set_max_transaction_time_us(150_000);
+    env.ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_cpu_leeway_us: 150_000,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+    let mut iters = 1_000u32;
+    let dry_opts = SpeculativeTrxOptions {
+        dry_run: true,
+        ..SpeculativeTrxOptions::default()
+    };
+    for _ in 0..20 {
+        let probe = make_powerup(&env, iters, 999);
+        let trace = env
+            .ctrl
+            .push_transaction_speculative_with_options(&probe, None, &dry_opts)
+            .expect("dry_run powerup calibration succeeds");
+        let elapsed_us = u64::from(trace.receipt.expect("receipt").cpu_usage_us);
+        if elapsed_us >= 10_000 || iters >= 100_000_000 {
+            break;
+        }
+        iters = iters.saturating_mul(2);
+    }
+
+    let api_opts = SpeculativeTrxOptions {
+        subjective_billing_lane: SubjectiveBillingLane::Api,
+        ..SpeculativeTrxOptions::default()
+    };
+    let tx_powerup = make_powerup(&env, iters, 1);
+    let tx_powerup_id = tx_powerup.unpack_transaction().unwrap().id().unwrap();
+    let spec_trace = env
+        .ctrl
+        .push_transaction_speculative_with_options(&tx_powerup, None, &api_opts)
+        .expect("speculative powerup succeeds with API subjective billing enabled");
+    let pending_us = u64::from(spec_trace.receipt.expect("receipt").cpu_usage_us);
+    assert!(
+        pending_us >= 5_000,
+        "calibrated powerup should record >= 5ms pending CPU, got {pending_us}us"
+    );
+    assert_eq!(env.ctrl.subjective_billing().pending_transaction_count(), 1);
+    let now_us = env
+        .spec
+        .timing
+        .slot_to_timestamp_us(BlockSlot::new(env.genesis_slot.as_u32() + 2))
+        .unwrap();
+    assert_eq!(
+        env.ctrl.subjective_billing().get_subjective_bill_for_lane(
+            SubjectiveBillingLane::Api,
+            n("zerocpu"),
+            now_us
+        ),
+        pending_us
+    );
+    assert_eq!(
+        env.ctrl
+            .subjective_billing()
+            .get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::Api,
+                n("zerocpu"),
+                now_us,
+                Some(tx_powerup_id),
+            ),
+        0,
+        "excluding candidate's own trx_id must remove its own pending bill"
+    );
+
+    // Set leeway strictly below `2 * pending_us` (1.7x pending_us): without excluding its own
+    // pending bill, production would cap it at `0 - pending_us + 1.7*pending_us = 0.7*pending_us`
+    // and permanently evict it; with exclusion it gets the full `1.7*pending_us` leeway.
+    let tight_leeway_us = i32::try_from((pending_us.saturating_mul(17) / 10).min(150_000)).unwrap();
+    env.ctrl
+        .update_subjective_billing(&SubjectiveBillingUpdate {
+            subjective_cpu_leeway_us: Some(tight_leeway_us),
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        0,
+        "zerocpu must still have 0 CPU immediately before produce_block"
+    );
+
+    let prod = env
+        .ctrl
+        .produce_block_with_pre_recovered_and_lanes(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 2),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_powerup],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &[],
+            &[SubjectiveBillingLane::Api],
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert!(
+        prod.rejected_transactions.is_empty(),
+        "candidate must not be evicted by its own pending subjective bill: {:?}",
+        prod.rejected_transactions
+    );
+    assert_eq!(prod.included_trx_ids, vec![tx_powerup_id]);
+    assert_eq!(env.ctrl.subjective_billing().pending_transaction_count(), 0);
+    assert_eq!(
+        env.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        100_000
+    );
+
+    // Part B: A DIFFERENT pending transaction (`tx_other`) for `zerocpu` MUST still be counted
+    // during `produce_block` when evaluating `tx_second`.
+    let mut env2 = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut env2.ctrl, n("eosio"), &powerup_wasm);
+    env2.ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_cpu_leeway_us: 31_000,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+
+    let tx_other = make_powerup(&env2, 1, 10);
+    let spec_other = env2
+        .ctrl
+        .push_transaction_speculative_with_options(&tx_other, None, &api_opts)
+        .expect("tx_other succeeds speculatively");
+    let pending_other_us = u64::from(spec_other.receipt.expect("receipt").cpu_usage_us);
+    assert!(pending_other_us >= 100);
+
+    // Lower leeway to exact `pending_other_us`: for any OTHER candidate `tx_second`,
+    // `avail (0) - pending_other_us + leeway (pending_other_us) == 0 < min_cpu (100)`.
+    env2.ctrl
+        .update_subjective_billing(&SubjectiveBillingUpdate {
+            subjective_cpu_leeway_us: Some(i32::try_from(pending_other_us).unwrap()),
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+
+    let tx_second = make_powerup(&env2, 1, 11);
+    let mut signer2 = LocalKeyStore::new();
+    signer2.insert_block_key(PrivateKey::K1(env2.eosio_sk));
+    let prod2 = env2
+        .ctrl
+        .produce_block_with_pre_recovered_and_lanes(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env2.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_second],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &[],
+            &[SubjectiveBillingLane::Api],
+            &signer2,
+            None,
+        )
+        .unwrap();
+    assert!(prod2.included_trx_ids.is_empty());
+    assert_eq!(prod2.rejected_transactions.len(), 1);
+    assert!(
+        prod2.rejected_transactions[0].permanent,
+        "other pending tx's subjective bill must still reject tx_second permanently: {:?}",
+        prod2.rejected_transactions[0]
+    );
+    assert!(
+        prod2.rejected_transactions[0]
+            .reason
+            .contains("account CPU limit after subjective billing"),
+        "expected subjective billing rejection from tx_other, got {:?}",
+        prod2.rejected_transactions[0]
+    );
+    assert_eq!(
+        env2.ctrl
+            .state()
+            .get_resource_limits(n("zerocpu").as_u64())
+            .unwrap()
+            .unwrap()
+            .cpu_weight,
+        0
+    );
+
+    // Part C: Two back-to-back speculative transactions (`tx_1`, `tx_2`) from the SAME finite-CPU
+    // account (`alice`) included in the SAME `produce_block` with `leeway == 0`: once `tx_1` is
+    // objectively billed in the pending block, `tx_2` MUST NOT double-count `tx_1`'s pending bill.
+    let mut env3 = build_e2e_env(ExecutionTier::Wasmi);
+    let work_wasm = wat::parse_str(
+        r#"(module
+             (import "env" "action_data_size" (func $action_data_size (result i32)))
+             (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
+             (memory (export "memory") 1)
+             (func (export "apply") (param i64 i64 i64)
+               (local $iters i32)
+               (if (i32.ge_u (call $action_data_size) (i32.const 4))
+                 (then
+                   (drop (call $read_action_data (i32.const 0) (i32.const 4)))
+                   (local.set $iters (i32.load (i32.const 0)))
+                   (block $done
+                     (loop $spin
+                       (br_if $done (i32.eqz (local.get $iters)))
+                       (local.set $iters (i32.sub (local.get $iters) (i32.const 1)))
+                       (br $spin)))))))"#,
+    )
+    .expect("valid WAT");
+    deploy_direct(&mut env3.ctrl, n("bob"), &work_wasm);
+
+    let make_work = |env: &E2eEnv, loop_iters: u32, nonce: u32| {
+        let mut data = Vec::with_capacity(8);
+        data.extend_from_slice(&loop_iters.to_le_bytes());
+        data.extend_from_slice(&nonce.to_le_bytes());
+        sign_pack_trx(
+            env,
+            vec![Action {
+                account: n("bob"),
+                name: n("work"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data,
+            }],
+            &[env.alice_sk],
+        )
+    };
+
+    // Warm WASM cache on `env3`, then push `tx_1` speculatively to record its exact pending bill.
+    env3.ctrl.set_max_transaction_time_us(150_000);
+    let probe_tx = make_work(&env3, 1, 900);
+    let _ = env3
+        .ctrl
+        .push_transaction_speculative_with_options(&probe_tx, None, &dry_opts)
+        .expect("warmup dry_run succeeds");
+
+    env3.ctrl
+        .set_subjective_billing_config(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            subjective_cpu_leeway_us: 0,
+            ..SubjectiveBillingConfig::default()
+        })
+        .unwrap();
+
+    let tx_1 = make_work(&env3, iters, 1);
+    let tx_2 = make_work(&env3, 0, 2);
+    let tx_1_id = tx_1.unpack_transaction().unwrap().id().unwrap();
+    let tx_2_id = tx_2.unpack_transaction().unwrap().id().unwrap();
+    let t1_trace = env3
+        .ctrl
+        .push_transaction_speculative_with_options(&tx_1, None, &api_opts)
+        .expect("tx_1 succeeds speculatively");
+    let t1_pending_us = u64::from(t1_trace.receipt.expect("receipt").cpu_usage_us);
+    assert!(
+        t1_pending_us >= 5_000,
+        "expected calibrated tx_1 pending bill >= 5ms, got {t1_pending_us}us"
+    );
+
+    // Give `alice` exact objective CPU `avail = 1.6 * t1_pending_us`:
+    // `avail = (virtual_cpu_limit * window * cpu_weight) / total_cpu_weight`.
+    // With `virtual_cpu_limit = 200_000` and `window = 172_800`, setting
+    // `total_cpu_weight = 200_000 * 172_800` makes `avail == cpu_weight` microseconds.
+    // Because `t1_pending_us < target_avail_us < 2 * t1_pending_us`, double-counting `tx_1`'s
+    // pending bill after `tx_1` is objectively billed in the block would starve and evict `tx_2`.
+    let target_avail_us = t1_pending_us.saturating_mul(16) / 10;
+    let mut rls = env3
+        .ctrl
+        .state()
+        .get_resource_limits_state()
+        .unwrap()
+        .unwrap();
+    rls.total_cpu_weight = 200_000u64 * 172_800u64;
+    env3.ctrl
+        .state_mut()
+        .put_resource_limits_state(&rls)
+        .unwrap();
+    env3.ctrl
+        .state_mut()
+        .put_resource_limits(&ResourceLimitsRow {
+            owner: n("alice").as_u64(),
+            net_weight: -1,
+            cpu_weight: target_avail_us as i64,
+            ram_bytes: -1,
+        })
+        .unwrap();
+    assert!(t1_pending_us * 2 > target_avail_us);
+
+    env3.ctrl
+        .push_transaction_speculative_with_options(&tx_2, None, &api_opts)
+        .expect("tx_2 succeeds speculatively in remaining avail");
+    assert_eq!(
+        env3.ctrl.subjective_billing().pending_transaction_count(),
+        2
+    );
+
+    let mut signer3 = LocalKeyStore::new();
+    signer3.insert_block_key(PrivateKey::K1(env3.eosio_sk));
+    let prod3 = env3
+        .ctrl
+        .produce_block_with_pre_recovered_and_lanes(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env3.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_1, tx_2],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &[],
+            &[SubjectiveBillingLane::Api, SubjectiveBillingLane::Api],
+            &signer3,
+            None,
+        )
+        .unwrap();
+    assert!(
+        prod3.rejected_transactions.is_empty(),
+        "both tx_1 and tx_2 must be included without double-counting tx_1's pending bill: {:?}",
+        prod3.rejected_transactions
+    );
+    assert_eq!(prod3.included_trx_ids, vec![tx_1_id, tx_2_id]);
+    assert_eq!(
+        env3.ctrl.subjective_billing().pending_transaction_count(),
+        0
+    );
 }
 
 /// Builds a WASM contract that:

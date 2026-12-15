@@ -617,10 +617,61 @@ impl SubjectiveBillingEngine {
         account: Name,
         now_us: i64,
     ) -> u64 {
+        self.get_subjective_bill_for_lane_excluding_tx(lane, account, now_us, None)
+    }
+
+    /// Returns the decayed subjective CPU bill (µs) for `account` on a specific `lane` at `now_us`,
+    /// excluding the pending speculative bill of `exclude_trx_id` if that transaction is currently
+    /// tracked in `pending_trxs` for `account` (`0` if disabled for that lane or account).
+    ///
+    /// All other pending transactions and all decayed expired/failure charges remain fully counted.
+    #[must_use]
+    pub fn get_subjective_bill_for_lane_excluding_tx(
+        &self,
+        lane: SubjectiveBillingLane,
+        account: Name,
+        now_us: i64,
+        exclude_trx_id: Option<Checksum256>,
+    ) -> u64 {
+        self.get_subjective_bill_for_lane_excluding(lane, account, now_us, exclude_trx_id, 0)
+    }
+
+    /// Internal helper for block production: excludes `exclude_trx_id`'s own pending speculative
+    /// bill plus `already_included_pending_us` (pending CPU of earlier transactions already
+    /// objectively billed in the block currently being produced) while keeping all other pending
+    /// transactions and all decayed expired/failure charges fully counted.
+    #[must_use]
+    pub(crate) fn get_subjective_bill_for_lane_excluding(
+        &self,
+        lane: SubjectiveBillingLane,
+        account: Name,
+        now_us: i64,
+        exclude_trx_id: Option<Checksum256>,
+        already_included_pending_us: u64,
+    ) -> u64 {
         if self.is_lane_disabled_for_account(lane, account) {
             return 0;
         }
-        self.get_raw_subjective_bill(account, now_us)
+        let Some(entry) = self.accounts.get(&account) else {
+            return 0;
+        };
+        let own_pending_us = exclude_trx_id
+            .and_then(|tx_id| self.pending_trxs.get(&tx_id))
+            .filter(|pending| pending.accounts.contains(&account))
+            .map_or(0, |pending| pending.billed_cpu_us);
+        let effective_pending_us = entry
+            .pending_cpu_us
+            .saturating_sub(own_pending_us.saturating_add(already_included_pending_us));
+        effective_pending_us
+            .saturating_add(entry.decayed_expired_cpu_us(now_us, self.config.decay_time_us()))
+    }
+
+    /// Returns the billed accounts and pending speculative CPU (µs) tracked for `trx_id`, if any.
+    #[must_use]
+    pub(crate) fn pending_tx_bill(&self, trx_id: &Checksum256) -> Option<(&[Name], u64)> {
+        self.pending_trxs
+            .get(trx_id)
+            .map(|pending| (pending.accounts.as_slice(), pending.billed_cpu_us))
     }
 
     /// Returns the underlying decayed subjective CPU bill (µs) for `account` ignoring enable flags.
@@ -1160,5 +1211,141 @@ mod tests {
         eng.record_failure(SubjectiveBillingLane::P2p, &[alice], 500, t0, 10, true);
         assert_eq!(eng.get_subjective_bill(alice, t0), 0);
         assert_eq!(eng.failures_in_window(alice, 10), 0);
+    }
+
+    #[test]
+    fn get_subjective_bill_for_lane_excluding_tx_excludes_only_target_tx() {
+        let mut eng = SubjectiveBillingEngine::new(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            disable_subjective_p2p_billing: true,
+            ..SubjectiveBillingConfig::default()
+        });
+        let alice = n("alice");
+        let bob = n("bob");
+        let t0 = 1_000_000_000_i64;
+        let exp = t0 + 60_000_000;
+        let tx_a = Checksum256::from_bytes([0xA1; 32]);
+        let tx_b = Checksum256::from_bytes([0xB2; 32]);
+        let tx_bob = Checksum256::from_bytes([0xC3; 32]);
+        let tx_unknown = Checksum256::from_bytes([0xD4; 32]);
+
+        eng.record_speculative_success(
+            SubjectiveBillingLane::Api,
+            tx_a,
+            exp,
+            &[alice],
+            2_000,
+            t0,
+            10,
+        )
+        .unwrap();
+        eng.record_speculative_success(
+            SubjectiveBillingLane::Api,
+            tx_b,
+            exp,
+            &[alice],
+            5_000,
+            t0,
+            10,
+        )
+        .unwrap();
+        eng.record_speculative_success(
+            SubjectiveBillingLane::Api,
+            tx_bob,
+            exp,
+            &[bob],
+            3_000,
+            t0,
+            10,
+        )
+        .unwrap();
+        eng.record_failure(SubjectiveBillingLane::Api, &[alice], 1_500, t0, 10, true);
+
+        // Full bill includes both pending txs (2_000 + 5_000) and failure charge (1_500).
+        assert_eq!(
+            eng.get_subjective_bill_for_lane(SubjectiveBillingLane::Api, alice, t0),
+            8_500
+        );
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                None,
+            ),
+            8_500
+        );
+
+        // Excluding tx_a subtracts ONLY tx_a's pending CPU; tx_b and expired failure CPU remain.
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                Some(tx_a),
+            ),
+            6_500
+        );
+        // Excluding tx_b subtracts ONLY tx_b's pending CPU; tx_a and expired failure CPU remain.
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                Some(tx_b),
+            ),
+            3_500
+        );
+        // Excluding another account's pending tx or an unknown tx changes nothing for alice.
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                Some(tx_bob),
+            ),
+            8_500
+        );
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                Some(tx_unknown),
+            ),
+            8_500
+        );
+        // Disabled lane always returns 0.
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding_tx(
+                SubjectiveBillingLane::P2p,
+                alice,
+                t0,
+                Some(tx_a),
+            ),
+            0
+        );
+        // Excluding tx_b plus already-included tx_a clears pending CPU without ever eating into
+        // the decayed failure CPU charge.
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                Some(tx_b),
+                2_000,
+            ),
+            1_500
+        );
+        assert_eq!(
+            eng.get_subjective_bill_for_lane_excluding(
+                SubjectiveBillingLane::Api,
+                alice,
+                t0,
+                Some(tx_b),
+                99_999,
+            ),
+            1_500
+        );
     }
 }

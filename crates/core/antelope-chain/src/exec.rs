@@ -3510,7 +3510,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     block_num,
                     &BTreeMap::new(),
                     Some(&self.resource_greylist),
-                    (!dry_run).then_some((&self.subjective_billing, lane, pending_block_time_us)),
+                    (!dry_run).then_some(SubjectiveCpuQuery {
+                        engine: &self.subjective_billing,
+                        lane,
+                        now_us: pending_block_time_us,
+                        exclude_trx_id: None,
+                        already_included_pending_us: None,
+                    }),
                 )?;
             let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(objective_cap));
             let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
@@ -3538,7 +3544,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 return Err(ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
-                        "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us) is below minimum ({min_cpu}us)"
+                        "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us + {leeway_us}us leeway = {account_cap_us}us) is below minimum ({min_cpu}us)"
                     ),
                 });
             }
@@ -4892,6 +4898,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             Vec::with_capacity(req.candidate_transactions.len());
         let mut included_trx_ids: Vec<Checksum256> =
             Vec::with_capacity(req.candidate_transactions.len());
+        let mut block_included_pending_us: BTreeMap<Name, u64> = BTreeMap::new();
         let mut rejected_transactions: Vec<RejectedMempoolTransaction> = Vec::new();
 
         let spec_mask = spec_key_types_mask(&self.spec);
@@ -5041,6 +5048,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 req.production_deadline,
                 &self.subjective_billing,
                 tx_lane,
+                &block_included_pending_us,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits, input_ram_delta)) => {
                     let receipt_header = trace.receipt.unwrap_or(TransactionReceiptHeader {
@@ -5060,6 +5068,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         header: receipt_header,
                         trx: TransactionReceiptTrx::Packed(Box::new(packed)),
                     });
+                    if let Some((accts, billed_us)) =
+                        self.subjective_billing.pending_tx_bill(&trx_id)
+                    {
+                        for &acct in accts {
+                            let entry = block_included_pending_us.entry(acct).or_insert(0);
+                            *entry = entry.saturating_add(billed_us);
+                        }
+                    }
                     included_trx_ids.push(trx_id);
                     let extras =
                         ship_extras_for_success(&trace, tx_t0.elapsed(), None, input_ram_delta);
@@ -6767,6 +6783,31 @@ fn check_transaction_top_level_filters(
     Ok(())
 }
 
+/// Subjective billing lookup parameters for [`compute_min_billed_account_cpu_limit`].
+///
+/// ## Deliberate Difference from Spring
+/// Excluding a candidate transaction's own pending speculative bill (`exclude_trx_id`) and
+/// earlier transactions already objectively billed in the same pending block
+/// (`already_included_pending_us`) during `produce_block` is a **deliberate difference from
+/// Spring**, not Spring parity: Spring's producer calls `get_subjective_bill(first_auth, now)`
+/// without exclusion (`producer_plugin.cpp:2598`), so Spring does count a candidate's own
+/// speculative bill, whereas this local-only policy intentionally avoids double-counting it
+/// during block production. Permanent production failures still preserve `pending_trxs` for
+/// parity with Spring (`producer_plugin.cpp:2684` and `subjective_billing.hpp`), where
+/// speculative pending entries are cleared only on block inclusion (`on_block`) or transitioned
+/// on expiry (`remove_expired`).
+struct SubjectiveCpuQuery<'a> {
+    engine: &'a SubjectiveBillingEngine,
+    lane: SubjectiveBillingLane,
+    now_us: i64,
+    /// Candidate transaction ID whose own pending speculative bill should be excluded during
+    /// block production so a transaction does not compete against its own prior speculative charge.
+    exclude_trx_id: Option<Checksum256>,
+    /// Per-account pending CPU (µs) of earlier transactions already objectively billed in the
+    /// block currently being produced (not yet cleared from `pending_trxs` until block commit).
+    already_included_pending_us: Option<&'a BTreeMap<Name, u64>>,
+}
+
 /// Computes the minimum objective available CPU budget (microseconds) across all accounts billed
 /// by `trx`, honoring block-pending `set_resource_limits` rows (`PRR-002`, `PRR-012`, `PRR-039`),
 /// plus an optional greylist-capped CPU limit when `greylist` is active for a billed account,
@@ -6783,7 +6824,7 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
     block_num: u32,
     block_pending_limits: &BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
     greylist: Option<&ResourceGreylist>,
-    subjective: Option<(&SubjectiveBillingEngine, SubjectiveBillingLane, i64)>,
+    subjective: Option<SubjectiveCpuQuery<'_>>,
 ) -> Result<(u64, Option<u64>, Option<u64>), ChainError> {
     let active_greylist = greylist.filter(|gl| gl.is_active());
     let mut min_avail = u64::MAX;
@@ -6803,12 +6844,22 @@ fn compute_min_billed_account_cpu_limit<B: FinalizedBackend>(
             compute_account_cpu_limit_with_row(state, acct, row, pending_slot, block_num)?
         {
             min_avail = min_avail.min(avail);
-            if let Some((sb, lane, now_us)) = subjective {
-                let sub_bill = sb.get_subjective_bill_for_lane(lane, acct, now_us);
+            if let Some(ref sub) = subjective {
+                let already_included = sub
+                    .already_included_pending_us
+                    .and_then(|map| map.get(&acct).copied())
+                    .unwrap_or(0);
+                let sub_bill = sub.engine.get_subjective_bill_for_lane_excluding(
+                    sub.lane,
+                    acct,
+                    sub.now_us,
+                    sub.exclude_trx_id,
+                    already_included,
+                );
                 if sub_bill > 0 {
                     // Spring `transaction_context.cpp:229`:
                     // `account_cpu_limit - subjective_cpu_bill_us + leeway` ("Add leeway to allow powerup").
-                    let leeway = sb.subjective_cpu_leeway_us();
+                    let leeway = sub.engine.subjective_cpu_leeway_us();
                     let after_sub_with_leeway =
                         (i128::from(avail) - i128::from(sub_bill) + i128::from(leeway)).max(0);
                     let capped = u64::try_from(after_sub_with_leeway).unwrap_or(u64::MAX);
@@ -7073,6 +7124,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     production_deadline: Option<Instant>,
     subjective_billing: &SubjectiveBillingEngine,
     tx_lane: SubjectiveBillingLane,
+    block_included_pending_us: &BTreeMap<Name, u64>,
 ) -> Result<ExecutedTxOutput, ProducingTxFailure> {
     let tx_start = Instant::now();
     // SB-08: explicitly reset `authorization_verified = false` at the start of every attempt;
@@ -7221,7 +7273,14 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             env.block_num,
             &env.block_pending_limits.borrow(),
             env.resource_greylist,
-            Some((subjective_billing, tx_lane, env.pending_block_time_us)),
+            Some(SubjectiveCpuQuery {
+                engine: subjective_billing,
+                lane: tx_lane,
+                now_us: env.pending_block_time_us,
+                exclude_trx_id: Some(trx_id),
+                already_included_pending_us: (!block_included_pending_us.is_empty())
+                    .then_some(block_included_pending_us),
+            }),
         )
         .map_err(|e| make_fail(e.into(), authorization_verified, min_cpu_us))?;
     let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(tx_self_cap_us));
@@ -7237,7 +7296,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             TxExecError::Permanent(ChainError::ValidationFailed {
                 block_num: env.block_num,
                 reason: format!(
-                    "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us) is below minimum ({min_cpu}us)"
+                    "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us + {leeway_us}us leeway = {account_cap_us}us) is below minimum ({min_cpu}us)"
                 ),
             }),
             authorization_verified,
