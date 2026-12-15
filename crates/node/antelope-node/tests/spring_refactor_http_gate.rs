@@ -465,14 +465,31 @@ fn assert_no_internal_leaks(raw_json: &str, err: &SpringErrorResponse, secrets: 
     }
 }
 
-/// Sends a raw HTTP/1.1 payload over TCP and reads the full response until EOF (or timeout).
+/// Sends a raw HTTP/1.1 payload over TCP and reads the full response until EOF, failing
+/// explicitly if the read times out instead of returning a partial buffer.
 async fn raw_http_exchange(addr: SocketAddr, request: &[u8]) -> String {
     let mut stream = TcpStream::connect(addr).await.expect("connect loopback");
     stream.write_all(request).await.expect("write raw request");
     stream.flush().await.expect("flush raw request");
     let mut resp = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp)).await;
-    String::from_utf8_lossy(&resp).into_owned()
+    match tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp)).await {
+        Ok(Ok(_)) => String::from_utf8_lossy(&resp).into_owned(),
+        Ok(Err(err)) if !resp.is_empty() && err.kind() == std::io::ErrorKind::ConnectionReset => {
+            String::from_utf8_lossy(&resp).into_owned()
+        }
+        Ok(Err(err)) => {
+            panic!(
+                "raw_http_exchange I/O error reading response from {addr}: {err}; partial_len={}",
+                resp.len()
+            );
+        }
+        Err(_) => {
+            panic!(
+                "raw_http_exchange timed out waiting for response from {addr}; partial_len={}",
+                resp.len()
+            );
+        }
+    }
 }
 
 /// Parses HTTP status code, header block, and body slice from a raw HTTP/1.1 response string.
@@ -690,6 +707,9 @@ impl ChainApiService for GateChainService {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if current_request_context().is_some_and(|ctx| ctx.cancel.load(Ordering::Relaxed)) {
+                self.observed_cancel_flag.store(true, Ordering::SeqCst);
             }
         }
         self.record_exit();
@@ -4668,10 +4688,10 @@ async fn gate_middleware_body_header_limits_smuggling_cors_and_timeout_concurren
 
     // B. Concurrency ceiling (`max_concurrent_requests = 2`) + request timeout (`408`) +
     //    `RequestContext` cancel propagation.
-    let slow_svc = Arc::new(GateChainService::new().with_info_delay(Duration::from_millis(250)));
+    let slow_svc = Arc::new(GateChainService::new().with_info_delay(Duration::from_millis(500)));
     let mut slow_cfg = HttpApiConfig::new(loopback_ephemeral());
     slow_cfg.max_concurrent_requests = 2;
-    slow_cfg.request_timeout = Duration::from_millis(60);
+    slow_cfg.request_timeout = Duration::from_millis(100);
     let slow_handle =
         HttpApiServer::bind(slow_cfg, Arc::clone(&slow_svc) as Arc<dyn ChainApiService>)
             .await
@@ -4698,22 +4718,23 @@ async fn gate_middleware_body_header_limits_smuggling_cors_and_timeout_concurren
         assert_eq!(err.error.name, "deadline_exception");
         assert_eq!(err.error.what, "Transaction took too long");
     }
+
+    // Wait for in-flight blocking workers to observe `RequestContext.cancel` and unwind before
+    // asserting cancellation visibility and confirming zero leaked permits.
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    while slow_handle.in_flight_requests() > 0 && Instant::now() < drain_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(slow_handle.in_flight_requests(), 0);
+    let peak = slow_svc.peak_active_calls.load(Ordering::SeqCst);
     assert!(
-        slow_svc.peak_active_calls.load(Ordering::SeqCst) <= 2,
-        "concurrency ceiling violated: peak={}",
-        slow_svc.peak_active_calls.load(Ordering::SeqCst)
+        (1..=2).contains(&peak),
+        "concurrency ceiling violated or no worker entered handler: peak={peak}"
     );
     assert!(
         slow_svc.observed_cancel_flag.load(Ordering::SeqCst),
         "timed-out request must flip RequestContext.cancel on worker thread"
     );
-
-    // Wait briefly for in-flight workers to finish unwinding and confirm 0 leaked permits.
-    let drain_deadline = Instant::now() + Duration::from_secs(2);
-    while slow_handle.in_flight_requests() > 0 && Instant::now() < drain_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(slow_handle.in_flight_requests(), 0);
     slow_handle.wait_stopped().await.unwrap();
 }
 
@@ -4852,8 +4873,10 @@ async fn gate_middleware_read_mode_enforcement_and_auth_parity() {
         .expect_err("read-only BudgetedBackend must reject writes");
     assert!(matches!(write_err, StateError::Backend(_)));
 
-    // 4. Bearer token authentication parity: `/v1/producer/*` and `/v1/ha/*` enforce constant-time
-    //    Bearer auth and never leak the secret, while `/v1/chain/*` stays open without a token.
+    // 4. Bearer token authentication parity: pins HTTP 401/403/200/201 Bearer auth enforcement
+    //    and secret redaction on `/v1/producer/*` and `/v1/ha/*` (constant-time token comparison
+    //    is covered by the `constant_time_token_eq` unit tests in `http_api.rs`), while
+    //    `/v1/chain/*` and `/v1/node/get_supported_apis` stay open without a token.
     let secret = "spring-gate-bearer-secret-token";
     let svc_auth = Arc::new(GateChainService::new());
     let mut cfg_auth = HttpApiConfig::new(loopback_ephemeral());
