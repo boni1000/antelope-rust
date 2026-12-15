@@ -27,11 +27,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use antelope_finality::crc32_ieee;
-use antelope_primitives::{Checksum256, CodecError, FcDecode, SignedBlock};
+use antelope_primitives::{
+    BlockHeader, Checksum256, CodecError, FcDecode, FcReader, MAX_PERSISTED_IDENTITY_ENCODED_BYTES,
+    PersistedIdentity, SignedBlock,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -74,6 +78,18 @@ pub const BLOCK_LOG_VERSION: u32 = 1;
 /// Filename storing the immutable watermark between RO Spring history and RW `NativeV2` segments.
 pub const HYBRID_CUTOFF_FILENAME: &str = "hybrid_cutoff.toml";
 
+/// Filename of the crash-atomic canonical [`PersistedIdentity`] sidecar inside a writable
+/// `BlockLog` directory (`blocks_dir`).
+///
+/// Written ONLY in the writable `blocks_dir` — never inside a Hybrid read-only Spring source,
+/// `retained_dir`, or `archive_dir`. Segments in `retained_dir` / `archive_dir` are bound to
+/// `blocks_dir` at open via per-segment Spring preamble `chain_id` reconciliation (for `Spring`)
+/// and cryptographic cross-segment hash-chain continuity (`header.previous == prev_block_id`)
+/// across every adjacent segment boundary (`NativeV2`, `Spring`, and `Hybrid`).
+pub const BLOCK_IDENTITY_FILENAME: &str = "block_identity.bin";
+
+const BLOCK_IDENTITY_TMP_PREFIX: &str = ".tmp.block_identity.";
+
 const HYBRID_CUTOFF_VERSION: u32 = 1;
 const BLOCK_LOG_HEADER_BYTES: u64 = 16;
 const RECORD_HEADER_BYTES: usize = 4 + 32 + 4;
@@ -82,10 +98,19 @@ const INDEX_ENTRY_BYTES: usize = 8 + 4 + 32;
 const MAX_RECORD_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const STREAMING_INDEX_WRITE_BUF_BYTES: usize = 64 * 1024;
 
-const FORK_DB_MAGIC: [u8; 8] = *b"ANTFRKDB";
-const FORK_DB_VERSION: u32 = 1;
+/// 8-byte file header magic for `fork_db.dat`.
+pub const FORK_DB_MAGIC: [u8; 8] = *b"ANTFRKDB";
+
+/// Legacy (`beta.2`) unstamped `fork_db.dat` format version (readable for Spring-only migration).
+pub const FORK_DB_VERSION_V1: u32 = 1;
+
+/// Current on-disk format version for `fork_db.dat` embedding canonical [`PersistedIdentity`].
+pub const FORK_DB_VERSION: u32 = 2;
+
+const FORK_DB_ENTRY_HEADER_BYTES: usize = 4 + 32 + 32 + 4;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static BLOCK_IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors raised by [`BlockLog`] or [`ForkDbStore`].
 #[derive(Debug, Error)]
@@ -99,6 +124,17 @@ pub enum BlockLogError {
     /// Header, checksum, format mismatch, or record corruption.
     #[error("corrupt block log data: {0}")]
     Corrupt(String),
+    /// Read-only open encountered a torn tail or missing/unreadable index that requires writable
+    /// recovery (the store is never mutated in read-only mode).
+    #[error("read-only block log requires writable recovery: {0}")]
+    ReadOnlyRecoveryRequired(String),
+    /// Persisted chain/profile identity mismatch, unsupported future `fork_db.dat` version,
+    /// invalid embedded identity block (with intact outer framing/CRC), cross-segment hash-chain
+    /// discontinuity, or disallowed non-Spring migration of an unstamped pre-Step-3 store.
+    ///
+    /// Callers MUST fail closed and NEVER quarantine or wipe the store on this error.
+    #[error("persisted identity mismatch: {0}")]
+    IdentityMismatch(String),
     /// Attempted to append a non-contiguous block number.
     #[error("non-contiguous block append: expected block {expected}, got {actual}")]
     NonContiguous {
@@ -198,6 +234,10 @@ pub struct BlockLogConfig {
     /// Columnar Zstd chunk-sealing and `tip.wal` trim durability strategy (`NativeV2`/`Hybrid`;
     /// default [`ZstdChunkSyncMode::Strict`]).
     pub chunk_sync: ZstdChunkSyncMode,
+    /// Optional canonical persisted chain/profile identity verified on open and stamped atomically
+    /// to [`BLOCK_IDENTITY_FILENAME`] in writable `blocks_dir` on newly created or eligible
+    /// unstamped Spring block logs (`read_only == false`).
+    pub expected_identity: Option<PersistedIdentity>,
 }
 
 impl Default for BlockLogConfig {
@@ -219,6 +259,7 @@ impl Default for BlockLogConfig {
             read_only: false,
             tail_recovery: TailRecoveryMode::Bounded,
             chunk_sync: ZstdChunkSyncMode::Strict,
+            expected_identity: None,
         }
     }
 }
@@ -352,6 +393,15 @@ impl BlockLogConfig {
         self.read_only = read_only;
         self
     }
+
+    /// Sets [`Self::expected_identity`] (and matching [`Self::chain_id`]) for fail-closed block
+    /// log identity verification and stamping on open.
+    #[must_use]
+    pub fn with_expected_identity(mut self, identity: PersistedIdentity) -> Self {
+        self.chain_id = Some(identity.chain_id);
+        self.expected_identity = Some(identity);
+        self
+    }
 }
 
 /// Persisted `hybrid_cutoff.toml` watermark pinning the boundary between a strictly read-only
@@ -437,6 +487,10 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
 // that also support rewinding (in particular the SHiP use of ZstdSegmentStore).
 trait AppendOnlyBackend: BlockLogBackend {
     fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError>;
+
+    fn segment_boundary_heights(&self) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
 }
 
 enum BlockSource {
@@ -1607,6 +1661,10 @@ impl AppendOnlyBackend for NativeV2BlockLog {
             .map(|block| block.map(BlockSource::V2))
             .map_err(map_zstd_error)
     }
+
+    fn segment_boundary_heights(&self) -> Vec<(u32, u32)> {
+        self.store.segment_boundary_heights()
+    }
 }
 
 impl BlockLogBackend for NativeV2BlockLog {
@@ -1758,6 +1816,10 @@ impl AppendOnlyBackend for SpringBlockLogBackend {
     fn pin_block(&self, block_num: u32) -> Result<Option<BlockSource>, BlockLogError> {
         Ok(self.inner.pin_block(block_num)?.map(BlockSource::Spring))
     }
+
+    fn segment_boundary_heights(&self) -> Vec<(u32, u32)> {
+        self.inner.segment_boundary_heights()
+    }
 }
 
 impl BlockLogBackend for SpringBlockLogBackend {
@@ -1892,7 +1954,7 @@ impl HybridBlockLog {
             && manifest_chain_id != Checksum256::ZERO
             && cfg_cid != manifest_chain_id
         {
-            return Err(BlockLogError::Corrupt(format!(
+            return Err(BlockLogError::IdentityMismatch(format!(
                 "Hybrid chain_id mismatch: config {cfg_cid}, {} records {manifest_chain_id}",
                 HYBRID_CUTOFF_FILENAME
             )));
@@ -2214,6 +2276,20 @@ impl AppendOnlyBackend for HybridBlockLog {
             self.native.pin_block(block_num)
         }
     }
+
+    fn segment_boundary_heights(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self
+            .spring
+            .segment_boundary_heights()
+            .into_iter()
+            .filter(|&(_, next)| next <= self.cutoff_block)
+            .collect();
+        if self.native.first_block_num() == Some(self.cutoff_block.saturating_add(1)) {
+            out.push((self.cutoff_block, self.cutoff_block.saturating_add(1)));
+        }
+        out.extend(self.native.segment_boundary_heights());
+        out
+    }
 }
 
 impl BlockLogBackend for HybridBlockLog {
@@ -2378,12 +2454,27 @@ fn write_hybrid_manifest_atomic(
 // Unified Zero-RAM `BlockLog` Facade
 // =============================================================================
 
+/// Outcome of a strictly read-only persisted-identity check on a `BlockLog` directory via
+/// [`BlockLog::verify_identity_read_only`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockLogIdentityCheckOutcome {
+    /// Directory already carried a valid `block_identity.bin` matching `expected`.
+    Matched,
+    /// Directory is empty / contains no block log artifacts yet; eligible to stamp on writable open.
+    UnstampedEmpty,
+    /// Directory holds an unstamped pre-Step-3 Spring (`beta.2`) block log that passed all
+    /// Spring-only and manifest/preamble consistency checks; eligible to stamp on writable open.
+    UnstampedSpringMigratable,
+}
+
 /// Unified crash-safe indexed append-only signed-block log supporting `NativeV1` (`ANTBLKLG`),
 /// `NativeV2` (64-block columnar Zstd `ANTBLKZ2`), drop-in `Spring` (v1/v2/v3 + pruned RO +
 /// stride), and zero-copy `Hybrid` storage with zero-RAM `O(1)` `block_id` lookups.
 #[derive(Debug)]
 pub struct BlockLog {
     backend: Box<dyn AppendOnlyBackend>,
+    /// Verified or stamped canonical persisted identity (`block_identity.bin`).
+    persisted_identity: Option<PersistedIdentity>,
 }
 
 impl BlockLog {
@@ -2394,6 +2485,8 @@ impl BlockLog {
             dir.as_ref(),
             BlockLogConfig::default(),
             BlockLogFormat::NativeV1,
+            false,
+            true,
         )
     }
 
@@ -2408,14 +2501,178 @@ impl BlockLog {
         dir: impl AsRef<Path>,
         config: BlockLogConfig,
     ) -> Result<Self, BlockLogError> {
-        Self::open_internal(dir.as_ref(), config, BlockLogFormat::NativeV2)
+        Self::open_internal(dir.as_ref(), config, BlockLogFormat::NativeV2, false, true)
+    }
+
+    /// Internal opener allowing callers that already completed read-only segment-boundary
+    /// verification or finalized-state anchor binding to avoid redundant boundary scans and emit
+    /// accurate bound-vs-unbound migration warnings.
+    pub(crate) fn open_with_config_and_options(
+        dir: impl AsRef<Path>,
+        config: BlockLogConfig,
+        state_anchor_bound: bool,
+        verify_boundaries: bool,
+    ) -> Result<Self, BlockLogError> {
+        Self::open_internal(
+            dir.as_ref(),
+            config,
+            BlockLogFormat::NativeV2,
+            state_anchor_bound,
+            verify_boundaries,
+        )
+    }
+
+    /// Strictly read-only inspection of `block_identity.bin` inside `dir`.
+    ///
+    /// Returns `Ok(None)` if `block_identity.bin` does not exist; fails closed with
+    /// [`BlockLogError::Corrupt`] on truncation, bad magic/version, CRC-32 mismatch, trailing
+    /// bytes, or invalid fields. Never creates directories or writes any file.
+    pub fn read_persisted_identity(
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<PersistedIdentity>, BlockLogError> {
+        read_block_identity_file(dir.as_ref())
+    }
+
+    /// Strictly read-only inspection returning any non-zero `chain_id` recorded in `dir` across
+    /// `block_identity.bin`, `hybrid_cutoff.toml` (and its RO Spring source), and Spring
+    /// `blocks.log` / rotated segment preambles.
+    ///
+    /// Fails closed on corrupt files or conflicting chain IDs. Never writes.
+    pub fn inspect_existing_chain_id_read_only(
+        dir: impl AsRef<Path>,
+        retained_dir: Option<&Path>,
+    ) -> Result<Option<Checksum256>, BlockLogError> {
+        let dir = dir.as_ref();
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let persisted = read_block_identity_file(dir)?;
+        let embedded = inspect_block_log_embedded_chain_id_ro(dir, retained_dir)?;
+        if let (Some(id), Some(emb)) = (&persisted, embedded)
+            && !emb.is_zero()
+            && id.chain_id != emb
+        {
+            return Err(BlockLogError::IdentityMismatch(format!(
+                "block log at {} has conflicting chain_id values ({} records {}, embedded manifest/preamble records {emb})",
+                dir.display(),
+                BLOCK_IDENTITY_FILENAME,
+                id.chain_id
+            )));
+        }
+        Ok(persisted.map(|id| id.chain_id).or(embedded))
+    }
+
+    /// Strictly read-only verification of a `BlockLog` directory against `expected` without ever
+    /// writing `block_identity.bin`, cleaning temp files, acquiring locks, or creating files.
+    pub fn verify_identity_read_only(
+        dir: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+        retained_dir: Option<&Path>,
+    ) -> Result<BlockLogIdentityCheckOutcome, BlockLogError> {
+        verify_block_log_identity_read_only_inner(dir.as_ref(), expected, retained_dir, true)
+    }
+
+    /// Strictly read-only metadata verification (`block_identity.bin`, Hybrid RO Spring source,
+    /// Spring-only migration rule, and Spring/Hybrid embedded `chain_id`) without opening every
+    /// rotated segment to scan boundary frames. Callers that subsequently open the log run
+    /// boundary linkage once on the opened handle.
+    pub(crate) fn verify_identity_metadata_read_only(
+        dir: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+        retained_dir: Option<&Path>,
+    ) -> Result<BlockLogIdentityCheckOutcome, BlockLogError> {
+        verify_block_log_identity_read_only_inner(dir.as_ref(), expected, retained_dir, false)
+    }
+
+    /// Verifies cryptographic `header.previous == prev_block_id` continuity across every visible
+    /// segment boundary on an already-opened [`BlockLog`].
+    pub(crate) fn verify_segment_boundaries(
+        &self,
+        strict_header_check: bool,
+    ) -> Result<(), BlockLogError> {
+        verify_segment_boundary_linkage(self.backend.as_ref(), strict_header_check)
+    }
+
+    /// Atomically writes `block_identity.bin` inside `dir` (temp file inside `dir`, `sync_all`,
+    /// atomic rename, Unix parent-dir `sync_all`). Never writes to OS temp dirs or outside `dir`.
+    pub(crate) fn write_persisted_identity_atomic(
+        dir: &Path,
+        identity: &PersistedIdentity,
+    ) -> Result<(), BlockLogError> {
+        cleanup_stale_block_identity_tmp_files(dir);
+        write_block_identity_atomic(dir, identity)
+    }
+
+    /// Returns the verified or stamped canonical [`PersistedIdentity`] for this log, if any.
+    #[must_use]
+    pub fn persisted_identity(&self) -> Option<&PersistedIdentity> {
+        self.persisted_identity.as_ref()
     }
 
     fn open_internal(
         dir: &Path,
         mut config: BlockLogConfig,
         empty_default: BlockLogFormat,
+        state_anchor_bound: bool,
+        verify_boundaries: bool,
     ) -> Result<Self, BlockLogError> {
+        // Verify persisted identity metadata strictly BEFORE opening or creating any format files
+        // so mismatched, corrupt, or non-Spring-migrated directories fail closed untouched.
+        // Segment-boundary linkage runs ONCE on the opened backend below (before stamping) so we
+        // never open the directory twice or double-scan rotated segments.
+        let (identity_plan, active_identity) = if let Some(ref expected) = config.expected_identity
+        {
+            expected.validate().map_err(|e| {
+                BlockLogError::IdentityMismatch(format!("invalid expected block log identity: {e}"))
+            })?;
+            if let Some(cfg_cid) = config.chain_id
+                && !cfg_cid.is_zero()
+                && cfg_cid != expected.chain_id
+            {
+                return Err(BlockLogError::IdentityMismatch(format!(
+                    "configured block log chain_id {cfg_cid} conflicts with expected_identity chain_id {}",
+                    expected.chain_id
+                )));
+            }
+            config.chain_id = Some(expected.chain_id);
+            let had_embedded_chain_id =
+                inspect_block_log_embedded_chain_id_ro(dir, config.retained_dir.as_deref())?
+                    .is_some();
+            let outcome = Self::verify_identity_metadata_read_only(
+                dir,
+                expected,
+                config.retained_dir.as_deref(),
+            )?;
+            // Also verify configured Hybrid RO Spring source (strictly read-only; NEVER stamp it).
+            if let Some(ref spring_dir) = config.spring_dir
+                && !spring_dir.as_os_str().is_empty()
+                && spring_dir.is_dir()
+            {
+                verify_hybrid_spring_source_identity_ro(
+                    spring_dir,
+                    config.spring_retained_dir.as_deref(),
+                    expected,
+                )?;
+            }
+            (
+                Some((expected.clone(), outcome, had_embedded_chain_id)),
+                Some(expected.clone()),
+            )
+        } else {
+            let existing = Self::read_persisted_identity(dir)?;
+            if let (Some(found), Some(cfg_cid)) = (&existing, config.chain_id)
+                && !cfg_cid.is_zero()
+                && found.chain_id != cfg_cid
+            {
+                return Err(BlockLogError::IdentityMismatch(format!(
+                    "block log at {} belongs to chain_id {}, refusing to open against configured chain_id {cfg_cid}",
+                    dir.display(),
+                    found.chain_id
+                )));
+            }
+            (None, existing)
+        };
+
         let auto_mode = config.format == BlockLogFormat::Auto;
         let detected = detect_on_disk_format(dir, config.retained_dir.as_deref())?;
         let effective = match (config.format, detected) {
@@ -2478,7 +2735,60 @@ impl BlockLog {
             BlockLogFormat::Hybrid => Box::new(HybridBlockLog::open(dir, &config, auto_mode)?),
         };
 
-        Ok(Self { backend })
+        // Verify cryptographic hash-chain continuity across every retained/active/Hybrid segment
+        // boundary BEFORE stamping `block_identity.bin`. When an unstamped log is about to be
+        // stamped, require decodable block headers matching their indexed block_id (failing closed
+        // with `Corrupt` rather than silently stamping over corrupt boundary payloads).
+        let strict_header_check = !config.read_only
+            && matches!(
+                identity_plan,
+                Some((
+                    _,
+                    BlockLogIdentityCheckOutcome::UnstampedSpringMigratable,
+                    _
+                ))
+            );
+        if verify_boundaries {
+            verify_segment_boundary_linkage(backend.as_ref(), strict_header_check)?;
+        }
+
+        if !config.read_only
+            && let Some((expected, outcome, had_embedded_chain_id)) = identity_plan
+            && matches!(
+                outcome,
+                BlockLogIdentityCheckOutcome::UnstampedEmpty
+                    | BlockLogIdentityCheckOutcome::UnstampedSpringMigratable
+            )
+        {
+            if outcome == BlockLogIdentityCheckOutcome::UnstampedSpringMigratable
+                && !had_embedded_chain_id
+            {
+                if state_anchor_bound {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        format = ?backend.format(),
+                        chain_id = %expected.chain_id,
+                        binding = "bound_to_finalized_state",
+                        "stamping unstamped non-empty Spring BlockLog (no pre-existing Spring/Hybrid chain_id; bound to co-located finalized state by block ID)"
+                    );
+                } else {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        format = ?backend.format(),
+                        chain_id = %expected.chain_id,
+                        binding = "unbound",
+                        "stamping unstamped non-empty Spring BlockLog UNBOUND (no pre-existing Spring/Hybrid chain_id and no overlapping/adjacent finalized state block ID available); identity bound solely from configured chain_id"
+                    );
+                }
+            }
+            cleanup_stale_block_identity_tmp_files(dir);
+            write_block_identity_atomic(dir, &expected)?;
+        }
+
+        Ok(Self {
+            backend,
+            persisted_identity: active_identity,
+        })
     }
 
     /// Returns the active concrete storage backend format (`NativeV1`, `NativeV2`, `Spring`, or
@@ -2895,6 +3205,456 @@ fn detect_zstd_frame_blocks(
 }
 
 // =============================================================================
+// Persisted BlockLog Identity Sidecar (`block_identity.bin`) & Boundary Linkage
+// =============================================================================
+
+fn verify_segment_boundary_linkage(
+    backend: &dyn AppendOnlyBackend,
+    strict_header_check: bool,
+) -> Result<(), BlockLogError> {
+    for (prev_bn, next_bn) in backend.segment_boundary_heights() {
+        let (Some(prev_id), Some(next_id), Some(next_raw)) = (
+            backend.get_block_id_by_num(prev_bn)?,
+            backend.get_block_id_by_num(next_bn)?,
+            backend.get_raw_block_by_num(next_bn)?,
+        ) else {
+            continue;
+        };
+        let mut reader = FcReader::new(&next_raw);
+        let header = match BlockHeader::fc_decode(&mut reader) {
+            Ok(h) => h,
+            Err(err) => {
+                if strict_header_check {
+                    return Err(BlockLogError::Corrupt(format!(
+                        "corrupt block #{next_bn} header at segment boundary #{prev_bn}->#{next_bn} while verifying unstamped block log: {err}"
+                    )));
+                }
+                tracing::warn!(
+                    prev_bn,
+                    next_bn,
+                    indexed_id = %next_id,
+                    error = %err,
+                    "skipping cross-segment header.previous continuity check: block payload is not a decodable signed block header"
+                );
+                continue;
+            }
+        };
+        let decoded_id = match header.block_id() {
+            Ok(id) => id,
+            Err(err) => {
+                if strict_header_check {
+                    return Err(BlockLogError::Corrupt(format!(
+                        "corrupt block #{next_bn} header at segment boundary #{prev_bn}->#{next_bn}: failed computing block_id: {err}"
+                    )));
+                }
+                tracing::warn!(
+                    prev_bn,
+                    next_bn,
+                    indexed_id = %next_id,
+                    error = %err,
+                    "skipping cross-segment header.previous continuity check: failed computing header block_id"
+                );
+                continue;
+            }
+        };
+        if decoded_id != next_id {
+            if strict_header_check {
+                return Err(BlockLogError::Corrupt(format!(
+                    "corrupt block #{next_bn} at segment boundary #{prev_bn}->#{next_bn}: indexed block_id {next_id} disagrees with decoded header block_id {decoded_id}"
+                )));
+            }
+            tracing::warn!(
+                prev_bn,
+                next_bn,
+                indexed_id = %next_id,
+                decoded_id = %decoded_id,
+                "skipping cross-segment header.previous continuity check: indexed block_id disagrees with decoded header block_id"
+            );
+            continue;
+        }
+        if header.previous != prev_id {
+            return Err(BlockLogError::IdentityMismatch(format!(
+                "block log segment boundary continuity failure between block #{prev_bn} ({prev_id}) and block #{next_bn} ({next_id}, header.previous={}): retained or active segment belongs to a different chain or fork",
+                header.previous
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_block_identity_file(dir: &Path) -> Result<Option<PersistedIdentity>, BlockLogError> {
+    let path = dir.join(BLOCK_IDENTITY_FILENAME);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(BlockLogError::Io(err)),
+    };
+    let max_read = (MAX_PERSISTED_IDENTITY_ENCODED_BYTES + 1) as u64;
+    let mut buf = Vec::with_capacity(MAX_PERSISTED_IDENTITY_ENCODED_BYTES.min(512));
+    file.take(max_read).read_to_end(&mut buf)?;
+    PersistedIdentity::decode_exact(&buf)
+        .map(Some)
+        .map_err(|err| {
+            BlockLogError::Corrupt(format!(
+                "corrupt block log identity sidecar {}: {err}",
+                path.display()
+            ))
+        })
+}
+
+fn read_hybrid_cutoff_manifest_ro(
+    dir: &Path,
+) -> Result<Option<(HybridCutoffManifest, Option<Checksum256>)>, BlockLogError> {
+    let cutoff_path = dir.join(HYBRID_CUTOFF_FILENAME);
+    let raw = match fs::read_to_string(&cutoff_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(BlockLogError::Io(err)),
+    };
+    let manifest: HybridCutoffManifest = toml::from_str(&raw).map_err(|err| {
+        BlockLogError::Corrupt(format!("failed parsing {}: {err}", cutoff_path.display()))
+    })?;
+    if manifest.version != HYBRID_CUTOFF_VERSION {
+        return Err(BlockLogError::Corrupt(format!(
+            "unsupported {} version {} in {} (expected {HYBRID_CUTOFF_VERSION})",
+            HYBRID_CUTOFF_FILENAME,
+            manifest.version,
+            cutoff_path.display()
+        )));
+    }
+    let trimmed = manifest.chain_id.trim();
+    let cid = if trimmed.is_empty() {
+        None
+    } else {
+        let parsed = Checksum256::from_str(trimmed).map_err(|err| {
+            BlockLogError::Corrupt(format!(
+                "invalid chain_id '{}' in {}: {err}",
+                manifest.chain_id,
+                cutoff_path.display()
+            ))
+        })?;
+        (!parsed.is_zero()).then_some(parsed)
+    };
+    Ok(Some((manifest, cid)))
+}
+
+fn dir_has_rotated_spring_blocks(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.path().is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| parse_segment_filename(name, "blocks", "log").is_some())
+    })
+}
+
+fn build_spring_ro_config_for_inspection(
+    spring_dir: &Path,
+    retained_dir: Option<&Path>,
+) -> SpringBlockLogConfig {
+    let mut cfg = SpringBlockLogConfig::new(spring_dir);
+    if let Some(ret) = retained_dir {
+        cfg.retained_dir = ret.to_path_buf();
+    } else if !dir_has_rotated_spring_blocks(&spring_dir.join("retained"))
+        && dir_has_rotated_spring_blocks(spring_dir)
+    {
+        cfg.retained_dir = PathBuf::new();
+    }
+    cfg
+}
+
+fn inspect_spring_block_log_chain_id_ro(
+    spring_dir: &Path,
+    retained_dir: Option<&Path>,
+) -> Result<Option<Checksum256>, BlockLogError> {
+    if !spring_dir.is_dir() {
+        return Ok(None);
+    }
+    let cfg = build_spring_ro_config_for_inspection(spring_dir, retained_dir);
+    match SpringBlockLog::open_ro(cfg) {
+        Ok(spring) => Ok(spring.chain_id().filter(|c| !c.is_zero())),
+        Err(BlockLogError::ReadOnlyRecoveryRequired(_)) => {
+            // Active `blocks.log` has a torn tail awaiting writable bounded recovery, so still
+            // verify its preamble `chain_id` directly read-only.
+            let active_path = spring_dir.join("blocks.log");
+            let file = File::open(&active_path)?;
+            let len = file.metadata()?.len();
+            let preamble = crate::block_log_spring::parse_spring_preamble(&file, len)?;
+            Ok((!preamble.chain_id.is_zero()).then_some(preamble.chain_id))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn inspect_block_log_embedded_chain_id_ro(
+    dir: &Path,
+    retained_dir: Option<&Path>,
+) -> Result<Option<Checksum256>, BlockLogError> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    if let Some((manifest, manifest_cid)) = read_hybrid_cutoff_manifest_ro(dir)? {
+        let spring_dir = resolve_manifest_path(dir, &manifest.spring_dir);
+        let spring_cid = if spring_dir.is_dir() {
+            let spring_ret = manifest
+                .spring_retained_dir
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            inspect_spring_block_log_chain_id_ro(&spring_dir, spring_ret)?
+        } else {
+            None
+        };
+        if let (Some(m_cid), Some(s_cid)) = (manifest_cid, spring_cid)
+            && m_cid != s_cid
+        {
+            return Err(BlockLogError::IdentityMismatch(format!(
+                "block log {} records chain_id {m_cid}, conflicting with read-only Spring source {} ({s_cid})",
+                dir.join(HYBRID_CUTOFF_FILENAME).display(),
+                spring_dir.display()
+            )));
+        }
+        return Ok(manifest_cid.or(spring_cid));
+    }
+
+    if detect_on_disk_format(dir, retained_dir)? == Some(BlockLogFormat::Spring) {
+        return inspect_spring_block_log_chain_id_ro(dir, retained_dir);
+    }
+    Ok(None)
+}
+
+fn verify_hybrid_spring_source_identity_ro(
+    spring_dir: &Path,
+    retained_dir: Option<&Path>,
+    expected: &PersistedIdentity,
+) -> Result<(), BlockLogError> {
+    if !spring_dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(found) = read_block_identity_file(spring_dir)?
+        && let Some(mismatch) = expected.describe_mismatch(&found)
+    {
+        return Err(BlockLogError::IdentityMismatch(format!(
+            "Hybrid read-only Spring block log at {} persisted identity mismatch: {mismatch} (found: {found}; expected: {expected})",
+            spring_dir.display()
+        )));
+    }
+    if let Some(found_cid) = inspect_spring_block_log_chain_id_ro(spring_dir, retained_dir)?
+        && found_cid != expected.chain_id
+    {
+        return Err(BlockLogError::IdentityMismatch(format!(
+            "Hybrid read-only Spring block log at {} belongs to chain_id {found_cid}, refusing to open against expected chain_id {}",
+            spring_dir.display(),
+            expected.chain_id
+        )));
+    }
+    Ok(())
+}
+
+fn verify_segment_boundaries_read_only_if_readable(
+    dir: &Path,
+    detected: Option<BlockLogFormat>,
+    retained_dir: Option<&Path>,
+    expected_chain_id: Checksum256,
+    strict_header_check: bool,
+) -> Result<(), BlockLogError> {
+    match detected {
+        Some(BlockLogFormat::NativeV2) => {
+            let mut ro_cfg = BlockLogConfig::native_v2().with_read_only(true);
+            ro_cfg.retained_dir = retained_dir.map(Path::to_path_buf);
+            if let Some(fb) = detect_zstd_frame_blocks(dir, retained_dir)? {
+                ro_cfg.frame_blocks = fb;
+            }
+            let backend = match NativeV2BlockLog::open(dir, &ro_cfg) {
+                Ok(v2) => v2,
+                Err(BlockLogError::IdentityMismatch(msg)) => {
+                    return Err(BlockLogError::IdentityMismatch(msg));
+                }
+                // Torn tail / pending writable recovery in RO mode is deferred to writable open.
+                Err(_) => return Ok(()),
+            };
+            verify_segment_boundary_linkage(&backend, strict_header_check)
+        }
+        Some(BlockLogFormat::Spring) => {
+            let mut scfg = build_spring_ro_config_for_inspection(dir, retained_dir);
+            scfg.chain_id = Some(expected_chain_id);
+            let spring = match SpringBlockLog::open_ro(scfg) {
+                Ok(spring) => spring,
+                Err(BlockLogError::IdentityMismatch(msg)) => {
+                    return Err(BlockLogError::IdentityMismatch(msg));
+                }
+                Err(BlockLogError::ReadOnlyRecoveryRequired(_)) => return Ok(()),
+                Err(_) => return Ok(()),
+            };
+            let backend = SpringBlockLogBackend { inner: spring };
+            verify_segment_boundary_linkage(&backend, strict_header_check)
+        }
+        Some(BlockLogFormat::Hybrid) => {
+            let mut ro_cfg = BlockLogConfig::default()
+                .with_read_only(true)
+                .with_chain_id(expected_chain_id);
+            ro_cfg.format = BlockLogFormat::Hybrid;
+            ro_cfg.retained_dir = retained_dir.map(Path::to_path_buf);
+            let hy = match HybridBlockLog::open(dir, &ro_cfg, true) {
+                Ok(hy) => hy,
+                Err(BlockLogError::IdentityMismatch(msg)) => {
+                    return Err(BlockLogError::IdentityMismatch(msg));
+                }
+                Err(BlockLogError::ReadOnlyRecoveryRequired(_)) => return Ok(()),
+                Err(_) => return Ok(()),
+            };
+            verify_segment_boundary_linkage(&hy, strict_header_check)
+        }
+        Some(BlockLogFormat::NativeV1 | BlockLogFormat::Auto) | None => Ok(()),
+    }
+}
+
+fn verify_block_log_identity_read_only_inner(
+    dir: &Path,
+    expected: &PersistedIdentity,
+    retained_dir: Option<&Path>,
+    verify_boundaries: bool,
+) -> Result<BlockLogIdentityCheckOutcome, BlockLogError> {
+    expected.validate().map_err(|e| {
+        BlockLogError::IdentityMismatch(format!("invalid expected block log identity: {e}"))
+    })?;
+
+    if !dir.exists() {
+        return Ok(BlockLogIdentityCheckOutcome::UnstampedEmpty);
+    }
+
+    let persisted = read_block_identity_file(dir)?;
+    let hybrid_info = read_hybrid_cutoff_manifest_ro(dir)?;
+    if let Some((ref manifest, _)) = hybrid_info {
+        let spring_dir = resolve_manifest_path(dir, &manifest.spring_dir);
+        let spring_ret = manifest
+            .spring_retained_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(Path::new);
+        verify_hybrid_spring_source_identity_ro(&spring_dir, spring_ret, expected)?;
+    }
+
+    let detected = detect_on_disk_format(dir, retained_dir)?;
+    let embedded_cid = inspect_block_log_embedded_chain_id_ro(dir, retained_dir)?;
+
+    if let Some(found) = persisted {
+        if let Some(mismatch) = expected.describe_mismatch(&found) {
+            return Err(BlockLogError::IdentityMismatch(format!(
+                "block log persisted identity mismatch at {}: {mismatch} (found: {found}; expected: {expected})",
+                dir.display()
+            )));
+        }
+        if let Some(cid) = embedded_cid
+            && !cid.is_zero()
+            && cid != expected.chain_id
+        {
+            return Err(BlockLogError::IdentityMismatch(format!(
+                "block log at {} belongs to chain_id {cid}, contradicting expected chain_id {}",
+                dir.display(),
+                expected.chain_id
+            )));
+        }
+        if verify_boundaries {
+            verify_segment_boundaries_read_only_if_readable(
+                dir,
+                detected,
+                retained_dir,
+                expected.chain_id,
+                false,
+            )?;
+        }
+        return Ok(BlockLogIdentityCheckOutcome::Matched);
+    }
+
+    let has_existing_artifacts = detected.is_some()
+        || dir.join("blocks.index").is_file()
+        || dir.join("blocks_active.zidx").is_file();
+    if !has_existing_artifacts {
+        return Ok(BlockLogIdentityCheckOutcome::UnstampedEmpty);
+    }
+
+    // Existing non-empty unstamped block log (`beta.2`): strictly Spring-only migration.
+    if !expected.is_builtin_spring() {
+        return Err(BlockLogError::IdentityMismatch(format!(
+            "refusing to migrate unstamped non-empty block log at {} for non-Spring identity ({expected}): only built-in Spring may migrate unstamped block logs",
+            dir.display()
+        )));
+    }
+
+    if let Some(cid) = embedded_cid
+        && !cid.is_zero()
+        && cid != expected.chain_id
+    {
+        return Err(BlockLogError::IdentityMismatch(format!(
+            "unstamped block log at {} belongs to chain_id {cid}, refusing to open against expected chain_id {}",
+            dir.display(),
+            expected.chain_id
+        )));
+    }
+
+    if verify_boundaries {
+        verify_segment_boundaries_read_only_if_readable(
+            dir,
+            detected,
+            retained_dir,
+            expected.chain_id,
+            true,
+        )?;
+    }
+
+    Ok(BlockLogIdentityCheckOutcome::UnstampedSpringMigratable)
+}
+
+fn cleanup_stale_block_identity_tmp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with(BLOCK_IDENTITY_TMP_PREFIX)
+            && name.ends_with(".tmp")
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_block_identity_atomic(
+    dir: &Path,
+    identity: &PersistedIdentity,
+) -> Result<(), BlockLogError> {
+    let encoded = identity.encode().map_err(|err| {
+        BlockLogError::IdentityMismatch(format!("invalid block log persisted identity: {err}"))
+    })?;
+    let seq = BLOCK_IDENTITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = dir.join(format!("{BLOCK_IDENTITY_TMP_PREFIX}{pid}.{seq}.tmp"));
+    let dst_path = dir.join(BLOCK_IDENTITY_FILENAME);
+    let write_res = (|| -> Result<(), BlockLogError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(&encoded)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &dst_path)?;
+        sync_dir(dir)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+// =============================================================================
 // Explicit Offline Repair (PRR-057)
 // =============================================================================
 
@@ -2912,6 +3672,10 @@ pub struct BlockLogRepairOptions {
     /// Directory that receives copies of the original files. Defaults to a sibling directory
     /// `<dir-name>-repair-<unix_ms>`; it must not exist yet.
     pub backup_dir: Option<PathBuf>,
+    /// Optional expected canonical [`PersistedIdentity`] verified strictly BEFORE creating any
+    /// backup or truncating any block log file. Even when `None`, an existing corrupt
+    /// `block_identity.bin` fails closed before any file is touched.
+    pub expected_identity: Option<PersistedIdentity>,
 }
 
 impl BlockLogRepairOptions {
@@ -2924,7 +3688,15 @@ impl BlockLogRepairOptions {
             retained_dir: None,
             stride: DEFAULT_STRIDE,
             backup_dir: None,
+            expected_identity: None,
         }
+    }
+
+    /// Sets [`Self::expected_identity`] to fail closed on identity mismatch before touching disk.
+    #[must_use]
+    pub fn with_expected_identity(mut self, identity: PersistedIdentity) -> Self {
+        self.expected_identity = Some(identity);
+        self
     }
 }
 
@@ -2980,14 +3752,29 @@ pub fn repair_block_log(
             opts.format
         )));
     }
+    // Fail closed on corrupt `block_identity.bin` or mismatched expected identity BEFORE creating
+    // any backup directory or mutating/truncating any file. Never stamps an unstamped log.
+    // Metadata-only verification avoids rejecting the very corrupt active block record that
+    // `repair_block_log` is being asked to repair.
+    let _ = BlockLog::read_persisted_identity(dir)?;
+    if let Some(ref expected) = opts.expected_identity {
+        let _ = BlockLog::verify_identity_metadata_read_only(
+            dir,
+            expected,
+            opts.retained_dir.as_deref(),
+        )?;
+    }
 
     let candidates: &[&str] = match detected {
-        BlockLogFormat::NativeV1 | BlockLogFormat::Spring => &["blocks.log", "blocks.index"],
+        BlockLogFormat::NativeV1 | BlockLogFormat::Spring => {
+            &["blocks.log", "blocks.index", BLOCK_IDENTITY_FILENAME]
+        }
         BlockLogFormat::NativeV2 | BlockLogFormat::Hybrid => &[
             "blocks_active.zblk",
             "blocks_active.zidx",
             "blocks_tip.wal",
             "blocks_tip.wal.previous",
+            BLOCK_IDENTITY_FILENAME,
         ],
         BlockLogFormat::Auto => unreachable!("detect_on_disk_format never returns Auto"),
     };
@@ -3080,6 +3867,9 @@ fn default_repair_backup_dir(dir: &Path) -> Result<PathBuf, BlockLogError> {
     Ok(parent.join(format!("{name}-repair-{unix_ms}")))
 }
 
+/// Compact `(block_num, block_id, previous_id)` header extracted read-only from `fork_db.dat`.
+pub(crate) type ForkDbEntryHeader = (u32, Checksum256, Checksum256);
+
 /// Single reversible branch block stored inside [`ForkDbStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkDbEntry {
@@ -3093,38 +3883,108 @@ pub struct ForkDbEntry {
     pub raw_signed_block: Vec<u8>,
 }
 
+/// Outcome of a strictly read-only persisted-identity verification on `fork_db.dat` via
+/// [`ForkDbStore::verify_identity_read_only`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForkDbIdentityCheckOutcome {
+    /// `fork_db.dat` does not exist yet.
+    Missing,
+    /// Valid `ANTFRKDB` v2 file whose embedded [`PersistedIdentity`] matches `expected`.
+    Matched,
+    /// Valid legacy `ANTFRKDB` v1 (`beta.2`) file eligible for Spring-only migration after
+    /// co-located state/block-log root linkage verification.
+    UnstampedV1SpringMigratable,
+    /// Genuinely torn, zero-filled, truncated, bad-magic, or outer-CRC-failing file that
+    /// [`ForkDbStore::open_or_recover_with_identity`] is permitted to quarantine.
+    CorruptTornRecoverable(String),
+}
+
 /// Atomic crash-safe on-disk persistence store for reversible fork-database blocks across restarts.
 #[derive(Debug)]
 pub struct ForkDbStore {
     path: PathBuf,
     entries: BTreeMap<Checksum256, Arc<ForkDbEntry>>,
+    /// Bound canonical persisted identity (`Some` => persists `ANTFRKDB` v2; `None` => legacy v1).
+    identity: Option<PersistedIdentity>,
 }
 
 impl ForkDbStore {
-    /// Opens an existing `fork_db.dat` file (verifying magic, version, and IEEE CRC-32)
-    /// or initializes an empty store bound to `path`.
+    /// Opens an existing `fork_db.dat` file (accepting valid `ANTFRKDB` v1 or v2) or initializes
+    /// an empty store bound to `path` without binding a [`PersistedIdentity`].
+    ///
+    /// Legacy/test helper: if an existing v2 file is opened, its identity is preserved on
+    /// subsequent [`Self::persist`] calls. Production node startup MUST use
+    /// [`Self::open_with_identity`] or [`Self::open_or_recover_with_identity`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BlockLogError> {
         let path = path.as_ref().to_path_buf();
         match fs::read(&path) {
             Ok(bytes) => {
-                let entries = decode_fork_db_file(&bytes)?;
-                Ok(Self { path, entries })
+                let decoded = decode_fork_db_file(&bytes, None)?;
+                Ok(Self {
+                    path,
+                    entries: decoded.entries,
+                    identity: decoded.identity,
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 path,
                 entries: BTreeMap::new(),
+                identity: None,
             }),
             Err(e) => Err(BlockLogError::Io(e)),
         }
     }
 
-    /// Crash-resilient opener for `fork_db.dat` during full-node startup.
+    /// Opens `fork_db.dat` with fail-closed canonical [`PersistedIdentity`] verification and
+    /// atomic v2 stamping/migration:
+    /// - Missing file: immediately creates and atomically stamps an empty v2 `fork_db.dat` with
+    ///   `expected` (before any entry is inserted).
+    /// - Existing v2 file: requires exact [`PersistedIdentity`] match, else fails closed with
+    ///   [`BlockLogError::IdentityMismatch`] without modifying disk.
+    /// - Existing v1 (`beta.2`) file: refuses non-Spring identities with
+    ///   [`BlockLogError::IdentityMismatch`] without modifying disk; for built-in Spring,
+    ///   loads entries, binds `expected`, and atomically upgrades `fork_db.dat` to v2 in-dir.
+    /// - Future format version (`version > 2`) or intact-CRC invalid embedded identity: fails
+    ///   closed with [`BlockLogError::IdentityMismatch`] without modifying disk.
+    pub fn open_with_identity(
+        path: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+    ) -> Result<Self, BlockLogError> {
+        expected.validate().map_err(|e| {
+            BlockLogError::IdentityMismatch(format!("invalid expected fork_db identity: {e}"))
+        })?;
+        let path = path.as_ref().to_path_buf();
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let decoded = decode_fork_db_file(&bytes, Some(expected))?;
+                let needs_v1_upgrade = decoded.version == FORK_DB_VERSION_V1;
+                let store = Self {
+                    path,
+                    entries: decoded.entries,
+                    identity: Some(expected.clone()),
+                };
+                if needs_v1_upgrade {
+                    store.persist()?;
+                }
+                Ok(store)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let store = Self {
+                    path,
+                    entries: BTreeMap::new(),
+                    identity: Some(expected.clone()),
+                };
+                store.persist()?;
+                Ok(store)
+            }
+            Err(e) => Err(BlockLogError::Io(e)),
+        }
+    }
+
+    /// Crash-resilient opener for `fork_db.dat` (legacy no-identity helper).
     ///
-    /// First removes any orphan `fork_db.dat.tmp.*` files left behind by an abrupt power cut
-    /// mid-persist. If `fork_db.dat` itself was torn or zero-filled by a power loss (failing
-    /// magic/version/CRC-32 validation), quarantines the corrupt file to `<name>.corrupt` and
-    /// returns an empty [`ForkDbStore`] alongside `Some(reason)` so the node seamlessly resumes
-    /// from finalized MDBX/Redb + `BlockLog` + P2P instead of blocking boot.
+    /// Quarantines ONLY [`BlockLogError::Corrupt`] (torn/zero-filled/CRC-corrupt files).
+    /// NEVER quarantines [`BlockLogError::IdentityMismatch`].
     pub fn open_or_recover(
         path: impl AsRef<Path>,
     ) -> Result<(Self, Option<String>), BlockLogError> {
@@ -3141,6 +4001,7 @@ impl ForkDbStore {
                     Self {
                         path,
                         entries: BTreeMap::new(),
+                        identity: None,
                     },
                     Some(reason),
                 ))
@@ -3149,10 +4010,132 @@ impl ForkDbStore {
         }
     }
 
+    /// Crash-resilient opener for `fork_db.dat` during full-node startup with fail-closed
+    /// [`PersistedIdentity`] enforcement.
+    ///
+    /// First validates `expected`, cleans orphan `fork_db.dat.tmp.*` files in the same directory,
+    /// and opens via [`Self::open_with_identity`]:
+    /// - ONLY [`BlockLogError::Corrupt`] (torn/truncated/bad-magic/outer-CRC-failing files) is
+    ///   quarantined to `<name>.dat.corrupt`, followed by immediately stamping a fresh empty v2
+    ///   `fork_db.dat` bound to `expected`.
+    /// - [`BlockLogError::IdentityMismatch`] (wrong chain/profile/module/schema v2, future
+    ///   version `> 2`, intact-CRC corrupt embedded identity, or non-Spring v1) is **NEVER**
+    ///   quarantined: the file is left untouched on disk and startup refuses.
+    pub fn open_or_recover_with_identity(
+        path: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+    ) -> Result<(Self, Option<String>), BlockLogError> {
+        expected.validate().map_err(|e| {
+            BlockLogError::IdentityMismatch(format!("invalid expected fork_db identity: {e}"))
+        })?;
+        let path = path.as_ref().to_path_buf();
+        cleanup_orphan_fork_db_temps(&path);
+        match Self::open_with_identity(&path, expected) {
+            Ok(store) => Ok((store, None)),
+            Err(BlockLogError::Corrupt(reason)) => {
+                let corrupt_path = path.with_extension("dat.corrupt");
+                if fs::rename(&path, &corrupt_path).is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                let store = Self {
+                    path,
+                    entries: BTreeMap::new(),
+                    identity: Some(expected.clone()),
+                };
+                store.persist()?;
+                Ok((store, Some(reason)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Strictly read-only inspection of the embedded [`PersistedIdentity`] inside `fork_db.dat`.
+    ///
+    /// Returns `Ok(None)` if `path` does not exist or is a valid legacy v1 file, `Ok(Some(id))`
+    /// for a valid v2 file, `Err(BlockLogError::IdentityMismatch)` for future version `> 2` or
+    /// valid-CRC invalid embedded identity, and `Err(BlockLogError::Corrupt)` for torn/CRC-corrupt
+    /// files. Never creates, cleans, quarantines, or writes any file.
+    pub fn read_persisted_identity(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<PersistedIdentity>, BlockLogError> {
+        let path = path.as_ref();
+        match fs::read(path) {
+            Ok(bytes) => Ok(decode_fork_db_file(&bytes, None)?.identity),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(BlockLogError::Io(e)),
+        }
+    }
+
+    /// Strictly read-only verification of `fork_db.dat` against `expected`.
+    ///
+    /// Never creates files, cleans orphan temps, quarantines, or upgrades v1 -> v2.
+    /// - Refuses with `Err(BlockLogError::IdentityMismatch)` on wrong-chain/wrong-profile v2,
+    ///   future version `> 2`, intact-CRC corrupt embedded identity, or v1 under non-Spring.
+    /// - Returns `Ok(ForkDbIdentityCheckOutcome::CorruptTornRecoverable(reason))` for genuinely
+    ///   torn/zero-filled/bad-magic/CRC-failing files so [`Self::open_or_recover_with_identity`]
+    ///   can quarantine them on writable startup.
+    pub fn verify_identity_read_only(
+        path: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+    ) -> Result<ForkDbIdentityCheckOutcome, BlockLogError> {
+        expected.validate().map_err(|e| {
+            BlockLogError::IdentityMismatch(format!("invalid expected fork_db identity: {e}"))
+        })?;
+        let path = path.as_ref();
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(ForkDbIdentityCheckOutcome::Missing);
+            }
+            Err(e) => return Err(BlockLogError::Io(e)),
+        };
+        match decode_fork_db_file(&bytes, Some(expected)) {
+            Ok(decoded) if decoded.version == FORK_DB_VERSION_V1 => {
+                Ok(ForkDbIdentityCheckOutcome::UnstampedV1SpringMigratable)
+            }
+            Ok(_) => Ok(ForkDbIdentityCheckOutcome::Matched),
+            Err(BlockLogError::Corrupt(reason)) => {
+                Ok(ForkDbIdentityCheckOutcome::CorruptTornRecoverable(reason))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Strictly read-only extraction of `(block_num, block_id, previous_id)` headers from a valid
+    /// legacy `ANTFRKDB` v1 file for pre-migration root-vs-state/block-log linkage checks.
+    ///
+    /// Returns `Ok(None)` if `path` is missing or already v2. Never mutates disk.
+    pub(crate) fn read_v1_entry_headers_read_only(
+        path: &Path,
+    ) -> Result<Option<Vec<ForkDbEntryHeader>>, BlockLogError> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(BlockLogError::Io(e)),
+        };
+        let decoded = decode_fork_db_file(&bytes, None)?;
+        if decoded.version != FORK_DB_VERSION_V1 {
+            return Ok(None);
+        }
+        let mut headers: Vec<(u32, Checksum256, Checksum256)> = decoded
+            .entries
+            .values()
+            .map(|e| (e.block_num, e.block_id, e.previous_id))
+            .collect();
+        headers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(Some(headers))
+    }
+
     /// Returns the filesystem path managed by this store.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the canonical [`PersistedIdentity`] bound to this store, if any.
+    #[must_use]
+    pub fn persisted_identity(&self) -> Option<&PersistedIdentity> {
+        self.identity.as_ref()
     }
 
     /// Inserts or replaces a reversible fork-db block entry in memory.
@@ -3225,7 +4208,7 @@ impl ForkDbStore {
     /// `file.sync_all()` and parent-directory `fsync` when `sync == false` (used during live
     /// sync under `durability = "none"`; clean shutdown always calls [`Self::persist`]).
     pub fn persist_with_sync(&self, sync: bool) -> Result<(), BlockLogError> {
-        let encoded = encode_fork_db_file(&self.entries)?;
+        let encoded = encode_fork_db_file(&self.entries, self.identity.as_ref())?;
         let parent = self
             .path
             .parent()
@@ -3287,8 +4270,15 @@ fn cleanup_orphan_fork_db_temps(path: &Path) {
     }
 }
 
+struct DecodedForkDb {
+    version: u32,
+    identity: Option<PersistedIdentity>,
+    entries: BTreeMap<Checksum256, Arc<ForkDbEntry>>,
+}
+
 fn encode_fork_db_file(
     entries: &BTreeMap<Checksum256, Arc<ForkDbEntry>>,
+    identity: Option<&PersistedIdentity>,
 ) -> Result<Vec<u8>, BlockLogError> {
     let mut ordered: Vec<&ForkDbEntry> = entries.values().map(Arc::as_ref).collect();
     ordered.sort_by(|a, b| {
@@ -3299,9 +4289,25 @@ fn encode_fork_db_file(
 
     let count = u32::try_from(ordered.len())
         .map_err(|_| BlockLogError::Corrupt("fork_db entry count overflow".into()))?;
-    let mut out = Vec::with_capacity(16 + ordered.len() * 80);
+    let identity_bytes = match identity {
+        Some(id) => Some(id.encode().map_err(|err| {
+            BlockLogError::IdentityMismatch(format!("invalid fork_db persisted identity: {err}"))
+        })?),
+        None => None,
+    };
+    let header_extra = identity_bytes.as_ref().map_or(0, |b| 4 + b.len());
+    let mut out = Vec::with_capacity(20 + header_extra + ordered.len() * 80);
     out.extend_from_slice(&FORK_DB_MAGIC);
-    out.extend_from_slice(&FORK_DB_VERSION.to_le_bytes());
+    if let Some(ref id_bytes) = identity_bytes {
+        let id_len = u32::try_from(id_bytes.len()).map_err(|_| {
+            BlockLogError::IdentityMismatch("fork_db identity length overflow".into())
+        })?;
+        out.extend_from_slice(&FORK_DB_VERSION.to_le_bytes());
+        out.extend_from_slice(&id_len.to_le_bytes());
+        out.extend_from_slice(id_bytes);
+    } else {
+        out.extend_from_slice(&FORK_DB_VERSION_V1.to_le_bytes());
+    }
     out.extend_from_slice(&count.to_le_bytes());
 
     for e in ordered {
@@ -3321,31 +4327,108 @@ fn encode_fork_db_file(
 
 fn decode_fork_db_file(
     bytes: &[u8],
-) -> Result<BTreeMap<Checksum256, Arc<ForkDbEntry>>, BlockLogError> {
-    if bytes.len() < 20 {
+    expected: Option<&PersistedIdentity>,
+) -> Result<DecodedForkDb, BlockLogError> {
+    // Check order (fail-closed invariant):
+    // 1. Minimum length & magic
+    // 2. Version == 0 -> Corrupt
+    // 3. Outer CRC-32 -> Corrupt on mismatch (torn write)
+    // 4. Version > 2 (with valid magic + outer CRC) -> IdentityMismatch (NEVER quarantine!)
+    // 5. v2 embedded PersistedIdentity decode & match -> IdentityMismatch (NEVER quarantine!)
+    //    or v1 Spring-only check -> IdentityMismatch (NEVER quarantine!)
+    // 6. Pre-allocation entry count bound -> entries -> exact trailing-byte consumption.
+    if bytes.len() < 16 {
         return Err(BlockLogError::Corrupt("truncated fork_db file".into()));
     }
     let split = bytes.len() - 4;
-    let expected_crc = u32::from_le_bytes(bytes[split..].try_into().expect("4 bytes"));
-    if crc32_ieee(&bytes[..split]) != expected_crc {
-        return Err(BlockLogError::Corrupt("fork_db CRC-32 mismatch".into()));
-    }
     let body = &bytes[..split];
     if body[0..8] != FORK_DB_MAGIC {
         return Err(BlockLogError::Corrupt("invalid fork_db magic".into()));
     }
     let version = u32::from_le_bytes(body[8..12].try_into().expect("4 bytes"));
-    if version != FORK_DB_VERSION {
-        return Err(BlockLogError::Corrupt(format!(
-            "unsupported fork_db version {version}"
+    if version == 0 {
+        return Err(BlockLogError::Corrupt(
+            "unsupported fork_db version 0".into(),
+        ));
+    }
+    let expected_crc = u32::from_le_bytes(bytes[split..].try_into().expect("4 bytes"));
+    if crc32_ieee(body) != expected_crc {
+        return Err(BlockLogError::Corrupt("fork_db CRC-32 mismatch".into()));
+    }
+    if version > FORK_DB_VERSION {
+        return Err(BlockLogError::IdentityMismatch(format!(
+            "unsupported future fork_db version {version} (supported: 1..={FORK_DB_VERSION}); refusing to quarantine newer format"
         )));
     }
-    let count = u32::from_le_bytes(body[12..16].try_into().expect("4 bytes")) as usize;
 
-    let mut pos = 16usize;
+    let (identity, count, mut pos) = match version {
+        FORK_DB_VERSION_V1 => {
+            if body.len() < 16 {
+                return Err(BlockLogError::Corrupt("truncated fork_db v1 header".into()));
+            }
+            if let Some(exp) = expected
+                && !exp.is_builtin_spring()
+            {
+                return Err(BlockLogError::IdentityMismatch(format!(
+                    "refusing to open or migrate unstamped v1 fork_db.dat for non-Spring identity ({exp}): only built-in Spring may migrate v1 fork databases"
+                )));
+            }
+            let count = u32::from_le_bytes(body[12..16].try_into().expect("4 bytes")) as usize;
+            (None, count, 16usize)
+        }
+        FORK_DB_VERSION => {
+            if body.len() < 16 {
+                return Err(BlockLogError::IdentityMismatch(
+                    "fork_db v2 missing identity length field".into(),
+                ));
+            }
+            let identity_len =
+                u32::from_le_bytes(body[12..16].try_into().expect("4 bytes")) as usize;
+            if identity_len == 0
+                || identity_len > MAX_PERSISTED_IDENTITY_ENCODED_BYTES
+                || identity_len > body.len().saturating_sub(16)
+            {
+                return Err(BlockLogError::IdentityMismatch(format!(
+                    "invalid embedded identity length {identity_len} in fork_db v2 (max {MAX_PERSISTED_IDENTITY_ENCODED_BYTES})"
+                )));
+            }
+            let id_end = 16 + identity_len;
+            let found = PersistedIdentity::decode_exact(&body[16..id_end]).map_err(|err| {
+                BlockLogError::IdentityMismatch(format!(
+                    "invalid embedded persisted identity in fork_db v2: {err}"
+                ))
+            })?;
+            if let Some(exp) = expected
+                && let Some(mismatch) = exp.describe_mismatch(&found)
+            {
+                return Err(BlockLogError::IdentityMismatch(format!(
+                    "fork_db persisted identity mismatch: {mismatch} (found: {found}; expected: {exp})"
+                )));
+            }
+            if body.len().saturating_sub(id_end) < 4 {
+                return Err(BlockLogError::Corrupt(
+                    "truncated fork_db v2 entry count".into(),
+                ));
+            }
+            let count =
+                u32::from_le_bytes(body[id_end..id_end + 4].try_into().expect("4 bytes")) as usize;
+            (Some(found), count, id_end + 4)
+        }
+        _ => unreachable!("version validated above"),
+    };
+
+    // Bound `count` against remaining payload bytes BEFORE allocating any entry structures.
+    let max_entries = (body.len() - pos) / FORK_DB_ENTRY_HEADER_BYTES;
+    if count > max_entries {
+        return Err(BlockLogError::Corrupt(format!(
+            "fork_db declared entry count {count} exceeds maximum {max_entries} for {} remaining bytes",
+            body.len() - pos
+        )));
+    }
+
     let mut entries = BTreeMap::new();
     for _ in 0..count {
-        if pos + 72 > body.len() {
+        if pos + FORK_DB_ENTRY_HEADER_BYTES > body.len() {
             return Err(BlockLogError::Corrupt(
                 "truncated fork_db entry header".into(),
             ));
@@ -3357,8 +4440,8 @@ fn decode_fork_db_file(
             Checksum256::from_bytes(body[pos + 36..pos + 68].try_into().expect("32 bytes"));
         let raw_len =
             u32::from_le_bytes(body[pos + 68..pos + 72].try_into().expect("4 bytes")) as usize;
-        pos += 72;
-        if raw_len > MAX_RECORD_PAYLOAD_BYTES || pos + raw_len > body.len() {
+        pos += FORK_DB_ENTRY_HEADER_BYTES;
+        if raw_len > MAX_RECORD_PAYLOAD_BYTES || raw_len > body.len() - pos {
             return Err(BlockLogError::Corrupt(
                 "truncated fork_db entry payload".into(),
             ));
@@ -3382,7 +4465,11 @@ fn decode_fork_db_file(
         ));
     }
 
-    Ok(entries)
+    Ok(DecodedForkDb {
+        version,
+        identity,
+        entries,
+    })
 }
 
 #[cfg(test)]

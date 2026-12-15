@@ -744,6 +744,40 @@ impl SpringBlockLog {
         sealed_blocks + active_blocks
     }
 
+    /// Returns adjacent `(prev_last_block_num, next_first_block_num)` pairs across all retained
+    /// Spring segments and the transition into the active `blocks.log`.
+    ///
+    /// Used at open time to verify cryptographic hash-chain continuity (`header.previous ==
+    /// prev_block_id`) across retained segments in addition to per-segment preamble `chain_id`
+    /// reconciliation.
+    #[must_use]
+    pub(crate) fn segment_boundary_heights(&self) -> Vec<(u32, u32)> {
+        let mut ranges: Vec<(u32, u32)> = self
+            .catalog
+            .segments()
+            .iter()
+            .filter_map(|seg| {
+                self.sealed_info
+                    .get(&seg.first_block_num)
+                    .filter(|info| info.block_count > 0)
+                    .map(|info| (info.available_first_block_num, info.last_block_num))
+            })
+            .collect();
+        if let Some(ref active) = self.active
+            && let (Some(f), Some(l)) = (active.first_block_num(), active.last_block_num())
+        {
+            ranges.push((f, l));
+        }
+        ranges
+            .windows(2)
+            .filter_map(|w| {
+                let prev_last = w[0].1;
+                let next_first = w[1].0;
+                (next_first == prev_last.saturating_add(1)).then_some((prev_last, next_first))
+            })
+            .collect()
+    }
+
     /// Returns aggregated [`BlockLogStats`] across retained and active segments.
     #[must_use]
     pub fn stats(&self) -> BlockLogStats {
@@ -1835,7 +1869,7 @@ fn open_existing_active_segment(
 
     // Tier 4 (RW fallback): BOTH `blocks.index` missing/corrupt AND `blocks.log` has a torn tail.
     if read_only {
-        return Err(BlockLogError::Corrupt(
+        return Err(BlockLogError::ReadOnlyRecoveryRequired(
             "Spring blocks.log has corrupt tail or unreadable index in read-only mode".into(),
         ));
     }
@@ -2681,7 +2715,7 @@ fn reconcile_chain_identity(
             && preamble.chain_id != Checksum256::ZERO
             && expected_cid != preamble.chain_id
         {
-            return Err(BlockLogError::Corrupt(format!(
+            return Err(BlockLogError::IdentityMismatch(format!(
                 "Spring blocks.log chain_id {} disagrees with expected chain_id {expected_cid}",
                 preamble.chain_id
             )));

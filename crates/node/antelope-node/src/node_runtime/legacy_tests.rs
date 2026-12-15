@@ -1375,7 +1375,7 @@ async fn fresh_hybrid_genesis_archive_interrupt_midway_resumes_cleanly() -> Resu
         let bl_cfg = runtime_block_log_config(
             &blocks_dir,
             &storage_init,
-            cfg.chain_id,
+            PersistedIdentity::for_profile(cfg.spec.extensions.profile, cfg.chain_id),
             Some(genesis.spring_genesis.to_fc_bytes()?),
         )?;
         let _log = BlockLog::open_with_config(&blocks_dir, bl_cfg)?;
