@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use antelope_chain::ExecutionTier;
+use antelope_chain::{ExecutionTier, SavannaChainController};
 use antelope_node::block_log::{
     BLOCK_IDENTITY_FILENAME, BlockLog, BlockLogConfig, BlockLogError, ForkDbEntry, ForkDbStore,
 };
@@ -38,7 +38,7 @@ use antelope_profile_test_v0::{
     TEST_V0_DESCRIPTOR, TEST_V0_MODULE, TEST_V0_MODULE_NAME, TEST_V0_MODULE_VERSION,
     TEST_V0_PROFILE_ID, TEST_V0_STORAGE_SCHEMA_VERSION,
 };
-use antelope_state::{ChainState, DurabilityMode, ReversibleLimits};
+use antelope_state::{ChainState, DurabilityMode, ReversibleLimits, SnapshotInput};
 use clap::Parser;
 use sha2::{Digest, Sha256};
 
@@ -1183,5 +1183,47 @@ fn constraint_17_startup_banner_logs_active_profile_and_all_compiled_in_modules_
     assert!(
         line.contains("test_v0 (antelope-profile-test-v0 v0.1.0)"),
         "{line}"
+    );
+}
+
+#[test]
+fn test_v0_spec_enables_declared_custom_features_in_savanna_controller() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let registry = ProfileRegistry::new(&[&TEST_V0_MODULE]).expect("registry with test_v0");
+
+    let telos_toml =
+        fs::read_to_string(specs_dir().join("telos-testnet.toml")).expect("read telos-testnet");
+    let patched = telos_toml
+        .replacen("[extensions]", "[extensions]\nprofile = \"test_v0\"", 1)
+        .replacen(
+            "custom_features = []",
+            "custom_features = [\"test_v0_custom_feature\"]",
+            1,
+        );
+    let spec_path = tmp.path().join("test_v0_custom_features.toml");
+    fs::write(&spec_path, patched).expect("write test_v0 custom_features spec");
+
+    let (spec, resolved) = registry
+        .load_and_resolve_spec(&spec_path)
+        .expect("resolve test_v0 spec");
+    assert!(!resolved.is_spring());
+    assert_eq!(resolved.profile_id(), TEST_V0_PROFILE_ID);
+
+    let snap_gz = workspace_root()
+        .join("crates/core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz");
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    state
+        .load_from_v8_snapshot(SnapshotInput::Path(&snap_gz))
+        .expect("load telos minimal v8 snapshot");
+
+    let ctrl = SavannaChainController::from_chain_state(spec, state)
+        .expect("construct SavannaChainController for test_v0");
+    assert!(
+        ctrl.features().has_custom_feature("test_v0_custom_feature"),
+        "non-Spring module without a custom feature hook must inherit spec.extensions.custom_features"
+    );
+    assert!(
+        !ctrl.features().has_custom_feature("undeclared_feature"),
+        "undeclared custom features must remain disabled"
     );
 }

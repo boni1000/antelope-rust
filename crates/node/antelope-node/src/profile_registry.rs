@@ -120,14 +120,33 @@ pub fn reject_unclaimed_extension_keys(
     Ok(())
 }
 
-/// Read-only view of resolved node startup options passed to
+/// Read-only view of curated, non-secret node startup options passed to
 /// [`ProfileModule::validate_node_config`].
 ///
-/// Exposes strictly shared references so profile validation hooks can inspect core node settings
-/// after core validation succeeds without mutating any core field.
-#[derive(Debug, Clone, Copy)]
+/// Exposes strictly shared references to safe operational settings so profile validation hooks can
+/// inspect core node configuration after core validation succeeds without mutating any core field
+/// or accessing signing/secret material (such as signature providers, API tokens, or TLS keys).
+#[derive(Clone, Copy)]
 pub struct NodeProfileConfigView<'a> {
     options: &'a ResolvedRunOptions,
+}
+
+impl fmt::Debug for NodeProfileConfigView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeProfileConfigView")
+            .field("backend", &self.backend())
+            .field("engine", &self.engine())
+            .field("data_dir", &self.data_dir())
+            .field("chain_id_override", &self.chain_id_override())
+            .field("has_snapshot", &self.has_snapshot())
+            .field("has_genesis_json", &self.has_genesis_json())
+            .field("has_genesis_block_log", &self.has_genesis_block_log())
+            .field("producer_names", &self.producer_names())
+            .field("p2p_listen", &self.p2p_listen())
+            .field("http_listen", &self.http_listen())
+            .field("ship_listen", &self.ship_listen())
+            .finish()
+    }
 }
 
 impl<'a> NodeProfileConfigView<'a> {
@@ -135,12 +154,6 @@ impl<'a> NodeProfileConfigView<'a> {
     #[must_use]
     pub const fn new(options: &'a ResolvedRunOptions) -> Self {
         Self { options }
-    }
-
-    /// Returns a shared reference to the underlying resolved run options.
-    #[must_use]
-    pub const fn options(&self) -> &'a ResolvedRunOptions {
-        self.options
     }
 
     /// Configured finalized state backend (`mem`, `redb`, or `mdbx`).

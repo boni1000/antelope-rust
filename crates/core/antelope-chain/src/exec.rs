@@ -2300,10 +2300,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             fs
         };
-        if spec.extensions.profile.is_spring() {
-            for custom in &spec.extensions.custom_features {
-                features.enable_custom_feature(custom.clone());
-            }
+        for custom in &spec.extensions.custom_features {
+            features.enable_custom_feature(custom.clone());
         }
 
         let wasm_cache = PreparedCache::new(tier, &wasm_cfg, cranelift_cache_dir)?;
