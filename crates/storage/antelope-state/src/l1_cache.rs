@@ -80,6 +80,14 @@ pub const MAX_L1_NEGATIVE_PCT: u8 = 50;
 /// Maximum number of hot contracts tracked in the Top-K warm-contract sketch.
 pub const L1_WARM_CONTRACTS_CAP: usize = 64;
 
+/// Per-shard sampling stride for [`WarmContractSketch`] updates (`1` in `64`, power of two).
+///
+/// Call `#0` on each shard (`prev == 0`) always samples, then calls `#1..#63` skip the sketch's
+/// `try_lock` and `Instant::now()` checks completely, reducing sketch overhead by 98.4% under
+/// steady-state traffic while keeping Top-N warm contract ranking accurate and letting single-read
+/// callers populate warm contracts immediately.
+pub const L1_WARM_SKETCH_SAMPLE_STRIDE: u64 = 64;
+
 /// All 13 physical [`StorageSlot`]s eligible for L1 point-lookup caching.
 pub const CACHEABLE_SLOTS: [StorageSlot; 13] = [
     StorageSlot::Account,
@@ -96,6 +104,38 @@ pub const CACHEABLE_SLOTS: [StorageSlot; 13] = [
     StorageSlot::ResourceLimits,
     StorageSlot::ResourceUsage,
 ];
+
+/// Compact count of cacheable [`StorageSlot`]s (`13`).
+pub const NUM_CACHEABLE_SLOTS: usize = CACHEABLE_SLOTS.len();
+
+const CACHEABLE_SLOT_LUT: [u8; NUM_STORAGE_SLOTS] = {
+    let mut lut = [u8::MAX; NUM_STORAGE_SLOTS];
+    let mut i = 0;
+    while i < NUM_CACHEABLE_SLOTS {
+        let slot_idx = CACHEABLE_SLOTS[i] as usize;
+        assert!(
+            lut[slot_idx] == u8::MAX,
+            "duplicate entry in CACHEABLE_SLOTS"
+        );
+        lut[slot_idx] = i as u8;
+        i += 1;
+    }
+    lut
+};
+
+const _: () = {
+    assert!(L1_WARM_SKETCH_SAMPLE_STRIDE.is_power_of_two());
+    assert!(NUM_CACHEABLE_SLOTS < u8::MAX as usize);
+    let mut i = 0;
+    while i < NUM_CACHEABLE_SLOTS {
+        let slot = CACHEABLE_SLOTS[i];
+        match cacheable_slot_index(slot) {
+            Some(idx) => assert!(idx == i),
+            None => panic!("CACHEABLE_SLOTS entry missing from cacheable_slot_index"),
+        }
+        i += 1;
+    }
+};
 
 /// Fixed memory budget reserved inside `capacity_bytes` for the Top-64 Space-Saving warm-contract
 /// sketch (`64` entries + index map + struct metadata <= `4 KiB`).
@@ -142,6 +182,19 @@ thread_local! {
     static READ_SCOPE_STACK: RefCell<Vec<(u64, u64, Option<u64>)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Maps a [`StorageSlot`] to its compact `0..NUM_CACHEABLE_SLOTS` counter index (`None` for
+/// excluded slots), matching [`CACHEABLE_SLOTS`] 1:1 via a single branch-minimal LUT load.
+#[inline]
+#[must_use]
+pub const fn cacheable_slot_index(slot: StorageSlot) -> Option<usize> {
+    let idx = CACHEABLE_SLOT_LUT[slot as usize];
+    if idx == u8::MAX {
+        None
+    } else {
+        Some(idx as usize)
+    }
+}
+
 /// Returns `true` iff `slot` is eligible for L1 point-lookup caching.
 ///
 /// Explicitly excludes `Code` (multi-MB WASM blobs already cached by `WasmModuleCache`),
@@ -151,22 +204,7 @@ thread_local! {
 #[inline]
 #[must_use]
 pub const fn is_slot_cacheable(slot: StorageSlot) -> bool {
-    matches!(
-        slot,
-        StorageSlot::Account
-            | StorageSlot::AccountMetadata
-            | StorageSlot::TableId
-            | StorageSlot::KeyValue
-            | StorageSlot::Index64
-            | StorageSlot::Index128
-            | StorageSlot::Index256
-            | StorageSlot::IndexDouble
-            | StorageSlot::IndexLongDouble
-            | StorageSlot::Permission
-            | StorageSlot::PermissionLink
-            | StorageSlot::ResourceLimits
-            | StorageSlot::ResourceUsage
-    )
+    cacheable_slot_index(slot).is_some()
 }
 
 /// Extracts the big-endian `code: u64` contract account from eligible contract-table keys
@@ -505,7 +543,6 @@ fn absent_entry_bytes(key_len: usize) -> usize {
     ABSENT_ENTRY_OVERHEAD_BYTES.saturating_add(key_len)
 }
 
-#[derive(Default)]
 struct ShardStatsAtomics {
     small_bytes: AtomicUsize,
     main_bytes: AtomicUsize,
@@ -514,6 +551,28 @@ struct ShardStatsAtomics {
     live_entries: AtomicUsize,
     absent_entries: AtomicUsize,
     ghost_entries: AtomicUsize,
+    hits_by_slot: [AtomicU64; NUM_CACHEABLE_SLOTS],
+    negative_hits_by_slot: [AtomicU64; NUM_CACHEABLE_SLOTS],
+    misses_by_slot: [AtomicU64; NUM_CACHEABLE_SLOTS],
+    warm_sample_counter: AtomicU64,
+}
+
+impl Default for ShardStatsAtomics {
+    fn default() -> Self {
+        Self {
+            small_bytes: AtomicUsize::new(0),
+            main_bytes: AtomicUsize::new(0),
+            negative_bytes: AtomicUsize::new(0),
+            ghost_bytes: AtomicUsize::new(0),
+            live_entries: AtomicUsize::new(0),
+            absent_entries: AtomicUsize::new(0),
+            ghost_entries: AtomicUsize::new(0),
+            hits_by_slot: std::array::from_fn(|_| AtomicU64::new(0)),
+            negative_hits_by_slot: std::array::from_fn(|_| AtomicU64::new(0)),
+            misses_by_slot: std::array::from_fn(|_| AtomicU64::new(0)),
+            warm_sample_counter: AtomicU64::new(0),
+        }
+    }
 }
 
 struct ShardSlot {
@@ -527,6 +586,15 @@ impl ShardSlot {
             lock: RwLock::new(S3FifoShard::new(shard_budget_bytes, negative_pct)),
             stats: ShardStatsAtomics::default(),
         }
+    }
+
+    #[inline]
+    fn should_sample_warm_sketch(&self) -> bool {
+        let prev = self
+            .stats
+            .warm_sample_counter
+            .fetch_add(1, Ordering::Relaxed);
+        (prev & (L1_WARM_SKETCH_SAMPLE_STRIDE - 1)) == 0
     }
 
     #[inline]
@@ -1231,13 +1299,10 @@ impl WarmContractSketch {
     }
 
     #[inline]
-    fn record(&self, slot: StorageSlot, key: &[u8]) {
+    fn record_code(&self, code: u64) {
         if !self.enabled {
             return;
         }
-        let Some(code) = extract_contract_code(slot, key) else {
-            return;
-        };
         // Non-blocking `try_lock` keeps read hits completely contention-free.
         let Ok(mut inner) = self.inner.try_lock() else {
             return;
@@ -1315,10 +1380,8 @@ impl WarmContractSketch {
     }
 }
 
+#[derive(Default)]
 struct L1CacheMetrics {
-    hits_by_slot: [AtomicU64; NUM_STORAGE_SLOTS],
-    negative_hits_by_slot: [AtomicU64; NUM_STORAGE_SLOTS],
-    misses_by_slot: [AtomicU64; NUM_STORAGE_SLOTS],
     bypass_mvcc_stale: AtomicU64,
     bypass_scan: AtomicU64,
     bypass_oversize: AtomicU64,
@@ -1333,30 +1396,6 @@ struct L1CacheMetrics {
     invalidations_clear_all: AtomicU64,
     invalidations_error_purge: AtomicU64,
     shadow_mismatches: AtomicU64,
-}
-
-impl Default for L1CacheMetrics {
-    fn default() -> Self {
-        Self {
-            hits_by_slot: std::array::from_fn(|_| AtomicU64::new(0)),
-            negative_hits_by_slot: std::array::from_fn(|_| AtomicU64::new(0)),
-            misses_by_slot: std::array::from_fn(|_| AtomicU64::new(0)),
-            bypass_mvcc_stale: AtomicU64::new(0),
-            bypass_scan: AtomicU64::new(0),
-            bypass_oversize: AtomicU64::new(0),
-            bypass_bulk: AtomicU64::new(0),
-            bypass_slot_excluded: AtomicU64::new(0),
-            bypass_poisoned: AtomicU64::new(0),
-            evictions_small: AtomicU64::new(0),
-            evictions_main: AtomicU64::new(0),
-            evictions_negative_cap: AtomicU64::new(0),
-            invalidations_put_update: AtomicU64::new(0),
-            invalidations_delete: AtomicU64::new(0),
-            invalidations_clear_all: AtomicU64::new(0),
-            invalidations_error_purge: AtomicU64::new(0),
-            shadow_mismatches: AtomicU64::new(0),
-        }
-    }
 }
 
 impl L1CacheMetrics {
@@ -1533,6 +1572,19 @@ impl L1CacheCore {
         }
     }
 
+    #[inline]
+    fn record_warm_sample(&self, shard_slot: &ShardSlot, slot: StorageSlot, key: &[u8]) {
+        if !self.warm_sketch.enabled {
+            return;
+        }
+        let Some(code) = extract_contract_code(slot, key) else {
+            return;
+        };
+        if shard_slot.should_sample_warm_sketch() {
+            self.warm_sketch.record_code(code);
+        }
+    }
+
     fn purge_all_shards(&self, record_clear_metric: bool) {
         for padded in self.shards.iter() {
             let mut shard = padded
@@ -1542,6 +1594,11 @@ impl L1CacheCore {
                 .unwrap_or_else(PoisonError::into_inner);
             let cleared = shard.clear();
             padded.0.sync_stats(&shard);
+            padded
+                .0
+                .stats
+                .warm_sample_counter
+                .store(0, Ordering::Relaxed);
             if record_clear_metric && cleared > 0 {
                 self.metrics
                     .invalidations_clear_all
@@ -1644,11 +1701,45 @@ impl L1CacheCore {
         let mut negative_hits_total = 0u64;
         let mut misses_total = 0u64;
 
-        for slot in CACHEABLE_SLOTS {
-            let idx = slot as usize;
-            let h = self.metrics.hits_by_slot[idx].load(Ordering::Relaxed);
-            let nh = self.metrics.negative_hits_by_slot[idx].load(Ordering::Relaxed);
-            let m = self.metrics.misses_by_slot[idx].load(Ordering::Relaxed);
+        let mut shard_hits = [0u64; NUM_CACHEABLE_SLOTS];
+        let mut shard_neg_hits = [0u64; NUM_CACHEABLE_SLOTS];
+        let mut shard_misses = [0u64; NUM_CACHEABLE_SLOTS];
+
+        let mut small_bytes = 0u64;
+        let mut main_bytes = 0u64;
+        let mut negative_bytes = 0u64;
+        let mut ghost_bytes = 0u64;
+        let mut live_entries = 0u64;
+        let mut absent_entries = 0u64;
+        let mut ghost_entries = 0u64;
+
+        for padded in self.shards.iter() {
+            let st = &padded.0.stats;
+            small_bytes = small_bytes.saturating_add(st.small_bytes.load(Ordering::Relaxed) as u64);
+            main_bytes = main_bytes.saturating_add(st.main_bytes.load(Ordering::Relaxed) as u64);
+            negative_bytes =
+                negative_bytes.saturating_add(st.negative_bytes.load(Ordering::Relaxed) as u64);
+            ghost_bytes = ghost_bytes.saturating_add(st.ghost_bytes.load(Ordering::Relaxed) as u64);
+            live_entries =
+                live_entries.saturating_add(st.live_entries.load(Ordering::Relaxed) as u64);
+            absent_entries =
+                absent_entries.saturating_add(st.absent_entries.load(Ordering::Relaxed) as u64);
+            ghost_entries =
+                ghost_entries.saturating_add(st.ghost_entries.load(Ordering::Relaxed) as u64);
+            for cidx in 0..NUM_CACHEABLE_SLOTS {
+                shard_hits[cidx] =
+                    shard_hits[cidx].saturating_add(st.hits_by_slot[cidx].load(Ordering::Relaxed));
+                shard_neg_hits[cidx] = shard_neg_hits[cidx]
+                    .saturating_add(st.negative_hits_by_slot[cidx].load(Ordering::Relaxed));
+                shard_misses[cidx] = shard_misses[cidx]
+                    .saturating_add(st.misses_by_slot[cidx].load(Ordering::Relaxed));
+            }
+        }
+
+        for (cidx, slot) in CACHEABLE_SLOTS.iter().copied().enumerate() {
+            let h = shard_hits[cidx];
+            let nh = shard_neg_hits[cidx];
+            let m = shard_misses[cidx];
             hits_total = hits_total.saturating_add(h);
             negative_hits_total = negative_hits_total.saturating_add(nh);
             misses_total = misses_total.saturating_add(m);
@@ -1692,29 +1783,6 @@ impl L1CacheCore {
             .saturating_add(invalidations_delete)
             .saturating_add(invalidations_clear_all)
             .saturating_add(invalidations_error_purge);
-
-        let mut small_bytes = 0u64;
-        let mut main_bytes = 0u64;
-        let mut negative_bytes = 0u64;
-        let mut ghost_bytes = 0u64;
-        let mut live_entries = 0u64;
-        let mut absent_entries = 0u64;
-        let mut ghost_entries = 0u64;
-
-        for padded in self.shards.iter() {
-            let st = &padded.0.stats;
-            small_bytes = small_bytes.saturating_add(st.small_bytes.load(Ordering::Relaxed) as u64);
-            main_bytes = main_bytes.saturating_add(st.main_bytes.load(Ordering::Relaxed) as u64);
-            negative_bytes =
-                negative_bytes.saturating_add(st.negative_bytes.load(Ordering::Relaxed) as u64);
-            ghost_bytes = ghost_bytes.saturating_add(st.ghost_bytes.load(Ordering::Relaxed) as u64);
-            live_entries =
-                live_entries.saturating_add(st.live_entries.load(Ordering::Relaxed) as u64);
-            absent_entries =
-                absent_entries.saturating_add(st.absent_entries.load(Ordering::Relaxed) as u64);
-            ghost_entries =
-                ghost_entries.saturating_add(st.ghost_entries.load(Ordering::Relaxed) as u64);
-        }
 
         let sketch_bytes = self.sketch_reserved_bytes as u64;
         let resident_bytes = small_bytes
@@ -2106,13 +2174,13 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
     }
 
     fn get_cached(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
-        if !is_slot_cacheable(slot) {
+        let Some(cidx) = cacheable_slot_index(slot) else {
             self.core
                 .metrics
                 .bypass_slot_excluded
                 .fetch_add(1, Ordering::Relaxed);
             return self.inner.get(slot, key);
-        }
+        };
         let Some(expected_gen) = self.core.resolve_read_gen() else {
             return self.inner.get(slot, key);
         };
@@ -2152,13 +2220,12 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
 
         match probe {
             ShardProbeResult::HitLive(bytes) => {
-                self.core.metrics.hits_by_slot[slot as usize].fetch_add(1, Ordering::Relaxed);
-                self.core.warm_sketch.record(slot, key);
+                shard_slot.stats.hits_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
+                self.core.record_warm_sample(shard_slot, slot, key);
                 return Ok(Some(bytes));
             }
             ShardProbeResult::HitAbsent => {
-                self.core.metrics.negative_hits_by_slot[slot as usize]
-                    .fetch_add(1, Ordering::Relaxed);
+                shard_slot.stats.negative_hits_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
             ShardProbeResult::StaleGen => {
@@ -2171,7 +2238,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
             ShardProbeResult::Miss => {}
         }
 
-        self.core.metrics.misses_by_slot[slot as usize].fetch_add(1, Ordering::Relaxed);
+        shard_slot.stats.misses_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
         let val = self.inner.get(slot, key)?;
 
         // Admit only if `commit_gen` still equals `expected_gen` both before and under the shard
@@ -2212,7 +2279,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                 };
                 self.core.metrics.add_evictions(&counts);
                 match outcome {
-                    AdmitOutcome::Admitted => self.core.warm_sketch.record(slot, key),
+                    AdmitOutcome::Admitted => self.core.record_warm_sample(shard_slot, slot, key),
                     AdmitOutcome::Oversize => {
                         self.core
                             .metrics
@@ -2250,13 +2317,13 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
         key: &[u8],
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, StateError> {
-        if !is_slot_cacheable(slot) {
+        let Some(cidx) = cacheable_slot_index(slot) else {
             self.core
                 .metrics
                 .bypass_slot_excluded
                 .fetch_add(1, Ordering::Relaxed);
             return self.inner.get_with_bytes(slot, key, f);
-        }
+        };
         let Some(expected_gen) = self.core.resolve_read_gen() else {
             return self.inner.get_with_bytes(slot, key, f);
         };
@@ -2301,20 +2368,19 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
 
         match probe {
             ShardProbeBytesResult::HitLiveStack(len) => {
-                self.core.metrics.hits_by_slot[slot as usize].fetch_add(1, Ordering::Relaxed);
-                self.core.warm_sketch.record(slot, key);
+                shard_slot.stats.hits_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
+                self.core.record_warm_sample(shard_slot, slot, key);
                 f(&stack_buf[..len]);
                 return Ok(true);
             }
             ShardProbeBytesResult::HitLiveHeap(bytes) => {
-                self.core.metrics.hits_by_slot[slot as usize].fetch_add(1, Ordering::Relaxed);
-                self.core.warm_sketch.record(slot, key);
+                shard_slot.stats.hits_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
+                self.core.record_warm_sample(shard_slot, slot, key);
                 f(&bytes);
                 return Ok(true);
             }
             ShardProbeBytesResult::HitAbsent => {
-                self.core.metrics.negative_hits_by_slot[slot as usize]
-                    .fetch_add(1, Ordering::Relaxed);
+                shard_slot.stats.negative_hits_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
             }
             ShardProbeBytesResult::StaleGen => {
@@ -2327,7 +2393,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
             ShardProbeBytesResult::Miss => {}
         }
 
-        self.core.metrics.misses_by_slot[slot as usize].fetch_add(1, Ordering::Relaxed);
+        shard_slot.stats.misses_by_slot[cidx].fetch_add(1, Ordering::Relaxed);
         let max_entry = self.core.cfg.max_entry_bytes;
         let mut captured: Option<Box<[u8]>> = None;
         let mut oversize = false;
@@ -2373,7 +2439,7 @@ impl<B: FinalizedBackend> CachedFinalizedBackend<B> {
                 };
                 self.core.metrics.add_evictions(&counts);
                 match outcome {
-                    AdmitOutcome::Admitted => self.core.warm_sketch.record(slot, key),
+                    AdmitOutcome::Admitted => self.core.record_warm_sample(shard_slot, slot, key),
                     AdmitOutcome::Oversize => {
                         self.core
                             .metrics
@@ -4987,5 +5053,364 @@ mod tests {
             RedbBackend::open_or_create(dir.path().join("state.redb"), DurabilityMode::Deferred)
                 .unwrap();
         assert_out_of_order_drop_poisons_remaining_scopes(redb);
+    }
+
+    #[test]
+    fn cacheable_slot_index_bijects_cacheable_slots_and_excludes_others() {
+        assert_eq!(NUM_CACHEABLE_SLOTS, CACHEABLE_SLOTS.len());
+        assert_eq!(NUM_CACHEABLE_SLOTS, 13);
+
+        let mut seen = [false; NUM_CACHEABLE_SLOTS];
+        for (expected_idx, slot) in CACHEABLE_SLOTS.iter().copied().enumerate() {
+            let idx = cacheable_slot_index(slot).expect("cacheable slot must map to Some(idx)");
+            assert_eq!(idx, expected_idx);
+            assert_eq!(CACHEABLE_SLOTS[idx], slot);
+            assert!(is_slot_cacheable(slot));
+            assert!(!seen[idx], "duplicate index {idx}");
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+
+        let mut cacheable_count = 0usize;
+        let mut excluded_count = 0usize;
+        for slot in StorageSlot::ALL {
+            if CACHEABLE_SLOTS.contains(&slot) {
+                let idx = cacheable_slot_index(slot).unwrap();
+                assert_eq!(CACHEABLE_SLOTS[idx], slot);
+                assert!(is_slot_cacheable(slot));
+                cacheable_count += 1;
+            } else {
+                assert_eq!(cacheable_slot_index(slot), None);
+                assert!(!is_slot_cacheable(slot));
+                excluded_count += 1;
+            }
+        }
+        assert_eq!(cacheable_count, NUM_CACHEABLE_SLOTS);
+        assert_eq!(excluded_count, NUM_STORAGE_SLOTS - NUM_CACHEABLE_SLOTS);
+    }
+
+    #[test]
+    fn sharded_slot_counters_aggregate_exact_totals_across_shards_and_threads() {
+        let cfg = L1CacheConfig::with_capacity_bytes(4 * 1024 * 1024);
+        let (writer, reader) =
+            CachedFinalizedBackend::new(MemBackend::new(), cfg).into_split_handles();
+
+        let tested_slots = [
+            StorageSlot::Account,
+            StorageSlot::TableId,
+            StorageSlot::KeyValue,
+            StorageSlot::Permission,
+            StorageSlot::ResourceLimits,
+        ];
+
+        // Pick 32 keys per slot spanning many distinct shards.
+        const KEYS_PER_SLOT: usize = 32;
+        const ABSENT_KEYS_PER_SLOT: usize = 8;
+        let mut live_keys: Vec<(StorageSlot, Vec<Vec<u8>>)> = Vec::new();
+        let mut absent_keys: Vec<(StorageSlot, Vec<Vec<u8>>)> = Vec::new();
+        let mut ops = Vec::new();
+        let mut touched_shards = [false; L1_NUM_SHARDS];
+
+        for (si, &slot) in tested_slots.iter().enumerate() {
+            let mut slot_live = Vec::with_capacity(KEYS_PER_SLOT);
+            for i in 0..KEYS_PER_SLOT {
+                let k = kv_key("eosio.token", si as u64 + 1, 1, i as u64);
+                touched_shards[reader.shard_index_for_test(slot, &k)] = true;
+                ops.push(StorageWriteOp::Put {
+                    slot,
+                    key: k.clone(),
+                    value: vec![(si as u8).wrapping_add(1); 32],
+                });
+                slot_live.push(k);
+            }
+            live_keys.push((slot, slot_live));
+
+            let mut slot_absent = Vec::with_capacity(ABSENT_KEYS_PER_SLOT);
+            for i in 0..ABSENT_KEYS_PER_SLOT {
+                let k = kv_key("absent.acct", si as u64 + 1, 2, i as u64);
+                touched_shards[reader.shard_index_for_test(slot, &k)] = true;
+                slot_absent.push(k);
+            }
+            absent_keys.push((slot, slot_absent));
+        }
+        let distinct_shards = touched_shards.into_iter().filter(|&used| used).count();
+        assert!(
+            distinct_shards >= 32,
+            "expected keys to span many shards, got only {distinct_shards}"
+        );
+        writer.apply_batch(&ops, None).unwrap();
+
+        // Warm live keys (1 miss + admit each) and absent keys (2 misses -> Ghost -> Absent each).
+        for (slot, keys) in &live_keys {
+            for k in keys {
+                assert!(reader.get(*slot, k).unwrap().is_some());
+            }
+        }
+        for (slot, keys) in &absent_keys {
+            for k in keys {
+                assert_eq!(reader.get(*slot, k).unwrap(), None);
+                assert_eq!(reader.get(*slot, k).unwrap(), None);
+            }
+        }
+
+        const NUM_THREADS: usize = 8;
+        const ROUNDS_PER_THREAD: usize = 4;
+        const ONE_SHOT_MISSES_PER_THREAD_SLOT: usize = 6;
+
+        let barrier = Arc::new(Barrier::new(NUM_THREADS));
+        let live_arc = Arc::new(live_keys);
+        let absent_arc = Arc::new(absent_keys);
+        let mut handles = Vec::with_capacity(NUM_THREADS);
+
+        for tid in 0..NUM_THREADS {
+            let r = reader.clone();
+            let bar = Arc::clone(&barrier);
+            let live = Arc::clone(&live_arc);
+            let absent = Arc::clone(&absent_arc);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                for round in 0..ROUNDS_PER_THREAD {
+                    for (slot, keys) in live.iter() {
+                        for k in keys {
+                            if round % 2 == 0 {
+                                assert!(r.get(*slot, k).unwrap().is_some());
+                            } else {
+                                let mut seen = false;
+                                assert!(
+                                    r.get_with_bytes(*slot, k, &mut |b| {
+                                        seen = !b.is_empty();
+                                    })
+                                    .unwrap()
+                                );
+                                assert!(seen);
+                            }
+                        }
+                    }
+                    for (slot, keys) in absent.iter() {
+                        for k in keys {
+                            if round % 2 == 0 {
+                                assert_eq!(r.get(*slot, k).unwrap(), None);
+                            } else {
+                                assert!(!r.get_with_bytes(*slot, k, &mut |_| {}).unwrap());
+                            }
+                        }
+                    }
+                }
+                for (si, &slot) in tested_slots.iter().enumerate() {
+                    for m in 0..ONE_SHOT_MISSES_PER_THREAD_SLOT {
+                        let miss_key = kv_key(
+                            "oneshot.miss",
+                            (tid as u64 + 1) * 100 + si as u64,
+                            3,
+                            m as u64,
+                        );
+                        if m % 2 == 0 {
+                            assert_eq!(r.get(slot, &miss_key).unwrap(), None);
+                        } else {
+                            assert!(!r.get_with_bytes(slot, &miss_key, &mut |_| {}).unwrap());
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread panicked");
+        }
+
+        let st = reader.stats();
+        assert_eq!(st.hits_by_slot.len(), NUM_CACHEABLE_SLOTS);
+        assert_eq!(st.negative_hits_by_slot.len(), NUM_CACHEABLE_SLOTS);
+        assert_eq!(st.misses_by_slot.len(), NUM_CACHEABLE_SLOTS);
+
+        let expected_hits_per_slot = (NUM_THREADS * ROUNDS_PER_THREAD * KEYS_PER_SLOT) as u64;
+        let expected_neg_hits_per_slot =
+            (NUM_THREADS * ROUNDS_PER_THREAD * ABSENT_KEYS_PER_SLOT) as u64;
+        let expected_misses_per_slot = (KEYS_PER_SLOT
+            + 2 * ABSENT_KEYS_PER_SLOT
+            + NUM_THREADS * ONE_SHOT_MISSES_PER_THREAD_SLOT)
+            as u64;
+
+        for slot in CACHEABLE_SLOTS {
+            let name = slot.table_name();
+            if tested_slots.contains(&slot) {
+                assert_eq!(st.hits_by_slot[name], expected_hits_per_slot, "slot {name}");
+                assert_eq!(
+                    st.negative_hits_by_slot[name], expected_neg_hits_per_slot,
+                    "slot {name}"
+                );
+                assert_eq!(
+                    st.misses_by_slot[name], expected_misses_per_slot,
+                    "slot {name}"
+                );
+            } else {
+                assert_eq!(st.hits_by_slot[name], 0, "untouched slot {name}");
+                assert_eq!(st.negative_hits_by_slot[name], 0, "untouched slot {name}");
+                assert_eq!(st.misses_by_slot[name], 0, "untouched slot {name}");
+            }
+        }
+
+        assert_eq!(st.hits_total, st.hits_by_slot.values().sum::<u64>());
+        assert_eq!(
+            st.negative_hits_total,
+            st.negative_hits_by_slot.values().sum::<u64>()
+        );
+        assert_eq!(st.misses_total, st.misses_by_slot.values().sum::<u64>());
+        assert_eq!(
+            st.hits_total,
+            expected_hits_per_slot * tested_slots.len() as u64
+        );
+        assert_eq!(
+            st.negative_hits_total,
+            expected_neg_hits_per_slot * tested_slots.len() as u64
+        );
+        assert_eq!(
+            st.misses_total,
+            expected_misses_per_slot * tested_slots.len() as u64
+        );
+    }
+
+    #[test]
+    fn warm_sketch_1_in_64_sampling_clear_all_reset_and_top_n_ranking() {
+        assert_eq!(L1_WARM_SKETCH_SAMPLE_STRIDE, 64);
+
+        let cfg = L1CacheConfig::with_capacity_bytes(1024 * 1024);
+        let (writer, reader) =
+            CachedFinalizedBackend::new(MemBackend::new(), cfg).into_split_handles();
+
+        let k_one = kv_key("eosio.token", 1, 1, 1);
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: k_one.clone(),
+                    value: b"row".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        // Call #0 on this shard (miss + admit) MUST sample immediately (`prev == 0`).
+        assert_eq!(
+            reader
+                .get(StorageSlot::KeyValue, &k_one)
+                .unwrap()
+                .as_deref(),
+            Some(b"row".as_slice())
+        );
+        let warm1 = reader.warm_contracts();
+        assert_eq!(warm1.len(), 1);
+        assert_eq!(warm1[0].account, "eosio.token");
+        assert_eq!(warm1[0].weight, 1);
+
+        // 639 more hits on the exact same shard -> total 640 calls (`prev = 0..=639`) =>
+        // samples on `0, 64, 128, 192, 256, 320, 384, 448, 512, 576` = exact weight `10`.
+        for i in 0..639usize {
+            if i % 2 == 0 {
+                assert_eq!(
+                    reader
+                        .get(StorageSlot::KeyValue, &k_one)
+                        .unwrap()
+                        .as_deref(),
+                    Some(b"row".as_slice())
+                );
+            } else {
+                let mut len = 0usize;
+                assert!(
+                    reader
+                        .get_with_bytes(StorageSlot::KeyValue, &k_one, &mut |b| len = b.len())
+                        .unwrap()
+                );
+                assert_eq!(len, 3);
+            }
+        }
+        let warm640 = reader.warm_contracts();
+        assert_eq!(warm640.len(), 1);
+        assert_eq!(warm640[0].account, "eosio.token");
+        assert_eq!(warm640[0].weight, 10);
+
+        // Next call (`prev == 640`) samples (weight = 11); following 5 calls (`641..=645`) skip.
+        assert!(reader.get(StorageSlot::KeyValue, &k_one).unwrap().is_some());
+        assert_eq!(reader.warm_contracts()[0].weight, 11);
+        for _ in 0..5 {
+            assert!(reader.get(StorageSlot::KeyValue, &k_one).unwrap().is_some());
+        }
+        assert_eq!(reader.warm_contracts()[0].weight, 11);
+
+        // `clear_all()` must reset every shard's `warm_sample_counter` back to `0` so the very
+        // next read samples immediately instead of waiting for `counter % 64 == 0`.
+        writer.clear_all().unwrap();
+        assert!(reader.warm_contracts().is_empty());
+
+        writer
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::KeyValue,
+                    key: k_one.clone(),
+                    value: b"after_clear".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            reader
+                .get(StorageSlot::KeyValue, &k_one)
+                .unwrap()
+                .as_deref(),
+            Some(b"after_clear".as_slice())
+        );
+        let warm_after_clear = reader.warm_contracts();
+        assert_eq!(warm_after_clear.len(), 1);
+        assert_eq!(warm_after_clear[0].account, "eosio.token");
+        assert_eq!(warm_after_clear[0].weight, 1);
+
+        // Verify Top-N ranking puts the hottest contract first under 1-in-64 sampling.
+        writer.clear_all().unwrap();
+        let contracts = [
+            ("hot.first", 1280usize, 20u64),
+            ("warm.second", 640usize, 10u64),
+            ("cool.third", 192usize, 3u64),
+        ];
+        // Pick one key per contract on distinct shards so each contract gets exact sample counts.
+        let mut used_shards = [false; L1_NUM_SHARDS];
+        let mut contract_keys = Vec::new();
+        let mut seed_ops = Vec::new();
+        for &(name, reads, expected_weight) in &contracts {
+            let mut chosen = None;
+            for pk in 0..10_000u64 {
+                let candidate = kv_key(name, 1, 1, pk);
+                let sidx = reader.shard_index_for_test(StorageSlot::KeyValue, &candidate);
+                if !used_shards[sidx] {
+                    used_shards[sidx] = true;
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let key = chosen.expect("distinct shard found");
+            seed_ops.push(StorageWriteOp::Put {
+                slot: StorageSlot::KeyValue,
+                key: key.clone(),
+                value: b"v".to_vec(),
+            });
+            contract_keys.push((name, key, reads, expected_weight));
+        }
+        writer.apply_batch(&seed_ops, None).unwrap();
+
+        for &(_, ref key, reads, _) in &contract_keys {
+            for _ in 0..reads {
+                assert_eq!(
+                    reader.get(StorageSlot::KeyValue, key).unwrap().as_deref(),
+                    Some(b"v".as_slice())
+                );
+            }
+        }
+
+        let ranked = reader.warm_contracts();
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].account, "hot.first");
+        assert_eq!(ranked[0].weight, 20);
+        assert_eq!(ranked[1].account, "warm.second");
+        assert_eq!(ranked[1].weight, 10);
+        assert_eq!(ranked[2].account, "cool.third");
+        assert_eq!(ranked[2].weight, 3);
     }
 }
