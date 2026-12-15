@@ -29,8 +29,9 @@ use antelope_primitives::{
     SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION, SpecError, validate_profile_id,
 };
 use antelope_state::{
-    MdbxOptions, ModuleTableDeclaration, ProfileStorageOptions, ProfileStorageSchema, SlotMap,
-    SlotMapError, StateError,
+    MdbxOptions, ModuleTableDeclaration, ProfileSnapshotSchema, ProfileStorageOptions,
+    ProfileStorageSchema, SlotMap, SlotMapError, SnapshotRegistryError, SnapshotSectionRegistry,
+    StateError,
 };
 use thiserror::Error;
 
@@ -245,6 +246,15 @@ pub trait ProfileModule: Send + Sync {
     /// every compiled-in profile module explicitly declares its storage schema.
     fn storage_schema(&self) -> ProfileStorageSchema;
 
+    /// Required static snapshot schema declaration for this profile module: module-owned
+    /// snapshot sections (read and written strictly while this profile is active) and
+    /// profile-scoped meta-key suffixes under `module/<profile_id>/`.
+    ///
+    /// Storage/snapshot hook: MUST be implemented explicitly by every compiled-in profile
+    /// module (no silent default fallback to Spring). Validated fail closed during
+    /// [`ProfileRegistry::new`] before any store, directory, or listener opens.
+    fn snapshot_schema(&self) -> ProfileSnapshotSchema;
+
     /// Read-only chain specification validation hook invoked strictly AFTER core
     /// [`ChainSpec::validate`] succeeds.
     ///
@@ -301,6 +311,10 @@ impl ProfileModule for BuiltinSpringProfileModule {
 
     fn storage_schema(&self) -> ProfileStorageSchema {
         ProfileStorageSchema::SPRING
+    }
+
+    fn snapshot_schema(&self) -> ProfileSnapshotSchema {
+        ProfileSnapshotSchema::SPRING
     }
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
@@ -546,6 +560,23 @@ pub enum ProfileRegistryError {
         #[source]
         source: SlotMapError,
     },
+    /// Module declared an invalid snapshot schema (core section collision, normalized collision,
+    /// core table target, undeclared table target, cross-profile section collision, or invalid
+    /// meta-key suffix).
+    #[error(
+        "profile module '{module_name}' v{module_version} (profile '{profile_id}') declared invalid snapshot schema: {source}"
+    )]
+    InvalidSnapshotSchema {
+        /// Profile ID of the invalid module.
+        profile_id: String,
+        /// Module name.
+        module_name: String,
+        /// Module version.
+        module_version: String,
+        /// Underlying [`SnapshotRegistryError`].
+        #[source]
+        source: Box<SnapshotRegistryError>,
+    },
     /// Registry exceeded the `u16` handle index ceiling.
     #[error("too many profile modules registered (maximum {max})")]
     TooManyModules {
@@ -635,6 +666,7 @@ pub enum ProfileRegistryError {
 struct RegisteredProfile<'a> {
     resolved: ResolvedProfile,
     slot_map: SlotMap,
+    snapshot_registry: Arc<SnapshotSectionRegistry>,
     module: &'a dyn ProfileModule,
     base_feature_registry: Arc<ProtocolFeatureRegistry>,
     custom_feature_policy: CustomFeaturePolicy,
@@ -681,14 +713,18 @@ impl<'a> ProfileRegistry<'a> {
         };
         let mut entries = Vec::with_capacity(modules.len() + 1);
         let mut by_id = BTreeMap::new();
+        let mut snapshot_schemas: Vec<(&'static str, ProfileSnapshotSchema)> =
+            Vec::with_capacity(modules.len() + 1);
         entries.push(RegisteredProfile {
             resolved: spring_resolved,
             slot_map: SlotMap::spring(),
+            snapshot_registry: SnapshotSectionRegistry::spring(),
             module: &BUILTIN_SPRING_MODULE,
             base_feature_registry: ProtocolFeatureRegistry::spring_shared(),
             custom_feature_policy: BUILTIN_SPRING_MODULE.custom_feature_policy(),
         });
         by_id.insert(SPRING_PROFILE_ID, 0);
+        snapshot_schemas.push((SPRING_PROFILE_ID, ProfileSnapshotSchema::SPRING));
 
         for &module in modules {
             let desc = module.descriptor();
@@ -769,6 +805,14 @@ impl<'a> ProfileRegistry<'a> {
                     source,
                 }
             })?;
+            let snapshot_schema = module.snapshot_schema();
+            SnapshotSectionRegistry::validate_schema(desc.profile_id, &slot_map, &snapshot_schema)
+                .map_err(|source| ProfileRegistryError::InvalidSnapshotSchema {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                    source: Box::new(source),
+                })?;
 
             let idx = entries.len();
             let profile_index = u16::try_from(idx)
@@ -781,11 +825,36 @@ impl<'a> ProfileRegistry<'a> {
                     storage_schema,
                 },
                 slot_map,
+                snapshot_registry: SnapshotSectionRegistry::spring(),
                 module,
                 base_feature_registry,
                 custom_feature_policy,
             });
             by_id.insert(desc.profile_id, idx);
+            snapshot_schemas.push((desc.profile_id, snapshot_schema));
+        }
+
+        // Build each profile's immutable startup SnapshotSectionRegistry knowing all compiled-in
+        // profile sections so cross-profile module sections fail closed on import (including under
+        // Spring when external modules are compiled in).
+        if !modules.is_empty() {
+            for (idx, entry) in entries.iter_mut().enumerate() {
+                let desc = entry.resolved.descriptor;
+                let schema = snapshot_schemas[idx].1;
+                let reg = SnapshotSectionRegistry::for_profile(
+                    desc.profile_id,
+                    &entry.slot_map,
+                    &schema,
+                    &snapshot_schemas,
+                )
+                .map_err(|source| ProfileRegistryError::InvalidSnapshotSchema {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                    source: Box::new(source),
+                })?;
+                entry.snapshot_registry = Arc::new(reg);
+            }
         }
 
         Ok(Self { entries, by_id })
@@ -818,6 +887,28 @@ impl<'a> ProfileRegistry<'a> {
             });
         }
         Ok(&entry.slot_map)
+    }
+
+    /// Returns the immutable startup-built [`SnapshotSectionRegistry`] for a validated
+    /// [`ResolvedProfile`] handle (including foreign section refusal for every other
+    /// compiled-in profile).
+    pub fn snapshot_registry(
+        &self,
+        resolved: ResolvedProfile,
+    ) -> Result<Arc<SnapshotSectionRegistry>, ProfileRegistryError> {
+        let Some(entry) = self.entries.get(usize::from(resolved.profile_index)) else {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: resolved.descriptor.profile_id.to_owned(),
+            });
+        };
+        if entry.resolved != resolved {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: entry.resolved.descriptor.profile_id.to_owned(),
+            });
+        }
+        Ok(Arc::clone(&entry.snapshot_registry))
     }
 
     /// Returns all compiled-in profile descriptors in deterministic registration order (always
@@ -1028,6 +1119,10 @@ mod tests {
 
         fn storage_schema(&self) -> ProfileStorageSchema {
             ProfileStorageSchema::SPRING
+        }
+
+        fn snapshot_schema(&self) -> ProfileSnapshotSchema {
+            ProfileSnapshotSchema::SPRING
         }
 
         fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {

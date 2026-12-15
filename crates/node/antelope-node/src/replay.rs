@@ -936,6 +936,28 @@ pub async fn run_replay_with_profile_and_features(
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
 ) -> Result<ReplayReport> {
+    anyhow::ensure!(
+        resolved_profile.is_spring(),
+        "non-Spring profile '{}' requires an explicit startup SnapshotSectionRegistry",
+        resolved_profile.profile_id()
+    );
+    run_replay_with_profile_features_and_snapshot_registry(
+        cfg,
+        resolved_profile,
+        feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
+    )
+    .await
+}
+
+/// Same as [`run_replay_with_profile_and_features`] using an explicitly constructed startup
+/// [`antelope_state::SnapshotSectionRegistry`].
+pub async fn run_replay_with_profile_features_and_snapshot_registry(
+    cfg: ReplayConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
+) -> Result<ReplayReport> {
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
@@ -943,6 +965,7 @@ pub async fn run_replay_with_profile_and_features(
         Arc::new(OsDiskSpaceProber),
         resolved_profile,
         feature_registry,
+        snapshot_registry,
         check_interval,
         probe_timeout,
         |_| {},
@@ -965,6 +988,7 @@ pub async fn run_replay_with_prober(
         prober,
         resolved_profile,
         feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
         check_interval,
         probe_timeout,
         |_| {},
@@ -991,6 +1015,7 @@ where
         prober,
         resolved_profile,
         feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
         check_interval,
         probe_timeout,
         after_block,
@@ -998,11 +1023,13 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_replay_inner_with_profile<F>(
     cfg: ReplayConfig,
     prober: Arc<dyn DiskSpaceProber>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
     check_interval: Duration,
     probe_timeout: Duration,
     after_block: F,
@@ -1012,6 +1039,17 @@ where
 {
     cfg.spec.validate().context("invalid chain specification")?;
     resolved_profile.verify_matches_spec(&cfg.spec)?;
+    anyhow::ensure!(
+        snapshot_registry.profile_id() == resolved_profile.profile_id(),
+        "snapshot section registry was built for profile '{}', but the resolved profile is '{}'",
+        snapshot_registry.profile_id(),
+        resolved_profile.profile_id()
+    );
+    anyhow::ensure!(
+        snapshot_registry.slot_map() == &resolved_profile.slot_map(),
+        "snapshot section registry slot map does not match resolved profile '{}'",
+        resolved_profile.profile_id()
+    );
     cfg.disk_guard.validate()?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
@@ -1101,6 +1139,9 @@ where
                     &expected_slot_map,
                 )
                 .context("in-memory replay state identity/slot-map verification failed")?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .context("in-memory replay state snapshot registry activation failed")?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
@@ -1134,6 +1175,14 @@ where
                 .with_context(|| {
                     format!(
                         "replay redb state identity/slot-map verification failed at {}",
+                        redb_path.display()
+                    )
+                })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "replay redb state snapshot registry activation failed at {}",
                         redb_path.display()
                     )
                 })?;
@@ -1187,18 +1236,20 @@ where
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
             let load_opts = replay_snapshot_load_options(&cfg, Some(mdbx_path))?;
             let t_load = Instant::now();
-            let load_summary = antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir(
-                mdbx_path,
-                mdbx_options,
-                SnapshotInput::Path(&snapshot_path),
-                load_opts,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to bulk-import Spring snapshot from {}",
-                    snapshot_path.display()
+            let load_summary =
+                antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir_with_registry(
+                    mdbx_path,
+                    mdbx_options,
+                    SnapshotInput::Path(&snapshot_path),
+                    load_opts,
+                    Arc::clone(&snapshot_registry),
                 )
-            })?;
+                .with_context(|| {
+                    format!(
+                        "failed to bulk-import Spring snapshot from {}",
+                        snapshot_path.display()
+                    )
+                })?;
             disk_guard.check()?;
             let mut state = ChainState::open_mdbx_with_options(
                 mdbx_path,
@@ -1215,6 +1266,14 @@ where
                 .with_context(|| {
                     format!(
                         "replay mdbx state identity/slot-map verification failed at {}",
+                        mdbx_path.display()
+                    )
+                })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "replay mdbx state snapshot registry activation failed at {}",
                         mdbx_path.display()
                     )
                 })?;

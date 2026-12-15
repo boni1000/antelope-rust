@@ -5992,6 +5992,7 @@ fn open_and_probe_state(
     open_and_probe_state_with_options(
         config,
         resolved_profile,
+        antelope_state::SnapshotSectionRegistry::spring(),
         wal_settings,
         MdbxOptions::default(),
         NodeDurabilityConfig::default(),
@@ -6002,6 +6003,7 @@ fn open_and_probe_state(
 fn open_and_probe_state_with_options(
     config: &NodeRuntimeConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
     wal_settings: &ReversibleWalSettings,
     mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
@@ -6011,6 +6013,7 @@ fn open_and_probe_state_with_options(
     let (opened, decision) = open_and_probe_state_with_limits(
         config,
         resolved_profile,
+        snapshot_registry,
         limits,
         mdbx_options,
         durability,
@@ -6022,6 +6025,7 @@ fn open_and_probe_state_with_options(
 fn open_and_probe_state_with_limits(
     config: &NodeRuntimeConfig,
     resolved_profile: crate::profile_registry::ResolvedProfile,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
     limits: ReversibleLimits,
     mdbx_options: MdbxOptions,
     durability: NodeDurabilityConfig,
@@ -6047,6 +6051,9 @@ fn open_and_probe_state_with_limits(
                         &expected_slot_map,
                     )
                     .context("in-memory state identity/slot-map verification failed")?;
+                state
+                    .activate_snapshot_registry(snapshot_registry)
+                    .context("in-memory state snapshot registry activation failed")?;
                 OpenedChainState::MemCached {
                     state: Box::new(state),
                     shared_backend,
@@ -6063,6 +6070,9 @@ fn open_and_probe_state_with_limits(
                         &expected_slot_map,
                     )
                     .context("in-memory state identity/slot-map verification failed")?;
+                state
+                    .activate_snapshot_registry(snapshot_registry)
+                    .context("in-memory state snapshot registry activation failed")?;
                 OpenedChainState::Mem {
                     state: Box::new(state),
                     shared_backend,
@@ -6107,6 +6117,11 @@ fn open_and_probe_state_with_limits(
                     has_import_marker,
                     &state_label,
                 )?;
+                state
+                    .activate_snapshot_registry(snapshot_registry)
+                    .with_context(|| {
+                        format!("snapshot registry activation failed ({state_label})")
+                    })?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
@@ -6138,6 +6153,11 @@ fn open_and_probe_state_with_limits(
                     has_import_marker,
                     &state_label,
                 )?;
+                state
+                    .activate_snapshot_registry(snapshot_registry)
+                    .with_context(|| {
+                        format!("snapshot registry activation failed ({state_label})")
+                    })?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
@@ -6189,6 +6209,11 @@ fn open_and_probe_state_with_limits(
                     has_import_marker,
                     &state_label,
                 )?;
+                state
+                    .activate_snapshot_registry(snapshot_registry)
+                    .with_context(|| {
+                        format!("snapshot registry activation failed ({state_label})")
+                    })?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
@@ -6220,6 +6245,11 @@ fn open_and_probe_state_with_limits(
                     has_import_marker,
                     &state_label,
                 )?;
+                state
+                    .activate_snapshot_registry(snapshot_registry)
+                    .with_context(|| {
+                        format!("snapshot registry activation failed ({state_label})")
+                    })?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
@@ -6431,6 +6461,30 @@ impl NodeRuntime {
                 resolved_profile.profile_id()
             );
         }
+        let snapshot_registry = match producer_cfg.snapshot_registry.clone() {
+            Some(reg) => {
+                anyhow::ensure!(
+                    reg.profile_id() == resolved_profile.profile_id(),
+                    "snapshot section registry was built for profile '{}', but the resolved profile is '{}'",
+                    reg.profile_id(),
+                    resolved_profile.profile_id()
+                );
+                anyhow::ensure!(
+                    reg.slot_map() == &resolved_profile.slot_map(),
+                    "snapshot section registry slot map does not match resolved profile '{}'",
+                    resolved_profile.profile_id()
+                );
+                reg
+            }
+            None => {
+                anyhow::ensure!(
+                    resolved_profile.is_spring(),
+                    "non-Spring profile '{}' requires an explicit startup SnapshotSectionRegistry",
+                    resolved_profile.profile_id()
+                );
+                antelope_state::SnapshotSectionRegistry::spring()
+            }
+        };
         storage_cfg.disk_guard.validate()?;
         let blocks_dir = storage_cfg
             .blocks_dir
@@ -6852,11 +6906,13 @@ impl NodeRuntime {
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let state_durability = storage_cfg.durability;
         let l1_cache_open = l1_cache_cfg.clone();
+        let probe_snapshot_registry = Arc::clone(&snapshot_registry);
         let (mut opened_state, resume_decision, mut reversible_wal_guard) =
             tokio::task::spawn_blocking(move || {
                 open_and_probe_state_with_options(
                     &probe_cfg,
                     resolved_profile,
+                    probe_snapshot_registry,
                     &wal_settings,
                     mdbx_options,
                     state_durability,
@@ -6993,12 +7049,14 @@ impl NodeRuntime {
 
             let import_dir = mdbx_path.clone();
             let import_snap = snap_path.clone();
+            let bulk_snapshot_registry = Arc::clone(&snapshot_registry);
             let load_res = tokio::task::spawn_blocking(move || {
-                MdbxBackend::bulk_import_v8_snapshot_into_dir(
+                MdbxBackend::bulk_import_v8_snapshot_into_dir_with_registry(
                     &import_dir,
                     mdbx_options,
                     SnapshotInput::Path(&import_snap),
                     load_opts,
+                    bulk_snapshot_registry,
                 )
             })
             .await
@@ -7037,6 +7095,7 @@ impl NodeRuntime {
             let reopen_l1_cfg = l1_cache_cfg.clone();
             let reopen_expected_identity = expected_identity.clone();
             let reopen_expected_slot_map = expected_slot_map.clone();
+            let reopen_snapshot_registry = Arc::clone(&snapshot_registry);
             let (reopened_state, reopened_wal_guard) =
                 tokio::task::spawn_blocking(move || -> Result<_> {
                     let (limits, wal_guard) = open_node_reversible_wal(&wal_settings_reopen)?;
@@ -7071,6 +7130,9 @@ impl NodeRuntime {
                             )
                             .context("failed verifying/stamping state identity/slot map after snapshot bulk import")?;
                         state
+                            .activate_snapshot_registry(reopen_snapshot_registry)
+                            .context("failed activating snapshot section registry after snapshot bulk import")?;
+                        state
                             .sync_backend()
                             .context("failed syncing state after snapshot bulk import")?;
                         OpenedChainState::MdbxCached {
@@ -7095,6 +7157,9 @@ impl NodeRuntime {
                                 &reopen_expected_slot_map,
                             )
                             .context("failed verifying/stamping state identity/slot map after snapshot bulk import")?;
+                        state
+                            .activate_snapshot_registry(reopen_snapshot_registry)
+                            .context("failed activating snapshot section registry after snapshot bulk import")?;
                         state
                             .sync_backend()
                             .context("failed syncing state after snapshot bulk import")?;
@@ -30403,6 +30468,7 @@ mod durability_cadence_tests {
         let (opened_off, _, _wal_guard_off) = open_and_probe_state_with_options(
             &cfg,
             resolved_off,
+            antelope_state::SnapshotSectionRegistry::spring(),
             &wal,
             MdbxOptions::default(),
             NodeDurabilityConfig::default(),
@@ -30422,6 +30488,7 @@ mod durability_cadence_tests {
         let (opened_on, _, _wal_guard_on) = open_and_probe_state_with_options(
             &cfg_on,
             resolved_on,
+            antelope_state::SnapshotSectionRegistry::spring(),
             &wal_on,
             MdbxOptions::default(),
             NodeDurabilityConfig::default(),

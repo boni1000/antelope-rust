@@ -169,6 +169,10 @@ impl ProfileModule for DummyModule {
         ProfileStorageSchema::SPRING
     }
 
+    fn snapshot_schema(&self) -> antelope_node::ProfileSnapshotSchema {
+        antelope_node::ProfileSnapshotSchema::SPRING
+    }
+
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
         reject_unclaimed_extension_keys(self.0.profile_id, spec, &[])
     }
