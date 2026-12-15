@@ -32,6 +32,11 @@ The six draft-1 files are unchanged. Use `schema_version: 2` for the new convent
 | `alt_bn128_add.json` | `env.alt_bn128_add` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 30 | `0` success, `-1` failure |
 | `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
 | `alt_bn128_pair.json` | `env.alt_bn128_pair` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 31 | `0` true, `1` false, `-1` invalid |
+| `bls_g1_add`, `bls_g2_add` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 24, 23 | `0` success, `-1` invalid |
+| `bls_g1_weighted_sum`, `bls_g2_weighted_sum` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 28, 27 | `0` success, `-1` invalid |
+| `bls_pairing.json` | `env.bls_pairing` | `protocol_feature` (`BLS_PRIMITIVES2`) | 24 | `0` writes Fp12, `-1` invalid |
+| `bls_g1_map`, `bls_g2_map` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 17, 18 | `0` success, `-1` invalid |
+| `bls_fp_mod`, `bls_fp_mul`, `bls_fp_exp` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 19, 23, 24 | `0` success, `-1` invalid |
 
 ## Scope
 
@@ -158,6 +163,7 @@ node tools/host-vectors/gen_blake2_modexp.mjs "$dir"
 node tools/host-vectors/gen_recover_key.mjs "$dir"
 node tools/host-vectors/gen_k1_recover.mjs "$dir"
 node tools/host-vectors/gen_bn254.mjs "$dir"
+node tools/host-vectors/gen_bls.mjs "$dir"
 ```
 
 The hash generator checks `node:crypto` against published short messages and
@@ -184,6 +190,15 @@ field, scalar and subgroup boundaries. In particular, the pairing cases
 distinguish a well-formed product different from one (`1`) from a malformed
 input (`-1`). The generator derives an on-twist G2 point outside the subgroup
 independently of the host library.
+
+The BLS12-381 files use Spring's little-endian encodings. Unlike `alt_bn128_pair`,
+`bls_pairing` writes a 576-byte Fp12 element, not a boolean. Every BLS result
+span must have exactly the specified size: an extra byte fails as well as a
+missing one. All failures returning `-1` must leave the entire output unchanged.
+The generator combines [Spring's known answers](https://github.com/AntelopeIO/spring/blob/e6a99f68b/unittests/bls_primitives_tests.cpp)
+with BigInt field arithmetic, group identities and pairing cancellation.
+The G1 tests use the order-three point `(0, 2)` to distinguish Spring's on-curve
+check from a prime-order subgroup check.
 
 `ed25519_verify.json` is written by `tools/host-vectors/gen_ed25519.mjs`, which needs
 no dependency and no network:
