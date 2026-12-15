@@ -1,0 +1,945 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "alt_bn128_mul",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "CRYPTO_PRIMITIVES",
+  "feature_digest": "6bcb40a24e49c26d0a60513b6aeb8551d264e4717f306b81a37a5afb3b47cedc",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "g1_point",
+   "kind": "span"
+  },
+  {
+   "name": "scalar",
+   "kind": "span"
+  },
+  {
+   "name": "result",
+   "kind": "out_span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "generator": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002",
+  "infinity": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "sources": {
+  "kat": {
+   "kind": "standard",
+   "ref": "AntelopeIO/spring e6a99f68b unittests/crypto_primitives_tests.cpp:168-174 alt_bn128_mul_test first vector."
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_bn254.mjs: EIP-196/197 affine BigInt addition and double-and-add, checked against Spring alt_bn128_add_test and alt_bn128_mul_test first vectors."
+  },
+  "host": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:138-145 interface::alt_bn128_mul: g1_point must be 64 bytes, scalar exactly 32, result at least 64; bad sizes return -1 without writing. Success writes only the first 64 bytes. See spans for empty and adjacent intervals; both boundary operands yield 2P (see oracle)."
+  },
+  "g1": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:138-145 interface::alt_bn128_mul and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:362-372 g1_scalar_mul: unmarshal errors return -1 before writing. bn256.cpp:88-112 g1::unmarshal, gfp.h:66-84 and curve.h:47-57: both coordinates must be < p; except for (0,0) require y^2 = x^3 + 3."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/runtimes/eos-vm.cpp:634-636 REGISTER_CF_HOST_FUNCTION; libraries/eos-vm @ e5b1fc79c include/eosio/vm/execution_interface.hpp:24-35 validate_pointer requires in-bounds memory; libraries/chain/include/eosio/chain/webassembly/preconditions.hpp:70-92,131-143 core_precondition forbids nonempty intersections even between inputs."
+  }
+ },
+ "cases": [
+  {
+   "id": "spring/distinct-point",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "d29932135a1e8ea7695a56db3af5eb64178222dcb8479deaf044f0282f4e7cc3ee389ce614103ac860855927a2bfe9659eda689c8dbd5b444c61a32c47bb4132"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "2d66cdeca5e1715896a5a924c50a149be87ddd2347b862150fbb0fd7d0b1833c11c76319ebefc5379f7aa6d85d40169a612597637242a4bbb39e5cd3b844becd"
+    }
+   },
+   "source": "kat"
+  },
+  {
+   "id": "group/infinity",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/zero",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/one",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/two",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fcf9bb18d1ece5fd647afba497e7ea7a2687e956e978e3572c3df73e9278302cea128c73f1f5836d187ba0694d5163f597595bb61cac703800c14085a5e75d3b"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/order-minus-one",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffecf9bb18d1ece5fd647afba497e7ea7a2687e956e978e3572c3df73e9278302ba"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/order",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/order-plus-one",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/field-modulus",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "eec513313250a83273f5531a6e88b6b62325076daaa05798d905819864763f98db9b6c113148798225f844cbd0284b9f4bb9ca160724e06dd58abe5616c19c31"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "113aeccecdaf57cd8c0aace591774949dcdaf892555fa86726fa7e679b89c067246493eeceb7867dda07bb342fd7b460b44635e9f8db1f922a7541a9e93e63ce"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "scalar/max-uint256",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "d0a77300166247885bbcb4a6754d707e1fadd6ef15ad4ba0f525588d4d2a2caded0bd05702cb04e4cc273958e749a6fe67c764d9036277f7268e074ff6888568"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "2f588cffe99db877a4434b598ab28f81e0522910ea52b45f0adaa772b2d5d35212f42fa8fd34fb1b33d8c6a718b6590198389b26fc9d8808d971f8b009777a97"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/x-modulus-minus-one",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd46279d7bc4e184e3a57f5fa684690c6df6b484a7f1daa1de608d266a2a4be6593f"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "f9f37631a3d9cbfac8f5f7492fcfd4f44d0fd2add2f1c6ae587bee7d24f06053e82b252469a1444d24fb05b88c41b68234a59de72d9143cc62b8282556968fd0"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "060c89ce5c263405370a08b6d0302b0bb2f02d522d0e3951a7841182db0f9fac17d4dadb965ebbb2db04fa4773be497dcb5a6218d26ebc339d47d7daa969702f"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "point/off-curve",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/off-curve-zero-scalar",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/x-modulus",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd470000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/y-modulus",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/unreduced-generator-x",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd480000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/unreduced-generator-y",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd49"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "size/g1_point-empty-inside-input",
+   "inputs": {
+    "g1_point": {
+     "ptr": 129,
+     "len": 0
+    },
+    "scalar": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/g1_point-short",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/g1_point-long",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000200"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/scalar-empty",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/scalar-short",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/scalar-long",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000200"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/result-short",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/result-empty",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": ""
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "inputs": {
+    "g1_point": {
+     "ptr": 65375,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "ptr": 65439,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "ptr": 65471,
+     "data": {
+      "hex": "fcf9bb18d1ece5fd647afba497e7ea7a2687e956e978e3572c3df73e9278302cea128c73f1f5836d187ba0694d5163f597595bb61cac703800c14085a5e75d3ba5"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/inputs-alias",
+   "inputs": {
+    "g1_point": {
+     "ptr": 128,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "ptr": 128,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/in-place",
+   "inputs": {
+    "g1_point": {
+     "ptr": 128,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 64
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/result-tail-overlaps-input",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "ptr": 192,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 65
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/g1_point-oob",
+   "inputs": {
+    "g1_point": {
+     "ptr": 65473,
+     "len": 64
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/scalar-oob",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "ptr": 65505,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/result-tail-oob",
+   "inputs": {
+    "g1_point": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "scalar": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "ptr": 65472,
+     "len": 65
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "g1_point": {
+     "ptr": 0,
+     "len": 0
+    },
+    "scalar": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}
