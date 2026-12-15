@@ -39,8 +39,8 @@ use crate::block_log_spring::{
     SpringGenesisState, compute_block_id_from_raw, probe_block_num,
 };
 use crate::disk_guard::{
-    DiskGuardConfig, DiskGuardRole, DiskSpaceProber, OsDiskSpaceProber, PeriodicDiskGuard,
-    collect_output_targets,
+    DiskGuardConfig, DiskGuardRole, DiskGuardStartError, DiskGuardTrip, DiskSpaceProber,
+    OsDiskSpaceProber, PeriodicDiskGuard, collect_output_targets,
 };
 use crate::segment_catalog::read_exact_at;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
@@ -355,6 +355,27 @@ pub enum RepackError {
 // Public Entrypoints
 // ============================================================================
 
+fn map_disk_guard_start_error(err: DiskGuardStartError) -> RepackError {
+    match err {
+        DiskGuardStartError::Trip(trip) => RepackError::DiskSpaceLow(trip.to_string()),
+        DiskGuardStartError::MonitorSpawnFailed(io_err) => RepackError::Io(io_err),
+    }
+}
+
+fn mid_run_disk_space_error(
+    trip: &DiskGuardTrip,
+    dst_dir: &Path,
+    archive_dir: Option<&Path>,
+) -> RepackError {
+    let extra = archive_dir
+        .map(|a| format!(" (and any partial segments moved to {})", a.display()))
+        .unwrap_or_default();
+    RepackError::DiskSpaceLow(format!(
+        "{trip}; destination {} is incomplete and unsealed{extra} — delete it before retrying and do not point a node at it",
+        dst_dir.display()
+    ))
+}
+
 /// Streams signed blocks in `O(1)` RAM from `opts.src_dir` to `opts.dst_dir`, converting
 /// across any combination of `Spring`, `NativeV2` (`ANTBLKZ2`), and `NativeV1` (`ANTBLKLG`).
 ///
@@ -415,7 +436,7 @@ where
         check_interval,
         probe_timeout,
     )
-    .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+    .map_err(map_disk_guard_start_error)?;
 
     let detected_src = resolve_blocks_source_format(&opts.src_dir, opts.src_format)?;
     let src = BlocksSource::open_ro(&opts.src_dir, detected_src)?;
@@ -447,9 +468,9 @@ where
     {
         let mut dst = BlocksSink::open_rw(opts, spring_dst_cfg)?;
         for block_num in range_first..=range_last {
-            disk_guard
-                .check()
-                .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+            disk_guard.check().map_err(|trip| {
+                mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+            })?;
             let raw = src
                 .get_raw_block_by_num(block_num)?
                 .ok_or(RepackError::MissingBlock { block_num })?;
@@ -496,9 +517,9 @@ where
             blocks_processed += 1;
             after_block(&disk_guard);
         }
-        disk_guard
-            .check()
-            .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+        disk_guard.check().map_err(|trip| {
+            mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+        })?;
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
 
@@ -591,7 +612,7 @@ where
         check_interval,
         probe_timeout,
     )
-    .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+    .map_err(map_disk_guard_start_error)?;
 
     let detected_src = resolve_ship_source_format(&opts.src_dir, opts.src_format)?;
     let src = ShipSource::open_ro(&opts.src_dir, detected_src)?;
@@ -617,9 +638,9 @@ where
         let mut prev_block_id: Option<Checksum256> = None;
 
         for block_num in range_first..=range_last {
-            disk_guard
-                .check()
-                .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+            disk_guard.check().map_err(|trip| {
+                mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+            })?;
             let mut record = src
                 .get_block(block_num)?
                 .ok_or(RepackError::MissingBlock { block_num })?;
@@ -689,9 +710,9 @@ where
             blocks_processed += 1;
             after_block(&disk_guard);
         }
-        disk_guard
-            .check()
-            .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+        disk_guard.check().map_err(|trip| {
+            mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+        })?;
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
 
@@ -4078,6 +4099,10 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
+            !err.to_string().contains("incomplete"),
+            "pre-flight error must not falsely claim output was created: {err}"
+        );
+        assert!(
             !preflight_dst.exists(),
             "dst_dir must not be created when pre-flight trips"
         );
@@ -4172,6 +4197,13 @@ mod tests {
         assert!(
             matches!(mid_err, RepackError::DiskSpaceLow(_)),
             "unexpected error: {mid_err}"
+        );
+        let mid_msg = mid_err.to_string();
+        assert!(
+            mid_msg.contains("incomplete and unsealed")
+                && mid_msg.contains("delete it before retrying")
+                && mid_msg.contains("do not point a node at it"),
+            "mid-run error must warn operator to delete incomplete output: {mid_msg}"
         );
         assert_eq!(
             blocks_hook_count, 1,
@@ -4276,6 +4308,10 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
+            !err.to_string().contains("incomplete"),
+            "pre-flight error must not falsely claim output was created: {err}"
+        );
+        assert!(
             !preflight_dst.exists(),
             "dst_dir must not be created when pre-flight trips"
         );
@@ -4368,6 +4404,13 @@ mod tests {
         assert!(
             matches!(mid_err, RepackError::DiskSpaceLow(_)),
             "unexpected error: {mid_err}"
+        );
+        let mid_msg = mid_err.to_string();
+        assert!(
+            mid_msg.contains("incomplete and unsealed")
+                && mid_msg.contains("delete it before retrying")
+                && mid_msg.contains("do not point a node at it"),
+            "mid-run ship repack error must warn operator to delete incomplete output: {mid_msg}"
         );
         assert_eq!(blocks_hook_count, 1);
         assert!(mid_dst.exists());

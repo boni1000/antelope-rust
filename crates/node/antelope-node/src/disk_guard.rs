@@ -494,6 +494,49 @@ impl fmt::Display for DiskGuardTrip {
 
 impl std::error::Error for DiskGuardTrip {}
 
+/// Failure starting a [`PeriodicDiskGuard`]: either a pre-flight threshold violation or an OS
+/// failure spawning the `disk-guard-cli` background monitoring thread (fail-closed so a configured
+/// guard never silently runs unmonitored).
+#[derive(Debug)]
+pub enum DiskGuardStartError {
+    /// A monitored mount exceeded `max_disk_usage_pct` or fell below `min_free_disk_gb` during
+    /// pre-flight.
+    Trip(DiskGuardTrip),
+    /// The OS refused to spawn the `disk-guard-cli` background monitoring thread.
+    MonitorSpawnFailed(std::io::Error),
+}
+
+impl DiskGuardStartError {
+    /// Returns the underlying [`DiskGuardTrip`] if startup failed due to a threshold violation.
+    #[must_use]
+    pub fn into_trip(self) -> Option<DiskGuardTrip> {
+        match self {
+            Self::Trip(trip) => Some(trip),
+            Self::MonitorSpawnFailed(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for DiskGuardStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Trip(trip) => write!(f, "{trip}"),
+            Self::MonitorSpawnFailed(err) => {
+                write!(f, "failed to spawn disk-guard-cli monitoring thread: {err}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DiskGuardStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Trip(trip) => Some(trip),
+            Self::MonitorSpawnFailed(err) => Some(err),
+        }
+    }
+}
+
 /// Evaluates `snap` against both percentage and GiB thresholds (returning the first tripped rule).
 #[must_use]
 pub fn evaluate_snapshot(
@@ -1485,13 +1528,14 @@ impl PeriodicDiskGuard {
     /// Runs a bounded concurrent pre-flight over `targets` and spawns the periodic background
     /// monitor using `cfg.probe_timeout()` (`min(check_interval, MAX_DISK_PROBE_TIMEOUT)`).
     ///
-    /// Returns `Ok(Self::disabled())` with zero thread overhead when `!cfg.is_enabled()` or
-    /// `targets.is_empty()`.
+    /// Fails closed with [`DiskGuardStartError::MonitorSpawnFailed`] if the OS refuses to spawn
+    /// the `disk-guard-cli` monitoring thread. Returns `Ok(Self::disabled())` with zero thread
+    /// overhead when `!cfg.is_enabled()` or `targets.is_empty()`.
     pub fn start(
         targets: Vec<DiskGuardTarget>,
         prober: Arc<dyn DiskSpaceProber>,
         cfg: DiskGuardConfig,
-    ) -> std::result::Result<Self, DiskGuardTrip> {
+    ) -> std::result::Result<Self, DiskGuardStartError> {
         let probe_timeout =
             Duration::from_secs(cfg.check_interval_secs).min(MAX_DISK_PROBE_TIMEOUT);
         Self::start_with_timeout(targets, prober, cfg, probe_timeout)
@@ -1499,12 +1543,15 @@ impl PeriodicDiskGuard {
 
     /// Runs a bounded concurrent pre-flight over `targets` with an explicit `probe_timeout` and
     /// spawns the periodic background monitor (`disk-guard-cli`).
+    ///
+    /// Fails closed with [`DiskGuardStartError::MonitorSpawnFailed`] if the OS refuses to spawn
+    /// the background monitoring thread.
     pub fn start_with_timeout(
         targets: Vec<DiskGuardTarget>,
         prober: Arc<dyn DiskSpaceProber>,
         cfg: DiskGuardConfig,
         probe_timeout: Duration,
-    ) -> std::result::Result<Self, DiskGuardTrip> {
+    ) -> std::result::Result<Self, DiskGuardStartError> {
         let check_interval = Duration::from_secs(cfg.check_interval_secs.max(1));
         Self::start_with_cadence(targets, prober, cfg, check_interval, probe_timeout)
     }
@@ -1517,7 +1564,7 @@ impl PeriodicDiskGuard {
         cfg: DiskGuardConfig,
         check_interval: Duration,
         probe_timeout: Duration,
-    ) -> std::result::Result<Self, DiskGuardTrip> {
+    ) -> std::result::Result<Self, DiskGuardStartError> {
         if !cfg.is_enabled() || candidates.is_empty() {
             return Ok(Self::disabled());
         }
@@ -1584,7 +1631,7 @@ impl PeriodicDiskGuard {
                     threshold = %trip.threshold,
                     "disk free-space guard tripped during pre-flight: {trip}"
                 );
-                return Err(trip);
+                return Err(DiskGuardStartError::Trip(trip));
             }
 
             if !slots.iter().any(Option::is_some) {
@@ -1635,7 +1682,7 @@ impl PeriodicDiskGuard {
                             threshold = %trip.threshold,
                             "disk free-space guard tripped during pre-flight: {trip}"
                         );
-                        return Err(trip);
+                        return Err(DiskGuardStartError::Trip(trip));
                     }
                     resolved.push(target);
                     resolved_in_flight.push(None);
@@ -1681,7 +1728,7 @@ impl PeriodicDiskGuard {
         let trip_bg = Arc::clone(&trip);
         let wake_bg = Arc::clone(&wake);
 
-        let worker = match std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("disk-guard-cli".to_owned())
             .spawn(move || {
                 run_periodic_disk_guard_loop(
@@ -1695,23 +1742,21 @@ impl PeriodicDiskGuard {
                     trip_bg,
                     wake_bg,
                 );
-            }) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                tracing::warn!(
+            })
+            .map_err(|err| {
+                tracing::error!(
                     target: "node",
                     error = %err,
-                    "failed to spawn disk-guard-cli monitoring thread; continuing after passing pre-flight"
+                    "failed to spawn disk-guard-cli monitoring thread; refusing to continue unguarded"
                 );
-                None
-            }
-        };
+                DiskGuardStartError::MonitorSpawnFailed(err)
+            })?;
 
         Ok(Self {
             tripped,
             trip,
             wake: Some(wake),
-            worker,
+            worker: Some(worker),
         })
     }
 
@@ -2631,7 +2676,7 @@ mod tests {
         // 1. Pre-flight immediate trip.
         let path = PathBuf::from("bulk-out");
         let full_prober = Arc::new(MapProber::new(vec![(path.clone(), Ok(full))]));
-        let trip = PeriodicDiskGuard::start_with_timeout(
+        let start_err = PeriodicDiskGuard::start_with_timeout(
             vec![DiskGuardTarget {
                 role: DiskGuardRole::Ship,
                 path: path.clone(),
@@ -2641,9 +2686,25 @@ mod tests {
             Duration::from_millis(500),
         )
         .expect_err("99% full mount must trip pre-flight");
+        let trip = start_err
+            .into_trip()
+            .expect("pre-flight failure must carry DiskGuardStartError::Trip");
         assert_eq!(trip.role, DiskGuardRole::Ship);
         assert_eq!(trip.path, path);
         assert_eq!(trip.threshold, DiskGuardThreshold::MaxUsagePct(98.0));
+
+        // Verify fail-closed MonitorSpawnFailed error formatting and error source.
+        let spawn_err = DiskGuardStartError::MonitorSpawnFailed(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "simulated EAGAIN",
+        ));
+        assert!(
+            spawn_err
+                .to_string()
+                .contains("failed to spawn disk-guard-cli monitoring thread")
+        );
+        assert!(std::error::Error::source(&spawn_err).is_some());
+        assert!(spawn_err.into_trip().is_none());
 
         // 2. Mid-run trip: probe 0 (pre-flight) healthy, probe 1 transient error (no false trip),
         //    probe 2 full (trips guard and surfaces via `check()`).

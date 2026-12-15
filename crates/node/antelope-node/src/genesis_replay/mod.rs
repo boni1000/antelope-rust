@@ -11,8 +11,8 @@ use crate::{
     block_log::{BlockLog, BlockLogConfig},
     config::NodeStorageConfig,
     disk_guard::{
-        DiskGuardConfig, DiskGuardRole, DiskSpaceProber, OsDiskSpaceProber, PeriodicDiskGuard,
-        collect_output_targets,
+        DiskGuardConfig, DiskGuardRole, DiskGuardTrip, DiskSpaceProber, OsDiskSpaceProber,
+        PeriodicDiskGuard, collect_output_targets,
     },
     genesis::{LegacySpringGenesisState, legacy_genesis_signed_block},
     ship_server::BlockPosition,
@@ -73,6 +73,13 @@ where
         .context("starting SHiP backfill execution thread")?
         .join()
         .map_err(|_| anyhow::anyhow!("SHiP backfill execution thread panicked"))?
+}
+
+fn mid_run_backfill_disk_error(trip: DiskGuardTrip, ship_dir: &std::path::Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{trip}; SHiP backfill output directory {} is incomplete and unsealed — delete it before retrying and do not point a node at it",
+        ship_dir.display()
+    )
 }
 
 fn run_ship_backfill<F>(
@@ -152,10 +159,14 @@ where
     )?;
     let mut ship = history::ReplayShipWriter::for_backfill(store, streams, trace_debug_mode);
     let mut parent = genesis.genesis_block_id;
-    disk_guard.check()?;
+    disk_guard
+        .check()
+        .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
     ship.write_genesis(&engine, &raw, parent)?;
     for height in 2..=stop_block {
-        disk_guard.check()?;
+        disk_guard
+            .check()
+            .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
         let raw = blocks
             .get_raw_block_by_num(height)?
             .with_context(|| format!("finalized block log is missing block #{height}"))?;
@@ -174,7 +185,9 @@ where
             tracing::info!(height, stop_block, "backfilling SHiP");
         }
     }
-    disk_guard.check()?;
+    disk_guard
+        .check()
+        .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
     ship.finish(stop_block)?;
     for ext in ["zseg", "zidx"] {
         let segment = ship_dir
@@ -504,6 +517,10 @@ mod tests {
             "unexpected error: {err:#}"
         );
         assert!(
+            !err.to_string().contains("incomplete"),
+            "pre-flight error must not falsely claim output was created: {err:#}"
+        );
+        assert!(
             !preflight_ship_dir.exists(),
             "ship_dir must not be created when pre-flight trips"
         );
@@ -557,11 +574,16 @@ mod tests {
             },
         )
         .expect_err("mid-run disk-full tick must abort ship backfill");
+        let mid_msg = mid_err.to_string();
         assert!(
-            mid_err
-                .to_string()
-                .contains("disk free-space threshold exceeded"),
+            mid_msg.contains("disk free-space threshold exceeded"),
             "unexpected mid-run error: {mid_err:#}"
+        );
+        assert!(
+            mid_msg.contains("incomplete and unsealed")
+                && mid_msg.contains("delete it before retrying")
+                && mid_msg.contains("do not point a node at it"),
+            "mid-run backfill error must warn operator to delete incomplete output: {mid_msg}"
         );
         assert!(
             mid_ship_dir.exists(),
