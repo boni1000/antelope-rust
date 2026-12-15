@@ -15,11 +15,14 @@
 //!    - Kills Node `5` (offline departed operator) and live-reshares `3-of-5 -> 2-of-3`
 //!      (epoch `1 -> 2`), locking out still-running removed Node `4` and signing with `{1, 3}`.
 
+mod common;
+
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -42,15 +45,15 @@ use antelope_mpc::service::{
     EcdsaSignOptions, MpcCoordinator, MpcHttpServer, SignedResponse, ThresholdOutput,
 };
 use antelope_primitives::{Checksum256, Name};
+use common::{
+    CLUSTER_START_ATTEMPTS, ChildGuard, ReadyError, ReservedPorts, peer_entries_from,
+    reserve_committee, reserve_committee_from, restart_node, spawn_node, spawn_reserved_nodes,
+    wait_for_http,
+};
 use serde_json::Value;
 use sha3::{Digest, Sha3_256};
 
 const ADMIN_TOKEN: &str = "reshare-e2e-admin-token-0123456789abcdef";
-
-fn free_loopback_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
-}
 
 fn http_call_with_auth(
     addr: &str,
@@ -101,17 +104,6 @@ fn http_call(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, 
     http_call_with_auth(addr, method, path, body, auth)
 }
 
-fn wait_for_http(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    panic!("MPC node HTTP {addr} did not become ready in time");
-}
-
 fn wait_for_reachable_peers(addr: &str, expected: &[u16]) -> NetNodeStatus {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -125,27 +117,199 @@ fn wait_for_reachable_peers(addr: &str, expected: &[u16]) -> NetNodeStatus {
     }
 }
 
-struct ChildGuard(Option<Child>);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
+fn write_reshare_node_config(
+    dir: &Path,
+    chain_id: Checksum256,
+    id: u16,
+    threshold: u16,
+    (p2p_addr, http_addr): (&str, &str),
+    secret: &MeshIdentitySecret,
+    peers: Vec<PeerEntry>,
+) -> (PathBuf, PathBuf) {
+    let vault = dir.join(format!("node{id}.vault.json"));
+    let cfg = NetNodeConfig {
+        participant_id: id,
+        threshold,
+        cluster_id: "alcor-reshare-e2e".into(),
+        chain_id: chain_id.to_string(),
+        mpc_contract: "mpc.signer".into(),
+        block_interval_ms: 200,
+        require_sign_receipt: false,
+        allow_direct_sign: true,
+        p2p_listen: p2p_addr.to_owned(),
+        http_listen: http_addr.to_owned(),
+        identity_secret: secret.to_prefixed_hex(),
+        vault_path: vault.to_string_lossy().into_owned(),
+        vault_passphrase: format!("reshare-vault-pass-{id}!"),
+        antelope_rpc_url: None,
+        bootstrap_json_path: None,
+        trust_anchor: None,
+        observer_state_path: None,
+        admin_token: ADMIN_TOKEN.into(),
+        insecure_unauthenticated_admin: false,
+        public_observe_and_sign: false,
+        peer_io_timeout_secs: 60,
+        ceremony_io_timeout_secs: 300,
+        peers,
+    };
+    let cp = dir.join(format!("node{id}.toml"));
+    fs::write(&cp, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    (cp, vault)
 }
 
-fn spawn_node(cfg_path: &Path) -> ChildGuard {
-    let bin = env!("CARGO_BIN_EXE_antelope-mpc");
-    let child = Command::new(bin)
-        .arg("node")
-        .arg("--config")
-        .arg(cfg_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn antelope-mpc node");
-    ChildGuard(Some(child))
+struct StartedInitialCommittee {
+    nodes: [ChildGuard; 3],
+    joining_ports: [ReservedPorts; 2],
+    cfg_paths: [PathBuf; 3],
+    vault_paths: [PathBuf; 3],
+    p2p_addrs: [String; 3],
+    http_addrs: [String; 3],
+    peers3: Vec<PeerEntry>,
+}
+
+/// Reserves all 5 committee nodes' `(p2p, http)` sockets simultaneously (10 distinct ports),
+/// starts Nodes `1..=3` as the initial `2-of-3` committee with bounded `AddrInUse` retry, and
+/// returns the still-bound `ReservedPorts` for joining Nodes `4..=5` so their ports stay locked
+/// while epoch-0 DKG runs.
+fn start_initial_committee(
+    dir: &Path,
+    chain_id: Checksum256,
+    secrets: &[MeshIdentitySecret; 5],
+) -> StartedInitialCommittee {
+    let mut last_err = String::new();
+    for attempt in 1..=CLUSTER_START_ATTEMPTS {
+        let (ports5, all_peers) = reserve_committee(secrets);
+        let [p1, p2, p3, p4, p5] = ports5;
+        let initial_ports = [p1, p2, p3];
+        let joining_ports = [p4, p5];
+        let p2p_addrs = initial_ports.each_ref().map(ReservedPorts::p2p_addr);
+        let http_addrs = initial_ports.each_ref().map(ReservedPorts::http_addr);
+        let peers3 = all_peers[..3].to_vec();
+
+        let mut cfg_paths = Vec::with_capacity(3);
+        let mut vault_paths = Vec::with_capacity(3);
+        for idx in 0..3 {
+            let (cp, vp) = write_reshare_node_config(
+                dir,
+                chain_id,
+                (idx + 1) as u16,
+                2,
+                (&p2p_addrs[idx], &http_addrs[idx]),
+                &secrets[idx],
+                peers3.clone(),
+            );
+            cfg_paths.push(cp);
+            vault_paths.push(vp);
+        }
+        let cfg_paths: [PathBuf; 3] = cfg_paths.try_into().expect("three initial configs");
+        let vault_paths: [PathBuf; 3] = vault_paths.try_into().expect("three initial vaults");
+
+        match spawn_reserved_nodes(
+            initial_ports,
+            1,
+            &cfg_paths,
+            dir,
+            &format!("attempt{attempt}"),
+        ) {
+            Ok(nodes) => {
+                return StartedInitialCommittee {
+                    nodes,
+                    joining_ports,
+                    cfg_paths,
+                    vault_paths,
+                    p2p_addrs,
+                    http_addrs,
+                    peers3,
+                };
+            }
+            Err(ReadyError::AddrInUse(detail)) => {
+                last_err = detail;
+                drop(joining_ports);
+            }
+            Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
+        }
+    }
+
+    panic!(
+        "initial 2-of-3 MPC committee failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}"
+    );
+}
+
+struct StartedJoiningNodes {
+    nodes: [ChildGuard; 2],
+    vault_paths: [PathBuf; 2],
+    http_addrs: [String; 2],
+    all_peers: Vec<PeerEntry>,
+}
+
+/// Starts brand-new joining Nodes `4` and `5` using the previously reserved sockets (or fresh
+/// reservations on a transient TOCTOU `AddrInUse` race) before the epoch-1 reshare plan is built.
+fn start_joining_nodes(
+    dir: &Path,
+    chain_id: Checksum256,
+    secrets: &[MeshIdentitySecret; 5],
+    peers3: &[PeerEntry],
+    initial_joining_ports: [ReservedPorts; 2],
+) -> StartedJoiningNodes {
+    let mut pending_ports = Some(initial_joining_ports);
+    let mut last_err = String::new();
+    for attempt in 1..=CLUSTER_START_ATTEMPTS {
+        let (ports45, peers45) = match pending_ports.take() {
+            Some(ports) => {
+                let peers = peer_entries_from(4, &ports, &secrets[3..5]);
+                (ports, peers)
+            }
+            None => reserve_committee_from::<2>(4, &secrets[3..5]),
+        };
+        let p2p_addrs = ports45.each_ref().map(ReservedPorts::p2p_addr);
+        let http_addrs = ports45.each_ref().map(ReservedPorts::http_addr);
+
+        let mut all_peers = peers3.to_vec();
+        all_peers.extend(peers45);
+
+        let mut cfg_paths = Vec::with_capacity(2);
+        let mut vault_paths = Vec::with_capacity(2);
+        for idx in 0..2 {
+            let (cp, vp) = write_reshare_node_config(
+                dir,
+                chain_id,
+                (idx + 4) as u16,
+                3,
+                (&p2p_addrs[idx], &http_addrs[idx]),
+                &secrets[idx + 3],
+                all_peers.clone(),
+            );
+            cfg_paths.push(cp);
+            vault_paths.push(vp);
+        }
+        let cfg_paths: [PathBuf; 2] = cfg_paths.try_into().expect("two joining configs");
+        let vault_paths: [PathBuf; 2] = vault_paths.try_into().expect("two joining vaults");
+
+        match spawn_reserved_nodes(
+            ports45,
+            4,
+            &cfg_paths,
+            dir,
+            &format!("join-attempt{attempt}"),
+        ) {
+            Ok(nodes) => {
+                return StartedJoiningNodes {
+                    nodes,
+                    vault_paths,
+                    http_addrs,
+                    all_peers,
+                };
+            }
+            Err(ReadyError::AddrInUse(detail)) => {
+                last_err = detail;
+            }
+            Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
+        }
+    }
+
+    panic!(
+        "joining MPC nodes 4 & 5 failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}"
+    );
 }
 
 fn run_cli_reshare(
@@ -479,79 +643,22 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
 
     let chain_id = Checksum256([0x8e; 32]);
 
-    // Generate 5 independent pinned Ed25519 node identities + ephemeral loopback ports.
-    let mut secrets = Vec::new();
-    let mut p2p_addrs = Vec::new();
-    let mut http_addrs = Vec::new();
-    let mut all_peers = Vec::new();
-    for id in 1u16..=5 {
-        let sk = MeshIdentitySecret::generate().unwrap();
-        let p2p = format!("127.0.0.1:{}", free_loopback_port());
-        let http = format!("127.0.0.1:{}", free_loopback_port());
-        all_peers.push(PeerEntry {
-            participant_id: id,
-            addr: p2p.clone(),
-            public_key: sk.public_key().to_prefixed_hex(),
-        });
-        secrets.push(sk);
-        p2p_addrs.push(p2p);
-        http_addrs.push(http);
-    }
+    // Generate 5 independent pinned Ed25519 node identities, reserve all 10 loopback ports
+    // upfront, and spawn the initial 2-of-3 committee (Nodes 1, 2, 3) while keeping Nodes 4 & 5's
+    // reserved sockets locked until they join.
+    let secrets: [MeshIdentitySecret; 5] =
+        std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let StartedInitialCommittee {
+        nodes: [mut n1, mut n2, n3],
+        joining_ports,
+        cfg_paths,
+        vault_paths: init_vault_paths,
+        p2p_addrs: init_p2p_addrs,
+        http_addrs: init_http_addrs,
+        peers3,
+    } = start_initial_committee(&dir, chain_id, &secrets);
 
-    let peers3 = all_peers[..3].to_vec();
-    let mut cfg_paths = Vec::new();
-    let mut vault_paths = Vec::new();
-
-    // Nodes 1..=3 start configured as a 2-of-3 committee; Nodes 4..=5 start as 3-of-5 joining
-    // operators with no vaults on disk.
-    for idx in 0..5 {
-        let id = (idx + 1) as u16;
-        let vault = dir.join(format!("node{id}.vault.json"));
-        let (threshold, peers) = if id <= 3 {
-            (2, peers3.clone())
-        } else {
-            (3, all_peers.clone())
-        };
-        let cfg = NetNodeConfig {
-            participant_id: id,
-            threshold,
-            cluster_id: "alcor-reshare-e2e".into(),
-            chain_id: chain_id.to_string(),
-            mpc_contract: "mpc.signer".into(),
-            block_interval_ms: 200,
-            require_sign_receipt: false,
-            allow_direct_sign: true,
-            p2p_listen: p2p_addrs[idx].clone(),
-            http_listen: http_addrs[idx].clone(),
-            identity_secret: secrets[idx].to_prefixed_hex(),
-            vault_path: vault.to_string_lossy().into_owned(),
-            vault_passphrase: format!("reshare-vault-pass-{id}!"),
-            antelope_rpc_url: None,
-            bootstrap_json_path: None,
-            trust_anchor: None,
-            observer_state_path: None,
-            admin_token: ADMIN_TOKEN.into(),
-            insecure_unauthenticated_admin: false,
-            public_observe_and_sign: false,
-            peer_io_timeout_secs: 60,
-            ceremony_io_timeout_secs: 300,
-            peers,
-        };
-        let cp = dir.join(format!("node{id}.toml"));
-        fs::write(&cp, toml::to_string_pretty(&cfg).unwrap()).unwrap();
-        cfg_paths.push(cp);
-        vault_paths.push(vault);
-    }
-
-    // Spawn initial 2-of-3 committee (Nodes 1, 2, 3) and run networked DKG at epoch 0.
-    let mut n1 = spawn_node(&cfg_paths[0]);
-    let mut n2 = spawn_node(&cfg_paths[1]);
-    let n3 = spawn_node(&cfg_paths[2]);
-    for addr in &http_addrs[..3] {
-        wait_for_http(addr);
-    }
-
-    let (code, body) = http_call(&http_addrs[0], "POST", "/v1/mpc/dkg", Some("{}"));
+    let (code, body) = http_call(&init_http_addrs[0], "POST", "/v1/mpc/dkg", Some("{}"));
     assert_eq!(code, 200, "initial 2-of-3 DKG failed: {body}");
     let dkg_json: Value = serde_json::from_str(&body).unwrap();
     let root_k1_hex = dkg_json["domains"]["0_secp256k1"]
@@ -569,7 +676,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
 
     // Record epoch-0 derived EVM EIP-55, Solana Base58, Antelope K1 pubkey, and CKD symmetric key.
     let (c, eth_pk0) = http_call(
-        &http_addrs[0],
+        &init_http_addrs[0],
         "GET",
         "/v1/mpc/public_key?domain_id=0&caller=alice&path=evm%2F0",
         None,
@@ -583,7 +690,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
     let orig_eth_addr_bytes = parse_eth_address(&orig_eth_addr).unwrap();
 
     let (c, ant_pk0) = http_call(
-        &http_addrs[0],
+        &init_http_addrs[0],
         "GET",
         "/v1/mpc/public_key?domain_id=0&caller=alice&path=antelope%2F0",
         None,
@@ -596,7 +703,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
             .to_owned();
 
     let (c, sol_pk0) = http_call(
-        &http_addrs[1],
+        &init_http_addrs[1],
         "GET",
         "/v1/mpc/public_key?domain_id=1&caller=alice&path=sol%2F0",
         None,
@@ -620,7 +727,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
         "ckd_a_g2_hex": Bls12381G2::point_to_hex(&eph0.public.a_g2),
     });
     let (c, ckd0_body) = http_call(
-        &http_addrs[0],
+        &init_http_addrs[0],
         "POST",
         "/v1/mpc/sign",
         Some(&ckd0_req.to_string()),
@@ -638,10 +745,26 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
         .symmetric_key;
 
     // Spawn brand-new joining operators 4 and 5 (no vaults yet!).
-    let n4 = spawn_node(&cfg_paths[3]);
-    let mut n5 = spawn_node(&cfg_paths[4]);
-    wait_for_http(&http_addrs[3]);
-    wait_for_http(&http_addrs[4]);
+    let StartedJoiningNodes {
+        nodes: [n4, mut n5],
+        vault_paths: join_vault_paths,
+        http_addrs: join_http_addrs,
+        all_peers,
+    } = start_joining_nodes(&dir, chain_id, &secrets, &peers3, joining_ports);
+    let vault_paths = [
+        init_vault_paths[0].clone(),
+        init_vault_paths[1].clone(),
+        init_vault_paths[2].clone(),
+        join_vault_paths[0].clone(),
+        join_vault_paths[1].clone(),
+    ];
+    let http_addrs = [
+        init_http_addrs[0].clone(),
+        init_http_addrs[1].clone(),
+        init_http_addrs[2].clone(),
+        join_http_addrs[0].clone(),
+        join_http_addrs[1].clone(),
+    ];
     assert!(!vault_paths[3].exists() && !vault_paths[4].exists());
 
     // Build shared TOML reshare plan: 2-of-3 -> 3-of-5 (epoch 0 -> 1).
@@ -760,14 +883,8 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
     assert_eq!(ct, 200, "3-of-5 OT triple generation failed: {bt}");
 
     // Kill old Nodes 1 & 2 -> sign ALL 3 domains using ONLY {3, 4, 5} (two brand-new operators!).
-    if let Some(mut c1) = n1.0.take() {
-        let _ = c1.kill();
-        let _ = c1.wait();
-    }
-    if let Some(mut c2) = n2.0.take() {
-        let _ = c2.kill();
-        let _ = c2.wait();
-    }
+    n1.stop();
+    n2.stop();
 
     let eth_tx = Eip1559Tx {
         chain_id: 11_155_111,
@@ -858,10 +975,8 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
 
     // 2. VAULT RESTART RECOVERY: restart Nodes 1 & 2 using their ORIGINAL 2-of-3 TOML configs!
     //    Their encrypted vaults must restore the reshared 3-of-5 committee automatically.
-    n1 = spawn_node(&cfg_paths[0]);
-    n2 = spawn_node(&cfg_paths[1]);
-    wait_for_http(&http_addrs[0]);
-    wait_for_http(&http_addrs[1]);
+    n1 = restart_node(&cfg_paths[0], &dir, 1, &init_p2p_addrs[0], &http_addrs[0]);
+    n2 = restart_node(&cfg_paths[1], &dir, 2, &init_p2p_addrs[1], &http_addrs[1]);
     let st1 = wait_for_reachable_peers(&http_addrs[0], &[1, 2, 3, 4, 5]);
     assert_eq!(st1.epoch, 1);
     assert_eq!(st1.threshold, 3);
@@ -917,10 +1032,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
     // 3. LIVE REMOVAL RESHARE (3-of-5 -> 2-of-3, epoch 1 -> 2):
     //    Kill Node 5 (simulating an offline departed operator) while Node 4 stays online;
     //    surviving dealers {1, 2, 3} reshare to 2-of-3 without needing 4 or 5!
-    if let Some(mut c5) = n5.0.take() {
-        let _ = c5.kill();
-        let _ = c5.wait();
-    }
+    n5.stop();
     let plan2 = ResharePlan {
         target_epoch: 2,
         old_threshold: Some(3),
@@ -981,10 +1093,7 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
         Some(r#"{"pairs":1}"#),
     );
     assert_eq!(ct2, 200, "post-removal 2-of-3 triples failed: {bt2}");
-    if let Some(mut c2) = n2.0.take() {
-        let _ = c2.kill();
-        let _ = c2.wait();
-    }
+    n2.stop();
     let (c, body) = http_call(
         &http_addrs[0],
         "POST",
@@ -1008,5 +1117,103 @@ fn five_process_networked_live_reshare_2of3_to_3of5_restart_and_3of5_to_2of3_rem
     drop(n3);
     drop(n4);
     drop(n5);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reserve_five_node_committee_ports_are_distinct_and_child_exit_fails_fast_with_stderr() {
+    let secrets: [MeshIdentitySecret; 5] =
+        std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let (ports, peers) = reserve_committee(&secrets);
+    assert_eq!(peers.len(), 5);
+
+    let mut unique_addrs = HashSet::new();
+    for (idx, pair) in ports.iter().enumerate() {
+        let p2p = pair.p2p_addr();
+        let http = pair.http_addr();
+        assert_eq!(peers[idx].participant_id, (idx + 1) as u16);
+        assert_eq!(peers[idx].addr, p2p);
+        assert!(unique_addrs.insert(p2p));
+        assert!(unique_addrs.insert(http));
+    }
+    assert_eq!(
+        unique_addrs.len(),
+        10,
+        "5-node committee reservation must yield 10 distinct loopback sockets"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "antelope-mpc-5node-bind-race-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Release node 1's HTTP listener while keeping its P2P listener bound so the child hits a
+    //    real OS `AddrInUse` on `p2p_listen`; `wait_for_http` must fail fast with captured stderr.
+    let [p0, p1, p2, p3, p4] = ports;
+    let p2p_addr = p0.p2p_addr();
+    let http_addr = p0.http_addr();
+    let ReservedPorts {
+        p2p: hold_p2p,
+        http: free_http,
+    } = p0;
+    drop(free_http);
+
+    let (cfg_path, _) = write_reshare_node_config(
+        &dir,
+        Checksum256([0x8f; 32]),
+        1,
+        3,
+        (&p2p_addr, &http_addr),
+        &secrets[0],
+        peers,
+    );
+
+    let started = Instant::now();
+    let mut child = spawn_node(&cfg_path, dir.join("node1-p2p-race.stderr.log"));
+    let res = wait_for_http(&mut child, &p2p_addr, &http_addr);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "p2p bind race detection should fail fast, took {:?}",
+        started.elapsed()
+    );
+    match res {
+        Err(ReadyError::AddrInUse(detail)) => {
+            assert!(detail.contains("bind p2p_listen"), "{detail}");
+        }
+        Err(ReadyError::Fatal(detail)) => panic!("expected AddrInUse, got Fatal: {detail}"),
+        Ok(()) => panic!("expected AddrInUse when P2P port is already bound"),
+    }
+    drop(child);
+
+    // 2. Non-bind early child exit (invalid config) must also fail fast with `Fatal` and captured
+    //    stderr diagnostics rather than hanging 15s or misclassifying as `AddrInUse`.
+    let bad_cfg_path = dir.join("node1-invalid.toml");
+    fs::write(&bad_cfg_path, "not valid toml = [[[\n").unwrap();
+    let started_bad = Instant::now();
+    let mut bad_child = spawn_node(&bad_cfg_path, dir.join("node1-invalid.stderr.log"));
+    let bad_res = wait_for_http(&mut bad_child, &p2p_addr, &http_addr);
+    assert!(
+        started_bad.elapsed() < Duration::from_secs(5),
+        "fatal child exit detection should fail fast, took {:?}",
+        started_bad.elapsed()
+    );
+    match bad_res {
+        Err(ReadyError::Fatal(detail)) => {
+            assert!(
+                detail.contains("invalid node config TOML"),
+                "expected captured stderr diagnostic in Fatal error, got:\n{detail}"
+            );
+        }
+        Err(ReadyError::AddrInUse(detail)) => {
+            panic!("expected Fatal for invalid config, got AddrInUse: {detail}")
+        }
+        Ok(()) => panic!("expected Fatal for invalid config"),
+    }
+
+    drop(bad_child);
+    drop(hold_p2p);
+    drop([p1, p2, p3, p4]);
     let _ = fs::remove_dir_all(&dir);
 }

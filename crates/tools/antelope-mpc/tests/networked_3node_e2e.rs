@@ -18,13 +18,13 @@
 //! 7. Runs networked proactive refresh (`GHSA-wgq8-vr6r-mqxm` enforced) bumping `epoch 0 -> 1`,
 //!    verifies invariant Ethereum/Solana addresses, kills Node 1, and signs with `{2, 3}`!
 
-use std::fs::{self, File};
+mod common;
+
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use antelope_crypto::{CanonicalCheckMode, MeshIdentitySecret, is_canonical_k1, recover_k1};
@@ -35,56 +35,21 @@ use antelope_mpc::cross_chain::{
 use antelope_mpc::curve::{Bls12381G2, MpcCurve};
 use antelope_mpc::devnet::SavannaDevnet;
 use antelope_mpc::kdf::{derive_app_id, derive_tweak};
-use antelope_mpc::net_node::{NetNodeConfig, NetNodeStatus, PeerEntry};
+use antelope_mpc::net_node::{NetNodeConfig, NetNodeStatus};
 use antelope_mpc::observer::{OnChainSignReceipt, SignActionPayload};
 use antelope_mpc::service::{
     DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, SignedResponse,
     ThresholdOutput,
 };
 use antelope_primitives::{Checksum256, Name};
+use common::{
+    CLUSTER_START_ATTEMPTS, ChildGuard, ReadyError, ReservedPorts, reserve_committee, restart_node,
+    spawn_node, spawn_reserved_nodes, wait_for_http,
+};
 use serde_json::Value;
 
 /// Test-only admin bearer token shared by the three local nodes.
 const ADMIN_TOKEN: &str = "e2e-test-admin-token-0123456789abcdef";
-
-/// Maximum attempts to bind a fresh set of ephemeral loopback ports on a TOCTOU `AddrInUse` race.
-const CLUSTER_START_ATTEMPTS: usize = 3;
-
-struct ReservedPorts {
-    p2p: TcpListener,
-    http: TcpListener,
-}
-
-impl ReservedPorts {
-    fn p2p_addr(&self) -> String {
-        self.p2p.local_addr().unwrap().to_string()
-    }
-
-    fn http_addr(&self) -> String {
-        self.http.local_addr().unwrap().to_string()
-    }
-}
-
-/// All peer addresses must be known up front before writing the node configs.
-/// Keep all six sockets bound simultaneously until their respective node spawns,
-/// preventing the OS from assigning a duplicate ephemeral port within the cluster.
-fn reserve_committee(secrets: &[MeshIdentitySecret; 3]) -> ([ReservedPorts; 3], Vec<PeerEntry>) {
-    let bind = || TcpListener::bind("127.0.0.1:0").expect("reserve committee port");
-    let ports = std::array::from_fn(|_| ReservedPorts {
-        p2p: bind(),
-        http: bind(),
-    });
-    let peers = ports
-        .iter()
-        .enumerate()
-        .map(|(i, pair)| PeerEntry {
-            participant_id: (i + 1) as u16,
-            addr: pair.p2p_addr(),
-            public_key: secrets[i].public_key().to_prefixed_hex(),
-        })
-        .collect();
-    (ports, peers)
-}
 
 /// Issues an HTTP request; every POST carries the admin bearer token.
 fn http_call(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
@@ -134,117 +99,6 @@ fn http_call_with_auth(
         .parse()
         .unwrap();
     (code, resp_body.to_owned())
-}
-
-enum ReadyError {
-    AddrInUse(String),
-    Fatal(String),
-}
-
-fn is_addr_in_use_stderr(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    (lower.contains("bind http_listen ") || lower.contains("bind p2p_listen "))
-        && (lower.contains("address already in use")
-            || lower.contains("only one usage of each socket address")
-            || lower.contains("os error 98")
-            || lower.contains("os error 48")
-            || lower.contains("os error 10048")
-            || lower.contains("os error 10013"))
-}
-
-fn wait_for_http(
-    child: &mut ChildGuard,
-    p2p_addr: &str,
-    http_addr: &str,
-) -> Result<(), ReadyError> {
-    let ready_marker = format!("antelope-mpc node listening p2p={p2p_addr} http={http_addr}");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("poll antelope-mpc child") {
-            let stderr = child.stderr_contents();
-            let detail = format!(
-                "MPC node (p2p={p2p_addr}, http={http_addr}) exited early with {status}; stderr:\n{stderr}"
-            );
-            return if is_addr_in_use_stderr(&stderr) {
-                Err(ReadyError::AddrInUse(detail))
-            } else {
-                Err(ReadyError::Fatal(detail))
-            };
-        }
-        let stderr = child.stderr_contents();
-        if stderr.contains(&ready_marker) && TcpStream::connect(http_addr).is_ok() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let exit_status = child.try_wait().expect("poll antelope-mpc child");
-    let stderr = child.stderr_contents();
-    if let Some(status) = exit_status {
-        let detail = format!(
-            "MPC node (p2p={p2p_addr}, http={http_addr}) exited with {status} before becoming ready; stderr:\n{stderr}"
-        );
-        return if is_addr_in_use_stderr(&stderr) {
-            Err(ReadyError::AddrInUse(detail))
-        } else {
-            Err(ReadyError::Fatal(detail))
-        };
-    }
-    Err(ReadyError::Fatal(format!(
-        "MPC node HTTP {http_addr} (p2p={p2p_addr}) did not become ready in time (still running); stderr:\n{stderr}"
-    )))
-}
-
-struct ChildGuard {
-    child: Option<Child>,
-    stderr_path: PathBuf,
-}
-
-impl ChildGuard {
-    fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        let _ = fs::remove_file(&self.stderr_path);
-    }
-
-    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        let Some(c) = self.child.as_mut() else {
-            return Ok(None);
-        };
-        let status = c.try_wait()?;
-        if status.is_some() {
-            self.child = None;
-        }
-        Ok(status)
-    }
-
-    fn stderr_contents(&self) -> String {
-        fs::read_to_string(&self.stderr_path).unwrap_or_default()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn spawn_node(cfg_path: &Path, stderr_path: PathBuf) -> ChildGuard {
-    let bin = env!("CARGO_BIN_EXE_antelope-mpc");
-    let stderr_file = File::create(&stderr_path).expect("create node stderr log");
-    let child = Command::new(bin)
-        .arg("node")
-        .arg("--config")
-        .arg(cfg_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .expect("spawn antelope-mpc node");
-    ChildGuard {
-        child: Some(child),
-        stderr_path,
-    }
 }
 
 struct StartedCluster {
@@ -306,69 +160,24 @@ fn start_cluster(
             fs::write(&cfg_paths[idx], toml::to_string_pretty(&cfg).unwrap()).unwrap();
         }
 
-        // Release each node's reserved sockets immediately before spawning it so the
-        // remaining nodes keep their ports locked during startup, and retry the cluster
-        // allocation if an external process steals a port during the handoff window.
-        let mut started = Vec::with_capacity(3);
-        let mut retry_err = None;
-        for (idx, pair) in ports.into_iter().enumerate() {
-            let id = (idx + 1) as u16;
-            let stderr_path = dir.join(format!("node{id}-attempt{attempt}.stderr.log"));
-            drop(pair);
-            let mut child = spawn_node(&cfg_paths[idx], stderr_path);
-            match wait_for_http(&mut child, &p2p_addrs[idx], &http_addrs[idx]) {
-                Ok(()) => started.push(child),
-                Err(ReadyError::AddrInUse(detail)) => {
-                    retry_err = Some(detail);
-                    break;
-                }
-                Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
+        match spawn_reserved_nodes(ports, 1, &cfg_paths, dir, &format!("attempt{attempt}")) {
+            Ok(nodes) => {
+                return StartedCluster {
+                    nodes,
+                    cfg_paths,
+                    vault_paths,
+                    p2p_addrs,
+                    http_addrs,
+                };
             }
-        }
-
-        if let Some(detail) = retry_err {
-            last_err = detail;
-            drop(started);
-            continue;
-        }
-
-        let nodes: [ChildGuard; 3] = started.try_into().ok().expect("three started MPC nodes");
-        return StartedCluster {
-            nodes,
-            cfg_paths,
-            vault_paths,
-            p2p_addrs,
-            http_addrs,
-        };
-    }
-
-    panic!("MPC cluster failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}");
-}
-
-fn restart_node(
-    cfg_path: &Path,
-    dir: &Path,
-    id: u16,
-    p2p_addr: &str,
-    http_addr: &str,
-) -> ChildGuard {
-    let mut last_err = String::new();
-    for attempt in 1..=CLUSTER_START_ATTEMPTS {
-        let stderr_path = dir.join(format!("node{id}-restart{attempt}.stderr.log"));
-        let mut child = spawn_node(cfg_path, stderr_path);
-        match wait_for_http(&mut child, p2p_addr, http_addr) {
-            Ok(()) => return child,
             Err(ReadyError::AddrInUse(detail)) => {
                 last_err = detail;
-                drop(child);
-                thread::sleep(Duration::from_millis(100));
             }
             Err(ReadyError::Fatal(detail)) => panic!("{detail}"),
         }
     }
-    panic!(
-        "restarted MPC node {id} failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}"
-    );
+
+    panic!("MPC cluster failed to bind after {CLUSTER_START_ATTEMPTS} attempts: {last_err}");
 }
 
 #[test]
@@ -991,7 +800,8 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
 
 #[test]
 fn reserve_committee_ports_are_distinct_and_bind_race_exits_fast() {
-    let secrets = std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
+    let secrets: [MeshIdentitySecret; 3] =
+        std::array::from_fn(|_| MeshIdentitySecret::generate().unwrap());
     let (ports, peers) = reserve_committee(&secrets);
     let mut unique_addrs = std::collections::HashSet::new();
     for pair in &ports {
