@@ -8,6 +8,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{ExecutionTier, ProtocolFeature};
@@ -24,6 +25,11 @@ use antelope_node::config::{
     ConfigBackend, ConfigEngine, ConfigStorageFormat, DEFAULT_IO_TIMEOUT_SECS,
     DEFAULT_SHIP_ZLIB_LEVEL, DEFAULT_STORAGE_STRIDE, NodeConfigFile, ResolvedRunOptions,
     RunCliOverrides, ShipRetainBlocks, resolve_run_options,
+};
+use antelope_node::disk_guard::{
+    DEFAULT_DISK_CHECK_INTERVAL_SECS, DEFAULT_MAX_DISK_USAGE_PCT, DEFAULT_MIN_FREE_DISK_GB,
+    DiskGuardConfig, DiskGuardRole, DiskSpaceProber, OsDiskSpaceProber, PeriodicDiskGuard,
+    collect_output_targets,
 };
 use antelope_node::exec_stack;
 use antelope_node::genesis::{
@@ -281,6 +287,48 @@ impl BlocksRepairArgs {
     }
 }
 
+/// Shared CLI arguments for the proactive disk free-space guard on bulk write subcommands
+/// (`replay`, `ship backfill`, `ship repack`, `blocks repack`, `snapshot sign`).
+#[derive(Debug, Clone, Args, Default)]
+pub struct DiskGuardCliArgs {
+    /// Maximum filesystem usage percentage before aborting (`0.0..<100.0`, default: `98.0`; `0`
+    /// disables percentage check).
+    #[arg(long, value_name = "PCT")]
+    pub max_disk_usage_pct: Option<f64>,
+
+    /// Minimum free filesystem space floor in GiB before aborting (`>= 0.0`, default: `4.0`; `0`
+    /// disables GiB floor).
+    #[arg(long, value_name = "GB")]
+    pub min_free_disk_gb: Option<f64>,
+
+    /// Background polling interval in seconds for the proactive disk free-space guard (`1..=3600`,
+    /// default: `10`).
+    #[arg(long, value_name = "SECS")]
+    pub disk_check_interval_secs: Option<u64>,
+}
+
+impl DiskGuardCliArgs {
+    /// Resolves CLI flags against [`DiskGuardConfig::default`] (`98.0%`, `4.0` GiB, `10` s) and
+    /// validates exact bounds (`0.0..<100.0`, `>= 0.0`, `1..=3600`).
+    pub fn resolve_disk_guard_config(&self) -> Result<DiskGuardConfig> {
+        let normalize_zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+        let cfg = DiskGuardConfig {
+            max_disk_usage_pct: normalize_zero(
+                self.max_disk_usage_pct
+                    .unwrap_or(DEFAULT_MAX_DISK_USAGE_PCT),
+            ),
+            min_free_disk_gb: normalize_zero(
+                self.min_free_disk_gb.unwrap_or(DEFAULT_MIN_FREE_DISK_GB),
+            ),
+            check_interval_secs: self
+                .disk_check_interval_secs
+                .unwrap_or(DEFAULT_DISK_CHECK_INTERVAL_SECS),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
 /// CLI arguments for `antelope-node blocks repack`.
 #[derive(Debug, Args)]
 pub struct BlocksRepackArgs {
@@ -331,6 +379,10 @@ pub struct BlocksRepackArgs {
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Proactive disk free-space guard flags.
+    #[command(flatten)]
+    pub disk_guard: DiskGuardCliArgs,
 }
 
 /// CLI arguments for `antelope-node ship`.
@@ -392,6 +444,10 @@ pub struct ShipBackfillArgs {
     /// Include detailed action trace fields. Match the existing SHiP archive setting.
     #[arg(long)]
     pub trace_history_debug_mode: bool,
+
+    /// Proactive disk free-space guard flags.
+    #[command(flatten)]
+    pub disk_guard: DiskGuardCliArgs,
 }
 
 impl ShipBackfillArgs {
@@ -621,6 +677,10 @@ pub struct ShipRepackArgs {
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Proactive disk free-space guard flags.
+    #[command(flatten)]
+    pub disk_guard: DiskGuardCliArgs,
 }
 
 /// CLI arguments for `antelope-node witness`.
@@ -882,6 +942,10 @@ pub struct SnapshotSignArgs {
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Proactive disk free-space guard flags.
+    #[command(flatten)]
+    pub disk_guard: DiskGuardCliArgs,
 }
 
 /// CLI arguments for `antelope-node snapshot verify`.
@@ -1091,6 +1155,10 @@ pub struct ReplayArgs {
     /// Enable WASM contract console output capture (`prints*`).
     #[arg(long, default_value_t = false)]
     pub contracts_console: bool,
+
+    /// Proactive disk free-space guard flags.
+    #[command(flatten)]
+    pub disk_guard: DiskGuardCliArgs,
 }
 
 /// CLI arguments for `antelope-node run`.
@@ -2312,6 +2380,8 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         bail!("specify at most one block source (--blocks-file, --p2p-peer, or --rpc)");
     }
 
+    let disk_guard = args.disk_guard.resolve_disk_guard_config()?;
+
     let cfg = ReplayConfig {
         spec,
         chain_id,
@@ -2340,6 +2410,7 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         sync_batch_size: args.sync_batch_size,
         max_rpc_response_bytes: None,
         contracts_console: args.contracts_console,
+        disk_guard,
     };
 
     let _report = replay::run_replay(cfg).await?;
@@ -3064,42 +3135,58 @@ fn run_init_genesis_cmd(args: InitGenesisArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_snapshot_sign_with_prober(
+    sign_args: SnapshotSignArgs,
+    prober: Arc<dyn DiskSpaceProber>,
+) -> Result<()> {
+    let disk_guard_cfg = sign_args.disk_guard.resolve_disk_guard_config()?;
+    let out_path = sign_args
+        .out
+        .unwrap_or_else(|| default_manifest_path(&sign_args.file));
+    let out_parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let disk_targets = collect_output_targets(&[(DiskGuardRole::SnapshotDir, out_parent)]);
+    let disk_guard = PeriodicDiskGuard::start(disk_targets, prober, disk_guard_cfg)?;
+
+    let sk = load_mldsa_signing_key_from_provider_file(
+        &sign_args.key_file,
+        sign_args.pubkey.as_deref(),
+    )?;
+    let manifest = sign_artifact_file(
+        &sign_args.file,
+        &sk,
+        sign_args.chain_id.as_deref(),
+        sign_args.block_num,
+    )?;
+    disk_guard.check()?;
+    write_manifest_file(&out_path, &manifest)?;
+
+    if sign_args.json {
+        let mut val = serde_json::to_value(&manifest)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "manifest_out".to_owned(),
+                serde_json::Value::String(out_path.display().to_string()),
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!("manifest_out: {}", out_path.display());
+        println!("artifact_name: {}", manifest.artifact_name);
+        println!("size_bytes: {}", manifest.size_bytes);
+        println!("sha256: {}", manifest.sha256);
+        println!("sha384: {}", manifest.sha384);
+        println!("pub_mldsa: {}", manifest.pub_mldsa);
+    }
+    Ok(())
+}
+
 fn run_snapshot_cmd(args: SnapshotArgs) -> Result<()> {
     match args.command {
         SnapshotCommands::Sign(sign_args) => {
-            let sk = load_mldsa_signing_key_from_provider_file(
-                &sign_args.key_file,
-                sign_args.pubkey.as_deref(),
-            )?;
-            let manifest = sign_artifact_file(
-                &sign_args.file,
-                &sk,
-                sign_args.chain_id.as_deref(),
-                sign_args.block_num,
-            )?;
-            let out_path = sign_args
-                .out
-                .unwrap_or_else(|| default_manifest_path(&sign_args.file));
-            write_manifest_file(&out_path, &manifest)?;
-
-            if sign_args.json {
-                let mut val = serde_json::to_value(&manifest)?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert(
-                        "manifest_out".to_owned(),
-                        serde_json::Value::String(out_path.display().to_string()),
-                    );
-                }
-                println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
-                println!("manifest_out: {}", out_path.display());
-                println!("artifact_name: {}", manifest.artifact_name);
-                println!("size_bytes: {}", manifest.size_bytes);
-                println!("sha256: {}", manifest.sha256);
-                println!("sha384: {}", manifest.sha384);
-                println!("pub_mldsa: {}", manifest.pub_mldsa);
-            }
-            Ok(())
+            run_snapshot_sign_with_prober(sign_args, Arc::new(OsDiskSpaceProber))
         }
         SnapshotCommands::Verify(verify_args) => {
             let report = verify_artifact_manifest_file(
@@ -3282,6 +3369,7 @@ async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
             Ok(())
         }
         BlocksCommands::Repack(repack_args) => {
+            let disk_guard = repack_args.disk_guard.resolve_disk_guard_config()?;
             let chain_id = match &repack_args.chain_id {
                 Some(hex_id) => Some(
                     Checksum256::from_str(hex_id)
@@ -3303,6 +3391,7 @@ async fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
                 archive_dir: repack_args.archive_dir,
                 chain_id,
                 verify_after: repack_args.verify,
+                disk_guard,
             };
             let report = repack_blocks(&opts).context("blocks repack failed")?;
             if repack_args.json {
@@ -3377,6 +3466,7 @@ async fn run_ship_diff_cmd(args: ShipDiffArgs) -> Result<()> {
 async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
     match args.command {
         ShipCommands::Backfill(args) => {
+            let disk_guard = args.disk_guard.resolve_disk_guard_config()?;
             let spec = load_spring_spec(&args.chain_spec)?;
             let json = std::fs::read_to_string(&args.genesis_json)
                 .with_context(|| format!("reading {}", args.genesis_json.display()))?;
@@ -3394,6 +3484,7 @@ async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
                 stop_block: stop,
                 engine: args.engine.into(),
                 trace_debug_mode: args.trace_history_debug_mode,
+                disk_guard,
             })?;
             println!(
                 "Wrote SHiP blocks #1 through #{stop} to {}",
@@ -3404,6 +3495,7 @@ async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
         ShipCommands::Diff(diff_args) => run_ship_diff_cmd(diff_args).await,
         ShipCommands::Repair(repair_args) => run_ship_repair_cmd(&repair_args),
         ShipCommands::Repack(repack_args) => {
+            let disk_guard = repack_args.disk_guard.resolve_disk_guard_config()?;
             let src_format: RepackFormat = repack_args.from.into();
             let dst_format: RepackFormat = repack_args.to.into();
             let opts = RepackShipOptions {
@@ -3419,6 +3511,7 @@ async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
                 zlib_level: repack_args.zlib_level,
                 include_raw_block: !repack_args.no_raw_block,
                 verify_after: repack_args.verify,
+                disk_guard,
             };
             let report = repack_ship(&opts).context("ship repack failed")?;
             if repack_args.json {
@@ -5514,5 +5607,298 @@ default_key_prefix = "EOS"
         assert_eq!(default_resolved.disk_guard.max_disk_usage_pct, 98.0);
         assert_eq!(default_resolved.disk_guard.min_free_disk_gb, 4.0);
         assert_eq!(default_resolved.disk_guard.check_interval_secs, 10);
+    }
+
+    #[test]
+    fn bulk_cli_disk_guard_flags_parse_and_validate_across_all_five_subcommands() {
+        let extract_disk_guard = |argv: &[&str]| -> DiskGuardCliArgs {
+            let cli = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+            match cli.command {
+                Some(Commands::Replay(a)) => a.disk_guard,
+                Some(Commands::Ship(ShipArgs {
+                    command: ShipCommands::Backfill(a),
+                })) => a.disk_guard,
+                Some(Commands::Ship(ShipArgs {
+                    command: ShipCommands::Repack(a),
+                })) => a.disk_guard,
+                Some(Commands::Blocks(BlocksArgs {
+                    command: BlocksCommands::Repack(a),
+                })) => a.disk_guard,
+                Some(Commands::Snapshot(SnapshotArgs {
+                    command: SnapshotCommands::Sign(a),
+                })) => a.disk_guard,
+                other => panic!("unexpected subcommand: {other:?}"),
+            }
+        };
+
+        let base_invocations: Vec<Vec<&str>> = vec![
+            vec![
+                "antelope-node",
+                "replay",
+                "--spec",
+                "specs/vaulta.toml",
+                "--snapshot",
+                "snap.bin",
+            ],
+            vec![
+                "antelope-node",
+                "ship",
+                "backfill",
+                "--chain-spec",
+                "specs/alcor-testnet.toml",
+                "--genesis-json",
+                "genesis.json",
+                "--blocks-dir",
+                "blocks",
+                "--ship-dir",
+                "ship-out",
+                "--stop-block",
+                "100",
+            ],
+            vec![
+                "antelope-node",
+                "ship",
+                "repack",
+                "--src",
+                "ship-src",
+                "--dst",
+                "ship-dst",
+                "--to",
+                "native-v2",
+            ],
+            vec![
+                "antelope-node",
+                "blocks",
+                "repack",
+                "--src",
+                "blocks-src",
+                "--dst",
+                "blocks-dst",
+                "--to",
+                "native-v2",
+            ],
+            vec![
+                "antelope-node",
+                "snapshot",
+                "sign",
+                "--file",
+                "snap.bin",
+                "--key-file",
+                "keys.txt",
+            ],
+        ];
+
+        for base in &base_invocations {
+            // 1. Omitted flags resolve to safe defaults (`98.0%`, `4.0 GiB`, `10s`).
+            let defaults = extract_disk_guard(base)
+                .resolve_disk_guard_config()
+                .expect("default disk guard flags must validate");
+            assert_eq!(defaults, DiskGuardConfig::default());
+            assert!(defaults.is_enabled());
+
+            // 2. Explicit custom overrides parse & validate cleanly.
+            let mut custom_argv = base.clone();
+            custom_argv.extend_from_slice(&[
+                "--max-disk-usage-pct",
+                "95.5",
+                "--min-free-disk-gb",
+                "12.25",
+                "--disk-check-interval-secs",
+                "5",
+            ]);
+            let custom = extract_disk_guard(&custom_argv)
+                .resolve_disk_guard_config()
+                .expect("custom disk guard flags must validate");
+            assert_eq!(custom.max_disk_usage_pct, 95.5);
+            assert_eq!(custom.min_free_disk_gb, 12.25);
+            assert_eq!(custom.check_interval_secs, 5);
+
+            // 3. Zero disables both thresholds cleanly.
+            let mut disabled_argv = base.clone();
+            disabled_argv.extend_from_slice(&[
+                "--max-disk-usage-pct",
+                "0",
+                "--min-free-disk-gb",
+                "0",
+            ]);
+            let disabled = extract_disk_guard(&disabled_argv)
+                .resolve_disk_guard_config()
+                .expect("zero disables cleanly");
+            assert!(!disabled.is_enabled());
+        }
+
+        // 4. Bounds validation matches `config.rs` (`0.0..<100.0`, `>= 0.0`, `1..=3600`).
+        for bad in [
+            DiskGuardCliArgs {
+                max_disk_usage_pct: Some(100.0),
+                ..Default::default()
+            },
+            DiskGuardCliArgs {
+                max_disk_usage_pct: Some(-0.5),
+                ..Default::default()
+            },
+            DiskGuardCliArgs {
+                max_disk_usage_pct: Some(f64::NAN),
+                ..Default::default()
+            },
+            DiskGuardCliArgs {
+                min_free_disk_gb: Some(-1.0),
+                ..Default::default()
+            },
+            DiskGuardCliArgs {
+                min_free_disk_gb: Some(f64::INFINITY),
+                ..Default::default()
+            },
+            DiskGuardCliArgs {
+                disk_check_interval_secs: Some(0),
+                ..Default::default()
+            },
+            DiskGuardCliArgs {
+                disk_check_interval_secs: Some(3601),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                bad.resolve_disk_guard_config().is_err(),
+                "expected invalid disk guard args to fail validation: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_sign_disk_guard_preflight_blocks_full_disk_before_writing_manifest() {
+        use antelope_node::disk_guard::DiskSpaceSnapshot;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct FixedProber(DiskSpaceSnapshot);
+        impl DiskSpaceProber for FixedProber {
+            fn probe(&self, _path: &std::path::Path) -> Result<DiskSpaceSnapshot> {
+                Ok(self.0)
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let artifact = tmp.path().join("snapshot-123.bin");
+        std::fs::write(&artifact, b"synthetic-snapshot-payload").expect("write artifact");
+
+        let sk = MlDsaSecretKey::generate_from_seed(&[0x42; 32]);
+        let key_file = tmp.path().join("mldsa.key");
+        std::fs::write(
+            &key_file,
+            format!(
+                "{}=KEY:{}\n",
+                sk.public_key().to_pub_string(),
+                sk.to_pvt_string()
+            ),
+        )
+        .expect("write key file");
+
+        let full_snap = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: GIB, // 99% used
+            reserved_bytes: 0,
+            fs_id: Some(55),
+        };
+        let healthy_snap = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: 50 * GIB,
+            reserved_bytes: 0,
+            fs_id: Some(55),
+        };
+
+        // 1. Default manifest path (`<file>.mldsa.json`) fails pre-flight on full disk without
+        //    creating the manifest file.
+        let default_manifest = default_manifest_path(&artifact);
+        let err_default = run_snapshot_sign_with_prober(
+            SnapshotSignArgs {
+                file: artifact.clone(),
+                key_file: key_file.clone(),
+                out: None,
+                chain_id: None,
+                block_num: Some(123),
+                pubkey: None,
+                json: false,
+                disk_guard: DiskGuardCliArgs::default(),
+            },
+            Arc::new(FixedProber(full_snap)),
+        )
+        .expect_err("99% full mount must fail snapshot sign pre-flight");
+        assert!(
+            err_default
+                .to_string()
+                .contains("disk free-space threshold exceeded"),
+            "unexpected error: {err_default:#}"
+        );
+        assert!(
+            !default_manifest.exists(),
+            "default manifest must not be created when pre-flight trips"
+        );
+
+        // 2. Explicit `--out` in a non-existent nested subdirectory fails pre-flight without
+        //    creating the subdirectory or manifest file.
+        let nested_out_dir = tmp.path().join("nested-manifests");
+        let explicit_out = nested_out_dir.join("custom.mldsa.json");
+        let err_explicit = run_snapshot_sign_with_prober(
+            SnapshotSignArgs {
+                file: artifact.clone(),
+                key_file: key_file.clone(),
+                out: Some(explicit_out.clone()),
+                chain_id: None,
+                block_num: Some(123),
+                pubkey: None,
+                json: true,
+                disk_guard: DiskGuardCliArgs::default(),
+            },
+            Arc::new(FixedProber(full_snap)),
+        )
+        .expect_err("99% full mount must fail explicit --out snapshot sign pre-flight");
+        assert!(
+            err_explicit
+                .to_string()
+                .contains("disk free-space threshold exceeded"),
+            "unexpected error: {err_explicit:#}"
+        );
+        assert!(!nested_out_dir.exists());
+        assert!(!explicit_out.exists());
+
+        // 3. Healthy disk succeeds and produces a valid manifest.
+        run_snapshot_sign_with_prober(
+            SnapshotSignArgs {
+                file: artifact.clone(),
+                key_file: key_file.clone(),
+                out: Some(explicit_out.clone()),
+                chain_id: None,
+                block_num: Some(123),
+                pubkey: None,
+                json: false,
+                disk_guard: DiskGuardCliArgs::default(),
+            },
+            Arc::new(FixedProber(healthy_snap)),
+        )
+        .expect("healthy disk must allow snapshot sign");
+        assert!(explicit_out.is_file());
+
+        // 4. Disabling both thresholds (`0 / 0`) succeeds even on a 99% full mock disk.
+        run_snapshot_sign_with_prober(
+            SnapshotSignArgs {
+                file: artifact,
+                key_file,
+                out: None,
+                chain_id: None,
+                block_num: Some(123),
+                pubkey: None,
+                json: false,
+                disk_guard: DiskGuardCliArgs {
+                    max_disk_usage_pct: Some(0.0),
+                    min_free_disk_gb: Some(0.0),
+                    disk_check_interval_secs: None,
+                },
+            },
+            Arc::new(FixedProber(full_snap)),
+        )
+        .expect("disabled disk guard must bypass full mock disk");
+        assert!(default_manifest.is_file());
     }
 }

@@ -282,6 +282,7 @@ async fn legacy_snapshot_replay_p2p_and_rpc_agree_across_reordered_batches() -> 
         sync_batch_size: 2,
         max_rpc_response_bytes: None,
         contracts_console: false,
+        disk_guard: crate::disk_guard::DiskGuardConfig::disabled(),
     };
     let serve = async {
         let (mut peer, handshake) = accept_fake_peer(&listener, cfg.chain_id, 4).await;

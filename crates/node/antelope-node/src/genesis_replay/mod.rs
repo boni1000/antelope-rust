@@ -4,9 +4,16 @@ pub(crate) mod archive;
 mod engine;
 mod history;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use crate::{
     block_log::{BlockLog, BlockLogConfig},
     config::NodeStorageConfig,
+    disk_guard::{
+        DiskGuardConfig, DiskGuardRole, DiskGuardTrip, DiskSpaceProber, OsDiskSpaceProber,
+        PeriodicDiskGuard, collect_output_targets,
+    },
     genesis::{LegacySpringGenesisState, legacy_genesis_signed_block},
     ship_server::BlockPosition,
     ship_store::ShipStreamMask,
@@ -26,21 +33,65 @@ pub struct ShipBackfillOptions {
     pub engine: antelope_chain::exec::ExecutionTier,
     pub streams: ShipStreamMask,
     pub trace_debug_mode: bool,
+    /// Proactive disk free-space guard thresholds (disabled by default for programmatic callers
+    /// and tests; `antelope-node ship backfill` CLI defaults to `98.0%` / `4.0 GiB` / `10s`).
+    pub disk_guard: DiskGuardConfig,
 }
 
 /// Verify and execute blocks #1 through the inclusive stop block, with no network or node state.
 /// The input must be a finalized block log. The fresh output contains a sealed native-v2 pair.
 pub fn backfill_ship(options: ShipBackfillOptions) -> Result<()> {
+    backfill_ship_with_prober(options, Arc::new(OsDiskSpaceProber))
+}
+
+/// Same as [`backfill_ship`] with an injectable [`DiskSpaceProber`] for deterministic testing.
+pub fn backfill_ship_with_prober(
+    options: ShipBackfillOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+) -> Result<()> {
+    let check_interval = options.disk_guard.check_interval();
+    let probe_timeout = options.disk_guard.probe_timeout();
+    backfill_ship_inner(options, prober, check_interval, probe_timeout, |_| {})
+}
+
+fn backfill_ship_inner<F>(
+    options: ShipBackfillOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard) + Send + 'static,
+{
     std::thread::Builder::new()
         .name("ship-backfill".into())
         .stack_size(crate::exec_stack::execution_thread_stack_bytes_for(None))
-        .spawn(move || run_ship_backfill(options))
+        .spawn(move || {
+            run_ship_backfill(options, prober, check_interval, probe_timeout, after_block)
+        })
         .context("starting SHiP backfill execution thread")?
         .join()
         .map_err(|_| anyhow::anyhow!("SHiP backfill execution thread panicked"))?
 }
 
-fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
+fn mid_run_backfill_disk_error(trip: DiskGuardTrip, ship_dir: &std::path::Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{trip}; SHiP backfill output directory {} is incomplete and unsealed — delete it before retrying and do not point a node at it",
+        ship_dir.display()
+    )
+}
+
+fn run_ship_backfill<F>(
+    options: ShipBackfillOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    mut after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat};
 
     let ShipBackfillOptions {
@@ -53,12 +104,22 @@ fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
         engine,
         streams,
         trace_debug_mode,
+        disk_guard: disk_guard_cfg,
     } = options;
+    disk_guard_cfg.validate()?;
     ensure!(
         stop_block > 0,
         "SHiP backfill stop block must be at least #1"
     );
     archive::ensure_archive_separate(&blocks_dir, blocks_retained_dir.as_deref(), &ship_dir)?;
+    let disk_targets = collect_output_targets(&[(DiskGuardRole::Ship, ship_dir.as_path())]);
+    let disk_guard = PeriodicDiskGuard::start_with_cadence(
+        disk_targets,
+        prober,
+        disk_guard_cfg,
+        check_interval,
+        probe_timeout,
+    )?;
     let blocks = BlockLog::open_with_config(
         &blocks_dir,
         BlockLogConfig::default()
@@ -78,6 +139,7 @@ fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
     );
 
     let mut engine = engine::Engine::new(&spec, &genesis, engine)?;
+    disk_guard.check()?;
     std::fs::create_dir(&ship_dir).with_context(|| {
         format!(
             "creating fresh SHiP output directory {}",
@@ -97,8 +159,14 @@ fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
     )?;
     let mut ship = history::ReplayShipWriter::for_backfill(store, streams, trace_debug_mode);
     let mut parent = genesis.genesis_block_id;
+    disk_guard
+        .check()
+        .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
     ship.write_genesis(&engine, &raw, parent)?;
     for height in 2..=stop_block {
+        disk_guard
+            .check()
+            .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
         let raw = blocks
             .get_raw_block_by_num(height)?
             .with_context(|| format!("finalized block log is missing block #{height}"))?;
@@ -112,10 +180,14 @@ fn run_ship_backfill(options: ShipBackfillOptions) -> Result<()> {
             block_id: id,
         })?;
         parent = id;
+        after_block(&disk_guard);
         if height.is_multiple_of(1000) {
             tracing::info!(height, stop_block, "backfilling SHiP");
         }
     }
+    disk_guard
+        .check()
+        .map_err(|trip| mid_run_backfill_disk_error(trip, &ship_dir))?;
     ship.finish(stop_block)?;
     for ext in ["zseg", "zidx"] {
         let segment = ship_dir
@@ -201,6 +273,7 @@ mod tests {
             engine: antelope_chain::exec::ExecutionTier::Wasmi,
             streams,
             trace_debug_mode: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })?;
         Ok(ship_dir)
     }
@@ -362,6 +435,167 @@ mod tests {
         assert!(ship.initial_state().is_none());
         assert!(manifest.is_file() && sidecar.is_file());
         assert_eq!(ship.get_block(85)?, expected.get_block(85)?);
+        Ok(())
+    }
+
+    #[test]
+    fn ship_backfill_disk_guard_preflight_and_mid_run_abort() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        use crate::disk_guard::DiskSpaceSnapshot;
+        use crate::genesis::{ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct FlipProber {
+            calls: AtomicUsize,
+            trip_after: usize,
+        }
+        impl DiskSpaceProber for FlipProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let avail = if n >= self.trip_after { GIB } else { 50 * GIB };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(77),
+                })
+            }
+        }
+
+        let spec = antelope_primitives::ChainSpec::from_toml_str(include_str!(
+            "../../../../../specs/alcor-testnet.toml"
+        ))?;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None)?;
+        let root = tempfile::tempdir()?;
+        let spring = root.path().join("spring");
+        std::fs::create_dir(&spring)?;
+        archive::write_alcor_fixture_archive(&spring, &genesis, 10)?;
+        let source = GenesisReplayArchive::open(&spring, None, &genesis)?;
+        let blocks_dir = root.path().join("blocks");
+        {
+            let mut log = BlockLog::open_with_config(
+                &blocks_dir,
+                BlockLogConfig::native_v2().with_stride(100),
+            )?;
+            for height in source.range() {
+                let raw = source.read_raw(height)?;
+                let id = SignedBlock::from_fc_bytes_exact(&raw, "Alcor fixture")?.block_id()?;
+                log.append_raw_with_sync(height, id, &raw, false)?;
+            }
+            log.sync_all()?;
+        }
+
+        // 1. Pre-flight trip fails fast BEFORE creating `ship_dir`.
+        let preflight_ship_dir = root.path().join("ship-preflight-full");
+        let full_prober = Arc::new(FlipProber {
+            calls: AtomicUsize::new(0),
+            trip_after: 0,
+        });
+        let err = backfill_ship_with_prober(
+            ShipBackfillOptions {
+                spec: spec.clone(),
+                genesis: genesis.clone(),
+                blocks_dir: blocks_dir.clone(),
+                blocks_retained_dir: None,
+                ship_dir: preflight_ship_dir.clone(),
+                stop_block: 10,
+                engine: antelope_chain::exec::ExecutionTier::Wasmi,
+                streams: ShipStreamMask::ALL,
+                trace_debug_mode: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            full_prober,
+        )
+        .expect_err("99% full mount must fail ship backfill pre-flight");
+        assert!(
+            err.to_string()
+                .contains("disk free-space threshold exceeded"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !err.to_string().contains("incomplete"),
+            "pre-flight error must not falsely claim output was created: {err:#}"
+        );
+        assert!(
+            !preflight_ship_dir.exists(),
+            "ship_dir must not be created when pre-flight trips"
+        );
+
+        // 2. Mid-run trip: pre-flight passes, block #2 executes, then we arm the disk-full flip so
+        //    the next background tick trips the guard and block #3 hits `disk_guard.check()?`.
+        use std::sync::atomic::AtomicBool;
+        struct ArmedProber {
+            armed: Arc<AtomicBool>,
+        }
+        impl DiskSpaceProber for ArmedProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                let avail = if self.armed.load(Ordering::SeqCst) {
+                    GIB
+                } else {
+                    50 * GIB
+                };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(77),
+                })
+            }
+        }
+        let mid_ship_dir = root.path().join("ship-mid-full");
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let mid_err = backfill_ship_inner(
+            ShipBackfillOptions {
+                spec,
+                genesis,
+                blocks_dir,
+                blocks_retained_dir: None,
+                ship_dir: mid_ship_dir.clone(),
+                stop_block: 10,
+                engine: antelope_chain::exec::ExecutionTier::Wasmi,
+                streams: ShipStreamMask::ALL,
+                trace_debug_mode: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(ArmedProber { armed }),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+            move |guard| {
+                armed_hook.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while guard.check().is_ok() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .expect_err("mid-run disk-full tick must abort ship backfill");
+        let mid_msg = mid_err.to_string();
+        assert!(
+            mid_msg.contains("disk free-space threshold exceeded"),
+            "unexpected mid-run error: {mid_err:#}"
+        );
+        assert!(
+            mid_msg.contains("incomplete and unsealed")
+                && mid_msg.contains("delete it before retrying")
+                && mid_msg.contains("do not point a node at it"),
+            "mid-run backfill error must warn operator to delete incomplete output: {mid_msg}"
+        );
+        assert!(
+            mid_ship_dir.exists(),
+            "ship_dir was created because pre-flight passed"
+        );
+        assert!(
+            !mid_ship_dir
+                .join("retained")
+                .join("ship-1-10.zseg")
+                .exists(),
+            "aborted mid-run backfill must not produce sealed final segment"
+        );
         Ok(())
     }
 }

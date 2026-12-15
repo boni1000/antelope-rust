@@ -14,6 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{ExecutionTier, TxAccessRecord};
@@ -27,6 +28,10 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::disk_guard::{
+    DiskGuardConfig, DiskGuardRole, DiskGuardTarget, DiskSpaceProber, OsDiskSpaceProber,
+    PeriodicDiskGuard, collect_output_targets,
+};
 use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
 use crate::reversible_wal::{open_scratch_reversible_wal, open_scratch_reversible_wal_in};
 use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
@@ -161,6 +166,9 @@ pub struct ReplayConfig {
     pub max_rpc_response_bytes: Option<usize>,
     /// Capture WASM contract console output (`prints*`).
     pub contracts_console: bool,
+    /// Proactive disk free-space guard thresholds (disabled by default for programmatic callers
+    /// and tests; `antelope-node replay` CLI defaults to `98.0%` / `4.0 GiB` / `10s`).
+    pub disk_guard: DiskGuardConfig,
 }
 
 /// One deterministic SHiP-covered table mutation emitted for a committed block.
@@ -747,7 +755,10 @@ fn sha256_file(path: &Path) -> Result<Checksum256> {
     Ok(Checksum256::from_bytes(digest))
 }
 
-async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<TempFileGuard>)> {
+async fn resolve_snapshot_path(
+    cfg: &ReplayConfig,
+    disk_guard: &PeriodicDiskGuard,
+) -> Result<(PathBuf, Option<TempFileGuard>)> {
     if !is_http_url(&cfg.snapshot) {
         let path = PathBuf::from(&cfg.snapshot);
         anyhow::ensure!(
@@ -822,6 +833,7 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
             .await
             .with_context(|| format!("reading snapshot stream from {url}"))?
         {
+            disk_guard.check()?;
             hasher.update(&chunk);
             writer.write_all(&chunk)?;
         }
@@ -840,6 +852,45 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
     Ok((guard.path().to_path_buf(), Some(guard)))
 }
 
+fn collect_replay_output_targets(cfg: &ReplayConfig) -> Vec<DiskGuardTarget> {
+    let export_parent = cfg.export_snapshot.as_deref().map(parent_dir_or_dot);
+    let deltas_parent = cfg.deltas_out.as_deref().map(parent_dir_or_dot);
+    let access_parent = cfg.tx_access_log.as_deref().map(parent_dir_or_dot);
+    let report_parent = cfg.json_report.as_deref().map(parent_dir_or_dot);
+    let compare_staging = if cfg.compare_snapshot.is_some() && cfg.export_snapshot.is_none() {
+        resolve_replay_staging_dir(cfg, true)
+    } else {
+        None
+    };
+
+    let mut entries: Vec<(DiskGuardRole, &Path)> = Vec::new();
+    if let Some(p) = cfg.mdbx_path.as_deref() {
+        entries.push((DiskGuardRole::State, p));
+    }
+    if let Some(p) = cfg.redb_path.as_deref() {
+        entries.push((DiskGuardRole::State, p));
+    }
+    if let Some(p) = cfg.temp_dir.as_deref() {
+        entries.push((DiskGuardRole::SnapshotTemp, p));
+    }
+    if let Some(p) = compare_staging.as_deref() {
+        entries.push((DiskGuardRole::SnapshotTemp, p));
+    }
+    if let Some(p) = export_parent.as_deref() {
+        entries.push((DiskGuardRole::SnapshotDir, p));
+    }
+    if let Some(p) = deltas_parent.as_deref() {
+        entries.push((DiskGuardRole::DataDir, p));
+    }
+    if let Some(p) = access_parent.as_deref() {
+        entries.push((DiskGuardRole::DataDir, p));
+    }
+    if let Some(p) = report_parent.as_deref() {
+        entries.push((DiskGuardRole::DataDir, p));
+    }
+    collect_output_targets(&entries)
+}
+
 /// Runs the full validating-node snapshot-forward replay CLI workflow, returning the
 /// verified [`ReplayReport`] on success.
 ///
@@ -852,7 +903,31 @@ async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<Te
 /// see [`crate::exec_stack`]); the `antelope-node` binary provides one, and a smaller
 /// thread is reported with a warning once the snapshot's `wasm_config` is known.
 pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
+    run_replay_with_prober(cfg, Arc::new(OsDiskSpaceProber)).await
+}
+
+/// Same as [`run_replay`] with an injectable [`DiskSpaceProber`] for deterministic testing.
+pub async fn run_replay_with_prober(
+    cfg: ReplayConfig,
+    prober: Arc<dyn DiskSpaceProber>,
+) -> Result<ReplayReport> {
+    let check_interval = cfg.disk_guard.check_interval();
+    let probe_timeout = cfg.disk_guard.probe_timeout();
+    run_replay_inner(cfg, prober, check_interval, probe_timeout, |_| {}).await
+}
+
+async fn run_replay_inner<F>(
+    cfg: ReplayConfig,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    after_block: F,
+) -> Result<ReplayReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     cfg.spec.validate().context("invalid chain specification")?;
+    cfg.disk_guard.validate()?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
         "chain_id must not be all zeros"
@@ -867,6 +942,16 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
         );
     }
 
+    // Run bounded disk-space pre-flight BEFORE creating/opening any output files or directories.
+    let disk_targets = collect_replay_output_targets(&cfg);
+    let disk_guard = PeriodicDiskGuard::start_with_cadence(
+        disk_targets,
+        prober,
+        cfg.disk_guard,
+        check_interval,
+        probe_timeout,
+    )?;
+
     // Fail fast BEFORE downloading/loading snapshots or opening MDBX/Redb: reject existing
     // files, replay input/output path collisions, or paths inside replay state directories,
     // and atomically create the output file with `create_new(true)` (never truncating).
@@ -875,7 +960,7 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
         None => None,
     };
 
-    let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg).await?;
+    let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg, &disk_guard).await?;
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
@@ -887,7 +972,15 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
                 None => open_scratch_reversible_wal(None)?,
             };
             let state = ChainState::new_in_memory(limits);
-            run_replay_with_state(&cfg, &snapshot_path, state, tx_access_writer).await
+            run_replay_with_state(
+                &cfg,
+                &snapshot_path,
+                state,
+                tx_access_writer,
+                &disk_guard,
+                after_block,
+            )
+            .await
         }
         ReplayBackendKind::Redb => {
             let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
@@ -896,7 +989,15 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(redb_path))?;
             let state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
-            run_replay_with_state(&cfg, &snapshot_path, state, tx_access_writer).await
+            run_replay_with_state(
+                &cfg,
+                &snapshot_path,
+                state,
+                tx_access_writer,
+                &disk_guard,
+                after_block,
+            )
+            .await
         }
         ReplayBackendKind::Mdbx => {
             let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
@@ -917,9 +1018,19 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
                     snapshot_path.display()
                 )
             })?;
+            disk_guard.check()?;
             let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
                 .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
-            run_replay_with_loaded_state(&cfg, state, load_summary, t_load, tx_access_writer).await
+            run_replay_with_loaded_state(
+                &cfg,
+                state,
+                load_summary,
+                t_load,
+                tx_access_writer,
+                &disk_guard,
+                after_block,
+            )
+            .await
         }
     }
 }
@@ -1221,12 +1332,17 @@ fn accumulate_block_tx_exec_us(
     }
 }
 
-async fn run_replay_with_state<B: FinalizedBackend + Send>(
+async fn run_replay_with_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     snapshot_path: &Path,
     mut state: ChainState<B>,
     tx_access_writer: Option<TxAccessLogWriter>,
-) -> Result<ReplayReport> {
+    disk_guard: &PeriodicDiskGuard,
+    after_block: F,
+) -> Result<ReplayReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let t_load = Instant::now();
     let state_dir = cfg
         .redb_path
@@ -1242,16 +1358,31 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
                 snapshot_path.display()
             )
         })?;
-    run_replay_with_loaded_state(cfg, state, load_summary, t_load, tx_access_writer).await
+    disk_guard.check()?;
+    run_replay_with_loaded_state(
+        cfg,
+        state,
+        load_summary,
+        t_load,
+        tx_access_writer,
+        disk_guard,
+        after_block,
+    )
+    .await
 }
 
-async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
+async fn run_replay_with_loaded_state<B: FinalizedBackend + Send, F>(
     cfg: &ReplayConfig,
     state: ChainState<B>,
     load_summary: antelope_state::SnapshotLoadSummary,
     t_load: Instant,
     tx_access_writer: Option<TxAccessLogWriter>,
-) -> Result<ReplayReport> {
+    disk_guard: &PeriodicDiskGuard,
+    after_block: F,
+) -> Result<ReplayReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let snapshot_block_num = load_summary
         .head_block_num
         .ok_or_else(|| anyhow!("snapshot missing block_state head block number"))?;
@@ -1321,13 +1452,13 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     if !zero_blocks_requested {
         match cfg.source.as_ref() {
             Some(ReplaySource::BlocksFile(path)) => {
-                replay_from_blocks_file(path, &mut ctrl, &mut metrics)?;
+                replay_from_blocks_file(path, &mut ctrl, &mut metrics, disk_guard, after_block)?;
             }
             Some(ReplaySource::P2pPeer(peer)) => {
-                replay_from_p2p(peer, &mut ctrl, &mut metrics).await?;
+                replay_from_p2p(peer, &mut ctrl, &mut metrics, disk_guard, after_block).await?;
             }
             Some(ReplaySource::Rpc(url)) => {
-                replay_from_rpc(url, &mut ctrl, &mut metrics).await?;
+                replay_from_rpc(url, &mut ctrl, &mut metrics, disk_guard, after_block).await?;
             }
             None => unreachable!(),
         }
@@ -1351,6 +1482,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
 
     // Layer 4: Emit `--deltas-out` and verify `--verify-ship-deltas`.
     if let Some(deltas_path) = &cfg.deltas_out {
+        disk_guard.check()?;
         write_ship_deltas_ndjson(deltas_path, &metrics.emitted_deltas)?;
     }
 
@@ -1370,6 +1502,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     }
 
     let compare_candidate_path: Option<PathBuf> = if let Some(out_path) = &cfg.export_snapshot {
+        disk_guard.check()?;
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1388,6 +1521,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
         exported_snapshot_sha256 = Some(exp.uncompressed_sha256.to_string());
         Some(out_path.clone())
     } else if cfg.compare_snapshot.is_some() {
+        disk_guard.check()?;
         let staging_dir = resolve_replay_staging_dir(cfg, true).ok_or_else(|| {
             anyhow!(
                 "--compare-snapshot temporary export requires an explicit staging directory (pass --temp-dir / --snapshot-temp-dir, --mdbx-path, or --redb-path)"
@@ -1505,6 +1639,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send>(
     );
 
     if let Some(report_path) = &cfg.json_report {
+        disk_guard.check()?;
         if let Some(parent) = report_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1545,11 +1680,16 @@ fn should_stop(cfg: &ReplayConfig, head_block_num: u32, blocks_replayed: u64) ->
     false
 }
 
-fn replay_from_blocks_file<B: FinalizedBackend + Send>(
+fn replay_from_blocks_file<B: FinalizedBackend + Send, F>(
     path: &Path,
     ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
-) -> Result<()> {
+    disk_guard: &PeriodicDiskGuard,
+    mut after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let cfg = ctrl.cfg;
     let blocks = read_blocks_file(path)?;
     let mut head = ctrl.head()?;
@@ -1557,7 +1697,9 @@ fn replay_from_blocks_file<B: FinalizedBackend + Send>(
         if should_stop(cfg, head.block_num, metrics.blocks_replayed) {
             break;
         }
+        disk_guard.check()?;
         head = ctrl.apply(&raw, metrics)?;
+        after_block(disk_guard);
     }
     if let Some(end) = cfg.end_block
         && head.block_num < end
@@ -1574,18 +1716,25 @@ fn replay_from_blocks_file<B: FinalizedBackend + Send>(
     Ok(())
 }
 
-async fn replay_from_p2p<B: FinalizedBackend + Send>(
+async fn replay_from_p2p<B: FinalizedBackend + Send, F>(
     peer_addr: &str,
     ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
-) -> Result<()> {
+    disk_guard: &PeriodicDiskGuard,
+    mut after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     const MAX_P2P_RECONNECTS: usize = 5;
     let cfg = ctrl.cfg;
     let mut consecutive_disconnects = 0usize;
 
     while !should_stop(cfg, ctrl.head()?.block_num, metrics.blocks_replayed) {
+        disk_guard.check()?;
         let blocks_before_session = metrics.blocks_replayed;
-        match replay_from_p2p_session(peer_addr, ctrl, metrics).await {
+        match replay_from_p2p_session(peer_addr, ctrl, metrics, disk_guard, &mut after_block).await
+        {
             Ok(()) => return Ok(()),
             Err(P2pSessionErr::Transient(err)) => {
                 if metrics.blocks_replayed > blocks_before_session {
@@ -1620,11 +1769,16 @@ enum P2pSessionErr {
     Fatal(anyhow::Error),
 }
 
-async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
+async fn replay_from_p2p_session<B: FinalizedBackend + Send, F>(
     peer_addr: &str,
     ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
-) -> std::result::Result<(), P2pSessionErr> {
+    disk_guard: &PeriodicDiskGuard,
+    after_block: &mut F,
+) -> std::result::Result<(), P2pSessionErr>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let cfg = ctrl.cfg;
     let mut client = P2pClient::connect(peer_addr, cfg.chain_id, cfg.timeout, cfg.max_frame_bytes)
         .await
@@ -1695,6 +1849,9 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
     }
 
     while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
+        disk_guard
+            .check()
+            .map_err(|t| P2pSessionErr::Fatal(t.into()))?;
         let msg = match client.recv_message(cfg.timeout).await {
             Ok(m) => m,
             Err(P2pError::GoAway { reason, detail }) => {
@@ -1732,16 +1889,24 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
                     .map_err(P2pSessionErr::Fatal)?;
 
                 if bnum == expected_next {
+                    disk_guard
+                        .check()
+                        .map_err(|t| P2pSessionErr::Fatal(t.into()))?;
                     head = ctrl.apply(&raw, metrics).map_err(P2pSessionErr::Fatal)?;
+                    after_block(disk_guard);
                     // Drain any contiguous buffered blocks.
                     while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
                         let next = head.block_num.saturating_add(1);
                         let Some(buffered) = pending.remove(&next) else {
                             break;
                         };
+                        disk_guard
+                            .check()
+                            .map_err(|t| P2pSessionErr::Fatal(t.into()))?;
                         head = ctrl
                             .apply(&buffered, metrics)
                             .map_err(P2pSessionErr::Fatal)?;
+                        after_block(disk_guard);
                     }
                     if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
                         println!(
@@ -1831,11 +1996,16 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
     Ok(())
 }
 
-async fn replay_from_rpc<B: FinalizedBackend + Send>(
+async fn replay_from_rpc<B: FinalizedBackend + Send, F>(
     rpc_url: &str,
     ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
-) -> Result<()> {
+    disk_guard: &PeriodicDiskGuard,
+    mut after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let cfg = ctrl.cfg;
     let max_bytes = cfg
         .max_rpc_response_bytes
@@ -1858,6 +2028,7 @@ async fn replay_from_rpc<B: FinalizedBackend + Send>(
 
     let mut head = ctrl.head()?;
     while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
+        disk_guard.check()?;
         let next_num = head.block_num.saturating_add(1);
         let sb = client
             .fetch_signed_block(next_num, &cfg.spec.timing)
@@ -1870,7 +2041,9 @@ async fn replay_from_rpc<B: FinalizedBackend + Send>(
         let raw = sb
             .to_fc_bytes()
             .with_context(|| format!("failed encoding RPC block #{next_num} to fc::raw"))?;
+        disk_guard.check()?;
         head = ctrl.apply(&raw, metrics)?;
+        after_block(disk_guard);
         if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
             println!(
                 "antelope-node replay: progress blocks={} head={} lib={} txs={} actions={}",
@@ -2060,6 +2233,7 @@ mod tests {
             sync_batch_size: DEFAULT_SYNC_BATCH_SIZE,
             max_rpc_response_bytes: None,
             contracts_console: false,
+            disk_guard: DiskGuardConfig::disabled(),
         }
     }
 
@@ -2112,7 +2286,8 @@ mod tests {
         // 1. Missing staging directory fails closed and never writes under OS temp_dir.
         let mut cfg_missing = minimal_replay_cfg(url.clone());
         cfg_missing.snapshot_sha256 = Some(expected_sha);
-        let err = resolve_snapshot_path(&cfg_missing)
+        let disabled_guard = PeriodicDiskGuard::disabled();
+        let err = resolve_snapshot_path(&cfg_missing, &disabled_guard)
             .await
             .err()
             .expect("missing staging dir must fail closed");
@@ -2141,10 +2316,10 @@ mod tests {
         #[cfg(unix)]
         crate::snapshot_staging::assert_rejected_before_sweep(
             &stale_dl,
-            resolve_snapshot_path(&cfg_ok),
+            resolve_snapshot_path(&cfg_ok, &disabled_guard),
         )
         .await;
-        let (dl_path, dl_guard) = resolve_snapshot_path(&cfg_ok)
+        let (dl_path, dl_guard) = resolve_snapshot_path(&cfg_ok, &disabled_guard)
             .await
             .expect("download into explicit temp_dir must succeed");
         assert!(!stale_dl.exists(), "stale replay download must be swept");
@@ -2298,5 +2473,235 @@ mod tests {
             "unexpected error: {err:#}"
         );
         assert!(!abs_probe.exists());
+    }
+
+    #[tokio::test]
+    async fn replay_disk_guard_preflight_mid_run_and_export_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use antelope_chain::{exec::LegacyBlockExecutor, legacy_dpos::LegacyReplayState};
+        use antelope_primitives::{FcDecode, FcReader, SignedBlock};
+        use antelope_state::ReversibleLimits;
+        use antelope_wasm_frontend::WasmConfig;
+
+        use crate::disk_guard::DiskSpaceSnapshot;
+        use crate::genesis::{
+            ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis,
+            seed_legacy_genesis_chain_state,
+        };
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct FlipProber {
+            calls: AtomicUsize,
+            trip_after: usize,
+        }
+        impl DiskSpaceProber for FlipProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let avail = if n >= self.trip_after { GIB } else { 50 * GIB };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(88),
+                })
+            }
+        }
+
+        // Build real Alcor snapshot at #15 + binary blocks file (#16..=#20).
+        let root = tempfile::tempdir().unwrap();
+        let spec = ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml"))
+            .expect("load alcor spec");
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None).unwrap();
+        let mut source = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut source, &spec, &genesis).unwrap();
+        let mut leg = LegacyReplayState::from_genesis(
+            spec.clone(),
+            genesis.header.timestamp,
+            genesis.spring_genesis.initial_key,
+        )
+        .unwrap();
+        let mut exec =
+            LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)
+                .unwrap();
+        let mut reader = FcReader::new(include_bytes!(
+            "../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+        ));
+        let mut blocks = Vec::new();
+        while reader.remaining() != 0 {
+            blocks.push(SignedBlock::fc_decode(&mut reader).unwrap());
+        }
+        for block in &blocks[1..=15] {
+            leg = leg.apply_block(&mut source, &mut exec, block).unwrap();
+        }
+        source.commit_irreversible_with_sync(15, true).unwrap();
+        source.pop_reversible_block().unwrap();
+        let snap_path = root.path().join("alcor-15.bin");
+        source
+            .export_to_v8_snapshot_writer(&mut File::create(&snap_path).unwrap())
+            .unwrap();
+
+        let blocks_file = root.path().join("blocks-16-20.bin");
+        let raw_blocks: Vec<Vec<u8>> = blocks[15..20]
+            .iter()
+            .map(|b| b.to_fc_bytes().unwrap())
+            .collect();
+        write_binary_blocks_file(&blocks_file, &raw_blocks).unwrap();
+
+        // 1. Pre-flight trip leaves ALL configured outputs (mdbx, export, deltas, tx-access-log,
+        //    json-report) completely uncreated.
+        let mdbx_dir = root.path().join("preflight-mdbx");
+        let export_out = root.path().join("preflight-export.bin");
+        let deltas_out = root.path().join("preflight-deltas.ndjson");
+        let access_out = root.path().join("preflight-access.ndjson");
+        let report_out = root.path().join("preflight-report.json");
+        let mut cfg_preflight = minimal_replay_cfg(snap_path.display().to_string());
+        cfg_preflight.chain_id = spec.network.chain_id;
+        cfg_preflight.spec = spec.clone();
+        cfg_preflight.backend = ReplayBackendKind::Mdbx;
+        cfg_preflight.mdbx_path = Some(mdbx_dir.clone());
+        cfg_preflight.source = Some(ReplaySource::BlocksFile(blocks_file.clone()));
+        cfg_preflight.max_blocks = Some(5);
+        cfg_preflight.export_snapshot = Some(export_out.clone());
+        cfg_preflight.deltas_out = Some(deltas_out.clone());
+        cfg_preflight.tx_access_log = Some(access_out.clone());
+        cfg_preflight.json_report = Some(report_out.clone());
+        cfg_preflight.disk_guard = DiskGuardConfig::default();
+
+        let err = run_replay_with_prober(
+            cfg_preflight,
+            Arc::new(FlipProber {
+                calls: AtomicUsize::new(0),
+                trip_after: 0,
+            }),
+        )
+        .await
+        .expect_err("99% full mount must fail replay pre-flight");
+        assert!(
+            err.to_string()
+                .contains("disk free-space threshold exceeded"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!mdbx_dir.exists(), "mdbx_path must not be created");
+        assert!(!export_out.exists(), "export_snapshot must not be created");
+        assert!(!deltas_out.exists(), "deltas_out must not be created");
+        assert!(!access_out.exists(), "tx_access_log must not be created");
+        assert!(!report_out.exists(), "json_report must not be created");
+
+        // 2. Mid-run abort inside the per-block replay loop: block #16 applies, then we arm the
+        //    disk-full flip so the next background tick trips the guard and block #17 aborts
+        //    before writing `deltas_out` or `export_snapshot`.
+        use std::sync::atomic::AtomicBool;
+        struct ArmedProber {
+            armed: Arc<AtomicBool>,
+        }
+        impl DiskSpaceProber for ArmedProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                let avail = if self.armed.load(Ordering::SeqCst) {
+                    GIB
+                } else {
+                    50 * GIB
+                };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(88),
+                })
+            }
+        }
+
+        let mid_export = root.path().join("mid-export.bin");
+        let mid_deltas = root.path().join("mid-deltas.ndjson");
+        let mid_access = root.path().join("mid-access.ndjson");
+        let mut cfg_mid = minimal_replay_cfg(snap_path.display().to_string());
+        cfg_mid.chain_id = spec.network.chain_id;
+        cfg_mid.spec = spec.clone();
+        cfg_mid.backend = ReplayBackendKind::Mem;
+        cfg_mid.temp_dir = Some(root.path().join("mid-scratch"));
+        cfg_mid.source = Some(ReplaySource::BlocksFile(blocks_file.clone()));
+        cfg_mid.max_blocks = Some(5);
+        cfg_mid.export_snapshot = Some(mid_export.clone());
+        cfg_mid.deltas_out = Some(mid_deltas.clone());
+        cfg_mid.tx_access_log = Some(mid_access.clone());
+        cfg_mid.disk_guard = DiskGuardConfig::default();
+
+        let armed_mid = Arc::new(AtomicBool::new(false));
+        let armed_mid_hook = Arc::clone(&armed_mid);
+        let mut applied_before_abort = 0u64;
+        let mid_err = run_replay_inner(
+            cfg_mid,
+            Arc::new(ArmedProber { armed: armed_mid }),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+            |guard| {
+                applied_before_abort += 1;
+                armed_mid_hook.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while guard.check().is_ok() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .await
+        .expect_err("mid-run disk-full tick must abort replay loop");
+        assert!(
+            mid_err
+                .to_string()
+                .contains("disk free-space threshold exceeded"),
+            "unexpected mid-run error: {mid_err:#}"
+        );
+        assert_eq!(applied_before_abort, 1);
+        assert!(
+            !mid_deltas.exists(),
+            "deltas_out must not be written after abort"
+        );
+        assert!(
+            !mid_export.exists(),
+            "export_snapshot must not be written after abort"
+        );
+
+        // 3. Post-replay pre-write check: even after the single requested block finishes, a trip
+        //    before `deltas_out` / `export_snapshot` aborts without writing either file.
+        let post_export = root.path().join("post-export.bin");
+        let post_deltas = root.path().join("post-deltas.ndjson");
+        let mut cfg_post = minimal_replay_cfg(snap_path.display().to_string());
+        cfg_post.chain_id = spec.network.chain_id;
+        cfg_post.spec = spec;
+        cfg_post.backend = ReplayBackendKind::Mem;
+        cfg_post.temp_dir = Some(root.path().join("post-scratch"));
+        cfg_post.source = Some(ReplaySource::BlocksFile(blocks_file));
+        cfg_post.max_blocks = Some(1);
+        cfg_post.export_snapshot = Some(post_export.clone());
+        cfg_post.deltas_out = Some(post_deltas.clone());
+        cfg_post.disk_guard = DiskGuardConfig::default();
+
+        let armed_post = Arc::new(AtomicBool::new(false));
+        let armed_post_hook = Arc::clone(&armed_post);
+        let post_err = run_replay_inner(
+            cfg_post,
+            Arc::new(ArmedProber { armed: armed_post }),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+            |guard| {
+                armed_post_hook.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while guard.check().is_ok() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .await
+        .expect_err("post-replay trip must abort before writing deltas_out/export_snapshot");
+        assert!(
+            post_err
+                .to_string()
+                .contains("disk free-space threshold exceeded"),
+            "unexpected post-replay error: {post_err:#}"
+        );
+        assert!(!post_deltas.exists());
+        assert!(!post_export.exists());
     }
 }

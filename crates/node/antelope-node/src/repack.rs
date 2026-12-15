@@ -22,7 +22,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::{BlockHeader, Checksum256, FcEncode, WirePublicKey};
@@ -36,6 +37,10 @@ use crate::block_log_spring::{
     MAX_SPRING_BLOCK_PAYLOAD_BYTES, SPRING_BLOCK_LOG_MAX_VERSION, SPRING_BLOCK_LOG_MIN_VERSION,
     SPRING_PRUNED_VERSION_FLAG, SpringBlockLog, SpringBlockLogConfig, SpringChainConfigV0,
     SpringGenesisState, compute_block_id_from_raw, probe_block_num,
+};
+use crate::disk_guard::{
+    DiskGuardConfig, DiskGuardRole, DiskGuardStartError, DiskGuardTrip, DiskSpaceProber,
+    OsDiskSpaceProber, PeriodicDiskGuard, collect_output_targets,
 };
 use crate::segment_catalog::read_exact_at;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
@@ -140,7 +145,7 @@ impl FromStr for RepackFormat {
 }
 
 /// Configuration options for offline streaming block-log conversion via [`repack_blocks`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RepackBlocksOptions {
     /// Source block-log directory (opened strictly read-only).
     pub src_dir: PathBuf,
@@ -165,10 +170,13 @@ pub struct RepackBlocksOptions {
     /// When `true`, re-opens `dst_dir` read-only after repacking and compares every retained
     /// block's `block_id` and raw payload SHA-256 digest against `src_dir`.
     pub verify_after: bool,
+    /// Proactive disk free-space guard thresholds (disabled by default in programmatic callers
+    /// and tests; `antelope-node blocks repack` CLI defaults to `98.0%` / `4.0 GiB` / `10s`).
+    pub disk_guard: DiskGuardConfig,
 }
 
 /// Configuration options for offline streaming SHiP archive conversion via [`repack_ship`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RepackShipOptions {
     /// Source SHiP directory (opened strictly read-only).
     pub src_dir: PathBuf,
@@ -197,6 +205,9 @@ pub struct RepackShipOptions {
     /// When `true`, re-opens `dst_dir` read-only after repacking and compares every retained
     /// block's `block_id` and canonical per-stream SHA-256 digest against `src_dir`.
     pub verify_after: bool,
+    /// Proactive disk free-space guard thresholds (disabled by default in programmatic callers
+    /// and tests; `antelope-node ship repack` CLI defaults to `98.0%` / `4.0 GiB` / `10s`).
+    pub disk_guard: DiskGuardConfig,
 }
 
 /// Summary report returned by [`repack_blocks`] and [`repack_ship`].
@@ -335,11 +346,35 @@ pub enum RepackError {
     /// Error from `ZstdSegmentStore`.
     #[error("Zstd segment store error: {0}")]
     ZstdSegment(#[from] ZstdSegmentError),
+    /// Proactive disk free-space guard aborted repack before the destination filesystem filled up.
+    #[error("repack aborted by disk free-space guard: {0}")]
+    DiskSpaceLow(String),
 }
 
 // ============================================================================
 // Public Entrypoints
 // ============================================================================
+
+fn map_disk_guard_start_error(err: DiskGuardStartError) -> RepackError {
+    match err {
+        DiskGuardStartError::Trip(trip) => RepackError::DiskSpaceLow(trip.to_string()),
+        DiskGuardStartError::MonitorSpawnFailed(io_err) => RepackError::Io(io_err),
+    }
+}
+
+fn mid_run_disk_space_error(
+    trip: &DiskGuardTrip,
+    dst_dir: &Path,
+    archive_dir: Option<&Path>,
+) -> RepackError {
+    let extra = archive_dir
+        .map(|a| format!(" (and any partial segments moved to {})", a.display()))
+        .unwrap_or_default();
+    RepackError::DiskSpaceLow(format!(
+        "{trip}; destination {} is incomplete and unsealed{extra} — delete it before retrying and do not point a node at it",
+        dst_dir.display()
+    ))
+}
 
 /// Streams signed blocks in `O(1)` RAM from `opts.src_dir` to `opts.dst_dir`, converting
 /// across any combination of `Spring`, `NativeV2` (`ANTBLKZ2`), and `NativeV1` (`ANTBLKLG`).
@@ -348,7 +383,37 @@ pub enum RepackError {
 /// directories, empty/new `dst_dir`, strict per-block height + `block_id` validation, and
 /// optional full read-back SHA-256 verification when `opts.verify_after` is `true`).
 pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
+    repack_blocks_with_prober(opts, Arc::new(OsDiskSpaceProber))
+}
+
+/// Same as [`repack_blocks`] with an injectable [`DiskSpaceProber`] for deterministic testing.
+pub fn repack_blocks_with_prober(
+    opts: &RepackBlocksOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+) -> Result<RepackReport> {
+    repack_blocks_inner(
+        opts,
+        prober,
+        opts.disk_guard.check_interval(),
+        opts.disk_guard.probe_timeout(),
+        |_| {},
+    )
+}
+
+fn repack_blocks_inner<F>(
+    opts: &RepackBlocksOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    mut after_block: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let started = Instant::now();
+    opts.disk_guard
+        .validate()
+        .map_err(|err| RepackError::InvalidOption(err.to_string()))?;
     validate_common_options(
         &opts.src_dir,
         &opts.dst_dir,
@@ -357,6 +422,21 @@ pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
         opts.to_block,
         opts.archive_dir.as_deref(),
     )?;
+
+    let mut target_entries: Vec<(DiskGuardRole, &Path)> =
+        vec![(DiskGuardRole::Blocks, opts.dst_dir.as_path())];
+    if let Some(archive) = opts.archive_dir.as_deref() {
+        target_entries.push((DiskGuardRole::Blocks, archive));
+    }
+    let disk_targets = collect_output_targets(&target_entries);
+    let disk_guard = PeriodicDiskGuard::start_with_cadence(
+        disk_targets,
+        prober,
+        opts.disk_guard,
+        check_interval,
+        probe_timeout,
+    )
+    .map_err(map_disk_guard_start_error)?;
 
     let detected_src = resolve_blocks_source_format(&opts.src_dir, opts.src_format)?;
     let src = BlocksSource::open_ro(&opts.src_dir, detected_src)?;
@@ -379,11 +459,18 @@ pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
         None
     };
 
+    disk_guard
+        .check()
+        .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+
     // Open destination writer and stream every block in `[range_first..=range_last]` in O(1) RAM.
     let mut blocks_processed = 0u64;
     {
         let mut dst = BlocksSink::open_rw(opts, spring_dst_cfg)?;
         for block_num in range_first..=range_last {
+            disk_guard.check().map_err(|trip| {
+                mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+            })?;
             let raw = src
                 .get_raw_block_by_num(block_num)?
                 .ok_or(RepackError::MissingBlock { block_num })?;
@@ -428,7 +515,11 @@ pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
 
             dst.append_block(block_num, computed_id, &raw)?;
             blocks_processed += 1;
+            after_block(&disk_guard);
         }
+        disk_guard.check().map_err(|trip| {
+            mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+        })?;
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
 
@@ -462,7 +553,37 @@ pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
 /// directories, empty/new `dst_dir`, strict per-block height + `block_id` integrity checks,
 /// and optional full read-back SHA-256 stream verification when `opts.verify_after` is `true`).
 pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
+    repack_ship_with_prober(opts, Arc::new(OsDiskSpaceProber))
+}
+
+/// Same as [`repack_ship`] with an injectable [`DiskSpaceProber`] for deterministic testing.
+pub fn repack_ship_with_prober(
+    opts: &RepackShipOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+) -> Result<RepackReport> {
+    repack_ship_inner(
+        opts,
+        prober,
+        opts.disk_guard.check_interval(),
+        opts.disk_guard.probe_timeout(),
+        |_| {},
+    )
+}
+
+fn repack_ship_inner<F>(
+    opts: &RepackShipOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
+    mut after_block: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
     let started = Instant::now();
+    opts.disk_guard
+        .validate()
+        .map_err(|err| RepackError::InvalidOption(err.to_string()))?;
     validate_common_options(
         &opts.src_dir,
         &opts.dst_dir,
@@ -478,6 +599,21 @@ pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
         )));
     }
 
+    let mut target_entries: Vec<(DiskGuardRole, &Path)> =
+        vec![(DiskGuardRole::Ship, opts.dst_dir.as_path())];
+    if let Some(archive) = opts.archive_dir.as_deref() {
+        target_entries.push((DiskGuardRole::Ship, archive));
+    }
+    let disk_targets = collect_output_targets(&target_entries);
+    let disk_guard = PeriodicDiskGuard::start_with_cadence(
+        disk_targets,
+        prober,
+        opts.disk_guard,
+        check_interval,
+        probe_timeout,
+    )
+    .map_err(map_disk_guard_start_error)?;
+
     let detected_src = resolve_ship_source_format(&opts.src_dir, opts.src_format)?;
     let src = ShipSource::open_ro(&opts.src_dir, detected_src)?;
 
@@ -492,12 +628,19 @@ pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
     let src_bytes = measure_storage_bytes(&opts.src_dir)?;
     let include_raw_in_dst = opts.include_raw_block && opts.dst_format != RepackFormat::Spring;
 
+    disk_guard
+        .check()
+        .map_err(|trip| RepackError::DiskSpaceLow(trip.to_string()))?;
+
     let mut blocks_processed = 0u64;
     {
         let mut dst = ShipSink::open_rw(opts)?;
         let mut prev_block_id: Option<Checksum256> = None;
 
         for block_num in range_first..=range_last {
+            disk_guard.check().map_err(|trip| {
+                mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+            })?;
             let mut record = src
                 .get_block(block_num)?
                 .ok_or(RepackError::MissingBlock { block_num })?;
@@ -565,7 +708,11 @@ pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
             };
             dst.append_record(&record, lib)?;
             blocks_processed += 1;
+            after_block(&disk_guard);
         }
+        disk_guard.check().map_err(|trip| {
+            mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+        })?;
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
 
@@ -2588,6 +2735,7 @@ mod tests {
             archive_dir: None,
             chain_id: Some(chain_id),
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
 
@@ -2622,6 +2770,7 @@ mod tests {
             archive_dir: None,
             chain_id: Some(chain_id),
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
 
@@ -2684,6 +2833,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r1.blocks_processed, 140);
@@ -2702,6 +2852,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r2.blocks_processed, 140);
@@ -2756,6 +2907,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r1.blocks_processed, 80);
@@ -2774,6 +2926,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r2.blocks_processed, 80);
@@ -2808,6 +2961,7 @@ mod tests {
             archive_dir: None,
             chain_id: Some(expected_cid),
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r3.blocks_processed, 80);
@@ -2854,6 +3008,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(report.blocks_processed, 68);
@@ -2892,6 +3047,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(err, RepackError::EmptyRange { .. }));
@@ -2909,6 +3065,7 @@ mod tests {
             archive_dir: Some(arch_cold.path().to_path_buf()),
             chain_id: Some(chain_id),
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(arch_report.blocks_processed, 150);
@@ -2943,6 +3100,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(same_err, RepackError::SameDirectory { .. }));
@@ -2960,6 +3118,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(
@@ -2983,6 +3142,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(ne_err, RepackError::NonEmptyDestination { .. }));
@@ -3002,6 +3162,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(auto_err, RepackError::InvalidOption(_)));
@@ -3019,6 +3180,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(
@@ -3043,6 +3205,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(range_err, RepackError::InvalidOption(_)));
@@ -3081,6 +3244,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(err, RepackError::Integrity { block_num: 3, .. }));
@@ -3139,6 +3303,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
 
@@ -3173,6 +3338,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
 
@@ -3250,6 +3416,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: true,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r1.blocks_processed, 130);
@@ -3269,6 +3436,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: true,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r2.blocks_processed, 130);
@@ -3297,6 +3465,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r3.blocks_processed, 130);
@@ -3369,6 +3538,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r1.blocks_processed, 75);
@@ -3388,6 +3558,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r2.blocks_processed, 75);
@@ -3406,6 +3577,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r3.blocks_processed, 75);
@@ -3468,6 +3640,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r1.blocks_processed, 81);
@@ -3513,6 +3686,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
         assert_eq!(r2.blocks_processed, 40);
@@ -3550,6 +3724,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(same_err, RepackError::SameDirectory { .. }));
@@ -3573,6 +3748,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(ne_err, RepackError::NonEmptyDestination { .. }));
@@ -3592,6 +3768,7 @@ mod tests {
             zlib_level: 10,
             include_raw_block: false,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(zlib_err, RepackError::InvalidOption(_)));
@@ -3610,6 +3787,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(auto_err, RepackError::InvalidOption(_)));
@@ -3628,6 +3806,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: false,
+            disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
         assert!(matches!(
@@ -3691,6 +3870,7 @@ mod tests {
             archive_dir: None,
             chain_id: None,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         };
         let report = repack_blocks(&opts).unwrap();
         assert_eq!(report.blocks_processed, 12);
@@ -3755,6 +3935,7 @@ mod tests {
             zlib_level: 1,
             include_raw_block: false,
             verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
         };
         let report = repack_ship(&opts).unwrap();
         assert_eq!(report.blocks_processed, 16);
@@ -3829,5 +4010,409 @@ mod tests {
             link_err,
             RepackError::Integrity { block_num: 4, .. }
         ));
+    }
+
+    #[test]
+    fn repack_blocks_disk_guard_preflight_archive_and_mid_run_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::disk_guard::DiskSpaceSnapshot;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct FlipProber {
+            calls: AtomicUsize,
+            trip_after: usize,
+        }
+        impl DiskSpaceProber for FlipProber {
+            fn probe(&self, _path: &Path) -> anyhow::Result<DiskSpaceSnapshot> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let avail = if n >= self.trip_after { GIB } else { 50 * GIB };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(11),
+                })
+            }
+        }
+
+        struct ArchiveFullProber {
+            archive_mount: PathBuf,
+        }
+        impl DiskSpaceProber for ArchiveFullProber {
+            fn probe(&self, path: &Path) -> anyhow::Result<DiskSpaceSnapshot> {
+                if path == self.archive_mount {
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 100 * GIB,
+                        available_bytes: GIB, // 99% used
+                        reserved_bytes: 0,
+                        fs_id: Some(22),
+                    })
+                } else {
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 100 * GIB,
+                        available_bytes: 50 * GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(11),
+                    })
+                }
+            }
+        }
+
+        let root = TempDir::new().unwrap();
+        let src_dir = root.path().join("src");
+        let blocks = make_linked_signed_blocks(1, 12, 0x45);
+        {
+            let mut log = BlockLog::open(&src_dir).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        // 1. Pre-flight trip on full `dst_dir` leaves `dst_dir` uncreated.
+        let preflight_dst = root.path().join("dst-preflight-full");
+        let err = repack_blocks_with_prober(
+            &RepackBlocksOptions {
+                src_dir: src_dir.clone(),
+                dst_dir: preflight_dst.clone(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(FlipProber {
+                calls: AtomicUsize::new(0),
+                trip_after: 0,
+            }),
+        )
+        .expect_err("99% full destination must fail blocks repack pre-flight");
+        assert!(
+            matches!(err, RepackError::DiskSpaceLow(_)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.to_string().contains("incomplete"),
+            "pre-flight error must not falsely claim output was created: {err}"
+        );
+        assert!(
+            !preflight_dst.exists(),
+            "dst_dir must not be created when pre-flight trips"
+        );
+
+        // 2. Healthy `dst_dir` mount + full separate `archive_dir` mount fails pre-flight before
+        //    creating `dst_dir`.
+        let archive_parent = root.path().join("cold-mount");
+        fs::create_dir_all(&archive_parent).unwrap();
+        let archive_dst = root.path().join("dst-with-full-archive");
+        let arch_err = repack_blocks_with_prober(
+            &RepackBlocksOptions {
+                src_dir: src_dir.clone(),
+                dst_dir: archive_dst.clone(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 4,
+                max_retained_files: Some(1),
+                archive_dir: Some(archive_parent.join("cold-blocks")),
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(ArchiveFullProber {
+                archive_mount: archive_parent,
+            }),
+        )
+        .expect_err("full archive_dir mount must fail blocks repack pre-flight");
+        assert!(
+            matches!(arch_err, RepackError::DiskSpaceLow(_)),
+            "unexpected error: {arch_err}"
+        );
+        assert!(
+            !archive_dst.exists(),
+            "dst_dir must not be created when archive_dir pre-flight trips"
+        );
+
+        // 3. Mid-run abort inside streaming loop: pre-flight passes, block 1 written, then we arm
+        //    the disk-full flip so the next background tick trips the guard and block 2 aborts.
+        use std::sync::atomic::AtomicBool;
+        struct ArmedProber {
+            armed: Arc<AtomicBool>,
+        }
+        impl DiskSpaceProber for ArmedProber {
+            fn probe(&self, _path: &Path) -> anyhow::Result<DiskSpaceSnapshot> {
+                let avail = if self.armed.load(Ordering::SeqCst) {
+                    GIB
+                } else {
+                    50 * GIB
+                };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(11),
+                })
+            }
+        }
+        let mid_dst = root.path().join("dst-mid-abort");
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let mut blocks_hook_count = 0u64;
+        let mid_err = repack_blocks_inner(
+            &RepackBlocksOptions {
+                src_dir,
+                dst_dir: mid_dst.clone(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(ArmedProber { armed }),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+            |guard| {
+                blocks_hook_count += 1;
+                armed_hook.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while guard.check().is_ok() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .expect_err("mid-run disk-full tick must abort blocks repack");
+        assert!(
+            matches!(mid_err, RepackError::DiskSpaceLow(_)),
+            "unexpected error: {mid_err}"
+        );
+        let mid_msg = mid_err.to_string();
+        assert!(
+            mid_msg.contains("incomplete and unsealed")
+                && mid_msg.contains("delete it before retrying")
+                && mid_msg.contains("do not point a node at it"),
+            "mid-run error must warn operator to delete incomplete output: {mid_msg}"
+        );
+        assert_eq!(
+            blocks_hook_count, 1,
+            "repack loop must stop immediately on the block after guard trips"
+        );
+        assert!(
+            mid_dst.exists(),
+            "dst_dir was created after pre-flight passed"
+        );
+    }
+
+    #[test]
+    fn repack_ship_disk_guard_preflight_archive_and_mid_run_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::disk_guard::DiskSpaceSnapshot;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct FlipProber {
+            calls: AtomicUsize,
+            trip_after: usize,
+        }
+        impl DiskSpaceProber for FlipProber {
+            fn probe(&self, _path: &Path) -> anyhow::Result<DiskSpaceSnapshot> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let avail = if n >= self.trip_after { GIB } else { 50 * GIB };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(33),
+                })
+            }
+        }
+
+        struct ArchiveFullProber {
+            archive_mount: PathBuf,
+        }
+        impl DiskSpaceProber for ArchiveFullProber {
+            fn probe(&self, path: &Path) -> anyhow::Result<DiskSpaceSnapshot> {
+                if path == self.archive_mount {
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 100 * GIB,
+                        available_bytes: GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(44),
+                    })
+                } else {
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 100 * GIB,
+                        available_bytes: 50 * GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(33),
+                    })
+                }
+            }
+        }
+
+        let root = TempDir::new().unwrap();
+        let src_dir = root.path().join("src-ship");
+        let records = make_realistic_ship_records(1, 12, false, None);
+        {
+            let mut store =
+                SpringShipStore::open_rw(&src_dir, SpringShipStoreConfig::default()).unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // 1. Pre-flight trip on full `dst_dir` leaves `dst_dir` uncreated.
+        let preflight_dst = root.path().join("ship-preflight-full");
+        let err = repack_ship_with_prober(
+            &RepackShipOptions {
+                src_dir: src_dir.clone(),
+                dst_dir: preflight_dst.clone(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                zlib_level: 1,
+                include_raw_block: false,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(FlipProber {
+                calls: AtomicUsize::new(0),
+                trip_after: 0,
+            }),
+        )
+        .expect_err("99% full destination must fail ship repack pre-flight");
+        assert!(
+            matches!(err, RepackError::DiskSpaceLow(_)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.to_string().contains("incomplete"),
+            "pre-flight error must not falsely claim output was created: {err}"
+        );
+        assert!(
+            !preflight_dst.exists(),
+            "dst_dir must not be created when pre-flight trips"
+        );
+
+        // 2. Full separate `archive_dir` mount fails pre-flight before creating `dst_dir`.
+        let archive_parent = root.path().join("cold-ship-mount");
+        fs::create_dir_all(&archive_parent).unwrap();
+        let archive_dst = root.path().join("ship-with-full-archive");
+        let arch_err = repack_ship_with_prober(
+            &RepackShipOptions {
+                src_dir: src_dir.clone(),
+                dst_dir: archive_dst.clone(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 4,
+                max_retained_files: Some(1),
+                archive_dir: Some(archive_parent.join("cold-ship")),
+                zlib_level: 1,
+                include_raw_block: false,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(ArchiveFullProber {
+                archive_mount: archive_parent,
+            }),
+        )
+        .expect_err("full archive_dir mount must fail ship repack pre-flight");
+        assert!(
+            matches!(arch_err, RepackError::DiskSpaceLow(_)),
+            "unexpected error: {arch_err}"
+        );
+        assert!(!archive_dst.exists());
+
+        // 3. Mid-run abort inside streaming loop: pre-flight passes, block 1 written, then we arm
+        //    the disk-full flip so the next background tick trips the guard and block 2 aborts.
+        use std::sync::atomic::AtomicBool;
+        struct ArmedProber {
+            armed: Arc<AtomicBool>,
+        }
+        impl DiskSpaceProber for ArmedProber {
+            fn probe(&self, _path: &Path) -> anyhow::Result<DiskSpaceSnapshot> {
+                let avail = if self.armed.load(Ordering::SeqCst) {
+                    GIB
+                } else {
+                    50 * GIB
+                };
+                Ok(DiskSpaceSnapshot {
+                    total_bytes: 100 * GIB,
+                    available_bytes: avail,
+                    reserved_bytes: 0,
+                    fs_id: Some(33),
+                })
+            }
+        }
+        let mid_dst = root.path().join("ship-mid-abort");
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let mut blocks_hook_count = 0u64;
+        let mid_err = repack_ship_inner(
+            &RepackShipOptions {
+                src_dir,
+                dst_dir: mid_dst.clone(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                zlib_level: 1,
+                include_raw_block: false,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::default(),
+            },
+            Arc::new(ArmedProber { armed }),
+            Duration::from_millis(15),
+            Duration::from_millis(200),
+            |guard| {
+                blocks_hook_count += 1;
+                armed_hook.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while guard.check().is_ok() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .expect_err("mid-run disk-full tick must abort ship repack");
+        assert!(
+            matches!(mid_err, RepackError::DiskSpaceLow(_)),
+            "unexpected error: {mid_err}"
+        );
+        let mid_msg = mid_err.to_string();
+        assert!(
+            mid_msg.contains("incomplete and unsealed")
+                && mid_msg.contains("delete it before retrying")
+                && mid_msg.contains("do not point a node at it"),
+            "mid-run ship repack error must warn operator to delete incomplete output: {mid_msg}"
+        );
+        assert_eq!(blocks_hook_count, 1);
+        assert!(mid_dst.exists());
     }
 }
