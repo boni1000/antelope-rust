@@ -6784,6 +6784,18 @@ fn check_transaction_top_level_filters(
 }
 
 /// Subjective billing lookup parameters for [`compute_min_billed_account_cpu_limit`].
+///
+/// ## Deliberate Difference from Spring
+/// Excluding a candidate transaction's own pending speculative bill (`exclude_trx_id`) and
+/// earlier transactions already objectively billed in the same pending block
+/// (`already_included_pending_us`) during `produce_block` is a **deliberate difference from
+/// Spring**, not Spring parity: Spring's producer calls `get_subjective_bill(first_auth, now)`
+/// without exclusion (`producer_plugin.cpp:2598`), so Spring does count a candidate's own
+/// speculative bill, whereas this local-only policy intentionally avoids double-counting it
+/// during block production. Permanent production failures still preserve `pending_trxs` for
+/// parity with Spring (`producer_plugin.cpp:2684` and `subjective_billing.hpp`), where
+/// speculative pending entries are cleared only on block inclusion (`on_block`) or transitioned
+/// on expiry (`remove_expired`).
 struct SubjectiveCpuQuery<'a> {
     engine: &'a SubjectiveBillingEngine,
     lane: SubjectiveBillingLane,
