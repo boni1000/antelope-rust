@@ -23,7 +23,7 @@ All four test groups run completely offline in-memory (`MemBackend` + `export_to
 - **Per-block `action_mroot`s**, and
 - **Deterministic 25-section Spring v8 snapshot export** (verified byte-identical across import → re-export round-trips).
 
-| Gate Test | Named Fixtures & Chain Specs | Covered Spring Consensus Features | Pinned SHA-256 Digests (`main` `5ceedf05f335`) |
+| Gate Test | Named Fixtures & Chain Specs | Covered Spring Consensus Features | Pinned SHA-256 Digests (`main` `3b8de6d6`) |
 | :--- | :--- | :--- | :--- |
 | `gate_telos_testnet_savanna_v8` | `specs/telos-testnet.toml`<br>`telos_testnet_458494128_minimal.bin.gz`<br>`telos_testnet_blocks_458494129_458494130.json` | Spring v8 snapshot import, real `eosio::onblock` + `eosio::claimrewards` -> inline `eosio.token::transfer` + notifications (5 action receipts), BLS12-381 Savanna QC verification, `finality_mroot_claim`, v8 export round-trip | `action_mroot_129`: `5c1c73e022ae81458615738c9ea9b4a75d138cfa028b424c42431c78642dd3cf`<br>`action_mroot_130`: `f0405fda8a2d15a562b4b1405f548afa406215440d171c87e0f08f0eb07f94da`<br>`state_sha256`: `e1cdd637aa410b7cc6a3650118fa555b57d2204ed461bc95d6b8dee3cd7a59f0`<br>`receipts_sha256`: `191835af8c21686b64c4788d3e07f06d7a32a3ff5bec682dcba185f81282003f`<br>`v8_export_sha256`: `eae000b20b1ecaa3ba29d6761f75e199d4aa86fbc91f1726a1752e9099782d0d` |
 | `gate_wax_mainnet_testnet_legacy_v6_and_deferred` | `specs/wax.toml`, `specs/wax-testnet.toml`<br>`wax_471480332_v6_block_state.fc` + `wax_471480333.fc`<br>`waxtest_442192036_block_state.fc` + `waxtest_442192037.fc`<br>`wax_deferred_vectors.json` | Legacy v6 & v8 checkpoint loading via `LegacyReplayState::from_chain_state`, DPoS successor authentication, deferred `send_deferred`/`onerror`/`setrand` inline & notification receipts + legacy `action_mroot` parity, Leap v6 snapshot import (`contract_tables` across all 6 table groups) -> v8 snapshot export round-trip | `legacy_ckpt_sha`: `9aa6debd2413f90483132748b5913310f72bb5459a15d29567f9bcd10ffedeb3`<br>`deferred_state_sha256`: `4f7413a7755a87cbdb9c53fd50ef09c7e71ae97a5d8d6408c4acf8e228ce7e08`<br>`deferred_receipts_sha`: `e4dfd2dbbeeeaf7ea4ac2faa0665b51de105d4b4797fddff8da0ca9ef60e09b6`<br>`leap_v6_state_sha256`: `9866a475c205650d7e4edebb5ecff4a6096feae716df18e669c29e1ecb29ab62`<br>`leap_v6_to_v8_export`: `1a0772ef6d21007fff03af69cbcb5fc073d9fa39511162eb77eb96bbedca5659` |
@@ -35,7 +35,7 @@ All four test groups run completely offline in-memory (`MemBackend` + `export_to
 
 Runs offline in **`~1.7 s`** (debug build) and pins exact binary wire SHA-256 digests of Spring SHiP deltas (`pack_deltas`), traces (`pack_block_ship_traces`, non-debug deterministic mode), Savanna `finality_data_t`, full-state SHiP snapshot deltas, and v8 snapshot export parity at the node layer.
 
-| Gate Test | Named Fixtures & Chain Specs | Covered Node / SHiP Features | Pinned SHA-256 Digests (`main` `5ceedf05f335`) |
+| Gate Test | Named Fixtures & Chain Specs | Covered Node / SHiP Features | Pinned SHA-256 Digests (`main` `3b8de6d6`) |
 | :--- | :--- | :--- | :--- |
 | `ship_gate_telos_testnet_savanna_v8` | `specs/telos-testnet.toml`<br>`telos_testnet_458494128_minimal.bin.gz`<br>`telos_testnet_blocks_458494129_458494130.json` | Per-block 19-table SHiP delta wire encoding + decode round-trip, SHiP `transaction_trace_v0` + `partial_transaction_v0`, Savanna `finality_data_t`, full-state streaming SHiP deltas (`write_ship_full_state_deltas`), cross-crate v8 snapshot export parity (`eae000b2...`) | `ship_deltas_sha256`: `c0a01136807ce6ae28f148b6b5fb3d18bb095219c4be87df6a014d24e6a28655`<br>`ship_traces_sha256`: `4968aa524f45c43e92813d5207180c492ce378fd41d3ec528d52f3b98670cd51`<br>`ship_finality_sha256`: `9c0efff7eb1944eff652bc89f5111d30fd4d2a188ef174f70086a188f0d36e0c`<br>`ship_full_state_sha256`: `22fb6afa25702ad6a6665ff322cc83c1e589814ed39638b924315156f866c82c`<br>`v8_export_sha256`: `eae000b20b1ecaa3ba29d6761f75e199d4aa86fbc91f1726a1752e9099782d0d` |
 | `ship_gate_alcor_legacy_to_savanna_1_to_100` | `specs/alcor-testnet.toml`<br>`alcor_legacy_blocks_1_to_33.fc`<br>`alcor_transition_blocks_34_to_86.fc`<br>`alcor_genesis_blocks_87_to_100.fc` | Full `backfill_ship` native-v2 `BlockLog` -> sealed `ShipDiskStore` across `#1..=#100`, genesis full-state SHiP deltas (`#1`), legacy -> Savanna handoff (`#84`), `finality_data_t` presence strictly on proper Savanna blocks (`#85..=#100`), live vs. backfill SHiP parity (`#85..=#100`), live Spring `v1.2.2-alcor-testnet.5` canonical snapshot root at LIB `#85`, deterministic v8 snapshot export at `#100` | `ship_deltas_sha256`: `2bcde824bfa731e6b5e52ceae37d4a6c56b899a6662766a7f56325ad6ca22a9f`<br>`ship_traces_sha256`: `c78d26575b642a0e451b75ff4686dca6826bfe5274b1a2bc673853baaf0efd97`<br>`ship_finality_sha256`: `0bb2ccec744eb81500c4d77cca7f7604da6d2293e15fee24a67d69ee84ad4733`<br>`alcor_85_spring_root`: `d94594e7b57e82f8c6590ce739a0128e2bdac6ed1ee98cc653844976f7de21c5`<br>`v8_export_100_sha256`: `675918eaeb66a6acc41bec2fa9252c865d8a107d5444d6ebc31ee2881ac46303` |
@@ -165,6 +165,35 @@ A per-PR `0.20 ns` floor cannot be allowed to hide slow creep across many PRs (e
   - Strictly below `10.0 ns`: `CUMULATIVE_SUB_NS_MAX_DELTA_NS = 0.50 ns` (`rule = cum_floor` when `delta_ns > cum_pct_gate_ns`). Drift of `+0.60 ns` (3x per-PR floor) or `+2.00 ns` (10x per-PR floor) fails loudly even if every individual PR passed per-PR.
   - At or above `10.0 ns`: `2.0x` percentage cap (`6.0%` strict / `10.0%` standard, `rule = cum_pct`) with **zero sub-ns floor**.
 
+### 2.5 Code-Layout Exception Procedure
+
+When an untouched hot path regresses purely due to binary link layout or 64-byte cache-line alignment shift, the PR cannot be silently marked `PASS`. Merging under a code-layout exception requires **all five** elements below:
+
+1. **Default release gate failure recorded:** The default release gate build fails on the benchmark (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY> --cumulative-base <PR0_BINARY>`, single-core-pinned).
+2. **Independent same-source default-release rebuild confirms layout causality:** A clean-clone / independent default-release rebuild from the exact same source commits reverses or removes the slowdown (or same-source controls comparing identical commits under different link layouts reproduce an equivalent shift from build layout alone).
+3. **Whole measured path disassembly is `IDENTICAL` and/or untouched crate artifact:** Normalized disassembly of the whole measured path is **`IDENTICAL`** (identical instructions and direct call targets, differing only in link addresses / `mod 64B` alignment, verified with `tools/compare_bench_disasm.py`) and/or the affected crate has zero source diff (unchanged compiled artifact).
+4. **Complete transparency in the PR comment:** **Every run executed (failing runs included)** is posted in the PR comment, including all participating binary SHA-256 digests (`pr_bin_sha256`, `base_bin_sha256`, `cumulative_base_bin_sha256`).
+5. **Explicit `exception` verdict:** The PR verdict line MUST explicitly state **`exception`** (never `PASS`).
+
+### 2.6 Gate Platform & Pre-Release Linux Cumulative Check
+
+- **Current per-PR gate platform:** Per-PR Step 3 benchmark gates currently measure **Windows `x86_64` MSVC** release builds using single-core-pinned interleaved A/B execution (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY> --cumulative-base <PR0_BINARY>`).
+- **Production release target & required pre-release Linux check:** Production node releases target **Linux**, where ELF/LLVM code layout, symbol alignment, and heap allocation behavior differ from Windows MSVC. Therefore, **at least one full single-core-pinned cumulative check against PR 0 (`3b8de6d6172dc5516b4e18a0f3b32470b2439ed6`) on a Linux release build (`taskset -c 0 ... --cumulative-base <LINUX_PR0_BINARY>`) is required before the next release**.
+
+### 2.7 Known Variance: `host_call_db_get_i64` Bimodal State & Interim Verdict Rule
+
+**Root-cause diagnosis:**
+- `HostDbGetWorkload` (`crates/node/antelope-node/examples/bench_step3_hotpaths.rs`) dispatches `IntrinsicId::DbGetI64` against `HostRuntime<InMemoryHostBackend>`, which calls `HostBackend::db_get_i64_into(itr, &mut mem[buf_r])`.
+- Unlike production `ApplyHostBackend::db_get_i64_into` (`crates/core/antelope-chain/src/host_adapter.rs`), which copies directly from `ChainState::with_kv_value_bytes` with zero heap allocation, the test double `InMemoryHostBackend` (`crates/execution/antelope-host/src/backend.rs`) does **not** override `db_get_i64_into`. It inherits the allocating trait default, which calls `InMemoryHostBackend::db_get_i64` (`v.clone()`), executing a 32-byte heap allocation (`___rust_alloc` -> Windows NT `HeapAlloc`/Low-Fragmentation Heap), two 32-byte `memcpy`s, and a heap deallocation (`___rust_dealloc` -> `HeapFree`) on **every single op** (`1,500,000` ops/trial × `35` trials = `52.5M` alloc/free cycles per run).
+- `HashMap` / `RandomState` is ruled out: `InMemoryHostBackend`, `SimpleItrCache`, and `HostDbGetWorkload` use deterministic `BTreeMap` / `BTreeSet` / `Vec` structures only.
+- On Windows MSVC, this per-call heap churn exposes `host_call_db_get_i64` to Windows NT Heap/LFH per-process slot randomization and 64-byte alignment sensitivity across the `dispatch_id -> db_get_i64_into -> db_get_i64 -> HeapAlloc/HeapFree` chain, producing two distinct timing buckets (`~34 ns` vs `~39–40 ns`, ~15% apart) and up to `35–45%` in-run IQR. Verified on a single unmodified release binary (`eda818f9`, single-core-pinned): zero-alloc `host_call_db_find_i64` on the exact same `InMemoryHostBackend` + `BTreeMap` stayed within `+1.56%` max delta across 5 interleaved A/A pairs (`22.32–23.00 ns`), whereas allocating `host_call_db_get_i64` shifted `+12.8%` across consecutive launches of the identical binary (`33.68 -> 37.99 ns`) and `+6.50%` (`34.22 vs 36.45 ns`) in same-binary interleaved A/A.
+
+**Interim verdict rule:**
+- **Until `host_call_db_get_i64` variance is eliminated, any `host_call_db_get_i64` regression requires two independent default-release builds for its verdict** (posting all runs from both builds). If the regression persists across both independent default builds, treat it as a real regression unless all five requirements of the Code-Layout Exception Procedure (Section 2.5) are met.
+
+**Follow-up fix tradeoff (deferred to preserve PR 0 cumulative comparability):**
+- Overriding `InMemoryHostBackend::db_get_i64_into` in `crates/execution/antelope-host/src/backend.rs` to copy zero-copy (matching `ApplyHostBackend`, without altering the `HostBackend` trait signature) would eliminate the per-call allocator variance, but would drop `host_call_db_get_i64` ~40–50% below the pinned PR 0 binary (`3b8de6d6`, which still executes the allocating path). That ~40–50% drop would mask future regressions on `host_call_db_get_i64` in `--cumulative-base` until the PR 0 baseline or benchmark catalog is updated, so `crates/execution/` and `bench_step3_hotpaths.rs` are left untouched here pending an explicit decision in a dedicated follow-up.
+
 ---
 
 ## 3. Exact Reproduction Commands
@@ -213,7 +242,7 @@ cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- 
 
 ### 3.4 Mechanical Disassembly & 64-Byte Alignment Verification (`tools/compare_bench_disasm.py`)
 
-When an untouched hot path shifts due to link layout or cache-line alignment, verify normalized instruction equality and alignment offset (`mod 64B`) mechanically with `tools/compare_bench_disasm.py`:
+When an untouched hot path shifts due to link layout or cache-line alignment, verify normalized instruction equality and alignment offset (`mod 64B`) mechanically with `tools/compare_bench_disasm.py`. On Windows PE/COFF builds with adjacent `.pdb` files, the tool reads exact `S_GPROC32`/`S_LPROC32`/`S_GPROC32_ID`/`S_LPROC32_ID` `code size` bounds from `llvm-pdbutil dump -symbols` (falling back to `S_PUB32` next-symbol ranges only when a symbol has no proc record) and combines both symbol tables for external call-target resolution:
 
 ```bash
 # Self-test the normalizer and diff logic
