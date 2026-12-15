@@ -26,7 +26,7 @@ use antelope_node::store_identity::{
 };
 use antelope_node::{
     Cli, NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileRegistry,
-    ProfileRegistryError, ProfileValidationError, SPRING_MODULE_DESCRIPTOR,
+    ProfileRegistryError, ProfileStorageSchema, ProfileValidationError, SPRING_MODULE_DESCRIPTOR,
     reject_unclaimed_extension_keys, run,
 };
 use antelope_primitives::{
@@ -160,6 +160,10 @@ struct DummyModule(ProfileModuleDescriptor);
 impl ProfileModule for DummyModule {
     fn descriptor(&self) -> ProfileModuleDescriptor {
         self.0
+    }
+
+    fn storage_schema(&self) -> ProfileStorageSchema {
+        ProfileStorageSchema::SPRING
     }
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {

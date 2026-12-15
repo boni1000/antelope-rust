@@ -126,6 +126,26 @@ impl<B: FinalizedBackend> FinalizedBackend for DefaultFallbackBackend<'_, B> {
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         self.0.has_non_empty_reserved_wire_slots()
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<antelope_state::SlotMap>, StateError> {
+        self.0.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(
+        &self,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.0.write_persisted_slot_map(slot_map)
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.0
+            .write_persisted_identity_and_slot_map(identity, slot_map)
+    }
 }
 
 fn collect_all_pages<B: FinalizedBackend + ?Sized>(

@@ -39,6 +39,7 @@ use crate::ram::{
 use crate::reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
 };
+use crate::slot_map::SlotMap;
 use crate::store::{
     BlockWriteSet, DeltaSink, KeyValuePair, ReversibleLimits, StateCommitmentHook, StateError,
     StateStore, TableMutation, UndoLevel, UndoSession,
@@ -361,6 +362,7 @@ pub struct ChainState<B: FinalizedBackend> {
     dirty_op_seq: u64,
     next_undo_id: u64,
     pub(crate) reversible: ReversibleOverlay,
+    pub(crate) slot_map: SlotMap,
     pub(crate) committed_lib: u32,
     lib_sync_interval: u32,
     lib_commits_since_sync: u32,
@@ -532,6 +534,41 @@ pub enum IdentityVerificationOutcome {
     MigratedUnstampedSpring,
 }
 
+/// Outcome of strictly read-only identity + slot-map verification via
+/// [`ChainState::check_identity_and_slot_map_without_stamping`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityAndSlotMapCheckOutcome {
+    /// Both persisted `identity:v1` and persisted `slot_map:v1` matched the expected profile.
+    Matched,
+    /// Existing pre-PR-5 built-in Spring database (`identity:v1` matched Spring, `slot_map:v1`
+    /// absent): opens cleanly assuming canonical core-only Spring [`SlotMap`] in memory with
+    /// zero silent on-disk migration.
+    PrePr5SpringWithoutSlotMap,
+    /// Brand-new empty state DB (neither `identity:v1` nor `slot_map:v1` stamped yet).
+    UnstampedEmpty,
+    /// Existing unstamped pre-Step-3 Spring database with valid `GlobalPropertyRow`: eligible
+    /// for Spring `identity:v1` stamp while leaving `slot_map:v1` unmigrated (canonical Spring
+    /// slot map assumed in memory, zero silent slot-map migration).
+    UnstampedSpringMigratableWithoutSlotMap,
+}
+
+/// Outcome of [`ChainState::verify_or_stamp_identity_and_slot_map`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityAndSlotMapOutcome {
+    /// Existing persisted `identity:v1` and `slot_map:v1` both matched.
+    Matched,
+    /// Existing pre-PR-5 Spring database (`identity:v1` matched, `slot_map:v1` absent) opened
+    /// cleanly assuming canonical Spring [`SlotMap`] in memory with ZERO silent on-disk
+    /// migration (`slot_map:v1` was NOT written).
+    MatchedPrePr5SpringInMemory,
+    /// Brand-new empty database stamped atomically with both `identity:v1` and `slot_map:v1`.
+    StampedNew,
+    /// Existing unstamped pre-Step-3 Spring database stamped with Spring `identity:v1` only;
+    /// `slot_map:v1` left absent with canonical Spring [`SlotMap`] assumed in memory (ZERO
+    /// silent slot-map migration).
+    MigratedUnstampedSpringInMemorySlotMap,
+}
+
 impl ChainState<RedbBackend> {
     /// Opens or creates a persistent `redb 5.0`-backed [`ChainState`] at `db_path`.
     pub fn open_redb(
@@ -643,6 +680,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             dirty_op_seq: 0,
             next_undo_id: 1,
             reversible: ReversibleOverlay::new(limits),
+            slot_map: SlotMap::spring(),
             committed_lib: 0,
             lib_sync_interval: 1,
             lib_commits_since_sync: 0,
@@ -699,6 +737,25 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// outside [`StorageSlot::ALL`] (`Ok(None)` if unstamped; fails closed on corruption).
     pub fn persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
         self.backend.read_persisted_identity()
+    }
+
+    /// Reads the persisted [`SlotMap`] (`slot_map:v1`) from backend metadata strictly outside
+    /// [`StorageSlot::ALL`] (`Ok(None)` if absent; fails closed on corruption).
+    pub fn persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+        self.backend.read_persisted_slot_map()
+    }
+
+    /// Returns the active in-memory [`SlotMap`] governing slot-ID validation on WAL decode and
+    /// legacy snapshot sort-tag decoding.
+    #[must_use]
+    pub const fn slot_map(&self) -> &SlotMap {
+        &self.slot_map
+    }
+
+    /// Sets the active in-memory [`SlotMap`] for this [`ChainState`] and its [`ReversibleOverlay`].
+    pub fn set_slot_map(&mut self, slot_map: SlotMap) {
+        self.reversible.set_slot_map(slot_map.clone());
+        self.slot_map = slot_map;
     }
 
     /// Returns `true` iff both finalized backend slots (`StorageSlot::ALL`) and in-memory
@@ -834,6 +891,118 @@ impl<B: FinalizedBackend> ChainState<B> {
                 Ok(IdentityVerificationOutcome::MigratedUnstampedSpring)
             }
         }
+    }
+
+    /// Strictly read-only verification of BOTH persisted [`PersistedIdentity`] (`identity:v1`)
+    /// and persisted [`SlotMap`] (`slot_map:v1`), NEVER writing or mutating on-disk metadata.
+    ///
+    /// # Pre-PR-5 Compatibility (Zero Silent Migration)
+    /// - If `slot_map:v1` is present on disk: fails closed on any corruption or mismatch against
+    ///   `expected_slot_map` (including core slot changes, retired slot tampering, module slot
+    ///   additions/removals/renames, or L1 cache policy drift).
+    /// - If `slot_map:v1` is absent and `identity:v1` already matches built-in `"spring"` (or
+    ///   the database is an eligible unstamped pre-Step-3 Spring DB) and `expected_slot_map` is
+    ///   canonical core-only Spring: returns a pre-PR-5 compatibility outcome so the caller
+    ///   assumes [`SlotMap::spring`] in memory without migrating on disk.
+    /// - If `slot_map:v1` is absent on an existing non-Spring database (or when a non-Spring
+    ///   slot map is expected on an already-stamped database): fails closed.
+    /// - If `slot_map:v1` is present without `identity:v1`: fails closed (inconsistent metadata).
+    pub fn check_identity_and_slot_map_without_stamping(
+        &self,
+        expected_identity: &PersistedIdentity,
+        expected_slot_map: &SlotMap,
+    ) -> Result<IdentityAndSlotMapCheckOutcome, StateError> {
+        let id_outcome = self.check_identity_without_stamping(expected_identity)?;
+        let persisted_map = self.backend.read_persisted_slot_map()?;
+
+        match (id_outcome, persisted_map) {
+            (IdentityCheckOutcome::Matched, Some(found_map)) => {
+                if let Some(mismatch) = expected_slot_map.describe_mismatch(&found_map) {
+                    return Err(StateError::InvalidOperation(format!(
+                        "state database persisted slot map mismatch: {mismatch}"
+                    )));
+                }
+                Ok(IdentityAndSlotMapCheckOutcome::Matched)
+            }
+            (IdentityCheckOutcome::Matched, None) => {
+                if expected_identity.is_builtin_spring() && expected_slot_map.is_canonical_spring()
+                {
+                    Ok(IdentityAndSlotMapCheckOutcome::PrePr5SpringWithoutSlotMap)
+                } else {
+                    Err(StateError::InvalidOperation(format!(
+                        "refusing to open non-Spring state database ({expected_identity}) without persisted slot map (`slot_map:v1`): only pre-PR-5 built-in Spring databases may open without a persisted slot map"
+                    )))
+                }
+            }
+            (IdentityCheckOutcome::UnstampedEmpty, Some(_)) => Err(StateError::InvalidOperation(
+                "state database contains persisted slot map (`slot_map:v1`) without persisted identity (`identity:v1`); refusing inconsistent metadata".to_owned(),
+            )),
+            (IdentityCheckOutcome::UnstampedEmpty, None) => {
+                Ok(IdentityAndSlotMapCheckOutcome::UnstampedEmpty)
+            }
+            (IdentityCheckOutcome::UnstampedSpringMigratable, Some(_)) => {
+                Err(StateError::InvalidOperation(
+                    "unstamped state database contains persisted slot map (`slot_map:v1`) without persisted identity (`identity:v1`); refusing inconsistent metadata".to_owned(),
+                ))
+            }
+            (IdentityCheckOutcome::UnstampedSpringMigratable, None) => {
+                if expected_identity.is_builtin_spring() && expected_slot_map.is_canonical_spring()
+                {
+                    Ok(IdentityAndSlotMapCheckOutcome::UnstampedSpringMigratableWithoutSlotMap)
+                } else {
+                    Err(StateError::InvalidOperation(format!(
+                        "refusing to open unstamped state database without persisted slot map for non-Spring profile ({expected_identity})"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Verifies both [`PersistedIdentity`] and [`SlotMap`] against the database, stamping both
+    /// atomically ONLY when creating a brand-new empty database.
+    ///
+    /// Existing pre-PR-5 Spring databases (no `slot_map:v1` yet) open cleanly assuming
+    /// [`SlotMap::spring`] in memory with **ZERO silent migration** of `slot_map:v1` on disk.
+    /// Non-Spring profiles fail closed if `slot_map:v1` is missing on an existing database.
+    pub fn verify_or_stamp_identity_and_slot_map(
+        &self,
+        expected_identity: &PersistedIdentity,
+        expected_slot_map: &SlotMap,
+    ) -> Result<IdentityAndSlotMapOutcome, StateError> {
+        match self
+            .check_identity_and_slot_map_without_stamping(expected_identity, expected_slot_map)?
+        {
+            IdentityAndSlotMapCheckOutcome::Matched => Ok(IdentityAndSlotMapOutcome::Matched),
+            IdentityAndSlotMapCheckOutcome::PrePr5SpringWithoutSlotMap => {
+                // Zero silent migration: leave `slot_map:v1` absent on pre-PR-5 Spring DBs
+                // and operate with canonical `SlotMap::spring()` in memory.
+                Ok(IdentityAndSlotMapOutcome::MatchedPrePr5SpringInMemory)
+            }
+            IdentityAndSlotMapCheckOutcome::UnstampedEmpty => {
+                self.backend
+                    .write_persisted_identity_and_slot_map(expected_identity, expected_slot_map)?;
+                Ok(IdentityAndSlotMapOutcome::StampedNew)
+            }
+            IdentityAndSlotMapCheckOutcome::UnstampedSpringMigratableWithoutSlotMap => {
+                // Preserve PR 1a Spring identity stamp while performing zero silent `slot_map:v1`
+                // migration on pre-PR-5 Spring databases.
+                self.backend.write_persisted_identity(expected_identity)?;
+                Ok(IdentityAndSlotMapOutcome::MigratedUnstampedSpringInMemorySlotMap)
+            }
+        }
+    }
+
+    /// Runs [`Self::verify_or_stamp_identity_and_slot_map`] and activates `expected_slot_map`
+    /// in memory on this [`ChainState`] and its [`ReversibleOverlay`].
+    pub fn verify_or_stamp_identity_and_activate_slot_map(
+        &mut self,
+        expected_identity: &PersistedIdentity,
+        expected_slot_map: &SlotMap,
+    ) -> Result<IdentityAndSlotMapOutcome, StateError> {
+        let outcome =
+            self.verify_or_stamp_identity_and_slot_map(expected_identity, expected_slot_map)?;
+        self.set_slot_map(expected_slot_map.clone());
+        Ok(outcome)
     }
 
     /// Returns the highest block number persisted to the finalized backend.
@@ -7502,6 +7671,20 @@ mod tests {
             }
             fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
                 self.inner.has_non_empty_reserved_wire_slots()
+            }
+            fn read_persisted_slot_map(&self) -> Result<Option<SlotMap>, StateError> {
+                self.inner.read_persisted_slot_map()
+            }
+            fn write_persisted_slot_map(&self, slot_map: &SlotMap) -> Result<(), StateError> {
+                self.inner.write_persisted_slot_map(slot_map)
+            }
+            fn write_persisted_identity_and_slot_map(
+                &self,
+                identity: &PersistedIdentity,
+                slot_map: &SlotMap,
+            ) -> Result<(), StateError> {
+                self.inner
+                    .write_persisted_identity_and_slot_map(identity, slot_map)
             }
         }
 

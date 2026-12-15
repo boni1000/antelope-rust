@@ -6,10 +6,12 @@
 //! It registers no consensus, execution, or storage hooks — only its constant descriptor and
 //! read-only spec/node-config validation hooks.
 
+pub mod slot_map;
+
 use antelope_node::config::ConfigBackend;
 use antelope_node::{
-    NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileValidationError,
-    reject_unclaimed_extension_keys,
+    NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileStorageSchema,
+    ProfileValidationError, reject_unclaimed_extension_keys,
 };
 use antelope_primitives::{ChainSpec, PROFILE_INTERFACE_VERSION};
 
@@ -55,6 +57,10 @@ pub static TEST_V0_MODULE: TestV0ProfileModule = TestV0ProfileModule;
 impl ProfileModule for TestV0ProfileModule {
     fn descriptor(&self) -> ProfileModuleDescriptor {
         TEST_V0_DESCRIPTOR
+    }
+
+    fn storage_schema(&self) -> ProfileStorageSchema {
+        slot_map::TEST_V0_STORAGE_SCHEMA
     }
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {

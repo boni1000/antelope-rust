@@ -166,6 +166,25 @@ impl FinalizedBackend for SyntheticBackend {
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         Ok(false)
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<antelope_state::SlotMap>, StateError> {
+        Ok(None)
+    }
+
+    fn write_persisted_slot_map(
+        &self,
+        _slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        Ok(())
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        _identity: &antelope_state::PersistedIdentity,
+        _slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        Ok(())
+    }
 }
 
 #[test]

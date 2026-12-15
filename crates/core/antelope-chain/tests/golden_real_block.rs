@@ -487,6 +487,26 @@ impl FinalizedBackend for TracingBackend {
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         self.inner.has_non_empty_reserved_wire_slots()
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<antelope_state::SlotMap>, StateError> {
+        self.inner.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(
+        &self,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.inner.write_persisted_slot_map(slot_map)
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.inner
+            .write_persisted_identity_and_slot_map(identity, slot_map)
+    }
 }
 
 fn find_local_snapshot(chain_substr: &str) -> Option<PathBuf> {

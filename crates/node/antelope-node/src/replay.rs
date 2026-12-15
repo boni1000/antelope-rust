@@ -1067,6 +1067,7 @@ where
 
     let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg, &disk_guard).await?;
 
+    let expected_slot_map = resolved_profile.slot_map();
     match cfg.backend {
         ReplayBackendKind::Mem => {
             // PRR-052: long replays must survive historical finality stalls, so reversible
@@ -1076,10 +1077,13 @@ where
                 Some(dir) => open_scratch_reversible_wal_in(&dir.join(".reversible-wal"))?,
                 None => open_scratch_reversible_wal(None)?,
             };
-            let state = ChainState::new_in_memory(limits);
+            let mut state = ChainState::new_in_memory(limits);
             state
-                .verify_or_stamp_identity(&expected_identity)
-                .context("in-memory replay state identity verification failed")?;
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
+                .context("in-memory replay state identity/slot-map verification failed")?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
@@ -1094,20 +1098,24 @@ where
             let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
                 anyhow!("--redb-path <PATH> is required when --backend redb is selected")
             })?;
-            crate::store_identity::verify_existing_state_db_read_only(
+            crate::store_identity::verify_existing_state_db_with_slot_map_read_only(
                 ReplayBackendKind::Redb,
                 redb_path,
                 &expected_identity,
+                &expected_slot_map,
                 false,
             )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(redb_path))?;
-            let state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
+            let mut state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
             state
-                .verify_or_stamp_identity(&expected_identity)
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
                 .with_context(|| {
                     format!(
-                        "replay redb state identity verification failed at {}",
+                        "replay redb state identity/slot-map verification failed at {}",
                         redb_path.display()
                     )
                 })?;
@@ -1125,18 +1133,44 @@ where
             let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
                 anyhow!("--mdbx-path <DIR> is required when --backend mdbx is selected")
             })?;
-            crate::store_identity::verify_existing_state_db_read_only(
+            crate::store_identity::verify_existing_state_db_with_slot_map_read_only(
                 ReplayBackendKind::Mdbx,
                 mdbx_path,
                 &expected_identity,
+                &expected_slot_map,
                 false,
             )?;
+            let mdbx_options = resolved_profile
+                .apply_to_mdbx_options(antelope_state::MdbxOptions::default())
+                .context("failed applying profile storage options to replay MDBX config")?;
+            if !mdbx_path.join("mdbx.dat").is_file() {
+                let fresh = ChainState::open_mdbx_with_options(
+                    mdbx_path,
+                    DurabilityMode::NoMetaSync,
+                    mdbx_options,
+                    antelope_state::ReversibleLimits::default(),
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to initialize fresh mdbx state at {}",
+                        mdbx_path.display()
+                    )
+                })?;
+                fresh
+                    .verify_or_stamp_identity_and_slot_map(&expected_identity, &expected_slot_map)
+                    .with_context(|| {
+                        format!(
+                            "failed stamping fresh replay mdbx state at {}",
+                            mdbx_path.display()
+                        )
+                    })?;
+            }
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
             let load_opts = replay_snapshot_load_options(&cfg, Some(mdbx_path))?;
             let t_load = Instant::now();
             let load_summary = antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir(
                 mdbx_path,
-                antelope_state::MdbxOptions::default(),
+                mdbx_options,
                 SnapshotInput::Path(&snapshot_path),
                 load_opts,
             )
@@ -1147,13 +1181,21 @@ where
                 )
             })?;
             disk_guard.check()?;
-            let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
-                .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
+            let mut state = ChainState::open_mdbx_with_options(
+                mdbx_path,
+                DurabilityMode::NoMetaSync,
+                mdbx_options,
+                limits,
+            )
+            .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
             state
-                .verify_or_stamp_identity(&expected_identity)
+                .verify_or_stamp_identity_and_activate_slot_map(
+                    &expected_identity,
+                    &expected_slot_map,
+                )
                 .with_context(|| {
                     format!(
-                        "replay mdbx state identity verification failed at {}",
+                        "replay mdbx state identity/slot-map verification failed at {}",
                         mdbx_path.display()
                     )
                 })?;

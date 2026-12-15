@@ -52,6 +52,7 @@ use crate::store::StateError;
 use crate::tables::StorageSlot;
 
 mod legacy_tables;
+pub use legacy_tables::decode_legacy_sort_tagged_key;
 mod legacy_v6;
 
 const IO_BUF_LEN: usize = 256 * 1024;
@@ -675,6 +676,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         sec_rows,
                         sort_mem,
                         temp_base.as_deref(),
+                        &self.slot_map,
                         &mut *bulk,
                         &mut progress,
                         &mut total_rows_loaded,

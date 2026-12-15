@@ -23,6 +23,10 @@ use antelope_primitives::{
     PersistedIdentity, ProfileIdError, SPRING_MODULE_NAME, SPRING_MODULE_VERSION,
     SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION, SpecError, validate_profile_id,
 };
+use antelope_state::{
+    MdbxOptions, ModuleTableDeclaration, ProfileStorageOptions, ProfileStorageSchema, SlotMap,
+    SlotMapError, StateError,
+};
 use thiserror::Error;
 
 use crate::config::{ConfigBackend, ConfigEngine, ResolvedRunOptions};
@@ -228,6 +232,14 @@ pub trait ProfileModule: Send + Sync {
     /// Constant registration metadata for this profile module.
     fn descriptor(&self) -> ProfileModuleDescriptor;
 
+    /// Required static storage schema declaration for this profile module: module-owned physical
+    /// tables (assigned slot IDs `>= 64` by the core startup registry) and profile-specific
+    /// database creation/open storage options.
+    ///
+    /// Intentionally a required method (never a default silently falling back to Spring) so
+    /// every compiled-in profile module explicitly declares its storage schema.
+    fn storage_schema(&self) -> ProfileStorageSchema;
+
     /// Read-only chain specification validation hook invoked strictly AFTER core
     /// [`ChainSpec::validate`] succeeds.
     ///
@@ -257,6 +269,10 @@ impl ProfileModule for BuiltinSpringProfileModule {
         SPRING_MODULE_DESCRIPTOR
     }
 
+    fn storage_schema(&self) -> ProfileStorageSchema {
+        ProfileStorageSchema::SPRING
+    }
+
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
         reject_unclaimed_extension_keys(SPRING_PROFILE_ID, spec, &[])?;
         if spec.identity.system_account.to_string() != "eosio"
@@ -282,6 +298,7 @@ pub struct ResolvedProfile {
     profile_index: u16,
     is_spring: bool,
     descriptor: ProfileModuleDescriptor,
+    storage_schema: ProfileStorageSchema,
 }
 
 impl ResolvedProfile {
@@ -301,6 +318,44 @@ impl ResolvedProfile {
     #[must_use]
     pub const fn descriptor(&self) -> ProfileModuleDescriptor {
         self.descriptor
+    }
+
+    /// Returns the static storage schema (module tables + creation storage options) validated
+    /// when this profile was registered in [`ProfileRegistry`].
+    #[must_use]
+    pub const fn storage_schema(&self) -> ProfileStorageSchema {
+        self.storage_schema
+    }
+
+    /// Returns the module-owned table declarations for this profile (empty slice on `"spring"`).
+    #[must_use]
+    pub const fn module_tables(&self) -> &'static [ModuleTableDeclaration] {
+        self.storage_schema.tables
+    }
+
+    /// Returns the profile-specific database creation/open storage options.
+    #[must_use]
+    pub const fn storage_options(&self) -> ProfileStorageOptions {
+        self.storage_schema.options
+    }
+
+    /// Builds the registry-validated [`SlotMap`] for this profile (core `0..=33`, permanently
+    /// retired `34`/`35`, module slots assigned sequentially from `64`; empty on `"spring"`).
+    #[must_use]
+    pub fn slot_map(&self) -> SlotMap {
+        if self.storage_schema.tables.is_empty() {
+            SlotMap::spring()
+        } else {
+            SlotMap::from_declarations(self.storage_schema.tables)
+                .expect("profile storage schema validated at ProfileRegistry::new")
+        }
+    }
+
+    /// Sizes MDBX `max_tables` dynamically to `core + declared module tables` and applies this
+    /// profile's [`ProfileStorageOptions`] onto `base`.
+    pub fn apply_to_mdbx_options(&self, base: MdbxOptions) -> Result<MdbxOptions, StateError> {
+        let slot_map = self.slot_map();
+        base.with_profile_storage(&slot_map, self.storage_schema.options)
     }
 
     /// Returns the resolved profile identifier string.
@@ -433,6 +488,22 @@ pub enum ProfileRegistryError {
         /// Declared schema version (`0`).
         found: u32,
     },
+    /// Module declared an invalid storage schema (table name collision, retired slot, invalid
+    /// storage options, or too many module tables).
+    #[error(
+        "profile module '{module_name}' v{module_version} (profile '{profile_id}') declared invalid storage schema: {source}"
+    )]
+    InvalidStorageSchema {
+        /// Profile ID of the invalid module.
+        profile_id: String,
+        /// Module name.
+        module_name: String,
+        /// Module version.
+        module_version: String,
+        /// Underlying [`SlotMapError`].
+        #[source]
+        source: SlotMapError,
+    },
     /// Registry exceeded the `u16` handle index ceiling.
     #[error("too many profile modules registered (maximum {max})")]
     TooManyModules {
@@ -505,6 +576,7 @@ pub enum ProfileRegistryError {
 
 struct RegisteredProfile<'a> {
     resolved: ResolvedProfile,
+    slot_map: SlotMap,
     module: &'a dyn ProfileModule,
 }
 
@@ -545,11 +617,13 @@ impl<'a> ProfileRegistry<'a> {
             profile_index: 0,
             is_spring: true,
             descriptor: SPRING_MODULE_DESCRIPTOR,
+            storage_schema: ProfileStorageSchema::SPRING,
         };
         let mut entries = Vec::with_capacity(modules.len() + 1);
         let mut by_id = BTreeMap::new();
         entries.push(RegisteredProfile {
             resolved: spring_resolved,
+            slot_map: SlotMap::spring(),
             module: &BUILTIN_SPRING_MODULE,
         });
         by_id.insert(SPRING_PROFILE_ID, 0);
@@ -597,6 +671,24 @@ impl<'a> ProfileRegistry<'a> {
                 });
             }
 
+            let storage_schema = module.storage_schema();
+            storage_schema.options.validate().map_err(|source| {
+                ProfileRegistryError::InvalidStorageSchema {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                    source,
+                }
+            })?;
+            let slot_map = SlotMap::from_declarations(storage_schema.tables).map_err(|source| {
+                ProfileRegistryError::InvalidStorageSchema {
+                    profile_id: desc.profile_id.to_owned(),
+                    module_name: desc.module_name.to_owned(),
+                    module_version: desc.module_version.to_owned(),
+                    source,
+                }
+            })?;
+
             let idx = entries.len();
             let profile_index = u16::try_from(idx)
                 .map_err(|_| ProfileRegistryError::TooManyModules { max: max_modules })?;
@@ -605,7 +697,9 @@ impl<'a> ProfileRegistry<'a> {
                     profile_index,
                     is_spring: false,
                     descriptor: desc,
+                    storage_schema,
                 },
+                slot_map,
                 module,
             });
             by_id.insert(desc.profile_id, idx);
@@ -624,6 +718,23 @@ impl<'a> ProfileRegistry<'a> {
     #[must_use]
     pub fn builtin_spring(&self) -> ResolvedProfile {
         self.entries[0].resolved
+    }
+
+    /// Borrows the startup-assigned [`SlotMap`] for a validated [`ResolvedProfile`] handle.
+    pub fn slot_map(&self, resolved: ResolvedProfile) -> Result<&SlotMap, ProfileRegistryError> {
+        let Some(entry) = self.entries.get(usize::from(resolved.profile_index)) else {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: resolved.descriptor.profile_id.to_owned(),
+            });
+        };
+        if entry.resolved != resolved {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: entry.resolved.descriptor.profile_id.to_owned(),
+            });
+        }
+        Ok(&entry.slot_map)
     }
 
     /// Returns all compiled-in profile descriptors in deterministic registration order (always
@@ -778,6 +889,10 @@ mod tests {
     impl ProfileModule for StaticDescriptorModule {
         fn descriptor(&self) -> ProfileModuleDescriptor {
             self.desc
+        }
+
+        fn storage_schema(&self) -> ProfileStorageSchema {
+            ProfileStorageSchema::SPRING
         }
 
         fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {

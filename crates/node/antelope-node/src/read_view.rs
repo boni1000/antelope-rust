@@ -542,6 +542,26 @@ impl FinalizedBackend for BudgetedBackend {
         self.tick()?;
         self.inner.has_non_empty_reserved_wire_slots()
     }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<antelope_state::SlotMap>, StateError> {
+        self.tick()?;
+        self.inner.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(
+        &self,
+        _slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        Err(Self::read_only_error())
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        _identity: &antelope_state::PersistedIdentity,
+        _slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        Err(Self::read_only_error())
+    }
 }
 
 /// One read's view of finalized state: the chain state at [`Self::watermark`], read through

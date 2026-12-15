@@ -63,8 +63,8 @@ use antelope_state::DurabilityMode;
 use antelope_state::{
     BlockWriteSet, CachedFinalizedBackend, ChainState, FinalizedBackend, L1CacheConfig,
     L1CacheStats, L1CacheStatsHandle, MdbxBackend, MdbxOptions, MemBackend, RedbBackend,
-    ReversibleLimits, RollingSha256CommitmentHook, SnapshotInput, StateCommitmentHook, StateError,
-    StateStore, WriterFinalizedHandle, get_finalized_account_abi,
+    ReversibleLimits, RollingSha256CommitmentHook, SlotMap, SnapshotInput, StateCommitmentHook,
+    StateError, StateStore, WriterFinalizedHandle, get_finalized_account_abi,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
@@ -100,7 +100,8 @@ pub use crate::config::{DeepApiRuntimeConfig, NodeStorageConfig};
 use crate::deep_api::{
     DeepActionRecord, DeepApiError, DeepApiServer, DeepApiStats, DeepApiStatsSnapshot,
     DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepStateSource,
-    DeepStreamEvent, finalized_scan_contract_rows_bounded, finalized_scan_prefix_bounded,
+    DeepStreamEvent, finalized_scan_contract_rows_bounded,
+    finalized_scan_prefix_bounded_with_slot_map,
 };
 use crate::disk_guard::{
     DiskGuardConfig, DiskGuardMetrics, DiskGuardTarget, DiskGuardTrip, DiskSpaceProber,
@@ -4234,6 +4235,7 @@ impl ChainApiService for RuntimeChainApiService {
 /// reversible ABIs not yet flushed to finalized state.
 struct RuntimeDeepStateSource {
     backend: Arc<dyn FinalizedBackend>,
+    slot_map: SlotMap,
     provider: Arc<RuntimeBlockProvider>,
     archive: Arc<DeepDeltaArchive>,
     latest_commitment: SharedStateCommitment,
@@ -4268,7 +4270,15 @@ impl DeepStateSource for RuntimeDeepStateSource {
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<DeepScanResult, DeepApiError> {
-        finalized_scan_prefix_bounded(&*self.backend, slot_id, prefix, after_key, limit, 0)
+        finalized_scan_prefix_bounded_with_slot_map(
+            &*self.backend,
+            &self.slot_map,
+            slot_id,
+            prefix,
+            after_key,
+            limit,
+            0,
+        )
     }
 
     fn scan_contract_rows(
@@ -4300,7 +4310,15 @@ impl DeepStateSource for RuntimeDeepStateSource {
         limit: usize,
         max_bytes: usize,
     ) -> Result<DeepScanResult, DeepApiError> {
-        finalized_scan_prefix_bounded(&*self.backend, slot_id, prefix, after_key, limit, max_bytes)
+        finalized_scan_prefix_bounded_with_slot_map(
+            &*self.backend,
+            &self.slot_map,
+            slot_id,
+            prefix,
+            after_key,
+            limit,
+            max_bytes,
+        )
     }
 
     fn scan_contract_rows_bounded(
@@ -6010,17 +6028,25 @@ fn open_and_probe_state_with_limits(
     l1_cache_cfg: Option<L1CacheConfig>,
 ) -> Result<(OpenedChainState, ResumeDecision)> {
     let expected_identity = resolved_profile.persisted_identity(config.chain_id);
+    let expected_slot_map = resolved_profile.slot_map();
     match config.backend {
         ReplayBackendKind::Mem => {
             let opened = if let Some(l1_cfg) = l1_cache_cfg {
-                let cached = CachedFinalizedBackend::new(MemBackend::new(), l1_cfg);
+                let cached = CachedFinalizedBackend::new_with_slot_map(
+                    MemBackend::new(),
+                    l1_cfg,
+                    expected_slot_map.clone(),
+                );
                 let l1_stats = cached.stats_handle();
                 let (writer, reader) = cached.into_split_handles();
                 let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
-                let state = ChainState::with_backend(writer, limits);
+                let mut state = ChainState::with_backend(writer, limits);
                 state
-                    .verify_or_stamp_identity(&expected_identity)
-                    .context("in-memory state identity verification failed")?;
+                    .verify_or_stamp_identity_and_activate_slot_map(
+                        &expected_identity,
+                        &expected_slot_map,
+                    )
+                    .context("in-memory state identity/slot-map verification failed")?;
                 OpenedChainState::MemCached {
                     state: Box::new(state),
                     shared_backend,
@@ -6030,10 +6056,13 @@ fn open_and_probe_state_with_limits(
                 let backend = Arc::new(MemBackend::new());
                 let shared_backend: Arc<dyn FinalizedBackend> =
                     Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-                let state = ChainState::with_backend(backend, limits);
+                let mut state = ChainState::with_backend(backend, limits);
                 state
-                    .verify_or_stamp_identity(&expected_identity)
-                    .context("in-memory state identity verification failed")?;
+                    .verify_or_stamp_identity_and_activate_slot_map(
+                        &expected_identity,
+                        &expected_slot_map,
+                    )
+                    .context("in-memory state identity/slot-map verification failed")?;
                 OpenedChainState::Mem {
                     state: Box::new(state),
                     shared_backend,
@@ -6060,15 +6089,20 @@ fn open_and_probe_state_with_limits(
                     .with_context(|| format!("failed opening redb state at {}", path.display()))?;
             let state_label = path.display().to_string();
             if let Some(l1_cfg) = l1_cache_cfg {
-                let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
+                let cached = CachedFinalizedBackend::new_with_slot_map(
+                    raw_backend,
+                    l1_cfg,
+                    expected_slot_map.clone(),
+                );
                 let l1_stats = cached.stats_handle();
                 let (writer, reader) = cached.into_split_handles();
                 let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
-                let state = ChainState::with_backend(writer, limits);
+                let mut state = ChainState::with_backend(writer, limits);
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
                 verify_or_stamp_opened_state(
-                    &state,
+                    &mut state,
                     &expected_identity,
+                    &expected_slot_map,
                     config.reset_from_snapshot,
                     has_import_marker,
                     &state_label,
@@ -6092,13 +6126,14 @@ fn open_and_probe_state_with_limits(
                 let backend = Arc::new(raw_backend);
                 let shared_backend: Arc<dyn FinalizedBackend> =
                     Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-                let state = ChainState::with_backend(backend, limits);
+                let mut state = ChainState::with_backend(backend, limits);
                 // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
                 // the marker file is gone; checked before anything reads the partial store.
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
                 verify_or_stamp_opened_state(
-                    &state,
+                    &mut state,
                     &expected_identity,
+                    &expected_slot_map,
                     config.reset_from_snapshot,
                     has_import_marker,
                     &state_label,
@@ -6136,15 +6171,20 @@ fn open_and_probe_state_with_limits(
             .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
             let state_label = path.display().to_string();
             if let Some(l1_cfg) = l1_cache_cfg {
-                let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
+                let cached = CachedFinalizedBackend::new_with_slot_map(
+                    raw_backend,
+                    l1_cfg,
+                    expected_slot_map.clone(),
+                );
                 let l1_stats = cached.stats_handle();
                 let (writer, reader) = cached.into_split_handles();
                 let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
-                let state = ChainState::with_backend(writer, limits);
+                let mut state = ChainState::with_backend(writer, limits);
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
                 verify_or_stamp_opened_state(
-                    &state,
+                    &mut state,
                     &expected_identity,
+                    &expected_slot_map,
                     config.reset_from_snapshot,
                     has_import_marker,
                     &state_label,
@@ -6168,13 +6208,14 @@ fn open_and_probe_state_with_limits(
                 let backend = Arc::new(raw_backend);
                 let shared_backend: Arc<dyn FinalizedBackend> =
                     Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-                let state = ChainState::with_backend(backend, limits);
+                let mut state = ChainState::with_backend(backend, limits);
                 // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
                 // the marker file is gone; checked before anything reads the partial store.
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
                 verify_or_stamp_opened_state(
-                    &state,
+                    &mut state,
                     &expected_identity,
+                    &expected_slot_map,
                     config.reset_from_snapshot,
                     has_import_marker,
                     &state_label,
@@ -6199,24 +6240,28 @@ fn open_and_probe_state_with_limits(
 }
 
 fn verify_or_stamp_opened_state<B: FinalizedBackend>(
-    state: &ChainState<B>,
+    state: &mut ChainState<B>,
     expected_identity: &PersistedIdentity,
+    expected_slot_map: &SlotMap,
     reset_from_snapshot: bool,
     has_import_marker: bool,
     state_label: &str,
 ) -> Result<()> {
     if reset_from_snapshot && (has_import_marker || state.has_incomplete_snapshot_load()?) {
-        crate::store_identity::verify_state_identity_read_only(
+        crate::store_identity::verify_state_identity_and_slot_map_read_only(
             state,
             expected_identity,
+            expected_slot_map,
             true,
             state_label,
-        )
+        )?;
+        state.set_slot_map(expected_slot_map.clone());
+        Ok(())
     } else {
         state
-            .verify_or_stamp_identity(expected_identity)
+            .verify_or_stamp_identity_and_activate_slot_map(expected_identity, expected_slot_map)
             .with_context(|| {
-                format!("state database identity verification failed ({state_label})")
+                format!("state database identity/slot-map verification failed ({state_label})")
             })?;
         Ok(())
     }
@@ -6726,12 +6771,14 @@ impl NodeRuntime {
             );
         }
 
-        // Step 3 PR 1a + PR 1b + PR 2: verify ALL co-located stores (BlockLog, ForkDbStore,
-        // ShipDiskStore, and existing persistent state DB) strictly read-only BEFORE opening any
-        // store read-write or stamping any persisted identity.
+        // Step 3 PR 1a + PR 1b + PR 2 + PR 5: verify ALL co-located stores (BlockLog, ForkDbStore,
+        // ShipDiskStore, and existing persistent state DB identity + slot map) strictly read-only
+        // BEFORE opening any store read-write or stamping any metadata.
         let expected_identity = resolved_profile.persisted_identity(config.chain_id);
+        let expected_slot_map = resolved_profile.slot_map();
         let preflight_outcome = {
             let preflight_expected = expected_identity.clone();
+            let preflight_slot_map = expected_slot_map.clone();
             let preflight_backend = probe_cfg.backend;
             let preflight_state_path = persistent_state_path(&probe_cfg);
             let preflight_blocks_dir = blocks_dir.clone();
@@ -6759,13 +6806,16 @@ impl NodeRuntime {
                         reset_from_snapshot: preflight_reset,
                         skip_ship_initial_state_manifest: preflight_skip_ship_init,
                     },
+                    &preflight_slot_map,
                 )
             })
             .await
             .map_err(|e| anyhow!("co-located store identity preflight task panicked: {e}"))??
         };
 
-        let mdbx_options = storage_cfg.mdbx_options()?;
+        let mdbx_options = resolved_profile
+            .apply_to_mdbx_options(storage_cfg.mdbx_options()?)
+            .context("failed applying profile storage options to MDBX config")?;
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let state_durability = storage_cfg.durability;
         let l1_cache_open = l1_cache_cfg.clone();
@@ -6953,6 +7003,7 @@ impl NodeRuntime {
             let reopen_mdbx_durability = state_durability.state_mdbx_durability();
             let reopen_l1_cfg = l1_cache_cfg.clone();
             let reopen_expected_identity = expected_identity.clone();
+            let reopen_expected_slot_map = expected_slot_map.clone();
             let (reopened_state, reopened_wal_guard) =
                 tokio::task::spawn_blocking(move || -> Result<_> {
                     let (limits, wal_guard) = open_node_reversible_wal(&wal_settings_reopen)?;
@@ -6965,11 +7016,15 @@ impl NodeRuntime {
                         format!("failed reopening mdbx state at {}", mdbx_path.display())
                     })?;
                     let opened = if let Some(l1_cfg) = reopen_l1_cfg {
-                        let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
+                        let cached = CachedFinalizedBackend::new_with_slot_map(
+                            raw_backend,
+                            l1_cfg,
+                            reopen_expected_slot_map.clone(),
+                        );
                         let l1_stats = cached.stats_handle();
                         let (writer, reader) = cached.into_split_handles();
                         let shared: Arc<dyn FinalizedBackend> = Arc::new(reader);
-                        let state = ChainState::with_backend(writer, limits);
+                        let mut state = ChainState::with_backend(writer, limits);
                         anyhow::ensure!(
                             !state
                                 .has_incomplete_snapshot_load()
@@ -6977,8 +7032,11 @@ impl NodeRuntime {
                             "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
                         );
                         state
-                            .verify_or_stamp_identity(&reopen_expected_identity)
-                            .context("failed verifying/stamping state identity after snapshot bulk import")?;
+                            .verify_or_stamp_identity_and_activate_slot_map(
+                                &reopen_expected_identity,
+                                &reopen_expected_slot_map,
+                            )
+                            .context("failed verifying/stamping state identity/slot map after snapshot bulk import")?;
                         state
                             .sync_backend()
                             .context("failed syncing state after snapshot bulk import")?;
@@ -6991,7 +7049,7 @@ impl NodeRuntime {
                         let backend = Arc::new(raw_backend);
                         let shared: Arc<dyn FinalizedBackend> =
                             Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
-                        let state = ChainState::with_backend(backend, limits);
+                        let mut state = ChainState::with_backend(backend, limits);
                         anyhow::ensure!(
                             !state
                                 .has_incomplete_snapshot_load()
@@ -6999,8 +7057,11 @@ impl NodeRuntime {
                             "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
                         );
                         state
-                            .verify_or_stamp_identity(&reopen_expected_identity)
-                            .context("failed verifying/stamping state identity after snapshot bulk import")?;
+                            .verify_or_stamp_identity_and_activate_slot_map(
+                                &reopen_expected_identity,
+                                &reopen_expected_slot_map,
+                            )
+                            .context("failed verifying/stamping state identity/slot map after snapshot bulk import")?;
                         state
                             .sync_backend()
                             .context("failed syncing state after snapshot bulk import")?;
@@ -7123,10 +7184,13 @@ impl NodeRuntime {
             .as_ref()
             .map(|d| Arc::new(DeepDeltaArchive::new(d.retain_blocks)));
         let wormdb_handle: Option<WormDbPushHandle> = match config.wormdb.clone() {
-            Some(worm_cfg) => Some(
-                WormDbPushWorker::spawn(worm_cfg)
-                    .context("failed spawning asynchronous WormDB push worker")?,
-            ),
+            Some(mut worm_cfg) => {
+                worm_cfg.slot_map = expected_slot_map.clone();
+                Some(
+                    WormDbPushWorker::spawn(worm_cfg)
+                        .context("failed spawning asynchronous WormDB push worker")?,
+                )
+            }
             None => None,
         };
         let wormdb_sender = wormdb_handle.as_ref().and_then(WormDbPushHandle::sender);
@@ -8076,11 +8140,13 @@ impl NodeRuntime {
         let (deep_api_server, deep_api_local_addr, deep_api_stats) =
             if let Some(mut deep_cfg) = config.deep_api.clone() {
                 deep_cfg.server.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
+                deep_cfg.server.slot_map = expected_slot_map.clone();
                 let archive = deep_archive
                     .clone()
                     .expect("deep_archive initialized when deep_api is Some");
                 let state_source: Arc<dyn DeepStateSource> = Arc::new(RuntimeDeepStateSource {
                     backend: shared_backend,
+                    slot_map: expected_slot_map.clone(),
                     provider: Arc::clone(&startup.provider),
                     archive: Arc::clone(&archive),
                     latest_commitment: Arc::clone(&latest_commitment),
@@ -10546,6 +10612,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     let mut ready_tx = Some(ready_tx);
     let init_res = (|| -> Result<Option<(Box<WriterContext<B>>, WriterStartupState)>> {
         let expected_identity = resolved_profile.persisted_identity(config.chain_id);
+        let expected_slot_map = resolved_profile.slot_map();
         let mut boot_is_genesis = false;
         let mut genesis_raw_block: Option<Vec<u8>> = None;
         let resumed_checkpoint = match bootstrap_source {
@@ -10632,8 +10699,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     snap_path.display()
                 );
                 state
-                    .verify_or_stamp_identity(&expected_identity)
-                    .context("failed verifying/stamping state identity after snapshot import")?;
+                    .verify_or_stamp_identity_and_activate_slot_map(
+                        &expected_identity,
+                        &expected_slot_map,
+                    )
+                    .context(
+                        "failed verifying/stamping state identity/slot map after snapshot import",
+                    )?;
                 if let Some(marker) = import_marker {
                     state
                         .sync_backend()
@@ -10684,8 +10756,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                             "genesis bootstrap returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
                         );
                         state
-                            .verify_or_stamp_identity(&expected_identity)
-                            .context("failed verifying/stamping state identity after Savanna genesis bootstrap")?;
+                            .verify_or_stamp_identity_and_activate_slot_map(
+                                &expected_identity,
+                                &expected_slot_map,
+                            )
+                            .context("failed verifying/stamping state identity/slot map after Savanna genesis bootstrap")?;
                         if let Some(marker) = import_marker {
                             state
                                 .sync_backend()
@@ -10753,8 +10828,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         }
                         seed_res.context("failed seeding persistent legacy genesis state")?;
                         state
-                            .verify_or_stamp_identity(&expected_identity)
-                            .context("failed verifying/stamping state identity after legacy genesis bootstrap")?;
+                            .verify_or_stamp_identity_and_activate_slot_map(
+                                &expected_identity,
+                                &expected_slot_map,
+                            )
+                            .context("failed verifying/stamping state identity/slot map after legacy genesis bootstrap")?;
                         if let Some(marker) = import_marker {
                             let marker_path = marker.path().to_path_buf();
                             marker.complete().with_context(|| {

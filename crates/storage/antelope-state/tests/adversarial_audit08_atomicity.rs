@@ -53,7 +53,7 @@ use antelope_state::backend::{
     DurabilityMode, FinalizedBackend, MemBackend, SlotVisitor, StorageWriteOp,
 };
 use antelope_state::store::KeyValuePair;
-use antelope_state::tables::{NUM_STORAGE_SLOTS, StorageSlot};
+use antelope_state::tables::StorageSlot;
 use antelope_state::types::AccountRow;
 use antelope_state::{
     BlockWriteSet, ChainState, DeltaSink, ReversibleLimits, StateCommitmentHook, StateError,
@@ -73,8 +73,7 @@ fn assert_all_34_slots_identical<B1: FinalizedBackend, B2: FinalizedBackend>(
     b: &ChainState<B2>,
     label: &str,
 ) {
-    for raw in 0..NUM_STORAGE_SLOTS {
-        let slot = StorageSlot::from_u8(raw as u8).expect("valid slot");
+    for slot in StorageSlot::ALL {
         let mut rows_a = Vec::new();
         let mut rows_b = Vec::new();
         a.for_each_merged_in_slot(slot, |k, v| {
@@ -198,6 +197,26 @@ impl FinalizedBackend for FaultyBackend {
 
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         self.inner.has_non_empty_reserved_wire_slots()
+    }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<antelope_state::SlotMap>, StateError> {
+        self.inner.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(
+        &self,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.inner.write_persisted_slot_map(slot_map)
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.inner
+            .write_persisted_identity_and_slot_map(identity, slot_map)
     }
 }
 
@@ -917,6 +936,26 @@ impl FinalizedBackend for DurabilityRecordingBackend {
 
     fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
         self.inner.has_non_empty_reserved_wire_slots()
+    }
+
+    fn read_persisted_slot_map(&self) -> Result<Option<antelope_state::SlotMap>, StateError> {
+        self.inner.read_persisted_slot_map()
+    }
+
+    fn write_persisted_slot_map(
+        &self,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.inner.write_persisted_slot_map(slot_map)
+    }
+
+    fn write_persisted_identity_and_slot_map(
+        &self,
+        identity: &antelope_state::PersistedIdentity,
+        slot_map: &antelope_state::SlotMap,
+    ) -> Result<(), StateError> {
+        self.inner
+            .write_persisted_identity_and_slot_map(identity, slot_map)
     }
 }
 
