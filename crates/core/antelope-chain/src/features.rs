@@ -1374,7 +1374,10 @@ impl ProtocolFeatureRegistry {
 ///   enabled in the active chain spec (`profile_bits` for profile-slot features).
 /// - Startup state loading ([`FeatureSet::load_persisted_activation`]) additionally fails closed
 ///   if persisted state already contains an activated digest whose required `custom_features` gate
-///   is disabled in the active chain spec.
+///   is disabled in the active chain spec. Note that `PQ_SIGNATURES` and `PQ_SAVANNA_FINALITY` are
+///   enabled by activation **or** gate (unlike `MODERN_CRYPTO_V2` and `ALCOR_MLDSA_VERIFY`, which
+///   require both), so startup refusal for the PQ pair enforces consistency with preactivation
+///   rather than guarding a rule difference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuleFlags {
     core_bits: u64,
@@ -2680,6 +2683,11 @@ impl FeatureSet {
     ///
     /// Returns a clear `registry/spec mismatch` error naming the offending digest hex (and the
     /// disabled custom gate name, when applicable).
+    ///
+    /// Note that `PQ_SIGNATURES` and `PQ_SAVANNA_FINALITY` are enabled by activation **or** gate
+    /// (unlike `MODERN_CRYPTO_V2` and `ALCOR_MLDSA_VERIFY`, which require both), so startup
+    /// refusal for the PQ pair enforces consistency with preactivation rather than guarding a rule
+    /// difference.
     pub fn verify_persisted_activation_allowed(&self, digest: &Checksum256) -> Result<(), String> {
         let Some(entry) = self.registry.get_by_digest(digest) else {
             return Err(format!(
