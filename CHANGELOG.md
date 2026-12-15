@@ -3,6 +3,24 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.2] - 2026-12-15
+
+Proactive disk free-space shutdown guard enabled by default on `antelope-node run`, opt-in Phase 1 scan-resistant 64-shard S3-FIFO L1 hot-row cache for finalized read tiers, Spring WebAuthn and legacy signature decoding parity, Operator Fleet Mesh & Tiered Storage RFC, and deterministic MPC E2E test harness hardening.
+
+### Upgrade & Operator Notes
+
+- **Proactive Disk Free-Space Shutdown Guard Enabled by Default (#126):** Enabled by default on `antelope-node run` with `max_disk_usage_pct = 98.0` (matching GNU `df` `Use%` including ext4 root reserve), `min_free_disk_gb = 4.0` GiB (`2x` MDBX bulk growth step), and `disk_check_interval_secs = 10` (`0` disables either threshold) across all 7 configured storage roles (`data_dir`, `state`, `blocks`, `ship`, `reversible_wal`, `snapshot_dir`, `snapshot_temp`, deduplicated per filesystem mount). Probes run on bounded detached OS threads so hung NFS/iSCSI mounts never stall sibling mounts, `wait_stopped()`, or Tokio runtime drop; when either threshold trips, the node reports `/healthz` `503`, performs a clean flush, and exits non-zero before hitting 100% full. Note: on ZFS datasets and thin-provisioned LVM volumes, `statvfs` reports dataset-visible or logical volume capacity rather than underlying pool exhaustion (monitor thin pools externally).
+- **Opt-In L1 Hot-Row Cache (`[storage].hot_row_cache_mb`) (#124):** Defaults to `0` (disabled with zero overhead). Phase 1 is read-tier only—startup fails closed on block producers and Savanna finalizers, and catch-up sync automatically bypasses L1. Recommended for multi-node or memory-constrained hosts with cold or contended OS page cache; hosts where the hot working set fits entirely in the OS page cache can leave it disabled.
+- **Spring Decoding Parity (#123):** Aligns WebAuthn `client_json` lone low-surrogate handling and legacy additional block signature prefix decoding / canonical re-encoding with Spring.
+
+### Highlights
+
+- **Proactive Disk Free-Space Shutdown Guard (#126):** Zero new external crates (`rustix::fs::statvfs` on Unix + `GetDiskFreeSpaceExW`/`GetVolumePathNameW` on Windows), `[storage]` TOML and CLI overrides (`--max-disk-usage-pct`, `--min-free-disk-gb`, `--disk-check-interval-secs`), `/api/snapshot` status, and 5 bounded-label Prometheus series (`antelope_storage_disk_*`).
+- **Scan-Resistant 64-Shard S3-FIFO L1 Hot-Row Cache — Phase 1 (#124):** `#![forbid(unsafe_code)]` `CachedFinalizedBackend` with MVCC-pinned snapshot safety, Ghost-gated negative caching, strict RSS-bounded accounting, and 10 Prometheus series (`antelope_state_l1_*`), verified on a 63 GiB WAX Mainnet MDBX state under cold/contended page-cache replay (6.16x lower p99 latency, 1.59x read throughput, zero torn reads across 9.09M concurrent reads during 1,000-block write-through, and RSS strictly within configured budget).
+- **Spring Decoding Parity (#123):** Matches Spring's WebAuthn `client_json` lone low-surrogate handling and legacy additional block signature prefix decoding and canonical re-encoding.
+- **Operator Fleet Mesh & Tiered Storage RFC (#122):** Publishes `docs/research/operator-fleet-mesh-rfc.md` defining phased L1 hot-row caching, dynamic `fleet-router` capability discovery, distributed block/SHiP tiering, and security/MVCC/prune-gate invariants.
+- **MPC Test Harness Hardening (#125):** Eliminates ephemeral-port bind races in `antelope-mpc` `networked_3node_e2e` with deterministic port reservation, child stderr diagnostics, and bounded `AddrInUse` retry.
+
 ## [0.2.0-beta.1] - 2026-12-14
 
 Major milestone bump marking Spring-family MIT core consolidation, WAX Mainnet Leap v6 snapshot import & live DPoS validation, a recommended consensus parity fix for zlib-compressed empty `packed_context_free_data`, Topology Gossip Phase 2 completion, per-transaction replay access logging, and independent Vaulta + Jungle4 live field verification.

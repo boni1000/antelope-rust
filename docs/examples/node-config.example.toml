@@ -150,6 +150,20 @@ enable_producer_api = false
 # Recent canonical blocks retained in the in-memory Savanna light-client bootstrap & action-proof cache (1..=100000):
 # light_proof_cache_blocks = 18000
 
+# [storage]
+# Opt-in scan-resistant 64-shard S3-FIFO L1 hot-row cache over finalized state (Phase 1, read-tier only;
+# 0 = disabled with zero overhead; refused at startup on block producers/finalizers; automatically bypassed
+# during catch-up sync; beneficial when OS page cache is cold or contended across co-located nodes):
+# hot_row_cache_mb = 0
+# hot_row_cache_max_entry_bytes = 65536   # Max key+value bytes eligible for L1 caching (64 KiB)
+# hot_row_cache_negative_pct = 15         # Max % (0..=50) of L1 budget for Ghost-gated negative entries (0 disables)
+# Proactive disk free-space shutdown guard across all 7 storage roles (deduplicated per filesystem mount;
+# probes run on bounded detached OS threads; clean flush + non-zero exit when either threshold trips;
+# 0 disables a threshold; ZFS datasets / thin LVM report logical volume capacity via statvfs):
+# max_disk_usage_pct = 98.0               # Max filesystem Use% matching GNU df incl. ext4 root reserve (0.0..<100.0; 0 disables)
+# min_free_disk_gb = 4.0                  # Minimum free GiB floor (2x MDBX bulk growth step; >= 0.0; 0 disables)
+# disk_check_interval_secs = 10           # Background probe interval in seconds (1..=3600)
+
 # [blocks]
 # Multi-TB block log storage (`docs/storage.md`).
 # dir = "data/node-run/blocks"   # Optional explicit blocks directory (Spring `blocks-dir`; defaults to `<data_dir>/blocks`)
