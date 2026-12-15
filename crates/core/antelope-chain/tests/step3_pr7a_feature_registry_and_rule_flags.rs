@@ -82,7 +82,7 @@ fn test_key() -> PrivateKey {
 
 fn spring_test_spec() -> ChainSpec {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs/vaulta.toml");
-    ChainSpec::from_toml_file(&path).expect("load spring vaulta spec")
+    ChainSpec::from_toml_file(&path).expect("load spring spec")
 }
 
 fn fixture_dir() -> PathBuf {
@@ -1279,9 +1279,9 @@ fn competing_forks_same_block_height_distinct_rule_flags_savanna_and_legacy() {
 #[test]
 fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
     // 1. Savanna v8 real fixture range (`#458,494,128 -> #458,494,130`).
-    let telos_spec_path =
+    let savanna_spec_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs/telos-testnet.toml");
-    let telos_spec = ChainSpec::from_toml_file(&telos_spec_path).unwrap();
+    let savanna_spec = ChainSpec::from_toml_file(&savanna_spec_path).unwrap();
     let dir = fixture_dir();
     let snap_gz = dir.join("telos_testnet_458494128_minimal.bin.gz");
     let blocks_json = dir.join("telos_testnet_blocks_458494129_458494130.json");
@@ -1294,7 +1294,7 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
     state
         .load_from_v8_snapshot(SnapshotInput::Path(&snap_gz))
         .unwrap();
-    let mut ctrl = SavannaChainController::from_chain_state(telos_spec, state).unwrap();
+    let mut ctrl = SavannaChainController::from_chain_state(savanna_spec, state).unwrap();
     for raw in [&raw_129, &raw_130] {
         let out = ctrl.apply_block_detailed(raw).unwrap();
         assert_eq!(

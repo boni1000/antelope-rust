@@ -954,15 +954,15 @@ impl ProtocolFeatureRegistryBuilder {
         }
 
         // Core-owned gated ML-DSA verify extension digest.
-        let alcor_digest = alcor_mldsa_verify_feature_digest();
-        let alcor_desc: Checksum256 = ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX
+        let mldsa_verify_digest = alcor_mldsa_verify_feature_digest();
+        let mldsa_verify_desc: Checksum256 = ALCOR_MLDSA_VERIFY_DESCRIPTION_DIGEST_HEX
             .parse()
             .expect("valid ALCOR_MLDSA_VERIFY description digest hex");
         let slot = FeatureSlot(entries.len());
         entries.push(RegisteredFeature {
-            digest: alcor_digest,
+            digest: mldsa_verify_digest,
             codename: "ALCOR_MLDSA_VERIFY".to_owned(),
-            description_digest: alcor_desc,
+            description_digest: mldsa_verify_desc,
             owner: FeatureOwner::Core,
             core_builtin: None,
             dependencies: Vec::new(),
@@ -974,7 +974,7 @@ impl ProtocolFeatureRegistryBuilder {
             activation_effect: Some(activate_alcor_mldsa_verify),
             rule_slot: RuleFlagSlot::Core(RuleFlags::BIT_ALCOR_MLDSA_VERIFY_ACTIVATED),
         });
-        let prev = by_digest.insert(alcor_digest, slot);
+        let prev = by_digest.insert(mldsa_verify_digest, slot);
         debug_assert!(
             prev.is_none(),
             "core-owned ALCOR_MLDSA_VERIFY digest must not collide with builtins"
