@@ -293,6 +293,11 @@ pub struct SubjectiveAccountStatus {
     pub failures_in_window: u32,
     /// `true` iff this account would currently be failure-throttled on active lanes.
     pub throttled: bool,
+    /// Decayed leeway debt in microseconds: how much of `subjective_cpu_leeway_us` this account
+    /// has used up in failed transactions and does not currently get (`0` if exempt or if the
+    /// master switch `disable_subjective_billing` is set).
+    #[serde(default)]
+    pub leeway_debt_us: u64,
 }
 
 /// Complete live subjective billing state snapshot returned by `/v1/producer/get_subjective_billing`.
@@ -320,28 +325,60 @@ struct AccountSubjectiveState {
     failures: VecDeque<(u32, u32)>,
     /// Most recent activity timestamp (µs) used for deterministic LRU eviction under cap pressure.
     last_activity_time_us: i64,
+    /// Decaying leeway debt (µs) anchored at `leeway_debt_update_time_us`: CPU that failed
+    /// transactions ran beyond the account's objective limit on a lane where subjective billing
+    /// is off. See [`SubjectiveBillingEngine::record_leeway_overrun`].
+    leeway_debt_us: u64,
+    /// Block timestamp (µs since Unix epoch) at which `leeway_debt_us` was last updated.
+    leeway_debt_update_time_us: i64,
+}
+
+/// Linearly decays `amount_us`, anchored at `anchor_us`, to its value at `now_us` over
+/// `decay_time_us`.
+fn linear_decay_us(amount_us: u64, anchor_us: i64, now_us: i64, decay_time_us: u64) -> u64 {
+    if amount_us == 0 || decay_time_us == 0 {
+        return 0;
+    }
+    if now_us <= anchor_us {
+        return amount_us;
+    }
+    let elapsed_us = now_us.saturating_sub(anchor_us) as u64;
+    if elapsed_us >= decay_time_us {
+        return 0;
+    }
+    let remaining_window = u128::from(decay_time_us - elapsed_us);
+    let decayed = (u128::from(amount_us) * remaining_window) / u128::from(decay_time_us);
+    u64::try_from(decayed).unwrap_or(u64::MAX)
 }
 
 impl AccountSubjectiveState {
     /// Computes the linearly decayed `expired_cpu_us` at `now_us` over `decay_time_us`.
     fn decayed_expired_cpu_us(&self, now_us: i64, decay_time_us: u64) -> u64 {
-        if self.expired_cpu_us == 0 {
-            return 0;
-        }
-        if decay_time_us == 0 {
-            return 0;
-        }
-        if now_us <= self.last_update_time_us {
-            return self.expired_cpu_us;
-        }
-        let elapsed_us = now_us.saturating_sub(self.last_update_time_us) as u64;
-        if elapsed_us >= decay_time_us {
-            return 0;
-        }
-        let remaining_window = u128::from(decay_time_us - elapsed_us);
-        let decayed =
-            (u128::from(self.expired_cpu_us) * remaining_window) / u128::from(decay_time_us);
-        u64::try_from(decayed).unwrap_or(u64::MAX)
+        linear_decay_us(
+            self.expired_cpu_us,
+            self.last_update_time_us,
+            now_us,
+            decay_time_us,
+        )
+    }
+
+    /// Computes the linearly decayed `leeway_debt_us` at `now_us` over `decay_time_us`.
+    fn decayed_leeway_debt_us(&self, now_us: i64, decay_time_us: u64) -> u64 {
+        linear_decay_us(
+            self.leeway_debt_us,
+            self.leeway_debt_update_time_us,
+            now_us,
+            decay_time_us,
+        )
+    }
+
+    /// Materializes decay up to `now_us` and adds `delta_us` to `leeway_debt_us`, never letting
+    /// the debt exceed `cap_us` (one full leeway).
+    fn add_leeway_debt_us(&mut self, delta_us: u64, now_us: i64, decay_time_us: u64, cap_us: u64) {
+        let base = self.decayed_leeway_debt_us(now_us, decay_time_us);
+        self.leeway_debt_us = base.saturating_add(delta_us).min(cap_us);
+        self.leeway_debt_update_time_us = now_us.max(self.leeway_debt_update_time_us);
+        self.last_activity_time_us = self.last_activity_time_us.max(now_us);
     }
 
     /// Materializes decay up to `now_us` and adds `delta_us` to `expired_cpu_us`.
@@ -394,8 +431,8 @@ impl AccountSubjectiveState {
         }
     }
 
-    /// Returns `true` iff this entry holds zero pending CPU, zero decayed failure CPU, and zero
-    /// active failures at `(current_block_num, now_us)`.
+    /// Returns `true` iff this entry holds zero pending CPU, zero decayed failure CPU, zero decayed
+    /// leeway debt, and zero active failures at `(current_block_num, now_us)`.
     fn is_empty_at(
         &self,
         current_block_num: u32,
@@ -404,6 +441,7 @@ impl AccountSubjectiveState {
     ) -> bool {
         self.pending_cpu_us == 0
             && self.decayed_expired_cpu_us(now_us, config.decay_time_us()) == 0
+            && self.decayed_leeway_debt_us(now_us, config.decay_time_us()) == 0
             && self.failures_in_window(
                 current_block_num,
                 config.subjective_account_max_failures_window_size,
@@ -723,6 +761,100 @@ impl SubjectiveBillingEngine {
         None
     }
 
+    /// Returns `true` iff leeway debt applies to `account`: the master switch
+    /// `disable_subjective_billing` is off and the account is not listed in
+    /// `disable_subjective_account_billing`. The per-lane switches do not turn it off.
+    #[must_use]
+    pub fn leeway_debt_applies_to(&self, account: Name) -> bool {
+        !self.config.disable_subjective_billing
+            && !self
+                .config
+                .disable_subjective_account_billing
+                .contains(&account)
+    }
+
+    /// Returns the decayed leeway debt (µs) of `account` at `now_us` (`0` where
+    /// [`Self::leeway_debt_applies_to`] is `false`).
+    #[must_use]
+    pub fn leeway_debt_us(&self, account: Name, now_us: i64) -> u64 {
+        if !self.leeway_debt_applies_to(account) {
+            return 0;
+        }
+        self.accounts.get(&account).map_or(0, |entry| {
+            entry.decayed_leeway_debt_us(now_us, self.config.decay_time_us())
+        })
+    }
+
+    /// Returns the leeway (µs) a transaction billed to `accounts` gets at `now_us`:
+    /// `subjective_cpu_leeway_us` less the largest leeway debt among `accounts`.
+    #[must_use]
+    pub fn effective_leeway_us(&self, accounts: &[Name], now_us: i64) -> u64 {
+        let debt_us = accounts
+            .iter()
+            .map(|&acct| self.leeway_debt_us(acct, now_us))
+            .max()
+            .unwrap_or(0);
+        self.subjective_cpu_leeway_us().saturating_sub(debt_us)
+    }
+
+    /// Records the CPU a failed transaction ran beyond `objective_limit_us`, the objective CPU
+    /// limit of its billed accounts when it was admitted, as leeway debt.
+    ///
+    /// The leeway lets an account with too little CPU start a transaction so that it can rent CPU
+    /// in that transaction (Spring `transaction_context.cpp:227`). On a lane where subjective
+    /// billing is on, a failed attempt is billed by [`Self::record_failure`] and the account's
+    /// next attempt is refused up front. On a lane where it is off (the default for both lanes,
+    /// as in Spring), nothing is billed, so every attempt would run for a full leeway again.
+    /// Leeway debt closes that gap and nothing else: only the part of a failed transaction that
+    /// ran on the leeway is counted, on lanes `record_failure` skips. It decays over
+    /// `subjective_account_decay_time_minutes`, never exceeds one leeway, and is subtracted from
+    /// the leeway of the account's later transactions by [`Self::effective_leeway_us`].
+    ///
+    /// A transaction that succeeds is never counted, and neither is one that fails within the
+    /// CPU its account already has. This is local node policy, a deliberate addition to Spring,
+    /// and never part of block validation.
+    ///
+    /// ## SB-08 Guard
+    /// If `authorization_verified == false`, this method is an unconditional no-op.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_leeway_overrun(
+        &mut self,
+        lane: SubjectiveBillingLane,
+        accounts: &[Name],
+        elapsed_us: u64,
+        objective_limit_us: u64,
+        now_us: i64,
+        block_num: u32,
+        authorization_verified: bool,
+    ) {
+        if !authorization_verified || accounts.is_empty() {
+            return;
+        }
+        let leeway_us = self.subjective_cpu_leeway_us();
+        let overrun_us = elapsed_us.saturating_sub(objective_limit_us).min(leeway_us);
+        if overrun_us == 0 {
+            return;
+        }
+        let decay_time_us = self.config.decay_time_us();
+        let mut touched = false;
+        for &acct in accounts {
+            // Where the lane bills failures, `record_failure` has already charged this attempt.
+            if !self.leeway_debt_applies_to(acct) || !self.is_lane_disabled_for_account(lane, acct)
+            {
+                continue;
+            }
+            if !self.accounts.contains_key(&acct) {
+                self.ensure_account_capacity(block_num, now_us);
+            }
+            let entry = self.accounts.entry(acct).or_default();
+            entry.add_leeway_debt_us(overrun_us, now_us, decay_time_us, leeway_us);
+            touched = true;
+        }
+        if touched {
+            self.enforce_account_cap(block_num, now_us);
+        }
+    }
+
     /// Records a failed transaction's subjective CPU bill and increments failure-rate counters.
     ///
     /// ## SB-08 Guard
@@ -959,6 +1091,7 @@ impl SubjectiveBillingEngine {
                 .config
                 .disable_subjective_account_billing
                 .contains(&acct);
+            let leeway_debt_us = self.leeway_debt_us(acct, now_us);
             let (pending_cpu_us, decayed_failure_cpu_us, failures_in_window) =
                 self.accounts.get(&acct).map_or((0, 0, 0), |entry| {
                     (
@@ -988,6 +1121,7 @@ impl SubjectiveBillingEngine {
                 decayed_failure_cpu_us,
                 failures_in_window,
                 throttled,
+                leeway_debt_us,
             }
         });
         SubjectiveBillingSnapshot {
@@ -1347,5 +1481,209 @@ mod tests {
             ),
             1_500
         );
+    }
+
+    #[test]
+    fn leeway_debt_counts_only_verified_overruns_on_lanes_that_do_not_bill() {
+        let alice = n("alice");
+        let t0 = 1_000_000_000_i64;
+        let leeway = SubjectiveBillingEngine::default().subjective_cpu_leeway_us();
+
+        // Spring defaults: both lanes off, so `record_failure` charges nothing.
+        let mut eng = SubjectiveBillingEngine::default();
+        assert_eq!(eng.effective_leeway_us(&[alice], t0), leeway);
+
+        // SB-08: an attempt whose authorization was not verified is never counted.
+        eng.record_leeway_overrun(
+            SubjectiveBillingLane::Api,
+            &[alice],
+            5_000,
+            0,
+            t0,
+            10,
+            false,
+        );
+        assert_eq!(eng.leeway_debt_us(alice, t0), 0);
+        assert_eq!(eng.tracked_account_count(), 0);
+
+        // A failure within the CPU the account already has is never counted.
+        eng.record_leeway_overrun(
+            SubjectiveBillingLane::Api,
+            &[alice],
+            5_000,
+            5_000,
+            t0,
+            10,
+            true,
+        );
+        eng.record_leeway_overrun(
+            SubjectiveBillingLane::Api,
+            &[alice],
+            5_000,
+            u64::MAX,
+            t0,
+            10,
+            true,
+        );
+        assert_eq!(eng.leeway_debt_us(alice, t0), 0);
+        assert_eq!(eng.tracked_account_count(), 0);
+
+        // Only the part beyond the objective limit is counted.
+        eng.record_leeway_overrun(
+            SubjectiveBillingLane::Api,
+            &[alice],
+            5_000,
+            1_200,
+            t0,
+            10,
+            true,
+        );
+        assert_eq!(eng.leeway_debt_us(alice, t0), 3_800);
+        assert_eq!(eng.effective_leeway_us(&[alice], t0), leeway - 3_800);
+        // The largest debt among the billed accounts decides.
+        assert_eq!(
+            eng.effective_leeway_us(&[n("bob"), alice], t0),
+            leeway - 3_800
+        );
+        assert_eq!(eng.effective_leeway_us(&[n("bob")], t0), leeway);
+        // It is not a subjective bill and not a failure count.
+        assert_eq!(eng.get_raw_subjective_bill(alice, t0), 0);
+        assert_eq!(eng.failures_in_window(alice, 10), 0);
+        let status = eng.snapshot(Some(alice), 10, t0).account.unwrap();
+        assert_eq!(status.leeway_debt_us, 3_800);
+        assert_eq!(status.subjective_cpu_bill_us, 0);
+        assert!(!status.throttled);
+
+        // Where the lane bills failures, `record_failure` already charges the attempt.
+        let mut billed = SubjectiveBillingEngine::new(SubjectiveBillingConfig {
+            disable_subjective_api_billing: false,
+            ..SubjectiveBillingConfig::default()
+        });
+        billed.record_leeway_overrun(SubjectiveBillingLane::Api, &[alice], 5_000, 0, t0, 10, true);
+        assert_eq!(billed.leeway_debt_us(alice, t0), 0);
+        // The P2P lane of the same engine still does not bill, so it is counted there.
+        billed.record_leeway_overrun(SubjectiveBillingLane::P2p, &[alice], 5_000, 0, t0, 10, true);
+        assert_eq!(billed.leeway_debt_us(alice, t0), 5_000);
+
+        // The master switch turns it off, for recording and for reading.
+        let mut off = SubjectiveBillingEngine::new(SubjectiveBillingConfig {
+            disable_subjective_billing: true,
+            ..SubjectiveBillingConfig::default()
+        });
+        off.record_leeway_overrun(SubjectiveBillingLane::Api, &[alice], 5_000, 0, t0, 10, true);
+        assert_eq!(off.tracked_account_count(), 0);
+        assert_eq!(off.effective_leeway_us(&[alice], t0), leeway);
+
+        // So does listing the account as exempt.
+        let mut exempt = SubjectiveBillingEngine::new(SubjectiveBillingConfig {
+            disable_subjective_account_billing: BTreeSet::from([alice]),
+            ..SubjectiveBillingConfig::default()
+        });
+        exempt.record_leeway_overrun(SubjectiveBillingLane::Api, &[alice], 5_000, 0, t0, 10, true);
+        assert_eq!(exempt.tracked_account_count(), 0);
+        assert_eq!(exempt.effective_leeway_us(&[alice], t0), leeway);
+        assert_eq!(
+            exempt
+                .snapshot(Some(alice), 10, t0)
+                .account
+                .unwrap()
+                .leeway_debt_us,
+            0
+        );
+    }
+
+    #[test]
+    fn leeway_debt_never_exceeds_one_leeway_decays_and_is_pruned() {
+        let alice = n("alice");
+        let t0 = 1_000_000_000_i64;
+        let mut eng = SubjectiveBillingEngine::default();
+        let leeway = eng.subjective_cpu_leeway_us();
+        let decay_us = i64::try_from(eng.config().decay_time_us()).unwrap();
+
+        // One attempt is counted for at most one leeway, however long it took.
+        eng.record_leeway_overrun(
+            SubjectiveBillingLane::Api,
+            &[alice],
+            10 * leeway,
+            0,
+            t0,
+            10,
+            true,
+        );
+        assert_eq!(eng.leeway_debt_us(alice, t0), leeway);
+        // More failures do not push the debt past one leeway.
+        for _ in 0..5 {
+            eng.record_leeway_overrun(
+                SubjectiveBillingLane::Api,
+                &[alice],
+                leeway,
+                0,
+                t0,
+                10,
+                true,
+            );
+        }
+        assert_eq!(eng.leeway_debt_us(alice, t0), leeway);
+        assert_eq!(eng.effective_leeway_us(&[alice], t0), 0);
+        assert_eq!(eng.tracked_account_count(), 1);
+
+        // It decays linearly over the configured decay time.
+        assert_eq!(eng.leeway_debt_us(alice, t0 + decay_us / 2), leeway / 2);
+        assert_eq!(
+            eng.effective_leeway_us(&[alice], t0 + decay_us / 2),
+            leeway - leeway / 2
+        );
+        assert_eq!(eng.leeway_debt_us(alice, t0 + decay_us), 0);
+
+        // An account kept only for its leeway debt stays tracked until the debt is gone.
+        eng.prune_decayed_accounts(20, t0 + decay_us / 2);
+        assert_eq!(eng.tracked_account_count(), 1);
+        eng.prune_decayed_accounts(30, t0 + decay_us);
+        assert_eq!(eng.tracked_account_count(), 0);
+        assert_eq!(eng.effective_leeway_us(&[alice], t0 + decay_us), leeway);
+    }
+
+    #[test]
+    fn leeway_debt_is_cleared_with_the_account_and_stays_within_the_account_cap() {
+        let t0 = 1_000_000_000_i64;
+        let mut eng =
+            SubjectiveBillingEngine::with_max_accounts(SubjectiveBillingConfig::default(), 4);
+        let leeway = eng.subjective_cpu_leeway_us();
+        for i in 0..32u64 {
+            let acct = n(&format!(
+                "acct{}{}",
+                (b'a' + (i / 5) as u8) as char,
+                1 + i % 5
+            ));
+            eng.record_leeway_overrun(
+                SubjectiveBillingLane::Api,
+                &[acct],
+                leeway,
+                0,
+                t0 + i64::try_from(i).unwrap(),
+                10,
+                true,
+            );
+            assert!(eng.tracked_account_count() <= 4);
+        }
+
+        let alice = n("alice");
+        eng.record_leeway_overrun(
+            SubjectiveBillingLane::Api,
+            &[alice],
+            leeway,
+            0,
+            t0 + 100,
+            10,
+            true,
+        );
+        assert_eq!(eng.effective_leeway_us(&[alice], t0 + 100), 0);
+        // An operator clears one account's state, leeway debt included.
+        eng.apply_update(&SubjectiveBillingUpdate {
+            clear_accounts: vec![alice],
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+        assert_eq!(eng.effective_leeway_us(&[alice], t0 + 100), leeway);
     }
 }

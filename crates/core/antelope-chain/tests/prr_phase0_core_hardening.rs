@@ -2031,6 +2031,268 @@ fn prr012_zero_leeway_rejects_zero_cpu_powerup_upfront() {
     );
 }
 
+/// An action of the spinning contract on `alice`, signed by the zero-CPU account. `nonce` makes
+/// each transaction distinct.
+fn zero_cpu_spin_action(nonce: u8) -> Action {
+    Action {
+        account: n("alice"),
+        name: n("spin"),
+        authorization: vec![PermissionLevel {
+            actor: n("zerocpu"),
+            permission: n("active"),
+        }],
+        data: vec![nonce],
+    }
+}
+
+fn zero_cpu_leeway_debt_us(env: &E2eEnv) -> u64 {
+    env.ctrl
+        .subjective_billing_snapshot(Some(n("zerocpu")))
+        .account
+        .expect("account status")
+        .leeway_debt_us
+}
+
+const LEEWAY_USED_UP: &str = "used up by earlier failed transactions";
+
+/// Follow-up to PR #127: with the default settings subjective billing is off on both lanes (as in
+/// Spring), so a failed attempt by a zero-CPU account is billed nothing. Without leeway debt every
+/// attempt would run for a full leeway again. With it, the account gets one leeway of failed
+/// execution, and its next attempt is refused before any contract code runs.
+#[test]
+fn prr012_zero_cpu_spin_gets_one_leeway_then_is_refused_up_front() {
+    use antelope_chain::SubjectiveBillingUpdate;
+
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut env.ctrl, n("alice"), &build_spin_contract());
+    let cfg = env.ctrl.subjective_billing_snapshot(None).config;
+    assert!(
+        !cfg.disable_subjective_billing
+            && cfg.disable_subjective_api_billing
+            && cfg.disable_subjective_p2p_billing,
+        "this test is about the default settings: {cfg:?}"
+    );
+    const LEEWAY_US: u64 = 5_000;
+    env.ctrl
+        .set_subjective_cpu_leeway_us(LEEWAY_US as i32)
+        .unwrap();
+    assert_eq!(zero_cpu_leeway_debt_us(&env), 0);
+
+    // First attempt: admitted on the leeway, spins until the leeway runs out, fails.
+    let first = sign_pack_trx(&env, vec![zero_cpu_spin_action(1)], &[env.zero_cpu_sk]);
+    let first_err = env
+        .ctrl
+        .push_transaction_speculative(&first, false)
+        .expect_err("a spinning transaction from a zero-CPU account must fail");
+    assert!(
+        !first_err.to_string().contains(LEEWAY_USED_UP),
+        "the first attempt must run, not be refused up front: {first_err}"
+    );
+    assert_eq!(
+        zero_cpu_leeway_debt_us(&env),
+        LEEWAY_US,
+        "an attempt that ran to the end of the leeway uses up all of it"
+    );
+    // It is not a subjective bill: billing is still off on this lane.
+    let status = env
+        .ctrl
+        .subjective_billing_snapshot(Some(n("zerocpu")))
+        .account
+        .unwrap();
+    assert_eq!(status.raw_subjective_cpu_bill_us, 0);
+    assert_eq!(status.failures_in_window, 0);
+
+    // Second attempt: refused up front, and a refusal costs the account nothing more.
+    let second = sign_pack_trx(&env, vec![zero_cpu_spin_action(2)], &[env.zero_cpu_sk]);
+    let second_err = env
+        .ctrl
+        .push_transaction_speculative(&second, false)
+        .expect_err("the second attempt must be refused");
+    assert!(
+        second_err.to_string().contains(LEEWAY_USED_UP),
+        "expected the up-front leeway refusal, got: {second_err}"
+    );
+    assert_eq!(zero_cpu_leeway_debt_us(&env), LEEWAY_US);
+
+    // Another account is not affected.
+    assert_eq!(
+        env.ctrl
+            .subjective_billing_snapshot(Some(n("alice")))
+            .account
+            .unwrap()
+            .leeway_debt_us,
+        0
+    );
+
+    // An operator can clear the account; it then gets its leeway back.
+    env.ctrl
+        .update_subjective_billing(&SubjectiveBillingUpdate {
+            clear_accounts: vec![n("zerocpu")],
+            ..SubjectiveBillingUpdate::default()
+        })
+        .unwrap();
+    assert_eq!(zero_cpu_leeway_debt_us(&env), 0);
+    let third = sign_pack_trx(&env, vec![zero_cpu_spin_action(3)], &[env.zero_cpu_sk]);
+    let third_err = env
+        .ctrl
+        .push_transaction_speculative(&third, false)
+        .expect_err("still a spinning transaction");
+    assert!(
+        !third_err.to_string().contains(LEEWAY_USED_UP),
+        "after the clear the attempt must run again: {third_err}"
+    );
+}
+
+/// A cheap failed attempt uses up only what it ran, so the account can still rent CPU afterwards,
+/// and a transaction that succeeds is never counted.
+#[test]
+fn prr012_cheap_failure_leaves_room_to_rent_and_success_adds_no_leeway_debt() {
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(
+        &mut env.ctrl,
+        n("eosio"),
+        &build_mock_powerup_contract(n("zerocpu")),
+    );
+    const LEEWAY_US: u64 = 150_000;
+    env.ctrl.set_max_transaction_time_us(LEEWAY_US);
+    env.ctrl
+        .set_subjective_cpu_leeway_us(LEEWAY_US as i32)
+        .unwrap();
+
+    let noop = Action {
+        account: n("bob"),
+        name: n("noop"),
+        authorization: vec![PermissionLevel {
+            actor: n("zerocpu"),
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let noop_packed = sign_pack_trx(&env, vec![noop], &[env.zero_cpu_sk]);
+    env.ctrl
+        .push_transaction_speculative(&noop_packed, false)
+        .expect_err("a zero-CPU account that rents nothing cannot pay");
+    let debt_after_failure = zero_cpu_leeway_debt_us(&env);
+    assert!(
+        debt_after_failure > 0 && debt_after_failure < LEEWAY_US,
+        "a cheap failure uses up part of the leeway, got {debt_after_failure}us"
+    );
+
+    let powerup = Action {
+        account: n("eosio"),
+        name: n("powerup"),
+        authorization: vec![PermissionLevel {
+            actor: n("zerocpu"),
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let powerup_packed = sign_pack_trx(&env, vec![powerup], &[env.zero_cpu_sk]);
+    env.ctrl
+        .push_transaction_speculative(&powerup_packed, false)
+        .expect("the account must still be able to rent CPU after a cheap failure");
+    assert_eq!(
+        zero_cpu_leeway_debt_us(&env),
+        debt_after_failure,
+        "a transaction that succeeds adds no leeway debt"
+    );
+}
+
+/// The master switch and the per-account exemption both turn leeway debt off, leaving Spring's
+/// behaviour: every attempt gets the full leeway.
+#[test]
+fn prr012_leeway_debt_is_off_under_the_master_switch_and_for_exempt_accounts() {
+    use antelope_chain::{SubjectiveBillingConfig, SubjectiveBillingUpdate};
+
+    for exempt_instead_of_master in [false, true] {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        deploy_direct(&mut env.ctrl, n("alice"), &build_spin_contract());
+        env.ctrl
+            .set_subjective_billing_config(SubjectiveBillingConfig {
+                disable_subjective_billing: !exempt_instead_of_master,
+                subjective_cpu_leeway_us: 5_000,
+                ..SubjectiveBillingConfig::default()
+            })
+            .unwrap();
+        if exempt_instead_of_master {
+            env.ctrl
+                .update_subjective_billing(&SubjectiveBillingUpdate {
+                    add_exempt_accounts: vec![n("zerocpu")],
+                    ..SubjectiveBillingUpdate::default()
+                })
+                .unwrap();
+        }
+        for nonce in 1..=3u8 {
+            let packed = sign_pack_trx(&env, vec![zero_cpu_spin_action(nonce)], &[env.zero_cpu_sk]);
+            let err = env
+                .ctrl
+                .push_transaction_speculative(&packed, false)
+                .expect_err("a spinning transaction from a zero-CPU account must fail");
+            assert!(
+                !err.to_string().contains(LEEWAY_USED_UP),
+                "exempt={exempt_instead_of_master} attempt {nonce} must run: {err}"
+            );
+            assert_eq!(zero_cpu_leeway_debt_us(&env), 0);
+        }
+    }
+}
+
+/// The same rule in local block production: the first failed candidate uses up the leeway, the
+/// next candidate billed to the same account is refused before it runs, both permanently.
+#[test]
+fn prr012_produce_block_counts_leeway_overrun_and_refuses_the_next_candidate() {
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut env.ctrl, n("alice"), &build_spin_contract());
+    const LEEWAY_US: u64 = 5_000;
+    env.ctrl
+        .set_subjective_cpu_leeway_us(LEEWAY_US as i32)
+        .unwrap();
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+
+    let first = sign_pack_trx(&env, vec![zero_cpu_spin_action(1)], &[env.zero_cpu_sk]);
+    let second = sign_pack_trx(&env, vec![zero_cpu_spin_action(2)], &[env.zero_cpu_sk]);
+    let produced = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![first, second],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert!(produced.included_trx_ids.is_empty());
+    assert_eq!(
+        produced.rejected_transactions.len(),
+        2,
+        "{:?}",
+        produced.rejected_transactions
+    );
+    let (ran, refused) = (
+        &produced.rejected_transactions[0],
+        &produced.rejected_transactions[1],
+    );
+    assert!(ran.permanent && refused.permanent, "{ran:?} / {refused:?}");
+    assert!(
+        !ran.reason.contains(LEEWAY_USED_UP),
+        "the first candidate must run: {ran:?}"
+    );
+    assert!(
+        refused.reason.contains(LEEWAY_USED_UP),
+        "the second candidate must be refused up front: {refused:?}"
+    );
+    assert_eq!(zero_cpu_leeway_debt_us(&env), LEEWAY_US);
+}
+
 /// Regression for PR #127 review Finding 2: when subjective billing is enabled, `produce_block`
 /// MUST exclude the candidate transaction's own pending speculative bill when computing its
 /// production CPU cap, while STILL counting other pending transactions for the same account.

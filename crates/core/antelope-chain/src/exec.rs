@@ -3868,6 +3868,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             objective_budget_us,
             greylist_cpu_cap_us,
             subjective_cpu_cap_us,
+            objective_account_cpu_limit_us,
         ) = if read_only {
             validate_referenced_accounts(&tx_session, trx, true, block_num)?;
             let mut budget = self
@@ -3878,7 +3879,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 budget = budget.min(u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000));
             }
             let b = budget.max(1);
-            (0, b, b, None, None)
+            (0, b, b, None, None, None)
         } else {
             if !dry_run {
                 if let Some((throttled_acct, count)) = self
@@ -4043,7 +4044,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             // (transaction_context.cpp:227, "Add leeway to allow powerup"): an account with no
             // CPU left may rent some in this very transaction. The objective limits are checked
             // again once the actions have run, against the limits they left.
-            let leeway_us = self.subjective_billing.subjective_cpu_leeway_us();
+            //
+            // The leeway is an allowance, not a fresh grant per attempt: what the billed accounts
+            // already used up in failed transactions is taken off it (leeway debt, local policy).
+            let leeway_us = self
+                .subjective_billing
+                .effective_leeway_us(&billed_accounts, pending_block_time_us);
+            let leeway_debt_us = self
+                .subjective_billing
+                .subjective_cpu_leeway_us()
+                .saturating_sub(leeway_us);
             let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
             if account_cap_us < min_cpu {
                 if !dry_run && authorization_verified && !hit_node_cutoff() {
@@ -4062,8 +4072,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 }
                 return Err(ChainError::ValidationFailed {
                     block_num,
-                    reason: format!(
-                        "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us + {leeway_us}us leeway = {account_cap_us}us) is below minimum ({min_cpu}us)"
+                    reason: leeway_refusal_reason(
+                        trx_id,
+                        acct_cpu_limit,
+                        leeway_us,
+                        leeway_debt_us,
+                        min_cpu,
                     ),
                 });
             }
@@ -4134,6 +4148,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 objective_budget.max(1),
                 greylist_cpu_limit,
                 effective_subjective_cap,
+                Some(acct_cpu_limit),
             )
         };
 
@@ -4213,6 +4228,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         block_num,
                         authorization_verified,
                     );
+                    // Where the lane does not bill failures, still count what this attempt ran
+                    // beyond its accounts' own CPU, so the leeway is not granted again in full.
+                    if let Some(limit_us) = objective_account_cpu_limit_us {
+                        self.subjective_billing.record_leeway_overrun(
+                            lane,
+                            &billed_accounts,
+                            elapsed_us,
+                            limit_us,
+                            pending_block_time_us,
+                            block_num,
+                            authorization_verified,
+                        );
+                    }
                 }
                 return Err(tx_err.into_chain_error());
             }
@@ -5662,6 +5690,17 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                             block_num,
                             failure.authorization_verified,
                         );
+                        if let Some(limit_us) = failure.objective_account_cpu_limit_us {
+                            self.subjective_billing.record_leeway_overrun(
+                                tx_lane,
+                                &billed_accounts,
+                                charge_us,
+                                limit_us,
+                                pending_block_time_us,
+                                block_num,
+                                failure.authorization_verified,
+                            );
+                        }
                     }
                     rejected_transactions.push(RejectedMempoolTransaction {
                         trx_id,
@@ -7720,6 +7759,9 @@ struct ProducingTxFailure {
     authorization_verified: bool,
     elapsed_us: u64,
     min_cpu_us: u32,
+    /// Objective CPU limit (µs) of the billed accounts when the attempt was admitted, once known;
+    /// lets the caller count a failed attempt's run beyond it as leeway debt.
+    objective_account_cpu_limit_us: Option<u64>,
 }
 
 /// Executes a candidate mempool [`PackedTransaction`] while producing a block, enforcing a single
@@ -7751,11 +7793,13 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     // flip `true` ONLY after `check_actions_authorization_for_system` succeeds.
     let mut authorization_verified = false;
     let mut min_cpu_us = 0u32;
+    let objective_account_cpu_limit_us = std::cell::Cell::new(None::<u64>);
     let make_fail = |err: TxExecError, auth_ok: bool, min_cpu: u32| ProducingTxFailure {
         err,
         authorization_verified: auth_ok,
         elapsed_us: u64::try_from(tx_start.elapsed().as_micros()).unwrap_or(u64::MAX),
         min_cpu_us: min_cpu,
+        objective_account_cpu_limit_us: objective_account_cpu_limit_us.get(),
     };
 
     let verified_pre = pre_recovered.filter(|pre| match pre_digest {
@@ -7903,20 +7947,34 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             }),
         )
         .map_err(|e| make_fail(e.into(), authorization_verified, min_cpu_us))?;
+    objective_account_cpu_limit_us.set(Some(acct_cpu_limit));
     let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(tx_self_cap_us));
     let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
     // Spring gives the billed accounts the subjective leeway up front (transaction_context.cpp:205
     // and :227, "Add leeway to allow powerup"): an account with no CPU left may rent some in this
     // very transaction. The objective limits are checked again once the actions have run, against
     // the limits they left.
-    let leeway_us = subjective_billing.subjective_cpu_leeway_us();
+    //
+    // The leeway is an allowance, not a fresh grant per attempt: what the billed accounts already
+    // used up in failed transactions is taken off it (leeway debt, local policy).
+    let leeway_us = subjective_billing.effective_leeway_us(
+        &collect_billed_accounts(trx, env.rule_flags.only_bill_first_authorizer_enabled()),
+        env.pending_block_time_us,
+    );
+    let leeway_debt_us = subjective_billing
+        .subjective_cpu_leeway_us()
+        .saturating_sub(leeway_us);
     let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
     if account_cap_us < min_cpu {
         return Err(make_fail(
             TxExecError::Permanent(ChainError::ValidationFailed {
                 block_num: env.block_num,
-                reason: format!(
-                    "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us + {leeway_us}us leeway = {account_cap_us}us) is below minimum ({min_cpu}us)"
+                reason: leeway_refusal_reason(
+                    trx_id,
+                    acct_cpu_limit,
+                    leeway_us,
+                    leeway_debt_us,
+                    min_cpu,
                 ),
             }),
             authorization_verified,
@@ -8131,6 +8189,27 @@ fn scheduled_cpu_bill_exceeds_transaction_cap(
         }
     }
     limited_by_transaction && billed_cpu_us > limit
+}
+
+/// Wording of the up-front refusal for a transaction whose billed accounts cannot cover the
+/// minimum CPU even with the leeway they currently get.
+fn leeway_refusal_reason(
+    trx_id: Checksum256,
+    acct_cpu_limit: u64,
+    leeway_us: u64,
+    leeway_debt_us: u64,
+    min_cpu: u64,
+) -> String {
+    let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
+    let mut reason = format!(
+        "transaction {trx_id} billed account CPU limit ({acct_cpu_limit}us + {leeway_us}us leeway = {account_cap_us}us) is below minimum ({min_cpu}us)"
+    );
+    if leeway_debt_us > 0 {
+        reason.push_str(&format!(
+            "; {leeway_debt_us}us of the leeway is used up by earlier failed transactions billed to the account and returns as that debt decays"
+        ));
+    }
+    reason
 }
 
 fn collect_billed_accounts(trx: &Transaction, only_bill_first_authorizer: bool) -> Vec<Name> {
