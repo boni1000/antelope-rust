@@ -1,0 +1,1122 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "assert_recover_key",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": null
+ },
+ "activation": {
+  "kind": "genesis"
+ },
+ "args": [
+  {
+   "name": "digest",
+   "kind": "span",
+   "fixed_bytes": 32
+  },
+  {
+   "name": "sig",
+   "kind": "span"
+  },
+  {
+   "name": "pub",
+   "kind": "span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  "k1_sig": "001f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04",
+  "r1_sig": "01206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2f2",
+  "k1_pub": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "r1_pub": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+ },
+ "sources": {
+  "algebra": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_recover_key.mjs answers: SEC 1 v2.0 section 4.1.6, SEC 2 v2.0 sections 2.4.1-2; R=G, r=x(G), z=SHA-256(abc), s=z +/- r mod n recovers +/-G. Cross-checked with node:crypto verify (IEEE P1363). Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. Equality returns void."
+  },
+  "unpack": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. io/datastream.hpp get/read throw on a missing tag byte or incomplete fixed array."
+  },
+  "variant": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. static_variant.hpp from_index throws assert_exception on a variant index outside the storage alternatives."
+  },
+  "inactive": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: crypto.cpp:41-47,62-65 rejects decoded type 2 before recovery. chain/config.hpp:41 genesis_num_supported_key_types=2 until WEBAUTHN_KEY. Spring libraries/libfc/include/fc/crypto/elliptic_webauthn.hpp and src/crypto/elliptic_webauthn.cpp:219-274: R1 compact signature over authenticator data and hashed client JSON, challenge equals digest. Node verifies the signature against the matching user-present key."
+  },
+  "trailing": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. Each input stream is unpacked once without checking remaining(); trailing bytes are ignored. See algebra."
+  },
+  "header": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/src/crypto/{elliptic_secp256k1,elliptic_r1}.cpp public_key constructors require 27 <= header < 35. Recovery ID is (header - 27) & 3; the recovered point serializes compressed even for header 27. See algebra."
+  },
+  "k1": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/src/crypto/elliptic_secp256k1.cpp public_key with check_canonical=false asserts parse_compact and recover. secp256k1 642c885b6 src/modules/recovery/main_impl.h: require 0 < r,s < n (no low-S rule), x=r+(recid>>1)*n below p, and a lift to the curve. x=5 fails node:crypto ECDH.convertKey. Negating s and R together preserves Q; see algebra."
+  },
+  "r1": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/src/crypto/elliptic_r1.cpp public_key rejects s > floor(n/2) even with check_canonical=false. ECDSA_SIG_recover_key_GFp rejects x=r+(recid/2)*n >= p. See algebra for the high-S twin."
+  },
+  "null": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: libraries/chain/include/eosio/chain/webassembly/common.hpp from_wasm rejects offset zero for the digest legacy_ptr."
+  },
+  "memory": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: libraries/eos-vm/include/eosio/vm/execution_interface.hpp validate_pointer checks the fixed 32-byte digest and the full declared legacy spans, including unused tails. Span offset zero is permitted; see algebra."
+  },
+  "overlap": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: libraries/chain/webassembly/runtimes/eos-vm.cpp REGISTER_LEGACY_CF_HOST_FUNCTION uses preconditions.hpp legacy_static_check_wl_args, not the non-aliasing core_precondition. The key can occupy an ignored signature tail. See algebra."
+  },
+  "mismatch": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/src/crypto/public_key.cpp operator== and include/fc/crypto/common.hpp eq_comparator compare variant index and serialized shim bytes. A different index or payload raises crypto_api_exception. See algebra."
+  }
+ },
+ "cases": [
+  {
+   "id": "k1/generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "r1/generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "r1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "k1/negative-generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179840b9b0409525143deba0de488f27171cad6764c8684951c35a1e7e06db07fe15"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "000379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "r1/negative-generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964f6044ccadd58da2488459f8fa09e13138ffe422682c46fbbf6fc61c19675317"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01026b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "k1/header-27",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001b79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "header"
+  },
+  {
+   "id": "k1/high-s-flipped-parity",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "002079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798cbc982c177217469691e5c8bd3cad2d2c2be5b4e9aab9d0171a13c5c9774553d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "k1"
+  },
+  {
+   "id": "r1/high-s-flipped-parity",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "011f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296da70174b8fd1edcfc601d83c3ead9ce952c716368a2c8ecc3ec15cde2e2d725f"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "R1 high s-value"
+   },
+   "source": "r1"
+  },
+  {
+   "id": "k1/header-26",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001a79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 header below 27"
+   },
+   "source": "header"
+  },
+  {
+   "id": "r1/header-35",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01236b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2f2"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "R1 header above 34"
+   },
+   "source": "header"
+  },
+  {
+   "id": "k1/header-33",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "002179be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 recovery x = x(G) + n exceeds field"
+   },
+   "source": "k1"
+  },
+  {
+   "id": "r1/header-34",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01226b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2f2"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "R1 recovery x = x(G) + n exceeds field"
+   },
+   "source": "r1"
+  },
+  {
+   "id": "k1/r-zero",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f000000000000000000000000000000000000000000000000000000000000000034367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 r equals zero"
+   },
+   "source": "k1"
+  },
+  {
+   "id": "k1/s-zero",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817980000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 s equals zero"
+   },
+   "source": "k1"
+  },
+  {
+   "id": "k1/r-order",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001ffffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd036414134367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 r equals order"
+   },
+   "source": "k1"
+  },
+  {
+   "id": "k1/s-order",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 s equals order"
+   },
+   "source": "k1"
+  },
+  {
+   "id": "k1/no-point",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f000000000000000000000000000000000000000000000000000000000000000534367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "K1 x=5 has no curve point"
+   },
+   "source": "k1"
+  },
+  {
+   "id": "signature/empty",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "ptr": 128,
+     "len": 0
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "missing signature tag"
+   },
+   "source": "unpack"
+  },
+  {
+   "id": "signature/truncated-tag",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "80"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "missing continuation of signature tag"
+   },
+   "source": "unpack"
+  },
+  {
+   "id": "signature/unknown-tag",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "031f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unknown signature variant index 3"
+   },
+   "source": "variant"
+  },
+  {
+   "id": "signature/webauthn-inactive",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unactivated_signature_type"
+   },
+   "source": "inactive"
+  },
+  {
+   "id": "signature/k1-tag-only",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "00"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "missing K1 compact signature"
+   },
+   "source": "unpack"
+  },
+  {
+   "id": "signature/r1-one-short",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "truncated R1 compact signature"
+   },
+   "source": "unpack"
+  },
+  {
+   "id": "signature/trailing-bytes",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2f2ff0080"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "trailing"
+  },
+  {
+   "id": "key/oversized",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "trailing"
+  },
+  {
+   "id": "key/empty",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "ptr": 128,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "no space for key variant tag"
+   },
+   "source": "unpack"
+  },
+  {
+   "id": "key/33-bytes",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "r1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "only 32 bytes for the R1 point after the tag"
+   },
+   "source": "unpack"
+  },
+  {
+   "id": "key/unknown-tag",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "030279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unknown public key variant index 3"
+   },
+   "source": "variant"
+  },
+  {
+   "id": "key/webauthn-inactive",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unactivated_key_type"
+   },
+   "source": "inactive"
+  },
+  {
+   "id": "key/k1-opposite-parity",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "000379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "crypto_api_exception: expected key differs from recovered key"
+   },
+   "source": "mismatch"
+  },
+  {
+   "id": "key/r1-opposite-parity",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "r1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01026b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "crypto_api_exception: expected key differs from recovered key"
+   },
+   "source": "mismatch"
+  },
+  {
+   "id": "key/different-tag",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "010279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "crypto_api_exception: expected key differs from recovered key"
+   },
+   "source": "mismatch"
+  },
+  {
+   "id": "key/invalid-point-prefix",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "r1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "crypto_api_exception: expected key differs from recovered key"
+   },
+   "source": "mismatch"
+  },
+  {
+   "id": "memory/key-inside-signature-tail",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "ptr": 512,
+     "data": {
+      "blob": "k1_sig"
+     },
+     "len": 100
+    },
+    "pub": {
+     "ptr": 578,
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "overlap"
+  },
+  {
+   "id": "memory/signature-at-zero-key-at-end",
+   "inputs": {
+    "digest": {
+     "ptr": 129,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "ptr": 0,
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "ptr": 65502,
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/key-at-zero-digest-at-end",
+   "inputs": {
+    "digest": {
+     "ptr": 65504,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "r1_sig"
+     }
+    },
+    "pub": {
+     "ptr": 0,
+     "data": {
+      "blob": "r1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/null-digest",
+   "inputs": {
+    "digest": {
+     "ptr": 0,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "wasm_execution_error: references cannot be created for null pointers"
+   },
+   "source": "null"
+  },
+  {
+   "id": "memory/digest-past-end",
+   "inputs": {
+    "digest": {
+     "ptr": 65505
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/signature-tail-past-end",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "ptr": 65470,
+     "data": {
+      "blob": "k1_sig"
+     },
+     "len": 67
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/key-tail-past-end",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "r1_sig"
+     }
+    },
+    "pub": {
+     "ptr": 65502,
+     "data": {
+      "blob": "r1_pub"
+     },
+     "len": 35
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "digest": {
+     "ptr": 256
+    },
+    "sig": {
+     "ptr": 512,
+     "len": 66
+    },
+    "pub": {
+     "ptr": 768,
+     "len": 34
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "memory"
+  }
+ ]
+}

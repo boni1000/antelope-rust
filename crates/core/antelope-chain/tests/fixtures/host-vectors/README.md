@@ -26,6 +26,12 @@ The six draft-1 files are unchanged. Use `schema_version: 2` for the new convent
 | `sha3.json` | `env.sha3` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 20 | void, SHA3-256 or Keccak-256 |
 | `blake2_f.json` | `env.blake2_f` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 18 | `0` success, `-1` invalid size |
 | `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 19 | `0` success, `-1` invalid size |
+| `recover_key.json` | `env.recover_key` | `genesis` | 35 | `34` packed K1/R1 key or trap |
+| `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 40 | void or mismatch/decode/activation trap |
+| `k1_recover.json` | `env.k1_recover` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 25 | `0` success, `-1` failure |
+| `alt_bn128_add.json` | `env.alt_bn128_add` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 30 | `0` success, `-1` failure |
+| `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
+| `alt_bn128_pair.json` | `env.alt_bn128_pair` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 31 | `0` true, `1` false, `-1` invalid |
 
 ## Scope
 
@@ -149,6 +155,9 @@ Regenerate the draft-2 files offline from the repository root:
 dir=crates/core/antelope-chain/tests/fixtures/host-vectors
 node tools/host-vectors/gen_hashes.mjs "$dir"
 node tools/host-vectors/gen_blake2_modexp.mjs "$dir"
+node tools/host-vectors/gen_recover_key.mjs "$dir"
+node tools/host-vectors/gen_k1_recover.mjs "$dir"
+node tools/host-vectors/gen_bn254.mjs "$dir"
 ```
 
 The hash generator checks `node:crypto` against published short messages and
@@ -156,6 +165,25 @@ uses separate Keccak answers. The arithmetic generator uses [EIP-152](https://ei
 compression vectors and checks a BigInt modular exponentiation oracle against
 [EIP-198](https://eips.ethereum.org/EIPS/eip-198). Spring-specific memory, flag
 and size rules are identified separately in each file's `sources`.
+
+The legacy recovery imports take a fixed digest pointer and FC-encoded signatures
+and keys. A K1 or R1 key needs 34 bytes: a variant tag and 33 compressed bytes.
+Run these two files before `WEBAUTHN_KEY` activation, with two supported key
+types. Unlike unknown variant 3, the WebAuthn signature and key (variant 2)
+decode successfully but are not yet permitted. The generator verifies the
+assertion against its matching R1 point before encoding it.
+
+In contrast, `k1_recover` takes the signature first and returns a 65-byte
+uncompressed key even when the header has the compression bit set. Its vectors
+combine Spring's published answer with SEC 1 recovery identities. Zero digest
+and equal scalars let the generator check both high-X recovery IDs using only
+point decompression, independent of the implementation under test.
+
+The BN254 cases combine Spring's known answers and EIP-196/197 with explicit
+field, scalar and subgroup boundaries. In particular, the pairing cases
+distinguish a well-formed product different from one (`1`) from a malformed
+input (`-1`). The generator derives an on-twist G2 point outside the subgroup
+independently of the host library.
 
 `ed25519_verify.json` is written by `tools/host-vectors/gen_ed25519.mjs`, which needs
 no dependency and no network:

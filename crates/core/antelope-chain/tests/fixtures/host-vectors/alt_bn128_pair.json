@@ -1,0 +1,728 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "alt_bn128_pair",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "CRYPTO_PRIMITIVES",
+  "feature_digest": "6bcb40a24e49c26d0a60513b6aeb8551d264e4717f306b81a37a5afb3b47cedc",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "g1_g2_pairs",
+   "kind": "span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "generator": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002",
+  "infinity": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "negative": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45",
+  "g2": "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
+  "g2_infinity": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "outside_subgroup": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010d1271953ed9ea0836846e70a1934187998c7f790cb4d7511b7f8da82de048a42869111d5381f072f8e2728fdb825a51aadd70e52c9830e9ab4b871c0531f1bb"
+ },
+ "sources": {
+  "kat": {
+   "kind": "standard",
+   "ref": "AntelopeIO/spring e6a99f68b unittests/crypto_primitives_tests.cpp:298-320 alt_bn128_pair_test test1: two nontrivial pairs, true (0)."
+  },
+  "product": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:147-154 interface::alt_bn128_pair and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:320-347 pairing_check: product identity returns 0, nonidentity 1. EIP-197: sum of products of generator coefficients modulo r, empty sum zero. See also bn256 test/bn256_test.cpp:274-282 for the false generator pair. tools/host-vectors/gen_bn254.mjs: EIP-196/197 affine BigInt addition and double-and-add, checked against Spring alt_bn128_add_test and alt_bn128_mul_test first vectors."
+  },
+  "length": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:147-154 interface::alt_bn128_pair and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:320-347 pairing_check: lengths not divisible by 64 + 128 return -1."
+  },
+  "g1": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:147-154 interface::alt_bn128_pair and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:320-347 pairing_check: unmarshal both points before skipping infinities; any error returns -1. bn256.cpp:88-112 g1::unmarshal, gfp.h:66-84 and curve.h:47-57: both coordinates must be < p; except for (0,0) require y^2 = x^3 + 3."
+  },
+  "g2": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:147-154 interface::alt_bn128_pair and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:320-347 pairing_check: unmarshal both points before skipping infinities; any error returns -1. bn256.cpp:168-202 g2::unmarshal, gfp.h:66-84 and twist.h:49-63: all four components must be < p; except for infinity require y^2 = x^3 + 3/(9+i) and [r]Q = O."
+  },
+  "subgroup": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:147-154 interface::alt_bn128_pair and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:320-347 pairing_check: unmarshal both points before skipping infinities; any error returns -1. bn256.cpp:168-202 g2::unmarshal calls twist.h:49-63 is_on_curve, which requires [r]T = O. gen_bn254.mjs outsideSubgroup selects the first positive real x with a twist solution satisfying [r]T != O by unreduced affine multiplication."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/runtimes/eos-vm.cpp:634-636 REGISTER_CF_HOST_FUNCTION; libraries/eos-vm @ e5b1fc79c include/eosio/vm/execution_interface.hpp:24-35 validate_pointer requires in-bounds memory; libraries/chain/include/eosio/chain/webassembly/preconditions.hpp:70-92,131-143 core_precondition forbids nonempty intersections even between inputs."
+  }
+ },
+ "cases": [
+  {
+   "id": "spring/two-pairs",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "hex": "0f25929bcb43d5a57391564615c9e70a992b10eafa4db109709649cf48c50dd216da2f5cb6be7a0aa72c440c53c9bbdfec6c36c7d515536431b3a865468acbba2e89718ad33c8bed92e210e81d1853435399a271913a6520736a4729cf0d51eb01a9e2ffa2e92599b68e44de5bcf354fa2642bd4f26b259daa6f7ce3ed57aeb314a9a87b789a58af499b314e13c3d65bede56c07ea2d418d6874857b70763713178fb49a2d6cd347dc58973ff49613a20757d0fcc22079f9abd10c3baee245901b9e027bd5cfc2cb5db82d4dc9677ac795ec500ecd47deee3b5da006d6d049b811d7511c78158de484232fc68daf8a45cf217d1c2fae693ff5871e8752d73b21"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "kat"
+  },
+  {
+   "id": "product/empty",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/both-infinity",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "infinity"
+       },
+       {
+        "blob": "g2_infinity"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/g1-infinity",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "infinity"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/g2-infinity",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2_infinity"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/generators-false",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 1
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/repeated-false",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 1
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/cancel-g1",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "negative"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/cancel-g2",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "hex": "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed275dc4a288d1afb3cbb1ac09187524c7db36395df7be3b99e673b13a075a65ec1d9befcd05a5323e6da4d435f3b617cdb3af83285c2df711ef39c01571827f9d"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/bilinear",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "hex": "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "negative"
+       },
+       {
+        "hex": "203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad7927dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de15204bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "product/nonidentity-after-cancellation",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "negative"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 1
+   },
+   "source": "product"
+  },
+  {
+   "id": "point/g1-x-modulus",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd470000000000000000000000000000000000000000000000000000000000000000"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/g1-unreduced-y",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "hex": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd49"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/g1-off-curve-with-g2-infinity",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000003"
+       },
+       {
+        "blob": "g2_infinity"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/g2-off-curve",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g2"
+  },
+  {
+   "id": "point/invalid-second-pair",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "infinity"
+       },
+       {
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g2"
+  },
+  {
+   "id": "point/g2-x-imag-modulus",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g2"
+  },
+  {
+   "id": "point/g2-y-real-modulus",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g2"
+  },
+  {
+   "id": "point/g2-unreduced-x-real",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "hex": "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c248652d61f350be9ffaba461cdfdd9cd6fec48d665fd0a56a82ff4973b20ff434090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g2"
+  },
+  {
+   "id": "point/g2-unreduced-y-imag",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "hex": "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed396ad8433991909fa4eedf63ea8d8bf353cc9bc4d925598091cd66f3a99f94a212c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "g2"
+  },
+  {
+   "id": "point/g2-outside-subgroup",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "outside_subgroup"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "subgroup"
+  },
+  {
+   "id": "point/g2-outside-subgroup-with-g1-infinity",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "infinity"
+       },
+       {
+        "blob": "outside_subgroup"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "subgroup"
+  },
+  {
+   "id": "size/one-byte",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "hex": "00"
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "length"
+  },
+  {
+   "id": "size/one-short",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "hex": "000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "length"
+  },
+  {
+   "id": "size/one-long",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "hex": "00"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "length"
+  },
+  {
+   "id": "size/second-short",
+   "inputs": {
+    "g1_g2_pairs": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       },
+       {
+        "blob": "negative"
+       },
+       {
+        "hex": "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7d"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": -1
+   },
+   "source": "length"
+  },
+  {
+   "id": "memory/empty-at-end",
+   "inputs": {
+    "g1_g2_pairs": {
+     "ptr": 65536,
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "product"
+  },
+  {
+   "id": "memory/pair-at-end",
+   "inputs": {
+    "g1_g2_pairs": {
+     "ptr": 65344,
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "g2"
+       }
+      ]
+     }
+    }
+   },
+   "expect": {
+    "return": 1
+   },
+   "source": "product"
+  },
+  {
+   "id": "memory/empty-past-end",
+   "inputs": {
+    "g1_g2_pairs": {
+     "ptr": 65537,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/one-byte-oob",
+   "inputs": {
+    "g1_g2_pairs": {
+     "ptr": 65345,
+     "len": 192
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "g1_g2_pairs": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}

@@ -53,7 +53,8 @@ use antelope_state::types::{
 };
 use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
 use antelope_wasm_frontend::{
-    FEAT_ALL, FEAT_GENESIS, MODERN_CRYPTO_V2_HOST_SIGNATURES, whitelisted_intrinsics_for_mask,
+    FEAT_ALL, FEAT_CRYPTO_PRIMITIVES, FEAT_GENESIS, MODERN_CRYPTO_V2_HOST_SIGNATURES,
+    lookup_host_signature, whitelisted_intrinsics_for_mask,
 };
 use serde::Deserialize;
 
@@ -143,6 +144,7 @@ macro_rules! core_vectors {
                 }
             }
         )+
+        const CORE_IMPORTS: &[&str] = &[$(stringify!($name)),+];
         const CORE_CRYPTO: &[&Vendored] = &[$(&$name::FILE),+];
     };
 }
@@ -159,6 +161,12 @@ core_vectors! {
     sha3, 20, "626b037b9a62d40b67b050b19ed8a7ea8e5ed5882ed2af8cccbbd1d08ce75898";
     blake2_f, 18, "bdd4f4a88a0c8c4962699ec977f3a679b05a41aa486d7a2d235cc29704cf6b52";
     mod_exp, 19, "2a301b7015b9ca85b8f03a0b591fede5a920718526b008429e695269fecab028";
+    recover_key, 35, "80f0dfd857cacca596fbf4e95428c67c4afbe90f8bb41f70a77cdbbc286b1cc6";
+    assert_recover_key, 40, "4237d0c8152f40fac90f6de74466daac46383ccba60509591b7ee9988ac4f9ce";
+    k1_recover, 25, "b6ba14596f050de75771202fac2f5e07efe0763e9fa778abc2722690924f9925";
+    alt_bn128_add, 30, "86da91506c203b7442dfd328283e74c12aded9111cb52a1432ef085abdf58882";
+    alt_bn128_mul, 33, "5b4f6368062995c8728d97086ce87e9df8cefe23a450dcc8fd931c38a13a5a19";
+    alt_bn128_pair, 31, "866e683ee1f3e57abd0904fc2d859739a9416db046316e0350d723f9ce2a4206";
 }
 
 /// The account every generated case contract is deployed to.
@@ -590,6 +598,9 @@ fn build_controller_with_tier(
         ActiveFeatures::None | ActiveFeatures::Standard => {}
     }
     let activated_set: BTreeSet<Checksum256> = activated_digests.iter().copied().collect();
+    // Genesis supports K1/R1. The WebAuthn variant is decoded but not usable until activation.
+    let num_supported_key_types =
+        2 + u32::from(activated_set.contains(&ProtocolFeature::WebauthnKey.default_digest()));
 
     let bootstrap = SavannaBootstrapState {
         block_id: genesis_id,
@@ -648,7 +659,7 @@ fn build_controller_with_tier(
                 .collect(),
             preactivated_protocol_features: vec![],
             whitelisted_intrinsics: whitelisted,
-            num_supported_key_types: 3,
+            num_supported_key_types,
         })
         .unwrap();
     state
@@ -1767,33 +1778,32 @@ struct KnownFunction {
 
 fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
     match (module, function) {
-        (
-            "env",
-            "sha1" | "sha256" | "sha512" | "ripemd160" | "assert_sha1" | "assert_sha256"
-            | "assert_sha512" | "assert_ripemd160",
-        ) => Some(KnownFunction {
-            params: vec![TY_I32; 3],
-            result: None,
-            activation: Activation::Genesis,
-            spec: VectorChainSpec::Alcor,
-            features: ActiveFeatures::None,
-        }),
-        ("env", "sha3" | "blake2_f" | "mod_exp") => Some(KnownFunction {
-            params: vec![
-                TY_I32;
-                match function {
-                    "sha3" => 5,
-                    "blake2_f" => 12,
-                    _ => 8,
-                }
-            ],
-            result: (function != "sha3").then_some(TY_I32),
-            activation: Activation::ProtocolFeature {
-                digest: ProtocolFeature::CryptoPrimitives.default_digest(),
-            },
-            spec: VectorChainSpec::Alcor,
-            features: ActiveFeatures::Standard,
-        }),
+        ("env", name) if CORE_IMPORTS.contains(&name) => {
+            // Compare each pinned ABI to the frontend table, not a second list of arities.
+            let sig = lookup_host_signature(module, name)?;
+            let (activation, features) = match sig.feature_bit {
+                FEAT_GENESIS => (Activation::Genesis, ActiveFeatures::None),
+                FEAT_CRYPTO_PRIMITIVES => (
+                    Activation::ProtocolFeature {
+                        digest: ProtocolFeature::CryptoPrimitives.default_digest(),
+                    },
+                    ActiveFeatures::Standard,
+                ),
+                _ => return None,
+            };
+            let result = match sig.results {
+                [] => None,
+                [ty] => Some(*ty as u8),
+                _ => return None,
+            };
+            Some(KnownFunction {
+                params: sig.params.iter().map(|ty| *ty as u8).collect(),
+                result,
+                activation,
+                spec: VectorChainSpec::Alcor,
+                features,
+            })
+        }
         ("env", "mldsa_verify") => Some(KnownFunction {
             params: vec![TY_I32; 8],
             result: Some(TY_I32),

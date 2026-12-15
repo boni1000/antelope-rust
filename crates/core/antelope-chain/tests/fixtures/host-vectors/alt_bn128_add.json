@@ -1,0 +1,864 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "alt_bn128_add",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "CRYPTO_PRIMITIVES",
+  "feature_digest": "6bcb40a24e49c26d0a60513b6aeb8551d264e4717f306b81a37a5afb3b47cedc",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "op1",
+   "kind": "span"
+  },
+  {
+   "name": "op2",
+   "kind": "span"
+  },
+  {
+   "name": "result",
+   "kind": "out_span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "generator": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002",
+  "infinity": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "sources": {
+  "kat": {
+   "kind": "standard",
+   "ref": "AntelopeIO/spring e6a99f68b unittests/crypto_primitives_tests.cpp:50-56 alt_bn128_add_test first vector."
+  },
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_bn254.mjs: EIP-196/197 affine BigInt addition and double-and-add, checked against Spring alt_bn128_add_test and alt_bn128_mul_test first vectors."
+  },
+  "host": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:129-136 interface::alt_bn128_add: op1 must be 64 bytes, op2 exactly 64, result at least 64; bad sizes return -1 without writing. Success writes only the first 64 bytes. See spans for empty and adjacent intervals; both boundary operands yield 2P (see oracle)."
+  },
+  "g1": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/crypto.cpp:129-136 interface::alt_bn128_add and AntelopeIO/spring e6a99f68b libraries/libfc/libraries/bn256 @ 161ca72af src/bn256.cpp:349-360 g1_add: unmarshal errors return -1 before writing. bn256.cpp:88-112 g1::unmarshal, gfp.h:66-84 and curve.h:47-57: both coordinates must be < p; except for (0,0) require y^2 = x^3 + 3."
+  },
+  "spans": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring e6a99f68b libraries/chain/webassembly/runtimes/eos-vm.cpp:634-636 REGISTER_CF_HOST_FUNCTION; libraries/eos-vm @ e5b1fc79c include/eosio/vm/execution_interface.hpp:24-35 validate_pointer requires in-bounds memory; libraries/chain/include/eosio/chain/webassembly/preconditions.hpp:70-92,131-143 core_precondition forbids nonempty intersections even between inputs."
+  }
+ },
+ "cases": [
+  {
+   "id": "spring/distinct-points",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce4649844"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "e9383bfbd1c58da224530e683ae63c2352d437820265381e1e9ceeab11f48263e6329bf22d7367ee14555f6a5e94e9e6f2f7296f93b06d9031a7e67a01ca41f1"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "16c7c4042e3a725ddbacf197c519c3dcad2bc87dfd9ac7e1e1631154ee0b7d9c19cd640dd28c9811ebaaa095a16b16190d08d6906c4f926fce581985fe35be0e"
+    }
+   },
+   "source": "kat"
+  },
+  {
+   "id": "group/both-infinity",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/left-infinity",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/right-infinity",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffecf9bb18d1ece5fd647afba497e7ea7a2687e956e978e3572c3df73e9278302ba"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/inverses",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/double",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fcf9bb18d1ece5fd647afba497e7ea7a2687e956e978e3572c3df73e9278302cea128c73f1f5836d187ba0694d5163f597595bb61cac703800c14085a5e75d3b"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/triple",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "f89640653a9415c00bfdcd434e4942ea6cea27b8ea4719860d2caa69e6ea540fd54866411fb76bd6aab0248372f79b8ace619c4bf463a4a8320e00c22601dd9e"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0769bf9ac56bea3ff40232bcb1b6bd159315d84715b8e679f2d355961915abf02ab799bee0489429554fdb7c8d086475319e63b40b9c5b57cdf1ff3dd9fe2261"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/x-modulus-minus-one",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd46279d7bc4e184e3a57f5fa684690c6df6b484a7f1daa1de608d266a2a4be6593f"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "df0706188fba7366eae73df2a6ca696a51428817bdf72e8cb2f59808072add52f2c660200eff1b906b04a4235dd178d1cffb3dfebd0b01f13ca8645c437dce69"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "20f8f9e770458c991518c20d59359695aebd77e84208d1734d0a67f7f8d522ad0d399fdff100e46f94fb5bdca22e872e3004c20142f4fe0ec3579ba3bc823196"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "point/off-curve-left",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000003"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/off-curve-right",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/x-modulus",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd470000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/y-modulus",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/unreduced-generator-x",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd480000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "point/unreduced-generator-y",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "infinity"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd49"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "g1"
+  },
+  {
+   "id": "size/op1-empty-inside-input",
+   "inputs": {
+    "op1": {
+     "ptr": 129,
+     "len": 0
+    },
+    "op2": {
+     "ptr": 128,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/op1-short",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/op1-long",
+   "inputs": {
+    "op1": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000200"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/op2-empty",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": ""
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/op2-short",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/op2-long",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000200"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/result-short",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "size/result-empty",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": ""
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "inputs": {
+    "op1": {
+     "ptr": 65343,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "ptr": 65407,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "ptr": 65471,
+     "data": {
+      "hex": "fcf9bb18d1ece5fd647afba497e7ea7a2687e956e978e3572c3df73e9278302cea128c73f1f5836d187ba0694d5163f597595bb61cac703800c14085a5e75d3ba5"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4a5"
+    }
+   },
+   "source": "host"
+  },
+  {
+   "id": "memory/inputs-alias",
+   "inputs": {
+    "op1": {
+     "ptr": 128,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "ptr": 128,
+     "len": 64
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/in-place",
+   "inputs": {
+    "op1": {
+     "ptr": 128,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 64
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/result-tail-overlaps-input",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "ptr": 192,
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 65
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/op1-oob",
+   "inputs": {
+    "op1": {
+     "ptr": 65473,
+     "len": 64
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/op2-oob",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "ptr": 65473,
+     "len": 64
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 64
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/result-tail-oob",
+   "inputs": {
+    "op1": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "op2": {
+     "data": {
+      "blob": "generator"
+     }
+    },
+    "result": {
+     "ptr": 65472,
+     "len": 65
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  },
+  {
+   "id": "memory/no-memory",
+   "memory": "none",
+   "inputs": {
+    "op1": {
+     "ptr": 0,
+     "len": 0
+    },
+    "op2": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "spans"
+  }
+ ]
+}
