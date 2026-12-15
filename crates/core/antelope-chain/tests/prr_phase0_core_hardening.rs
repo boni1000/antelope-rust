@@ -1659,7 +1659,8 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
     let spin_wasm = build_spin_contract();
     deploy_direct(&mut env.ctrl, n("alice"), &spin_wasm);
 
-    // 1. PRR-012: Zero-CPU account (`zerocpu`) signed speculative push MUST fail immediately!
+    // 1. PRR-012: Zero-CPU account (`zerocpu`) signed speculative push MUST fail: the leeway lets
+    //    it start, but once its actions have run it still has no CPU to pay with (as in Spring).
     let zero_act = Action {
         account: n("bob"),
         name: n("noop"),
@@ -1675,7 +1676,7 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
         .push_transaction_speculative(&zero_packed, false)
         .expect_err("zero-CPU account must be rejected by speculative push");
     assert!(
-        err.to_string().contains("CPU limit"),
+        err.to_string().contains("billed CPU time"),
         "unexpected error: {err}"
     );
 
@@ -1748,6 +1749,76 @@ fn prr012_and_prr039_zero_cpu_rejected_shared_deadline_and_permanent_overrun() {
         "PRR-039: self-budget deadline overrun must be PERMANENT, not infinitely retried! got {:?}",
         prod.rejected_transactions[0]
     );
+}
+
+/// Spring checks the billed accounts up front with the subjective leeway added ("Add leeway to
+/// allow powerup", `transaction_context.cpp:227`) and the objective limits once the actions have
+/// run: an account with no CPU left may rent some in the very transaction it signs. Privileged
+/// `eosio` stands in for `eosio::powerup` and gives `zerocpu` CPU weight. Without that raise the
+/// same account is refused (`prr012_and_prr039_zero_cpu_rejected_...`).
+#[test]
+fn prr012_zero_cpu_account_rents_cpu_in_its_own_transaction() {
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let powerup_wasm = wat::parse_str(format!(
+        r#"(module
+             (import "env" "set_resource_limits" (func $set_resource_limits (param i64 i64 i64 i64)))
+             (memory (export "memory") 1)
+             (func (export "apply") (param i64 i64 i64)
+               (call $set_resource_limits
+                 (i64.const {zerocpu}) (i64.const -1) (i64.const 100000) (i64.const 100000))))"#,
+        zerocpu = n("zerocpu").as_u64() as i64,
+    ))
+    .expect("valid WAT");
+    deploy_direct(&mut env.ctrl, n("eosio"), &powerup_wasm);
+
+    let powerup = Action {
+        account: n("eosio"),
+        name: n("powerup"),
+        authorization: vec![PermissionLevel {
+            actor: n("zerocpu"),
+            permission: n("active"),
+        }],
+        data: vec![],
+    };
+    let packed = sign_pack_trx(&env, vec![powerup], &[env.zero_cpu_sk]);
+    let trace = env
+        .ctrl
+        .push_transaction_speculative(&packed, false)
+        .expect("a zero-CPU account must be able to rent CPU in its own transaction");
+    let receipt = trace.receipt.expect("receipt");
+    assert!(
+        receipt.cpu_usage_us >= 100,
+        "billed at least min_transaction_cpu_usage, got {}",
+        receipt.cpu_usage_us
+    );
+
+    // A producer takes it into a block the same way.
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+    let prod = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![packed],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .unwrap();
+    assert!(
+        prod.rejected_transactions.is_empty(),
+        "rejected: {:?}",
+        prod.rejected_transactions
+    );
+    assert_eq!(prod.included_trx_ids.len(), 1);
 }
 
 /// Builds a WASM contract that:

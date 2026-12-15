@@ -3494,7 +3494,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 }
             };
 
-            // Enforce per-transaction CPU deadline and reject zero-CPU accounts up front (PRR-012):
+            // Enforce per-transaction CPU deadline and reject, up front, accounts that cannot pay
+            // even with the leeway (PRR-012):
             let mut objective_cap = u64::from(cfg.max_transaction_cpu_usage);
             if trx.header.max_cpu_usage_ms > 0 {
                 objective_cap =
@@ -3513,7 +3514,13 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 )?;
             let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(objective_cap));
             let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
-            if acct_cpu_limit < min_cpu {
+            // Spring checks the billed accounts up front with the subjective leeway added
+            // (transaction_context.cpp:227, "Add leeway to allow powerup"): an account with no
+            // CPU left may rent some in this very transaction. The objective limits are checked
+            // again once the actions have run, against the limits they left.
+            let leeway_us = self.subjective_billing.subjective_cpu_leeway_us();
+            let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
+            if account_cap_us < min_cpu {
                 if !dry_run && authorization_verified && !hit_node_cutoff() {
                     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
@@ -3583,11 +3590,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     ),
                 });
             }
-            let leeway_us = self.subjective_billing.subjective_cpu_leeway_us();
             let objective_budget = self
                 .max_speculative_transaction_time_us
                 .min(objective_cap)
-                .min(acct_cpu_limit.saturating_add(leeway_us))
+                .min(account_cap_us)
                 .min(self.validation_deadline_us);
             let mut budget = objective_budget;
             // `effective_subjective_cap` already includes `+ leeway_us` (Spring transaction_context.cpp:229).
@@ -7197,7 +7203,8 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     authorization_verified = true;
 
     // Compute per-transaction self cap (`min(max_transaction_time, max_transaction_cpu_usage,
-    // trx.max_cpu_usage_ms, billed account CPU limit)`) vs transient block/slot limits (PRR-039).
+    // trx.max_cpu_usage_ms, billed account CPU limit + leeway)`) vs transient block/slot limits
+    // (PRR-039).
     let mut tx_self_cap_us = env
         .deadline_us
         .min(u64::from(cfg.max_transaction_cpu_usage));
@@ -7219,7 +7226,13 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .map_err(|e| make_fail(e.into(), authorization_verified, min_cpu_us))?;
     let effective_subjective_cap = subjective_cpu_limit.map(|s| s.min(tx_self_cap_us));
     let min_cpu = u64::from(cfg.min_transaction_cpu_usage);
-    if acct_cpu_limit < min_cpu {
+    // Spring gives the billed accounts the subjective leeway up front (transaction_context.cpp:205
+    // and :227, "Add leeway to allow powerup"): an account with no CPU left may rent some in this
+    // very transaction. The objective limits are checked again once the actions have run, against
+    // the limits they left.
+    let leeway_us = subjective_billing.subjective_cpu_leeway_us();
+    let account_cap_us = acct_cpu_limit.saturating_add(leeway_us);
+    if account_cap_us < min_cpu {
         return Err(make_fail(
             TxExecError::Permanent(ChainError::ValidationFailed {
                 block_num: env.block_num,
@@ -7259,7 +7272,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             min_cpu_us,
         ));
     }
-    tx_self_cap_us = tx_self_cap_us.min(acct_cpu_limit);
+    tx_self_cap_us = tx_self_cap_us.min(account_cap_us);
 
     let elapsed_us = u64::try_from(tx_start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let initial_cpu = elapsed_us.max(min_cpu);
@@ -7333,11 +7346,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         None => u64::MAX,
     };
 
-    let leeway_us = subjective_billing.subjective_cpu_leeway_us();
     let mut effective_budget_us = tx_self_cap_us
-        .saturating_add(leeway_us)
-        .min(env.deadline_us)
-        .min(u64::from(cfg.max_transaction_cpu_usage))
         .min(remaining_block_cpu_us)
         .min(remaining_prod_us);
     // `effective_subjective_cap` already includes `+ leeway_us` (Spring transaction_context.cpp:229).
