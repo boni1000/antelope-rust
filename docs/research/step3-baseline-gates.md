@@ -5,7 +5,7 @@ This report records the pinned pre-refactor Spring regression gates and release-
 Every subsequent Step 3 PR MUST:
 1. Keep every pinned SHA-256 digest in both gate suites **100% byte-identical** (zero drift across state, receipts, `action_mroot`, SHiP streams, and deterministic Spring v8 snapshot export).
 2. **Never edit any pinned `*_SHA256` constant** in `crates/core/antelope-chain/tests/spring_refactor_gate.rs` or `crates/node/antelope-node/tests/spring_refactor_ship_gate.rs`. If a pinned digest ever has to move, that change MUST land in its own dedicated PR stating the exact reason.
-3. Pass the interleaved trial-by-trial A/B hot-path gate on the same host (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY>`) within the fixed median regression limits (**`3.0%`** for `host_call_*`, `extension_intrinsic_dispatch`, and `per_tx_apply`; **`5.0%`** for `extension_intrinsic_call`, `state_point_lookup`, `ship_delta_build`, and `snapshot_export`), with a calibrated compile-time **`0.20 ns`** absolute floor applied **strictly below `10.0 ns`** (`base_median_ns < 10.0`, covering sub-10 ns host calls such as `host_call_current_time`), and remain within the cumulative drift budget against the pinned PR 0 baseline (`5ceedf05f3352ced617e1056741343989ef17089`) via `--cumulative-base` / `--cumulative-compare`. Every benchmark at or above `10.0 ns` keeps its exact pure percentage gate with **zero loosening**.
+3. Pass the **single-core-pinned** interleaved trial-by-trial A/B hot-path gate on the same host (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY> --cumulative-base <PR0_BINARY>`) within the fixed median regression limits (**`3.0%`** for `host_call_*`, `extension_intrinsic_dispatch`, and `per_tx_apply`; **`5.0%`** for `extension_intrinsic_call`, `state_point_lookup`, `ship_delta_build`, and `snapshot_export`), with a calibrated compile-time **`0.20 ns`** absolute floor applied **strictly below `10.0 ns`** (`base_median_ns < 10.0`, covering sub-10 ns host calls such as `host_call_current_time`). Both `--interleave-base <BASE_BINARY>` and `--cumulative-base <PR0_BINARY>` against the pinned PR 0 baseline (`5ceedf05f3352ced617e1056741343989ef17089`) are **required** for every Step 3 PR where the per-PR benchmark gate is required. Every benchmark at or above `10.0 ns` keeps its exact pure percentage gate with **zero loosening**.
 
 ### PR 1a Persisted Identity Placement Rule
 
@@ -48,14 +48,18 @@ Runs offline in **`~1.7 s`** (debug build) and pins exact binary wire SHA-256 di
 
 Benchmarks live in `crates/node/antelope-node/examples/bench_step3_hotpaths.rs` and use fixed deterministic seeds (zero randomness).
 
-- **Primary gate (Interleaved Trial-by-Trial A/B):** Run `--interleave-base <BASE_BINARY>` on the same host with **`--warmup 5 --trials 30`** (minimum `>= 30` measured trials recommended for merge sign-off). The harness spawns persistent `--ab-worker` child processes for both `<BASE_BINARY>` and the PR binary, initializes each benchmark fixture once via `PREP`, and alternates round execution order (`base -> pr` on even rounds, `pr -> base` on odd rounds) with a short untimed pre-touch wake loop right before `Instant::now()` so pipe wakeups do not skew cold-cache/P-state latency.
-- **Quick check (`--compare <BASELINE_JSON>`):** Retained for fast single-binary checks against a JSON baseline recorded on the same host.
+- **Primary gate (Single-Core-Pinned Interleaved Trial-by-Trial A/B — Per-PR + Cumulative PR 0):**
+  - **Unambiguous pinning & posting rule:** **The gate is the single-core-pinned interleaved run, decided before running** (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY> --cumulative-base <PR0_BINARY>`). Any unpinned run is extra diagnostic data only and never replaces or overrides the pinned gate run. **Every run executed for a PR MUST be posted on the PR (failing runs included).**
+  - **Median-of-3 rule for high-spread benchmarks:** Where a benchmark's single-core-pinned A/A spread exceeds half its gate (e.g., `per_tx_apply`, where pinned A/A swung `-1.56%` to `+2.66%` against a `3.0%` gate), the gating verdict is the **median of three consecutive single-core-pinned interleaved runs** (all 3 posted on the PR), not a single pinned run.
+  - **Worker execution & binary attestation:** The harness spawns persistent `--ab-worker` child processes for both `<BASE_BINARY>` and the PR binary, hashes every participating binary (`pr_bin_sha256`, `base_bin_sha256`, `cumulative_base_bin_sha256`) and prints the SHA-256 digests in the table header and JSON report, initializes each benchmark fixture once via `PREP`, and alternates round execution order (`base -> pr` on even rounds, `pr -> base` on odd rounds) with a short untimed pre-touch wake loop right before `Instant::now()` so pipe wakeups do not skew cold-cache/P-state latency.
+  - **Post-PR 0 benchmarks (`NO_BASELINE`):** If a benchmark present in the PR binary does not exist in `<PR0_BINARY>` (or `<BASE_BINARY>`), the harness still measures the PR binary and emits status **`NO_BASELINE`** (`rule = none`) — never falsely reporting `PASS` and never aborting the run.
+- **Quick check (`--compare <BASELINE_JSON>`) & Report-Only Cumulative JSON (`--cumulative-compare <PR0_JSON>`):** `--compare` is retained for fast single-binary checks against a JSON baseline recorded on the same host. `--cumulative-compare <PR0_JSON>` is strictly **REPORT ONLY (non-gating — never fails the exit code)** because cross-session drift (`2.56 -> 3.30 ns`, `0.74 ns` spread) exceeds the `0.50 ns` cumulative budget; only interleaved `--cumulative-base <PR0_BINARY>` enforces the cumulative gate.
 - **Fixed strict median regression limits (`max_regression_pct`) & sub-10 ns compile-time floor:**
   - **`3.0%` on median:** `host_call_current_time`, `host_call_db_find_i64`, `host_call_db_get_i64`, `host_call_sha256_64b`, `extension_intrinsic_dispatch`, and `per_tx_apply`.
   - **`5.0%` on median:** `extension_intrinsic_call`, `state_point_lookup`, `ship_delta_build`, and `snapshot_export`.
   - **Sub-10 ns absolute floor (`SUB_NS_FLOOR_CUTOFF_NS = 10.0`, `FIXED_NS_FLOOR = 0.20`):** Strictly when `base_median_ns < 10.0 ns` (covering sub-10 ns host calls like `host_call_current_time`), a benchmark passes when `delta_ns <= max(pct_gate_ns, 0.20 ns)` where `pct_gate_ns = base_median_ns * (max_regression_pct / 100.0)`. **No benchmark with `base_median_ns >= 10.0 ns` is loosened** — every benchmark at or above `10.0 ns` enforces its pure `3.0%` / `5.0%` percentage gate (`rule = pct`).
-  - **Cumulative drift gate (`--cumulative-base <PR0_BINARY>` / `--cumulative-compare <PR0_JSON>`):** Compares against the pinned PR 0 baseline (`5ceedf05f3352ced617e1056741343989ef17089`) with compile-time caps `CUMULATIVE_SUB_NS_MAX_DELTA_NS = 0.50 ns` strictly below `10.0 ns` (`cum_floor`) and `2.0x` percentage cap (`6.0%` strict / `10.0%` standard, `cum_pct`) at or above `10.0 ns`.
-  - **Per-benchmark reporting:** Every comparison row prints relative `delta(%)`, absolute `delta(ns)`, interleaved `paired(%)` and `paired(ns)`, both IQRs (`b_iqr%`, `p_iqr%`), active gate ceiling, and the deciding `rule` (`pct`, `floor`, `cum_pct`, `cum_floor`). `iqr_pct = ((p75 - p25) / median) * 100` and `cv_pct = (stddev / mean) * 100` are dispersion diagnostics only and never widen any gate dynamically.
+  - **Required cumulative drift gate (`--cumulative-base <PR0_BINARY>`):** Required alongside `--interleave-base <BASE_BINARY>` against the pinned PR 0 baseline (`5ceedf05f3352ced617e1056741343989ef17089`) with compile-time caps `CUMULATIVE_SUB_NS_MAX_DELTA_NS = 0.50 ns` strictly below `10.0 ns` (`cum_floor`) and `2.0x` percentage cap (`6.0%` strict / `10.0%` standard, `cum_pct`) at or above `10.0 ns`.
+  - **Decision statistic (difference of medians vs. paired median) & per-benchmark reporting:** The gate decides strictly on the **difference of medians** (`pr_median - base_median`, reported as `delta(%)` and `delta(ns)`), while `paired(%)` and `paired(ns)` (median of per-round `pr_i - base_i` differences) are printed beside it as a round-by-round diagnostic. The two can diverge on sub-ns benchmarks (for example, unpinned A/A Run 2 measured `+0.01 ns` / `+0.07%` difference of medians vs. `+0.136 ns` / `+4.13%` paired median). Difference of medians is the primary decision statistic because it measures the steady-state throughput shift across all trials without being skewed by single-round cross-tick pairing jitter and stays consistent across interleaved and standalone summaries, while `paired(%)`/`paired(ns)` exposes round-level thermal or scheduling drift. Every row also prints both IQRs (`b_iqr%`, `p_iqr%`), active gate ceiling, and the deciding `rule` (`pct`, `floor`, `cum_pct`, `cum_floor`, `none`). `iqr_pct = ((p75 - p25) / median) * 100` and `cv_pct = (stddev / mean) * 100` are dispersion diagnostics only and never widen any gate dynamically.
 - **Why `extension_intrinsic_dispatch` passes `sig_len = 63`:** Inspecting `antelope-crypto::verify_ed25519` shows `EdVerifyingKey::from_bytes(&pk)` performs Edwards point decompression *before* `verify_strict` checks canonical `S`. Passing a 63-byte signature exercises the full `HostRuntime::dispatch("ed25519_verify", ...)` -> `lookup_crypto_extension` -> `dispatch_crypto_extension` (deadline, activation gate, context-free/privileged checks) -> `try_dispatch_modern_crypto` (3x `GuardPageSemantics::validate_span` + `check_no_aliasing`) path and returns `-1` strictly before any elliptic-curve math (`~21 ns/op`), keeping dispatch overhead sharply separated from the full `~27.5 us` RFC 8032 verification in `extension_intrinsic_call`.
 
 ### 2.2 Measured Standalone 30-Trial Release Baseline (`windows` `x86_64`, `--release`, `warmup = 5`, `trials = 30`)
@@ -123,7 +127,12 @@ Pinning the interleaved runner to a single core reduces `host_call_current_time`
 | Pinned Run 4 | 2.90 | 2.88 | -0.54 | -0.02 | -0.16 | -0.005 | 3.10 | 3.75 | `pct` | `PASS` |
 | Pinned Run 5 | 2.99 | 3.00 | +0.18 | +0.01 | +0.50 | +0.015 | 4.45 | 4.70 | `pct` | `PASS` |
 
-Keeping `FIXED_NS_FLOOR = 0.20 ns` covers both unpinned quiet-host A/A variance (`0.176 ns`) and zero-instruction-diff 64-byte alignment shifts (`+0.12 ns`), while pinning remains recommended for tightest IQR on `>= 10.0 ns` paths.
+Because single-core-pinned same-binary A/A is only `0.041 ns` (`max |delta(ns)| = 0.03 ns`), the **`0.20 ns` floor's real operational basis is absorbing cross-binary zero-instruction-diff 64-byte alignment shifts (`+0.12 ns` on PR #151, `+0.09 ns` on PR #147)** alongside the unpinned quiet-host A/A ceiling (`0.176 ns`, rounding cleanly up to `0.20 ns`). `FIXED_NS_FLOOR` should be revisited if single-core-pinned runs repeatedly land near `0.20 ns`.
+
+**Pinning & Median-of-3 Merge Rule (Decided Before Running):**
+- The gating run is ALWAYS the **single-core-pinned** interleaved run (never decided after seeing results); any unpinned run is extra diagnostic data only.
+- **Every run executed for a PR MUST be posted on the PR (failing runs included).**
+- Where a benchmark's single-core-pinned A/A spread exceeds half its gate (e.g., `per_tx_apply`, where pinned A/A swung `-1.56%` to `+2.66%` across the 5 pinned runs above against a `3.0%` gate), the gating verdict is the **median of three consecutive single-core-pinned interleaved runs** (all 3 posted on the PR), not a single pinned run.
 
 #### Re-Evaluation of Recorded Step 3 PR Numbers Under the New Rule
 
@@ -144,10 +153,10 @@ Every benchmark with `base_median_ns >= 10.0 ns` keeps its exact pure `3.0%` / `
 
 #### Cumulative Drift Budget vs. Pinned PR 0 Baseline (`5ceedf05f3352ced617e1056741343989ef17089`)
 
-A per-PR `0.20 ns` floor cannot be allowed to hide slow creep across many PRs (e.g., 10 PRs at `+0.20 ns` each = `+2.00 ns`). The harness therefore adds cumulative comparison flags against the pinned PR 0 baseline (`5ceedf05f3352ced617e1056741343989ef17089`):
+A per-PR `0.20 ns` floor cannot be allowed to hide slow creep across many PRs (e.g., 10 PRs at `+0.20 ns` each = `+2.00 ns`). The harness therefore enforces a cumulative gate against the pinned PR 0 baseline (`5ceedf05f3352ced617e1056741343989ef17089`):
 
-- **Interleaved A/B:** `--cumulative-base <PR0_BINARY>` (may be run alone or alongside `--interleave-base <BASE_BINARY>`).
-- **JSON comparison:** `--cumulative-compare <PR0_JSON>` (may be run alone or alongside `--compare <BASE_JSON>` / `--interleave-base <BASE_BINARY>`).
+- **Required Interleaved A/B Gate (`--cumulative-base <PR0_BINARY>`):** **Required** alongside `--interleave-base <BASE_BINARY>` for every Step 3 PR where the per-PR benchmark gate is required. Both binaries are executed interleaved on the same host (single-core-pinned), eliminating cross-session drift; SHA-256 digests (`pr_bin_sha256`, `base_bin_sha256`, `cumulative_base_bin_sha256`) are printed in the header and recorded in `--json-out`. Benchmarks added after PR 0 that `<PR0_BINARY>` does not know are reported as **`NO_BASELINE`** (`rule = none`) rather than `PASS` or an error.
+- **Report-Only JSON Diagnostic (`--cumulative-compare <PR0_JSON>`):** **REPORT ONLY (non-gating — never fails the exit code)**. Cross-session drift (`2.56 -> 3.30 ns`, `0.74 ns` spread) exceeds the `0.50 ns` cumulative budget, so JSON comparison cannot gate; use `--cumulative-base <PR0_BINARY>` for gating.
 - **Compile-time cumulative caps:**
   - Strictly below `10.0 ns`: `CUMULATIVE_SUB_NS_MAX_DELTA_NS = 0.50 ns` (`rule = cum_floor` when `delta_ns > cum_pct_gate_ns`). Drift of `+0.60 ns` (3x per-PR floor) or `+2.00 ns` (10x per-PR floor) fails loudly even if every individual PR passed per-PR.
   - At or above `10.0 ns`: `2.0x` percentage cap (`6.0%` strict / `10.0%` standard, `rule = cum_pct`) with **zero sub-ns floor**.
@@ -166,30 +175,31 @@ cargo test --locked -p antelope-chain --test spring_refactor_gate
 cargo test --locked -p antelope-node --test spring_refactor_ship_gate
 ```
 
-### 3.2 Primary Gate: Interleaved Trial-by-Trial A/B Comparison
+### 3.2 Required Gate: Single-Core-Pinned Interleaved A/B (Per-PR + Cumulative PR 0)
 
 ```bash
-# 1. Build the unmodified base commit (`main`) benchmark binary and copy it aside
+# 1. Build the unmodified base commit (`main`) and pinned PR 0 (`5ceedf05f335`) binaries aside
 cargo build --release --locked -p antelope-node --example bench_step3_hotpaths
 cp target/release/examples/bench_step3_hotpaths ./bench_step3_base
+# (Build ./bench_step3_pr0 once from commit 5ceedf05f3352ced617e1056741343989ef17089)
 
-# 2. Check out the Step 3 PR branch and run interleaved A/B (`--warmup 5 --trials 30`)
-cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
-  --warmup 5 --trials 30 --interleave-base ./bench_step3_base
-
-# 3. Optional combined per-PR + cumulative check against the pinned PR 0 binary (5ceedf05f335)
-cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
-  --warmup 5 --trials 30 --interleave-base ./bench_step3_base --cumulative-base ./bench_step3_pr0
+# 2. Check out the Step 3 PR branch and run the REQUIRED single-core-pinned per-PR + cumulative check
+#    (e.g., `taskset -c 0 ...` on Linux; post every run executed on the PR, failing runs included.
+#    For high-spread benchmarks such as `per_tx_apply`, run 3 consecutive pinned runs and gate on the median of 3.)
+taskset -c 0 cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
+  --warmup 5 --trials 30 \
+  --interleave-base ./bench_step3_base \
+  --cumulative-base ./bench_step3_pr0
 ```
 
-### 3.3 Quick Check: Standalone JSON Baseline & `--compare` / `--cumulative-compare`
+### 3.3 Quick Check: Standalone JSON Baseline (`--compare` + Report-Only `--cumulative-compare`)
 
 ```bash
 # 1. Capture baseline JSON on base commit (`main`)
 cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
   --warmup 5 --trials 30 --json-out step3-baseline.json
 
-# 2. Quick compare on the same host against per-PR gates (and optionally PR 0 cumulative budget)
+# 2. Quick compare on the same host (note: --cumulative-compare is REPORT ONLY / non-gating)
 cargo run --release --locked -p antelope-node --example bench_step3_hotpaths -- \
   --warmup 5 --trials 30 --compare step3-baseline.json --cumulative-compare step3-pr0-baseline.json
 ```

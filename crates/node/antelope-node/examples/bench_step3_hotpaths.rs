@@ -22,28 +22,29 @@
 //!
 //! Usage:
 //! ```text
-//! # Primary per-PR gate: interleaved trial-by-trial A/B on the same host (default --warmup 5 --trials 30)
+//! # Required Step 3 gate: single-core-pinned interleaved per-PR A/B + cumulative PR 0 A/B
+//! # (`--cumulative-base` against pinned PR 0 `5ceedf05f3352ced617e1056741343989ef17089` is REQUIRED
+//! # whenever the per-PR gate is required)
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-//!     --warmup 5 --trials 30 --interleave-base /path/to/base_bench_step3_hotpaths
-//!
-//! # Cumulative drift gate against the pinned PR 0 baseline binary (5ceedf05f3352ced617e1056741343989ef17089)
-//! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-//!     --warmup 5 --trials 30 --cumulative-base /path/to/pr0_bench_step3_hotpaths
+//!     --warmup 5 --trials 30 \
+//!     --interleave-base /path/to/base_bench_step3_hotpaths \
+//!     --cumulative-base /path/to/pr0_bench_step3_hotpaths
 //!
 //! # Quick check: capture JSON baseline and compare on the same host
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --json-out baseline.json
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --compare baseline.json
+//! # Report-only diagnostic against a saved PR 0 JSON (non-gating; use --cumulative-base for gating)
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --cumulative-compare pr0-baseline.json
 //! ```
 
 use std::fs;
 use std::hint::black_box;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use antelope_chain::{
@@ -78,6 +79,7 @@ use antelope_wasm_frontend::{FEAT_ALL, whitelisted_intrinsics_for_mask};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 // =============================================================================
 // Benchmark Registry & Strict Regression Thresholds
@@ -95,15 +97,15 @@ const SUB_NS_FLOOR_CUTOFF_NS: f64 = 10.0;
 /// `SUB_NS_FLOOR_CUTOFF_NS` (`10.0 ns`, covering sub-10 ns host calls such as
 /// `host_call_current_time`).
 ///
-/// Calibrated once from 5 unpinned quiet-host A/A runs on commit `48924745`
-/// (`warmup = 5`, `trials = 30`, release):
-/// - Max `|paired(ns)|` on `host_call_current_time`: `0.176 ns` (Run 1: `3.13 ns * +5.61%`)
-/// - Max `|delta(ns)|` on `host_call_current_time`:  `0.17 ns`  (Run 3: `2.96 -> 3.13 ns`)
-/// - Single-core-pinned 5x A/A max `|paired(ns)|`:   `0.041 ns` (IQR `2.29%-7.93%`)
-/// - Cross-binary zero-instruction-diff 64B cache-line shift (PR #151): `+0.12 ns`
-///
-/// Rounding the 5-run unpinned quiet-host A/A ceiling (`0.176 ns`) up cleanly yields `0.20 ns`.
-/// MUST remain a compile-time constant — never derived dynamically from the run being judged.
+/// Calibration & operational basis (`warmup = 5`, `trials = 30`, release):
+/// - Single-core-pinned 5x A/A on `48924745`: max `|paired(ns)| = 0.041 ns`, max `|delta(ns)| = 0.03 ns`
+///   (IQR `2.29%-7.93%`). Because single-core-pinned same-binary A/A is only `0.041 ns`, the
+///   `0.20 ns` floor's real operational basis is absorbing cross-binary zero-instruction-diff
+///   64-byte cache-line alignment shifts (`+0.12 ns` on PR #151, `+0.09 ns` on PR #147) alongside
+///   unpinned quiet-host A/A variance (`max |paired(ns)| = 0.176 ns`, `max |delta(ns)| = 0.17 ns`
+///   across 5 runs on `48924745`, rounding cleanly up to `0.20 ns`).
+/// - Revisit `FIXED_NS_FLOOR` if single-core-pinned runs repeatedly land near `0.20 ns`.
+/// - MUST remain a compile-time constant — never derived dynamically from the run being judged.
 const FIXED_NS_FLOOR: f64 = 0.20;
 
 /// Pinned Step 3 PR 0 baseline commit (`docs/research/step3-baseline-gates.md`).
@@ -133,6 +135,7 @@ enum GateRule {
     Floor,
     CumPct,
     CumFloor,
+    None,
 }
 
 impl GateRule {
@@ -142,6 +145,7 @@ impl GateRule {
             Self::Floor => "floor",
             Self::CumPct => "cum_pct",
             Self::CumFloor => "cum_floor",
+            Self::None => "none",
         }
     }
 }
@@ -152,6 +156,7 @@ enum GateStatus {
     Pass,
     Faster,
     Regression,
+    NoBaseline,
 }
 
 impl GateStatus {
@@ -160,6 +165,7 @@ impl GateStatus {
             Self::Pass => "PASS",
             Self::Faster => "FASTER",
             Self::Regression => "REGRESSION",
+            Self::NoBaseline => "NO_BASELINE",
         }
     }
 }
@@ -366,13 +372,13 @@ struct Cli {
     /// Quick check: compare standalone run against a previously saved JSON baseline using per-PR gates.
     #[arg(long)]
     compare: Option<PathBuf>,
-    /// Primary gate: interleaved trial-by-trial A/B comparison against a base binary on the same host.
+    /// Primary per-PR gate: interleaved trial-by-trial A/B comparison against a base binary on the same host.
     #[arg(long)]
     interleave_base: Option<PathBuf>,
-    /// Cumulative drift gate: interleaved A/B against the pinned PR 0 baseline binary (5ceedf05f335).
+    /// Required cumulative drift gate: interleaved A/B against the pinned PR 0 baseline binary (5ceedf05f335).
     #[arg(long)]
     cumulative_base: Option<PathBuf>,
-    /// Cumulative drift gate: compare against a saved PR 0 baseline JSON (5ceedf05f335).
+    /// Report-only diagnostic (non-gating): compare against a saved PR 0 baseline JSON (use --cumulative-base for gating).
     #[arg(long)]
     cumulative_compare: Option<PathBuf>,
     /// Internal persistent worker mode used by `--interleave-base` / `--cumulative-base`.
@@ -380,25 +386,87 @@ struct Cli {
     ab_worker: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BenchComparison {
     name: String,
     mode: GateMode,
-    base_median_ns: f64,
+    #[serde(default = "default_true")]
+    gating: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_median_ns: Option<f64>,
     pr_median_ns: f64,
-    delta_ns: f64,
-    delta_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_ns: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paired_delta_ns: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paired_delta_pct: Option<f64>,
-    base_iqr_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_iqr_pct: Option<f64>,
     pr_iqr_pct: f64,
     gate_pct: f64,
-    effective_limit_ns: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_limit_ns: Option<f64>,
     rule: GateRule,
     status: GateStatus,
     regressed: bool,
+}
+
+impl BenchComparison {
+    fn no_baseline(pr: &BenchStats, mode: GateMode, gating: bool) -> Self {
+        let gate_pct = match mode {
+            GateMode::PerPr => pr.max_regression_pct,
+            GateMode::Cumulative => pr.max_regression_pct * CUMULATIVE_GATE_PCT_MULTIPLIER,
+        };
+        Self {
+            name: pr.name.clone(),
+            mode,
+            gating,
+            base_median_ns: None,
+            pr_median_ns: pr.median_ns_per_op,
+            delta_ns: None,
+            delta_pct: None,
+            paired_delta_ns: None,
+            paired_delta_pct: None,
+            base_iqr_pct: None,
+            pr_iqr_pct: pr.iqr_pct,
+            gate_pct,
+            effective_limit_ns: None,
+            rule: GateRule::None,
+            status: GateStatus::NoBaseline,
+            regressed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BinaryDigests {
+    pr_bin_sha256: Option<String>,
+    base_bin_sha256: Option<String>,
+    cumulative_base_bin_sha256: Option<String>,
+}
+
+fn hash_file_sha256(path: &Path) -> Result<String> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("opening binary {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading binary {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +477,12 @@ struct BenchReport {
     arch: String,
     warmup: usize,
     trials: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_bin_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_bin_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cumulative_base_bin_sha256: Option<String>,
     benchmarks: Vec<BenchStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     comparisons: Vec<BenchComparison>,
@@ -2151,6 +2225,37 @@ struct WorkerPrepReply {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WorkerPrepResponse {
+    Ready(WorkerPrepReply),
+    Unknown { unknown: bool },
+}
+
+#[derive(Debug, PartialEq)]
+enum PrepOutcome {
+    Ready {
+        ops_per_trial: u64,
+        max_regression_pct: f64,
+    },
+    MissingInBase,
+}
+
+fn parse_worker_prep_response(line: &str, label: &str) -> Result<PrepOutcome> {
+    let resp: WorkerPrepResponse = serde_json::from_str(line)
+        .with_context(|| format!("decoding PREP reply from {label} worker"))?;
+    match resp {
+        WorkerPrepResponse::Ready(reply) => Ok(PrepOutcome::Ready {
+            ops_per_trial: reply.ops_per_trial,
+            max_regression_pct: reply.max_regression_pct,
+        }),
+        WorkerPrepResponse::Unknown { unknown: true } => Ok(PrepOutcome::MissingInBase),
+        WorkerPrepResponse::Unknown { unknown: false } => {
+            bail!("invalid PREP reply from {label} worker: unknown=false")
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct WorkerRunReply {
     elapsed_ns: u64,
 }
@@ -2169,7 +2274,16 @@ fn run_ab_worker() -> Result<()> {
         if trimmed == "QUIT" {
             break;
         } else if let Some(name) = trimmed.strip_prefix("PREP ") {
-            let w = build_workload(name.trim())?;
+            let bench_name = name.trim();
+            if find_meta(bench_name).is_err() {
+                active = None;
+                let reply = WorkerPrepResponse::Unknown { unknown: true };
+                serde_json::to_writer(&mut stdout, &reply)?;
+                stdout.write_all(b"\n")?;
+                stdout.flush()?;
+                continue;
+            }
+            let w = build_workload(bench_name)?;
             let meta = w.meta();
             active = Some(w);
             let reply = WorkerPrepReply {
@@ -2197,9 +2311,11 @@ fn run_ab_worker() -> Result<()> {
 
 struct WorkerHandle {
     label: &'static str,
+    binary: PathBuf,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr: Option<ChildStderr>,
 }
 
 impl WorkerHandle {
@@ -2208,7 +2324,7 @@ impl WorkerHandle {
             .arg("--ab-worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawning {label} worker {}", binary.display()))?;
         let stdin = child
@@ -2221,26 +2337,64 @@ impl WorkerHandle {
                 .take()
                 .with_context(|| format!("missing stdout on {label} worker"))?,
         );
+        let stderr = child.stderr.take();
         Ok(Self {
             label,
+            binary: binary.to_path_buf(),
             child,
             stdin,
             stdout,
+            stderr,
         })
     }
 
-    fn prep(&mut self, bench_name: &str) -> Result<WorkerPrepReply> {
+    fn drain_stderr(&mut self) -> String {
+        let mut buf = String::new();
+        if let Some(mut err) = self.stderr.take() {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    }
+
+    fn prep_or_missing(&mut self, bench_name: &str) -> Result<PrepOutcome> {
         writeln!(self.stdin, "PREP {bench_name}")?;
         self.stdin.flush()?;
         let mut line = String::new();
         let n = self.stdout.read_line(&mut line)?;
-        ensure!(
-            n > 0,
-            "{} worker exited unexpectedly during PREP {bench_name}",
-            self.label
-        );
-        serde_json::from_str(&line)
-            .with_context(|| format!("decoding PREP reply from {} worker", self.label))
+        if n == 0 {
+            let _ = self.child.wait();
+            let stderr_text = self.drain_stderr();
+            // Older PR 0 binaries exit with `ERROR: unknown benchmark '<name>'` when asked to PREP
+            // a benchmark added in a later PR; respawn cleanly and mark the row NO_BASELINE.
+            if stderr_text.contains("unknown benchmark") {
+                *self = Self::spawn(self.label, &self.binary)?;
+                return Ok(PrepOutcome::MissingInBase);
+            }
+            bail!(
+                "{} worker exited unexpectedly during PREP {bench_name}: {}",
+                self.label,
+                stderr_text.trim()
+            );
+        }
+        parse_worker_prep_response(&line, self.label)
+    }
+
+    fn prep(&mut self, bench_name: &str) -> Result<WorkerPrepReply> {
+        match self.prep_or_missing(bench_name)? {
+            PrepOutcome::Ready {
+                ops_per_trial,
+                max_regression_pct,
+            } => Ok(WorkerPrepReply {
+                ops_per_trial,
+                max_regression_pct,
+            }),
+            PrepOutcome::MissingInBase => {
+                bail!(
+                    "{} worker reported unknown benchmark '{bench_name}'",
+                    self.label
+                )
+            }
+        }
     }
 
     fn run_trial(&mut self) -> Result<u64> {
@@ -2248,11 +2402,15 @@ impl WorkerHandle {
         self.stdin.flush()?;
         let mut line = String::new();
         let n = self.stdout.read_line(&mut line)?;
-        ensure!(
-            n > 0,
-            "{} worker exited unexpectedly during RUN",
-            self.label
-        );
+        if n == 0 {
+            let _ = self.child.wait();
+            let stderr_text = self.drain_stderr();
+            bail!(
+                "{} worker exited unexpectedly during RUN: {}",
+                self.label,
+                stderr_text.trim()
+            );
+        }
         let reply: WorkerRunReply = serde_json::from_str(&line)
             .with_context(|| format!("decoding RUN reply from {} worker", self.label))?;
         Ok(reply.elapsed_ns)
@@ -2263,21 +2421,39 @@ impl WorkerHandle {
         let _ = self.stdin.flush();
         drop(self.stdin);
         let status = self.child.wait()?;
-        ensure!(
-            status.success(),
-            "{} worker exited with status {status}",
-            self.label
-        );
+        if !status.success() {
+            let mut stderr_text = String::new();
+            if let Some(mut err) = self.stderr.take() {
+                let _ = err.read_to_string(&mut stderr_text);
+            }
+            bail!(
+                "{} worker exited with status {status}: {}",
+                self.label,
+                stderr_text.trim()
+            );
+        }
         Ok(())
     }
 }
 
-struct InterleavedRow {
+struct InterleavedCompared {
     base: BenchStats,
-    pr: BenchStats,
     paired_median_delta_ns: f64,
     paired_median_delta_pct: f64,
     eval: GateEvaluation,
+}
+
+struct InterleavedRow {
+    pr: BenchStats,
+    compared: Option<Box<InterleavedCompared>>,
+}
+
+struct InterleavedRunResult {
+    all_pass: bool,
+    pr_stats: Vec<BenchStats>,
+    comparisons: Vec<BenchComparison>,
+    pr_bin_sha256: String,
+    base_bin_sha256: String,
 }
 
 fn run_interleaved_ab(
@@ -2285,8 +2461,10 @@ fn run_interleaved_ab(
     warmup: usize,
     trials: usize,
     mode: GateMode,
-) -> Result<(bool, Vec<BenchStats>, Vec<BenchComparison>)> {
+) -> Result<InterleavedRunResult> {
     let self_binary = std::env::current_exe().context("locating current benchmark binary")?;
+    let pr_bin_sha256 = hash_file_sha256(&self_binary)?;
+    let base_bin_sha256 = hash_file_sha256(base_binary)?;
     let mut base_worker = WorkerHandle::spawn("base", base_binary)?;
     let mut pr_worker = WorkerHandle::spawn("pr", &self_binary)?;
 
@@ -2295,13 +2473,38 @@ fn run_interleaved_ab(
     let mut comparisons = Vec::with_capacity(BENCH_CATALOG.len());
 
     for &meta in BENCH_CATALOG {
-        let base_prep = base_worker.prep(meta.name)?;
+        let base_prep = base_worker.prep_or_missing(meta.name)?;
         let pr_prep = pr_worker.prep(meta.name)?;
+
+        let PrepOutcome::Ready {
+            ops_per_trial: base_ops_per_trial,
+            ..
+        } = base_prep
+        else {
+            // Benchmark was added after the base binary (e.g., post-PR 0): still measure PR stats
+            // and emit `NO_BASELINE` (rule = none), never `PASS` and never aborting the run.
+            let mut pr_samples = Vec::with_capacity(trials);
+            for round in 0..(warmup + trials) {
+                let pr_ns = pr_worker.run_trial()?;
+                if round >= warmup {
+                    pr_samples.push(pr_ns as f64 / meta.ops_per_trial as f64);
+                }
+            }
+            let pr_stats = compute_stats(meta, &pr_samples);
+            comparisons.push(BenchComparison::no_baseline(&pr_stats, mode, true));
+            pr_stats_all.push(pr_stats.clone());
+            rows.push(InterleavedRow {
+                pr: pr_stats,
+                compared: None,
+            });
+            continue;
+        };
+
         ensure!(
-            base_prep.ops_per_trial == pr_prep.ops_per_trial,
+            base_ops_per_trial == pr_prep.ops_per_trial,
             "ops_per_trial mismatch for '{}': base={} vs pr={}",
             meta.name,
-            base_prep.ops_per_trial,
+            base_ops_per_trial,
             pr_prep.ops_per_trial
         );
 
@@ -2356,27 +2559,30 @@ fn run_interleaved_ab(
         comparisons.push(BenchComparison {
             name: pr_stats.name.clone(),
             mode,
-            base_median_ns: base_stats.median_ns_per_op,
+            gating: true,
+            base_median_ns: Some(base_stats.median_ns_per_op),
             pr_median_ns: pr_stats.median_ns_per_op,
-            delta_ns: eval.delta_ns,
-            delta_pct: eval.delta_pct,
+            delta_ns: Some(eval.delta_ns),
+            delta_pct: Some(eval.delta_pct),
             paired_delta_ns: Some(paired_median_delta_ns),
             paired_delta_pct: Some(paired_median_delta_pct),
-            base_iqr_pct: base_stats.iqr_pct,
+            base_iqr_pct: Some(base_stats.iqr_pct),
             pr_iqr_pct: pr_stats.iqr_pct,
             gate_pct: eval.pct_gate_pct,
-            effective_limit_ns: eval.effective_limit_ns,
+            effective_limit_ns: Some(eval.effective_limit_ns),
             rule: eval.rule,
             status: eval.status,
             regressed: eval.regressed,
         });
         pr_stats_all.push(pr_stats.clone());
         rows.push(InterleavedRow {
-            base: base_stats,
             pr: pr_stats,
-            paired_median_delta_ns,
-            paired_median_delta_pct,
-            eval,
+            compared: Some(Box::new(InterleavedCompared {
+                base: base_stats,
+                paired_median_delta_ns,
+                paired_median_delta_pct,
+                eval,
+            })),
         });
     }
 
@@ -2389,19 +2595,27 @@ fn run_interleaved_ab(
         "release"
     };
     match mode {
-        GateMode::PerPr => println!(
-            "\nStep 3 Interleaved A/B Results (mode=per_pr, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
-        GateMode::Cumulative => println!(
-            "\nStep 3 Cumulative Interleaved A/B Results vs. PR 0 ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
+        GateMode::PerPr => {
+            println!(
+                "\nStep 3 Interleaved A/B Results (mode=per_pr, gating=true, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            println!("  pr_bin_sha256:   {pr_bin_sha256}");
+            println!("  base_bin_sha256: {base_bin_sha256}");
+        }
+        GateMode::Cumulative => {
+            println!(
+                "\nStep 3 Cumulative Interleaved A/B Results vs. PR 0 ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, gating=true, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            println!("  pr_bin_sha256:              {pr_bin_sha256}");
+            println!("  cumulative_base_bin_sha256: {base_bin_sha256}");
+        }
     }
     println!(
-        "{:<30} {:>11} {:>11} {:>9} {:>11} {:>10} {:>11} {:>8} {:>8} {:>8} {:>9} {:>10}",
+        "{:<30} {:>11} {:>11} {:>9} {:>11} {:>10} {:>11} {:>8} {:>8} {:>8} {:>9} {:>11}",
         "benchmark",
         "base(ns)",
         "pr(ns)",
@@ -2415,31 +2629,55 @@ fn run_interleaved_ab(
         "rule",
         "status"
     );
-    println!("{}", "-".repeat(147));
+    println!("{}", "-".repeat(148));
 
     let mut all_pass = true;
-    for r in &rows {
-        if r.eval.regressed {
-            all_pass = false;
+    for row in &rows {
+        if let Some(cmp) = row.compared.as_deref() {
+            if cmp.eval.regressed {
+                all_pass = false;
+            }
+            println!(
+                "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>+10.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>11}",
+                row.pr.name,
+                cmp.base.median_ns_per_op,
+                row.pr.median_ns_per_op,
+                cmp.eval.delta_pct,
+                cmp.eval.delta_ns,
+                cmp.paired_median_delta_pct,
+                cmp.paired_median_delta_ns,
+                cmp.base.iqr_pct,
+                row.pr.iqr_pct,
+                cmp.eval.format_gate_limit(),
+                cmp.eval.rule.as_str(),
+                cmp.eval.status.as_str()
+            );
+        } else {
+            println!(
+                "{:<30} {:>11} {:>11.2} {:>9} {:>11} {:>10} {:>11} {:>8} {:>8.2} {:>8} {:>9} {:>11}",
+                row.pr.name,
+                "-",
+                row.pr.median_ns_per_op,
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                row.pr.iqr_pct,
+                "-",
+                GateRule::None.as_str(),
+                GateStatus::NoBaseline.as_str()
+            );
         }
-        println!(
-            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>+10.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>10}",
-            r.pr.name,
-            r.base.median_ns_per_op,
-            r.pr.median_ns_per_op,
-            r.eval.delta_pct,
-            r.eval.delta_ns,
-            r.paired_median_delta_pct,
-            r.paired_median_delta_ns,
-            r.base.iqr_pct,
-            r.pr.iqr_pct,
-            r.eval.format_gate_limit(),
-            r.eval.rule.as_str(),
-            r.eval.status.as_str()
-        );
     }
 
-    Ok((all_pass, pr_stats_all, comparisons))
+    Ok(InterleavedRunResult {
+        all_pass,
+        pr_stats: pr_stats_all,
+        comparisons,
+        pr_bin_sha256,
+        base_bin_sha256,
+    })
 }
 
 // =============================================================================
@@ -2451,6 +2689,9 @@ fn print_results_table(report: &BenchReport) {
         "\nStep 3 Hot-Path Benchmark Results (profile={}, os={}, arch={}, warmup={}, trials={})",
         report.build_profile, report.os, report.arch, report.warmup, report.trials
     );
+    if let Some(sha) = &report.pr_bin_sha256 {
+        println!("  pr_bin_sha256: {sha}");
+    }
     println!(
         "{:<30} {:>10} {:>11} {:>11} {:>11} {:>11} {:>7} {:>7} {:>8}",
         "benchmark",
@@ -2480,6 +2721,50 @@ fn print_results_table(report: &BenchReport) {
     }
 }
 
+fn evaluate_baseline_report(
+    current_benchmarks: &[BenchStats],
+    baseline: &BenchReport,
+    mode: GateMode,
+    gating: bool,
+) -> (bool, Vec<BenchComparison>) {
+    let mut gate_passed = true;
+    let mut comparisons = Vec::with_capacity(current_benchmarks.len());
+    for curr in current_benchmarks {
+        let Some(base) = baseline.benchmarks.iter().find(|b| b.name == curr.name) else {
+            comparisons.push(BenchComparison::no_baseline(curr, mode, gating));
+            continue;
+        };
+        let eval = evaluate_gate(
+            base.median_ns_per_op,
+            curr.median_ns_per_op,
+            curr.max_regression_pct,
+            mode,
+        );
+        if gating && eval.regressed {
+            gate_passed = false;
+        }
+        comparisons.push(BenchComparison {
+            name: curr.name.clone(),
+            mode,
+            gating,
+            base_median_ns: Some(base.median_ns_per_op),
+            pr_median_ns: curr.median_ns_per_op,
+            delta_ns: Some(eval.delta_ns),
+            delta_pct: Some(eval.delta_pct),
+            paired_delta_ns: None,
+            paired_delta_pct: None,
+            base_iqr_pct: Some(base.iqr_pct),
+            pr_iqr_pct: curr.iqr_pct,
+            gate_pct: eval.pct_gate_pct,
+            effective_limit_ns: Some(eval.effective_limit_ns),
+            rule: eval.rule,
+            status: eval.status,
+            regressed: eval.regressed,
+        });
+    }
+    (gate_passed, comparisons)
+}
+
 fn compare_against_baseline(
     current_benchmarks: &[BenchStats],
     baseline_path: &Path,
@@ -2490,16 +2775,19 @@ fn compare_against_baseline(
     let baseline: BenchReport = serde_json::from_str(&raw)
         .with_context(|| format!("parsing baseline JSON {}", baseline_path.display()))?;
 
+    // Cross-session JSON comparisons cannot enforce the cumulative sub-ns budget (cross-session
+    // drift can exceed 0.50 ns), so `--cumulative-compare` is strictly report-only (non-gating).
+    let gating = matches!(mode, GateMode::PerPr);
     match mode {
         GateMode::PerPr => println!(
-            "\nQuick Comparison vs. Baseline JSON (mode=per_pr, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)"
+            "\nQuick Comparison vs. Baseline JSON (mode=per_pr, gating=true, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)"
         ),
         GateMode::Cumulative => println!(
-            "\nCumulative Comparison vs. PR 0 Baseline JSON ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)"
+            "\nCumulative Comparison vs. PR 0 Baseline JSON ({PINNED_PR0_BASELINE_COMMIT}) [REPORT ONLY (non-gating — use --cumulative-base <PR0_BINARY> for gating)] (mode=cumulative, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)"
         ),
     }
     println!(
-        "{:<30} {:>11} {:>11} {:>9} {:>11} {:>8} {:>8} {:>8} {:>9} {:>10}",
+        "{:<30} {:>11} {:>11} {:>9} {:>11} {:>8} {:>8} {:>8} {:>9} {:>11}",
         "benchmark",
         "base(ns)",
         "curr(ns)",
@@ -2511,61 +2799,56 @@ fn compare_against_baseline(
         "rule",
         "status"
     );
-    println!("{}", "-".repeat(124));
+    println!("{}", "-".repeat(125));
 
-    let mut all_pass = true;
-    let mut comparisons = Vec::with_capacity(current_benchmarks.len());
-    for curr in current_benchmarks {
-        let Some(base) = baseline.benchmarks.iter().find(|b| b.name == curr.name) else {
-            bail!("baseline JSON is missing benchmark '{}'", curr.name);
-        };
-        let eval = evaluate_gate(
-            base.median_ns_per_op,
-            curr.median_ns_per_op,
-            curr.max_regression_pct,
-            mode,
-        );
-        if eval.regressed {
-            all_pass = false;
+    let (gate_passed, comparisons) =
+        evaluate_baseline_report(current_benchmarks, &baseline, mode, gating);
+
+    for cmp in &comparisons {
+        if cmp.status == GateStatus::NoBaseline {
+            println!(
+                "{:<30} {:>11} {:>11.2} {:>9} {:>11} {:>8} {:>8.2} {:>8} {:>9} {:>11}",
+                cmp.name,
+                "-",
+                cmp.pr_median_ns,
+                "-",
+                "-",
+                "-",
+                cmp.pr_iqr_pct,
+                "-",
+                cmp.rule.as_str(),
+                cmp.status.as_str()
+            );
+            continue;
         }
-        comparisons.push(BenchComparison {
-            name: curr.name.clone(),
-            mode,
-            base_median_ns: base.median_ns_per_op,
-            pr_median_ns: curr.median_ns_per_op,
-            delta_ns: eval.delta_ns,
-            delta_pct: eval.delta_pct,
-            paired_delta_ns: None,
-            paired_delta_pct: None,
-            base_iqr_pct: base.iqr_pct,
-            pr_iqr_pct: curr.iqr_pct,
-            gate_pct: eval.pct_gate_pct,
-            effective_limit_ns: eval.effective_limit_ns,
-            rule: eval.rule,
-            status: eval.status,
-            regressed: eval.regressed,
-        });
+        let gate_str = match cmp.rule {
+            GateRule::Floor | GateRule::CumFloor => {
+                format!("{:.2}ns", cmp.effective_limit_ns.unwrap_or(0.0))
+            }
+            _ => format!("{:.2}%", cmp.gate_pct),
+        };
         println!(
-            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>10}",
-            curr.name,
-            base.median_ns_per_op,
-            curr.median_ns_per_op,
-            eval.delta_pct,
-            eval.delta_ns,
-            base.iqr_pct,
-            curr.iqr_pct,
-            eval.format_gate_limit(),
-            eval.rule.as_str(),
-            eval.status.as_str()
+            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>11}",
+            cmp.name,
+            cmp.base_median_ns.unwrap_or(0.0),
+            cmp.pr_median_ns,
+            cmp.delta_pct.unwrap_or(0.0),
+            cmp.delta_ns.unwrap_or(0.0),
+            cmp.base_iqr_pct.unwrap_or(0.0),
+            cmp.pr_iqr_pct,
+            gate_str,
+            cmp.rule.as_str(),
+            cmp.status.as_str()
         );
     }
-    Ok((all_pass, comparisons))
+    Ok((gate_passed, comparisons))
 }
 
 fn write_json_report(
     out_path: &Path,
     warmup: usize,
     trials: usize,
+    digests: BinaryDigests,
     benchmarks: Vec<BenchStats>,
     comparisons: Vec<BenchComparison>,
 ) -> Result<()> {
@@ -2580,6 +2863,9 @@ fn write_json_report(
         arch: std::env::consts::ARCH.to_owned(),
         warmup,
         trials,
+        pr_bin_sha256: digests.pr_bin_sha256,
+        base_bin_sha256: digests.base_bin_sha256,
+        cumulative_base_bin_sha256: digests.cumulative_base_bin_sha256,
         benchmarks,
         comparisons,
     };
@@ -2595,6 +2881,8 @@ fn run_standalone(
     compare: Option<&Path>,
     cumulative_compare: Option<&Path>,
 ) -> Result<bool> {
+    let self_binary = std::env::current_exe().context("locating current benchmark binary")?;
+    let pr_bin_sha256 = hash_file_sha256(&self_binary)?;
     let mut benchmarks = Vec::with_capacity(BENCH_CATALOG.len());
     for &meta in BENCH_CATALOG {
         let mut w = build_workload(meta.name)?;
@@ -2620,6 +2908,9 @@ fn run_standalone(
         arch: std::env::consts::ARCH.to_owned(),
         warmup,
         trials,
+        pr_bin_sha256: Some(pr_bin_sha256.clone()),
+        base_bin_sha256: None,
+        cumulative_base_bin_sha256: None,
         benchmarks,
         comparisons: Vec::new(),
     };
@@ -2635,14 +2926,25 @@ fn run_standalone(
         comparisons.append(&mut cmp);
     }
     if let Some(pr0_path) = cumulative_compare {
-        let (ok, mut cmp) =
+        // Report-only diagnostic: never fails exit code.
+        let (_non_gating, mut cmp) =
             compare_against_baseline(&report.benchmarks, pr0_path, GateMode::Cumulative)?;
-        all_pass &= ok;
         comparisons.append(&mut cmp);
     }
 
     if let Some(out_path) = json_out {
-        write_json_report(out_path, warmup, trials, report.benchmarks, comparisons)?;
+        write_json_report(
+            out_path,
+            warmup,
+            trials,
+            BinaryDigests {
+                pr_bin_sha256: Some(pr_bin_sha256),
+                base_bin_sha256: None,
+                cumulative_base_bin_sha256: None,
+            },
+            report.benchmarks,
+            comparisons,
+        )?;
     }
 
     Ok(all_pass)
@@ -2689,27 +2991,31 @@ fn run() -> Result<bool> {
         let mut all_pass = true;
         let mut last_pr_stats = Vec::new();
         let mut all_comparisons = Vec::new();
+        let mut digests = BinaryDigests::default();
 
         if let Some(base_binary) = &cli.interleave_base {
-            let (ok, pr_stats, mut cmp) =
-                run_interleaved_ab(base_binary, cli.warmup, cli.trials, GateMode::PerPr)?;
-            all_pass &= ok;
-            last_pr_stats = pr_stats;
-            all_comparisons.append(&mut cmp);
+            let mut res = run_interleaved_ab(base_binary, cli.warmup, cli.trials, GateMode::PerPr)?;
+            all_pass &= res.all_pass;
+            last_pr_stats = res.pr_stats;
+            all_comparisons.append(&mut res.comparisons);
+            digests.pr_bin_sha256 = Some(res.pr_bin_sha256);
+            digests.base_bin_sha256 = Some(res.base_bin_sha256);
         }
 
         if let Some(pr0_binary) = &cli.cumulative_base {
-            let (ok, pr_stats, mut cmp) =
+            let mut res =
                 run_interleaved_ab(pr0_binary, cli.warmup, cli.trials, GateMode::Cumulative)?;
-            all_pass &= ok;
+            all_pass &= res.all_pass;
             if last_pr_stats.is_empty() {
-                last_pr_stats = pr_stats;
+                last_pr_stats = res.pr_stats;
             }
-            all_comparisons.append(&mut cmp);
+            all_comparisons.append(&mut res.comparisons);
+            digests.pr_bin_sha256 = Some(res.pr_bin_sha256);
+            digests.cumulative_base_bin_sha256 = Some(res.base_bin_sha256);
         } else if let Some(pr0_json) = &cli.cumulative_compare {
-            let (ok, mut cmp) =
+            // Report-only diagnostic: never fails exit code.
+            let (_non_gating, mut cmp) =
                 compare_against_baseline(&last_pr_stats, pr0_json, GateMode::Cumulative)?;
-            all_pass &= ok;
             all_comparisons.append(&mut cmp);
         }
 
@@ -2718,6 +3024,7 @@ fn run() -> Result<bool> {
                 out_path,
                 cli.warmup,
                 cli.trials,
+                digests,
                 last_pr_stats,
                 all_comparisons,
             )?;
@@ -2890,22 +3197,145 @@ mod tests {
         }
     }
 
+    fn sample_stats(name: &str, median_ns_per_op: f64, max_regression_pct: f64) -> BenchStats {
+        BenchStats {
+            name: name.to_owned(),
+            description: String::new(),
+            ops_per_trial: 1_000,
+            max_regression_pct,
+            median_ns_per_op,
+            min_ns_per_op: median_ns_per_op,
+            p25_ns_per_op: median_ns_per_op,
+            p75_ns_per_op: median_ns_per_op,
+            p95_ns_per_op: median_ns_per_op,
+            max_ns_per_op: median_ns_per_op,
+            mean_ns_per_op: median_ns_per_op,
+            stddev_ns_per_op: 0.0,
+            iqr_pct: 4.0,
+            cv_pct: 2.0,
+        }
+    }
+
+    #[test]
+    fn cumulative_json_compare_is_strictly_report_only_never_gating() {
+        let baseline = BenchReport {
+            schema_version: 2,
+            build_profile: "release".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            warmup: 5,
+            trials: 30,
+            pr_bin_sha256: None,
+            base_bin_sha256: None,
+            cumulative_base_bin_sha256: None,
+            benchmarks: vec![sample_stats(
+                "host_call_current_time",
+                2.90,
+                GATE_STRICT_PCT,
+            )],
+            comparisons: Vec::new(),
+        };
+        // +2.00 ns drift exceeds the 0.50 ns cumulative floor, but JSON comparison is report-only.
+        let current = vec![sample_stats(
+            "host_call_current_time",
+            4.90,
+            GATE_STRICT_PCT,
+        )];
+
+        let (gate_passed, cmps) =
+            evaluate_baseline_report(&current, &baseline, GateMode::Cumulative, false);
+        assert!(
+            gate_passed,
+            "--cumulative-compare JSON must NEVER fail the exit gate"
+        );
+        assert_eq!(cmps.len(), 1);
+        assert!(!cmps[0].gating);
+        assert_eq!(cmps[0].status, GateStatus::Regression);
+        assert_eq!(cmps[0].rule, GateRule::CumFloor);
+        assert!(cmps[0].regressed);
+
+        // Contrast: when gating=true (as in --cumulative-base), the same drift MUST fail.
+        let (interleaved_passed, _) =
+            evaluate_baseline_report(&current, &baseline, GateMode::Cumulative, true);
+        assert!(!interleaved_passed);
+    }
+
+    #[test]
+    fn missing_in_base_benchmark_emits_no_baseline_not_pass_and_not_regression() {
+        let baseline = BenchReport {
+            schema_version: 2,
+            build_profile: "release".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            warmup: 5,
+            trials: 30,
+            pr_bin_sha256: None,
+            base_bin_sha256: None,
+            cumulative_base_bin_sha256: None,
+            benchmarks: vec![sample_stats(
+                "host_call_current_time",
+                2.90,
+                GATE_STRICT_PCT,
+            )],
+            comparisons: Vec::new(),
+        };
+        // Post-PR 0 benchmark absent from baseline must emit NO_BASELINE (rule=none).
+        let current = vec![
+            sample_stats("host_call_current_time", 2.95, GATE_STRICT_PCT),
+            sample_stats(
+                "host_call_is_feature_activated_unknown",
+                12.50,
+                GATE_STRICT_PCT,
+            ),
+        ];
+        let (gate_passed, cmps) =
+            evaluate_baseline_report(&current, &baseline, GateMode::Cumulative, true);
+        assert!(gate_passed);
+        assert_eq!(cmps.len(), 2);
+        assert_eq!(cmps[0].status, GateStatus::Pass);
+        assert_eq!(cmps[1].name, "host_call_is_feature_activated_unknown");
+        assert_eq!(cmps[1].status, GateStatus::NoBaseline);
+        assert_eq!(cmps[1].rule, GateRule::None);
+        assert_ne!(cmps[1].status, GateStatus::Pass);
+        assert!(!cmps[1].regressed);
+        assert_eq!(cmps[1].base_median_ns, None);
+        assert_eq!(cmps[1].delta_ns, None);
+
+        // Worker PREP protocol: {"unknown":true} decodes cleanly to MissingInBase.
+        assert_eq!(
+            parse_worker_prep_response(r#"{"unknown":true}"#, "base").unwrap(),
+            PrepOutcome::MissingInBase
+        );
+        assert_eq!(
+            parse_worker_prep_response(
+                r#"{"ops_per_trial":15000000,"max_regression_pct":3.0}"#,
+                "base"
+            )
+            .unwrap(),
+            PrepOutcome::Ready {
+                ops_per_trial: 15_000_000,
+                max_regression_pct: 3.0,
+            }
+        );
+    }
+
     #[test]
     fn comparison_json_serializes_rule_delta_ns_and_iqr_and_preserves_v2_compat() {
         let eval = evaluate_gate(2.90, 3.02, GATE_STRICT_PCT, GateMode::PerPr);
         let cmp = BenchComparison {
             name: "host_call_current_time".to_owned(),
             mode: GateMode::PerPr,
-            base_median_ns: 2.90,
+            gating: true,
+            base_median_ns: Some(2.90),
             pr_median_ns: 3.02,
-            delta_ns: eval.delta_ns,
-            delta_pct: eval.delta_pct,
+            delta_ns: Some(eval.delta_ns),
+            delta_pct: Some(eval.delta_pct),
             paired_delta_ns: Some(0.11),
             paired_delta_pct: Some(3.80),
-            base_iqr_pct: 4.54,
+            base_iqr_pct: Some(4.54),
             pr_iqr_pct: 5.45,
             gate_pct: eval.pct_gate_pct,
-            effective_limit_ns: eval.effective_limit_ns,
+            effective_limit_ns: Some(eval.effective_limit_ns),
             rule: eval.rule,
             status: eval.status,
             regressed: eval.regressed,
@@ -2913,12 +3343,18 @@ mod tests {
         let serialized = serde_json::to_string(&cmp).expect("serialize BenchComparison");
         assert!(serialized.contains("\"rule\":\"floor\""));
         assert!(serialized.contains("\"status\":\"PASS\""));
+        assert!(serialized.contains("\"gating\":true"));
         assert!(serialized.contains("\"delta_ns\":"));
         assert!(serialized.contains("\"paired_delta_ns\":0.11"));
         assert!(serialized.contains("\"base_iqr_pct\":4.54"));
         assert!(serialized.contains("\"pr_iqr_pct\":5.45"));
 
-        // Legacy schema v2 BenchReport JSON without `comparisons` must still deserialize.
+        // Binary SHA-256 helper hashes current test binary to 64 lowercase hex characters.
+        let self_sha = hash_file_sha256(&std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(self_sha.len(), 64);
+        assert!(self_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Legacy schema v2 BenchReport JSON without `comparisons` or binary digests must still deserialize.
         let legacy_json = r#"{
             "schema_version": 2,
             "build_profile": "release",
@@ -2930,5 +3366,8 @@ mod tests {
         }"#;
         let report: BenchReport = serde_json::from_str(legacy_json).expect("legacy v2 report");
         assert!(report.comparisons.is_empty());
+        assert_eq!(report.pr_bin_sha256, None);
+        assert_eq!(report.base_bin_sha256, None);
+        assert_eq!(report.cumulative_base_bin_sha256, None);
     }
 }
