@@ -28,7 +28,9 @@ use wasmtime::Engine;
 
 use crate::config_builder::SharedCompilerSettings;
 use crate::host_bridge::PreparedDataSegment;
-use crate::oop_compiler::{OopCraneliftCache, compile_out_of_process_cancellable};
+use crate::oop_compiler::{
+    CodeCacheBinding, OopCraneliftCache, compile_out_of_process_cancellable,
+};
 use crate::{CompiledBackend, EnginePoolRegistry, PooledInstance, build_compiled_backend};
 
 /// Bounded capacity of the background OOP Cranelift compilation queue.
@@ -105,6 +107,7 @@ pub(crate) struct TieredCompileJob {
     pub expected_config_fingerprint: [u8; 32],
     pub code_hash: Checksum256,
     pub wasm_bytes: Vec<u8>,
+    pub binding: Arc<CodeCacheBinding>,
     pub compile_timeout_ms: u64,
     pub compiler_bin: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
@@ -280,6 +283,7 @@ fn worker_loop(
             job.expected_config_fingerprint,
             job.code_hash,
             &job.wasm_bytes,
+            &job.binding,
             job.compile_timeout_ms,
             job.compiler_bin.as_deref(),
             job.cache_dir.as_deref(),

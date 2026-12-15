@@ -11168,6 +11168,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             )
             .context("failed initializing SavannaChainController from state")?
         };
+        let active_host_registry_fp = ctrl.code_cache_binding().host_registry_fingerprint();
+        ctrl.set_code_cache_binding(resolved_profile.code_cache_binding(active_host_registry_fp))
+            .context("failed binding compiled-code cache to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
 
         // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antelope_chain::{
-    CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistry,
+    CodeCacheBinding, CustomFeaturePolicy, FeatureRegistryError, ProtocolFeatureRegistry,
     ProtocolFeatureRegistryBuilder,
 };
 use antelope_primitives::{
@@ -442,6 +442,20 @@ impl ResolvedProfile {
             storage_schema_version: self.descriptor.storage_schema_version,
             chain_id,
         }
+    }
+
+    /// Constructs the compiled-code cache binding (`profile_id`, module `name` and `version`,
+    /// `host_registry_fingerprint`) strictly from this resolved profile module's validated
+    /// descriptor constants.
+    #[must_use]
+    pub fn code_cache_binding(&self, host_registry_fingerprint: Checksum256) -> CodeCacheBinding {
+        CodeCacheBinding::new(
+            self.descriptor.profile_id,
+            self.descriptor.module_name,
+            self.descriptor.module_version,
+            host_registry_fingerprint,
+        )
+        .expect("profile descriptor fields validated at ProfileRegistry::new")
     }
 
     /// Verifies that `spec` still targets this resolved profile handle (exact byte comparison).
