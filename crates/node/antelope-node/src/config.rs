@@ -915,7 +915,7 @@ pub struct StorageConfigSection {
     /// clean flush and non-zero shutdown before hitting 100% full.
     #[serde(default, deserialize_with = "deserialize_opt_f64_or_int")]
     pub max_disk_usage_pct: Option<f64>,
-    /// Minimum free filesystem space floor in GiB (`>= 0.0`, default `0.0` = disabled).
+    /// Minimum free filesystem space floor in GiB (`>= 0.0`, default `4.0`; `0` disables).
     /// When any monitored storage mount falls below this free-space floor, the node initiates a
     /// clean flush and non-zero shutdown.
     #[serde(default, deserialize_with = "deserialize_opt_f64_or_int")]
@@ -1023,7 +1023,7 @@ pub struct NodeStorageConfig {
     pub hot_row_cache_negative_pct: u8,
     /// Proactive disk free-space shutdown guard settings. Defaults to [`DiskGuardConfig::disabled`]
     /// in [`Self::default`] (programmatic callers/unit tests); `antelope-node run` populates
-    /// [`DiskGuardConfig::default`] (`98.0%`, `0.0` GiB, `10` s) via `resolve_run_options`.
+    /// [`DiskGuardConfig::default`] (`98.0%`, `4.0` GiB, `10` s) via `resolve_run_options`.
     pub disk_guard: DiskGuardConfig,
 }
 
@@ -7026,7 +7026,7 @@ spec = "specs/vaulta.toml"
         // 1. Default separation:
         //    - `NodeStorageConfig::default()` disables disk guard (`0.0`, `0.0`, `10s`) so
         //      programmatic unit tests on tight dev disks never spuriously fail.
-        //    - `resolve_run_options()` defaults to `98.0%`, `0.0 GiB`, `10s` and forwards it
+        //    - `resolve_run_options()` defaults to `98.0%`, `4.0 GiB`, `10s` and forwards it
         //      into `storage_config()`.
         let prog_default = NodeStorageConfig::default();
         assert_eq!(prog_default.disk_guard.max_disk_usage_pct, 0.0);
@@ -7036,15 +7036,27 @@ spec = "specs/vaulta.toml"
 
         let parsed_base = NodeConfigFile::from_toml_str(base_toml).unwrap();
         let default_run =
-            resolve_run_options(Some(parsed_base), RunCliOverrides::default()).unwrap();
+            resolve_run_options(Some(parsed_base.clone()), RunCliOverrides::default()).unwrap();
         assert_eq!(default_run.disk_guard.max_disk_usage_pct, 98.0);
-        assert_eq!(default_run.disk_guard.min_free_disk_gb, 0.0);
+        assert_eq!(default_run.disk_guard.min_free_disk_gb, 4.0);
         assert_eq!(default_run.disk_guard.check_interval_secs, 10);
         assert!(default_run.disk_guard.is_enabled());
         assert_eq!(
             default_run.storage_config().disk_guard,
             default_run.disk_guard
         );
+
+        // Explicit `0` for both disables the guard cleanly.
+        let disabled_run = resolve_run_options(
+            Some(parsed_base),
+            RunCliOverrides {
+                max_disk_usage_pct: Some(0.0),
+                min_free_disk_gb: Some(0.0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled_run.disk_guard.is_enabled());
 
         // 2. TOML integers (`95`, `10`) deserialize cleanly into `Option<f64>`.
         let int_toml = r#"

@@ -16,6 +16,12 @@
 //! - **Bounded Telemetry:** Prometheus metrics expose only the 7 fixed [`DiskGuardRole`] labels
 //!   (`data_dir`, `state`, `blocks`, `ship`, `reversible_wal`, `snapshot_dir`, `snapshot_temp`) —
 //!   never unbounded filesystem paths.
+//! - **Filesystem Caveats (ZFS & Thin LVM):** On ZFS datasets, `statvfs` reports dataset-visible
+//!   available space (reflecting pool capacity plus dataset quota/reservation), so the reported
+//!   percentage can move as sibling datasets grow; the default `4.0 GiB` `min_free_disk_gb` floor
+//!   protects ZFS datasets and small disks alongside `max_disk_usage_pct` (`98.0%`). On
+//!   thin-provisioned LVM volumes (`dm-thin`), backing pool over-allocation is invisible to guest
+//!   filesystem `statvfs` and must be monitored externally at the LVM thin-pool layer.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -31,8 +37,9 @@ use serde::Serialize;
 /// `0.0` disables the percentage-based check.
 pub const DEFAULT_MAX_DISK_USAGE_PCT: f64 = 98.0;
 
-/// Default minimum free filesystem space floor in GiB (`0.0` = disabled) for `antelope-node run`.
-pub const DEFAULT_MIN_FREE_DISK_GB: f64 = 0.0;
+/// Default minimum free filesystem space floor in GiB (`4.0` GiB = 2x MDBX stage-3 bulk-grow step)
+/// for `antelope-node run`. `0.0` disables the explicit GiB floor.
+pub const DEFAULT_MIN_FREE_DISK_GB: f64 = 4.0;
 
 /// Default background polling cadence in seconds (`10` seconds).
 pub const DEFAULT_DISK_CHECK_INTERVAL_SECS: u64 = 10;
@@ -42,6 +49,10 @@ pub const MIN_DISK_CHECK_INTERVAL_SECS: u64 = 1;
 
 /// Maximum allowed polling interval in seconds (`3600` seconds = 1 hour).
 pub const MAX_DISK_CHECK_INTERVAL_SECS: u64 = 3600;
+
+/// Hard upper bound on a single filesystem probe call (`30` seconds) so a hung NFS/iSCSI mount
+/// cannot silently stall monitoring of healthy mounts or hang node shutdown.
+pub const MAX_DISK_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Exact binary gibibyte (`1024^3` bytes) in `f64`.
 pub const BYTES_PER_GIB: f64 = 1_073_741_824.0;
@@ -325,7 +336,7 @@ pub struct DiskGuardConfig {
 }
 
 impl Default for DiskGuardConfig {
-    /// Operator default for `antelope-node run`: `98.0%` max usage, `0.0` GiB floor, `10` s poll.
+    /// Operator default for `antelope-node run`: `98.0%` max usage, `4.0` GiB floor, `10` s poll.
     fn default() -> Self {
         Self {
             max_disk_usage_pct: DEFAULT_MAX_DISK_USAGE_PCT,
@@ -358,6 +369,12 @@ impl DiskGuardConfig {
     #[must_use]
     pub const fn check_interval(&self) -> Duration {
         Duration::from_secs(self.check_interval_secs)
+    }
+
+    /// Returns the bounded per-mount probe timeout (`min(check_interval, MAX_DISK_PROBE_TIMEOUT)`).
+    #[must_use]
+    pub fn probe_timeout(&self) -> Duration {
+        self.check_interval().min(MAX_DISK_PROBE_TIMEOUT)
     }
 
     /// Converts `min_free_disk_gb` into an exact byte floor (`ceil(min_free_disk_gb * 1024^3)`).
@@ -657,6 +674,183 @@ pub struct PreflightOutcome {
     pub metrics: Arc<DiskGuardMetrics>,
 }
 
+/// Result of an async startup pre-flight probe: deduplicated targets, any still-in-flight
+/// timed-out probe handles (capped at 1 per hung mount), and pre-populated metrics.
+#[derive(Debug)]
+pub struct PreflightAsyncOutcome {
+    pub targets: Vec<DiskGuardTarget>,
+    pub in_flight: Vec<Option<tokio::task::JoinHandle<Result<DiskSpaceSnapshot>>>>,
+    pub metrics: Arc<DiskGuardMetrics>,
+}
+
+/// Polls every active probe `JoinHandle` concurrently and returns the first slot that completes
+/// (clearing that slot to `None`). Returns `None` once every slot is `None`.
+///
+/// If this future is cancelled (e.g. by a shutdown signal or per-tick timeout), every unfinished
+/// `JoinHandle` remains stored in `slots` so callers never spawn duplicate blocking threads for a
+/// hung mount.
+pub async fn await_next_probe_completion(
+    slots: &mut [Option<tokio::task::JoinHandle<Result<DiskSpaceSnapshot>>>],
+) -> Option<(
+    usize,
+    std::result::Result<Result<DiskSpaceSnapshot>, tokio::task::JoinError>,
+)> {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    std::future::poll_fn(|cx| {
+        let mut any_active = false;
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(handle) = slot.as_mut() {
+                any_active = true;
+                if let Poll::Ready(res) = Pin::new(handle).poll(cx) {
+                    *slot = None;
+                    return Poll::Ready(Some((idx, res)));
+                }
+            }
+        }
+        if any_active {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    })
+    .await
+}
+
+/// Probes all candidate mounts concurrently with a bounded `probe_timeout` per startup pre-flight.
+///
+/// - Healthy mounts are deduplicated by `fs_id` in strict priority order and pre-populate `metrics`.
+/// - If any mount trips a configured threshold, returns `Err(DiskGuardTrip)` fail-fast (without
+///   waiting for hung lower-priority mounts when the primary `DataDir` mount already tripped).
+/// - If a mount fails or times out (e.g. hung NFS/iSCSI), logs a warning, increments
+///   `probe_errors_total`, keeps the target in `targets` (preserving its still-running `JoinHandle`
+///   in `in_flight` so background ticks never spawn duplicate blocking threads), and continues
+///   checking all other mounts.
+pub async fn run_preflight_async(
+    candidates: Vec<DiskGuardTarget>,
+    prober: Arc<dyn DiskSpaceProber>,
+    cfg: DiskGuardConfig,
+    probe_timeout: Duration,
+) -> std::result::Result<PreflightAsyncOutcome, DiskGuardTrip> {
+    let metrics = DiskGuardMetrics::new();
+    let count = candidates.len();
+    let mut slots: Vec<Option<tokio::task::JoinHandle<Result<DiskSpaceSnapshot>>>> =
+        Vec::with_capacity(count);
+    for target in &candidates {
+        let p = Arc::clone(&prober);
+        let path = target.path.clone();
+        slots.push(Some(tokio::task::spawn_blocking(move || p.probe(&path))));
+    }
+
+    let mut completed: Vec<Option<Result<DiskSpaceSnapshot>>> = (0..count).map(|_| None).collect();
+    let deadline = tokio::time::Instant::now() + probe_timeout;
+    let timeout_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(timeout_sleep);
+
+    loop {
+        if !slots.iter().any(Option::is_some) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            finished = await_next_probe_completion(&mut slots) => {
+                match finished {
+                    Some((idx, join_res)) => {
+                        let res = match join_res {
+                            Ok(r) => r,
+                            Err(join_err) => Err(anyhow::anyhow!(
+                                "disk free-space probe blocking task failed: {join_err}"
+                            )),
+                        };
+                        // Fail fast immediately if the highest-priority mount (`idx == 0`) tripped,
+                        // even if a lower-priority mount is hung.
+                        if idx == 0
+                            && let Ok(snap) = res
+                            && let Some(trip) = evaluate_snapshot(
+                                candidates[0].role,
+                                &candidates[0].path,
+                                snap,
+                                cfg,
+                            )
+                        {
+                            metrics.update_mount(candidates[0].role, snap);
+                            metrics.record_trip(trip.to_string());
+                            return Err(trip);
+                        }
+                        completed[idx] = Some(res);
+                    }
+                    None => break,
+                }
+            }
+            _ = &mut timeout_sleep => {
+                break;
+            }
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(count);
+    let mut resolved_in_flight = Vec::with_capacity(count);
+    let mut seen_fs_ids: HashSet<u64> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    for ((target, result), slot) in candidates.into_iter().zip(completed).zip(slots) {
+        match result {
+            Some(Ok(snap)) => {
+                if let Some(fs_id) = snap.fs_id {
+                    if !seen_fs_ids.insert(fs_id) {
+                        continue;
+                    }
+                } else if !seen_paths.insert(target.path.clone()) {
+                    continue;
+                }
+                metrics.update_mount(target.role, snap);
+                if let Some(trip) = evaluate_snapshot(target.role, &target.path, snap, cfg) {
+                    metrics.record_trip(trip.to_string());
+                    return Err(trip);
+                }
+                resolved.push(target);
+                resolved_in_flight.push(None);
+            }
+            Some(Err(err)) => {
+                tracing::warn!(
+                    target: "node",
+                    role = target.role.as_str(),
+                    path = %target.path.display(),
+                    error = %err,
+                    "disk free-space probe failed during startup pre-flight; will retry in background"
+                );
+                metrics.record_probe_error();
+                if seen_paths.insert(target.path.clone()) {
+                    resolved.push(target);
+                    resolved_in_flight.push(None);
+                }
+            }
+            None => {
+                tracing::warn!(
+                    target: "node",
+                    role = target.role.as_str(),
+                    path = %target.path.display(),
+                    timeout_ms = probe_timeout.as_millis(),
+                    "disk free-space probe timed out during startup pre-flight (capping at 1 in-flight thread; continuing with other mounts)"
+                );
+                metrics.record_probe_error();
+                if seen_paths.insert(target.path.clone()) {
+                    resolved.push(target);
+                    resolved_in_flight.push(slot);
+                }
+            }
+        }
+    }
+
+    Ok(PreflightAsyncOutcome {
+        targets: resolved,
+        in_flight: resolved_in_flight,
+        metrics,
+    })
+}
+
 /// Probes candidate targets in priority order, deduplicating identical mounts (`fs_id`), populating
 /// initial [`DiskGuardMetrics`], and failing fast with `Err(DiskGuardTrip)` if any mount already
 /// exceeds a configured threshold.
@@ -856,8 +1050,21 @@ mod tests {
 
     #[test]
     fn config_validation_accepts_bounds_and_rejects_invalid_values() {
-        assert!(DiskGuardConfig::default().validate().is_ok());
-        assert!(DiskGuardConfig::default().is_enabled());
+        let defaults = DiskGuardConfig::default();
+        assert!(defaults.validate().is_ok());
+        assert!(defaults.is_enabled());
+        assert_eq!(defaults.max_disk_usage_pct, 98.0);
+        assert_eq!(defaults.min_free_disk_gb, 4.0);
+        assert_eq!(defaults.check_interval_secs, 10);
+        assert_eq!(defaults.probe_timeout(), Duration::from_secs(10));
+        assert_eq!(
+            DiskGuardConfig {
+                check_interval_secs: 120,
+                ..defaults
+            }
+            .probe_timeout(),
+            MAX_DISK_PROBE_TIMEOUT
+        );
         assert!(DiskGuardConfig::disabled().validate().is_ok());
         assert!(!DiskGuardConfig::disabled().is_enabled());
 
@@ -1177,5 +1384,117 @@ mod tests {
             child_snap.fs_id.is_some(),
             "OS prober should report a mount/volume fs_id for deduplication"
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_async_bounds_hung_mount_and_still_evaluates_healthy_mounts() {
+        use std::sync::Condvar;
+
+        struct Gate {
+            released: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Gate {
+            fn new() -> Self {
+                Self {
+                    released: Mutex::new(false),
+                    cv: Condvar::new(),
+                }
+            }
+            fn wait(&self) {
+                let mut g = self.released.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+            fn release(&self) {
+                let mut g = self.released.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+        struct DropRelease(Arc<Gate>);
+        impl Drop for DropRelease {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct HungSecondaryProber {
+            hung_path: PathBuf,
+            primary_snap: DiskSpaceSnapshot,
+            gate: Arc<Gate>,
+        }
+        impl DiskSpaceProber for HungSecondaryProber {
+            fn probe(&self, path: &Path) -> Result<DiskSpaceSnapshot> {
+                if path == self.hung_path {
+                    self.gate.wait();
+                }
+                Ok(self.primary_snap)
+            }
+        }
+
+        let data = PathBuf::from("data");
+        let nfs_snaps = PathBuf::from("nfs-snapshots");
+        let candidates = collect_targets(&data, None, None, None, None, Some(&nfs_snaps), None);
+
+        // 1. Healthy primary + hung secondary -> passes within probe_timeout, records error, and
+        //    preserves the hung JoinHandle in `in_flight` so runtime won't respawn a 2nd thread.
+        let gate1 = Arc::new(Gate::new());
+        let _drop1 = DropRelease(Arc::clone(&gate1));
+        let prober1 = Arc::new(HungSecondaryProber {
+            hung_path: nfs_snaps.clone(),
+            primary_snap: DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: 50 * GIB,
+                reserved_bytes: 0,
+                fs_id: Some(10),
+            },
+            gate: gate1,
+        });
+        let outcome = run_preflight_async(
+            candidates.clone(),
+            prober1,
+            DiskGuardConfig::default(),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("healthy data_dir with hung snapshot_dir must not hang startup");
+        assert_eq!(outcome.targets.len(), 2);
+        assert!(outcome.in_flight[0].is_none());
+        assert!(outcome.in_flight[1].is_some());
+        let snap = outcome.metrics.snapshot();
+        assert_eq!(snap.probe_errors_total, 1);
+        assert_eq!(snap.mounts.len(), 1);
+        assert_eq!(snap.mounts[0].role, DiskGuardRole::DataDir);
+
+        // 2. Full primary (99%) + hung secondary -> fails fast immediately without waiting out
+        //    the long probe timeout!
+        let gate2 = Arc::new(Gate::new());
+        let _drop2 = DropRelease(Arc::clone(&gate2));
+        let prober2 = Arc::new(HungSecondaryProber {
+            hung_path: nfs_snaps,
+            primary_snap: DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: GIB,
+                reserved_bytes: 0,
+                fs_id: Some(10),
+            },
+            gate: gate2,
+        });
+        let started = tokio::time::Instant::now();
+        let trip = run_preflight_async(
+            candidates,
+            prober2,
+            DiskGuardConfig::default(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("99% primary mount must fail fast immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "primary mount trip should fail fast without waiting for hung secondary"
+        );
+        assert_eq!(trip.role, DiskGuardRole::DataDir);
     }
 }

@@ -1665,7 +1665,7 @@ pub struct RunNodeArgs {
     pub max_disk_usage_pct: Option<f64>,
 
     /// Minimum free filesystem space floor in GiB before proactive clean shutdown (`>= 0.0`,
-    /// default: 0.0 = disabled).
+    /// default: 4.0; 0 disables).
     #[arg(long, value_name = "GB")]
     pub min_free_disk_gb: Option<f64>,
 
@@ -5502,5 +5502,17 @@ default_key_prefix = "EOS"
         assert_eq!(resolved.disk_guard.min_free_disk_gb, 12.5);
         assert_eq!(resolved.disk_guard.check_interval_secs, 5);
         assert_eq!(resolved.storage_config().disk_guard, resolved.disk_guard);
+
+        // Verify defaults when CLI disk-guard flags are omitted.
+        let default_cli =
+            Cli::try_parse_from(["antelope-node", "run", "--spec", "specs/vaulta.toml"])
+                .expect("parse default run CLI");
+        let Some(Commands::Run(default_args)) = default_cli.command else {
+            panic!("expected Run");
+        };
+        let (_, default_resolved) = default_args.resolve().expect("resolve default run CLI");
+        assert_eq!(default_resolved.disk_guard.max_disk_usage_pct, 98.0);
+        assert_eq!(default_resolved.disk_guard.min_free_disk_gb, 4.0);
+        assert_eq!(default_resolved.disk_guard.check_interval_secs, 10);
     }
 }
