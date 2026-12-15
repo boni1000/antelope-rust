@@ -17,7 +17,8 @@
 //!    plus Winch native frame overhead (with `async_stack_size >= max_wasm_stack` when `> 2 MiB`).
 //! 4. Cranelift compilation always runs **out-of-process**, falls back to Winch on timeout or
 //!    failure, and keys `.cwasm` artifacts by `(code_hash, rewritten_sha256, wasmtime_version,
-//!    config_fingerprint)` verified via SHA-256 before deserialization.
+//!    config_fingerprint, CodeCacheBinding)` verified via SHA-256 and a field-by-field envelope
+//!    check before deserialization.
 
 mod config_builder;
 mod epoch;
@@ -72,8 +73,9 @@ pub use crate::lockstep::{
     LockstepPreparedModule, verify_lockstep_pair,
 };
 pub use crate::oop_compiler::{
-    CRANELIFT_COMPILER_BIN_ENV, DEFAULT_OOP_CACHE_MAX_BYTES, DEFAULT_OOP_CACHE_MAX_MODULES,
-    DEFAULT_OOP_NEGATIVE_CACHE_MAX_ENTRIES, OopCacheStats,
+    CRANELIFT_COMPILER_BIN_ENV, CodeCacheBinding, CodeCacheBindingError,
+    DEFAULT_OOP_CACHE_MAX_BYTES, DEFAULT_OOP_CACHE_MAX_MODULES,
+    DEFAULT_OOP_NEGATIVE_CACHE_MAX_ENTRIES, MAX_CODE_CACHE_BINDING_FIELD_BYTES, OopCacheStats,
 };
 pub use crate::stack_probe::current_thread_stack_remaining_bytes;
 pub use crate::tiered::TieredCompileStats;
@@ -87,8 +89,9 @@ pub mod oop_protocol {
         compute_config_fingerprint,
     };
     pub use crate::oop_compiler::{
-        CompileRequest, VerifiedCwasmEnvelope, read_compile_request, write_compile_err_response,
-        write_compile_ok_response,
+        CompileRequest, IPC_PROTOCOL_VERSION, MAX_ENVELOPE_BYTES, VerifiedCwasmEnvelope,
+        cache_file_name, check_compiler_echo, parse_compile_response, read_compile_request,
+        write_compile_err_response, write_compile_ok_response, write_compile_request,
     };
 }
 
@@ -1166,6 +1169,7 @@ pub struct WasmtimeEngine {
     last_reaped_tiered_completions: Arc<AtomicU64>,
     compiler_bin: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    code_cache_binding: Arc<CodeCacheBinding>,
     strict_thread_stack_check: bool,
     stack_fallback_count: Arc<AtomicU64>,
     pool_fallback_count: Arc<AtomicU64>,
@@ -1183,6 +1187,7 @@ impl fmt::Debug for WasmtimeEngine {
             .field("tiered_stats", &self.tiered_stats())
             .field("compiler_bin", &self.compiler_bin)
             .field("cache_dir", &self.cache_dir)
+            .field("code_cache_binding", &self.code_cache_binding)
             .finish()
     }
 }
@@ -1281,6 +1286,7 @@ impl WasmtimeEngine {
             last_reaped_tiered_completions: Arc::new(AtomicU64::new(0)),
             compiler_bin: None,
             cache_dir: None,
+            code_cache_binding: Arc::new(CodeCacheBinding::spring_builtin()),
             strict_thread_stack_check: false,
             stack_fallback_count: Arc::new(AtomicU64::new(0)),
             pool_fallback_count: Arc::new(AtomicU64::new(0)),
@@ -1316,6 +1322,36 @@ impl WasmtimeEngine {
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(dir.into());
         self
+    }
+
+    /// Binds every compiled `.cwasm` artifact this engine writes, loads, or asks the
+    /// out-of-process compiler for to `binding` (profile_id, profile module name and version,
+    /// host registry fingerprint). Defaults to [`CodeCacheBinding::spring_builtin`].
+    ///
+    /// A module whose validated host registry fingerprint differs from the binding's is bound
+    /// to the module's own fingerprint, so an artifact is always keyed by the registry its
+    /// code was validated against.
+    #[must_use]
+    pub fn with_code_cache_binding(mut self, binding: CodeCacheBinding) -> Self {
+        self.code_cache_binding = Arc::new(binding);
+        self
+    }
+
+    /// Returns the binding applied to this engine's compiled `.cwasm` artifacts.
+    #[must_use]
+    pub fn code_cache_binding(&self) -> &CodeCacheBinding {
+        &self.code_cache_binding
+    }
+
+    /// The binding for one module's artifacts: this engine's, with the module's validated
+    /// host registry fingerprint when it has one.
+    fn module_code_cache_binding(&self, module: &RewrittenModule) -> Arc<CodeCacheBinding> {
+        match module.host_registry_fingerprint {
+            Some(fp) if fp != self.code_cache_binding.host_registry_fingerprint() => {
+                Arc::new(self.code_cache_binding.with_host_registry_fingerprint(fp))
+            }
+            _ => Arc::clone(&self.code_cache_binding),
+        }
     }
 
     /// Configures bounded LRU capacity limits for the in-memory OOP Cranelift module cache
@@ -1678,6 +1714,7 @@ impl WasmEngine for WasmtimeEngine {
                     self.config_fingerprint,
                     module.code_hash,
                     &module.wasm_bytes,
+                    &self.module_code_cache_binding(module),
                     self.config.cranelift.compile_timeout_ms,
                     self.compiler_bin.as_deref(),
                     self.cache_dir.as_deref(),
@@ -1774,13 +1811,15 @@ impl WasmEngine for WasmtimeEngine {
 
                 // Fast path: if a verified in-memory or on-disk `.aclr` OOP Cranelift
                 // artifact already exists for `(code_hash, rewritten_sha256, wasmtime_version,
-                // config_fingerprint)`, deserialize and return it immediately as Cranelift!
+                // config_fingerprint, binding)`, deserialize and return it immediately as Cranelift!
+                let binding = self.module_code_cache_binding(module);
                 if let Some(cached_cl) = lookup_cached_cwasm(
                     cl_engine,
                     &self.oop_cache,
                     self.config_fingerprint,
                     module.code_hash,
                     &module.wasm_bytes,
+                    &binding,
                     self.cache_dir.as_deref(),
                 ) {
                     let backend = build_compiled_backend(
@@ -1832,13 +1871,14 @@ impl WasmEngine for WasmtimeEngine {
                     &module.resolved_env_imports,
                 )?;
 
-                // PRR-038: If this exact `(code_hash, rewritten_sha256, config_fingerprint)`
-                // already failed or timed out in OOP Cranelift, stay immediately on Winch
-                // without re-enqueueing or burning worker queue capacity.
+                // PRR-038: If this exact `(code_hash, rewritten_sha256, config_fingerprint,
+                // binding)` already failed or timed out in OOP Cranelift, stay immediately on
+                // Winch without re-enqueueing or burning worker queue capacity.
                 let cache_key = CwasmCacheKey::new(
                     module.code_hash,
                     &module.wasm_bytes,
                     self.config_fingerprint,
+                    &binding,
                 );
                 if let Some(neg_reason) = self.oop_cache.get_negative(&cache_key) {
                     worker.record_fallback();
@@ -1873,6 +1913,7 @@ impl WasmEngine for WasmtimeEngine {
                         expected_config_fingerprint: self.config_fingerprint,
                         code_hash: module.code_hash,
                         wasm_bytes: module.wasm_bytes.clone(),
+                        binding,
                         compile_timeout_ms: self.config.cranelift.compile_timeout_ms,
                         compiler_bin: self.compiler_bin.clone(),
                         cache_dir: self.cache_dir.clone(),

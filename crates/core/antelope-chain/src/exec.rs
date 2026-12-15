@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use antelope_crypto::BlockSigner;
@@ -45,7 +45,9 @@ use antelope_wasm_frontend::{
     ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
 };
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
-use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedModule};
+use antelope_wasm_wasmtime::{
+    CodeCacheBinding, LockstepEngine, WasmtimeEngine, WasmtimePreparedModule,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::access_log::{TxAccessCollector, TxAccessRecord};
@@ -493,7 +495,55 @@ impl core::str::FromStr for ExecutionTier {
     }
 }
 
-type PreparedModuleKey = (Checksum256, u8, u8);
+/// Small integer standing for one [`CodeCacheBinding`] (`profile_id`, profile module name and
+/// version, host registry fingerprint) in the in-memory prepared-module key.
+///
+/// Bindings are interned once, when a cache is built or its execution host is set, so the
+/// per-action lookup hashes and compares four bytes for the binding instead of its full
+/// values. The full values go on disk, in the `.aclr` envelope, only.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct CodeBindingId(u32);
+
+/// Returns the process-wide ID of `binding`, assigning the next one on first sight. Equal
+/// bindings always get the same ID and different bindings never share one.
+fn intern_code_binding(binding: &CodeCacheBinding) -> CodeBindingId {
+    static INTERNED: Mutex<Vec<CodeCacheBinding>> = Mutex::new(Vec::new());
+    let mut interned = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
+    let index = match interned.iter().position(|known| known == binding) {
+        Some(index) => index,
+        None => {
+            interned.push(binding.clone());
+            interned.len() - 1
+        }
+    };
+    // Bindings are added only by `set_execution_host`, a handful per process at most.
+    CodeBindingId(u32::try_from(index).expect("fewer than 2^32 compiled-code bindings"))
+}
+
+/// In-memory prepared-module key packing `(vm_type, vm_version, CodeBindingId)` into a
+/// single `u64` tag alongside `code_hash`.
+///
+/// Packing the interned binding ID with `(vm_type, vm_version)` keeps the per-action hash
+/// and equality hot path at `code_hash` + one `u64` (two SipHash writes total, zero hashing
+/// of variable-length strings or the 32-byte host registry fingerprint).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct PreparedModuleKey {
+    code_hash: Checksum256,
+    tag: u64,
+}
+
+impl PreparedModuleKey {
+    #[inline]
+    const fn new(
+        code_hash: Checksum256,
+        vm_type: u8,
+        vm_version: u8,
+        binding: CodeBindingId,
+    ) -> Self {
+        let tag = ((binding.0 as u64) << 16) | ((vm_type as u64) << 8) | (vm_version as u64);
+        Self { code_hash, tag }
+    }
+}
 
 enum EngineBackend {
     Wasmi {
@@ -590,6 +640,7 @@ impl EngineBackend {
         cranelift_cache_dir: Option<&Path>,
         module_cache_cap: usize,
         execution_profile: Option<&Arc<dyn ExecutionProfile>>,
+        code_binding: &CodeCacheBinding,
     ) -> Result<Self, ChainError> {
         let wasmi_frontend = || match execution_profile {
             Some(profile) => WasmFrontend::for_wasmi_with_profile(Arc::clone(profile)),
@@ -633,11 +684,13 @@ impl EngineBackend {
                 })
             }
             ExecutionTier::Cranelift => {
-                let mut engine = WasmtimeEngine::cranelift(wasm_cfg).map_err(|e| {
-                    ChainError::Spec(format!(
-                        "failed initializing Wasmtime OOP Cranelift engine: {e}"
-                    ))
-                })?;
+                let mut engine = WasmtimeEngine::cranelift(wasm_cfg)
+                    .map_err(|e| {
+                        ChainError::Spec(format!(
+                            "failed initializing Wasmtime OOP Cranelift engine: {e}"
+                        ))
+                    })?
+                    .with_code_cache_binding(code_binding.clone());
                 if let Some(dir) = cranelift_cache_dir {
                     engine = engine.with_cache_dir(dir.to_path_buf());
                 }
@@ -648,9 +701,11 @@ impl EngineBackend {
                 })
             }
             ExecutionTier::Tiered => {
-                let mut engine = WasmtimeEngine::tiered(wasm_cfg).map_err(|e| {
-                    ChainError::Spec(format!("failed initializing Wasmtime Tiered engine: {e}"))
-                })?;
+                let mut engine = WasmtimeEngine::tiered(wasm_cfg)
+                    .map_err(|e| {
+                        ChainError::Spec(format!("failed initializing Wasmtime Tiered engine: {e}"))
+                    })?
+                    .with_code_cache_binding(code_binding.clone());
                 if let Some(dir) = cranelift_cache_dir {
                     engine = engine.with_cache_dir(dir.to_path_buf());
                 }
@@ -728,6 +783,11 @@ struct PreparedCache {
     evictions_before_rebuild: u64,
     execution_profile: Option<Arc<dyn ExecutionProfile>>,
     host_dispatch_table: Option<Arc<HostDispatchTable>>,
+    /// What compiled artifacts of this cache are bound to; the built-in Spring module and
+    /// host registry until [`Self::set_execution_host`] says otherwise.
+    code_binding: CodeCacheBinding,
+    /// Interned [`Self::code_binding`], the last element of every [`PreparedModuleKey`].
+    code_binding_id: CodeBindingId,
     setcode_frontend: WasmFrontend,
     backend: EngineBackend,
     hits: u64,
@@ -763,8 +823,15 @@ impl PreparedCache {
         module_cache_cap: usize,
     ) -> Result<Self, ChainError> {
         let cap = module_cache_cap.max(1);
-        let backend =
-            EngineBackend::build(tier, wasm_cfg, cranelift_cache_dir.as_deref(), cap, None)?;
+        let code_binding = CodeCacheBinding::spring_builtin();
+        let backend = EngineBackend::build(
+            tier,
+            wasm_cfg,
+            cranelift_cache_dir.as_deref(),
+            cap,
+            None,
+            &code_binding,
+        )?;
         Ok(Self {
             tier,
             active_wasm_cfg: *wasm_cfg,
@@ -773,6 +840,8 @@ impl PreparedCache {
             evictions_before_rebuild: 0,
             execution_profile: None,
             host_dispatch_table: None,
+            code_binding_id: intern_code_binding(&code_binding),
+            code_binding,
             setcode_frontend: WasmFrontend::for_wasmi(),
             backend,
             hits: 0,
@@ -802,16 +871,31 @@ impl PreparedCache {
             .is_some_and(|p| p.host_registry().has_module_functions())
     }
 
+    /// Installs `profile` and `dispatch_table` as the execution host and binds compiled code
+    /// to `code_binding`, which must name the profile's own host registry fingerprint.
+    ///
+    /// Two independent guards keep modules prepared under the previous host from being run
+    /// under this one, and either alone is enough: the backend and its prepared-module cache
+    /// are rebuilt from scratch, and the new binding gets its own interned ID in every
+    /// [`PreparedModuleKey`] (and its own `.aclr` envelope fields on disk).
     fn set_execution_host(
         &mut self,
         profile: Arc<dyn ExecutionProfile>,
         dispatch_table: Arc<HostDispatchTable>,
+        code_binding: CodeCacheBinding,
     ) -> Result<(), ChainError> {
         if profile.host_registry().fingerprint() != dispatch_table.fingerprint() {
             return Err(ChainError::Spec(format!(
                 "execution profile host registry fingerprint {} does not match host dispatch table fingerprint {}",
                 profile.host_registry().fingerprint(),
                 dispatch_table.fingerprint()
+            )));
+        }
+        if code_binding.host_registry_fingerprint() != profile.host_registry().fingerprint() {
+            return Err(ChainError::Spec(format!(
+                "compiled-code binding host registry fingerprint {} does not match execution profile host registry fingerprint {}",
+                code_binding.host_registry_fingerprint(),
+                profile.host_registry().fingerprint()
             )));
         }
         self.evictions_before_rebuild = self
@@ -824,10 +908,87 @@ impl PreparedCache {
             self.cranelift_cache_dir.as_deref(),
             self.module_cache_cap,
             Some(&profile),
+            &code_binding,
         )?;
         self.execution_profile = Some(profile);
         self.host_dispatch_table = Some(dispatch_table);
+        self.code_binding_id = intern_code_binding(&code_binding);
+        self.code_binding = code_binding;
         Ok(())
+    }
+
+    /// Updates the compiled-code cache binding (e.g. at node startup for a non-Spring profile
+    /// module using the built-in host registry), failing closed if `code_binding`'s host
+    /// registry fingerprint does not match the active execution host's registry.
+    ///
+    /// Fast no-op when `code_binding` already matches the active binding.
+    fn set_code_cache_binding(&mut self, code_binding: CodeCacheBinding) -> Result<(), ChainError> {
+        let expected_fp = self.execution_profile.as_ref().map_or_else(
+            || antelope_wasm_frontend::HostFunctionRegistry::builtin().fingerprint(),
+            |p| p.host_registry().fingerprint(),
+        );
+        if code_binding.host_registry_fingerprint() != expected_fp {
+            return Err(ChainError::Spec(format!(
+                "compiled-code binding host registry fingerprint {} does not match active host registry fingerprint {}",
+                code_binding.host_registry_fingerprint(),
+                expected_fp
+            )));
+        }
+        if code_binding == self.code_binding {
+            return Ok(());
+        }
+        self.evictions_before_rebuild = self
+            .evictions_before_rebuild
+            .saturating_add(self.backend.evictions());
+        self.backend = EngineBackend::build(
+            self.tier,
+            &self.active_wasm_cfg,
+            self.cranelift_cache_dir.as_deref(),
+            self.module_cache_cap,
+            self.execution_profile.as_ref(),
+            &code_binding,
+        )?;
+        self.code_binding_id = intern_code_binding(&code_binding);
+        self.code_binding = code_binding;
+        Ok(())
+    }
+
+    #[inline]
+    fn code_cache_binding(&self) -> &CodeCacheBinding {
+        &self.code_binding
+    }
+
+    /// Fails closed whenever the cache's compiled-code binding does not match the chain spec's
+    /// profile identifier so a non-Spring spec can never silently prepare or persist `.aclr`
+    /// artifacts under `"spring"`.
+    #[inline]
+    fn verify_binding_matches_spec_profile(
+        &self,
+        spec_profile: &str,
+        block_num: u32,
+    ) -> Result<(), ChainError> {
+        let bound = self.code_binding.profile_id();
+        if bound != spec_profile {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "compiled-code cache binding profile_id `{bound}` does not match chain spec profile `{spec_profile}`"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// In-memory prepared-module key of `(code_hash, vm_type, vm_version)` under the active
+    /// compiled-code binding.
+    #[inline]
+    const fn module_key(
+        &self,
+        code_hash: Checksum256,
+        vm_type: u8,
+        vm_version: u8,
+    ) -> PreparedModuleKey {
+        PreparedModuleKey::new(code_hash, vm_type, vm_version, self.code_binding_id)
     }
 
     #[inline]
@@ -861,6 +1022,7 @@ impl PreparedCache {
                 Some(dir.as_path()),
                 self.module_cache_cap,
                 self.execution_profile.as_ref(),
+                &self.code_binding,
             )?;
         }
         self.cranelift_cache_dir = Some(dir);
@@ -910,6 +1072,7 @@ impl PreparedCache {
                 self.cranelift_cache_dir.as_deref(),
                 self.module_cache_cap,
                 self.execution_profile.as_ref(),
+                &self.code_binding,
             )?;
             self.active_wasm_cfg = *wasm_cfg;
         }
@@ -928,7 +1091,7 @@ impl PreparedCache {
         if *wasm_cfg != self.active_wasm_cfg {
             return None;
         }
-        let key = (code_hash, vm_type, vm_version);
+        let key = self.module_key(code_hash, vm_type, vm_version);
         match &self.backend {
             EngineBackend::Wasmi { modules, .. } => {
                 modules.lookup_slot(&key).map(|(slot, _)| (slot, false))
@@ -967,6 +1130,7 @@ impl PreparedCache {
             custom_intrinsics,
             &[],
             allow_modern_profile,
+            antelope_primitives::SPRING_PROFILE_ID,
             block_num,
             None,
         ) {
@@ -1000,9 +1164,11 @@ impl PreparedCache {
         custom_intrinsics: &[&str],
         active_feature_digests: &[Checksum256],
         allow_modern_profile: bool,
+        spec_profile: &str,
         block_num: u32,
         wait_until: Option<Instant>,
     ) -> Result<(usize, bool), PrepareMissError> {
+        self.verify_binding_matches_spec_profile(spec_profile, block_num)?;
         let profile = ProfileId::new(vm_type, vm_version);
         let valid_profile = profile.is_legacy()
             || (allow_modern_profile && profile.is_modern())
@@ -1022,7 +1188,7 @@ impl PreparedCache {
             enabled_custom_intrinsics: custom_intrinsics,
             active_feature_digests,
         };
-        let key = (code_hash, vm_type, vm_version);
+        let key = self.module_key(code_hash, vm_type, vm_version);
         match &mut self.backend {
             EngineBackend::Wasmi {
                 frontend,
@@ -1185,11 +1351,13 @@ impl PreparedCache {
         whitelisted: &[&str],
         custom_intrinsics: &[&str],
         active_feature_digests: &[Checksum256],
+        spec_profile: &str,
         block_num: u32,
         wait_until: Option<Instant>,
     ) -> Result<usize, PrepareMissError> {
+        self.verify_binding_matches_spec_profile(spec_profile, block_num)?;
         let profile = ProfileId::new(vm_type, vm_version);
-        let key = (code_hash, vm_type, vm_version);
+        let key = self.module_key(code_hash, vm_type, vm_version);
         let sw_frontend = match &self.execution_profile {
             Some(p) => WasmFrontend::for_in_module_softfloat_with_profile(Arc::clone(p)),
             None => WasmFrontend::for_in_module_softfloat(),
@@ -1267,7 +1435,7 @@ impl PreparedCache {
         if was_hit {
             self.hits = self.hits.saturating_add(1);
         }
-        let key = (code_hash, vm_type, vm_version);
+        let key = self.module_key(code_hash, vm_type, vm_version);
         let tier_name = self.tier.as_str();
         match &mut self.backend {
             EngineBackend::Wasmi {
@@ -1511,6 +1679,32 @@ impl LegacyBlockExecutor {
         self.capture_tx_access_log
     }
 
+    /// Binds this executor's compiled-code caches (in-memory interned key and on-disk `.aclr`
+    /// envelopes) to `code_binding`.
+    pub fn set_code_cache_binding(
+        &mut self,
+        code_binding: CodeCacheBinding,
+    ) -> Result<(), ChainError> {
+        self.wasm_cache.set_code_cache_binding(code_binding)
+    }
+
+    /// Returns the active compiled-code cache binding for this executor.
+    #[must_use]
+    pub fn code_cache_binding(&self) -> &CodeCacheBinding {
+        self.wasm_cache.code_cache_binding()
+    }
+
+    /// Configures an on-disk directory for verified `.aclr` OOP Cranelift artifacts.
+    pub fn set_cranelift_cache_dir(&mut self, dir: PathBuf) -> Result<(), ChainError> {
+        self.wasm_cache.set_cranelift_cache_dir(dir)
+    }
+
+    /// Returns the configured on-disk `.aclr` Cranelift cache directory, if any.
+    #[must_use]
+    pub fn cranelift_cache_dir(&self) -> Option<&Path> {
+        self.wasm_cache.cranelift_cache_dir.as_deref()
+    }
+
     /// Execute in an open block session without committing it. The caller must pass the
     /// authenticated parent's feature set and the active schedule selected for this block.
     #[allow(clippy::too_many_arguments)]
@@ -1527,6 +1721,8 @@ impl LegacyBlockExecutor {
     ) -> Result<LegacyBlockExecution, ChainError> {
         let header = &block.signed_header.header;
         let block_num = block.block_num();
+        self.wasm_cache
+            .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
         let pending_slot = header.timestamp;
         let pending_block_time_us =
             spec.timing
@@ -2307,18 +2503,54 @@ pub struct SavannaChainController<B: FinalizedBackend> {
 impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Configures a custom [`ExecutionProfile`] and [`HostDispatchTable`] (e.g., for
     /// non-Spring profiles such as `test_v0`) for both `setcode` validation and `apply`
-    /// execution, clearing any previously cached modules.
+    /// execution, clearing any previously cached modules, and binds compiled code to
+    /// `code_binding` (the profile module's `profile_id`, name and version, and the
+    /// profile's host registry fingerprint).
     ///
     /// Fails closed if the profile's host-function registry fingerprint does not match
-    /// the dispatch table's fingerprint.
+    /// the dispatch table's fingerprint or the binding's.
     pub fn with_execution_host(
         mut self,
         profile: Arc<dyn ExecutionProfile>,
         dispatch_table: Arc<HostDispatchTable>,
+        code_binding: CodeCacheBinding,
     ) -> Result<Self, ChainError> {
+        let spec_profile = self.spec.extensions.profile.as_str();
+        if code_binding.profile_id() != spec_profile {
+            return Err(ChainError::Spec(format!(
+                "compiled-code binding profile_id `{}` does not match chain spec profile `{spec_profile}`",
+                code_binding.profile_id()
+            )));
+        }
         self.wasm_cache
-            .set_execution_host(profile, dispatch_table)?;
+            .set_execution_host(profile, dispatch_table, code_binding)?;
         Ok(self)
+    }
+
+    /// Binds this controller's compiled-code caches (in-memory interned key and on-disk
+    /// `.aclr` envelopes) to `code_binding`.
+    ///
+    /// Fails closed if `code_binding`'s `profile_id` does not match the chain spec's profile
+    /// or its host registry fingerprint does not match the active execution host's registry.
+    /// No-op when `code_binding` already matches.
+    pub fn set_code_cache_binding(
+        &mut self,
+        code_binding: CodeCacheBinding,
+    ) -> Result<(), ChainError> {
+        let spec_profile = self.spec.extensions.profile.as_str();
+        if code_binding.profile_id() != spec_profile {
+            return Err(ChainError::Spec(format!(
+                "compiled-code binding profile_id `{}` does not match chain spec profile `{spec_profile}`",
+                code_binding.profile_id()
+            )));
+        }
+        self.wasm_cache.set_code_cache_binding(code_binding)
+    }
+
+    /// Returns the active compiled-code cache binding for this controller.
+    #[must_use]
+    pub fn code_cache_binding(&self) -> &CodeCacheBinding {
+        self.wasm_cache.code_cache_binding()
     }
 
     /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
@@ -8961,6 +9193,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             &custom_refs,
                             &active_feature_digests,
                             allow_modern_profile,
+                            env.spec.extensions.profile.as_str(),
                             env.block_num,
                             wait_until,
                         ) {
@@ -9102,6 +9335,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             wl_refs,
                             &custom_refs,
                             &active_feature_digests,
+                            env.spec.extensions.profile.as_str(),
                             env.block_num,
                             tx_deadline.hard_cap,
                         ) {
@@ -11898,10 +12132,12 @@ mod tests {
 
         let mut cache = PreparedCache::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)
             .expect("prepared cache");
+        let binding = CodeCacheBinding::new("test_v0", "chain-probe", "0.1.0", table.fingerprint())
+            .expect("binding");
 
         // Mismatched profile (Spring LegacyProfile) vs custom dispatch table MUST fail closed!
         let err = cache
-            .set_execution_host(Arc::new(LegacyProfile), Arc::clone(&table))
+            .set_execution_host(Arc::new(LegacyProfile), Arc::clone(&table), binding.clone())
             .expect_err("fingerprint mismatch must fail closed");
         assert!(
             err.to_string().contains("fingerprint"),
@@ -11913,8 +12149,22 @@ mod tests {
             ProfileId::LEGACY,
             table.registry_arc(),
         ));
+
+        // A binding naming another host registry than the profile's MUST fail closed too.
+        let err = cache
+            .set_execution_host(
+                Arc::clone(&profile),
+                Arc::clone(&table),
+                CodeCacheBinding::spring_builtin(),
+            )
+            .expect_err("binding fingerprint mismatch must fail closed");
+        assert!(
+            err.to_string().contains("compiled-code binding"),
+            "unexpected error: {err}"
+        );
+
         cache
-            .set_execution_host(profile, Arc::clone(&table))
+            .set_execution_host(profile, Arc::clone(&table), binding)
             .expect("matched execution host succeeds");
         assert_eq!(
             cache
@@ -11925,6 +12175,235 @@ mod tests {
             table.fingerprint()
         );
         assert!(cache.has_module_host_functions());
+    }
+
+    /// A module importing `env.pr4_gated`, a module host function linkable only while the
+    /// protocol feature `PR4_GATE_DIGEST` is active.
+    const PR4_GATED_WAT: &str = r#"(module
+        (import "env" "pr4_gated" (func $g (param i64) (result i64)))
+        (memory 1)
+        (export "memory" (memory 0))
+        (func (export "apply") (param i64 i64 i64)
+            (drop (call $g (local.get 2)))))"#;
+    const PR4_GATE_DIGEST: [u8; 32] = [0x5a; 32];
+
+    fn pr4_gated_host() -> (Arc<dyn ExecutionProfile>, Arc<HostDispatchTable>) {
+        use antelope_host::HostDispatchTableBuilder;
+        use antelope_wasm_frontend::{
+            HostActivation, ModuleHostFunctionSpec, RegistryExecutionProfile, WasmValType,
+        };
+        let table = Arc::new(
+            HostDispatchTableBuilder::new()
+                .register(
+                    ModuleHostFunctionSpec::new(
+                        "pr4_gated",
+                        vec![WasmValType::I64],
+                        vec![WasmValType::I64],
+                        HostActivation::ProtocolFeature(Checksum256::from_bytes(PR4_GATE_DIGEST)),
+                    ),
+                    |ctx| Ok(Some(ctx.args[0])),
+                )
+                .build()
+                .expect("gated dispatch table"),
+        );
+        let profile: Arc<dyn ExecutionProfile> = Arc::new(RegistryExecutionProfile::new(
+            ProfileId::LEGACY,
+            table.registry_arc(),
+        ));
+        (profile, table)
+    }
+
+    #[test]
+    fn step3_pr4_interned_binding_ids_are_stable_and_distinct_per_bound_field() {
+        let base = CodeCacheBinding::new("test_v0", "mod-a", "1", Checksum256::from_bytes([1; 32]))
+            .expect("binding");
+        let id = intern_code_binding(&base);
+        assert_eq!(
+            intern_code_binding(&base.clone()),
+            id,
+            "equal bindings share an ID"
+        );
+
+        let variants = [
+            CodeCacheBinding::new("test_v1", "mod-a", "1", Checksum256::from_bytes([1; 32])),
+            CodeCacheBinding::new("test_v0", "mod-b", "1", Checksum256::from_bytes([1; 32])),
+            CodeCacheBinding::new("test_v0", "mod-a", "2", Checksum256::from_bytes([1; 32])),
+            CodeCacheBinding::new("test_v0", "mod-a", "1", Checksum256::from_bytes([2; 32])),
+        ];
+        let mut seen = vec![id];
+        for variant in variants {
+            let variant_id = intern_code_binding(&variant.expect("binding"));
+            assert!(
+                !seen.contains(&variant_id),
+                "a binding differing in one field must get its own ID"
+            );
+            seen.push(variant_id);
+        }
+
+        // The bound key alone keeps two bindings apart, with no cache rebuild in between.
+        let mut lru: PreparedModuleLru<PreparedModuleKey, u8> = PreparedModuleLru::new(4);
+        let code_hash = Checksum256::from_bytes([9; 32]);
+        lru.insert(PreparedModuleKey::new(code_hash, 0, 0, seen[0]), 1);
+        assert!(
+            lru.lookup_slot(&PreparedModuleKey::new(code_hash, 0, 0, seen[0]))
+                .is_some()
+        );
+        for other in &seen[1..] {
+            assert!(
+                lru.lookup_slot(&PreparedModuleKey::new(code_hash, 0, 0, *other))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn step3_pr4_set_execution_host_rebuilds_cache_and_rebinds_key() {
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let digests = [Checksum256::from_bytes(PR4_GATE_DIGEST)];
+        let wasm = wat::parse_str(PR4_GATED_WAT).expect("wat");
+        let code_hash = Checksum256::from_bytes([0x44; 32]);
+        let (profile, table) = pr4_gated_host();
+        let mut cache = PreparedCache::new(ExecutionTier::Wasmi, &cfg, None).expect("cache");
+        assert_eq!(
+            cache.code_binding_id,
+            intern_code_binding(&CodeCacheBinding::spring_builtin()),
+            "a cache starts bound to the built-in Spring module and registry"
+        );
+
+        let first =
+            CodeCacheBinding::new("test_v0", "pr4-a", "1", table.fingerprint()).expect("binding");
+        cache
+            .set_execution_host(Arc::clone(&profile), Arc::clone(&table), first)
+            .expect("first host");
+        let first_key = cache.module_key(code_hash, 0, 0);
+        cache
+            .prepare_on_miss_until(
+                code_hash,
+                0,
+                0,
+                &wasm,
+                &cfg,
+                &[],
+                &[],
+                &digests,
+                false,
+                "test_v0",
+                1,
+                None,
+            )
+            .map_err(|_| "prepare")
+            .expect("prepare under first host");
+        assert_eq!(cache.stats().cached_modules, 1);
+        assert!(cache.lookup_cached_slot(code_hash, 0, 0, &cfg).is_some());
+
+        // Same profile and registry, another module version: the cache is rebuilt AND the
+        // key changes, so neither guard depends on the other.
+        let second =
+            CodeCacheBinding::new("test_v0", "pr4-a", "2", table.fingerprint()).expect("binding");
+        cache
+            .set_execution_host(profile, table, second)
+            .expect("second host");
+        assert_eq!(
+            cache.stats().cached_modules,
+            0,
+            "set_execution_host rebuilds"
+        );
+        assert_ne!(cache.module_key(code_hash, 0, 0), first_key);
+        assert!(cache.lookup_cached_slot(code_hash, 0, 0, &cfg).is_none());
+    }
+
+    #[test]
+    fn step3_pr4_failed_prepare_is_not_cached_across_feature_activation() {
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let wasm = wat::parse_str(PR4_GATED_WAT).expect("wat");
+        let code_hash = Checksum256::from_bytes([0x44; 32]);
+        let (profile, table) = pr4_gated_host();
+        let binding = CodeCacheBinding::new("test_v0", "pr4-gate", "1", table.fingerprint())
+            .expect("binding");
+        let mut cache = PreparedCache::new(ExecutionTier::Wasmi, &cfg, None).expect("cache");
+        cache
+            .set_execution_host(profile, table, binding)
+            .expect("host");
+
+        // Feature inactive: the import is not linkable and nothing is cached.
+        for block_num in [10, 11] {
+            let failed = cache.prepare_on_miss_until(
+                code_hash,
+                0,
+                0,
+                &wasm,
+                &cfg,
+                &[],
+                &[],
+                &[],
+                false,
+                "test_v0",
+                block_num,
+                None,
+            );
+            assert!(failed.is_err(), "inactive feature must refuse the import");
+            assert_eq!(cache.stats().cached_modules, 0);
+            assert!(cache.lookup_cached_slot(code_hash, 0, 0, &cfg).is_none());
+        }
+
+        // The next block activates the feature: the same key prepares, because the earlier
+        // failure was never recorded against it.
+        cache
+            .prepare_on_miss_until(
+                code_hash,
+                0,
+                0,
+                &wasm,
+                &cfg,
+                &[],
+                &[],
+                &[Checksum256::from_bytes(PR4_GATE_DIGEST)],
+                false,
+                "test_v0",
+                12,
+                None,
+            )
+            .map_err(|_| "prepare")
+            .expect("prepare after activation");
+        assert_eq!(cache.stats().cached_modules, 1);
+    }
+
+    #[test]
+    fn step3_pr4_unbound_non_spring_spec_refuses_to_prepare() {
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let wasm = wat::parse_str(
+            r#"(module (memory 1) (export "memory" (memory 0)) (func (export "apply") (param i64 i64 i64)))"#,
+        )
+        .expect("wat");
+        let code_hash = Checksum256::from_bytes([0x55; 32]);
+        // A freshly constructed cache defaults to `spring_builtin()`.
+        let mut cache = PreparedCache::new(ExecutionTier::Wasmi, &cfg, None).expect("cache");
+        let err = cache
+            .prepare_on_miss_until(
+                code_hash,
+                0,
+                0,
+                &wasm,
+                &cfg,
+                &[],
+                &[],
+                &[],
+                false,
+                "test_v0",
+                1,
+                None,
+            )
+            .expect_err("unbound cache must refuse non-Spring spec profile");
+        match err {
+            PrepareMissError::Chain(ChainError::ValidationFailed { reason, .. }) => {
+                assert!(
+                    reason.contains("spring") && reason.contains("test_v0"),
+                    "unexpected error: {reason}"
+                );
+            }
+            _ => panic!("expected ValidationFailed on profile mismatch"),
+        }
+        assert_eq!(cache.stats().cached_modules, 0);
     }
 }
 

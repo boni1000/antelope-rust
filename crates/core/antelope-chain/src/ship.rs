@@ -978,23 +978,19 @@ pub fn write_ship_full_state_deltas<B: FinalizedBackend, W: Write>(
     out: &mut W,
     progress: &mut dyn FnMut(&'static str, u64),
 ) -> Result<ShipFullStateSummary, ChainError> {
-    if !state.is_overlay_empty() {
-        return Err(ChainError::ValidationFailed {
-            block_num,
-            reason: "write_ship_full_state_deltas requires an empty uncommitted/reversible overlay"
-                .into(),
-        });
-    }
-
-    write_ship_state_deltas(SlotMap::spring_ref(), state, block_num, out, progress)
+    crate::ship_registry::ShipTableRegistry::spring()
+        .write_full_state_deltas(state, block_num, out, progress)
 }
 
 /// Streams block #1's state, including seeded rows still in the genesis overlay.
-pub fn write_ship_genesis_deltas<B: FinalizedBackend, W: Write>(
+///
+/// `pub(crate)` only: external callers MUST go through [`crate::ShipTableRegistry::write_genesis_deltas`].
+#[allow(dead_code)]
+pub(crate) fn write_ship_genesis_deltas<B: FinalizedBackend, W: Write>(
     state: &ChainState<B>,
     out: &mut W,
 ) -> Result<ShipFullStateSummary, ChainError> {
-    write_ship_state_deltas(SlotMap::spring_ref(), state, 1, out, &mut |_, _| {})
+    crate::ship_registry::ShipTableRegistry::spring().write_genesis_deltas(state, out)
 }
 
 pub(crate) fn write_ship_state_deltas<B: FinalizedBackend, W: Write>(

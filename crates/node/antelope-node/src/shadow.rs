@@ -1765,6 +1765,28 @@ pub async fn run_shadow_with_profile_and_features(
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<ProtocolFeatureRegistry>,
 ) -> Result<ShadowReport> {
+    anyhow::ensure!(
+        resolved_profile.is_spring(),
+        "non-Spring profile '{}' requires an explicit startup SnapshotSectionRegistry",
+        resolved_profile.profile_id()
+    );
+    run_shadow_with_profile_features_and_snapshot_registry(
+        cfg,
+        resolved_profile,
+        feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
+    )
+    .await
+}
+
+/// Same as [`run_shadow_with_profile_and_features`] using an explicitly constructed startup
+/// [`antelope_state::SnapshotSectionRegistry`].
+pub async fn run_shadow_with_profile_features_and_snapshot_registry(
+    cfg: ShadowConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
+) -> Result<ShadowReport> {
     resolved_profile.verify_matches_spec(&cfg.spec)?;
     let (_tx, rx, sig_handle) = spawn_shutdown_signal_listener();
     let res = run_shadow_tuned_with_profile(
@@ -1773,6 +1795,7 @@ pub async fn run_shadow_with_profile_and_features(
         rx,
         resolved_profile,
         feature_registry,
+        snapshot_registry,
     )
     .await;
     sig_handle.abort();
@@ -1788,8 +1811,15 @@ pub(crate) async fn run_shadow_tuned(
     let resolved_profile =
         crate::profile_registry::ProfileRegistry::builtin_spring_only().resolve_spec(&cfg.spec)?;
     let feature_registry = ProtocolFeatureRegistry::for_spec(&cfg.spec)?;
-    run_shadow_tuned_with_profile(cfg, tuning, shutdown_rx, resolved_profile, feature_registry)
-        .await
+    run_shadow_tuned_with_profile(
+        cfg,
+        tuning,
+        shutdown_rx,
+        resolved_profile,
+        feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
+    )
+    .await
 }
 
 pub(crate) async fn run_shadow_tuned_with_profile(
@@ -1798,9 +1828,21 @@ pub(crate) async fn run_shadow_tuned_with_profile(
     shutdown_rx: watch::Receiver<bool>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
 ) -> Result<ShadowReport> {
     cfg.spec.validate().context("invalid chain specification")?;
     resolved_profile.verify_matches_spec(&cfg.spec)?;
+    anyhow::ensure!(
+        snapshot_registry.profile_id() == resolved_profile.profile_id(),
+        "snapshot section registry was built for profile '{}', but the resolved profile is '{}'",
+        snapshot_registry.profile_id(),
+        resolved_profile.profile_id()
+    );
+    anyhow::ensure!(
+        snapshot_registry.slot_map() == &resolved_profile.slot_map(),
+        "snapshot section registry slot map does not match resolved profile '{}'",
+        resolved_profile.profile_id()
+    );
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
         "chain_id must not be all zeros"
@@ -1862,6 +1904,9 @@ pub(crate) async fn run_shadow_tuned_with_profile(
 
     let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
     let expected_slot_map = resolved_profile.slot_map();
+    let code_binding = resolved_profile
+        .default_code_cache_binding()
+        .context("failed deriving shadow compiled-code cache binding")?;
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
@@ -1878,12 +1923,16 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                     &expected_slot_map,
                 )
                 .context("in-memory shadow state identity/slot-map verification failed")?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .context("in-memory shadow state snapshot registry activation failed")?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                code_binding,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1918,12 +1967,21 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                         path.display()
                     )
                 })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "shadow redb state snapshot registry activation failed at {}",
+                        path.display()
+                    )
+                })?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                code_binding,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1966,12 +2024,21 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                         path.display()
                     )
                 })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "shadow mdbx state snapshot registry activation failed at {}",
+                        path.display()
+                    )
+                })?;
             run_shadow_with_state_tuned(
                 &cfg,
                 &snap_path,
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                code_binding,
                 &rpc_client,
                 max_rpc_bytes,
                 ref_head,
@@ -1996,6 +2063,7 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     mut state: ChainState<B>,
     feature_registry: Arc<ProtocolFeatureRegistry>,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
+    code_binding: antelope_chain::CodeCacheBinding,
     rpc_client: &Client,
     max_rpc_bytes: usize,
     initial_ref_head: u32,
@@ -2062,6 +2130,8 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     .context("failed initializing SavannaChainController from v8 snapshot")?;
     ctrl.set_ship_table_registry(ship_table_registry)
         .context("failed configuring SHiP table registry on shadow controller")?;
+    ctrl.set_code_cache_binding(code_binding)
+        .context("failed binding shadow controller compiled-code cache")?;
     ctrl.set_contracts_console(cfg.contracts_console);
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to

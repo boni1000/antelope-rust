@@ -71,8 +71,15 @@ pub use antelope_chain::{
     ShipTableRegistry,
 };
 pub use antelope_state::{
-    ModuleSlotEntry, ModuleTableCachePolicy, ModuleTableDeclaration, ProfileStorageOptions,
-    ProfileStorageSchema, ResolvedSlot, SlotMap, SlotMapError, SlotResolveError,
+    CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,
+    CoreSectionDescriptor, MODULE_META_KEY_PREFIX, ModuleMetaKey, ModuleSectionOutput,
+    ModuleSectionReadFn, ModuleSectionWriteFn, ModuleSlotEntry, ModuleSnapshotError,
+    ModuleSnapshotSection, ModuleSnapshotSectionInput, ModuleSnapshotTableReader,
+    ModuleSnapshotTableWriter, ModuleTableCachePolicy, ModuleTableDeclaration,
+    ProfileSnapshotSchema, ProfileStorageOptions, ProfileStorageSchema, ResolvedSlot,
+    SNAPSHOT_HEADER_SECTION, SPRING_CORE_SECTIONS, SlotMap, SlotMapError, SlotResolveError,
+    SnapshotRegistryError, SnapshotSectionRegistry, normalize_section_name,
+    validate_meta_key_suffix,
 };
 pub use cli::{Cli, Commands, run, run_with_registry};
 pub use profile_registry::{

@@ -203,10 +203,14 @@ where
         "archive block #1 differs from the specified genesis"
     );
 
+    let code_binding = resolved_profile
+        .default_code_cache_binding()
+        .context("failed deriving genesis replay compiled-code cache binding")?;
     let mut engine = engine::Engine::new_with_ship_registry(
         &spec,
         &genesis,
         engine,
+        code_binding,
         std::sync::Arc::clone(resolved_profile.ship_registry().tables()),
     )?;
     disk_guard.check()?;
@@ -386,8 +390,12 @@ mod tests {
     ) -> Result<Vec<u8>> {
         use antelope_state::{ChainState, ReversibleLimits, SnapshotInput};
 
-        let mut engine =
-            engine::Engine::new(spec, genesis, antelope_chain::exec::ExecutionTier::Wasmi)?;
+        let mut engine = engine::Engine::new(
+            spec,
+            genesis,
+            antelope_chain::exec::ExecutionTier::Wasmi,
+            antelope_chain::CodeCacheBinding::spring_builtin(),
+        )?;
         let mut parent = genesis.genesis_block_id;
         for height in 2..=100 {
             let raw = expected.get_block(height)?.unwrap().raw_block.unwrap();

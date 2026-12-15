@@ -2434,6 +2434,7 @@ fn run_scaffold(cli: Cli, registry: &ProfileRegistry<'_>) -> Result<()> {
 async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
+    let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
@@ -2496,9 +2497,13 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
         disk_guard,
     };
 
-    let _report =
-        replay::run_replay_with_profile_and_features(cfg, resolved_profile, feature_registry)
-            .await?;
+    let _report = replay::run_replay_with_profile_features_and_snapshot_registry(
+        cfg,
+        resolved_profile,
+        feature_registry,
+        snapshot_registry,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2525,6 +2530,7 @@ fn parse_shadow_table_spec(raw: &str) -> Result<ShadowTableCheck> {
 async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
+    let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
@@ -2588,9 +2594,13 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
         contracts_console: args.contracts_console,
     };
 
-    let _report =
-        shadow::run_shadow_with_profile_and_features(cfg, resolved_profile, feature_registry)
-            .await?;
+    let _report = shadow::run_shadow_with_profile_features_and_snapshot_registry(
+        cfg,
+        resolved_profile,
+        feature_registry,
+        snapshot_registry,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2621,6 +2631,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
     // and still BEFORE initializing file logging or touching disk/network (Constraint #11).
     registry.validate_node_config(resolved_profile, &spec, &NodeProfileConfigView::new(&opts))?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
+    let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     // Chain HTTP route declarations of every compiled-in module are validated fail closed here,
     // still BEFORE touching disk or network; the registry is immutable thereafter.
     let http_route_registry = std::sync::Arc::new(
@@ -2775,6 +2786,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
             read_window_time_us: opts.read_only_trx.read_window_time_us,
         },
         http_route_registry: Some(http_route_registry),
+        snapshot_registry: Some(snapshot_registry),
         ..ProducerNodeConfig::default()
     };
 

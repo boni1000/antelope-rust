@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use antelope_chain::{
-    BlockFinalityData, SavannaChainController, ShipTableRegistry,
+    BlockFinalityData, CodeCacheBinding, SavannaChainController, ShipTableRegistry,
     exec::{ExecutionTier, LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::LegacyReplayState,
     ship::ShipBlockDeltas,
@@ -24,6 +24,7 @@ type ReplayDb = ChainState<Arc<MemBackend>>;
 struct Legacy {
     replay: LegacyReplayState,
     executor: LegacyBlockExecutor,
+    code_binding: CodeCacheBinding,
     db: ReplayDb,
     tier: ExecutionTier,
 }
@@ -57,14 +58,22 @@ impl Engine {
         spec: &ChainSpec,
         genesis: &LegacySpringGenesisState,
         tier: ExecutionTier,
+        code_binding: CodeCacheBinding,
     ) -> Result<Self> {
-        Self::new_with_ship_registry(spec, genesis, tier, ShipTableRegistry::spring_shared())
+        Self::new_with_ship_registry(
+            spec,
+            genesis,
+            tier,
+            code_binding,
+            ShipTableRegistry::spring_shared(),
+        )
     }
 
     pub(super) fn new_with_ship_registry(
         spec: &ChainSpec,
         genesis: &LegacySpringGenesisState,
         tier: ExecutionTier,
+        code_binding: CodeCacheBinding,
         ship_table_registry: Arc<ShipTableRegistry>,
     ) -> Result<Self> {
         let mut db =
@@ -79,11 +88,13 @@ impl Engine {
             replay.block_id() == genesis.genesis_block_id,
             "legacy genesis block ID mismatch"
         );
-        let executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
+        let mut executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
+        executor.set_code_cache_binding(code_binding.clone())?;
         Ok(Self {
             phase: Phase::Legacy(Box::new(Legacy {
                 replay,
                 executor,
+                code_binding,
                 db,
                 tier,
             })),
@@ -168,6 +179,7 @@ impl Engine {
         controller
             .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
             .context("failed configuring SHiP table registry after genesis replay handoff")?;
+        controller.set_code_cache_binding(legacy.code_binding)?;
         self.phase = Phase::Savanna {
             controller: Box::new(controller),
             #[cfg(test)]
@@ -258,7 +270,13 @@ mod tests {
                 .unwrap();
         let genesis =
             resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None).unwrap();
-        let engine = Engine::new(&spec, &genesis, ExecutionTier::Wasmi).unwrap();
+        let engine = Engine::new(
+            &spec,
+            &genesis,
+            ExecutionTier::Wasmi,
+            CodeCacheBinding::spring_builtin(),
+        )
+        .unwrap();
         (spec, engine)
     }
 

@@ -936,6 +936,28 @@ pub async fn run_replay_with_profile_and_features(
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
 ) -> Result<ReplayReport> {
+    anyhow::ensure!(
+        resolved_profile.is_spring(),
+        "non-Spring profile '{}' requires an explicit startup SnapshotSectionRegistry",
+        resolved_profile.profile_id()
+    );
+    run_replay_with_profile_features_and_snapshot_registry(
+        cfg,
+        resolved_profile,
+        feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
+    )
+    .await
+}
+
+/// Same as [`run_replay_with_profile_and_features`] using an explicitly constructed startup
+/// [`antelope_state::SnapshotSectionRegistry`].
+pub async fn run_replay_with_profile_features_and_snapshot_registry(
+    cfg: ReplayConfig,
+    resolved_profile: crate::profile_registry::ResolvedProfile,
+    feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
+) -> Result<ReplayReport> {
     let check_interval = cfg.disk_guard.check_interval();
     let probe_timeout = cfg.disk_guard.probe_timeout();
     run_replay_inner_with_profile(
@@ -943,6 +965,7 @@ pub async fn run_replay_with_profile_and_features(
         Arc::new(OsDiskSpaceProber),
         resolved_profile,
         feature_registry,
+        snapshot_registry,
         check_interval,
         probe_timeout,
         |_| {},
@@ -965,6 +988,7 @@ pub async fn run_replay_with_prober(
         prober,
         resolved_profile,
         feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
         check_interval,
         probe_timeout,
         |_| {},
@@ -991,6 +1015,7 @@ where
         prober,
         resolved_profile,
         feature_registry,
+        antelope_state::SnapshotSectionRegistry::spring(),
         check_interval,
         probe_timeout,
         after_block,
@@ -998,11 +1023,13 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_replay_inner_with_profile<F>(
     cfg: ReplayConfig,
     prober: Arc<dyn DiskSpaceProber>,
     resolved_profile: crate::profile_registry::ResolvedProfile,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
+    snapshot_registry: Arc<antelope_state::SnapshotSectionRegistry>,
     check_interval: Duration,
     probe_timeout: Duration,
     after_block: F,
@@ -1012,6 +1039,17 @@ where
 {
     cfg.spec.validate().context("invalid chain specification")?;
     resolved_profile.verify_matches_spec(&cfg.spec)?;
+    anyhow::ensure!(
+        snapshot_registry.profile_id() == resolved_profile.profile_id(),
+        "snapshot section registry was built for profile '{}', but the resolved profile is '{}'",
+        snapshot_registry.profile_id(),
+        resolved_profile.profile_id()
+    );
+    anyhow::ensure!(
+        snapshot_registry.slot_map() == &resolved_profile.slot_map(),
+        "snapshot section registry slot map does not match resolved profile '{}'",
+        resolved_profile.profile_id()
+    );
     cfg.disk_guard.validate()?;
     anyhow::ensure!(
         cfg.chain_id != Checksum256::ZERO,
@@ -1046,6 +1084,9 @@ where
     };
 
     let expected_identity = resolved_profile.persisted_identity(cfg.chain_id);
+    let code_binding = resolved_profile
+        .default_code_cache_binding()
+        .context("failed deriving replay compiled-code cache binding")?;
 
     // Strictly read-only block-log identity guard for offline `--blocks-file`:
     // never stamps an unstamped directory, and refuses a stamped block log directory (or sibling
@@ -1101,12 +1142,16 @@ where
                     &expected_slot_map,
                 )
                 .context("in-memory replay state identity/slot-map verification failed")?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .context("in-memory replay state snapshot registry activation failed")?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                code_binding,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1138,12 +1183,21 @@ where
                         redb_path.display()
                     )
                 })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "replay redb state snapshot registry activation failed at {}",
+                        redb_path.display()
+                    )
+                })?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                code_binding,
                 tx_access_writer,
                 &disk_guard,
                 after_block,
@@ -1189,18 +1243,20 @@ where
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
             let load_opts = replay_snapshot_load_options(&cfg, Some(mdbx_path))?;
             let t_load = Instant::now();
-            let load_summary = antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir(
-                mdbx_path,
-                mdbx_options,
-                SnapshotInput::Path(&snapshot_path),
-                load_opts,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to bulk-import Spring snapshot from {}",
-                    snapshot_path.display()
+            let load_summary =
+                antelope_state::MdbxBackend::bulk_import_v8_snapshot_into_dir_with_registry(
+                    mdbx_path,
+                    mdbx_options,
+                    SnapshotInput::Path(&snapshot_path),
+                    load_opts,
+                    Arc::clone(&snapshot_registry),
                 )
-            })?;
+                .with_context(|| {
+                    format!(
+                        "failed to bulk-import Spring snapshot from {}",
+                        snapshot_path.display()
+                    )
+                })?;
             disk_guard.check()?;
             let mut state = ChainState::open_mdbx_with_options(
                 mdbx_path,
@@ -1220,11 +1276,20 @@ where
                         mdbx_path.display()
                     )
                 })?;
+            state
+                .activate_snapshot_registry(snapshot_registry)
+                .with_context(|| {
+                    format!(
+                        "replay mdbx state snapshot registry activation failed at {}",
+                        mdbx_path.display()
+                    )
+                })?;
             run_replay_with_loaded_state(
                 &cfg,
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                code_binding,
                 load_summary,
                 t_load,
                 tx_access_writer,
@@ -1540,6 +1605,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send, F>(
     mut state: ChainState<B>,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
+    code_binding: antelope_chain::CodeCacheBinding,
     tx_access_writer: Option<TxAccessLogWriter>,
     disk_guard: &PeriodicDiskGuard,
     after_block: F,
@@ -1568,6 +1634,7 @@ where
         state,
         feature_registry,
         ship_table_registry,
+        code_binding,
         load_summary,
         t_load,
         tx_access_writer,
@@ -1583,6 +1650,7 @@ async fn run_replay_with_loaded_state<B: FinalizedBackend + Send, F>(
     state: ChainState<B>,
     feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
+    code_binding: antelope_chain::CodeCacheBinding,
     load_summary: antelope_state::SnapshotLoadSummary,
     t_load: Instant,
     tx_access_writer: Option<TxAccessLogWriter>,
@@ -1637,6 +1705,8 @@ where
         &active_wasm_cfg,
         feature_registry,
         ship_table_registry,
+        code_binding,
+        None,
     )?;
     // PRR-054: this mode writes no block log (blocks come from an external source and the state
     // is a scratch copy of the snapshot), so there is no block-log-before-state ordering to

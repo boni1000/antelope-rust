@@ -6,9 +6,15 @@
 //!   (`antelope-cranelift-compiler`) with a hard wall-clock `compile_timeout_ms` timeout.
 //! - On timeout, crash, missing worker binary, or verification error, the child process is
 //!   killed and reaped cleanly and the caller transparently falls back to Winch.
-//! - Every `.cwasm` artifact is framed with `(magic, protocol_version, wasmtime_version,
-//!   config_fingerprint, code_hash, cwasm_sha256)` and verified BEFORE entering the single
-//!   `#[allow(unsafe_code)]` [`deserialize_verified_cwasm`] boundary.
+//! - Every `.cwasm` artifact is framed with `(magic, envelope format version, wasmtime_version,
+//!   profile_id, module name, module version, host_registry_fingerprint, config_fingerprint,
+//!   code_hash, cwasm_sha256)` and every field is verified BEFORE entering the single
+//!   `#[allow(unsafe_code)]` [`deserialize_verified_cwasm`] boundary. `code_hash` on the
+//!   envelope is the rewritten code hash.
+//! - The bound fields come from a [`CodeCacheBinding`]. The compiler process echoes them back
+//!   and the parent refuses any echo that differs from what it asked for. A cached file whose
+//!   bound fields differ from the caller's is a cache miss and a recompile, never a load: the
+//!   file name is a hint only.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -20,8 +26,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use antelope_primitives::{SPRING_MODULE_NAME, SPRING_MODULE_VERSION, SPRING_PROFILE_ID};
 use antelope_wasm_engine::Checksum256;
+use antelope_wasm_frontend::HostFunctionRegistry;
 use sha2::{Digest, Sha256};
+use thiserror::Error;
 use wasmtime::{Engine, Module, Precompiled};
 
 use crate::config_builder::{SharedCompilerSettings, WASMTIME_VERSION};
@@ -35,8 +44,13 @@ pub const IPC_REQ_MAGIC: [u8; 4] = *b"ACLC";
 /// Magic header for OOP compiler stdout responses and verified on-disk `.cwasm` envelopes.
 pub const IPC_RESP_MAGIC: [u8; 4] = *b"ACLR";
 
-/// Binary wire protocol version for `antelope-cranelift-compiler`.
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+/// Format version of the `antelope-cranelift-compiler` request, its response, and the
+/// on-disk `.aclr` envelope (which is byte-for-byte the success response).
+///
+/// Version 2 binds the [`CodeCacheBinding`] fields. A frame or file of any other version,
+/// version 1 included, is refused outright with no lenient parse: on disk that is a cache
+/// miss and a recompile.
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum accepted `.cwasm` payload size (128 MiB cap against corrupt IPC framing).
 const MAX_CWASM_BYTES: usize = 128 * 1024 * 1024;
@@ -44,12 +58,179 @@ const MAX_CWASM_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum accepted error message length from compiler worker.
 const MAX_ERR_BYTES: usize = 64 * 1024;
 
+/// Maximum accepted length of the Wasmtime version string in an envelope.
+const MAX_WASMTIME_VERSION_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length of each variable-length [`CodeCacheBinding`] field
+/// (`profile_id`, module name, module version). Checked before any allocation.
+pub const MAX_CODE_CACHE_BINDING_FIELD_BYTES: usize = 128;
+
+/// Bytes of a success envelope outside its variable-length fields: magic, version, status,
+/// four `u16` lengths, four 32-byte digests (host registry fingerprint, config fingerprint,
+/// rewritten code hash, `.cwasm` SHA-256), and the `u64` payload length.
+const ENVELOPE_FIXED_BYTES: usize = 4 + 4 + 1 + 4 * 2 + 4 * 32 + 8;
+
+/// Largest well-formed success envelope. Checked against a cached file's size before the
+/// file is read.
+pub const MAX_ENVELOPE_BYTES: usize = ENVELOPE_FIXED_BYTES
+    + MAX_WASMTIME_VERSION_BYTES
+    + 3 * MAX_CODE_CACHE_BINDING_FIELD_BYTES
+    + MAX_CWASM_BYTES;
+
+/// Why a [`CodeCacheBinding`] could not be built.
+#[derive(Debug, Clone, Eq, PartialEq, Error)]
+pub enum CodeCacheBindingError {
+    /// A variable-length field was empty.
+    #[error("compiled-code cache binding field `{field}` must not be empty")]
+    Empty {
+        /// Field name.
+        field: &'static str,
+    },
+    /// A variable-length field exceeded [`MAX_CODE_CACHE_BINDING_FIELD_BYTES`].
+    #[error(
+        "compiled-code cache binding field `{field}` is {len} bytes, above the {MAX_CODE_CACHE_BINDING_FIELD_BYTES}-byte maximum"
+    )]
+    TooLong {
+        /// Field name.
+        field: &'static str,
+        /// Observed UTF-8 byte length.
+        len: usize,
+    },
+    /// A variable-length field contained ASCII control characters.
+    #[error("compiled-code cache binding field `{field}` contains control characters")]
+    ControlCharacters {
+        /// Field name.
+        field: &'static str,
+    },
+}
+
+/// What a compiled `.cwasm` artifact is bound to besides its code and compiler configuration:
+/// the profile that owns the chain (`profile_id`), the profile module's `name` and `version`,
+/// and the fingerprint of the host-function registry the module was validated against (which
+/// covers each host function's precondition flags).
+///
+/// The binding is part of the on-disk cache key, is carried in every `.aclr` envelope, is
+/// echoed by the out-of-process compiler, and is checked before `Module::deserialize`. An
+/// artifact whose binding differs from the caller's is never loaded.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct CodeCacheBinding {
+    profile_id: String,
+    module_name: String,
+    module_version: String,
+    host_registry_fingerprint: [u8; 32],
+}
+
+impl CodeCacheBinding {
+    /// Builds a binding, refusing empty, oversized, or control-character fields.
+    pub fn new(
+        profile_id: impl Into<String>,
+        module_name: impl Into<String>,
+        module_version: impl Into<String>,
+        host_registry_fingerprint: Checksum256,
+    ) -> Result<Self, CodeCacheBindingError> {
+        let profile_id = profile_id.into();
+        let module_name = module_name.into();
+        let module_version = module_version.into();
+        check_binding_field("profile_id", &profile_id)?;
+        check_binding_field("module_name", &module_name)?;
+        check_binding_field("module_version", &module_version)?;
+        Ok(Self {
+            profile_id,
+            module_name,
+            module_version,
+            host_registry_fingerprint: host_registry_fingerprint.0,
+        })
+    }
+
+    /// The built-in Spring profile module bound to `host_registry_fingerprint`.
+    #[must_use]
+    pub fn spring(host_registry_fingerprint: Checksum256) -> Self {
+        Self {
+            profile_id: SPRING_PROFILE_ID.to_owned(),
+            module_name: SPRING_MODULE_NAME.to_owned(),
+            module_version: SPRING_MODULE_VERSION.to_owned(),
+            host_registry_fingerprint: host_registry_fingerprint.0,
+        }
+    }
+
+    /// The built-in Spring profile module bound to the built-in host-function registry. This
+    /// is what an engine uses until it is given another binding.
+    #[must_use]
+    pub fn spring_builtin() -> Self {
+        Self::spring(HostFunctionRegistry::builtin().fingerprint())
+    }
+
+    /// Profile identifier (e.g. `"spring"`).
+    #[must_use]
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
+    /// Profile module name (e.g. `"spring"`).
+    #[must_use]
+    pub fn module_name(&self) -> &str {
+        &self.module_name
+    }
+
+    /// Profile module version (e.g. `"1"`).
+    #[must_use]
+    pub fn module_version(&self) -> &str {
+        &self.module_version
+    }
+
+    /// Host-function registry fingerprint.
+    #[must_use]
+    pub fn host_registry_fingerprint(&self) -> Checksum256 {
+        Checksum256::from_bytes(self.host_registry_fingerprint)
+    }
+
+    /// The same profile module bound to another host-function registry.
+    #[must_use]
+    pub fn with_host_registry_fingerprint(&self, host_registry_fingerprint: Checksum256) -> Self {
+        Self {
+            host_registry_fingerprint: host_registry_fingerprint.0,
+            ..self.clone()
+        }
+    }
+
+    /// SHA-256 over the canonical encoding of every field. Used only to make cache file names
+    /// distinct; the envelope check compares the fields themselves.
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for field in [&self.profile_id, &self.module_name, &self.module_version] {
+            hasher.update((field.len() as u16).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.update(self.host_registry_fingerprint);
+        hasher.finalize().into()
+    }
+}
+
+fn check_binding_field(field: &'static str, value: &str) -> Result<(), CodeCacheBindingError> {
+    if value.is_empty() {
+        return Err(CodeCacheBindingError::Empty { field });
+    }
+    if value.len() > MAX_CODE_CACHE_BINDING_FIELD_BYTES {
+        return Err(CodeCacheBindingError::TooLong {
+            field,
+            len: value.len(),
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CodeCacheBindingError::ControlCharacters { field });
+    }
+    Ok(())
+}
+
 /// Request frame sent to `antelope-cranelift-compiler` over stdin.
 #[derive(Clone, Debug)]
 pub struct CompileRequest {
     pub settings: SharedCompilerSettings,
     pub expected_config_fingerprint: [u8; 32],
+    /// The rewritten code hash: SHA-256 of `wasm_bytes`.
     pub code_hash: [u8; 32],
+    /// Bound fields the compiler must echo unchanged in its response.
+    pub binding: CodeCacheBinding,
     pub wasm_bytes: Vec<u8>,
 }
 
@@ -58,10 +239,31 @@ pub struct CompileRequest {
 #[derive(Clone, Debug)]
 pub struct VerifiedCwasmEnvelope {
     pub wasmtime_version: String,
+    /// Bound fields, echoed by the compiler from its request.
+    pub binding: CodeCacheBinding,
     pub config_fingerprint: [u8; 32],
+    /// The rewritten code hash the artifact was compiled from.
     pub code_hash: [u8; 32],
     pub cwasm_sha256: [u8; 32],
     pub cwasm_bytes: Vec<u8>,
+}
+
+fn write_str16(writer: &mut impl Write, value: &str) -> io::Result<()> {
+    let len = u16::try_from(value.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "length-prefixed envelope field longer than 65535 bytes",
+        )
+    })?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(value.as_bytes())
+}
+
+fn write_binding(writer: &mut impl Write, binding: &CodeCacheBinding) -> io::Result<()> {
+    write_str16(writer, &binding.profile_id)?;
+    write_str16(writer, &binding.module_name)?;
+    write_str16(writer, &binding.module_version)?;
+    writer.write_all(&binding.host_registry_fingerprint)
 }
 
 /// Writes a framed [`CompileRequest`] to `writer`.
@@ -73,9 +275,30 @@ pub fn write_compile_request(writer: &mut impl Write, req: &CompileRequest) -> i
     writer.write_all(&[u8::from(req.settings.allow_inlining_softfloat)])?;
     writer.write_all(&req.expected_config_fingerprint)?;
     writer.write_all(&req.code_hash)?;
+    write_binding(writer, &req.binding)?;
     writer.write_all(&(req.wasm_bytes.len() as u64).to_le_bytes())?;
     writer.write_all(&req.wasm_bytes)?;
     writer.flush()
+}
+
+/// Reads a `u16`-length-prefixed UTF-8 field, checking the length against `max` before
+/// allocating.
+fn read_str16(reader: &mut impl Read, field: &str, max: usize) -> io::Result<String> {
+    let len = read_u16_le(reader)? as usize;
+    if len == 0 || len > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {field} length {len} (maximum {max})"),
+        ));
+    }
+    let mut bytes = vec![0u8; len];
+    reader.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{field} is not valid UTF-8"),
+        )
+    })
 }
 
 /// Reads a framed [`CompileRequest`] from `reader`.
@@ -109,6 +332,19 @@ pub fn read_compile_request(reader: &mut impl Read) -> io::Result<CompileRequest
     let mut code_hash = [0u8; 32];
     reader.read_exact(&mut code_hash)?;
 
+    let profile_id = read_str16(reader, "profile_id", MAX_CODE_CACHE_BINDING_FIELD_BYTES)?;
+    let module_name = read_str16(reader, "module_name", MAX_CODE_CACHE_BINDING_FIELD_BYTES)?;
+    let module_version = read_str16(reader, "module_version", MAX_CODE_CACHE_BINDING_FIELD_BYTES)?;
+    let mut host_registry_fingerprint = [0u8; 32];
+    reader.read_exact(&mut host_registry_fingerprint)?;
+    let binding = CodeCacheBinding::new(
+        profile_id,
+        module_name,
+        module_version,
+        Checksum256::from_bytes(host_registry_fingerprint),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
     let wasm_len = read_u64_le(reader)? as usize;
     if wasm_len == 0 || wasm_len > MAX_CWASM_BYTES {
         return Err(io::Error::new(
@@ -127,6 +363,7 @@ pub fn read_compile_request(reader: &mut impl Read) -> io::Result<CompileRequest
         },
         expected_config_fingerprint,
         code_hash,
+        binding,
         wasm_bytes,
     })
 }
@@ -139,9 +376,8 @@ pub fn write_compile_ok_response(
     writer.write_all(&IPC_RESP_MAGIC)?;
     writer.write_all(&IPC_PROTOCOL_VERSION.to_le_bytes())?;
     writer.write_all(&[0u8])?; // status = Ok
-    let ver_bytes = envelope.wasmtime_version.as_bytes();
-    writer.write_all(&(ver_bytes.len() as u16).to_le_bytes())?;
-    writer.write_all(ver_bytes)?;
+    write_str16(writer, &envelope.wasmtime_version)?;
+    write_binding(writer, &envelope.binding)?;
     writer.write_all(&envelope.config_fingerprint)?;
     writer.write_all(&envelope.code_hash)?;
     writer.write_all(&envelope.cwasm_sha256)?;
@@ -162,72 +398,110 @@ pub fn write_compile_err_response(writer: &mut impl Write, message: &str) -> io:
     writer.flush()
 }
 
-/// Parses a response frame (or cached envelope file) into `Ok(envelope)` or `Err(reason)`.
-pub fn read_compile_response(reader: &mut impl Read) -> Result<VerifiedCwasmEnvelope, String> {
-    let mut magic = [0u8; 4];
-    reader
-        .read_exact(&mut magic)
-        .map_err(|e| format!("failed reading response magic: {e}"))?;
-    if magic != IPC_RESP_MAGIC {
+/// Bounds-checked cursor over a complete response frame or envelope file. Every length is
+/// checked against the bytes that remain before anything is allocated.
+struct FrameCursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> FrameCursor<'a> {
+    fn take(&mut self, len: usize, what: &str) -> Result<&'a [u8], String> {
+        if len > self.rest.len() {
+            return Err(format!(
+                "truncated envelope: {what} needs {len} bytes, {} remain",
+                self.rest.len()
+            ));
+        }
+        let (head, tail) = self.rest.split_at(len);
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn array32(&mut self, what: &str) -> Result<[u8; 32], String> {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.take(32, what)?);
+        Ok(out)
+    }
+
+    fn u16(&mut self, what: &str) -> Result<u16, String> {
+        let b = self.take(2, what)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32, String> {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(self.take(4, what)?);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn u64(&mut self, what: &str) -> Result<u64, String> {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(self.take(8, what)?);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Reads a `u16`-length-prefixed UTF-8 field of 1..=`max` bytes.
+    fn str16(&mut self, what: &str, max: usize) -> Result<String, String> {
+        let len = self.u16(what)? as usize;
+        if len == 0 || len > max {
+            return Err(format!("invalid {what} length {len} (maximum {max})"));
+        }
+        let bytes = self.take(len, what)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| format!("{what} is not valid UTF-8"))
+    }
+}
+
+/// Parses a complete response frame (or cached envelope file) into `Ok(envelope)` or
+/// `Err(reason)`.
+///
+/// The parse is strict: wrong magic, any format version other than
+/// [`IPC_PROTOCOL_VERSION`], an out-of-range length, or a single trailing byte is an error.
+/// Lengths are checked against the bytes present before anything is allocated.
+pub fn parse_compile_response(frame: &[u8]) -> Result<VerifiedCwasmEnvelope, String> {
+    let mut cur = FrameCursor { rest: frame };
+    if cur.take(4, "magic")? != IPC_RESP_MAGIC {
         return Err("invalid OOP compiler response magic".to_owned());
     }
-
-    let version =
-        read_u32_le(reader).map_err(|e| format!("failed reading protocol version: {e}"))?;
+    let version = cur.u32("format version")?;
     if version != IPC_PROTOCOL_VERSION {
         return Err(format!(
-            "unsupported OOP compiler response version {version}"
+            "unsupported OOP compiler response version {version} (expected {IPC_PROTOCOL_VERSION})"
         ));
     }
-
-    let mut status = [0u8; 1];
-    reader
-        .read_exact(&mut status)
-        .map_err(|e| format!("failed reading response status: {e}"))?;
-
-    match status[0] {
+    let status = cur.take(1, "status")?[0];
+    match status {
         0 => {
-            let ver_len = read_u16_le(reader)
-                .map_err(|e| format!("failed reading wasmtime version length: {e}"))?
-                as usize;
-            if ver_len == 0 || ver_len > 64 {
-                return Err(format!("invalid wasmtime version length {ver_len}"));
-            }
-            let mut ver_bytes = vec![0u8; ver_len];
-            reader
-                .read_exact(&mut ver_bytes)
-                .map_err(|e| format!("failed reading wasmtime version: {e}"))?;
-            let wasmtime_version = String::from_utf8(ver_bytes)
-                .map_err(|e| format!("non-UTF8 wasmtime version: {e}"))?;
-
-            let mut config_fingerprint = [0u8; 32];
-            reader
-                .read_exact(&mut config_fingerprint)
-                .map_err(|e| format!("failed reading config fingerprint: {e}"))?;
-
-            let mut code_hash = [0u8; 32];
-            reader
-                .read_exact(&mut code_hash)
-                .map_err(|e| format!("failed reading code_hash: {e}"))?;
-
-            let mut cwasm_sha256 = [0u8; 32];
-            reader
-                .read_exact(&mut cwasm_sha256)
-                .map_err(|e| format!("failed reading cwasm_sha256: {e}"))?;
-
-            let cwasm_len = read_u64_le(reader)
-                .map_err(|e| format!("failed reading cwasm length: {e}"))?
-                as usize;
+            let wasmtime_version = cur.str16("wasmtime version", MAX_WASMTIME_VERSION_BYTES)?;
+            let profile_id = cur.str16("profile_id", MAX_CODE_CACHE_BINDING_FIELD_BYTES)?;
+            let module_name = cur.str16("module_name", MAX_CODE_CACHE_BINDING_FIELD_BYTES)?;
+            let module_version = cur.str16("module_version", MAX_CODE_CACHE_BINDING_FIELD_BYTES)?;
+            let host_registry_fingerprint = cur.array32("host_registry_fingerprint")?;
+            let binding = CodeCacheBinding::new(
+                profile_id,
+                module_name,
+                module_version,
+                Checksum256::from_bytes(host_registry_fingerprint),
+            )
+            .map_err(|e| e.to_string())?;
+            let config_fingerprint = cur.array32("config fingerprint")?;
+            let code_hash = cur.array32("code_hash")?;
+            let cwasm_sha256 = cur.array32("cwasm_sha256")?;
+            let cwasm_len = usize::try_from(cur.u64("cwasm length")?).unwrap_or(usize::MAX);
             if cwasm_len == 0 || cwasm_len > MAX_CWASM_BYTES {
                 return Err(format!("invalid cwasm payload length {cwasm_len}"));
             }
-            let mut cwasm_bytes = vec![0u8; cwasm_len];
-            reader
-                .read_exact(&mut cwasm_bytes)
-                .map_err(|e| format!("failed reading cwasm payload: {e}"))?;
-
+            if cwasm_len != cur.rest.len() {
+                return Err(format!(
+                    "cwasm payload length {cwasm_len} does not match the {} bytes that remain",
+                    cur.rest.len()
+                ));
+            }
+            let cwasm_bytes = cur.take(cwasm_len, "cwasm payload")?.to_vec();
             Ok(VerifiedCwasmEnvelope {
                 wasmtime_version,
+                binding,
                 config_fingerprint,
                 code_hash,
                 cwasm_sha256,
@@ -235,18 +509,176 @@ pub fn read_compile_response(reader: &mut impl Read) -> Result<VerifiedCwasmEnve
             })
         }
         1 => {
-            let err_len = read_u32_le(reader)
-                .map_err(|e| format!("failed reading worker error length: {e}"))?
-                as usize;
-            let capped = err_len.min(MAX_ERR_BYTES);
-            let mut err_bytes = vec![0u8; capped];
-            reader
-                .read_exact(&mut err_bytes)
-                .map_err(|e| format!("failed reading worker error message: {e}"))?;
-            Err(String::from_utf8_lossy(&err_bytes).into_owned())
+            let err_len = cur.u32("worker error length")? as usize;
+            let capped = err_len.min(MAX_ERR_BYTES).min(cur.rest.len());
+            let bytes = cur.take(capped, "worker error message")?;
+            Err(String::from_utf8_lossy(bytes).into_owned())
         }
         other => Err(format!("unknown OOP compiler response status {other}")),
     }
+}
+
+/// Reads a `u16`-length-prefixed UTF-8 field from `reader` into a stack buffer, checking
+/// both the fixed maximum `max` and UTF-8 validity before allocating a `String`.
+fn read_str16_bounded(
+    reader: &mut impl Read,
+    remaining: &mut usize,
+    field: &str,
+    max: usize,
+) -> Result<String, String> {
+    debug_assert!(max <= MAX_CODE_CACHE_BINDING_FIELD_BYTES);
+    if *remaining < 2 {
+        return Err(format!(
+            "truncated envelope: {field} length needs 2 bytes, {} remain",
+            *remaining
+        ));
+    }
+    let len =
+        read_u16_le(reader).map_err(|e| format!("failed reading {field} length: {e}"))? as usize;
+    *remaining -= 2;
+    if len == 0 || len > max {
+        return Err(format!("invalid {field} length {len} (maximum {max})"));
+    }
+    if len > *remaining {
+        return Err(format!(
+            "truncated envelope: {field} length {len} exceeds remaining file size {}",
+            *remaining
+        ));
+    }
+    let mut stack_buf = [0u8; MAX_CODE_CACHE_BINDING_FIELD_BYTES];
+    let slice = &mut stack_buf[..len];
+    reader
+        .read_exact(slice)
+        .map_err(|e| format!("failed reading {field}: {e}"))?;
+    *remaining -= len;
+    let s = std::str::from_utf8(slice).map_err(|_| format!("{field} is not valid UTF-8"))?;
+    Ok(s.to_owned())
+}
+
+/// Reads and parses a cached `.aclr` envelope file without allocating for invalid or
+/// old-version headers.
+///
+/// The magic, format version, status byte, fixed maximums for every variable-length field
+/// (`wasmtime_version`, `profile_id`, `module_name`, `module_version`), and `cwasm_len` are
+/// all checked against the file's actual size before any payload allocation occurs.
+fn read_envelope_file(path: &Path) -> Result<VerifiedCwasmEnvelope, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("cannot open cached envelope: {e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("cannot stat cached envelope: {e}"))?
+        .len();
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    if !(ENVELOPE_FIXED_BYTES..=MAX_ENVELOPE_BYTES).contains(&size) {
+        return Err(format!("cached envelope size {size} is out of range"));
+    }
+
+    // Parse magic (4B) + format version (4B) + status (1B) on the stack before any heap
+    // allocation so old-version (e.g. v1) or corrupt files fail immediately with zero allocs.
+    let mut prefix = [0u8; 9];
+    file.read_exact(&mut prefix)
+        .map_err(|e| format!("failed reading envelope prefix: {e}"))?;
+    if prefix[0..4] != IPC_RESP_MAGIC {
+        return Err("invalid OOP compiler response magic".to_owned());
+    }
+    let version = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+    if version != IPC_PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported OOP compiler response version {version} (expected {IPC_PROTOCOL_VERSION})"
+        ));
+    }
+    if prefix[8] != 0 {
+        return Err(format!(
+            "cached envelope has non-Ok response status {}",
+            prefix[8]
+        ));
+    }
+
+    let mut remaining = size - prefix.len();
+    let wasmtime_version = read_str16_bounded(
+        &mut file,
+        &mut remaining,
+        "wasmtime version",
+        MAX_WASMTIME_VERSION_BYTES,
+    )?;
+    let profile_id = read_str16_bounded(
+        &mut file,
+        &mut remaining,
+        "profile_id",
+        MAX_CODE_CACHE_BINDING_FIELD_BYTES,
+    )?;
+    let module_name = read_str16_bounded(
+        &mut file,
+        &mut remaining,
+        "module_name",
+        MAX_CODE_CACHE_BINDING_FIELD_BYTES,
+    )?;
+    let module_version = read_str16_bounded(
+        &mut file,
+        &mut remaining,
+        "module_version",
+        MAX_CODE_CACHE_BINDING_FIELD_BYTES,
+    )?;
+
+    // Fixed trailer before cwasm payload: 4 * 32B digests + 8B cwasm_len = 136B.
+    const DIGESTS_AND_LEN_BYTES: usize = 4 * 32 + 8;
+    if remaining < DIGESTS_AND_LEN_BYTES {
+        return Err(format!(
+            "truncated envelope: fixed digests need {DIGESTS_AND_LEN_BYTES} bytes, {remaining} remain"
+        ));
+    }
+    let mut fixed = [0u8; DIGESTS_AND_LEN_BYTES];
+    file.read_exact(&mut fixed)
+        .map_err(|e| format!("failed reading envelope digests: {e}"))?;
+    remaining -= DIGESTS_AND_LEN_BYTES;
+
+    let mut host_registry_fingerprint = [0u8; 32];
+    host_registry_fingerprint.copy_from_slice(&fixed[0..32]);
+    let binding = CodeCacheBinding::new(
+        profile_id,
+        module_name,
+        module_version,
+        Checksum256::from_bytes(host_registry_fingerprint),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut config_fingerprint = [0u8; 32];
+    config_fingerprint.copy_from_slice(&fixed[32..64]);
+    let mut code_hash = [0u8; 32];
+    code_hash.copy_from_slice(&fixed[64..96]);
+    let mut cwasm_sha256 = [0u8; 32];
+    cwasm_sha256.copy_from_slice(&fixed[96..128]);
+    let cwasm_len_u64 = u64::from_le_bytes([
+        fixed[128], fixed[129], fixed[130], fixed[131], fixed[132], fixed[133], fixed[134],
+        fixed[135],
+    ]);
+    let cwasm_len = usize::try_from(cwasm_len_u64).unwrap_or(usize::MAX);
+    if cwasm_len == 0 || cwasm_len > MAX_CWASM_BYTES {
+        return Err(format!("invalid cwasm payload length {cwasm_len}"));
+    }
+    if cwasm_len != remaining {
+        return Err(format!(
+            "cwasm payload length {cwasm_len} does not match remaining file size {remaining}"
+        ));
+    }
+
+    let mut cwasm_bytes = vec![0u8; cwasm_len];
+    file.read_exact(&mut cwasm_bytes)
+        .map_err(|e| format!("failed reading cwasm payload: {e}"))?;
+
+    // Guard against the file having grown concurrently past the statted size.
+    let mut trailing = [0u8; 1];
+    if file.read(&mut trailing).unwrap_or(0) != 0 {
+        return Err("cached envelope has unexpected trailing bytes".to_owned());
+    }
+
+    Ok(VerifiedCwasmEnvelope {
+        wasmtime_version,
+        binding,
+        config_fingerprint,
+        code_hash,
+        cwasm_sha256,
+        cwasm_bytes,
+    })
 }
 
 fn read_u16_le(reader: &mut impl Read) -> io::Result<u16> {
@@ -267,14 +699,85 @@ fn read_u64_le(reader: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+/// Checks every bound field of `envelope` against what the caller expects: Wasmtime
+/// version, [`CodeCacheBinding`] (`profile_id`, module name and version, host registry
+/// fingerprint), compiler config fingerprint, and the rewritten code hash.
+fn check_bound_fields(
+    envelope: &VerifiedCwasmEnvelope,
+    binding: &CodeCacheBinding,
+    expected_config_fingerprint: [u8; 32],
+    expected_code_hash: [u8; 32],
+) -> Result<(), String> {
+    if envelope.wasmtime_version != WASMTIME_VERSION {
+        return Err(format!(
+            "cwasm Wasmtime version mismatch: got `{}`, expected `{WASMTIME_VERSION}`",
+            envelope.wasmtime_version
+        ));
+    }
+    let got = &envelope.binding;
+    if got.profile_id != binding.profile_id {
+        return Err(format!(
+            "cwasm profile_id mismatch: got `{}`, expected `{}`",
+            got.profile_id, binding.profile_id
+        ));
+    }
+    if got.module_name != binding.module_name {
+        return Err(format!(
+            "cwasm module name mismatch: got `{}`, expected `{}`",
+            got.module_name, binding.module_name
+        ));
+    }
+    if got.module_version != binding.module_version {
+        return Err(format!(
+            "cwasm module version mismatch: got `{}`, expected `{}`",
+            got.module_version, binding.module_version
+        ));
+    }
+    if got.host_registry_fingerprint != binding.host_registry_fingerprint {
+        return Err(format!(
+            "cwasm host_registry_fingerprint mismatch: got {}, expected {}",
+            hex::encode(got.host_registry_fingerprint),
+            hex::encode(binding.host_registry_fingerprint)
+        ));
+    }
+    if envelope.config_fingerprint != expected_config_fingerprint {
+        return Err("cwasm config fingerprint mismatch".to_owned());
+    }
+    if envelope.code_hash != expected_code_hash {
+        return Err("cwasm code_hash (rewritten code hash) mismatch".to_owned());
+    }
+    Ok(())
+}
+
+/// Compares what the compiler echoed in `envelope` with what `req` asked for. Any
+/// difference in a bound field is a refusal.
+pub fn check_compiler_echo(
+    req: &CompileRequest,
+    envelope: &VerifiedCwasmEnvelope,
+) -> Result<(), String> {
+    check_bound_fields(
+        envelope,
+        &req.binding,
+        req.expected_config_fingerprint,
+        req.code_hash,
+    )
+    .map_err(|reason| format!("OOP compiler echo refused: {reason}"))
+}
+
 /// Key uniquely identifying a cached `.cwasm` module by `(code_hash, rewritten_wasm_sha256,
-/// config_fingerprint)`. Including `rewritten_wasm_sha256` ensures Approach A vs Approach B
-/// or different `CallDepthPolicy` rewrites of the same source `code_hash` never collide.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+/// config_fingerprint, binding)`. Including `rewritten_wasm_sha256` ensures Approach A vs
+/// Approach B or different `CallDepthPolicy` rewrites of the same source `code_hash` never
+/// collide, and including the [`CodeCacheBinding`] keeps artifacts of one profile module or
+/// host registry apart from another's.
+///
+/// This key sits behind a prepare miss, never on the per-action path, so it carries the full
+/// binding rather than an interned ID.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct CwasmCacheKey {
     pub code_hash: [u8; 32],
     pub rewritten_sha256: [u8; 32],
     pub config_fingerprint: [u8; 32],
+    pub binding: Arc<CodeCacheBinding>,
 }
 
 impl CwasmCacheKey {
@@ -282,25 +785,47 @@ impl CwasmCacheKey {
         code_hash: Checksum256,
         rewritten_wasm: &[u8],
         config_fingerprint: [u8; 32],
+        binding: &Arc<CodeCacheBinding>,
     ) -> Self {
         let rewritten_sha256: [u8; 32] = Sha256::digest(rewritten_wasm).into();
         Self {
             code_hash: code_hash.0,
             rewritten_sha256,
             config_fingerprint,
+            binding: Arc::clone(binding),
         }
     }
 
-    fn cache_filename(&self) -> String {
-        // Bind filename to Wasmtime version + config fingerprint prefix + code_hash + rewritten hash.
+    /// File name hint for this key. Two keys never share a name in practice, but nothing
+    /// trusts the name: a file is loaded only once every bound field in its envelope matches.
+    pub(crate) fn cache_filename(&self) -> String {
         format!(
-            "cwasm-v{}-{}-{}-{}.aclr",
+            "cwasm-v{}-e{}-{}-{}-{}-{}.aclr",
             WASMTIME_VERSION,
+            IPC_PROTOCOL_VERSION,
             hex::encode(&self.config_fingerprint[..8]),
             hex::encode(&self.code_hash[..8]),
             hex::encode(&self.rewritten_sha256[..8]),
+            hex::encode(&self.binding.digest()[..8]),
         )
     }
+}
+
+/// The cache file name `.aclr` artifacts of this key are written under. Exposed for tests
+/// that copy an artifact onto another key's name to prove the name is a hint only.
+pub fn cache_file_name(
+    code_hash: Checksum256,
+    rewritten_wasm: &[u8],
+    config_fingerprint: [u8; 32],
+    binding: &CodeCacheBinding,
+) -> String {
+    CwasmCacheKey::new(
+        code_hash,
+        rewritten_wasm,
+        config_fingerprint,
+        &Arc::new(binding.clone()),
+    )
+    .cache_filename()
 }
 
 /// Default maximum compiled Cranelift modules retained in [`OopCraneliftCache`] RAM (PRR-076).
@@ -592,10 +1117,15 @@ impl OopCraneliftCache {
         (0..MAX_BACKGROUND_COMPILES)
             .map(|i| {
                 let tag = 0xF0 + u8::try_from(i).expect("few slots");
-                let key = CwasmCacheKey::new(Checksum256::from_bytes([tag; 32]), &[tag], [tag; 32]);
+                let key = CwasmCacheKey::new(
+                    Checksum256::from_bytes([tag; 32]),
+                    &[tag],
+                    [tag; 32],
+                    &Arc::new(CodeCacheBinding::spring_builtin()),
+                );
                 let far = Instant::now() + Duration::from_secs(60);
                 let BackgroundSlot::Started(compile) =
-                    self.join_or_start_background_compile(key, far)
+                    self.join_or_start_background_compile(key.clone(), far)
                 else {
                     panic!("a background slot was already taken");
                 };
@@ -640,7 +1170,7 @@ impl OopCraneliftCache {
             entry.seq = seq;
             Arc::clone(&entry.module)
         };
-        inner.lru_order.push_back((*key, seq));
+        inner.lru_order.push_back((key.clone(), seq));
         if inner.lru_order.len() > inner.entries.len().saturating_mul(4).max(64) {
             let entries = &inner.entries;
             inner
@@ -663,7 +1193,7 @@ impl OopCraneliftCache {
             }
             let seq = guard.alloc_seq();
             if let Some(prev) = guard.entries.insert(
-                key,
+                key.clone(),
                 CachedModuleEntry {
                     module,
                     cwasm_bytes,
@@ -688,7 +1218,7 @@ impl OopCraneliftCache {
             Arc::clone(&entry.reason)
         };
         inner.negative_hits = inner.negative_hits.saturating_add(1);
-        inner.negative_order.push_back((*key, seq));
+        inner.negative_order.push_back((key.clone(), seq));
         if inner.negative_order.len() > inner.negative.len().saturating_mul(4).max(64) {
             let neg = &inner.negative;
             inner
@@ -706,7 +1236,7 @@ impl OopCraneliftCache {
             let seq = guard.alloc_seq();
             guard
                 .negative
-                .insert(key, NegativeCacheEntry { reason, seq });
+                .insert(key.clone(), NegativeCacheEntry { reason, seq });
             guard.negative_order.push_back((key, seq));
             guard.evict_negative_to_budget();
         }
@@ -780,33 +1310,58 @@ static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// the in-memory cache or optional on-disk `.aclr` cache directory without spawning
 /// `antelope-cranelift-compiler`.
 ///
-/// Cache keys bind `(code_hash, rewritten_sha256, wasmtime_version, config_fingerprint)`.
-/// Any corrupt or tampered `.aclr` file fails SHA-256 / header verification inside
-/// [`deserialize_verified_cwasm`] and is safely treated as a cache miss (`None`).
+/// Cache keys bind `(code_hash, rewritten_sha256, wasmtime_version, config_fingerprint,
+/// binding)`. The file name is only a hint: a file is loaded only once every bound field in
+/// its envelope matches the caller's. A missing, old-format, corrupt, tampered, or
+/// differently bound `.aclr` file fails the envelope parse or the checks inside
+/// [`deserialize_verified_cwasm`] and is treated as a cache miss (`None`), which callers
+/// answer with a recompile. Nothing about such a file is held against the module.
 pub(crate) fn lookup_cached_cwasm(
     cranelift_engine: &Engine,
     cache: &OopCraneliftCache,
     expected_config_fingerprint: [u8; 32],
     code_hash: Checksum256,
     rewritten_wasm: &[u8],
+    binding: &Arc<CodeCacheBinding>,
     cache_dir: Option<&Path>,
 ) -> Option<Arc<Module>> {
-    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
+    let key = CwasmCacheKey::new(
+        code_hash,
+        rewritten_wasm,
+        expected_config_fingerprint,
+        binding,
+    );
     if let Some(cached) = cache.get_in_memory(&key) {
         return Some(cached);
     }
 
     let dir = cache_dir?;
     let path = dir.join(key.cache_filename());
-    let mut file = fs::File::open(&path).ok()?;
-    let env = read_compile_response(&mut file).ok()?;
-    let module = deserialize_verified_cwasm(
+    let env = match read_envelope_file(&path) {
+        Ok(env) => env,
+        Err(_) => {
+            // Remove a corrupt, truncated, or old-version file so repeated lookups do not
+            // re-parse it if a recompile is skipped or fails (best-effort; ignore I/O errors
+            // on missing or read-only files).
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+            return None;
+        }
+    };
+    let module = match deserialize_verified_cwasm(
         cranelift_engine,
         &env,
+        &key.binding,
         expected_config_fingerprint,
         key.rewritten_sha256,
-    )
-    .ok()?;
+    ) {
+        Ok(module) => module,
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
 
     let cwasm_bytes = env.cwasm_bytes.len();
     let arc = Arc::new(module);
@@ -825,6 +1380,7 @@ pub(crate) fn compile_out_of_process(
     expected_config_fingerprint: [u8; 32],
     code_hash: Checksum256,
     rewritten_wasm: &[u8],
+    binding: &Arc<CodeCacheBinding>,
     compile_timeout_ms: u64,
     compiler_bin: Option<&Path>,
     cache_dir: Option<&Path>,
@@ -836,6 +1392,7 @@ pub(crate) fn compile_out_of_process(
         expected_config_fingerprint,
         code_hash,
         rewritten_wasm,
+        binding,
         compile_timeout_ms,
         compiler_bin,
         cache_dir,
@@ -869,6 +1426,7 @@ pub(crate) fn compile_out_of_process_until(
     expected_config_fingerprint: [u8; 32],
     code_hash: Checksum256,
     rewritten_wasm: &[u8],
+    binding: &Arc<CodeCacheBinding>,
     compile_timeout_ms: u64,
     compiler_bin: Option<&Path>,
     cache_dir: Option<&Path>,
@@ -882,13 +1440,19 @@ pub(crate) fn compile_out_of_process_until(
             expected_config_fingerprint,
             code_hash,
             rewritten_wasm,
+            binding,
             compile_timeout_ms,
             compiler_bin,
             cache_dir,
         )
         .map_err(OopCompileError::Failed)
     };
-    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
+    let key = CwasmCacheKey::new(
+        code_hash,
+        rewritten_wasm,
+        expected_config_fingerprint,
+        binding,
+    );
     let Some(limit) = wait_until else {
         return match cache.running_background_compile(&key) {
             Some(compile) => compile.wait(None),
@@ -906,6 +1470,7 @@ pub(crate) fn compile_out_of_process_until(
                 expected_config_fingerprint,
                 code_hash,
                 rewritten_wasm,
+                binding,
                 cache_dir,
             ) {
                 return Ok(module);
@@ -913,7 +1478,7 @@ pub(crate) fn compile_out_of_process_until(
             if let Some(failed) = cache.get_negative(&key) {
                 return Err(OopCompileError::Failed(failed.to_string()));
             }
-            match cache.join_or_start_background_compile(key, limit) {
+            match cache.join_or_start_background_compile(key.clone(), limit) {
                 BackgroundSlot::Running(compile) => compile,
                 BackgroundSlot::Expired => return Err(OopCompileError::WaitLimit),
                 BackgroundSlot::Full => return Err(OopCompileError::Busy),
@@ -927,6 +1492,7 @@ pub(crate) fn compile_out_of_process_until(
                     let wasm = rewritten_wasm.to_vec();
                     let compiler_bin = compiler_bin.map(Path::to_path_buf);
                     let cache_dir = cache_dir.map(Path::to_path_buf);
+                    let binding = Arc::clone(binding);
                     let spawned = thread::Builder::new()
                         .name("antelope-oop-compile".to_owned())
                         .spawn(move || {
@@ -937,6 +1503,7 @@ pub(crate) fn compile_out_of_process_until(
                                 expected_config_fingerprint,
                                 code_hash,
                                 &wasm,
+                                &binding,
                                 compile_timeout_ms,
                                 compiler_bin.as_deref(),
                                 cache_dir.as_deref(),
@@ -997,6 +1564,7 @@ pub(crate) fn compile_out_of_process_cancellable(
     expected_config_fingerprint: [u8; 32],
     code_hash: Checksum256,
     rewritten_wasm: &[u8],
+    binding: &Arc<CodeCacheBinding>,
     compile_timeout_ms: u64,
     compiler_bin: Option<&Path>,
     cache_dir: Option<&Path>,
@@ -1012,12 +1580,18 @@ pub(crate) fn compile_out_of_process_cancellable(
         expected_config_fingerprint,
         code_hash,
         rewritten_wasm,
+        binding,
         cache_dir,
     ) {
         return Ok(cached);
     }
 
-    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
+    let key = CwasmCacheKey::new(
+        code_hash,
+        rewritten_wasm,
+        expected_config_fingerprint,
+        binding,
+    );
     // PRR-038: Short-circuit previously failed or timed-out compile bombs immediately without
     // spawning a child compiler process or stalling the consensus thread.
     if let Some(neg_reason) = cache.get_negative(&key) {
@@ -1043,10 +1617,19 @@ pub(crate) fn compile_out_of_process_cancellable(
     let req = CompileRequest {
         settings,
         expected_config_fingerprint,
-        // Bind the IPC envelope's code_hash field to `rewritten_sha256` so every distinct
-        // rewritten bytecode artifact is cryptographically tied to its exact `.cwasm`.
+        // The envelope's code_hash is the rewritten code hash, so every distinct rewritten
+        // bytecode artifact is cryptographically tied to its exact `.cwasm`.
         code_hash: key.rewritten_sha256,
+        binding: CodeCacheBinding::clone(&key.binding),
         wasm_bytes: rewritten_wasm.to_vec(),
+    };
+    // What the compiler must echo back, kept here because `req` moves to the writer thread.
+    let asked = CompileRequest {
+        settings,
+        expected_config_fingerprint,
+        code_hash: key.rewritten_sha256,
+        binding: CodeCacheBinding::clone(&key.binding),
+        wasm_bytes: Vec::new(),
     };
 
     // Write request on a helper thread so large WASM modules cannot deadlock on OS pipe buffers.
@@ -1068,8 +1651,12 @@ pub(crate) fn compile_out_of_process_cancellable(
         .take()
         .ok_or_else(|| "OOP compiler stdout pipe unavailable".to_owned())?;
     let stdout_handle = spawn_compiler_helper(move || -> io::Result<Vec<u8>> {
+        // A well-formed response is never longer than the largest envelope. Reading one byte
+        // past it is enough to refuse the response without buffering an unbounded stream.
         let mut buf = Vec::new();
-        stdout.read_to_end(&mut buf)?;
+        (&mut stdout)
+            .take(MAX_ENVELOPE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)?;
         Ok(buf)
     })?;
 
@@ -1135,7 +1722,7 @@ pub(crate) fn compile_out_of_process_cancellable(
     if !exit_status.success() {
         let err_tail = String::from_utf8_lossy(&stderr_bytes);
         let reason = if !stdout_bytes.is_empty()
-            && let Err(msg) = read_compile_response(&mut stdout_bytes.as_slice())
+            && let Err(msg) = parse_compile_response(&stdout_bytes)
         {
             format!("OOP compiler exited with {exit_status}: {msg}")
         } else {
@@ -1154,16 +1741,21 @@ pub(crate) fn compile_out_of_process_cancellable(
         return Err(reason);
     }
 
-    let envelope = match read_compile_response(&mut stdout_bytes.as_slice()) {
+    let envelope = match parse_compile_response(&stdout_bytes) {
         Ok(env) => env,
         Err(reason) => {
             cache.insert_negative(key, Arc::from(reason.as_str()));
             return Err(reason);
         }
     };
+    if let Err(reason) = check_compiler_echo(&asked, &envelope) {
+        cache.insert_negative(key, Arc::from(reason.as_str()));
+        return Err(reason);
+    }
     let module = match deserialize_verified_cwasm(
         cranelift_engine,
         &envelope,
+        &key.binding,
         expected_config_fingerprint,
         key.rewritten_sha256,
     ) {
@@ -1204,29 +1796,28 @@ pub(crate) fn compile_out_of_process_cancellable(
     Ok(arc)
 }
 
-/// Verifies every cryptographic and compatibility header on `envelope` and then
+/// Verifies every cryptographic, compatibility, and binding header on `envelope` and then
 /// deserializes the precompiled `.cwasm` bytes into `cranelift_engine`.
+///
+/// `expected_code_hash` is the rewritten code hash. Every check here runs before
+/// `Module::deserialize`; callers turn any mismatch into a cache miss and a recompile (or,
+/// for a fresh compile, a Winch fallback), never a load.
 ///
 /// This function is the **ONLY** `.cwasm` deserialization boundary in the workspace.
 #[allow(unsafe_code)]
 pub(crate) fn deserialize_verified_cwasm(
     cranelift_engine: &Engine,
     envelope: &VerifiedCwasmEnvelope,
+    binding: &CodeCacheBinding,
     expected_config_fingerprint: [u8; 32],
     expected_code_hash: [u8; 32],
 ) -> Result<Module, String> {
-    if envelope.wasmtime_version != WASMTIME_VERSION {
-        return Err(format!(
-            "cwasm Wasmtime version mismatch: got `{}`, expected `{WASMTIME_VERSION}`",
-            envelope.wasmtime_version
-        ));
-    }
-    if envelope.config_fingerprint != expected_config_fingerprint {
-        return Err("cwasm config fingerprint mismatch".to_owned());
-    }
-    if envelope.code_hash != expected_code_hash {
-        return Err("cwasm code_hash mismatch".to_owned());
-    }
+    check_bound_fields(
+        envelope,
+        binding,
+        expected_config_fingerprint,
+        expected_code_hash,
+    )?;
     let actual_sha256: [u8; 32] = Sha256::digest(&envelope.cwasm_bytes).into();
     if actual_sha256 != envelope.cwasm_sha256 {
         return Err("cwasm SHA-256 integrity verification failed".to_owned());
@@ -1239,10 +1830,12 @@ pub(crate) fn deserialize_verified_cwasm(
     // 1. `envelope.cwasm_bytes` was produced by our own workspace `antelope-cranelift-compiler`
     //    binary linked against the identical `wasmtime` version (`WASMTIME_VERSION`), verified
     //    above against `expected_config_fingerprint` (which hashes `WASMTIME_VERSION`, host
-    //    arch/OS, stack/inlining settings, and `cranelift_engine.precompile_compatibility_hash()`).
+    //    arch/OS, stack/inlining settings, and `cranelift_engine.precompile_compatibility_hash()`),
+    //    and against the caller's `CodeCacheBinding` (profile_id, module name and version,
+    //    host registry fingerprint).
     // 2. Payload integrity was cryptographically verified via `Sha256::digest == cwasm_sha256`,
-    //    code identity matched `expected_code_hash`, and `Engine::detect_precompiled` confirmed
-    //    the bytes are a valid Wasmtime precompiled module header.
+    //    the rewritten code hash matched `expected_code_hash`, and `Engine::detect_precompiled`
+    //    confirmed the bytes are a valid Wasmtime precompiled module header.
     // 3. No untrusted external bytes are ever passed to `Module::deserialize`.
     unsafe { Module::deserialize(cranelift_engine, &envelope.cwasm_bytes) }
         .map_err(|err| format!("Wasmtime Module::deserialize failed: {err}"))
@@ -1258,7 +1851,12 @@ mod tests {
     }
 
     fn key_for(tag: u8) -> CwasmCacheKey {
-        CwasmCacheKey::new(Checksum256::from_bytes([tag; 32]), &[tag], [tag; 32])
+        CwasmCacheKey::new(
+            Checksum256::from_bytes([tag; 32]),
+            &[tag],
+            [tag; 32],
+            &Arc::new(CodeCacheBinding::spring_builtin()),
+        )
     }
 
     fn started(slot: BackgroundSlot) -> Arc<BackgroundCompile> {
@@ -1348,7 +1946,7 @@ mod tests {
             .map(|i| {
                 let key = key_for(u8::try_from(i).expect("small"));
                 (
-                    key,
+                    key.clone(),
                     started(cache.join_or_start_background_compile(key, far)),
                 )
             })
@@ -1366,12 +1964,12 @@ mod tests {
         // A module whose compile is one of those running is still joined.
         let (key, compile) = &compiles[0];
         assert!(matches!(
-            cache.join_or_start_background_compile(*key, far),
+            cache.join_or_start_background_compile(key.clone(), far),
             BackgroundSlot::Running(_)
         ));
 
         // Once one ends there is room again.
-        drop(guard_for(&cache, *key, compile));
+        drop(guard_for(&cache, key.clone(), compile));
         assert!(matches!(
             cache.join_or_start_background_compile(key_for(201), far),
             BackgroundSlot::Started(_)
@@ -1396,11 +1994,11 @@ mod tests {
 
         // 1. Module-count LRU eviction (max_modules = 2).
         let cache = OopCraneliftCache::new(2, 1024 * 1024, 2);
-        cache.insert_in_memory(k1, Arc::clone(&m1), 100);
-        cache.insert_in_memory(k2, Arc::clone(&m2), 100);
+        cache.insert_in_memory(k1.clone(), Arc::clone(&m1), 100);
+        cache.insert_in_memory(k2.clone(), Arc::clone(&m2), 100);
         // Touch k1 so k2 becomes the LRU victim.
         assert!(cache.get_in_memory(&k1).is_some());
-        cache.insert_in_memory(k3, Arc::clone(&m3), 100);
+        cache.insert_in_memory(k3.clone(), Arc::clone(&m3), 100);
         assert!(cache.get_in_memory(&k1).is_some(), "MRU entry k1 must stay");
         assert!(cache.get_in_memory(&k3).is_some(), "new entry k3 must stay");
         assert!(
@@ -1417,23 +2015,313 @@ mod tests {
         assert!(cache.stats().bytes <= 150);
         assert_eq!(cache.stats().modules, 1);
         // Oversized entry (> max_bytes = 150) is safely skipped without wiping existing entry.
-        cache.insert_in_memory(k2, Arc::clone(&m2), 999);
+        cache.insert_in_memory(k2.clone(), Arc::clone(&m2), 999);
         assert!(cache.get_in_memory(&k2).is_none());
         assert_eq!(cache.stats().modules, 1);
         assert!(cache.stats().bytes <= 150);
 
         // 3. Bounded negative LRU cache (max_negative_entries = 2) + positive insert invalidation.
-        cache.insert_negative(k1, Arc::from("timeout-1"));
-        cache.insert_negative(k2, Arc::from("timeout-2"));
+        cache.insert_negative(k1.clone(), Arc::from("timeout-1"));
+        cache.insert_negative(k2.clone(), Arc::from("timeout-2"));
         assert_eq!(cache.get_negative(&k1).as_deref(), Some("timeout-1"));
         assert_eq!(cache.stats().negative_hits, 1);
         // Inserting k3 evicts k2 (LRU negative entry), keeping k1 and k3.
-        cache.insert_negative(k3, Arc::from("timeout-3"));
+        cache.insert_negative(k3.clone(), Arc::from("timeout-3"));
         assert_eq!(cache.stats().negative_entries, 2);
         assert!(cache.get_negative(&k2).is_none());
         assert_eq!(cache.get_negative(&k1).as_deref(), Some("timeout-1"));
         // Positive insert for k1 clears its negative cache entry.
-        cache.insert_in_memory(k1, Arc::clone(&m1), 100);
+        cache.insert_in_memory(k1.clone(), Arc::clone(&m1), 100);
         assert!(cache.get_negative(&k1).is_none());
+    }
+
+    fn sample_binding() -> CodeCacheBinding {
+        CodeCacheBinding::new(
+            "test_v0",
+            "antelope-profile-test-v0",
+            "0.1.0",
+            Checksum256::from_bytes([0x33; 32]),
+        )
+        .expect("sample binding")
+    }
+
+    fn sample_envelope(binding: CodeCacheBinding) -> VerifiedCwasmEnvelope {
+        let cwasm_bytes = b"not-a-real-cwasm-payload".to_vec();
+        let cwasm_sha256: [u8; 32] = Sha256::digest(&cwasm_bytes).into();
+        VerifiedCwasmEnvelope {
+            wasmtime_version: WASMTIME_VERSION.to_owned(),
+            binding,
+            config_fingerprint: [0x11; 32],
+            code_hash: [0x22; 32],
+            cwasm_sha256,
+            cwasm_bytes,
+        }
+    }
+
+    fn encode_envelope(env: &VerifiedCwasmEnvelope) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_compile_ok_response(&mut buf, env).expect("encode envelope");
+        buf
+    }
+
+    #[test]
+    fn code_cache_binding_enforces_fixed_maximums_and_sanitation() {
+        let fp = Checksum256::from_bytes([0xaa; 32]);
+        assert!(matches!(
+            CodeCacheBinding::new("", "mod", "1", fp),
+            Err(CodeCacheBindingError::Empty {
+                field: "profile_id"
+            })
+        ));
+        assert!(matches!(
+            CodeCacheBinding::new("p", "", "1", fp),
+            Err(CodeCacheBindingError::Empty {
+                field: "module_name"
+            })
+        ));
+        assert!(matches!(
+            CodeCacheBinding::new("p", "mod", "", fp),
+            Err(CodeCacheBindingError::Empty {
+                field: "module_version"
+            })
+        ));
+        let exact_max = "a".repeat(MAX_CODE_CACHE_BINDING_FIELD_BYTES);
+        assert!(CodeCacheBinding::new(&exact_max, &exact_max, &exact_max, fp).is_ok());
+
+        let too_long = "a".repeat(MAX_CODE_CACHE_BINDING_FIELD_BYTES + 1);
+        assert!(matches!(
+            CodeCacheBinding::new(&too_long, "mod", "1", fp),
+            Err(CodeCacheBindingError::TooLong {
+                field: "profile_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            CodeCacheBinding::new("p", &too_long, "1", fp),
+            Err(CodeCacheBindingError::TooLong {
+                field: "module_name",
+                ..
+            })
+        ));
+        assert!(matches!(
+            CodeCacheBinding::new("p", "mod", &too_long, fp),
+            Err(CodeCacheBindingError::TooLong {
+                field: "module_version",
+                ..
+            })
+        ));
+        assert!(matches!(
+            CodeCacheBinding::new("bad\nid", "mod", "1", fp),
+            Err(CodeCacheBindingError::ControlCharacters {
+                field: "profile_id"
+            })
+        ));
+    }
+
+    #[test]
+    fn envelope_version_and_field_bounds_checked_strictly_with_no_lenient_parse() {
+        let env = sample_envelope(sample_binding());
+        let valid = encode_envelope(&env);
+        let parsed = parse_compile_response(&valid).expect("v2 envelope parses");
+        assert_eq!(parsed.binding, env.binding);
+        assert_eq!(parsed.code_hash, env.code_hash);
+
+        // Old version (v1) and unknown versions (0, 3, u32::MAX) must be refused outright.
+        for bad_ver in [0u32, 1, IPC_PROTOCOL_VERSION + 1, u32::MAX] {
+            let mut mutated = valid.clone();
+            mutated[4..8].copy_from_slice(&bad_ver.to_le_bytes());
+            let err = parse_compile_response(&mutated)
+                .expect_err("non-v2 version must be rejected with no lenient parse");
+            assert!(err.contains("unsupported"), "unexpected err: {err}");
+        }
+
+        // Oversized variable-length field (> MAX_CODE_CACHE_BINDING_FIELD_BYTES) rejected
+        // before allocation.
+        let mut oversized_profile = Vec::new();
+        oversized_profile.extend_from_slice(&IPC_RESP_MAGIC);
+        oversized_profile.extend_from_slice(&IPC_PROTOCOL_VERSION.to_le_bytes());
+        oversized_profile.push(0); // status Ok
+        write_str16(&mut oversized_profile, WASMTIME_VERSION).unwrap();
+        // Claim profile_id length = 129 (above max 128) with bogus body.
+        oversized_profile
+            .extend_from_slice(&((MAX_CODE_CACHE_BINDING_FIELD_BYTES + 1) as u16).to_le_bytes());
+        oversized_profile.extend_from_slice(&[b'x'; 200]);
+        let err = parse_compile_response(&oversized_profile).expect_err("oversized profile_id");
+        assert!(err.contains("profile_id"), "unexpected err: {err}");
+
+        // Declared profile_id length within 128 but exceeding remaining file bytes is rejected
+        // before allocation (tested via read_envelope_file on a real file).
+        let dir =
+            std::env::temp_dir().join(format!("antelope_oop_unit_bounds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut truncated_field = Vec::new();
+        truncated_field.extend_from_slice(&IPC_RESP_MAGIC);
+        truncated_field.extend_from_slice(&IPC_PROTOCOL_VERSION.to_le_bytes());
+        truncated_field.push(0);
+        write_str16(&mut truncated_field, WASMTIME_VERSION).unwrap();
+        // Valid-sized 128B profile_id declared, but file ends shortly after (padded past
+        // ENVELOPE_FIXED_BYTES only if we instead inflate module_version at the end of a
+        // minimally sized file).
+        write_str16(&mut truncated_field, "test_v0").unwrap();
+        write_str16(&mut truncated_field, "mod").unwrap();
+        truncated_field.extend_from_slice(&128u16.to_le_bytes());
+        // Pad to ENVELOPE_FIXED_BYTES total so the file passes the initial size gate,
+        // while `remaining` after module_version's u16 length is < 128.
+        let pad_len = ENVELOPE_FIXED_BYTES.saturating_sub(truncated_field.len());
+        truncated_field.resize(truncated_field.len() + pad_len, b'z');
+        let trunc_path = dir.join("trunc_field.aclr");
+        fs::write(&trunc_path, &truncated_field).expect("write trunc file");
+        let err = read_envelope_file(&trunc_path).expect_err("truncated field must fail");
+        assert!(
+            err.contains("truncated") || err.contains("fixed digests"),
+            "unexpected err: {err}"
+        );
+
+        // Valid header + bogus huge cwasm_len (100 MiB) in a tiny file: rejected before alloc.
+        let mut huge_cwasm_len = valid.clone();
+        let cwasm_len_offset = valid.len() - env.cwasm_bytes.len() - 8;
+        huge_cwasm_len[cwasm_len_offset..cwasm_len_offset + 8]
+            .copy_from_slice(&(100u64 * 1024 * 1024).to_le_bytes());
+        let huge_path = dir.join("huge_cwasm_len.aclr");
+        fs::write(&huge_path, &huge_cwasm_len).expect("write huge_cwasm_len");
+        let err = read_envelope_file(&huge_path).expect_err("inflated cwasm_len must fail");
+        assert!(
+            err.contains("does not match remaining file size"),
+            "unexpected err: {err}"
+        );
+
+        // Trailing byte after valid payload is rejected.
+        let mut trailing = valid.clone();
+        trailing.push(0x00);
+        let trailing_path = dir.join("trailing.aclr");
+        fs::write(&trailing_path, &trailing).expect("write trailing");
+        assert!(parse_compile_response(&trailing).is_err());
+        assert!(read_envelope_file(&trailing_path).is_err());
+
+        // Valid file round-trips through read_envelope_file.
+        let valid_path = dir.join("valid.aclr");
+        fs::write(&valid_path, &valid).expect("write valid");
+        let from_file = read_envelope_file(&valid_path).expect("valid file parses");
+        assert_eq!(from_file.binding, env.binding);
+        assert_eq!(from_file.cwasm_bytes, env.cwasm_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_compiler_echo_and_deserialize_refuse_every_bound_field_mismatch() {
+        let binding = sample_binding();
+        let req = CompileRequest {
+            settings: SharedCompilerSettings {
+                max_wasm_stack_bytes: 6 * 1024 * 1024,
+                async_stack_size_bytes: 6 * 1024 * 1024,
+                allow_inlining_softfloat: true,
+            },
+            expected_config_fingerprint: [0x11; 32],
+            code_hash: [0x22; 32],
+            binding: binding.clone(),
+            wasm_bytes: Vec::new(),
+        };
+        let base_env = sample_envelope(binding.clone());
+        assert!(check_compiler_echo(&req, &base_env).is_ok());
+
+        let engine = Engine::default();
+        let cases: [(&str, VerifiedCwasmEnvelope); 7] = [
+            (
+                "Wasmtime version",
+                VerifiedCwasmEnvelope {
+                    wasmtime_version: "0.0.0-bogus".to_owned(),
+                    ..base_env.clone()
+                },
+            ),
+            (
+                "profile_id",
+                VerifiedCwasmEnvelope {
+                    binding: CodeCacheBinding::new(
+                        "other_profile",
+                        binding.module_name(),
+                        binding.module_version(),
+                        binding.host_registry_fingerprint(),
+                    )
+                    .unwrap(),
+                    ..base_env.clone()
+                },
+            ),
+            (
+                "module name",
+                VerifiedCwasmEnvelope {
+                    binding: CodeCacheBinding::new(
+                        binding.profile_id(),
+                        "other-module",
+                        binding.module_version(),
+                        binding.host_registry_fingerprint(),
+                    )
+                    .unwrap(),
+                    ..base_env.clone()
+                },
+            ),
+            (
+                "module version",
+                VerifiedCwasmEnvelope {
+                    binding: CodeCacheBinding::new(
+                        binding.profile_id(),
+                        binding.module_name(),
+                        "9.9.9",
+                        binding.host_registry_fingerprint(),
+                    )
+                    .unwrap(),
+                    ..base_env.clone()
+                },
+            ),
+            (
+                "host_registry_fingerprint",
+                VerifiedCwasmEnvelope {
+                    binding: binding
+                        .with_host_registry_fingerprint(Checksum256::from_bytes([0x99; 32])),
+                    ..base_env.clone()
+                },
+            ),
+            (
+                "config fingerprint",
+                VerifiedCwasmEnvelope {
+                    config_fingerprint: [0xfe; 32],
+                    ..base_env.clone()
+                },
+            ),
+            (
+                "rewritten code hash",
+                VerifiedCwasmEnvelope {
+                    code_hash: [0xed; 32],
+                    ..base_env.clone()
+                },
+            ),
+        ];
+
+        for (label, tampered) in cases {
+            let echo_err =
+                check_compiler_echo(&req, &tampered).expect_err("echo mismatch must be refused");
+            assert!(
+                echo_err.contains(label),
+                "expected `{label}` in echo error, got: {echo_err}"
+            );
+
+            // `base_env.cwasm_bytes` is NOT valid `.cwasm` bytes; proving that
+            // `deserialize_verified_cwasm` returns the exact bound-field mismatch proves the
+            // binding check runs BEFORE `detect_precompiled` and `Module::deserialize`.
+            let deser_err = deserialize_verified_cwasm(
+                &engine,
+                &tampered,
+                &binding,
+                req.expected_config_fingerprint,
+                req.code_hash,
+            )
+            .expect_err("bound-field mismatch must be refused before Module::deserialize");
+            assert!(
+                deser_err.contains(label),
+                "expected `{label}` in deserialize error before Module::deserialize, got: {deser_err}"
+            );
+        }
     }
 }

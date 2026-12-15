@@ -212,6 +212,12 @@ pub struct ProducerNodeConfig {
     /// ([`crate::http_routes::ChainRouteRegistry::build`]). `None` serves core's built-in Spring
     /// routes. The runtime refuses a registry built for a different profile.
     pub http_route_registry: Option<std::sync::Arc<crate::http_routes::ChainRouteRegistry>>,
+
+    /// Immutable startup snapshot section registry built for the resolved profile
+    /// ([`crate::profile_registry::ProfileRegistry::snapshot_registry`]). `None` is permitted
+    /// only for built-in Spring (using [`antelope_state::SnapshotSectionRegistry::spring`]);
+    /// non-Spring profiles fail closed if omitted or mismatched.
+    pub snapshot_registry: Option<std::sync::Arc<antelope_state::SnapshotSectionRegistry>>,
 }
 
 impl fmt::Debug for ProducerNodeConfig {
@@ -306,6 +312,7 @@ impl Default for ProducerNodeConfig {
             http_read_view_concurrency: crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
             http_route_registry: None,
+            snapshot_registry: None,
         }
     }
 }

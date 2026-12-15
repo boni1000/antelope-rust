@@ -643,6 +643,10 @@ impl ProfileModule for RouteProbeModule {
         ProfileStorageSchema::SPRING
     }
 
+    fn snapshot_schema(&self) -> antelope_node::ProfileSnapshotSchema {
+        antelope_node::ProfileSnapshotSchema::SPRING
+    }
+
     fn register_protocol_features(
         &self,
         _registry: &mut antelope_chain::ProtocolFeatureRegistryBuilder,

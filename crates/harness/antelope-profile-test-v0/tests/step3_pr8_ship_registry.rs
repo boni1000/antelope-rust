@@ -29,8 +29,8 @@ use antelope_node::ship_store::{
 };
 use antelope_node::{
     ModuleTableDeclaration, ProfileModule, ProfileModuleDescriptor, ProfileRegistry,
-    ProfileRegistryError, ProfileStorageOptions, ProfileStorageSchema, ProfileValidationError,
-    ShipRegistry, SlotResolveError, reject_unclaimed_extension_keys,
+    ProfileRegistryError, ProfileSnapshotSchema, ProfileStorageOptions, ProfileStorageSchema,
+    ProfileValidationError, ShipRegistry, SlotResolveError, reject_unclaimed_extension_keys,
 };
 use antelope_primitives::{
     BlockSlot, ChainSpec, Checksum256, FcEncode, FcWriter, PROFILE_INTERFACE_VERSION,
@@ -40,13 +40,15 @@ use antelope_profile_test_v0::ship::{
     TEST_V0_SHIP_ROW_STRUCT_NAME, TEST_V0_SHIP_TABLE_NAME, decode_test_v0_state_ship_row,
 };
 use antelope_profile_test_v0::slot_map::{
-    TEST_V0_HOT_LOOKUP_SLOT_ID, TEST_V0_STATE_SLOT_ID, TEST_V0_STATE_TABLE_NAME,
+    TEST_V0_HOT_LOOKUP_SLOT_ID, TEST_V0_HOT_LOOKUP_TABLE_NAME, TEST_V0_STATE_SLOT_ID,
+    TEST_V0_STATE_TABLE_NAME,
 };
+use antelope_profile_test_v0::snapshot::TEST_V0_SNAPSHOT_SECTION_NAME;
 use antelope_profile_test_v0::{TEST_V0_MODULE, TEST_V0_PROFILE_ID};
 use antelope_state::types::AccountRow;
 use antelope_state::{
     ChainState, ChainbaseTable, OrderedTableDiff, RETIRED_SLOT_IDS, ReversibleLimits,
-    SnapshotInput, StorageSlot,
+    SnapshotInput, StateStore, StorageSlot,
 };
 use tempfile::TempDir;
 
@@ -136,6 +138,10 @@ impl ProfileModule for ShipProbeModule {
 
     fn storage_schema(&self) -> ProfileStorageSchema {
         self.storage
+    }
+
+    fn snapshot_schema(&self) -> ProfileSnapshotSchema {
+        ProfileSnapshotSchema::SPRING
     }
 
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
@@ -1395,7 +1401,21 @@ fn controller_enforces_ship_registry_slot_map_and_full_state_stream_fails_closed
     let tv0_ship = tv0_handle.ship_registry();
     let spring_ship = spring_handle.ship_registry();
 
-    // Load finalized state under `test_v0`'s SlotMap & PersistedIdentity.
+    // Load finalized state under `test_v0`'s SlotMap, SnapshotSectionRegistry & PersistedIdentity.
+    // Append an empty `test_v0::state_bundle_object` section before the v8 EOF sentinel so the
+    // genesis snapshot satisfies PR 6's fail-closed module-section requirement for `test_v0`.
+    let eof_marker = u64::MAX.to_le_bytes();
+    assert!(snap_bytes.ends_with(&eof_marker));
+    let mut tv0_snap_bytes = snap_bytes[..snap_bytes.len() - 8].to_vec();
+    let sec_name = TEST_V0_SNAPSHOT_SECTION_NAME.as_bytes();
+    let sec_size = 8u64 + sec_name.len() as u64 + 1;
+    tv0_snap_bytes.extend_from_slice(&sec_size.to_le_bytes());
+    tv0_snap_bytes.extend_from_slice(&0u64.to_le_bytes());
+    tv0_snap_bytes.extend_from_slice(sec_name);
+    tv0_snap_bytes.push(0u8);
+    tv0_snap_bytes.extend_from_slice(&eof_marker);
+
+    let tv0_snap_reg = reg.snapshot_registry(tv0_handle).unwrap();
     let mut tv0_state = ChainState::new_in_memory(ReversibleLimits::default());
     tv0_state
         .verify_or_stamp_identity_and_activate_slot_map(
@@ -1404,7 +1424,10 @@ fn controller_enforces_ship_registry_slot_map_and_full_state_stream_fails_closed
         )
         .unwrap();
     tv0_state
-        .load_from_v8_snapshot(SnapshotInput::Bytes(&snap_bytes))
+        .activate_snapshot_registry(Arc::clone(&tv0_snap_reg))
+        .unwrap();
+    tv0_state
+        .load_from_v8_snapshot(SnapshotInput::Bytes(&tv0_snap_bytes))
         .unwrap();
 
     // Load identical finalized state under `spring`'s SlotMap & PersistedIdentity.
@@ -1483,6 +1506,9 @@ fn controller_enforces_ship_registry_slot_map_and_full_state_stream_fails_closed
         tv0_feature_reg,
     )
     .expect("test_v0 controller");
+    tv0_ctrl
+        .set_code_cache_binding(tv0_handle.default_code_cache_binding().unwrap())
+        .expect("matching test_v0 code cache binding must install cleanly");
     let err_tv0_set = tv0_ctrl
         .set_ship_table_registry(ShipTableRegistry::spring_shared())
         .expect_err("test_v0 controller must reject Spring ShipTableRegistry");
@@ -1536,19 +1562,12 @@ fn uncommitted_module_slot_diffs_from_snapshot_meta_emit_or_fail_closed() {
         .unwrap();
     let tv0_ship = tv0.ship_registry();
 
-    let mtbl_key = |slot_id: u8, row_key: &[u8]| {
-        let mut out = Vec::with_capacity(5 + 2 + row_key.len());
-        out.extend_from_slice(b"mtbl:");
-        out.push(slot_id);
-        out.push(b':');
-        out.extend_from_slice(row_key);
-        out
-    };
-
-    // 1. Write a core Account row + a non-`mtbl:` SnapshotMeta key + a `test_v0_state` (slot 64)
-    //    module row inside a real BlockSession. `uncommitted_module_slot_diffs_ordered` must emit
-    //    ONLY the `mtbl:` slot-64 diff, and `build_block_deltas` must append `test_v0_state`
-    //    strictly after `account`.
+    // 1. Seed a finalized `test_v0_state` row via PR #153's `put_module_table_row`, then in a real
+    //    BlockSession write a core Account row + a non-`mtbl:` SnapshotMeta key + create a new
+    //    `test_v0_state` row (`put_module_table_row`) + delete the seeded row
+    //    (`delete_module_table_row`). `uncommitted_module_slot_diffs_ordered` must emit ONLY the
+    //    slot-64 module diffs, and `build_block_deltas` must append `test_v0_state` strictly after
+    //    `account` (removed row with `present=false`, created row with `present=true`).
     let mut state = ChainState::new_in_memory(ReversibleLimits::default());
     state
         .verify_or_stamp_identity_and_activate_slot_map(
@@ -1556,6 +1575,20 @@ fn uncommitted_module_slot_diffs_from_snapshot_meta_emit_or_fail_closed() {
             &tv0.slot_map(),
         )
         .unwrap();
+    let row_key_del = 88u64.to_le_bytes();
+    {
+        let mut seed_blk = state.open_block_session().unwrap();
+        seed_blk
+            .put_module_table_row(
+                TEST_V0_STATE_TABLE_NAME,
+                &row_key_del,
+                b"seeded-to-delete".to_vec(),
+            )
+            .unwrap();
+        seed_blk.commit_block(1, sample_block_id(1, 0x11)).unwrap();
+        state.commit_irreversible(1).unwrap();
+    }
+
     let mut blk = state.open_block_session().unwrap();
     blk.put_account(&AccountRow {
         name: 0x0000_0000_5530_EA00,
@@ -1571,47 +1604,65 @@ fn uncommitted_module_slot_diffs_from_snapshot_meta_emit_or_fail_closed() {
     )
     .unwrap();
     let row_key_64 = 99u64.to_le_bytes();
-    blk.put_slot(
-        StorageSlot::SnapshotMeta,
-        mtbl_key(TEST_V0_STATE_SLOT_ID, &row_key_64),
+    blk.put_module_table_row(
+        TEST_V0_STATE_TABLE_NAME,
+        &row_key_64,
         b"overlay-module-row".to_vec(),
     )
     .unwrap();
+    assert!(
+        blk.delete_module_table_row(TEST_V0_STATE_TABLE_NAME, &row_key_del)
+            .unwrap()
+    );
 
     let core_diffs = blk.uncommitted_table_diffs_ordered().unwrap();
     let mod_diffs = blk.uncommitted_module_slot_diffs_ordered().unwrap();
-    assert_eq!(mod_diffs.len(), 1);
-    assert_eq!(mod_diffs[0].slot_id, TEST_V0_STATE_SLOT_ID);
-    assert_eq!(mod_diffs[0].key, row_key_64);
-    assert_eq!(mod_diffs[0].pre_value, None);
+    assert_eq!(mod_diffs.len(), 2);
+    let created = mod_diffs.iter().find(|d| d.key == row_key_64).unwrap();
+    assert_eq!(created.slot_id, TEST_V0_STATE_SLOT_ID);
+    assert_eq!(created.pre_value, None);
     assert_eq!(
-        mod_diffs[0].post_value.as_deref(),
+        created.post_value.as_deref(),
         Some(b"overlay-module-row".as_slice())
     );
+    let removed = mod_diffs.iter().find(|d| d.key == row_key_del).unwrap();
+    assert_eq!(removed.slot_id, TEST_V0_STATE_SLOT_ID);
+    assert_eq!(
+        removed.pre_value.as_deref(),
+        Some(b"seeded-to-delete".as_slice())
+    );
+    assert_eq!(removed.post_value, None);
 
     let built = tv0_ship
         .tables()
         .build_block_deltas(3, sample_block_id(3, 0x33), &core_diffs, &mod_diffs)
-        .expect("block delta build with slot-64 mtbl row must succeed");
+        .expect("block delta build with slot-64 mtbl rows must succeed");
     assert_eq!(built.tables.len(), 2);
     assert_eq!(built.tables[0].name, "account");
     assert_eq!(built.tables[1].name, TEST_V0_SHIP_TABLE_NAME);
-    assert_eq!(built.tables[1].rows.len(), 1);
-    assert!(built.tables[1].rows[0].present);
+    assert_eq!(built.tables[1].rows.len(), 2);
+    // Spring phase ordering: removed rows precede created rows.
+    assert!(!built.tables[1].rows[0].present);
     assert_eq!(
         decode_test_v0_state_ship_row(&built.tables[1].rows[0].data).unwrap(),
+        (88, b"seeded-to-delete".to_vec())
+    );
+    assert!(built.tables[1].rows[1].present);
+    assert_eq!(
+        decode_test_v0_state_ship_row(&built.tables[1].rows[1].data).unwrap(),
         (99, b"overlay-module-row".to_vec())
     );
     drop(blk);
 
     // 2. Write a row to slot 65 (`test_v0_hot_lookup`, declared in SlotMap but unregistered in
-    //    SHiP) inside a BlockSession: `uncommitted_module_slot_diffs_ordered` surfaces slot 65 and
-    //    `build_block_deltas` MUST fail closed with `ChainError::ValidationFailed` (never skip).
+    //    SHiP) via `put_module_table_row`: `uncommitted_module_slot_diffs_ordered` surfaces slot
+    //    65 and `build_block_deltas` MUST fail closed with `ChainError::ValidationFailed` (never
+    //    skip).
     let mut blk2 = state.open_block_session().unwrap();
     let row_key_65 = 100u64.to_le_bytes();
-    blk2.put_slot(
-        StorageSlot::SnapshotMeta,
-        mtbl_key(TEST_V0_HOT_LOOKUP_SLOT_ID, &row_key_65),
+    blk2.put_module_table_row(
+        TEST_V0_HOT_LOOKUP_TABLE_NAME,
+        &row_key_65,
         b"unregistered-slot-row".to_vec(),
     )
     .unwrap();

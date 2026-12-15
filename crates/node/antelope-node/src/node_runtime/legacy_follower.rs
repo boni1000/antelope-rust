@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, ExecutionTier, SavannaChainController, ShipTableRegistry,
+    ChainError, CodeCacheBinding, ExecutionTier, SavannaChainController, ShipTableRegistry,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::{LegacyDposState, LegacyReplayState},
     ship::ShipBlockDeltas,
@@ -276,6 +276,8 @@ type ExtendedLegacyState = (
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
     state: ChainState<B>,
     executor: LegacyBlockExecutor,
+    code_binding: CodeCacheBinding,
+    cache_dir: Option<PathBuf>,
     // Front is the durable anchor, not necessarily the DPoS LIB implied by its own votes.
     path: VecDeque<LegacyReplayState>,
     // A crash can leave part of the signed transition in the immutable log. It fences
@@ -406,6 +408,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             spec,
             feature_registry,
             ShipTableRegistry::spring_shared(),
+            CodeCacheBinding::spring_builtin(),
             tier,
             cache_dir,
             fork_db,
@@ -421,6 +424,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         spec: ChainSpec,
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
+        code_binding: CodeCacheBinding,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
         fork_db: ForkDbStore,
@@ -437,11 +441,14 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             .get_global_property()?
             .context("missing global properties")?;
         let wasm_config = state_wasm_config_to_frontend(&gp.wasm_configuration);
-        let executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir)?;
+        let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir.clone())?;
+        executor.set_code_cache_binding(code_binding.clone())?;
 
         let mut follower = Self {
             state,
             executor,
+            code_binding,
+            cache_dir,
             path: VecDeque::from([anchor]),
             logged_transition: 0,
             side_parents: HashMap::new(),
@@ -663,6 +670,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         controller
             .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
             .context("failed configuring SHiP table registry after legacy handoff")?;
+        if let Some(dir) = self.cache_dir {
+            controller.set_cranelift_cache_dir(dir)?;
+        }
+        controller.set_code_cache_binding(self.code_binding)?;
         // Transfer the original Arc owners to preserve published weak references.
         // Only popped DPoS heads are losing forks; proper descendants await replay.
         if !self.side_parents.is_empty() {
@@ -1894,6 +1905,174 @@ mod tests {
         })?;
         store.persist()?;
         assert!(fixture.open().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn step3_pr4_legacy_follower_test_v0_writes_bound_aclr_and_refuses_unbound_executor()
+    -> Result<()> {
+        use antelope_chain::EOSIO_ACCOUNT;
+        use antelope_state::types::{AccountMetadataRow, CodeRow};
+        use antelope_wasm_wasmtime::oop_protocol::parse_compile_response;
+        use sha2::{Digest, Sha256};
+
+        const MINIMAL_APPLY_WASM: &[u8] = &[
+            0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, // type 0: (i64,i64,i64)->()
+            0x03, 0x02, 0x01, 0x00, // func 0: type 0
+            0x05, 0x03, 0x01, 0x00, 0x01, // memory 0: min 1 page
+            0x07, 0x12, 0x02, // 2 exports
+            0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, // "memory" -> mem 0
+            0x05, b'a', b'p', b'p', b'l', b'y', 0x00, 0x00, // "apply" -> func 0
+            0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code: empty apply
+        ];
+
+        let mut fixture = Fixture::new()?;
+        fixture.spec.extensions.profile = "test_v0".parse().expect("valid profile id");
+
+        // Deploy minimal WASM contract on `eosio` so implicit `eosio::onblock` runs WASM on
+        // block #5 and exercises OOP Cranelift `.aclr` persistence.
+        let code_hash: [u8; 32] = Sha256::digest(MINIMAL_APPLY_WASM).into();
+        {
+            let mut state =
+                ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default());
+            let mut meta = state
+                .get_account_metadata(EOSIO_ACCOUNT.as_u64())?
+                .unwrap_or(AccountMetadataRow {
+                    name: EOSIO_ACCOUNT.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: antelope_chain::ACCOUNT_FLAG_PRIVILEGED,
+                    vm_type: 0,
+                    vm_version: 0,
+                });
+            meta.code_hash = code_hash;
+            meta.code_sequence = 0;
+            meta.vm_type = 0;
+            meta.vm_version = 0;
+            state.put_code(&CodeRow {
+                code_hash,
+                vm_type: 0,
+                vm_version: 0,
+                code: MINIMAL_APPLY_WASM.to_vec(),
+                code_ref_count: 1,
+                first_block_used: 4,
+            })?;
+            state.put_account_metadata(&meta)?;
+            state.flush_uncommitted_to_finalized()?;
+        }
+
+        let block5 = fixture.base.clone().next(4, 1)?;
+        struct TestV0Module;
+        impl crate::profile_registry::ProfileModule for TestV0Module {
+            fn descriptor(&self) -> crate::profile_registry::ProfileModuleDescriptor {
+                crate::profile_registry::ProfileModuleDescriptor {
+                    profile_id: "test_v0",
+                    module_name: "antelope-profile-test-v0",
+                    module_version: "0.1.0",
+                    interface_version: antelope_primitives::PROFILE_INTERFACE_VERSION,
+                    storage_schema_version: 1,
+                }
+            }
+            fn storage_schema(&self) -> antelope_state::ProfileStorageSchema {
+                antelope_state::ProfileStorageSchema::SPRING
+            }
+            fn snapshot_schema(&self) -> antelope_state::ProfileSnapshotSchema {
+                antelope_state::ProfileSnapshotSchema::SPRING
+            }
+            fn validate_spec(
+                &self,
+                spec: &ChainSpec,
+            ) -> std::result::Result<(), crate::profile_registry::ProfileValidationError>
+            {
+                crate::profile_registry::reject_unclaimed_extension_keys("test_v0", spec, &[])
+            }
+            fn register_protocol_features(
+                &self,
+                _registry: &mut antelope_chain::ProtocolFeatureRegistryBuilder,
+            ) -> std::result::Result<(), antelope_chain::FeatureRegistryError> {
+                Ok(())
+            }
+            fn custom_feature_policy(&self) -> antelope_chain::CustomFeaturePolicy {
+                antelope_chain::CustomFeaturePolicy::InheritDeclared
+            }
+            fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
+                antelope_chain::ProfileShipTables::NONE
+            }
+        }
+        let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
+        let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
+        let feature_registry =
+            profile_registry.build_feature_registry(resolved_profile, &fixture.spec)?;
+        let tv0_binding = resolved_profile.default_code_cache_binding()?;
+
+        // 1. An unbound LegacyFollower (carrying default `spring_builtin()`) MUST refuse to
+        //    execute under a `test_v0` spec and MUST write ZERO `.aclr` files.
+        let unbound_cache_dir = tempfile::tempdir()?;
+        let mut unbound_follower = LegacyFollower::open_with_ship_and_features(
+            ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default()),
+            fixture.spec.clone(),
+            Arc::clone(&feature_registry),
+            ShipTableRegistry::spring_shared(),
+            CodeCacheBinding::spring_builtin(),
+            ExecutionTier::Cranelift,
+            Some(unbound_cache_dir.path().to_path_buf()),
+            ForkDbStore::open(fixture.dir.path().join("fork_db_unbound.dat"))?,
+            None,
+            None,
+            &mut |_, _, _| Ok(()),
+        )?;
+        let err = reversible(&mut unbound_follower, &block5)
+            .expect_err("unbound legacy follower must refuse non-Spring spec");
+        assert!(
+            err.to_string().contains("spring") && err.to_string().contains("test_v0"),
+            "unexpected error: {err:#}"
+        );
+        let unbound_aclr_count = std::fs::read_dir(unbound_cache_dir.path())?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("aclr"))
+            .count();
+        assert_eq!(
+            unbound_aclr_count, 0,
+            "unbound non-Spring legacy follower must write zero .aclr files"
+        );
+        drop(unbound_follower);
+
+        // 2. A properly bound `test_v0` LegacyFollower executes block #5 and writes an `.aclr`
+        //    artifact bound to `test_v0`.
+        let bound_cache_dir = tempfile::tempdir()?;
+        let mut bound_follower = LegacyFollower::open_with_ship_and_features(
+            ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default()),
+            fixture.spec.clone(),
+            feature_registry,
+            ShipTableRegistry::spring_shared(),
+            tv0_binding.clone(),
+            ExecutionTier::Cranelift,
+            Some(bound_cache_dir.path().to_path_buf()),
+            ForkDbStore::open(fixture.dir.path().join("fork_db_bound.dat"))?,
+            None,
+            None,
+            &mut |_, _, _| Ok(()),
+        )?;
+        reversible(&mut bound_follower, &block5)?;
+
+        let aclr_files: Vec<PathBuf> = std::fs::read_dir(bound_cache_dir.path())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("aclr"))
+            .collect();
+        assert_eq!(
+            aclr_files.len(),
+            1,
+            "bound test_v0 legacy follower must persist exactly one .aclr artifact, found {aclr_files:?}"
+        );
+        let env = parse_compile_response(&std::fs::read(&aclr_files[0])?)
+            .map_err(|e| anyhow::anyhow!("failed parsing .aclr envelope: {e}"))?;
+        assert_eq!(env.binding, tv0_binding);
         Ok(())
     }
 }

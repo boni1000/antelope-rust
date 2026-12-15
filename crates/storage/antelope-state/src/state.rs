@@ -40,6 +40,7 @@ use crate::reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
 };
 use crate::slot_map::SlotMap;
+use crate::snapshot_io::SnapshotSectionRegistry;
 use crate::store::{
     BlockWriteSet, DeltaSink, KeyValuePair, ReversibleLimits, StateCommitmentHook, StateError,
     StateStore, TableMutation, UndoLevel, UndoSession,
@@ -384,6 +385,9 @@ pub struct ChainState<B: FinalizedBackend> {
     next_undo_id: u64,
     pub(crate) reversible: ReversibleOverlay,
     pub(crate) slot_map: SlotMap,
+    /// Startup-fixed snapshot section registry of the active profile (built-in Spring by
+    /// default); drives snapshot import routing and v8 export order.
+    pub(crate) snapshot_registry: std::sync::Arc<SnapshotSectionRegistry>,
     pub(crate) committed_lib: u32,
     lib_sync_interval: u32,
     lib_commits_since_sync: u32,
@@ -702,6 +706,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             next_undo_id: 1,
             reversible: ReversibleOverlay::new(limits),
             slot_map: SlotMap::spring(),
+            snapshot_registry: SnapshotSectionRegistry::spring(),
             committed_lib: 0,
             lib_sync_interval: 1,
             lib_commits_since_sync: 0,
@@ -1289,25 +1294,25 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Returns uncommitted chronologically sequenced diffs for registry-assigned module storage
     /// slots (`>= 64`) in this block session.
     ///
-    /// Scans uncommitted [`StorageSlot::SnapshotMeta`] mutations carrying the core-private
-    /// `mtbl:<slot_id>:<key>` prefix (`b"mtbl:"` + 1-byte `slot_id` + `b':'` + row key), strips
-    /// the prefix, and returns [`OrderedModuleSlotDiff`] entries preserving exact `pre_value`,
-    /// `post_value`, `first_modify_seq`, `remove_seq`, and `recreate_seq` semantics.
+    /// Scans uncommitted [`StorageSlot::SnapshotMeta`] mutations via
+    /// `snapshot_io::registry::parse_module_row_key` (single source of truth for
+    /// [`crate::MODULE_TABLE_ROW_META_PREFIX`] = `mtbl:<slot_id>:<key>`), failing closed with
+    /// [`StateError::InvalidOperation`] on any malformed `mtbl:` key and returning
+    /// [`OrderedModuleSlotDiff`] entries preserving exact `pre_value`, `post_value`,
+    /// `first_modify_seq`, `remove_seq`, and `recreate_seq` semantics.
     pub fn uncommitted_module_slot_diffs_ordered(
         &self,
     ) -> Result<Vec<OrderedModuleSlotDiff>, StateError> {
-        const MTBL_PREFIX: &[u8] = b"mtbl:";
         let mut diffs = Vec::new();
         for entry in &self.dirty_entries {
             if entry.slot != StorageSlot::SnapshotMeta {
                 continue;
             }
-            let Some(rest) = entry.key.as_slice().strip_prefix(MTBL_PREFIX) else {
+            let Some((slot_id, row_key)) =
+                crate::snapshot_io::parse_module_row_key(entry.key.as_slice())?
+            else {
                 continue;
             };
-            if rest.len() < 2 || rest[1] != b':' {
-                continue;
-            }
             if entry.first_modify_seq.is_none()
                 && entry.remove_seq.is_none()
                 && entry.recreate_seq.is_none()
@@ -1327,8 +1332,8 @@ impl<B: FinalizedBackend> ChainState<B> {
                 continue;
             }
             diffs.push(OrderedModuleSlotDiff {
-                slot_id: rest[0],
-                key: rest[2..].to_vec(),
+                slot_id,
+                key: row_key.to_vec(),
                 pre_value,
                 post_value,
                 first_modify_seq: entry.first_modify_seq,
@@ -7597,6 +7602,67 @@ mod tests {
         assert_eq!(d30.post_value, None);
         assert_eq!(d40.post_value, None);
         assert!(d30.remove_seq < d40.remove_seq);
+    }
+
+    #[test]
+    fn uncommitted_module_slot_diffs_ordered_fails_closed_on_malformed_mtbl_keys() {
+        let malformed_cases: &[(&str, &[u8])] = &[
+            ("prefix_only", b"mtbl:"),
+            ("slot_without_colon", b"mtbl:\x40"),
+            ("wrong_separator", b"mtbl:\x40xrow"),
+            ("empty_row_key", b"mtbl:\x40:"),
+        ];
+        for (label, bad_key) in malformed_cases {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            // Non-`mtbl:` SnapshotMeta keys remain ignored.
+            blk.put_slot(
+                StorageSlot::SnapshotMeta,
+                b"ckpt:v1".to_vec(),
+                b"meta".to_vec(),
+            )
+            .unwrap();
+            blk.put_slot(
+                StorageSlot::SnapshotMeta,
+                bad_key.to_vec(),
+                b"payload".to_vec(),
+            )
+            .unwrap();
+            let err = blk
+                .uncommitted_module_slot_diffs_ordered()
+                .expect_err(&format!(
+                    "{label}: malformed mtbl: key must fail closed instead of being skipped"
+                ));
+            assert!(
+                matches!(err, StateError::InvalidOperation(_)),
+                "{label}: expected InvalidOperation, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("malformed module table row key"),
+                "{label}: unexpected error text: {err}"
+            );
+        }
+
+        // Valid `mtbl:<slot>:<key>` key alongside non-`mtbl:` metadata succeeds.
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut blk = state.open_block_session().unwrap();
+        blk.put_slot(
+            StorageSlot::SnapshotMeta,
+            b"ckpt:v1".to_vec(),
+            b"meta".to_vec(),
+        )
+        .unwrap();
+        blk.put_slot(
+            StorageSlot::SnapshotMeta,
+            b"mtbl:\x40:ok_key".to_vec(),
+            b"ok_val".to_vec(),
+        )
+        .unwrap();
+        let diffs = blk.uncommitted_module_slot_diffs_ordered().unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].slot_id, 64);
+        assert_eq!(diffs[0].key, b"ok_key");
+        assert_eq!(diffs[0].post_value.as_deref(), Some(b"ok_val".as_slice()));
     }
 
     #[test]

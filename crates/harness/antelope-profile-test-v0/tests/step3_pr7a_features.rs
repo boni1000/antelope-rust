@@ -378,6 +378,10 @@ impl ProfileModule for CoreHijackModule {
         antelope_node::ProfileStorageSchema::SPRING
     }
 
+    fn snapshot_schema(&self) -> antelope_node::ProfileSnapshotSchema {
+        antelope_node::ProfileSnapshotSchema::SPRING
+    }
+
     fn validate_spec(&self, spec: &ChainSpec) -> Result<(), ProfileValidationError> {
         reject_unclaimed_extension_keys(self.profile_id, spec, &[])
     }
