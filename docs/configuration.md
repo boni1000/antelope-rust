@@ -56,6 +56,20 @@ v6 archive without fetching blocks, run `antelope-node replay --spec specs/wax.t
 --snapshot wax.bin.zst --max-blocks 0 --temp-dir scratch --export-snapshot wax-v8.bin`.
 Spring v7 is not supported.
 
+For an independent replay check, keep the native Leap reference at the **target**
+height untouched. Compare it directly to the Rust export at that same block:
+
+```sh
+antelope-snapshot-diff --leap-reference --lhs native-H.bin.zst --rhs rust-H.bin --require-all-25 --json
+```
+
+Check both block numbers and IDs, `sections_matched: 25`, equal canonical roots
+and empty `diffs` and `unknown_section_diffs`. This checks logical state, not
+byte identity. The comparator streams the 19 Leap sections without importing
+them, splits `contract_tables` into seven logical sections, wraps legacy block
+state and omits the obsolete KV limits. It normalizes the schema header and
+row order. Add `--strict-code-meta` to include `code.first_block_used`.
+
 The follower verifies the finalizer policy against the executed `set_finalizers`
 action. Once DPoS makes the first transition block irreversible, the same process
 starts verifying Savanna QCs. Keep `fork_db.dat` and the block log with the state

@@ -25,7 +25,7 @@ use thiserror::Error;
 pub use comparator::{
     CanonicalSnapshotSummary, CompareOptions, RowDiff, RowDiffKind, SectionDiff, SectionSummary,
     SnapshotDiffReport, TrailingBytesNotice, UnknownSectionDiff, UnknownSectionSummary,
-    V8SnapshotComparator, compare_snapshots, summarize_snapshot,
+    V8SnapshotComparator, compare_leap_reference, compare_snapshots, summarize_snapshot,
 };
 pub use stream::{
     OwnedSnapshotSource, SnapshotAuthority, SnapshotKeyWeight, SnapshotPermissionRow,
@@ -68,10 +68,12 @@ pub enum SnapshotError {
     Io(String),
 }
 
-/// Supported portable snapshot format version for snapshot-forward Savanna replay.
+/// Source snapshot version. Only v8 is accepted for snapshot-forward Savanna replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum SnapshotVersion {
+    /// Leap, accepted only as an explicit read-only comparison reference.
+    V6 = 6,
     /// Spring 1.0.1+ / 1.2.x / 1.3.0-dev portable snapshot format (`version = 8`).
     V8 = 8,
 }
@@ -80,7 +82,7 @@ impl SnapshotVersion {
     /// Raw numeric version constant (`8`).
     pub const CURRENT: u32 = 8;
 
-    /// Validates a `chain_snapshot_header::version` integer.
+    /// Validates a `chain_snapshot_header::version` for Spring v8 snapshot-forward use.
     ///
     /// Explicitly rejects **version 7** (Spring 1.0.0 bug #694, `controller.cpp:2398-2402`),
     /// pre-Savanna legacy versions (`1..=6`), `0`, and unknown future versions (`> 8`).
@@ -102,7 +104,7 @@ impl SnapshotVersion {
         }
     }
 
-    /// Returns the numeric snapshot version (`8`).
+    /// Returns the source schema version number.
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         self as u32

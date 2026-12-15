@@ -259,7 +259,7 @@ pub struct SectionFrame {
     pub payload_offset: u64,
 }
 
-/// Forward-only framed reader over an uncompressed Spring v8 snapshot stream.
+/// Forward-only framed reader over an uncompressed snapshot stream.
 pub struct SnapshotFrameReader<'a> {
     reader: StreamReader<'a>,
     version: SnapshotVersion,
@@ -273,9 +273,17 @@ impl<'a> SnapshotFrameReader<'a> {
         source: SnapshotSource<'a>,
         compute_raw_sha256: bool,
     ) -> Result<Self, SnapshotError> {
+        Self::open_version(source, compute_raw_sha256, SnapshotVersion::V8)
+    }
+
+    pub(crate) fn open_version(
+        source: SnapshotSource<'a>,
+        compute_raw_sha256: bool,
+        version: SnapshotVersion,
+    ) -> Result<Self, SnapshotError> {
         let mut this = Self {
             reader: StreamReader::open(source, compute_raw_sha256)?,
-            version: SnapshotVersion::V8,
+            version,
             eof: false,
         };
 
@@ -330,11 +338,22 @@ impl<'a> SnapshotFrameReader<'a> {
             });
         }
 
-        this.version = SnapshotVersion::from_u32(snap_hdr.version)?;
+        match version {
+            SnapshotVersion::V8 => {
+                SnapshotVersion::from_u32(snap_hdr.version)?;
+            }
+            SnapshotVersion::V6 if snap_hdr.version != version.as_u32() => {
+                return Err(SnapshotError::UnsupportedVersion {
+                    found: snap_hdr.version,
+                    reason: "expected a native Leap v6 reference",
+                });
+            }
+            SnapshotVersion::V6 => {}
+        }
         Ok(this)
     }
 
-    /// Validated snapshot schema version (`SnapshotVersion::V8`).
+    /// Validated source snapshot schema version.
     #[must_use]
     pub const fn version(&self) -> SnapshotVersion {
         self.version
