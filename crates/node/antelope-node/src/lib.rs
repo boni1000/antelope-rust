@@ -50,6 +50,7 @@ pub mod segment_catalog;
 pub mod shadow;
 pub mod ship_diff;
 pub mod ship_initial_state;
+pub mod ship_registry;
 pub mod ship_server;
 pub mod ship_store;
 pub mod ship_store_spring;
@@ -64,6 +65,11 @@ mod vote_processor;
 pub mod wormwire;
 pub mod zstd_segment;
 
+pub use antelope_chain::{
+    MAX_SHIP_ROW_BYTES, ModuleShipEncodeError, ModuleShipRowEncoder, ModuleShipTable,
+    ProfileShipTables, ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff,
+    ShipTableRegistry,
+};
 pub use antelope_state::{
     CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,
     CoreSectionDescriptor, MODULE_META_KEY_PREFIX, ModuleMetaKey, ModuleSectionOutput,
@@ -81,3 +87,4 @@ pub use profile_registry::{
     ProfileRegistryError, ProfileValidationError, ResolvedProfile, SPRING_MODULE_DESCRIPTOR,
     reject_unclaimed_extension_keys,
 };
+pub use ship_registry::ShipRegistry;

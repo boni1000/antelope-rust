@@ -13,7 +13,8 @@ use antelope_state::{ChainState, FinalizedBackend, FinalizedCheckpointV2, types 
 use crate::{
     ChainError, FeatureSet, ProtocolFeature, ProtocolFeatureRegistry, RuleFlags, SystemAccounts,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
-    ship::{ShipBlockDeltas, build_ship_block_deltas_ordered},
+    ship::ShipBlockDeltas,
+    ship_registry::ShipTableRegistry,
 };
 
 use super::{LegacyDposState, LegacyExecutionContext, LegacyScheduleProposal};
@@ -478,11 +479,31 @@ impl LegacyReplayState {
                 .map_err(|err| invalid(height, err))?,
         })?;
         let deltas = if emit_deltas {
+            let spring_ship = ShipTableRegistry::spring();
+            if !self.spec.extensions.profile.is_spring() {
+                return Err(invalid(
+                    height,
+                    format!(
+                        "legacy DPoS SHiP delta emission is restricted to built-in 'spring', got profile '{}'",
+                        self.spec.extensions.profile
+                    ),
+                ));
+            }
+            if let Some(mismatch) = spring_ship.slot_map().describe_mismatch(session.slot_map()) {
+                return Err(invalid(
+                    height,
+                    format!(
+                        "legacy DPoS SHiP delta emission refused: slot map mismatch ({mismatch})"
+                    ),
+                ));
+            }
             let diffs = session.uncommitted_table_diffs_ordered()?;
-            Some(build_ship_block_deltas_ordered(
+            let module_diffs = session.uncommitted_module_slot_diffs_ordered()?;
+            Some(spring_ship.build_block_deltas(
                 height,
                 legacy.block_id(),
                 &diffs,
+                &module_diffs,
             )?)
         } else {
             None

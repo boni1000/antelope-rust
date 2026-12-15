@@ -96,6 +96,7 @@ impl Default for SnapshotLoadOptions {
 
 mod registry;
 use registry::names::*;
+pub(crate) use registry::parse_module_row_key;
 pub use registry::{
     CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,
     CoreSectionDescriptor, MAX_MODULE_META_KEY_SUFFIX_LEN, MAX_MODULE_META_KEYS,

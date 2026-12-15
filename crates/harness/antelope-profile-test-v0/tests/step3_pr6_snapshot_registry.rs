@@ -263,6 +263,10 @@ impl ProfileModule for CustomSnapshotModule {
     fn custom_feature_policy(&self) -> CustomFeaturePolicy {
         CustomFeaturePolicy::InheritDeclared
     }
+
+    fn ship_tables(&self) -> antelope_node::ProfileShipTables {
+        antelope_node::ProfileShipTables::NONE
+    }
 }
 
 fn noop_read(

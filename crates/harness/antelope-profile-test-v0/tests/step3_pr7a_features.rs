@@ -398,6 +398,10 @@ impl ProfileModule for CoreHijackModule {
     fn custom_feature_policy(&self) -> CustomFeaturePolicy {
         CustomFeaturePolicy::AllowOnly(Default::default())
     }
+
+    fn ship_tables(&self) -> antelope_node::ProfileShipTables {
+        antelope_node::ProfileShipTables::NONE
+    }
 }
 
 #[test]
@@ -540,6 +544,7 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         feature_reg.clone(),
     )
     .unwrap();
+    ctrl.set_emit_ship_deltas(false);
     assert_eq!(
         ctrl.features()
             .validate_preactivate(&gated_digest, 100, &[], &[]),
@@ -590,6 +595,7 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         feature_reg.clone(),
     )
     .unwrap();
+    ctrl_b.set_emit_ship_deltas(false);
     let slot_b2 = BlockSlot(TEST_V0_GENESIS_SLOT.as_u32() + 2);
     let prod_b2 = ctrl_b
         .produce_block(produce_req(slot_b2, vec![bootstrap_digest]), &signer, None)
@@ -604,6 +610,7 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         feature_reg.clone(),
     )
     .unwrap();
+    ctrl_c.set_emit_ship_deltas(false);
     let slot_c2 = BlockSlot(TEST_V0_GENESIS_SLOT.as_u32() + 3);
     let prod_c2 = ctrl_c
         .produce_block(produce_req(slot_c2, Vec::new()), &signer, None)
@@ -619,6 +626,7 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         feature_reg,
     )
     .unwrap();
+    ctrl_switch.set_emit_ship_deltas(false);
 
     let out_b2 = ctrl_switch
         .apply_block_detailed(&prod_b2.raw_signed_block)

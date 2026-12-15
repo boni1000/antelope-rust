@@ -944,6 +944,26 @@ pub(crate) fn module_row_prefix(slot_id: u8) -> Vec<u8> {
     module_row_key(slot_id, &[])
 }
 
+/// Parses a core-private `mtbl:<slot_id>:<key>` key stored in `StorageSlot::SnapshotMeta`.
+///
+/// Returns:
+/// - `Ok(None)` when `raw` does not start with [`MODULE_TABLE_ROW_META_PREFIX`],
+/// - `Ok(Some((slot_id, row_key)))` for a valid key (`mtbl:` + 1-byte `slot_id` + `:` + non-empty `row_key`),
+/// - `Err(StateError::InvalidOperation(_))` when `raw` starts with [`MODULE_TABLE_ROW_META_PREFIX`]
+///   but is malformed (only core writes `mtbl:` keys, so malformed entries fail closed).
+pub(crate) fn parse_module_row_key(raw: &[u8]) -> Result<Option<(u8, &[u8])>, StateError> {
+    let Some(rest) = raw.strip_prefix(MODULE_TABLE_ROW_META_PREFIX) else {
+        return Ok(None);
+    };
+    if rest.len() < 3 || rest[1] != b':' {
+        return Err(StateError::InvalidOperation(format!(
+            "malformed module table row key in SnapshotMeta ({} bytes after 'mtbl:')",
+            rest.len()
+        )));
+    }
+    Ok(Some((rest[0], &rest[2..])))
+}
+
 /// Normalized comparison form of a section name (ASCII case folding after trimming).
 #[must_use]
 pub fn normalize_section_name(name: &str) -> String {

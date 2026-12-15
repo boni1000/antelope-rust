@@ -304,6 +304,27 @@ pub struct OrderedTableDiff {
     pub recreate_seq: Option<u64>,
 }
 
+/// Single uncommitted raw-slot diff for a registry-assigned module storage slot (`>= 64`),
+/// carrying the same chronological first-modification, removal, and same-block recreation
+/// sequence numbers as [`OrderedTableDiff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedModuleSlotDiff {
+    /// Raw storage slot ID, resolved strictly through [`crate::SlotMap::resolve`].
+    pub slot_id: u8,
+    /// Canonical primary/domain key bytes.
+    pub key: Vec<u8>,
+    /// Pre-block serialized row bytes (`None` if created in this block).
+    pub pre_value: Option<Vec<u8>>,
+    /// Post-block serialized row bytes (`None` if deleted in this block).
+    pub post_value: Option<Vec<u8>>,
+    /// Monotonic block-local sequence number of the first modification to this key.
+    pub first_modify_seq: Option<u64>,
+    /// Monotonic block-local sequence number of the removal of this key.
+    pub remove_seq: Option<u64>,
+    /// Monotonic block-local sequence number of a creation following a same-block removal.
+    pub recreate_seq: Option<u64>,
+}
+
 /// Single flat undo journal record capturing the prior overlay entry before one mutation.
 #[derive(Debug, Clone)]
 struct UndoEntry {
@@ -1267,6 +1288,60 @@ impl<B: FinalizedBackend> ChainState<B> {
             });
         }
         diffs.sort_unstable_by(|a, b| a.table.cmp(&b.table).then_with(|| a.key.cmp(&b.key)));
+        Ok(diffs)
+    }
+
+    /// Returns uncommitted chronologically sequenced diffs for registry-assigned module storage
+    /// slots (`>= 64`) in this block session.
+    ///
+    /// Scans uncommitted [`StorageSlot::SnapshotMeta`] mutations via
+    /// `snapshot_io::registry::parse_module_row_key` (single source of truth for
+    /// [`crate::MODULE_TABLE_ROW_META_PREFIX`] = `mtbl:<slot_id>:<key>`), failing closed with
+    /// [`StateError::InvalidOperation`] on any malformed `mtbl:` key and returning
+    /// [`OrderedModuleSlotDiff`] entries preserving exact `pre_value`, `post_value`,
+    /// `first_modify_seq`, `remove_seq`, and `recreate_seq` semantics.
+    pub fn uncommitted_module_slot_diffs_ordered(
+        &self,
+    ) -> Result<Vec<OrderedModuleSlotDiff>, StateError> {
+        let mut diffs = Vec::new();
+        for entry in &self.dirty_entries {
+            if entry.slot != StorageSlot::SnapshotMeta {
+                continue;
+            }
+            let Some((slot_id, row_key)) =
+                crate::snapshot_io::parse_module_row_key(entry.key.as_slice())?
+            else {
+                continue;
+            };
+            if entry.first_modify_seq.is_none()
+                && entry.remove_seq.is_none()
+                && entry.recreate_seq.is_none()
+            {
+                continue;
+            }
+            let pre_value = match &entry.prev_at_start {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
+            };
+            let post_value = match self.live_overlay[entry.slot as usize].get(entry.key.as_slice())
+            {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
+            };
+            if pre_value.is_none() && post_value.is_none() {
+                continue;
+            }
+            diffs.push(OrderedModuleSlotDiff {
+                slot_id,
+                key: row_key.to_vec(),
+                pre_value,
+                post_value,
+                first_modify_seq: entry.first_modify_seq,
+                remove_seq: entry.remove_seq,
+                recreate_seq: entry.recreate_seq,
+            });
+        }
+        diffs.sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id).then_with(|| a.key.cmp(&b.key)));
         Ok(diffs)
     }
 
@@ -7527,6 +7602,67 @@ mod tests {
         assert_eq!(d30.post_value, None);
         assert_eq!(d40.post_value, None);
         assert!(d30.remove_seq < d40.remove_seq);
+    }
+
+    #[test]
+    fn uncommitted_module_slot_diffs_ordered_fails_closed_on_malformed_mtbl_keys() {
+        let malformed_cases: &[(&str, &[u8])] = &[
+            ("prefix_only", b"mtbl:"),
+            ("slot_without_colon", b"mtbl:\x40"),
+            ("wrong_separator", b"mtbl:\x40xrow"),
+            ("empty_row_key", b"mtbl:\x40:"),
+        ];
+        for (label, bad_key) in malformed_cases {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            // Non-`mtbl:` SnapshotMeta keys remain ignored.
+            blk.put_slot(
+                StorageSlot::SnapshotMeta,
+                b"ckpt:v1".to_vec(),
+                b"meta".to_vec(),
+            )
+            .unwrap();
+            blk.put_slot(
+                StorageSlot::SnapshotMeta,
+                bad_key.to_vec(),
+                b"payload".to_vec(),
+            )
+            .unwrap();
+            let err = blk
+                .uncommitted_module_slot_diffs_ordered()
+                .expect_err(&format!(
+                    "{label}: malformed mtbl: key must fail closed instead of being skipped"
+                ));
+            assert!(
+                matches!(err, StateError::InvalidOperation(_)),
+                "{label}: expected InvalidOperation, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("malformed module table row key"),
+                "{label}: unexpected error text: {err}"
+            );
+        }
+
+        // Valid `mtbl:<slot>:<key>` key alongside non-`mtbl:` metadata succeeds.
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut blk = state.open_block_session().unwrap();
+        blk.put_slot(
+            StorageSlot::SnapshotMeta,
+            b"ckpt:v1".to_vec(),
+            b"meta".to_vec(),
+        )
+        .unwrap();
+        blk.put_slot(
+            StorageSlot::SnapshotMeta,
+            b"mtbl:\x40:ok_key".to_vec(),
+            b"ok_val".to_vec(),
+        )
+        .unwrap();
+        let diffs = blk.uncommitted_module_slot_diffs_ordered().unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].slot_id, 64);
+        assert_eq!(diffs[0].key, b"ok_key");
+        assert_eq!(diffs[0].post_value.as_deref(), Some(b"ok_val".as_slice()));
     }
 
     #[test]

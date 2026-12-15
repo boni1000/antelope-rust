@@ -91,9 +91,8 @@ use crate::query::{
     get_table_rows_raw as query_table_rows_raw,
     get_table_rows_raw_budgeted as query_table_rows_raw_budgeted,
 };
-use crate::ship::{
-    BlockFinalityData, ShipBlockDeltas, ShipTraceExtras, build_ship_block_deltas_ordered,
-};
+use crate::ship::{BlockFinalityData, ShipBlockDeltas, ShipTraceExtras};
+use crate::ship_registry::ShipTableRegistry;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
     add_transaction_resource_usage_with_limits, apply_protocol_feature_activations_checked,
@@ -2432,6 +2431,39 @@ fn execute_validated_block_body<B: FinalizedBackend>(
     })
 }
 
+/// Fail-closed guard run before emitting per-block SHiP deltas:
+/// - `registry.slot_map()` must match `state_slot_map`, and
+/// - any non-Spring profile must have explicitly installed its profile's `ShipTableRegistry` via
+///   `SavannaChainController::set_ship_table_registry` (never silently emitting under the default
+///   built-in Spring registry).
+#[inline]
+fn verify_controller_ship_registry(
+    spec: &ChainSpec,
+    registry: &ShipTableRegistry,
+    explicitly_configured: bool,
+    state_slot_map: &antelope_state::SlotMap,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if !spec.extensions.profile.is_spring() && !explicitly_configured {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "SHiP delta emission refused for non-Spring profile '{}': matching ShipTableRegistry was not installed via set_ship_table_registry",
+                spec.extensions.profile
+            ),
+        });
+    }
+    if let Some(mismatch) = registry.slot_map().describe_mismatch(state_slot_map) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "SHiP delta emission refused: installed ShipTableRegistry slot map does not match chain state slot map ({mismatch})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Concrete single-threaded Savanna Antelope chain controller wiring all 5 layers:
 /// `antelope-primitives` + `antelope-crypto` + `antelope-state` +
 /// `antelope-wasm-{frontend,wasmi,wasmtime}` + `antelope-host` + `antelope-finality`.
@@ -2452,6 +2484,8 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     wasm_cache: PreparedCache,
     contracts_console: bool,
     emit_ship_deltas: bool,
+    ship_table_registry: Arc<ShipTableRegistry>,
+    ship_table_registry_configured: bool,
     capture_tx_access_log: bool,
     defer_lib_commit: bool,
     validation_deadline_us: u64,
@@ -2702,6 +2736,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             wasm_cache,
             contracts_console: false,
             emit_ship_deltas: true,
+            ship_table_registry: ShipTableRegistry::spring_shared(),
+            ship_table_registry_configured: false,
             capture_tx_access_log: false,
             defer_lib_commit: false,
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
@@ -2867,11 +2903,38 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.read_only_max_transaction_time_us
     }
 
-    /// Configures whether per-block 19-table SHiP delta payloads are built during block apply
+    /// Configures whether per-block SHiP delta payloads are built during block apply
     /// and block production (default `true`; nodes without `--ship-listen` disable this to skip
     /// unnecessary SHiP delta serialization on heavy blocks).
     pub fn set_emit_ship_deltas(&mut self, enabled: bool) {
         self.emit_ship_deltas = enabled;
+    }
+
+    /// Installs the startup-validated [`ShipTableRegistry`] used to build per-block SHiP deltas
+    /// (defaults to [`ShipTableRegistry::spring_shared`]).
+    ///
+    /// Fails closed if `registry.slot_map()` does not match `self.state.slot_map()`.
+    pub fn set_ship_table_registry(
+        &mut self,
+        registry: Arc<ShipTableRegistry>,
+    ) -> Result<(), ChainError> {
+        if let Some(mismatch) = registry.slot_map().describe_mismatch(self.state.slot_map()) {
+            return Err(ChainError::ValidationFailed {
+                block_num: self.header_state.block_num(),
+                reason: format!(
+                    "SHiP table registry slot map does not match chain state slot map ({mismatch})"
+                ),
+            });
+        }
+        self.ship_table_registry = registry;
+        self.ship_table_registry_configured = true;
+        Ok(())
+    }
+
+    /// Returns the active immutable startup [`ShipTableRegistry`].
+    #[must_use]
+    pub const fn ship_table_registry(&self) -> &Arc<ShipTableRegistry> {
+        &self.ship_table_registry
     }
 
     /// Enables or disables per-transaction read/write/scan access-log capture
@@ -4624,8 +4687,21 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             block_time_us: pending_block_time_us,
         })?;
         let ship_deltas = if self.emit_ship_deltas {
+            verify_controller_ship_registry(
+                &self.spec,
+                &self.ship_table_registry,
+                self.ship_table_registry_configured,
+                blk.slot_map(),
+                block_num,
+            )?;
             let diffs = blk.uncommitted_table_diffs_ordered()?;
-            build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?
+            let module_diffs = blk.uncommitted_module_slot_diffs_ordered()?;
+            self.ship_table_registry.build_block_deltas(
+                block_num,
+                applied.block_id,
+                &diffs,
+                &module_diffs,
+            )?
         } else {
             ShipBlockDeltas {
                 block_num,
@@ -5677,8 +5753,21 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             block_time_us: pending_block_time_us,
         })?;
         let ship_deltas = if self.emit_ship_deltas {
+            verify_controller_ship_registry(
+                &self.spec,
+                &self.ship_table_registry,
+                self.ship_table_registry_configured,
+                blk.slot_map(),
+                block_num,
+            )?;
             let diffs = blk.uncommitted_table_diffs_ordered()?;
-            build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?
+            let module_diffs = blk.uncommitted_module_slot_diffs_ordered()?;
+            self.ship_table_registry.build_block_deltas(
+                block_num,
+                applied.block_id,
+                &diffs,
+                &module_diffs,
+            )?
         } else {
             ShipBlockDeltas {
                 block_num,

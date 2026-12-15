@@ -91,6 +91,10 @@ impl ProfileModule for CustomStorageModule {
     fn custom_feature_policy(&self) -> antelope_chain::CustomFeaturePolicy {
         antelope_chain::CustomFeaturePolicy::InheritDeclared
     }
+
+    fn ship_tables(&self) -> antelope_node::ProfileShipTables {
+        antelope_node::ProfileShipTables::NONE
+    }
 }
 
 #[test]
