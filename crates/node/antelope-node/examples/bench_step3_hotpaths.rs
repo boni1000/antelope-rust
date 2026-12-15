@@ -22,15 +22,21 @@
 //!
 //! Usage:
 //! ```text
-//! # Primary gate: interleaved trial-by-trial A/B on the same host (default --warmup 5 --trials 30)
+//! # Primary per-PR gate: interleaved trial-by-trial A/B on the same host (default --warmup 5 --trials 30)
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --interleave-base /path/to/base_bench_step3_hotpaths
+//!
+//! # Cumulative drift gate against the pinned PR 0 baseline binary (5ceedf05f3352ced617e1056741343989ef17089)
+//! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
+//!     --warmup 5 --trials 30 --cumulative-base /path/to/pr0_bench_step3_hotpaths
 //!
 //! # Quick check: capture JSON baseline and compare on the same host
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --json-out baseline.json
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
 //!     --warmup 5 --trials 30 --compare baseline.json
+//! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
+//!     --warmup 5 --trials 30 --cumulative-compare pr0-baseline.json
 //! ```
 
 use std::fs;
@@ -79,6 +85,193 @@ use serde::{Deserialize, Serialize};
 
 const GATE_STRICT_PCT: f64 = 3.0;
 const GATE_STANDARD_PCT: f64 = 5.0;
+
+/// Strict cutoff below which the compile-time sub-ns absolute floor applies.
+/// Every benchmark with `base_median_ns >= 10.0` keeps its pure percentage gate
+/// (zero loosening at or above `10.0 ns`).
+const SUB_NS_FLOOR_CUTOFF_NS: f64 = 10.0;
+
+/// Compile-time absolute median slowdown floor (ns) for benchmarks strictly below
+/// `SUB_NS_FLOOR_CUTOFF_NS` (`10.0 ns`, covering sub-10 ns host calls such as
+/// `host_call_current_time`).
+///
+/// Calibrated once from 5 unpinned quiet-host A/A runs on commit `48924745`
+/// (`warmup = 5`, `trials = 30`, release):
+/// - Max `|paired(ns)|` on `host_call_current_time`: `0.176 ns` (Run 1: `3.13 ns * +5.61%`)
+/// - Max `|delta(ns)|` on `host_call_current_time`:  `0.17 ns`  (Run 3: `2.96 -> 3.13 ns`)
+/// - Single-core-pinned 5x A/A max `|paired(ns)|`:   `0.041 ns` (IQR `2.29%-7.93%`)
+/// - Cross-binary zero-instruction-diff 64B cache-line shift (PR #151): `+0.12 ns`
+///
+/// Rounding the 5-run unpinned quiet-host A/A ceiling (`0.176 ns`) up cleanly yields `0.20 ns`.
+/// MUST remain a compile-time constant — never derived dynamically from the run being judged.
+const FIXED_NS_FLOOR: f64 = 0.20;
+
+/// Pinned Step 3 PR 0 baseline commit (`docs/research/step3-baseline-gates.md`).
+const PINNED_PR0_BASELINE_COMMIT: &str = "5ceedf05f3352ced617e1056741343989ef17089";
+
+/// Cumulative percentage budget multiplier against the pinned PR 0 baseline
+/// (`6.0%` for 3% strict benchmarks, `10.0%` for 5% standard benchmarks).
+const CUMULATIVE_GATE_PCT_MULTIPLIER: f64 = 2.0;
+
+/// Compile-time cumulative absolute slowdown cap (ns) for benchmarks strictly below
+/// `SUB_NS_FLOOR_CUTOFF_NS` (`10.0 ns`) against the pinned PR 0 baseline.
+/// Prevents repeated per-PR `+0.20 ns` steps from silently accumulating (e.g., 3x `+0.20 ns`
+/// = `+0.60 ns` or 10x `+0.20 ns` = `+2.00 ns` both fail loudly).
+const CUMULATIVE_SUB_NS_MAX_DELTA_NS: f64 = 0.50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GateMode {
+    PerPr,
+    Cumulative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GateRule {
+    Pct,
+    Floor,
+    CumPct,
+    CumFloor,
+}
+
+impl GateRule {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pct => "pct",
+            Self::Floor => "floor",
+            Self::CumPct => "cum_pct",
+            Self::CumFloor => "cum_floor",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GateStatus {
+    Pass,
+    Faster,
+    Regression,
+}
+
+impl GateStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Faster => "FASTER",
+            Self::Regression => "REGRESSION",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GateEvaluation {
+    mode: GateMode,
+    rule: GateRule,
+    status: GateStatus,
+    delta_ns: f64,
+    delta_pct: f64,
+    pct_gate_pct: f64,
+    pct_gate_ns: f64,
+    floor_ns: Option<f64>,
+    effective_limit_ns: f64,
+    regressed: bool,
+}
+
+impl GateEvaluation {
+    fn format_gate_limit(&self) -> String {
+        if self.floor_ns.is_some() {
+            format!("{:.2}ns", self.effective_limit_ns)
+        } else {
+            format!("{:.2}%", self.pct_gate_pct)
+        }
+    }
+}
+
+fn evaluate_gate(
+    base_median_ns: f64,
+    pr_median_ns: f64,
+    max_regression_pct: f64,
+    mode: GateMode,
+) -> GateEvaluation {
+    let delta_ns = pr_median_ns - base_median_ns;
+    let delta_pct = if base_median_ns > 0.0 {
+        (delta_ns / base_median_ns) * 100.0
+    } else {
+        0.0
+    };
+
+    let (pct_gate_pct, floor_candidate_ns, pct_rule, floor_rule) = match mode {
+        GateMode::PerPr => (
+            max_regression_pct,
+            FIXED_NS_FLOOR,
+            GateRule::Pct,
+            GateRule::Floor,
+        ),
+        GateMode::Cumulative => (
+            max_regression_pct * CUMULATIVE_GATE_PCT_MULTIPLIER,
+            CUMULATIVE_SUB_NS_MAX_DELTA_NS,
+            GateRule::CumPct,
+            GateRule::CumFloor,
+        ),
+    };
+
+    let pct_gate_ns = if base_median_ns > 0.0 {
+        base_median_ns * (pct_gate_pct / 100.0)
+    } else {
+        0.0
+    };
+
+    // Sub-ns absolute floor applies ONLY strictly below SUB_NS_FLOOR_CUTOFF_NS (10.0 ns).
+    // Every benchmark >= 10.0 ns keeps its pure percentage gate with zero loosening.
+    let floor_eligible = base_median_ns > 0.0 && base_median_ns < SUB_NS_FLOOR_CUTOFF_NS;
+    let floor_active = floor_eligible && floor_candidate_ns > pct_gate_ns;
+
+    let (floor_ns, effective_limit_ns, regressed, rule) = if floor_active {
+        let regressed = delta_ns > floor_candidate_ns;
+        let rule = if delta_ns > pct_gate_ns {
+            floor_rule
+        } else {
+            pct_rule
+        };
+        (
+            Some(floor_candidate_ns),
+            floor_candidate_ns,
+            regressed,
+            rule,
+        )
+    } else {
+        let regressed = delta_pct > pct_gate_pct;
+        (None, pct_gate_ns, regressed, pct_rule)
+    };
+
+    let status = if regressed {
+        GateStatus::Regression
+    } else if floor_active {
+        if delta_ns < -effective_limit_ns {
+            GateStatus::Faster
+        } else {
+            GateStatus::Pass
+        }
+    } else if delta_pct < -pct_gate_pct {
+        GateStatus::Faster
+    } else {
+        GateStatus::Pass
+    };
+
+    GateEvaluation {
+        mode,
+        rule,
+        status,
+        delta_ns,
+        delta_pct,
+        pct_gate_pct,
+        pct_gate_ns,
+        floor_ns,
+        effective_limit_ns,
+        regressed,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct BenchMeta {
@@ -170,15 +363,42 @@ struct Cli {
     /// Optional path to write the JSON benchmark report.
     #[arg(long)]
     json_out: Option<PathBuf>,
-    /// Quick check: compare standalone run against a previously saved JSON baseline using fixed 3%/5% gates.
+    /// Quick check: compare standalone run against a previously saved JSON baseline using per-PR gates.
     #[arg(long)]
     compare: Option<PathBuf>,
     /// Primary gate: interleaved trial-by-trial A/B comparison against a base binary on the same host.
     #[arg(long)]
     interleave_base: Option<PathBuf>,
-    /// Internal persistent worker mode used by `--interleave-base`.
+    /// Cumulative drift gate: interleaved A/B against the pinned PR 0 baseline binary (5ceedf05f335).
+    #[arg(long)]
+    cumulative_base: Option<PathBuf>,
+    /// Cumulative drift gate: compare against a saved PR 0 baseline JSON (5ceedf05f335).
+    #[arg(long)]
+    cumulative_compare: Option<PathBuf>,
+    /// Internal persistent worker mode used by `--interleave-base` / `--cumulative-base`.
     #[arg(long, hide = true)]
     ab_worker: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BenchComparison {
+    name: String,
+    mode: GateMode,
+    base_median_ns: f64,
+    pr_median_ns: f64,
+    delta_ns: f64,
+    delta_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paired_delta_ns: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paired_delta_pct: Option<f64>,
+    base_iqr_pct: f64,
+    pr_iqr_pct: f64,
+    gate_pct: f64,
+    effective_limit_ns: f64,
+    rule: GateRule,
+    status: GateStatus,
+    regressed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +410,8 @@ struct BenchReport {
     warmup: usize,
     trials: usize,
     benchmarks: Vec<BenchStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    comparisons: Vec<BenchComparison>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2053,23 +2275,24 @@ impl WorkerHandle {
 struct InterleavedRow {
     base: BenchStats,
     pr: BenchStats,
-    median_delta_pct: f64,
+    paired_median_delta_ns: f64,
     paired_median_delta_pct: f64,
-    regressed: bool,
+    eval: GateEvaluation,
 }
 
 fn run_interleaved_ab(
     base_binary: &Path,
     warmup: usize,
     trials: usize,
-    json_out: Option<&Path>,
-) -> Result<bool> {
+    mode: GateMode,
+) -> Result<(bool, Vec<BenchStats>, Vec<BenchComparison>)> {
     let self_binary = std::env::current_exe().context("locating current benchmark binary")?;
     let mut base_worker = WorkerHandle::spawn("base", base_binary)?;
     let mut pr_worker = WorkerHandle::spawn("pr", &self_binary)?;
 
     let mut rows = Vec::with_capacity(BENCH_CATALOG.len());
     let mut pr_stats_all = Vec::with_capacity(BENCH_CATALOG.len());
+    let mut comparisons = Vec::with_capacity(BENCH_CATALOG.len());
 
     for &meta in BENCH_CATALOG {
         let base_prep = base_worker.prep(meta.name)?;
@@ -2084,7 +2307,8 @@ fn run_interleaved_ab(
 
         let mut base_samples = Vec::with_capacity(trials);
         let mut pr_samples = Vec::with_capacity(trials);
-        let mut paired_deltas = Vec::with_capacity(trials);
+        let mut paired_deltas_ns = Vec::with_capacity(trials);
+        let mut paired_deltas_pct = Vec::with_capacity(trials);
 
         for round in 0..(warmup + trials) {
             let (base_ns, pr_ns) = if round.is_multiple_of(2) {
@@ -2102,35 +2326,57 @@ fn run_interleaved_ab(
                 let p_per_op = pr_ns as f64 / meta.ops_per_trial as f64;
                 base_samples.push(b_per_op);
                 pr_samples.push(p_per_op);
+                paired_deltas_ns.push(p_per_op - b_per_op);
                 if b_per_op > 0.0 {
-                    paired_deltas.push(((p_per_op - b_per_op) / b_per_op) * 100.0);
+                    paired_deltas_pct.push(((p_per_op - b_per_op) / b_per_op) * 100.0);
                 }
             }
         }
 
         let base_stats = compute_stats(meta, &base_samples);
         let pr_stats = compute_stats(meta, &pr_samples);
-        let median_delta_pct = if base_stats.median_ns_per_op > 0.0 {
-            ((pr_stats.median_ns_per_op - base_stats.median_ns_per_op)
-                / base_stats.median_ns_per_op)
-                * 100.0
-        } else {
-            0.0
-        };
-        paired_deltas.sort_by(|a, b| a.total_cmp(b));
-        let paired_median_delta_pct = if paired_deltas.is_empty() {
+        paired_deltas_ns.sort_by(|a, b| a.total_cmp(b));
+        paired_deltas_pct.sort_by(|a, b| a.total_cmp(b));
+        let paired_median_delta_ns = if paired_deltas_ns.is_empty() {
             0.0
         } else {
-            percentile_sorted(&paired_deltas, 0.50)
+            percentile_sorted(&paired_deltas_ns, 0.50)
         };
-        let regressed = median_delta_pct > meta.max_regression_pct;
+        let paired_median_delta_pct = if paired_deltas_pct.is_empty() {
+            0.0
+        } else {
+            percentile_sorted(&paired_deltas_pct, 0.50)
+        };
+        let eval = evaluate_gate(
+            base_stats.median_ns_per_op,
+            pr_stats.median_ns_per_op,
+            meta.max_regression_pct,
+            mode,
+        );
+        comparisons.push(BenchComparison {
+            name: pr_stats.name.clone(),
+            mode,
+            base_median_ns: base_stats.median_ns_per_op,
+            pr_median_ns: pr_stats.median_ns_per_op,
+            delta_ns: eval.delta_ns,
+            delta_pct: eval.delta_pct,
+            paired_delta_ns: Some(paired_median_delta_ns),
+            paired_delta_pct: Some(paired_median_delta_pct),
+            base_iqr_pct: base_stats.iqr_pct,
+            pr_iqr_pct: pr_stats.iqr_pct,
+            gate_pct: eval.pct_gate_pct,
+            effective_limit_ns: eval.effective_limit_ns,
+            rule: eval.rule,
+            status: eval.status,
+            regressed: eval.regressed,
+        });
         pr_stats_all.push(pr_stats.clone());
         rows.push(InterleavedRow {
             base: base_stats,
             pr: pr_stats,
-            median_delta_pct,
+            paired_median_delta_ns,
             paired_median_delta_pct,
-            regressed,
+            eval,
         });
     }
 
@@ -2142,70 +2388,62 @@ fn run_interleaved_ab(
     } else {
         "release"
     };
+    match mode {
+        GateMode::PerPr => println!(
+            "\nStep 3 Interleaved A/B Results (mode=per_pr, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+        GateMode::Cumulative => println!(
+            "\nStep 3 Cumulative Interleaved A/B Results vs. PR 0 ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    }
     println!(
-        "\nStep 3 Interleaved A/B Results (profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials})",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    println!(
-        "{:<30} {:>11} {:>11} {:>9} {:>10} {:>8} {:>8} {:>8} {:>10}",
+        "{:<30} {:>11} {:>11} {:>9} {:>11} {:>10} {:>11} {:>8} {:>8} {:>8} {:>9} {:>10}",
         "benchmark",
         "base(ns)",
         "pr(ns)",
         "delta(%)",
+        "delta(ns)",
         "paired(%)",
+        "paired(ns)",
         "b_iqr%",
         "p_iqr%",
-        "gate(%)",
+        "gate",
+        "rule",
         "status"
     );
-    println!("{}", "-".repeat(113));
+    println!("{}", "-".repeat(147));
 
     let mut all_pass = true;
     for r in &rows {
-        if r.regressed {
+        if r.eval.regressed {
             all_pass = false;
         }
-        let status = if r.regressed {
-            "REGRESSION"
-        } else if r.median_delta_pct < -r.pr.max_regression_pct {
-            "FASTER"
-        } else {
-            "PASS"
-        };
         println!(
-            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+10.2} {:>8.2} {:>8.2} {:>8.2} {:>10}",
+            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>+10.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>10}",
             r.pr.name,
             r.base.median_ns_per_op,
             r.pr.median_ns_per_op,
-            r.median_delta_pct,
+            r.eval.delta_pct,
+            r.eval.delta_ns,
             r.paired_median_delta_pct,
+            r.paired_median_delta_ns,
             r.base.iqr_pct,
             r.pr.iqr_pct,
-            r.pr.max_regression_pct,
-            status
+            r.eval.format_gate_limit(),
+            r.eval.rule.as_str(),
+            r.eval.status.as_str()
         );
     }
 
-    if let Some(out_path) = json_out {
-        let report = BenchReport {
-            schema_version: 2,
-            build_profile: build_profile.to_owned(),
-            os: std::env::consts::OS.to_owned(),
-            arch: std::env::consts::ARCH.to_owned(),
-            warmup,
-            trials,
-            benchmarks: pr_stats_all,
-        };
-        fs::write(out_path, serde_json::to_string_pretty(&report)?)
-            .with_context(|| format!("writing JSON report to {}", out_path.display()))?;
-    }
-
-    Ok(all_pass)
+    Ok((all_pass, pr_stats_all, comparisons))
 }
 
 // =============================================================================
-// Standalone Runner & `--compare` Quick Check
+// Standalone Runner & JSON Comparison (`--compare` / `--cumulative-compare`)
 // =============================================================================
 
 fn print_results_table(report: &BenchReport) {
@@ -2242,47 +2480,112 @@ fn print_results_table(report: &BenchReport) {
     }
 }
 
-fn compare_against_baseline(current: &BenchReport, baseline_path: &Path) -> Result<bool> {
+fn compare_against_baseline(
+    current_benchmarks: &[BenchStats],
+    baseline_path: &Path,
+    mode: GateMode,
+) -> Result<(bool, Vec<BenchComparison>)> {
     let raw = fs::read_to_string(baseline_path)
         .with_context(|| format!("reading baseline JSON {}", baseline_path.display()))?;
     let baseline: BenchReport = serde_json::from_str(&raw)
         .with_context(|| format!("parsing baseline JSON {}", baseline_path.display()))?;
 
-    println!("\nQuick Comparison vs. Baseline JSON (gate: delta_pct <= +max_regression_pct)");
+    match mode {
+        GateMode::PerPr => println!(
+            "\nQuick Comparison vs. Baseline JSON (mode=per_pr, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)"
+        ),
+        GateMode::Cumulative => println!(
+            "\nCumulative Comparison vs. PR 0 Baseline JSON ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)"
+        ),
+    }
     println!(
-        "{:<30} {:>11} {:>11} {:>10} {:>9} {:>10}",
-        "benchmark", "base(ns)", "curr(ns)", "delta(%)", "gate(%)", "status"
+        "{:<30} {:>11} {:>11} {:>9} {:>11} {:>8} {:>8} {:>8} {:>9} {:>10}",
+        "benchmark",
+        "base(ns)",
+        "curr(ns)",
+        "delta(%)",
+        "delta(ns)",
+        "b_iqr%",
+        "c_iqr%",
+        "gate",
+        "rule",
+        "status"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(124));
 
     let mut all_pass = true;
-    for curr in &current.benchmarks {
+    let mut comparisons = Vec::with_capacity(current_benchmarks.len());
+    for curr in current_benchmarks {
         let Some(base) = baseline.benchmarks.iter().find(|b| b.name == curr.name) else {
             bail!("baseline JSON is missing benchmark '{}'", curr.name);
         };
-        let delta_pct = if base.median_ns_per_op > 0.0 {
-            ((curr.median_ns_per_op - base.median_ns_per_op) / base.median_ns_per_op) * 100.0
-        } else {
-            0.0
-        };
-        let limit = curr.max_regression_pct;
-        let regressed = delta_pct > limit;
-        if regressed {
+        let eval = evaluate_gate(
+            base.median_ns_per_op,
+            curr.median_ns_per_op,
+            curr.max_regression_pct,
+            mode,
+        );
+        if eval.regressed {
             all_pass = false;
         }
-        let status = if regressed {
-            "REGRESSION"
-        } else if delta_pct < -limit {
-            "FASTER"
-        } else {
-            "PASS"
-        };
+        comparisons.push(BenchComparison {
+            name: curr.name.clone(),
+            mode,
+            base_median_ns: base.median_ns_per_op,
+            pr_median_ns: curr.median_ns_per_op,
+            delta_ns: eval.delta_ns,
+            delta_pct: eval.delta_pct,
+            paired_delta_ns: None,
+            paired_delta_pct: None,
+            base_iqr_pct: base.iqr_pct,
+            pr_iqr_pct: curr.iqr_pct,
+            gate_pct: eval.pct_gate_pct,
+            effective_limit_ns: eval.effective_limit_ns,
+            rule: eval.rule,
+            status: eval.status,
+            regressed: eval.regressed,
+        });
         println!(
-            "{:<30} {:>11.2} {:>11.2} {:>+10.2} {:>9.2} {:>10}",
-            curr.name, base.median_ns_per_op, curr.median_ns_per_op, delta_pct, limit, status
+            "{:<30} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>10}",
+            curr.name,
+            base.median_ns_per_op,
+            curr.median_ns_per_op,
+            eval.delta_pct,
+            eval.delta_ns,
+            base.iqr_pct,
+            curr.iqr_pct,
+            eval.format_gate_limit(),
+            eval.rule.as_str(),
+            eval.status.as_str()
         );
     }
-    Ok(all_pass)
+    Ok((all_pass, comparisons))
+}
+
+fn write_json_report(
+    out_path: &Path,
+    warmup: usize,
+    trials: usize,
+    benchmarks: Vec<BenchStats>,
+    comparisons: Vec<BenchComparison>,
+) -> Result<()> {
+    let report = BenchReport {
+        schema_version: 2,
+        build_profile: if cfg!(debug_assertions) {
+            "debug".to_owned()
+        } else {
+            "release".to_owned()
+        },
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        warmup,
+        trials,
+        benchmarks,
+        comparisons,
+    };
+    fs::write(out_path, serde_json::to_string_pretty(&report)?)
+        .with_context(|| format!("writing JSON report to {}", out_path.display()))?;
+    Ok(())
 }
 
 fn run_standalone(
@@ -2290,6 +2593,7 @@ fn run_standalone(
     trials: usize,
     json_out: Option<&Path>,
     compare: Option<&Path>,
+    cumulative_compare: Option<&Path>,
 ) -> Result<bool> {
     let mut benchmarks = Vec::with_capacity(BENCH_CATALOG.len());
     for &meta in BENCH_CATALOG {
@@ -2317,20 +2621,31 @@ fn run_standalone(
         warmup,
         trials,
         benchmarks,
+        comparisons: Vec::new(),
     };
 
     print_results_table(&report);
 
-    if let Some(out_path) = json_out {
-        fs::write(out_path, serde_json::to_string_pretty(&report)?)
-            .with_context(|| format!("writing JSON report to {}", out_path.display()))?;
-    }
-
+    let mut all_pass = true;
+    let mut comparisons = Vec::new();
     if let Some(baseline_path) = compare {
-        return compare_against_baseline(&report, baseline_path);
+        let (ok, mut cmp) =
+            compare_against_baseline(&report.benchmarks, baseline_path, GateMode::PerPr)?;
+        all_pass &= ok;
+        comparisons.append(&mut cmp);
+    }
+    if let Some(pr0_path) = cumulative_compare {
+        let (ok, mut cmp) =
+            compare_against_baseline(&report.benchmarks, pr0_path, GateMode::Cumulative)?;
+        all_pass &= ok;
+        comparisons.append(&mut cmp);
     }
 
-    Ok(true)
+    if let Some(out_path) = json_out {
+        write_json_report(out_path, warmup, trials, report.benchmarks, comparisons)?;
+    }
+
+    Ok(all_pass)
 }
 
 fn main() -> ExitCode {
@@ -2338,7 +2653,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
             eprintln!(
-                "ERROR: One or more Step 3 hot paths regressed beyond fixed max_regression_pct gate."
+                "ERROR: One or more Step 3 hot paths regressed beyond the configured regression gate."
             );
             ExitCode::FAILURE
         }
@@ -2361,9 +2676,54 @@ fn run() -> Result<bool> {
     if cli.interleave_base.is_some() && cli.compare.is_some() {
         bail!("--interleave-base and --compare are mutually exclusive");
     }
+    if cli.cumulative_base.is_some() && cli.cumulative_compare.is_some() {
+        bail!("--cumulative-base and --cumulative-compare are mutually exclusive");
+    }
+    if cli.compare.is_some() && cli.cumulative_base.is_some() {
+        bail!(
+            "--compare and --cumulative-base cannot be combined; pair --compare with --cumulative-compare or --interleave-base with --cumulative-base"
+        );
+    }
 
-    if let Some(base_binary) = &cli.interleave_base {
-        return run_interleaved_ab(base_binary, cli.warmup, cli.trials, cli.json_out.as_deref());
+    if cli.interleave_base.is_some() || cli.cumulative_base.is_some() {
+        let mut all_pass = true;
+        let mut last_pr_stats = Vec::new();
+        let mut all_comparisons = Vec::new();
+
+        if let Some(base_binary) = &cli.interleave_base {
+            let (ok, pr_stats, mut cmp) =
+                run_interleaved_ab(base_binary, cli.warmup, cli.trials, GateMode::PerPr)?;
+            all_pass &= ok;
+            last_pr_stats = pr_stats;
+            all_comparisons.append(&mut cmp);
+        }
+
+        if let Some(pr0_binary) = &cli.cumulative_base {
+            let (ok, pr_stats, mut cmp) =
+                run_interleaved_ab(pr0_binary, cli.warmup, cli.trials, GateMode::Cumulative)?;
+            all_pass &= ok;
+            if last_pr_stats.is_empty() {
+                last_pr_stats = pr_stats;
+            }
+            all_comparisons.append(&mut cmp);
+        } else if let Some(pr0_json) = &cli.cumulative_compare {
+            let (ok, mut cmp) =
+                compare_against_baseline(&last_pr_stats, pr0_json, GateMode::Cumulative)?;
+            all_pass &= ok;
+            all_comparisons.append(&mut cmp);
+        }
+
+        if let Some(out_path) = cli.json_out.as_deref() {
+            write_json_report(
+                out_path,
+                cli.warmup,
+                cli.trials,
+                last_pr_stats,
+                all_comparisons,
+            )?;
+        }
+
+        return Ok(all_pass);
     }
 
     run_standalone(
@@ -2371,5 +2731,204 @@ fn run() -> Result<bool> {
         cli.trials,
         cli.json_out.as_deref(),
         cli.compare.as_deref(),
+        cli.cumulative_compare.as_deref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_10ns_within_floor_passes_via_floor_rule() {
+        // +0.12 ns (+4.14%) on a 2.90 ns host call exceeds 3% (0.087 ns) but is within 0.20 ns floor.
+        let eval = evaluate_gate(2.90, 3.02, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(!eval.regressed);
+        assert_eq!(eval.status, GateStatus::Pass);
+        assert_eq!(eval.rule, GateRule::Floor);
+        assert_eq!(eval.floor_ns, Some(FIXED_NS_FLOOR));
+        assert!((eval.effective_limit_ns - FIXED_NS_FLOOR).abs() < 1e-12);
+        assert!((eval.delta_ns - 0.12).abs() < 1e-12);
+        assert_eq!(eval.format_gate_limit(), "0.20ns");
+    }
+
+    #[test]
+    fn sub_10ns_exceeding_floor_fails_via_floor_rule() {
+        // +0.25 ns (+8.62%) on a 2.90 ns host call exceeds the 0.20 ns floor.
+        let eval = evaluate_gate(2.90, 3.15, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(eval.regressed);
+        assert_eq!(eval.status, GateStatus::Regression);
+        assert_eq!(eval.rule, GateRule::Floor);
+        assert_eq!(eval.floor_ns, Some(FIXED_NS_FLOOR));
+        assert!((eval.delta_ns - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sub_10ns_within_pct_gate_passes_via_pct_rule() {
+        // +0.07 ns (+2.40%) on a 2.92 ns host call passes under pure 3% without leaning on the floor.
+        let eval = evaluate_gate(2.92, 2.99, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(!eval.regressed);
+        assert_eq!(eval.status, GateStatus::Pass);
+        assert_eq!(eval.rule, GateRule::Pct);
+        assert_eq!(eval.floor_ns, Some(FIXED_NS_FLOOR));
+    }
+
+    #[test]
+    fn benchmark_at_or_above_10ns_never_uses_floor() {
+        // 22.0 ns with +4% regression MUST fail via pure pct rule (zero loosening >= 10 ns).
+        let eval_22 = evaluate_gate(22.0, 22.88, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(eval_22.regressed);
+        assert_eq!(eval_22.status, GateStatus::Regression);
+        assert_eq!(eval_22.rule, GateRule::Pct);
+        assert_eq!(eval_22.floor_ns, None);
+        assert_eq!(eval_22.format_gate_limit(), "3.00%");
+
+        // Exact 10.0 ns boundary: floor does NOT apply even if pct_gate_ns < FIXED_NS_FLOOR.
+        let eval_boundary_3pct = evaluate_gate(10.0, 10.35, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(eval_boundary_3pct.regressed);
+        assert_eq!(eval_boundary_3pct.rule, GateRule::Pct);
+        assert_eq!(eval_boundary_3pct.floor_ns, None);
+
+        let eval_boundary_1pct = evaluate_gate(10.0, 10.15, 1.0, GateMode::PerPr);
+        assert!(eval_boundary_1pct.regressed);
+        assert_eq!(eval_boundary_1pct.rule, GateRule::Pct);
+        assert_eq!(eval_boundary_1pct.floor_ns, None);
+    }
+
+    #[test]
+    fn sub_10ns_where_pct_gate_exceeds_floor_uses_pct_rule() {
+        // At 8.0 ns, 3% = 0.24 ns > 0.20 ns floor, so max(pct_gate_ns, floor) = pct_gate_ns.
+        let pass = evaluate_gate(8.0, 8.22, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(!pass.regressed);
+        assert_eq!(pass.rule, GateRule::Pct);
+        assert_eq!(pass.floor_ns, None);
+
+        let fail = evaluate_gate(8.0, 8.25, GATE_STRICT_PCT, GateMode::PerPr);
+        assert!(fail.regressed);
+        assert_eq!(fail.rule, GateRule::Pct);
+        assert_eq!(fail.floor_ns, None);
+    }
+
+    #[test]
+    fn cumulative_gate_catches_silent_sub_ns_drift_against_pr0_baseline() {
+        let pr0_base = 2.90;
+
+        // +0.60 ns cumulative drift (3x per-PR floor) fails loudly against PR 0 baseline.
+        let drift_60 = evaluate_gate(
+            pr0_base,
+            pr0_base + 0.60,
+            GATE_STRICT_PCT,
+            GateMode::Cumulative,
+        );
+        assert!(drift_60.regressed);
+        assert_eq!(drift_60.status, GateStatus::Regression);
+        assert_eq!(drift_60.rule, GateRule::CumFloor);
+        assert_eq!(drift_60.floor_ns, Some(CUMULATIVE_SUB_NS_MAX_DELTA_NS));
+
+        // 10 sequential PRs each adding +0.19 ns (within 0.20 ns per-PR floor):
+        // every individual PR passes via `floor`, but the cumulative delta (+1.90 ns) fails loudly.
+        let mut current = pr0_base;
+        for _ in 0..10 {
+            let next = current + 0.19;
+            let step = evaluate_gate(current, next, GATE_STRICT_PCT, GateMode::PerPr);
+            assert!(
+                !step.regressed,
+                "single +0.19 ns step from {current:.2} -> {next:.2} should pass per-PR floor"
+            );
+            assert_eq!(step.rule, GateRule::Floor);
+            current = next;
+        }
+        let cum_10x = evaluate_gate(pr0_base, current, GATE_STRICT_PCT, GateMode::Cumulative);
+        assert!(cum_10x.regressed);
+        assert_eq!(cum_10x.status, GateStatus::Regression);
+        assert_eq!(cum_10x.rule, GateRule::CumFloor);
+
+        // Explicit 10 x 0.20 ns = +2.00 ns cumulative drift must fail loudly.
+        let cum_2ns = evaluate_gate(
+            pr0_base,
+            pr0_base + 10.0 * FIXED_NS_FLOOR,
+            GATE_STRICT_PCT,
+            GateMode::Cumulative,
+        );
+        assert!(cum_2ns.regressed);
+        assert_eq!(cum_2ns.rule, GateRule::CumFloor);
+    }
+
+    #[test]
+    fn cumulative_gate_above_10ns_uses_strict_pct_cap_only() {
+        // 22.0 ns with 3% per-PR gate has 6% cumulative cap and never uses the sub-ns floor.
+        let pass = evaluate_gate(22.0, 23.21, GATE_STRICT_PCT, GateMode::Cumulative);
+        assert!(!pass.regressed);
+        assert_eq!(pass.rule, GateRule::CumPct);
+        assert_eq!(pass.floor_ns, None);
+
+        let fail = evaluate_gate(22.0, 23.43, GATE_STRICT_PCT, GateMode::Cumulative);
+        assert!(fail.regressed);
+        assert_eq!(fail.status, GateStatus::Regression);
+        assert_eq!(fail.rule, GateRule::CumPct);
+        assert_eq!(fail.floor_ns, None);
+    }
+
+    #[test]
+    fn five_unpinned_aa_calibration_runs_all_pass_with_zero_false_regressions() {
+        // Recorded 5 unpinned quiet-host A/A runs for `host_call_current_time` on `48924745`.
+        let runs = [
+            (3.13, 3.27, GateRule::Floor), // +4.41%, +0.14 ns
+            (3.30, 3.31, GateRule::Pct),   // +0.07%, +0.01 ns
+            (2.96, 3.13, GateRule::Floor), // +5.60%, +0.17 ns
+            (3.15, 3.01, GateRule::Pct),   // -4.44%, -0.14 ns (within +/-0.20 ns noise -> PASS)
+            (2.81, 2.86, GateRule::Pct),   // +1.81%, +0.05 ns
+        ];
+        for (base, pr, expected_rule) in runs {
+            let eval = evaluate_gate(base, pr, GATE_STRICT_PCT, GateMode::PerPr);
+            assert!(
+                !eval.regressed,
+                "A/A run {base} -> {pr} unexpectedly failed"
+            );
+            assert_eq!(eval.status, GateStatus::Pass);
+            assert_eq!(eval.rule, expected_rule);
+        }
+    }
+
+    #[test]
+    fn comparison_json_serializes_rule_delta_ns_and_iqr_and_preserves_v2_compat() {
+        let eval = evaluate_gate(2.90, 3.02, GATE_STRICT_PCT, GateMode::PerPr);
+        let cmp = BenchComparison {
+            name: "host_call_current_time".to_owned(),
+            mode: GateMode::PerPr,
+            base_median_ns: 2.90,
+            pr_median_ns: 3.02,
+            delta_ns: eval.delta_ns,
+            delta_pct: eval.delta_pct,
+            paired_delta_ns: Some(0.11),
+            paired_delta_pct: Some(3.80),
+            base_iqr_pct: 4.54,
+            pr_iqr_pct: 5.45,
+            gate_pct: eval.pct_gate_pct,
+            effective_limit_ns: eval.effective_limit_ns,
+            rule: eval.rule,
+            status: eval.status,
+            regressed: eval.regressed,
+        };
+        let serialized = serde_json::to_string(&cmp).expect("serialize BenchComparison");
+        assert!(serialized.contains("\"rule\":\"floor\""));
+        assert!(serialized.contains("\"status\":\"PASS\""));
+        assert!(serialized.contains("\"delta_ns\":"));
+        assert!(serialized.contains("\"paired_delta_ns\":0.11"));
+        assert!(serialized.contains("\"base_iqr_pct\":4.54"));
+        assert!(serialized.contains("\"pr_iqr_pct\":5.45"));
+
+        // Legacy schema v2 BenchReport JSON without `comparisons` must still deserialize.
+        let legacy_json = r#"{
+            "schema_version": 2,
+            "build_profile": "release",
+            "os": "linux",
+            "arch": "x86_64",
+            "warmup": 5,
+            "trials": 30,
+            "benchmarks": []
+        }"#;
+        let report: BenchReport = serde_json::from_str(legacy_json).expect("legacy v2 report");
+        assert!(report.comparisons.is_empty());
+    }
 }
