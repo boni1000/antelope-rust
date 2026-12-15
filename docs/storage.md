@@ -125,9 +125,41 @@ Retained for seamless upgrades of existing `antelope-rust` nodes and lightweight
 
 ## Configuration & CLI Reference
 
-### `[blocks]` & Extended `[ship]` TOML Schema
+### `[storage]`, `[blocks]` & Extended `[ship]` TOML Schema
 
 All configuration sections enforce `#[serde(deny_unknown_fields)]`. See [`docs/examples/node-config.example.toml`](./examples/node-config.example.toml) for a copy-paste starter template and [`docs/configuration.md`](./configuration.md) for general TOML precedence rules.
+
+#### `[storage]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hot_row_cache_mb` | Integer (MiB) | `0` | Hard RAM budget in MiB for the scan-resistant 64-shard S3-FIFO L1 hot-row cache over finalized read-only state (`0` = disabled with zero wrapper, CPU, or RAM overhead). Read-tier only; startup fails closed on block producers and Savanna finalizers. |
+| `hot_row_cache_max_entry_bytes` | Integer (bytes) | `65536` (`64 KiB`) | Maximum `key.len() + value.len()` in bytes eligible for L1 hot-row caching (`>= 1`). Larger rows bypass L1 directly to the backend. |
+| `hot_row_cache_negative_pct` | Integer (`0..=50`) | `15` | Maximum percentage of shard data budget reserved for Ghost-gated negative (`Absent`) entries (`0` disables negative caching; hard cap `50`). |
+| `max_disk_usage_pct` | Float / Int (`0.0..<100.0`) | `98.0` | Maximum filesystem usage percentage before clean flush and non-zero shutdown (`0` disables). Matches GNU `df` `Use%` including ext4 root reserve. |
+| `min_free_disk_gb` | Float / Int (`>= 0.0`) | `4.0` | Minimum unprivileged free filesystem space floor in GiB (`2×` MDBX bulk growth step) before clean flush and non-zero shutdown (`0` disables). |
+| `disk_check_interval_secs` | Integer (`1..=3600`) | `10` | Background polling cadence in seconds for the proactive disk free-space shutdown guard. |
+
+##### L1 Hot-Row Cache (`[storage].hot_row_cache_mb`)
+
+`[storage].hot_row_cache_mb` enables an opt-in, zero-`unsafe`, 64-shard S3-FIFO L1 cache (`antelope-state`) over finalized read-only point lookups (`FinalizedReadView`, `DeepApiServer`, `AccountQueryIndex`, and SHiP delta read scopes):
+
+- **Disabled by default (`0`):** Leaving `hot_row_cache_mb = 0` skips constructing `CachedFinalizedBackend` altogether — zero wrapper allocations, zero extra CPU, and zero extra RAM.
+- **Read-tier only (fail-closed on BPs & finalizers):** Phase 1 serves off-writer finalized reads while consensus execution (`WriterFinalizedHandle`) bypasses L1 directly to the inner store. Startup refuses `[storage].hot_row_cache_mb > 0` whenever block producer or Savanna finalizer signing is configured.
+- **Automatic catch-up sync bypass & scan resistance:** Catch-up sync and bulk snapshot loading bypass L1 so bulk replay never thrashes warm entries; range/prefix/full-slot scans always bypass L1; and 1-hit absent lookups only enter the bounded Ghost FIFO so public miss sprays never evict live rows.
+- **Honest Warm OS Page Cache Tradeoff:**
+  - **When to enable (`hot_row_cache_mb > 0`):** Multi-node servers, co-located chains, or memory-constrained read/API hosts where Linux OS page cache is cold or heavily contended by sibling processes. Verified on a 63 GiB WAX Mainnet MDBX state under cold/contended page-cache replay: **6.16× lower p99 latency** and **1.59× read throughput**, with zero torn reads across 9.09M concurrent reads during 1,000-block write-through and RSS strictly within budget.
+  - **When to keep `0`:** Dedicated single-node hosts with ample RAM where the hot state working set already sits 100% resident in warm Linux OS page cache. In that regime, direct MDBX `mmap` lookups already hit RAM without paying for an extra user-space cache layer or duplicating pages.
+- **CLI overrides:** `--hot-row-cache-mb <MB>`, `--hot-row-cache-max-entry-bytes <BYTES>`, `--hot-row-cache-negative-pct <PCT>`.
+
+##### Proactive Disk Free-Space Shutdown Guard (`[storage].max_disk_usage_pct`, `min_free_disk_gb`, `disk_check_interval_secs`)
+
+Enabled by default on `antelope-node run` (`max_disk_usage_pct = 98.0`, `min_free_disk_gb = 4.0` GiB, `disk_check_interval_secs = 10`; set either threshold to `0` to disable it independently):
+
+- **Coverage & safety:** Monitors all 7 configured storage roles (`data_dir`, `state`, `blocks`, `ship`, `reversible_wal`, `snapshot_dir`, `snapshot_temp`), deduplicated per filesystem mount. Probes run on bounded detached OS threads (`30 s` timeout) so a hung NFS/iSCSI mount cannot stall sibling mounts or shutdown. When either threshold trips, `/healthz` flips to `503`, the node performs a clean flush, and exits non-zero before hitting 100% full (`ENOSPC`).
+- **GNU `df` ext4 root-reserve parity:** Unix probes (`rustix::fs::statvfs`, zero `unsafe`) compute unprivileged available space (`f_bavail * f_frsize`) and `Use% = used / (used + available)`, matching GNU `df` including ext4's 5% root reserve (Windows uses `GetDiskFreeSpaceExW` `free_bytes_available_to_caller`).
+- **ZFS & thin-provisioned LVM caveat:** On ZFS datasets, `statvfs` reports dataset-visible capacity (pool + quota/reservation), which can shift as sibling datasets grow — keeping `min_free_disk_gb` enabled protects against sudden pool shrinkage. On thin-provisioned LVM (`dm-thin`), backing thin-pool over-allocation is invisible to guest `statvfs` and must be monitored externally at the LVM thin-pool layer.
+- **CLI overrides:** `--max-disk-usage-pct <PCT>`, `--min-free-disk-gb <GB>`, `--disk-check-interval-secs <SECS>`.
 
 #### `[blocks]`
 
@@ -212,6 +244,7 @@ spring_retained_dir = "/var/lib/spring/data/state-history/retained"
 
 Explicit CLI flags override scalar TOML values:
 
+- **Storage:** `--hot-row-cache-mb <MB>`, `--hot-row-cache-max-entry-bytes <BYTES>`, `--hot-row-cache-negative-pct <PCT>`, `--max-disk-usage-pct <PCT>`, `--min-free-disk-gb <GB>`, `--disk-check-interval-secs <SECS>`
 - **Blocks:** `--blocks-format <auto|native-v1|native-v2|spring|hybrid>`, `--blocks-stride <N>`, `--blocks-max-retained-files <N>`, `--blocks-archive-dir <DIR>`, `--blocks-spring-dir <DIR>`
 - **SHiP:** `--ship-format <auto|native-v1|native-v2|spring|hybrid>`, `--ship-stride <N>`, `--ship-max-retained-files <N>`, `--ship-archive-dir <DIR>`, `--ship-zlib-level <0..9>`, `--ship-spring-dir <DIR>`, `--no-ship-trace-history`, `--no-ship-chain-state-history`
 
@@ -305,12 +338,23 @@ Alongside multi-TB storage, `antelope-node` and the execution crates eliminate u
 | **64-block disk-backed SHiP hot RAM** | `antelope-node` (`ship_server.rs`) | When `[ship].dir` is enabled, hot in-memory `ShipArchive` caching is capped at **`64`** blocks (`DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY`, or `retain_blocks.min(64)` when finite), preventing multi-GB RAM growth while RAM-only SHiP preserves its `4,096`-block default. |
 | **Off-thread `antelope-ship-writer`** | `antelope-node` (`node_runtime.rs`, `ship_server.rs`) | Offloaded `pack_ship_traces`, delta & finality serialization, compression, and `ShipDiskStore` writes onto a bounded (`128`-item), strictly-ordered OS worker thread with a lock-minimal sync/async `ShipWriteBarrier`, freeing the consensus writer thread while keeping live WebSocket streaming sub-millisecond and crash-consistent across checkpoints, forks, snapshots, and shutdown. |
 | **Zero-RAM `BlockLog` `id` lookup & shared `Arc<[u8]>`** | `antelope-node` (`block_log.rs`, `node_runtime.rs`) | Eliminated the unbounded `id_to_num` `HashMap` via `block_id[0..4]` big-endian lookup (`0` bytes per-block RAM) and deduplicated `ReversibleBlockCache` buffers via `Arc<[u8]>` (halving reversible block cache RAM and cutting writer copies from 5 to 2 per block). |
+| **Opt-in 64-shard S3-FIFO L1 hot-row cache** | `antelope-state` (`l1_cache.rs`) | Zero-`unsafe`, byte-budgeted read-tier cache (`[storage].hot_row_cache_mb`, default `0`) with per-shard cache-line-padded slot hit/miss counters, 1-in-64 `WarmContractSketch` sampling, Ghost-gated negative caching, and MVCC seqlock watermark isolation — delivering **6.16× lower p99 latency** and **1.59× throughput** under cold/contended OS page cache while adding zero overhead when disabled. |
 
 ---
 
 ## Monitoring Storage Health
 
 When `[monitor].listen` is enabled (see [`docs/apis-and-monitoring.md`](./apis-and-monitoring.md)), the embedded Monitor WebUI (`Storage` tab), `/api/snapshot`, and Prometheus `/metrics` (`antelope_storage_bytes`, `antelope_reversible_overlay_bytes`, `antelope_wasm_cache_modules`) automatically aggregate multi-segment byte totals across active logs, rotated stride segments (`.zblk`, `.zseg`, `.zidx`, `.log`, `.index`), and `*_tip.wal`.
+
+### `[storage]` Prometheus Metrics
+
+- **L1 Hot-Row Cache (`antelope_state_l1_*`, exported when `[storage].hot_row_cache_mb > 0`):**
+  - `antelope_state_l1_hits_total{slot}`, `antelope_state_l1_negative_hits_total{slot}`, `antelope_state_l1_misses_total{slot}` — per-slot hit, negative-hit, and miss counters aggregated lock-free across all 64 shards.
+  - `antelope_state_l1_bypasses_total{reason}` (`mvcc_stale`, `scan`, `oversize`, `bulk`, `slot_excluded`, `poisoned`), `antelope_state_l1_evictions_total{queue}` (`small`, `main`, `negative_cap`), `antelope_state_l1_invalidations_total{op}` (`put_update`, `delete`, `clear_all`, `error_purge`).
+  - `antelope_state_l1_resident_bytes`, `antelope_state_l1_capacity_bytes`, `antelope_state_l1_entries{kind}` (`live`, `absent`, `ghost`), and `antelope_state_l1_poisoned` (`1` if a mid-commit panic latched permanent fail-safe bypass, `0` healthy).
+- **Proactive Disk Free-Space Shutdown Guard (`antelope_storage_disk_*`, bounded to the 7 `role` labels `data_dir`, `state`, `blocks`, `ship`, `reversible_wal`, `snapshot_dir`, `snapshot_temp`):**
+  - `antelope_storage_disk_used_pct{role}`, `antelope_storage_disk_free_bytes{role}`, `antelope_storage_disk_total_bytes{role}` — current mount utilization and unprivileged available/total bytes.
+  - `antelope_storage_disk_guard_tripped` (`1` = tripped clean shutdown + `/healthz` `503`, `0` = healthy) and `antelope_storage_disk_probe_errors_total` (transient OS probe errors).
 
 ### Replaying an original Spring genesis
 

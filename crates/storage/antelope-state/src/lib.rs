@@ -65,8 +65,9 @@ pub use keys::{
 };
 pub use l1_cache::{
     CACHEABLE_SLOTS, CachedFinalizedBackend, DEFAULT_L1_MAX_ENTRY_BYTES, DEFAULT_L1_NEGATIVE_PCT,
-    L1_NUM_SHARDS, L1_WARM_CONTRACTS_CAP, L1CacheConfig, L1CacheStats, L1CacheStatsHandle,
-    MAX_L1_NEGATIVE_PCT, ReaderFinalizedHandle, WarmContractEntry, WriterFinalizedHandle,
+    L1_NUM_SHARDS, L1_WARM_CONTRACTS_CAP, L1_WARM_SKETCH_SAMPLE_STRIDE, L1CacheConfig,
+    L1CacheStats, L1CacheStatsHandle, MAX_L1_NEGATIVE_PCT, NUM_CACHEABLE_SLOTS,
+    ReaderFinalizedHandle, WarmContractEntry, WriterFinalizedHandle, cacheable_slot_index,
     is_slot_cacheable,
 };
 pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
