@@ -39,6 +39,10 @@ use crate::deep_api::{
     DEFAULT_DEEP_MAX_FRAME_BYTES, DEFAULT_DEEP_MAX_SCAN_LIMIT, DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
     DeepApiConfig, ScanSlotPolicy, check_deep_api_exposure,
 };
+pub use crate::disk_guard::{
+    DEFAULT_DISK_CHECK_INTERVAL_SECS, DEFAULT_MAX_DISK_USAGE_PCT, DEFAULT_MIN_FREE_DISK_GB,
+    DiskGuardConfig,
+};
 pub use crate::durability::{DurabilityCadence, DurabilityPolicy, NodeDurabilityConfig};
 use crate::ha_mesh::HaMeshConfig;
 use crate::logging::{
@@ -802,6 +806,97 @@ pub struct ShipConfigSection {
 /// Default L1 hot-row cache budget in MiB (`0` = disabled, zero wrapper allocation / zero overhead).
 pub const DEFAULT_HOT_ROW_CACHE_MB: u64 = 0;
 
+/// Deserializes an optional `f64` accepting both TOML floats (`97.5`) and TOML integers (`98`).
+fn deserialize_opt_f64_or_int<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct F64OrIntVisitor;
+
+    impl de::Visitor<'_> for F64OrIntVisitor {
+        type Value = f64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a floating-point number or integer")
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(v)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(v as f64)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(v as f64)
+        }
+    }
+
+    struct OptF64OrIntVisitor;
+
+    impl<'de> de::Visitor<'de> for OptF64OrIntVisitor {
+        type Value = Option<f64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a floating-point number or integer")
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> std::result::Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(F64OrIntVisitor).map(Some)
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Some(v as f64))
+        }
+    }
+
+    deserializer.deserialize_any(OptF64OrIntVisitor)
+}
+
 /// `[storage]` section of an `antelope-node` TOML configuration file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -815,12 +910,25 @@ pub struct StorageConfigSection {
     /// Maximum percentage (`0..=50`, default `15`) of the L1 shard data budget usable for
     /// Ghost-gated negative (`Absent`) entries (`0` disables negative caching).
     pub hot_row_cache_negative_pct: Option<u8>,
+    /// Maximum filesystem usage percentage (`0.0..<100.0`, default `98.0`; `0` disables).
+    /// When any monitored storage mount reaches or exceeds this percentage, the node initiates a
+    /// clean flush and non-zero shutdown before hitting 100% full.
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_int")]
+    pub max_disk_usage_pct: Option<f64>,
+    /// Minimum free filesystem space floor in GiB (`>= 0.0`, default `4.0`; `0` disables).
+    /// When any monitored storage mount falls below this free-space floor, the node initiates a
+    /// clean flush and non-zero shutdown.
+    #[serde(default, deserialize_with = "deserialize_opt_f64_or_int")]
+    pub min_free_disk_gb: Option<f64>,
+    /// Background polling interval in seconds for the disk free-space guard (`1..=3600`,
+    /// default `10`).
+    pub disk_check_interval_secs: Option<u64>,
 }
 
 /// Multi-format `[blocks]`, `[ship]`, and `[storage]` runtime storage configuration consumed by
 /// [`crate::node_runtime::NodeRuntime::start_with_storage_options`] and
 /// [`crate::node_runtime::NodeRuntime::start_with_producer_and_storage`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NodeStorageConfig {
     /// Optional explicit directory for on-disk block log storage (`None` = `<data_dir>/blocks`).
     pub blocks_dir: Option<PathBuf>,
@@ -913,6 +1021,10 @@ pub struct NodeStorageConfig {
     pub hot_row_cache_max_entry_bytes: usize,
     /// Maximum percentage (`0..=50`, default `15`) of shard data budget usable for negative entries.
     pub hot_row_cache_negative_pct: u8,
+    /// Proactive disk free-space shutdown guard settings. Defaults to [`DiskGuardConfig::disabled`]
+    /// in [`Self::default`] (programmatic callers/unit tests); `antelope-node run` populates
+    /// [`DiskGuardConfig::default`] (`98.0%`, `4.0` GiB, `10` s) via `resolve_run_options`.
+    pub disk_guard: DiskGuardConfig,
 }
 
 impl Default for NodeStorageConfig {
@@ -958,6 +1070,7 @@ impl Default for NodeStorageConfig {
             hot_row_cache_mb: DEFAULT_HOT_ROW_CACHE_MB,
             hot_row_cache_max_entry_bytes: DEFAULT_L1_MAX_ENTRY_BYTES,
             hot_row_cache_negative_pct: DEFAULT_L1_NEGATIVE_PCT,
+            disk_guard: DiskGuardConfig::disabled(),
         }
     }
 }
@@ -1711,6 +1824,9 @@ pub struct RunCliOverrides {
     pub hot_row_cache_mb: Option<u64>,
     pub hot_row_cache_max_entry_bytes: Option<usize>,
     pub hot_row_cache_negative_pct: Option<u8>,
+    pub max_disk_usage_pct: Option<f64>,
+    pub min_free_disk_gb: Option<f64>,
+    pub disk_check_interval_secs: Option<u64>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1873,6 +1989,9 @@ impl fmt::Debug for RunCliOverrides {
                 "hot_row_cache_negative_pct",
                 &self.hot_row_cache_negative_pct,
             )
+            .field("max_disk_usage_pct", &self.max_disk_usage_pct)
+            .field("min_free_disk_gb", &self.min_free_disk_gb)
+            .field("disk_check_interval_secs", &self.disk_check_interval_secs)
             .finish()
     }
 }
@@ -2026,6 +2145,8 @@ pub struct ResolvedRunOptions {
     pub hot_row_cache_max_entry_bytes: usize,
     /// `[storage] hot_row_cache_negative_pct` (`0..=50`, default `15`).
     pub hot_row_cache_negative_pct: u8,
+    /// Resolved `[storage]` proactive disk free-space shutdown guard configuration.
+    pub disk_guard: DiskGuardConfig,
 }
 
 impl ResolvedRunOptions {
@@ -2074,6 +2195,7 @@ impl ResolvedRunOptions {
             hot_row_cache_mb: self.hot_row_cache_mb,
             hot_row_cache_max_entry_bytes: self.hot_row_cache_max_entry_bytes,
             hot_row_cache_negative_pct: self.hot_row_cache_negative_pct,
+            disk_guard: self.disk_guard,
         }
     }
 
@@ -2249,6 +2371,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 "hot_row_cache_negative_pct",
                 &self.hot_row_cache_negative_pct,
             )
+            .field("disk_guard", &self.disk_guard)
             .finish()
     }
 }
@@ -2966,6 +3089,25 @@ pub fn resolve_run_options(
     )?;
     ensure_l1_cache_not_enabled_on_producer(hot_row_cache_mb, is_producer_or_finalizer)?;
 
+    let normalize_zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+    let disk_guard = DiskGuardConfig {
+        max_disk_usage_pct: normalize_zero(
+            cli.max_disk_usage_pct
+                .or(cfg.storage.max_disk_usage_pct)
+                .unwrap_or(DEFAULT_MAX_DISK_USAGE_PCT),
+        ),
+        min_free_disk_gb: normalize_zero(
+            cli.min_free_disk_gb
+                .or(cfg.storage.min_free_disk_gb)
+                .unwrap_or(DEFAULT_MIN_FREE_DISK_GB),
+        ),
+        check_interval_secs: cli
+            .disk_check_interval_secs
+            .or(cfg.storage.disk_check_interval_secs)
+            .unwrap_or(DEFAULT_DISK_CHECK_INTERVAL_SECS),
+    };
+    disk_guard.validate()?;
+
     cfg.topology.validate()?;
     let bp = crate::bp_peering::BpOptions {
         mode: cfg.p2p.bp_auth_mode,
@@ -3189,6 +3331,7 @@ pub fn resolve_run_options(
         hot_row_cache_mb,
         hot_row_cache_max_entry_bytes,
         hot_row_cache_negative_pct,
+        disk_guard,
     })
 }
 
@@ -6872,5 +7015,160 @@ names = ["alice"]
         )
         .unwrap();
         assert_eq!(bp_disabled.hot_row_cache_mb, 0);
+    }
+
+    #[test]
+    fn disk_guard_config_defaults_toml_int_float_cli_validation_and_producers() {
+        let base_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+"#;
+        // 1. Default separation:
+        //    - `NodeStorageConfig::default()` disables disk guard (`0.0`, `0.0`, `10s`) so
+        //      programmatic unit tests on tight dev disks never spuriously fail.
+        //    - `resolve_run_options()` defaults to `98.0%`, `4.0 GiB`, `10s` and forwards it
+        //      into `storage_config()`.
+        let prog_default = NodeStorageConfig::default();
+        assert_eq!(prog_default.disk_guard.max_disk_usage_pct, 0.0);
+        assert_eq!(prog_default.disk_guard.min_free_disk_gb, 0.0);
+        assert_eq!(prog_default.disk_guard.check_interval_secs, 10);
+        assert!(!prog_default.disk_guard.is_enabled());
+
+        let parsed_base = NodeConfigFile::from_toml_str(base_toml).unwrap();
+        let default_run =
+            resolve_run_options(Some(parsed_base.clone()), RunCliOverrides::default()).unwrap();
+        assert_eq!(default_run.disk_guard.max_disk_usage_pct, 98.0);
+        assert_eq!(default_run.disk_guard.min_free_disk_gb, 4.0);
+        assert_eq!(default_run.disk_guard.check_interval_secs, 10);
+        assert!(default_run.disk_guard.is_enabled());
+        assert_eq!(
+            default_run.storage_config().disk_guard,
+            default_run.disk_guard
+        );
+
+        // Explicit `0` for both disables the guard cleanly.
+        let disabled_run = resolve_run_options(
+            Some(parsed_base),
+            RunCliOverrides {
+                max_disk_usage_pct: Some(0.0),
+                min_free_disk_gb: Some(0.0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled_run.disk_guard.is_enabled());
+
+        // 2. TOML integers (`95`, `10`) deserialize cleanly into `Option<f64>`.
+        let int_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+max_disk_usage_pct = 95
+min_free_disk_gb = 10
+disk_check_interval_secs = 15
+"#;
+        let parsed_int = NodeConfigFile::from_toml_str(int_toml).unwrap();
+        let resolved_int =
+            resolve_run_options(Some(parsed_int.clone()), RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved_int.disk_guard.max_disk_usage_pct, 95.0);
+        assert_eq!(resolved_int.disk_guard.min_free_disk_gb, 10.0);
+        assert_eq!(resolved_int.disk_guard.check_interval_secs, 15);
+
+        // 3. TOML floats (`97.5`, `2.5`) deserialize cleanly and CLI overrides take precedence.
+        let float_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+max_disk_usage_pct = 97.5
+min_free_disk_gb = 2.5
+disk_check_interval_secs = 20
+"#;
+        let parsed_float = NodeConfigFile::from_toml_str(float_toml).unwrap();
+        let resolved_float =
+            resolve_run_options(Some(parsed_float.clone()), RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved_float.disk_guard.max_disk_usage_pct, 97.5);
+        assert_eq!(resolved_float.disk_guard.min_free_disk_gb, 2.5);
+        assert_eq!(resolved_float.disk_guard.check_interval_secs, 20);
+
+        let cli_overridden = resolve_run_options(
+            Some(parsed_float),
+            RunCliOverrides {
+                max_disk_usage_pct: Some(0.0),
+                min_free_disk_gb: Some(5.5),
+                disk_check_interval_secs: Some(3),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_overridden.disk_guard.max_disk_usage_pct, 0.0);
+        assert_eq!(cli_overridden.disk_guard.min_free_disk_gb, 5.5);
+        assert_eq!(cli_overridden.disk_guard.check_interval_secs, 3);
+        assert!(cli_overridden.disk_guard.is_enabled());
+
+        // 4. Validation rejects invalid percentages, GiB values, and check intervals.
+        for bad_pct in [f64::NAN, f64::INFINITY, -1.0, 100.0, 101.0] {
+            assert!(
+                resolve_run_options(
+                    Some(parsed_int.clone()),
+                    RunCliOverrides {
+                        max_disk_usage_pct: Some(bad_pct),
+                        ..RunCliOverrides::default()
+                    },
+                )
+                .is_err(),
+                "expected rejection for max_disk_usage_pct={bad_pct}"
+            );
+        }
+        for bad_gb in [f64::NAN, f64::INFINITY, -0.5, 1e30] {
+            assert!(
+                resolve_run_options(
+                    Some(parsed_int.clone()),
+                    RunCliOverrides {
+                        min_free_disk_gb: Some(bad_gb),
+                        ..RunCliOverrides::default()
+                    },
+                )
+                .is_err(),
+                "expected rejection for min_free_disk_gb={bad_gb}"
+            );
+        }
+        for bad_interval in [0, 3601] {
+            assert!(
+                resolve_run_options(
+                    Some(parsed_int.clone()),
+                    RunCliOverrides {
+                        disk_check_interval_secs: Some(bad_interval),
+                        ..RunCliOverrides::default()
+                    },
+                )
+                .is_err(),
+                "expected rejection for disk_check_interval_secs={bad_interval}"
+            );
+        }
+
+        // 5. Disk guard is explicitly allowed on block producers and Savanna finalizers!
+        let producer_toml = r#"
+[chain]
+spec = "specs/vaulta.toml"
+
+[storage]
+max_disk_usage_pct = 96.5
+min_free_disk_gb = 25
+disk_check_interval_secs = 5
+
+[producer]
+names = ["alice"]
+signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
+"#;
+        let bp_ok = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(producer_toml).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .expect("disk guard must be allowed on producers and finalizers");
+        assert_eq!(bp_ok.disk_guard.max_disk_usage_pct, 96.5);
+        assert_eq!(bp_ok.disk_guard.min_free_disk_gb, 25.0);
+        assert_eq!(bp_ok.disk_guard.check_interval_secs, 5);
     }
 }

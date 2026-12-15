@@ -15,6 +15,7 @@ pub mod bootstrap;
 pub mod bp_peering;
 pub mod config;
 pub mod deep_api;
+pub mod disk_guard;
 pub mod durability;
 pub mod exec_stack;
 mod finalizer_worker;

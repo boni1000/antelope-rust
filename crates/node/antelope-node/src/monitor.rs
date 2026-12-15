@@ -32,6 +32,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
+use crate::disk_guard::{DiskGuardMetrics, DiskGuardSnapshot};
 use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
 use crate::node_runtime::{
     MAX_ACTION_PROOF_CACHE_BYTES, MAX_BOOTSTRAP_CACHE_BYTES, MAX_RECENT_BLOCK_CACHE_BYTES,
@@ -522,6 +523,10 @@ pub struct MonitorSnapshot {
     /// both `/api/snapshot` and Prometheus `/metrics`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub l1_cache: Option<antelope_state::L1CacheStats>,
+    /// Proactive disk free-space shutdown guard telemetry (`[storage]`), exported on both
+    /// `/api/snapshot` and Prometheus `/metrics` when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_guard: Option<DiskGuardSnapshot>,
     /// Scheduled-transaction SHiP traces written without a `partial_transaction` (PRR-059).
     #[serde(skip_serializing)]
     pub ship_trace_partial_unavailable_total: u64,
@@ -687,6 +692,7 @@ struct TelemetryInner {
     account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
     read_view: Option<Arc<crate::read_view::ReadViewMetrics>>,
     l1_cache: Option<antelope_state::L1CacheStatsHandle>,
+    disk_guard: Option<Arc<DiskGuardMetrics>>,
     critical_failure: Option<CriticalFailureView>,
     ship_archive: Option<ShipArchive>,
 }
@@ -828,6 +834,7 @@ impl TelemetryHub {
                 account_query_index: None,
                 read_view: None,
                 l1_cache: None,
+                disk_guard: None,
                 critical_failure: None,
                 ship_archive: None,
             }),
@@ -1108,6 +1115,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.l1_cache = Some(handle);
+    }
+
+    /// Attaches the proactive disk free-space shutdown guard metrics handle so `/api/snapshot`
+    /// and Prometheus `/metrics` export `antelope_storage_disk_*` series.
+    pub fn attach_disk_guard_metrics(&self, metrics: Arc<DiskGuardMetrics>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.disk_guard = Some(metrics);
     }
 
     /// Attaches the node's SHiP archive so Prometheus `/metrics` exports its writer progress
@@ -2131,6 +2148,7 @@ impl TelemetryHub {
             account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
             read_view: g.read_view.as_ref().map(|m| m.snapshot()),
             l1_cache: g.l1_cache.as_ref().map(|h| h.stats()),
+            disk_guard: g.disk_guard.as_ref().map(|m| m.snapshot()),
             ship_trace_partial_unavailable_total:
                 crate::ship_traces::ship_trace_partial_unavailable_total(),
             critical_failure: g.critical_failure.clone(),
@@ -2700,6 +2718,81 @@ fn render_read_view_metrics(
     let _ = writeln!(out, "{name}{{result=\"deadline\"}} {}", s.deadline);
 }
 
+/// Renders proactive disk free-space shutdown guard metrics (`antelope_storage_disk_*`).
+fn render_disk_guard_metrics(out: &mut String, s: &DiskGuardSnapshot) {
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_used_pct Percentage of filesystem capacity currently used on each monitored storage mount."
+    );
+    let _ = writeln!(out, "# TYPE antelope_storage_disk_used_pct gauge");
+    for mount in &s.mounts {
+        let pct = if mount.used_pct.is_finite() {
+            mount.used_pct
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "antelope_storage_disk_used_pct{{role=\"{}\"}} {:.2}",
+            mount.role.as_str(),
+            pct
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_free_bytes Unprivileged available bytes on each monitored storage mount."
+    );
+    let _ = writeln!(out, "# TYPE antelope_storage_disk_free_bytes gauge");
+    for mount in &s.mounts {
+        let _ = writeln!(
+            out,
+            "antelope_storage_disk_free_bytes{{role=\"{}\"}} {}",
+            mount.role.as_str(),
+            mount.free_bytes
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_total_bytes Total filesystem capacity in bytes on each monitored storage mount."
+    );
+    let _ = writeln!(out, "# TYPE antelope_storage_disk_total_bytes gauge");
+    for mount in &s.mounts {
+        let _ = writeln!(
+            out,
+            "antelope_storage_disk_total_bytes{{role=\"{}\"}} {}",
+            mount.role.as_str(),
+            mount.total_bytes
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_guard_tripped Whether the proactive disk free-space shutdown guard has tripped (1 = tripped, 0 = healthy)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_storage_disk_guard_tripped gauge");
+    let _ = writeln!(
+        out,
+        "antelope_storage_disk_guard_tripped {}",
+        u8::from(s.tripped)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_disk_probe_errors_total Total transient OS disk free-space probe errors observed by the disk guard."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_storage_disk_probe_errors_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_storage_disk_probe_errors_total {}",
+        s.probe_errors_total
+    );
+}
+
 /// Renders finalized-state L1 hot-row cache metrics (`antelope_state_l1_*`).
 fn render_l1_cache_metrics(out: &mut String, s: &antelope_state::L1CacheStats) {
     let _ = writeln!(
@@ -3145,6 +3238,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(ref l1) = s.l1_cache {
         render_l1_cache_metrics(&mut out, l1);
+    }
+    if let Some(ref dg) = s.disk_guard {
+        render_disk_guard_metrics(&mut out, dg);
     }
 
     let _ = writeln!(
@@ -6591,5 +6687,103 @@ mod prr045_read_view_metrics_tests {
         let mut out = String::new();
         render_l1_cache_metrics(&mut out, &poisoned_stats);
         assert!(out.contains("antelope_state_l1_poisoned 1"), "{out}");
+    }
+
+    #[test]
+    fn disk_guard_metrics_and_snapshot_export() {
+        use crate::disk_guard::{DiskGuardMetrics, DiskGuardRole, DiskSpaceSnapshot};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let hub = TelemetryHub::new(test_init());
+
+        // 1. When disk guard is disabled (not attached), neither JSON nor Prometheus emits it.
+        let snap_off = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert!(snap_off.disk_guard.is_none());
+        let json_off = serde_json::to_string(&snap_off).unwrap();
+        assert!(!json_off.contains("disk_guard"));
+        let prom_off = render_prometheus_metrics(&snap_off);
+        assert!(!prom_off.contains("antelope_storage_disk_"));
+
+        // 2. Attach metrics, populate mounts + probe error, and verify all 5 Prometheus series + JSON.
+        let metrics = DiskGuardMetrics::new();
+        metrics.update_mount(
+            DiskGuardRole::DataDir,
+            DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: 25 * GIB,
+                reserved_bytes: 0,
+                fs_id: Some(1),
+            },
+        );
+        metrics.update_mount(
+            DiskGuardRole::Blocks,
+            DiskSpaceSnapshot {
+                total_bytes: 200 * GIB,
+                available_bytes: 100 * GIB,
+                reserved_bytes: 0,
+                fs_id: Some(2),
+            },
+        );
+        metrics.record_probe_error();
+        hub.attach_disk_guard_metrics(Arc::clone(&metrics));
+
+        let snap_on = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let dg = snap_on
+            .disk_guard
+            .as_ref()
+            .expect("disk_guard in MonitorSnapshot");
+        assert!(!dg.tripped);
+        assert!(dg.tripped_reason.is_none());
+        assert_eq!(dg.probe_errors_total, 1);
+        assert_eq!(dg.mounts.len(), 2);
+
+        let json_on = serde_json::to_string(&snap_on).unwrap();
+        assert!(json_on.contains("\"disk_guard\""));
+        assert!(json_on.contains("\"data_dir\""));
+        assert!(json_on.contains("\"blocks\""));
+
+        let prom_on = render_prometheus_metrics(&snap_on);
+        for expected in [
+            "antelope_storage_disk_used_pct{role=\"data_dir\"} 75.00",
+            "antelope_storage_disk_used_pct{role=\"blocks\"} 50.00",
+            &format!(
+                "antelope_storage_disk_free_bytes{{role=\"data_dir\"}} {}",
+                25 * GIB
+            ),
+            &format!(
+                "antelope_storage_disk_free_bytes{{role=\"blocks\"}} {}",
+                100 * GIB
+            ),
+            &format!(
+                "antelope_storage_disk_total_bytes{{role=\"data_dir\"}} {}",
+                100 * GIB
+            ),
+            &format!(
+                "antelope_storage_disk_total_bytes{{role=\"blocks\"}} {}",
+                200 * GIB
+            ),
+            "antelope_storage_disk_guard_tripped 0",
+            "antelope_storage_disk_probe_errors_total 1",
+        ] {
+            assert!(
+                prom_on.contains(expected),
+                "missing `{expected}` in Prometheus output:\n{prom_on}"
+            );
+        }
+
+        // 3. Verify `tripped = 0 -> 1` transition in both JSON and Prometheus output.
+        metrics.record_trip("disk full on data_dir".to_owned());
+        let snap_tripped = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let dg_tripped = snap_tripped.disk_guard.as_ref().unwrap();
+        assert!(dg_tripped.tripped);
+        assert_eq!(
+            dg_tripped.tripped_reason.as_deref(),
+            Some("disk full on data_dir")
+        );
+        let prom_tripped = render_prometheus_metrics(&snap_tripped);
+        assert!(
+            prom_tripped.contains("antelope_storage_disk_guard_tripped 1"),
+            "{prom_tripped}"
+        );
     }
 }

@@ -101,6 +101,11 @@ use crate::deep_api::{
     DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepStateSource,
     DeepStreamEvent, finalized_scan_contract_rows_bounded, finalized_scan_prefix_bounded,
 };
+use crate::disk_guard::{
+    DiskGuardConfig, DiskGuardMetrics, DiskGuardTarget, DiskGuardTrip, DiskSpaceProber,
+    DiskSpaceSnapshot, OsDiskSpaceProber, ProbeReceiver, await_next_probe_completion,
+    collect_targets, evaluate_snapshot, run_preflight_async, spawn_probe_thread,
+};
 use crate::durability::{
     DurabilityCadence, NodeDurabilityConfig, PeriodicSyncTracker,
     STRICT_DURABLE_SYNC_INTERVAL_BLOCKS, ZstdChunkSyncMode,
@@ -4655,6 +4660,245 @@ impl CriticalFailureSlot {
     }
 }
 
+fn handle_disk_probe_result(
+    target: &DiskGuardTarget,
+    recv_res: std::result::Result<
+        Result<DiskSpaceSnapshot>,
+        tokio::sync::oneshot::error::RecvError,
+    >,
+    cfg: DiskGuardConfig,
+    metrics: &DiskGuardMetrics,
+) -> Option<DiskGuardTrip> {
+    match recv_res {
+        Ok(Ok(snap)) => {
+            metrics.update_mount(target.role, snap);
+            evaluate_snapshot(target.role, &target.path, snap, cfg)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "node",
+                role = target.role.as_str(),
+                path = %target.path.display(),
+                error = %err,
+                "transient disk free-space probe error (skipping shutdown)"
+            );
+            metrics.record_probe_error();
+            None
+        }
+        Err(recv_err) => {
+            tracing::warn!(
+                target: "node",
+                role = target.role.as_str(),
+                path = %target.path.display(),
+                error = %recv_err,
+                "disk free-space probe thread exited without delivering a result"
+            );
+            metrics.record_probe_error();
+            None
+        }
+    }
+}
+
+fn trigger_disk_guard_trip(
+    trip: DiskGuardTrip,
+    metrics: &DiskGuardMetrics,
+    telemetry: &TelemetryHub,
+    critical_failure: &CriticalFailureSlot,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    let msg = trip.to_string();
+    tracing::error!(
+        target: "node",
+        role = trip.role.as_str(),
+        path = %trip.path.display(),
+        used_pct = trip.used_pct,
+        free_gb = trip.free_gb(),
+        total_gb = trip.total_gb(),
+        threshold = %trip.threshold,
+        "FATAL disk free-space shutdown guard tripped: {trip} — initiating clean flush and non-zero shutdown"
+    );
+    metrics.record_trip(msg.clone());
+    telemetry.record_critical_failure("disk-space-guard", &msg);
+    critical_failure.record("disk-space-guard", msg);
+    let _ = shutdown_tx.send(true);
+}
+
+/// Periodically probes every deduplicated storage mount concurrently via bounded per-mount
+/// detached OS probe threads (`in_flight`).
+///
+/// - Each mount gets at most 1 active detached OS thread (`in_flight[i]`): if a mount hangs (e.g.
+///   dead NFS/iSCSI in kernel D-state), subsequent ticks log a timeout warning and count a probe
+///   error without spawning duplicate threads, stalling healthy mounts, or blocking
+///   `tokio::runtime::Runtime::drop()` on process exit.
+/// - `shutdown_rx` is polled continuously so shutdown exits immediately and `wait_stopped()` never
+///   hangs before flushing and joining the chain writer.
+/// - When any mount trips a configured threshold, this logs `FATAL`, marks metrics tripped,
+///   records `disk-space-guard` in `critical_failure` (waking `wait_for_drain_exit` with `Err`
+///   for clean non-zero exit), signals `shutdown_tx`, and returns immediately.
+#[allow(clippy::too_many_arguments)]
+fn spawn_disk_guard_task(
+    cfg: DiskGuardConfig,
+    probe_timeout: Duration,
+    targets: Vec<DiskGuardTarget>,
+    mut in_flight: Vec<Option<ProbeReceiver>>,
+    prober: Arc<dyn DiskSpaceProber>,
+    metrics: Arc<DiskGuardMetrics>,
+    telemetry: Arc<TelemetryHub>,
+    critical_failure: Arc<CriticalFailureSlot>,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        in_flight.resize_with(targets.len(), || None);
+        let mut ticker = tokio::time::interval(cfg.check_interval());
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick because startup pre-flight already probed all mounts.
+        ticker.tick().await;
+
+        loop {
+            // Wait for the next tick or shutdown while opportunistically reaping any previously
+            // timed-out probe receiver that completes between ticks.
+            loop {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let has_in_flight = in_flight.iter().any(Option::is_some);
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    finished = await_next_probe_completion(&mut in_flight), if has_in_flight => {
+                        if let Some((idx, recv_res)) = finished
+                            && let Some(trip) =
+                                handle_disk_probe_result(&targets[idx], recv_res, cfg, &metrics)
+                        {
+                            trigger_disk_guard_trip(
+                                trip,
+                                &metrics,
+                                &telemetry,
+                                &critical_failure,
+                                &shutdown_tx,
+                            );
+                            return;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        break;
+                    }
+                }
+            }
+
+            // Reap any previously timed-out receiver that delivered right as the tick fired.
+            for idx in 0..targets.len() {
+                if let Some(rx) = in_flight[idx].as_mut() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            in_flight[idx] = None;
+                            if let Some(trip) =
+                                handle_disk_probe_result(&targets[idx], Ok(res), cfg, &metrics)
+                            {
+                                trigger_disk_guard_trip(
+                                    trip,
+                                    &metrics,
+                                    &telemetry,
+                                    &critical_failure,
+                                    &shutdown_tx,
+                                );
+                                return;
+                            }
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                            in_flight[idx] = None;
+                            tracing::warn!(
+                                target: "node",
+                                role = targets[idx].role.as_str(),
+                                path = %targets[idx].path.display(),
+                                "disk free-space probe thread closed without sending a result"
+                            );
+                            metrics.record_probe_error();
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                    }
+                }
+            }
+
+            // Spawn at most one detached OS probe thread per target; leave hung slots alone.
+            for (idx, target) in targets.iter().enumerate() {
+                if in_flight[idx].is_none() {
+                    in_flight[idx] =
+                        Some(spawn_probe_thread(Arc::clone(&prober), target.path.clone()));
+                }
+            }
+
+            // Concurrently await completions until all finish, shutdown fires, a trip occurs, or
+            // `probe_timeout` expires.
+            let deadline = tokio::time::Instant::now() + probe_timeout;
+            let timeout_sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(timeout_sleep);
+
+            loop {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                if !in_flight.iter().any(Option::is_some) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    finished = await_next_probe_completion(&mut in_flight) => {
+                        match finished {
+                            Some((idx, recv_res)) => {
+                                if let Some(trip) = handle_disk_probe_result(
+                                    &targets[idx],
+                                    recv_res,
+                                    cfg,
+                                    &metrics,
+                                ) {
+                                    trigger_disk_guard_trip(
+                                        trip,
+                                        &metrics,
+                                        &telemetry,
+                                        &critical_failure,
+                                        &shutdown_tx,
+                                    );
+                                    return;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = &mut timeout_sleep => {
+                        for (idx, slot) in in_flight.iter().enumerate() {
+                            if slot.is_some() {
+                                tracing::warn!(
+                                    target: "node",
+                                    role = targets[idx].role.as_str(),
+                                    path = %targets[idx].path.display(),
+                                    timeout_ms = probe_timeout.as_millis(),
+                                    "disk free-space probe timed out (capping at 1 in-flight thread; skipping shutdown)"
+                                );
+                                metrics.record_probe_error();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Forwards the first critical thread failure to the monitor's [`TelemetryHub`] (PRR-062), so
 /// `/healthz` turns `503` before the process exits. Ends on shutdown or once forwarded.
 fn spawn_critical_failure_forwarder(
@@ -5940,14 +6184,103 @@ impl NodeRuntime {
     /// Full runtime entrypoint accepting explicit [`NodeRuntimeConfig`], [`ProducerNodeConfig`],
     /// and multi-format [`NodeStorageConfig`] options (`[blocks]` + extended `[ship]`).
     pub async fn start_with_producer_and_storage(
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
+        storage_cfg: NodeStorageConfig,
+    ) -> Result<NodeRuntimeHandle> {
+        Self::start_with_producer_storage_prober_and_timeout(
+            config,
+            producer_cfg,
+            storage_cfg,
+            Arc::new(OsDiskSpaceProber),
+            None,
+        )
+        .await
+    }
+
+    /// Internal runtime entrypoint accepting an injectable [`DiskSpaceProber`] for deterministic
+    /// disk free-space guard tests.
+    #[cfg(test)]
+    async fn start_with_producer_storage_and_prober(
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
+        storage_cfg: NodeStorageConfig,
+        disk_prober: Arc<dyn DiskSpaceProber>,
+    ) -> Result<NodeRuntimeHandle> {
+        Self::start_with_producer_storage_prober_and_timeout(
+            config,
+            producer_cfg,
+            storage_cfg,
+            disk_prober,
+            None,
+        )
+        .await
+    }
+
+    /// Internal runtime entrypoint accepting both an injectable [`DiskSpaceProber`] and an
+    /// optional per-mount probe timeout override (defaulting to `disk_guard.probe_timeout()`).
+    async fn start_with_producer_storage_prober_and_timeout(
         mut config: NodeRuntimeConfig,
         mut producer_cfg: ProducerNodeConfig,
         storage_cfg: NodeStorageConfig,
+        disk_prober: Arc<dyn DiskSpaceProber>,
+        probe_timeout_override: Option<Duration>,
     ) -> Result<NodeRuntimeHandle> {
+        storage_cfg.disk_guard.validate()?;
         config
             .spec
             .validate()
             .context("invalid chain specification")?;
+        let blocks_dir = storage_cfg
+            .blocks_dir
+            .clone()
+            .unwrap_or_else(|| config.data_dir.join("blocks"));
+        let disk_probe_timeout =
+            probe_timeout_override.unwrap_or_else(|| storage_cfg.disk_guard.probe_timeout());
+        let disk_guard_state = if storage_cfg.disk_guard.is_enabled() {
+            let state_path = persistent_state_path(&config);
+            let candidates = collect_targets(
+                &config.data_dir,
+                state_path.as_deref(),
+                Some(&blocks_dir),
+                config.ship_dir.as_deref(),
+                storage_cfg.reversible_wal_dir.as_deref(),
+                config.snapshot_dir.as_deref(),
+                storage_cfg.snapshot_temp_dir.as_deref(),
+            );
+            let preflight_prober = Arc::clone(&disk_prober);
+            let guard_cfg = storage_cfg.disk_guard;
+            match run_preflight_async(candidates, preflight_prober, guard_cfg, disk_probe_timeout)
+                .await
+            {
+                Ok(outcome) => {
+                    tracing::info!(
+                        target: "node",
+                        mounts = outcome.targets.len(),
+                        max_disk_usage_pct = guard_cfg.max_disk_usage_pct,
+                        min_free_disk_gb = guard_cfg.min_free_disk_gb,
+                        check_interval_secs = guard_cfg.check_interval_secs,
+                        "disk free-space shutdown guard active"
+                    );
+                    Some((outcome.metrics, outcome.targets, outcome.in_flight))
+                }
+                Err(trip) => {
+                    tracing::error!(
+                        target: "node",
+                        role = trip.role.as_str(),
+                        path = %trip.path.display(),
+                        used_pct = trip.used_pct,
+                        free_gb = trip.free_gb(),
+                        total_gb = trip.total_gb(),
+                        threshold = %trip.threshold,
+                        "FATAL startup pre-flight disk free-space shutdown guard tripped: {trip}"
+                    );
+                    bail!("startup pre-flight {trip}");
+                }
+            }
+        } else {
+            None
+        };
         if config.genesis_json.is_some() && config.snapshot.is_some() {
             bail!(
                 "--genesis-json / [chain].genesis_json is mutually exclusive with --snapshot / [chain].snapshot"
@@ -6104,10 +6437,6 @@ impl NodeRuntime {
 
         fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("failed creating data_dir {}", config.data_dir.display()))?;
-        let blocks_dir = storage_cfg
-            .blocks_dir
-            .clone()
-            .unwrap_or_else(|| config.data_dir.join("blocks"));
         let fork_db_path = config.data_dir.join("fork_db.dat");
         let allow_snapshot_api = config.enable_admin_snapshot_api;
         let allow_producer_api = producer_cfg.enable_producer_api;
@@ -6558,6 +6887,9 @@ impl NodeRuntime {
         });
         if let Some(ref l1_stats) = l1_cache_stats {
             telemetry.attach_l1_cache_stats(l1_stats.clone());
+        }
+        if let Some((ref dg_metrics, _, _)) = disk_guard_state {
+            telemetry.attach_disk_guard_metrics(Arc::clone(dg_metrics));
         }
         producer_cfg.bp.validate(config.p2p_listen)?;
         anyhow::ensure!(
@@ -7605,6 +7937,20 @@ impl NodeRuntime {
             Arc::clone(&telemetry),
             shutdown_rx.clone(),
         ));
+        if let Some((dg_metrics, dg_targets, dg_in_flight)) = disk_guard_state {
+            background_tasks.push(spawn_disk_guard_task(
+                storage_cfg.disk_guard,
+                disk_probe_timeout,
+                dg_targets,
+                dg_in_flight,
+                disk_prober,
+                dg_metrics,
+                Arc::clone(&telemetry),
+                Arc::clone(&critical_failure),
+                shutdown_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
 
         // 3c. Bind isolated read-only monitoring & profiling WebUI / SSE / Prometheus server if requested.
         let (monitor_handle, monitor_local_addr) = if let Some(listen_addr) = config.monitor_listen
@@ -29694,5 +30040,637 @@ mod durability_cadence_tests {
         assert_eq!(l1_stats.stats().misses_total, 1);
         assert_eq!(l1_stats.stats().hits_total, 1);
         assert!(shared_reader.clear_all().is_err());
+    }
+
+    #[tokio::test]
+    async fn disk_guard_startup_preflight_fails_fast_with_clear_reason() {
+        use crate::disk_guard::{DiskGuardConfig, DiskSpaceProber, DiskSpaceSnapshot};
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct StaticMountProber {
+            blocks_dir: PathBuf,
+            data_snap: DiskSpaceSnapshot,
+            blocks_snap: DiskSpaceSnapshot,
+        }
+
+        impl DiskSpaceProber for StaticMountProber {
+            fn probe(&self, path: &Path) -> Result<DiskSpaceSnapshot> {
+                if path == self.blocks_dir {
+                    Ok(self.blocks_snap)
+                } else {
+                    Ok(self.data_snap)
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("uncreated-node-data");
+        let blocks_dir = root.path().join("separate-blocks-mount");
+        let cfg = test_config(data_dir.clone(), ReplayBackendKind::Mdbx);
+        let storage = NodeStorageConfig {
+            blocks_dir: Some(blocks_dir.clone()),
+            disk_guard: DiskGuardConfig {
+                max_disk_usage_pct: 98.0,
+                min_free_disk_gb: 0.0,
+                check_interval_secs: 1,
+            },
+            ..Default::default()
+        };
+
+        let prober = Arc::new(StaticMountProber {
+            blocks_dir: blocks_dir.clone(),
+            data_snap: DiskSpaceSnapshot {
+                total_bytes: 500 * GIB,
+                available_bytes: 250 * GIB, // 50% used
+                reserved_bytes: 0,
+                fs_id: Some(100),
+            },
+            blocks_snap: DiskSpaceSnapshot {
+                total_bytes: 1000 * GIB,
+                available_bytes: 10 * GIB, // 99.0% used
+                reserved_bytes: 0,
+                fs_id: Some(200),
+            },
+        });
+
+        let err = NodeRuntime::start_with_producer_storage_and_prober(
+            cfg,
+            ProducerNodeConfig::default(),
+            storage,
+            prober,
+        )
+        .await
+        .err()
+        .expect("startup pre-flight must fail fast when separate blocks mount is at 99%");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("role=blocks"), "{msg}");
+        assert!(msg.contains(&blocks_dir.display().to_string()), "{msg}");
+        assert!(msg.contains("99.00%"), "{msg}");
+        assert!(msg.contains("10.00 GiB"), "{msg}");
+        assert!(msg.contains("1000.00 GiB"), "{msg}");
+        assert!(msg.contains("max_disk_usage_pct=98.00%"), "{msg}");
+        assert!(
+            !data_dir.exists(),
+            "startup pre-flight should fail before creating data_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_guard_mid_run_trip_triggers_critical_failure_clean_flush_and_metrics() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Mutex;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::disk_guard::{DiskGuardConfig, DiskSpaceProber, DiskSpaceSnapshot};
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        enum ProbeBehavior {
+            Ok(DiskSpaceSnapshot),
+            Err(&'static str),
+        }
+
+        struct DynamicProber {
+            state: Mutex<ProbeBehavior>,
+        }
+
+        impl DynamicProber {
+            fn new(initial: DiskSpaceSnapshot) -> Self {
+                Self {
+                    state: Mutex::new(ProbeBehavior::Ok(initial)),
+                }
+            }
+
+            fn set(&self, next: ProbeBehavior) {
+                *self.state.lock().unwrap() = next;
+            }
+        }
+
+        impl DiskSpaceProber for DynamicProber {
+            fn probe(&self, _path: &Path) -> Result<DiskSpaceSnapshot> {
+                match *self.state.lock().unwrap() {
+                    ProbeBehavior::Ok(snap) => Ok(snap),
+                    ProbeBehavior::Err(msg) => bail!("{msg}"),
+                }
+            }
+        }
+
+        async fn http_get(addr: SocketAddr, path: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect monitor");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("node-data");
+        let mut cfg = test_config(data_dir.clone(), ReplayBackendKind::Mdbx);
+        cfg.monitor_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        let storage = NodeStorageConfig {
+            disk_guard: DiskGuardConfig {
+                max_disk_usage_pct: 98.0,
+                min_free_disk_gb: 5.0,
+                check_interval_secs: 1,
+            },
+            ..Default::default()
+        };
+
+        let prober = Arc::new(DynamicProber::new(DiskSpaceSnapshot {
+            total_bytes: 200 * GIB,
+            available_bytes: 100 * GIB, // 50% used, 100 GiB free
+            reserved_bytes: 0,
+            fs_id: Some(42),
+        }));
+
+        let handle = NodeRuntime::start_with_producer_storage_and_prober(
+            cfg.clone(),
+            ProducerNodeConfig::default(),
+            storage.clone(),
+            Arc::clone(&prober) as Arc<dyn DiskSpaceProber>,
+        )
+        .await
+        .expect("healthy startup must succeed");
+        let monitor_addr = handle.monitor_local_addr().expect("monitor bound");
+
+        // 1. Initial healthy metrics from startup pre-flight.
+        let initial_metrics = http_get(monitor_addr, "/metrics").await;
+        assert!(
+            initial_metrics.contains("antelope_storage_disk_used_pct{role=\"data_dir\"} 50.00"),
+            "{initial_metrics}"
+        );
+        assert!(
+            initial_metrics.contains("antelope_storage_disk_guard_tripped 0"),
+            "{initial_metrics}"
+        );
+        assert!(
+            initial_metrics.contains("antelope_storage_disk_probe_errors_total 0"),
+            "{initial_metrics}"
+        );
+        let health_ok = http_get(monitor_addr, "/healthz").await;
+        assert!(health_ok.starts_with("HTTP/1.1 200 OK"), "{health_ok}");
+
+        // 2. Transient OS probe error increments counter but does NOT shut down the node.
+        prober.set(ProbeBehavior::Err("simulated transient EIO"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = http_get(monitor_addr, "/metrics").await;
+            if m.contains("antelope_storage_disk_probe_errors_total 1")
+                || m.contains("antelope_storage_disk_probe_errors_total 2")
+            {
+                assert!(m.contains("antelope_storage_disk_guard_tripped 0"), "{m}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for probe_errors_total increment:\n{m}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(handle.critical_failure().is_none());
+
+        // 3. Drop free space below min_free_disk_gb (3 GiB < 5 GiB floor while pct is 98.5% -> trips pct).
+        prober.set(ProbeBehavior::Ok(DiskSpaceSnapshot {
+            total_bytes: 200 * GIB,
+            available_bytes: 3 * GIB, // 98.50% used
+            reserved_bytes: 0,
+            fs_id: Some(42),
+        }));
+
+        let drained = tokio::time::timeout(Duration::from_secs(10), handle.wait_for_drain_exit())
+            .await
+            .expect("disk guard trip must wake wait_for_drain_exit");
+        let err = drained.expect_err("disk guard trip must return Err (non-zero exit)");
+        let err_str = format!("{err:#}");
+        assert!(err_str.contains("disk-space-guard"), "{err_str}");
+        assert!(err_str.contains("role=data_dir"), "{err_str}");
+        assert!(
+            err_str.contains(&data_dir.display().to_string()),
+            "{err_str}"
+        );
+        assert!(err_str.contains("98.50%"), "{err_str}");
+        assert!(err_str.contains("3.00 GiB"), "{err_str}");
+        assert!(err_str.contains("max_disk_usage_pct=98.00%"), "{err_str}");
+
+        let failure = handle
+            .critical_failure()
+            .expect("critical_failure must be recorded");
+        assert_eq!(failure.thread, "disk-space-guard");
+
+        // 4. Monitor `/metrics` and `/healthz` immediately reflect tripped=1 and 503.
+        let tripped_metrics = http_get(monitor_addr, "/metrics").await;
+        assert!(
+            tripped_metrics.contains("antelope_storage_disk_guard_tripped 1"),
+            "{tripped_metrics}"
+        );
+        assert!(
+            tripped_metrics.contains("antelope_storage_disk_used_pct{role=\"data_dir\"} 98.50"),
+            "{tripped_metrics}"
+        );
+        let health_err = http_get(monitor_addr, "/healthz").await;
+        assert!(
+            health_err.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{health_err}"
+        );
+
+        // 5. `wait_stopped()` flushes cleanly and surfaces the disk-space-guard critical failure.
+        let stop_err = handle
+            .wait_stopped()
+            .await
+            .expect_err("wait_stopped must surface critical failure after flush");
+        assert!(format!("{stop_err:#}").contains("disk-space-guard"));
+
+        // 6. Verify clean flush: once disk space recovers, MDBX resumes cleanly from data_dir.
+        prober.set(ProbeBehavior::Ok(DiskSpaceSnapshot {
+            total_bytes: 200 * GIB,
+            available_bytes: 120 * GIB,
+            reserved_bytes: 0,
+            fs_id: Some(42),
+        }));
+        let mut restart_cfg = cfg;
+        restart_cfg.monitor_listen = None;
+        let resumed = NodeRuntime::start_with_producer_storage_and_prober(
+            restart_cfg,
+            ProducerNodeConfig::default(),
+            storage,
+            prober as Arc<dyn DiskSpaceProber>,
+        )
+        .await
+        .expect("cleanly flushed MDBX data_dir must resume without corruption");
+        resumed.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn disk_guard_hung_mount_does_not_block_other_mounts_or_shutdown() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::disk_guard::{DiskGuardConfig, DiskSpaceProber, DiskSpaceSnapshot};
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct ReleaseGate {
+            released: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl ReleaseGate {
+            fn new() -> Self {
+                Self {
+                    released: Mutex::new(false),
+                    cv: Condvar::new(),
+                }
+            }
+
+            fn wait(&self) {
+                let mut g = self.released.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+
+            fn release(&self) {
+                let mut g = self.released.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<ReleaseGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct HungSnapshotMountProber {
+            snapshot_dir: PathBuf,
+            data_snap: Mutex<DiskSpaceSnapshot>,
+            hang_snapshot: AtomicBool,
+            snapshot_hung_calls: AtomicUsize,
+            gate: Arc<ReleaseGate>,
+        }
+
+        impl DiskSpaceProber for HungSnapshotMountProber {
+            fn probe(&self, path: &Path) -> Result<DiskSpaceSnapshot> {
+                if path == self.snapshot_dir {
+                    if self.hang_snapshot.load(Ordering::SeqCst) {
+                        self.snapshot_hung_calls.fetch_add(1, Ordering::SeqCst);
+                        self.gate.wait();
+                    }
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 500 * GIB,
+                        available_bytes: 250 * GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(20),
+                    })
+                } else {
+                    Ok(*self.data_snap.lock().unwrap())
+                }
+            }
+        }
+
+        async fn http_get(addr: SocketAddr, path: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect monitor");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("node-data");
+        let snapshot_dir = root.path().join("nfs-snapshots");
+        let mut cfg = test_config(data_dir.clone(), ReplayBackendKind::Mem);
+        cfg.snapshot_dir = Some(snapshot_dir.clone());
+        cfg.monitor_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        let storage = NodeStorageConfig {
+            disk_guard: DiskGuardConfig {
+                max_disk_usage_pct: 98.0,
+                min_free_disk_gb: 0.0,
+                check_interval_secs: 1,
+            },
+            ..Default::default()
+        };
+
+        let gate = Arc::new(ReleaseGate::new());
+        let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
+        let prober = Arc::new(HungSnapshotMountProber {
+            snapshot_dir,
+            data_snap: Mutex::new(DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: 50 * GIB, // 50% used
+                reserved_bytes: 0,
+                fs_id: Some(10),
+            }),
+            hang_snapshot: AtomicBool::new(false),
+            snapshot_hung_calls: AtomicUsize::new(0),
+            gate,
+        });
+
+        let handle = NodeRuntime::start_with_producer_storage_prober_and_timeout(
+            cfg,
+            ProducerNodeConfig::default(),
+            storage,
+            Arc::clone(&prober) as Arc<dyn DiskSpaceProber>,
+            Some(Duration::from_millis(250)),
+        )
+        .await
+        .expect("startup succeeds with healthy data_dir and snapshot_dir");
+        let monitor_addr = handle.monitor_local_addr().expect("monitor bound");
+
+        // Hang `snapshot_dir` (simulating a dead NFS/iSCSI mount) and verify:
+        // 1. Timeout increments `probe_errors_total` across ticks without false shutdown.
+        // 2. Strictly 1 stuck blocking thread is spawned for `snapshot_dir` (never unbounded!).
+        prober.hang_snapshot.store(true, Ordering::SeqCst);
+        let err_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            let m = http_get(monitor_addr, "/metrics").await;
+            let errs = m
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("antelope_storage_disk_probe_errors_total ")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            if errs >= 2 {
+                assert!(m.contains("antelope_storage_disk_guard_tripped 0"), "{m}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < err_deadline,
+                "timed out waiting for >= 2 timeout probe errors:\n{m}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            prober.snapshot_hung_calls.load(Ordering::SeqCst),
+            1,
+            "hung mount must stay capped at strictly 1 in-flight blocking probe thread"
+        );
+        assert!(handle.critical_failure().is_none());
+
+        // 3. Drop `data_dir` to 99% while `snapshot_dir` is STILL hung forever:
+        //    `data_dir` must still be probed, trip immediately, and wake `wait_for_drain_exit`.
+        *prober.data_snap.lock().unwrap() = DiskSpaceSnapshot {
+            total_bytes: 100 * GIB,
+            available_bytes: GIB, // 99.00% used
+            reserved_bytes: 0,
+            fs_id: Some(10),
+        };
+        let drained = tokio::time::timeout(Duration::from_secs(5), handle.wait_for_drain_exit())
+            .await
+            .expect("data_dir trip must wake wait_for_drain_exit even while snapshot_dir is hung");
+        let err = drained.expect_err("data_dir trip must return Err");
+        let err_str = format!("{err:#}");
+        assert!(err_str.contains("disk-space-guard"), "{err_str}");
+        assert!(err_str.contains("role=data_dir"), "{err_str}");
+        assert!(err_str.contains("99.00%"), "{err_str}");
+        assert_eq!(
+            prober.snapshot_hung_calls.load(Ordering::SeqCst),
+            1,
+            "hung mount must never spawn a second blocking thread"
+        );
+
+        // 4. `wait_stopped()` must finish cleanly within < 5s without hanging on the stuck mount!
+        let stopped = tokio::time::timeout(Duration::from_secs(5), handle.wait_stopped())
+            .await
+            .expect("wait_stopped must NOT hang on a stuck mount probe thread");
+        let stop_err = stopped.expect_err("wait_stopped surfaces disk-space-guard failure");
+        assert!(format!("{stop_err:#}").contains("disk-space-guard"));
+        // `_release_guard` drops here, unblocking the dummy thread cleanly before runtime exit.
+    }
+
+    #[test]
+    fn disk_guard_hung_mount_does_not_block_tokio_runtime_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        use crate::disk_guard::{DiskGuardConfig, DiskSpaceProber, DiskSpaceSnapshot};
+
+        use super::prr052_prr078_runtime_tests::test_config;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct ReleaseGate {
+            released: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl ReleaseGate {
+            fn new() -> Self {
+                Self {
+                    released: Mutex::new(false),
+                    cv: Condvar::new(),
+                }
+            }
+
+            fn wait(&self) {
+                let mut g = self.released.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+
+            fn release(&self) {
+                let mut g = self.released.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<ReleaseGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct PermanentlyHungMountProber {
+            snapshot_dir: PathBuf,
+            data_snap: Mutex<DiskSpaceSnapshot>,
+            hang_snapshot: AtomicBool,
+            snapshot_hung_calls: AtomicUsize,
+            gate: Arc<ReleaseGate>,
+        }
+
+        impl DiskSpaceProber for PermanentlyHungMountProber {
+            fn probe(&self, path: &Path) -> Result<DiskSpaceSnapshot> {
+                if path == self.snapshot_dir {
+                    if self.hang_snapshot.load(Ordering::SeqCst) {
+                        self.snapshot_hung_calls.fetch_add(1, Ordering::SeqCst);
+                        self.gate.wait();
+                    }
+                    Ok(DiskSpaceSnapshot {
+                        total_bytes: 500 * GIB,
+                        available_bytes: 250 * GIB,
+                        reserved_bytes: 0,
+                        fs_id: Some(20),
+                    })
+                } else {
+                    Ok(*self.data_snap.lock().unwrap())
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("node-data");
+        let snapshot_dir = root.path().join("hung-nfs-snapshots");
+        let mut cfg = test_config(data_dir, ReplayBackendKind::Mem);
+        cfg.snapshot_dir = Some(snapshot_dir.clone());
+
+        let storage = NodeStorageConfig {
+            disk_guard: DiskGuardConfig {
+                max_disk_usage_pct: 98.0,
+                min_free_disk_gb: 0.0,
+                check_interval_secs: 1,
+            },
+            ..Default::default()
+        };
+
+        let gate = Arc::new(ReleaseGate::new());
+        let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
+        let prober = Arc::new(PermanentlyHungMountProber {
+            snapshot_dir,
+            data_snap: Mutex::new(DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: 50 * GIB,
+                reserved_bytes: 0,
+                fs_id: Some(10),
+            }),
+            hang_snapshot: AtomicBool::new(false),
+            snapshot_hung_calls: AtomicUsize::new(0),
+            gate: Arc::clone(&gate),
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build multi-thread tokio runtime");
+
+        rt.block_on(async {
+            let handle = NodeRuntime::start_with_producer_storage_prober_and_timeout(
+                cfg,
+                ProducerNodeConfig::default(),
+                storage,
+                Arc::clone(&prober) as Arc<dyn DiskSpaceProber>,
+                Some(Duration::from_millis(200)),
+            )
+            .await
+            .expect("startup succeeds");
+
+            // Permanently hang `snapshot_dir` on the next tick.
+            prober.hang_snapshot.store(true, Ordering::SeqCst);
+            let hang_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while prober.snapshot_hung_calls.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    tokio::time::Instant::now() < hang_deadline,
+                    "timed out waiting for snapshot_dir probe thread to enter hung wait"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // Trip `data_dir` at 99% while `snapshot_dir` stays permanently blocked.
+            *prober.data_snap.lock().unwrap() = DiskSpaceSnapshot {
+                total_bytes: 100 * GIB,
+                available_bytes: GIB,
+                reserved_bytes: 0,
+                fs_id: Some(10),
+            };
+            let drain_err =
+                tokio::time::timeout(Duration::from_secs(5), handle.wait_for_drain_exit())
+                    .await
+                    .expect("wait_for_drain_exit must resolve")
+                    .expect_err("data_dir trip must return Err");
+            assert!(
+                format!("{drain_err:#}").contains("role=data_dir"),
+                "{drain_err:#}"
+            );
+
+            let stop_err = tokio::time::timeout(Duration::from_secs(5), handle.wait_stopped())
+                .await
+                .expect("wait_stopped must resolve")
+                .expect_err("wait_stopped must surface disk-space-guard failure");
+            assert!(
+                format!("{stop_err:#}").contains("disk-space-guard"),
+                "{stop_err:#}"
+            );
+        });
+
+        // CRITICAL: Drop the Tokio runtime WHILE `gate` is STILL blocked!
+        // Because probes run on detached OS threads (not Tokio's blocking pool), `drop(rt)` must
+        // finish immediately instead of hanging forever waiting for the stuck mount thread.
+        let drop_start = std::time::Instant::now();
+        drop(rt);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_secs(2),
+            "tokio::runtime::Runtime::drop blocked for {drop_elapsed:?} on a hung disk-guard probe thread"
+        );
+        assert_eq!(prober.snapshot_hung_calls.load(Ordering::SeqCst), 1);
+
+        // Release the dummy gate after verifying `drop(rt)` returned promptly so the test thread cleans up.
+        gate.release();
     }
 }
