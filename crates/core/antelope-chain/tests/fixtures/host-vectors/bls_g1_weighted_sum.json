@@ -1,6 +1,6 @@
 {
  "$schema": "host-vectors.schema.json",
- "schema_version": 2,
+ "schema_version": 3,
  "function": "bls_g1_weighted_sum",
  "module": "env",
  "signature": {
@@ -58,6 +58,14 @@
   "algebra": {
    "kind": "oracle",
    "ref": "BLS12-381 group law, generator order r and affine negation (x,-y); G and 2G from Spring e6a99f68b unittests/bls_primitives_tests.cpp:57-59"
+  },
+  "count": {
+   "kind": "rule",
+   "ref": "AntelopeIO/spring@e6a99f68b libraries/chain/webassembly/crypto.cpp:288, :323, :358: n is uint32_t, so n*96, n*32 and n*192 are 32-bit products that wrap. Element i is read at data() + i*size, past the span when the product wrapped (lines 306-316, 341-351, 362-370). An invalid point returns -1; a read outside linear memory is an access violation. A whole element is read before it is checked (bls12-381 472a13f1f8 src/g.cpp:76-96, :789-809), and bls_pairing reads both points of a pair first."
+  },
+  "count_checked": {
+   "kind": "rule",
+   "ref": "docs/SPRING-FORK-BACKPORTS.md SB-03 (teloszero-core@6e0201c742 casts n to uint64_t in the three comparisons): with 64-bit products a count the spans cannot hold is a size mismatch. The call returns -1 before any element is read and writes nothing."
   }
  },
  "cases": [
@@ -907,6 +915,398 @@
     "trap": "access_violation"
    },
    "source": "spans"
+  },
+  {
+   "id": "count/wrapping_u32/valid-to-end",
+   "chain_settings": {
+    "bls_count_size_check": "wrapping_u32"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "scalars": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "n": {
+     "value": 134217728
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/checked_u64/valid-to-end",
+   "chain_settings": {
+    "bls_count_size_check": "checked_u64"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "scalars": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "n": {
+     "value": 134217728
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count_checked"
+  },
+  {
+   "id": "count/wrapping_u32/high-bit",
+   "chain_settings": {
+    "bls_count_size_check": "wrapping_u32"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "scalars": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "n": {
+     "value": 2147483648
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/checked_u64/high-bit",
+   "chain_settings": {
+    "bls_count_size_check": "checked_u64"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "scalars": {
+     "ptr": 4096,
+     "len": 0
+    },
+    "n": {
+     "value": 2147483648
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count_checked"
+  },
+  {
+   "id": "count/wrap-one-element",
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 134217728
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/wrap-invalid-ahead",
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "len": 0,
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "len": 0
+    },
+    "n": {
+     "value": 134217728
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/wrapping_u32/exact-spans-at-end",
+   "chain_settings": {
+    "bls_count_size_check": "wrapping_u32"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 65344,
+     "data": {
+      "hex": "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 134217730
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/checked_u64/exact-spans-at-end",
+   "chain_settings": {
+    "bls_count_size_check": "checked_u64"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 65344,
+     "data": {
+      "hex": "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 134217730
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count_checked"
+  },
+  {
+   "id": "count/wrap-invalid-after-spans",
+   "inputs": {
+    "points": {
+     "ptr": 4096,
+     "len": 192,
+     "data": {
+      "hex": "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 134217730
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/wrapping_u32/ledger-sb03",
+   "chain_settings": {
+    "bls_count_size_check": "wrapping_u32"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 65440,
+     "data": {
+      "hex": "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 134217729
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "count"
+  },
+  {
+   "id": "count/checked_u64/ledger-sb03",
+   "chain_settings": {
+    "bls_count_size_check": "checked_u64"
+   },
+   "inputs": {
+    "points": {
+     "ptr": 65440,
+     "data": {
+      "hex": "bbc622db0af03afbef1a7af93fe8556c58ac1b173f3a4ea105b974974f8c68c30faca94f8c63952694d79731a7d3f117e1e7c5462923aa0ce48a88a244c73cd0edb3042ccb18db00f60ad0d595e0f5fce48a1d74ed309ea0f1a0aae381f4b308"
+     }
+    },
+    "scalars": {
+     "ptr": 2048,
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "n": {
+     "value": 134217729
+    },
+    "out": {
+     "ptr": 1024,
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 96
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "out": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "count_checked"
   }
  ]
 }

@@ -10,7 +10,8 @@ vendored here.
 
 Draft 2 adds fixed-width pointers, void success and execution-mode constraints.
 Draft 3 adds `requires_feature` for calls that depend on features beyond import
-activation. The two WebAuthn files use draft 3; older files keep their versions.
+activation, and `chain_settings` on a case. Only the files that use either are
+`schema_version: 3`; older files keep their versions.
 
 ## Files
 
@@ -36,8 +37,8 @@ activation. The two WebAuthn files use draft 3; older files keep their versions.
 | `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
 | `alt_bn128_pair.json` | `env.alt_bn128_pair` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 31 | `0` true, `1` false, `-1` invalid |
 | `bls_g1_add`, `bls_g2_add` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 24, 23 | `0` success, `-1` invalid |
-| `bls_g1_weighted_sum`, `bls_g2_weighted_sum` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 28, 27 | `0` success, `-1` invalid |
-| `bls_pairing.json` | `env.bls_pairing` | `protocol_feature` (`BLS_PRIMITIVES2`) | 24 | `0` writes Fp12, `-1` invalid |
+| `bls_g1_weighted_sum`, `bls_g2_weighted_sum` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 39, 38 | `0` success, `-1` invalid; draft 3, count cases per `bls_count_size_check` |
+| `bls_pairing.json` | `env.bls_pairing` | `protocol_feature` (`BLS_PRIMITIVES2`) | 35 | `0` writes Fp12, `-1` invalid; draft 3, count cases as for the weighted sums |
 | `bls_g1_map`, `bls_g2_map` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 17, 18 | `0` success, `-1` invalid |
 | `bls_fp_mod`, `bls_fp_mul`, `bls_fp_exp` | `env.<name>` | `protocol_feature` (`BLS_PRIMITIVES2`) | 19, 23, 24 | `0` success, `-1` invalid |
 
@@ -144,6 +145,34 @@ they agree on inputs the file lacks, and an `observed` case only pins what one o
 does today. Prefer `standard` and `oracle`; move `observed` cases to another kind when
 someone confirms them.
 
+### Chain settings
+
+Chains that share a host function can still differ in one of its rules. Where a chain spec
+setting (an `[extensions]` key) decides the outcome, the case names it:
+
+```json
+{ "id": "count/wrapping_u32/valid-to-end", "chain_settings": { "bls_count_size_check": "wrapping_u32" }, ... }
+```
+
+A case with `chain_settings` describes a consensus rule of the chains that have that setting,
+and of no other chain. A case without it holds under every value. The only setting so far is
+`bls_count_size_check`, for `bls_g1_weighted_sum`, `bls_g2_weighted_sum` and `bls_pairing`:
+
+- `wrapping_u32`: the count times the element size is a 32-bit product, as in Spring. A count
+  for which it wraps passes the size check, and the elements are read from linear memory past
+  the spans: `-1` at the first invalid point, an access violation when a read leaves memory.
+- `checked_u64`: the product is 64-bit. The same call is a size mismatch and returns `-1`
+  without reading an element.
+
+Where the two differ, the file holds the same call twice, as `count/wrapping_u32/<name>` and
+`count/checked_u64/<name>`. A node that implements one form runs the cases of that form and
+skips the other; it must not treat the other form's cases as failures or as passes.
+
+Replaying the `wrapping_u32` cases on a Spring node: Spring reserves memory in proportion to
+the count before it reads the first element (SB-03 in `docs/SPRING-FORK-BACKPORTS.md`), about
+2^27 elements for these cases. A node that cannot reserve that much ends its process instead
+of producing the outcome the case describes. Use a disposable node with no production role.
+
 ## Rules for runners
 
 1. Reject a file whose `schema_version` the runner does not know.
@@ -155,6 +184,9 @@ someone confirms them.
 4. Fail on an unknown field or an unresolved `blob` or `source` name.
 5. Vendor the files at a pinned commit and record their hash. Do not download them
    during the test.
+6. Run a case with `chain_settings` only on a chain that has those settings, and reject a
+   setting or value the runner does not know. A runner that can configure the setting runs the
+   file once per value, with the untagged cases under every value.
 
 ## Changing the files
 

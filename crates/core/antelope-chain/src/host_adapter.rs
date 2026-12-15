@@ -9,9 +9,9 @@ use std::sync::Arc;
 use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
 use antelope_host::{CodeHashInfo, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError};
 use antelope_primitives::{
-    Action, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, FcDecode,
-    FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority, TimingSpec,
-    Transaction, WireBlsPublicKey, WirePublicKey,
+    Action, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, BlsCountSizeCheck,
+    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel,
+    ProducerAuthority, TimingSpec, Transaction, WireBlsPublicKey, WirePublicKey,
 };
 use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
@@ -578,6 +578,8 @@ pub(crate) struct TransactionHostContext<'a> {
     pub(crate) cached_num_supported_key_types: Option<u32>,
     pub(crate) ed25519_verify_enabled: bool,
     pub(crate) custom_intrinsics: &'a [String],
+    /// `[extensions].bls_count_size_check` of the chain spec.
+    pub(crate) bls_count_size_check: BlsCountSizeCheck,
     pub(crate) remaining_net: u64,
     pub(crate) auth_cache: Option<&'a BlockAuthCache>,
     pub(crate) block_pending_limits: BlockPendingLimits<'a>,
@@ -1060,6 +1062,13 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Sets the size check the three BLS functions that take a count apply to it, from the
+    /// chain spec (`[extensions].bls_count_size_check`). Nested frames inherit it.
+    pub(crate) const fn with_bls_count_size_check(mut self, size_check: BlsCountSizeCheck) -> Self {
+        self.tx.bls_count_size_check = size_check;
+        self
+    }
+
     /// Attaches an optional per-transaction read/write/scan collector (`--tx-access-log`).
     /// When `None` (the default), DB host calls incur zero heap allocations and zero recording.
     #[must_use]
@@ -1272,6 +1281,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 cached_num_supported_key_types: None,
                 ed25519_verify_enabled: false,
                 custom_intrinsics: &[],
+                bls_count_size_check: BlsCountSizeCheck::CheckedU64,
                 remaining_net: u64::MAX,
                 auth_cache: None,
                 block_pending_limits: BlockPendingLimits::None,
@@ -1571,6 +1581,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn is_speculative_block(&self) -> bool {
         self.tx.is_speculative_block
+    }
+
+    fn bls_count_size_check(&self) -> BlsCountSizeCheck {
+        self.tx.bls_count_size_check
     }
 
     fn is_privileged_receiver(&self) -> bool {

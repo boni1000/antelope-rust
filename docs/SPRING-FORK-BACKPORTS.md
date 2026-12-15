@@ -85,6 +85,11 @@
   - Always perform expected-buffer-size calculations with `u64::from(n).checked_mul(...)` (or `usize::checked_mul`) and validate exact slice lengths (`points.len() as u64 == expected`) **before** any allocation.
   - Because WASM linear memory is capped far below 4 GiB (33 MiB default), any `n` that overflows 32-bit multiplication is impossible in a valid non-crashing transaction; returning `return_code::failure` (`-1`) matches patched forks and prevents remote OOM/DoS with zero consensus divergence on valid chains.
   - Add a negative conformance vector in `host_fn_v1` with `n = 0x0800_0001`, 96-byte `points`, and 32-byte `scalars` asserting `-1` return without allocation.
+- **Per-chain setting (`[extensions].bls_count_size_check` in the chain spec):**
+  - `checked_u64` (the default, and the value of every spec shipped in `specs/`) is the requirement above.
+  - `wrapping_u32` reproduces the unpatched 32-bit comparison and the element walk that follows it, without the `reserve(n)`: `-1` at the first invalid point, a memory access violation when a read leaves linear memory. Nothing is allocated in proportion to `n` in either form.
+  - The two forms differ only for a count whose 32-bit product wraps, and only where the unpatched walk ends in an access violation: there the checked form returns `-1` to the contract. An unpatched producer never includes such a transaction as executed, so a `checked_u64` node follows both patched and unpatched chains. `wrapping_u32` is for a node that has to produce, or to reject a block, exactly as unpatched nodes do on a chain where no node carries the fix. On a chain with patched producers it rejects valid blocks.
+  - Conformance vectors: the `count/...` cases of `bls_g1_weighted_sum.json`, `bls_g2_weighted_sum.json` and `bls_pairing.json` in `crates/core/antelope-chain/tests/fixtures/host-vectors/`. Cases that differ between the forms carry `chain_settings.bls_count_size_check`; `count/checked_u64/ledger-sb03` is the vector named above.
 
 ### SB-04: Finalizer `safety.dat` Crash-Durability Gap (Latent Upstream Hazard)
 - **Verified vulnerable code (`AntelopeIO/spring@e6a99f68b`, `libraries/chain/finalizer.cpp:230-271`):**

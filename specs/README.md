@@ -30,7 +30,20 @@ profile = "spring" # default when omitted
 key_types = ["K1", "R1", "WA", "BLS"]
 custom_intrinsics = []
 custom_features = []
+bls_count_size_check = "checked_u64" # default when omitted
 ```
+
+`bls_count_size_check` selects how `bls_g1_weighted_sum`, `bls_g2_weighted_sum` and `bls_pairing`
+compare their count with the lengths of their inputs. It is a consensus setting: every node of
+a chain must use the same value.
+
+- `"checked_u64"` (default): the count times the element size is computed in 64 bits. A count
+  the inputs cannot hold returns `-1`.
+- `"wrapping_u32"`: the product is computed in 32 bits, as in Spring `e6a99f68b`. Set it only
+  for a chain whose nodes all run that form.
+
+Every spec shipped here uses the default. See SB-03 in
+[`docs/SPRING-FORK-BACKPORTS.md`](../docs/SPRING-FORK-BACKPORTS.md).
 
 ## Included Specs
 
