@@ -54,6 +54,10 @@
    "kind": "rule",
    "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. static_variant.hpp from_index throws assert_exception on a variant index outside the storage alternatives."
   },
+  "variant3": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: FC unpack rejects unassigned tags (see variant). If the chain assigns tag 3, crypto.cpp:44-47,64-65 rejects it with only K1 and R1 active."
+  },
   "inactive": {
    "kind": "rule",
    "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: crypto.cpp:41-47,62-65 rejects decoded type 2 before recovery. chain/config.hpp:41 genesis_num_supported_key_types=2 until WEBAUTHN_KEY. Spring libraries/libfc/include/fc/crypto/elliptic_webauthn.hpp and src/crypto/elliptic_webauthn.cpp:219-274: R1 compact signature over authenticator data and hashed client JSON, challenge equals digest. Node verifies the signature against the matching user-present key."
@@ -564,6 +568,32 @@
     },
     "sig": {
      "data": {
+      "hex": "7f1f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "k1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unknown signature variant index 127"
+   },
+   "source": "variant"
+  },
+  {
+   "id": "signature/variant-3",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
       "hex": "031f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
      }
     },
@@ -575,9 +605,9 @@
    },
    "expect": {
     "trap": "other",
-    "note": "unknown signature variant index 3"
+    "note": "Variant 3 traps on every two-key genesis lane: unknown where unassigned, unactivated where assigned."
    },
-   "source": "variant"
+   "source": "variant3"
   },
   {
    "id": "signature/webauthn-inactive",
@@ -774,15 +804,41 @@
     },
     "pub": {
      "data": {
+      "hex": "7f0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "unknown public key variant index 127"
+   },
+   "source": "variant"
+  },
+  {
+   "id": "key/variant-3",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "k1_sig"
+     }
+    },
+    "pub": {
+     "data": {
       "hex": "030279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
      }
     }
    },
    "expect": {
     "trap": "other",
-    "note": "unknown public key variant index 3"
+    "note": "Variant 3 traps on every two-key genesis lane: unknown where unassigned, unactivated where assigned."
    },
-   "source": "variant"
+   "source": "variant3"
   },
   {
    "id": "key/webauthn-inactive",
