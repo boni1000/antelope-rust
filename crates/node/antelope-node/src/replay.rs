@@ -27,12 +27,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::disk_guard::{
     DiskGuardConfig, DiskGuardRole, DiskGuardTarget, DiskSpaceProber, OsDiskSpaceProber,
     PeriodicDiskGuard, collect_output_targets,
 };
-use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
+use crate::p2p::{
+    DEFAULT_SYNC_BATCH_SIZE, GoAwayMessage, NetMessage, P2pClient, P2pError, SignedBlock,
+    TimeMessage,
+};
 use crate::reversible_wal::{open_scratch_reversible_wal, open_scratch_reversible_wal_in};
 use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
 
@@ -48,6 +54,14 @@ const MAX_OFFLINE_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard upper bound on buffered out-of-order blocks during P2P sync.
 const MAX_P2P_PENDING_BLOCKS: usize = 2_048;
+
+/// Default periodic `time_message` keepalive ping interval while replaying from a P2P peer.
+///
+/// Spring's `net_plugin` sends a re-handshake if it receives no blocks for 10 s and drops
+/// any peer it has received nothing from for 20 s (`heartbeat timed out`). Pinging every
+/// 5 s keeps the peer's heartbeat timer continuously fresh even while applying heavy blocks
+/// synchronously.
+const P2P_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Dedicated subdirectory under an explicit operator directory for temporary replay staging files.
 const REPLAY_TMP_DIR_NAME: &str = ".replay-tmp";
@@ -1716,11 +1730,462 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplayHeadState {
+    lib_num: u32,
+    lib_id: Checksum256,
+    head_num: u32,
+    head_id: Checksum256,
+}
+
+fn current_replay_head_state<B: FinalizedBackend + Send>(
+    ctrl: &ReplayController<'_, B>,
+) -> Result<ReplayHeadState> {
+    let head = ctrl.head()?;
+    let (lib_num, lib_id) = ctrl.handshake_lib()?;
+    Ok(ReplayHeadState {
+        lib_num,
+        lib_id,
+        head_num: head.block_num,
+        head_id: head.block_id,
+    })
+}
+
+enum ReplayOutbound {
+    TimeReply(TimeMessage),
+    SendHandshake(ReplayHeadState),
+    SyncRequest { start: u32, end: u32 },
+}
+
+#[derive(Debug)]
+enum ReplayInbound {
+    SignedBlock(Box<SignedBlock>),
+    Handshake { peer_head: u32 },
+    ChainSize { lib_num: u32 },
+    GoAway(GoAwayMessage),
+    Fatal(anyhow::Error),
+    Transient(P2pError),
+}
+
+async fn send_inbound_or_shutdown(
+    inbound_tx: &mpsc::Sender<ReplayInbound>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    msg: ReplayInbound,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    let permit = loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            res = inbound_tx.reserve() => match res {
+                Ok(permit) => break permit,
+                Err(_) => return false,
+            },
+        }
+    };
+    permit.send(msg);
+    true
+}
+
+/// Full-duplex P2P session transport for `antelope-node replay`, decoupled from synchronous
+/// block execution (`ctrl.apply()`).
+///
+/// Dedicated reader and writer tasks answer incoming `time_message` pings and
+/// `handshake_message` heartbeat probes promptly and emit periodic `time_message` keepalive
+/// pings every `keepalive_interval` even while the main replay loop is busy applying heavy
+/// blocks. Unlike live-tip shadowing, inbound `SignedBlock` delivery uses bounded channel
+/// backpressure rather than dropping frames so no block in a `sync_request` batch is ever lost.
+struct ReplayP2pTransport {
+    head_tx: watch::Sender<ReplayHeadState>,
+    ctrl_tx: mpsc::Sender<ReplayOutbound>,
+    inbound_rx: mpsc::Receiver<ReplayInbound>,
+    writer_dead_rx: Option<oneshot::Receiver<P2pError>>,
+    shutdown_tx: watch::Sender<bool>,
+    reader_task: Option<JoinHandle<()>>,
+    writer_task: Option<JoinHandle<()>>,
+}
+
+impl ReplayP2pTransport {
+    fn spawn(
+        client: P2pClient,
+        chain_id: Checksum256,
+        peer_addr: String,
+        initial_head: ReplayHeadState,
+        io_timeout: Duration,
+        keepalive_interval: Duration,
+    ) -> Self {
+        Self::spawn_with_capacity(
+            client,
+            chain_id,
+            peer_addr,
+            initial_head,
+            io_timeout,
+            keepalive_interval,
+            MAX_P2P_PENDING_BLOCKS,
+        )
+    }
+
+    fn spawn_with_capacity(
+        client: P2pClient,
+        chain_id: Checksum256,
+        peer_addr: String,
+        initial_head: ReplayHeadState,
+        io_timeout: Duration,
+        keepalive_interval: Duration,
+        inbound_capacity: usize,
+    ) -> Self {
+        let inbound_capacity = inbound_capacity.max(1);
+        let keepalive_interval = keepalive_interval.max(Duration::from_millis(1));
+        let (mut rx_half, mut tx_half) = client.into_split();
+        let (head_tx, head_rx) = watch::channel(initial_head);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ReplayOutbound>(64);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<ReplayInbound>(inbound_capacity);
+        let (shutdown_tx, mut writer_shutdown) = watch::channel(false);
+        let mut reader_shutdown = shutdown_tx.subscribe();
+        let (writer_dead_tx, writer_dead_rx) = oneshot::channel::<P2pError>();
+        let writer_shutdown_signal = shutdown_tx.clone();
+
+        let writer_task = tokio::spawn(async move {
+            let mut keepalive = tokio::time::interval(keepalive_interval);
+            keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Consume the immediate 0ms tick so the first ping fires after one interval.
+            keepalive.tick().await;
+
+            let err_opt: Option<P2pError> = loop {
+                tokio::select! {
+                    biased;
+                    changed = writer_shutdown.changed() => {
+                        if changed.is_err() || *writer_shutdown.borrow() {
+                            break None;
+                        }
+                    }
+                    ctrl = ctrl_rx.recv() => match ctrl {
+                        Some(ReplayOutbound::TimeReply(tm)) => {
+                            if let Err(e) = tx_half.send_time_reply(&tm, io_timeout).await {
+                                break Some(e);
+                            }
+                        }
+                        Some(ReplayOutbound::SendHandshake(hs)) => {
+                            if let Err(e) = tx_half
+                                .send_handshake(
+                                    chain_id,
+                                    hs.lib_num,
+                                    hs.lib_id,
+                                    hs.head_num,
+                                    hs.head_id,
+                                    io_timeout,
+                                )
+                                .await
+                            {
+                                break Some(e);
+                            }
+                        }
+                        Some(ReplayOutbound::SyncRequest { start, end }) => {
+                            if let Err(e) = tx_half.request_sync_blocks(start, end, io_timeout).await {
+                                break Some(e);
+                            }
+                        }
+                        None => break None,
+                    },
+                    _ = keepalive.tick() => {
+                        if let Err(e) = tx_half.send_time_ping(io_timeout).await {
+                            break Some(e);
+                        }
+                    }
+                }
+            };
+
+            if let Some(err) = err_opt {
+                // Deliver the specific writer error before waking the reader shutdown watch so
+                // consumers observing channel close always recover the underlying P2pError.
+                let _ = writer_dead_tx.send(err);
+                let _ = writer_shutdown_signal.send(true);
+            }
+        });
+
+        let ctrl_tx_reader = ctrl_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let msg_res = tokio::select! {
+                    biased;
+                    changed = reader_shutdown.changed() => {
+                        if changed.is_err() || *reader_shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = rx_half.recv_message_with_raw(io_timeout) => res,
+                };
+
+                match msg_res {
+                    Ok((NetMessage::Time(tm), _)) => {
+                        // Peer-initiated ping (`org == 0 && xmt != 0`): reply promptly so Spring
+                        // keeps the connection fresh. Pongs (`org != 0`) answer our own periodic
+                        // keepalive pings and must NOT be bounced back.
+                        if tm.xmt != 0
+                            && tm.org == 0
+                            && matches!(
+                                ctrl_tx_reader.try_send(ReplayOutbound::TimeReply(tm)),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            )
+                        {
+                            let _ = inbound_tx.try_send(ReplayInbound::Transient(P2pError::Closed));
+                            break;
+                        }
+                    }
+                    Ok((NetMessage::Handshake(hs), _)) => {
+                        if hs.chain_id != chain_id {
+                            let _ = send_inbound_or_shutdown(
+                                &inbound_tx,
+                                &mut reader_shutdown,
+                                ReplayInbound::Fatal(anyhow!(
+                                    "peer {peer_addr} re-handshake chain_id mismatch: expected {chain_id}, got {}",
+                                    hs.chain_id
+                                )),
+                            )
+                            .await;
+                            break;
+                        }
+                        // Spring sends a `handshake_message` as its 10s heartbeat probe when we
+                        // send no blocks; reply promptly with our current head/LIB/time so
+                        // Spring never disconnects us with `heartbeat timed out`.
+                        let cur = *head_rx.borrow();
+                        if matches!(
+                            ctrl_tx_reader.try_send(ReplayOutbound::SendHandshake(cur)),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            let _ = inbound_tx.try_send(ReplayInbound::Transient(P2pError::Closed));
+                            break;
+                        }
+                        if !send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::Handshake {
+                                peer_head: hs.fork_db_head_num,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok((NetMessage::SignedBlock(sb), _)) => {
+                        // Never drop blocks when the channel is full: apply bounded backpressure
+                        // to pause TCP reads while `writer_task` keeps sending periodic keepalives.
+                        if !send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::SignedBlock(sb),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok((NetMessage::GoAway(ga), _)) => {
+                        let _ = send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::GoAway(ga),
+                        )
+                        .await;
+                        break;
+                    }
+                    Ok((NetMessage::ChainSize(cs), _)) => {
+                        if !send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::ChainSize {
+                                lib_num: cs.last_irreversible_block_num,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok((_, _)) => {}
+                    Err(P2pError::GoAway { reason, detail }) => {
+                        let _ = send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::Fatal(anyhow!(
+                                "peer {peer_addr} sent go_away: {reason:?} ({detail})"
+                            )),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_))) => {
+                        let _ = send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::Transient(e),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = send_inbound_or_shutdown(
+                            &inbound_tx,
+                            &mut reader_shutdown,
+                            ReplayInbound::Fatal(
+                                anyhow::Error::from(e)
+                                    .context(format!("P2P recv error from {peer_addr}")),
+                            ),
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            head_tx,
+            ctrl_tx,
+            inbound_rx,
+            writer_dead_rx: Some(writer_dead_rx),
+            shutdown_tx,
+            reader_task: Some(reader_task),
+            writer_task: Some(writer_task),
+        }
+    }
+
+    fn update_head(&self, head: ReplayHeadState) {
+        self.head_tx.send_replace(head);
+    }
+
+    async fn request_sync_blocks(
+        &mut self,
+        start: u32,
+        end: u32,
+    ) -> std::result::Result<(), P2pError> {
+        self.ctrl_tx
+            .send(ReplayOutbound::SyncRequest { start, end })
+            .await
+            .map_err(|_| self.take_writer_error())
+    }
+
+    async fn send_handshake(&mut self, head: ReplayHeadState) -> std::result::Result<(), P2pError> {
+        self.head_tx.send_replace(head);
+        self.ctrl_tx
+            .send(ReplayOutbound::SendHandshake(head))
+            .await
+            .map_err(|_| self.take_writer_error())
+    }
+
+    async fn recv_event(&mut self) -> ReplayInbound {
+        // Drain already-decoded frames first so trailing blocks delivered right before a peer
+        // disconnects are still consumed cleanly.
+        if let Ok(evt) = self.inbound_rx.try_recv() {
+            return evt;
+        }
+        if let Some(writer_dead_rx) = self.writer_dead_rx.as_mut() {
+            tokio::select! {
+                biased;
+                writer_err = writer_dead_rx => {
+                    self.writer_dead_rx = None;
+                    ReplayInbound::Transient(writer_err.unwrap_or(P2pError::Closed))
+                }
+                maybe_evt = self.inbound_rx.recv() => match maybe_evt {
+                    Some(evt) => evt,
+                    None => ReplayInbound::Transient(self.take_writer_error()),
+                },
+            }
+        } else {
+            self.inbound_rx
+                .recv()
+                .await
+                .unwrap_or(ReplayInbound::Transient(P2pError::Closed))
+        }
+    }
+
+    fn take_writer_error(&mut self) -> P2pError {
+        self.writer_dead_rx
+            .take()
+            .and_then(|mut rx| rx.try_recv().ok())
+            .unwrap_or(P2pError::Closed)
+    }
+
+    fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = &self.reader_task {
+            handle.abort();
+        }
+        if let Some(handle) = &self.writer_task {
+            handle.abort();
+        }
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let graceful = Duration::from_millis(50);
+        if let Some(mut handle) = self.reader_task.take()
+            && tokio::time::timeout(graceful, &mut handle).await.is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(mut handle) = self.writer_task.take()
+            && tokio::time::timeout(graceful, &mut handle).await.is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn tasks_finished(&self) -> bool {
+        self.reader_task
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+            && self
+                .writer_task
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
+    }
+}
+
+impl Drop for ReplayP2pTransport {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 async fn replay_from_p2p<B: FinalizedBackend + Send, F>(
     peer_addr: &str,
     ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
     disk_guard: &PeriodicDiskGuard,
+    after_block: F,
+) -> Result<()>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
+    replay_from_p2p_with_keepalive(
+        peer_addr,
+        ctrl,
+        metrics,
+        disk_guard,
+        P2P_KEEPALIVE_INTERVAL,
+        after_block,
+    )
+    .await
+}
+
+async fn replay_from_p2p_with_keepalive<B: FinalizedBackend + Send, F>(
+    peer_addr: &str,
+    ctrl: &mut ReplayController<'_, B>,
+    metrics: &mut ReplayMetrics,
+    disk_guard: &PeriodicDiskGuard,
+    keepalive_interval: Duration,
     mut after_block: F,
 ) -> Result<()>
 where
@@ -1733,7 +2198,15 @@ where
     while !should_stop(cfg, ctrl.head()?.block_num, metrics.blocks_replayed) {
         disk_guard.check()?;
         let blocks_before_session = metrics.blocks_replayed;
-        match replay_from_p2p_session(peer_addr, ctrl, metrics, disk_guard, &mut after_block).await
+        match replay_from_p2p_session(
+            peer_addr,
+            ctrl,
+            metrics,
+            disk_guard,
+            keepalive_interval,
+            &mut after_block,
+        )
+        .await
         {
             Ok(()) => return Ok(()),
             Err(P2pSessionErr::Transient(err)) => {
@@ -1774,34 +2247,41 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send, F>(
     ctrl: &mut ReplayController<'_, B>,
     metrics: &mut ReplayMetrics,
     disk_guard: &PeriodicDiskGuard,
+    keepalive_interval: Duration,
     after_block: &mut F,
 ) -> std::result::Result<(), P2pSessionErr>
 where
     F: FnMut(&PeriodicDiskGuard),
 {
     let cfg = ctrl.cfg;
+    let is_reconnect = metrics.blocks_replayed > 0;
+    let map_connect_err = |e: P2pError, ctx: String| match e {
+        e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_)) if is_reconnect => {
+            P2pSessionErr::Transient(e)
+        }
+        other => P2pSessionErr::Fatal(anyhow::Error::from(other).context(ctx)),
+    };
+
     let mut client = P2pClient::connect(peer_addr, cfg.chain_id, cfg.timeout, cfg.max_frame_bytes)
         .await
-        .with_context(|| format!("failed to connect P2P peer {peer_addr}"))
-        .map_err(P2pSessionErr::Fatal)?;
+        .map_err(|e| map_connect_err(e, format!("failed to connect P2P peer {peer_addr}")))?;
 
-    let mut head = ctrl.head().map_err(P2pSessionErr::Fatal)?;
-    let (lib_num, lib_id) = ctrl.handshake_lib().map_err(P2pSessionErr::Fatal)?;
+    let initial_head = current_replay_head_state(ctrl).map_err(P2pSessionErr::Fatal)?;
+    let head = ctrl.head().map_err(P2pSessionErr::Fatal)?;
 
     let peer_hs = client
         .handshake(
             cfg.chain_id,
-            lib_num,
-            lib_id,
-            head.block_num,
-            head.block_id,
+            initial_head.lib_num,
+            initial_head.lib_id,
+            initial_head.head_num,
+            initial_head.head_id,
             cfg.timeout,
         )
         .await
-        .with_context(|| format!("P2P handshake failed with {peer_addr}"))
-        .map_err(P2pSessionErr::Fatal)?;
+        .map_err(|e| map_connect_err(e, format!("P2P handshake failed with {peer_addr}")))?;
 
-    let mut peer_head = peer_hs.fork_db_head_num;
+    let peer_head = peer_hs.fork_db_head_num;
     println!(
         "antelope-node replay: P2P handshake OK peer={} agent='{}' proto_v={} peer_head={} peer_lib={}",
         peer_addr,
@@ -1811,6 +2291,47 @@ where
         peer_hs.fork_db_root_num,
     );
 
+    let effective_keepalive =
+        keepalive_interval.min((cfg.timeout / 2).max(Duration::from_millis(50)));
+    let mut transport = ReplayP2pTransport::spawn(
+        client,
+        cfg.chain_id,
+        peer_addr.to_owned(),
+        initial_head,
+        cfg.timeout,
+        effective_keepalive,
+    );
+
+    let res = run_replay_p2p_session_loop(
+        peer_addr,
+        ctrl,
+        metrics,
+        disk_guard,
+        after_block,
+        &mut transport,
+        head,
+        peer_head,
+    )
+    .await;
+    transport.shutdown().await;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_replay_p2p_session_loop<B: FinalizedBackend + Send, F>(
+    peer_addr: &str,
+    ctrl: &mut ReplayController<'_, B>,
+    metrics: &mut ReplayMetrics,
+    disk_guard: &PeriodicDiskGuard,
+    after_block: &mut F,
+    transport: &mut ReplayP2pTransport,
+    mut head: antelope_chain::HeadState,
+    mut peer_head: u32,
+) -> std::result::Result<(), P2pSessionErr>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
+    let cfg = ctrl.cfg;
     let batch_size = cfg.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
     let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut inflight_end: u32 = 0;
@@ -1841,8 +2362,8 @@ where
         };
 
     if let Some((start, end)) = compute_batch(head.block_num, peer_head, metrics.blocks_replayed) {
-        client
-            .request_sync_blocks(start, end, cfg.timeout)
+        transport
+            .request_sync_blocks(start, end)
             .await
             .map_err(P2pSessionErr::Transient)?;
         inflight_end = end;
@@ -1852,28 +2373,9 @@ where
         disk_guard
             .check()
             .map_err(|t| P2pSessionErr::Fatal(t.into()))?;
-        let msg = match client.recv_message(cfg.timeout).await {
-            Ok(m) => m,
-            Err(P2pError::GoAway { reason, detail }) => {
-                return Err(P2pSessionErr::Fatal(anyhow!(
-                    "peer {peer_addr} sent go_away: {reason:?} ({detail})"
-                )));
-            }
-            Err(e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_))) => {
-                return Err(P2pSessionErr::Transient(e));
-            }
-            Err(e) => {
-                return Err(P2pSessionErr::Fatal(anyhow::Error::from(e).context(
-                    format!(
-                        "P2P recv error from {peer_addr} after {} replayed blocks (head={})",
-                        metrics.blocks_replayed, head.block_num
-                    ),
-                )));
-            }
-        };
 
-        match msg {
-            NetMessage::SignedBlock(sb) => {
+        match transport.recv_event().await {
+            ReplayInbound::SignedBlock(sb) => {
                 let bnum = sb.block_num();
                 if bnum > peer_head {
                     peer_head = bnum;
@@ -1894,6 +2396,10 @@ where
                         .map_err(|t| P2pSessionErr::Fatal(t.into()))?;
                     head = ctrl.apply(&raw, metrics).map_err(P2pSessionErr::Fatal)?;
                     after_block(disk_guard);
+                    transport.update_head(
+                        current_replay_head_state(ctrl).map_err(P2pSessionErr::Fatal)?,
+                    );
+                    tokio::task::yield_now().await;
                     // Drain any contiguous buffered blocks.
                     while !should_stop(cfg, head.block_num, metrics.blocks_replayed) {
                         let next = head.block_num.saturating_add(1);
@@ -1907,6 +2413,10 @@ where
                             .apply(&buffered, metrics)
                             .map_err(P2pSessionErr::Fatal)?;
                         after_block(disk_guard);
+                        transport.update_head(
+                            current_replay_head_state(ctrl).map_err(P2pSessionErr::Fatal)?,
+                        );
+                        tokio::task::yield_now().await;
                     }
                     if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
                         println!(
@@ -1930,66 +2440,52 @@ where
                     if let Some((start, end)) =
                         compute_batch(head.block_num, peer_head, metrics.blocks_replayed)
                     {
-                        client
-                            .request_sync_blocks(start, end, cfg.timeout)
+                        transport
+                            .request_sync_blocks(start, end)
                             .await
                             .map_err(P2pSessionErr::Transient)?;
                         inflight_end = end;
                     } else if inflight_end > 0 {
-                        let (lib_num, lib_id) =
-                            ctrl.handshake_lib().map_err(P2pSessionErr::Fatal)?;
-                        client
-                            .send_handshake(
-                                cfg.chain_id,
-                                lib_num,
-                                lib_id,
-                                head.block_num,
-                                head.block_id,
-                                cfg.timeout,
-                            )
+                        let head_state =
+                            current_replay_head_state(ctrl).map_err(P2pSessionErr::Fatal)?;
+                        transport
+                            .send_handshake(head_state)
                             .await
                             .map_err(P2pSessionErr::Transient)?;
                         inflight_end = 0;
                     }
                 }
             }
-            NetMessage::Handshake(hs) => {
-                if hs.chain_id != cfg.chain_id {
-                    return Err(P2pSessionErr::Fatal(anyhow!(
-                        "peer {peer_addr} re-handshake chain_id mismatch: expected {}, got {}",
-                        cfg.chain_id,
-                        hs.chain_id
-                    )));
-                }
-                if hs.fork_db_head_num > peer_head {
-                    peer_head = hs.fork_db_head_num;
+            ReplayInbound::Handshake { peer_head: hs_head } => {
+                if hs_head > peer_head {
+                    peer_head = hs_head;
                 }
                 if !should_stop(cfg, head.block_num, metrics.blocks_replayed)
                     && head.block_num >= inflight_end
                     && let Some((start, end)) =
                         compute_batch(head.block_num, peer_head, metrics.blocks_replayed)
                 {
-                    client
-                        .request_sync_blocks(start, end, cfg.timeout)
+                    transport
+                        .request_sync_blocks(start, end)
                         .await
                         .map_err(P2pSessionErr::Transient)?;
                     inflight_end = end;
                 }
             }
-            NetMessage::Time(tm) => {
-                let _ = client.send_time_reply(&tm, cfg.timeout).await;
+            ReplayInbound::ChainSize { lib_num } => {
+                if lib_num > peer_head {
+                    peer_head = lib_num;
+                }
             }
-            NetMessage::GoAway(ga) => {
+            ReplayInbound::GoAway(ga) => {
                 return Err(P2pSessionErr::Fatal(anyhow!(
                     "peer {peer_addr} sent go_away: {:?} ({})",
                     ga.reason,
                     ga.reason.as_str()
                 )));
             }
-            NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {
-                peer_head = cs.last_irreversible_block_num;
-            }
-            _ => {}
+            ReplayInbound::Transient(e) => return Err(P2pSessionErr::Transient(e)),
+            ReplayInbound::Fatal(e) => return Err(P2pSessionErr::Fatal(e)),
         }
     }
 
@@ -2703,5 +3199,691 @@ mod tests {
         );
         assert!(!post_deltas.exists());
         assert!(!post_export.exists());
+    }
+
+    async fn read_mock_p2p_frame<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
+        timeout: Duration,
+    ) -> NetMessage {
+        use tokio::io::AsyncReadExt;
+
+        let mut hdr = [0u8; 4];
+        tokio::time::timeout(timeout, stream.read_exact(&mut hdr))
+            .await
+            .expect("read frame header timeout")
+            .expect("read frame header");
+        let len = u32::from_le_bytes(hdr) as usize;
+        let mut payload = vec![0u8; len];
+        tokio::time::timeout(timeout, stream.read_exact(&mut payload))
+            .await
+            .expect("read frame payload timeout")
+            .expect("read frame payload");
+        NetMessage::decode_payload(&payload).expect("decode NetMessage")
+    }
+
+    async fn write_mock_p2p_frame<W: tokio::io::AsyncWrite + Unpin>(
+        stream: &mut W,
+        msg: &NetMessage,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = msg.encode_payload().expect("encode NetMessage");
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn write_mock_p2p_block<W: tokio::io::AsyncWrite + Unpin>(
+        stream: &mut W,
+        block: &SignedBlock,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let raw = block.to_fc_bytes().expect("encode SignedBlock");
+        let mut payload = Vec::with_capacity(1 + raw.len());
+        payload.push(7u8); // Spring net_message variant 7 = signed_block
+        payload.extend_from_slice(&raw);
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    fn synthetic_p2p_block(block_num: u32) -> SignedBlock {
+        use antelope_primitives::{BlockHeader, BlockSlot, Name, SignedBlockHeader, WireSignature};
+
+        assert!(block_num >= 1);
+        let mut prev = [0u8; 32];
+        prev[..4].copy_from_slice(&(block_num - 1).to_be_bytes());
+        let block = SignedBlock {
+            header: SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(block_num),
+                    producer: Name::from_str("eosio").unwrap(),
+                    confirmed: 0,
+                    previous: Checksum256::from_bytes(prev),
+                    transaction_mroot: Checksum256::ZERO,
+                    action_mroot: Checksum256::ZERO,
+                    schedule_version: 1,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: WireSignature::K1([0x1F; 65]),
+            },
+            transaction_count: 0,
+            transactions: Some(Vec::new()),
+            block_extensions: Vec::new(),
+        };
+        assert_eq!(block.block_num(), block_num);
+        block
+    }
+
+    async fn connect_mock_replay_transport(
+        chain_id: Checksum256,
+        peer_node_id: Checksum256,
+        initial_head: ReplayHeadState,
+        peer_head: u32,
+        keepalive_interval: Duration,
+        inbound_capacity: usize,
+    ) -> (ReplayP2pTransport, tokio::net::TcpStream) {
+        use crate::p2p::HandshakeMessage;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_fut = async move {
+            let mut client = P2pClient::connect(
+                &addr.to_string(),
+                chain_id,
+                Duration::from_secs(2),
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let _peer_hs = client
+                .handshake(
+                    chain_id,
+                    initial_head.lib_num,
+                    initial_head.lib_id,
+                    initial_head.head_num,
+                    initial_head.head_id,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            ReplayP2pTransport::spawn_with_capacity(
+                client,
+                chain_id,
+                addr.to_string(),
+                initial_head,
+                Duration::from_secs(2),
+                keepalive_interval,
+                inbound_capacity,
+            )
+        };
+
+        let server_fut = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let first = read_mock_p2p_frame(&mut sock, Duration::from_secs(2)).await;
+            assert!(matches!(first, NetMessage::Handshake(_)));
+            let peer_hs = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                initial_head.lib_num,
+                initial_head.lib_id,
+                peer_head,
+                initial_head.head_id,
+                1,
+            );
+            write_mock_p2p_frame(&mut sock, &NetMessage::Handshake(Box::new(peer_hs))).await;
+            sock
+        };
+
+        tokio::join!(client_fut, server_fut)
+    }
+
+    #[tokio::test]
+    async fn replay_p2p_transport_keepalive_pings_and_probe_replies_during_slow_consumption() {
+        use crate::p2p::HandshakeMessage;
+
+        let chain_id = Checksum256::from_bytes([0x42; 32]);
+        let peer_node_id = Checksum256::from_bytes([0x77; 32]);
+        let initial_head = ReplayHeadState {
+            lib_num: 100,
+            lib_id: Checksum256::from_bytes([0x10; 32]),
+            head_num: 105,
+            head_id: Checksum256::from_bytes([0x15; 32]),
+        };
+
+        let (mut transport, mut server_sock) = connect_mock_replay_transport(
+            chain_id,
+            peer_node_id,
+            initial_head,
+            200,
+            Duration::from_millis(35),
+            MAX_P2P_PENDING_BLOCKS,
+        )
+        .await;
+
+        // Advance local head while consumer intentionally holds off reading `inbound_rx`
+        // (simulating slow synchronous `ctrl.apply()` on a heavy PQ block).
+        let updated_head = ReplayHeadState {
+            lib_num: 108,
+            lib_id: Checksum256::from_bytes([0x28; 32]),
+            head_num: 112,
+            head_id: Checksum256::from_bytes([0x32; 32]),
+        };
+        transport.update_head(updated_head);
+
+        // Push a batch of 12 blocks followed immediately by a peer `Time` ping, a `Time` pong
+        // (must NOT be bounced), and a Spring-style heartbeat `Handshake` probe.
+        for height in 106..=117 {
+            write_mock_p2p_block(&mut server_sock, &synthetic_p2p_block(height)).await;
+        }
+        let peer_ping_xmt = 1_700_000_000_000_123_456_i64;
+        write_mock_p2p_frame(
+            &mut server_sock,
+            &NetMessage::Time(TimeMessage {
+                org: 0,
+                rec: 0,
+                xmt: peer_ping_xmt,
+                dst: 0,
+            }),
+        )
+        .await;
+        // Peer pong (`org != 0`): must be silently ignored, never echoed back.
+        let synthetic_pong_org = 1_700_000_000_000_777_777_i64;
+        write_mock_p2p_frame(
+            &mut server_sock,
+            &NetMessage::Time(TimeMessage {
+                org: synthetic_pong_org,
+                rec: synthetic_pong_org + 50,
+                xmt: synthetic_pong_org + 100,
+                dst: 0,
+            }),
+        )
+        .await;
+        let probe_hs = HandshakeMessage::new_full_node(
+            chain_id,
+            peer_node_id,
+            110,
+            Checksum256::from_bytes([0x2A; 32]),
+            500,
+            Checksum256::from_bytes([0x3A; 32]),
+            2,
+        );
+        write_mock_p2p_frame(&mut server_sock, &NetMessage::Handshake(Box::new(probe_hs))).await;
+
+        // While the consumer still hasn't touched `inbound_rx`, observe:
+        // - >= 2 periodic keepalive pings (`org == 0, xmt > 0`)
+        // - exact Time reply (`org == peer_ping_xmt`)
+        // - exact Handshake reply carrying `updated_head`
+        // - ZERO bounced pongs (`org != 0 && org != peer_ping_xmt`)
+        let mut keepalive_pings = 0usize;
+        let mut got_time_reply = false;
+        let mut got_handshake_reply: Option<HandshakeMessage> = None;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(keepalive_pings >= 2 && got_time_reply && got_handshake_reply.is_some()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for keepalive/probe frames (pings={keepalive_pings}, time_reply={got_time_reply}, hs={})",
+                got_handshake_reply.is_some()
+            );
+            match read_mock_p2p_frame(&mut server_sock, Duration::from_secs(1)).await {
+                NetMessage::Time(tm) if tm.org == 0 => {
+                    assert!(tm.xmt > 0, "keepalive ping must carry positive xmt");
+                    keepalive_pings += 1;
+                    // Answer our transport's ping with a pong and confirm it is not bounced.
+                    write_mock_p2p_frame(
+                        &mut server_sock,
+                        &NetMessage::Time(TimeMessage {
+                            org: tm.xmt,
+                            rec: tm.xmt + 10,
+                            xmt: tm.xmt + 20,
+                            dst: 0,
+                        }),
+                    )
+                    .await;
+                }
+                NetMessage::Time(tm) if tm.org == peer_ping_xmt => {
+                    assert!(tm.rec > 0 && tm.xmt > 0);
+                    got_time_reply = true;
+                }
+                NetMessage::Time(tm) => {
+                    panic!(
+                        "transport bounced a Time pong or sent unexpected org={}: {tm:?}",
+                        tm.org
+                    );
+                }
+                NetMessage::Handshake(reply) => {
+                    got_handshake_reply = Some(*reply);
+                }
+                other => panic!("unexpected frame from replay transport: {other:?}"),
+            }
+        }
+
+        let hs_reply = got_handshake_reply.expect("handshake probe reply");
+        assert_eq!(hs_reply.chain_id, chain_id);
+        assert!(
+            hs_reply.generation >= 2,
+            "re-handshake must bump generation"
+        );
+        assert_eq!(hs_reply.fork_db_root_num, updated_head.lib_num);
+        assert_eq!(hs_reply.fork_db_root_id, updated_head.lib_id);
+        assert_eq!(hs_reply.fork_db_head_num, updated_head.head_num);
+        assert_eq!(hs_reply.fork_db_head_id, updated_head.head_id);
+        assert!(hs_reply.time > 0);
+
+        // Consumer now drains all 12 blocks + Handshake event in exact order.
+        for expected in 106..=117 {
+            match tokio::time::timeout(Duration::from_secs(1), transport.recv_event())
+                .await
+                .expect("block recv timeout")
+            {
+                ReplayInbound::SignedBlock(sb) => assert_eq!(sb.block_num(), expected),
+                other => panic!("expected SignedBlock #{expected}, got {other:?}"),
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(1), transport.recv_event())
+            .await
+            .expect("handshake evt timeout")
+        {
+            ReplayInbound::Handshake { peer_head } => assert_eq!(peer_head, 500),
+            other => panic!("expected Handshake event, got {other:?}"),
+        }
+
+        // Re-handshake with mismatched chain_id must surface Fatal.
+        let bad_chain = Checksum256::from_bytes([0xEE; 32]);
+        let bad_hs = HandshakeMessage::new_full_node(
+            bad_chain,
+            peer_node_id,
+            110,
+            Checksum256::from_bytes([0x2A; 32]),
+            501,
+            Checksum256::from_bytes([0x3B; 32]),
+            3,
+        );
+        write_mock_p2p_frame(&mut server_sock, &NetMessage::Handshake(Box::new(bad_hs))).await;
+        match tokio::time::timeout(Duration::from_secs(1), transport.recv_event())
+            .await
+            .expect("fatal handshake evt timeout")
+        {
+            ReplayInbound::Fatal(err) => {
+                assert!(
+                    err.to_string().contains("chain_id mismatch"),
+                    "unexpected fatal error: {err:#}"
+                );
+            }
+            other => panic!("expected Fatal on chain_id mismatch, got {other:?}"),
+        }
+
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_p2p_transport_backpressure_never_drops_blocks_while_keepalive_ticks() {
+        let chain_id = Checksum256::from_bytes([0x51; 32]);
+        let peer_node_id = Checksum256::from_bytes([0x52; 32]);
+        let initial_head = ReplayHeadState {
+            lib_num: 200,
+            lib_id: Checksum256::from_bytes([0x01; 32]),
+            head_num: 200,
+            head_id: Checksum256::from_bytes([0x02; 32]),
+        };
+
+        // Tiny inbound channel capacity (4) forces backpressure well before 24 blocks finish.
+        let (mut transport, server_sock) = connect_mock_replay_transport(
+            chain_id,
+            peer_node_id,
+            initial_head,
+            224,
+            Duration::from_millis(25),
+            4,
+        )
+        .await;
+
+        let (mut server_rx, mut server_tx) = server_sock.into_split();
+        let producer = tokio::spawn(async move {
+            for height in 201..=224 {
+                write_mock_p2p_block(&mut server_tx, &synthetic_p2p_block(height)).await;
+            }
+            server_tx
+        });
+
+        // Hold off reading `inbound_rx` while `reader_task` hits backpressure on the 4-slot
+        // channel, and assert `writer_task` keeps emitting periodic keepalive pings uninterrupted.
+        let mut pings = 0usize;
+        while pings < 3 {
+            match read_mock_p2p_frame(&mut server_rx, Duration::from_secs(1)).await {
+                NetMessage::Time(tm) => {
+                    assert_eq!(tm.org, 0);
+                    assert!(tm.xmt > 0);
+                    pings += 1;
+                }
+                other => {
+                    panic!("expected periodic keepalive ping under backpressure, got {other:?}")
+                }
+            }
+        }
+
+        // Now drain every single block and assert ZERO drops and exact ordering.
+        for expected in 201..=224 {
+            match tokio::time::timeout(Duration::from_secs(2), transport.recv_event())
+                .await
+                .expect("block recv timeout under backpressure drain")
+            {
+                ReplayInbound::SignedBlock(sb) => assert_eq!(sb.block_num(), expected),
+                other => panic!("expected SignedBlock #{expected}, got {other:?}"),
+            }
+        }
+
+        let _server_tx = producer.await.unwrap();
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_p2p_transport_clean_shutdown_and_writer_error_propagation() {
+        use tokio::io::AsyncReadExt;
+
+        let chain_id = Checksum256::from_bytes([0x61; 32]);
+        let peer_node_id = Checksum256::from_bytes([0x62; 32]);
+        let initial_head = ReplayHeadState {
+            lib_num: 10,
+            lib_id: Checksum256::from_bytes([0x11; 32]),
+            head_num: 10,
+            head_id: Checksum256::from_bytes([0x12; 32]),
+        };
+
+        // 1. Clean `shutdown().await` stops both tasks and closes the TCP socket immediately.
+        let (transport, mut server_sock) = connect_mock_replay_transport(
+            chain_id,
+            peer_node_id,
+            initial_head,
+            20,
+            Duration::from_millis(25),
+            8,
+        )
+        .await;
+        // Confirm keepalive is live before shutting down.
+        let first_ping = read_mock_p2p_frame(&mut server_sock, Duration::from_secs(1)).await;
+        assert!(matches!(first_ping, NetMessage::Time(tm) if tm.org == 0 && tm.xmt > 0));
+
+        transport.shutdown().await;
+
+        // Peer must observe clean EOF (at most draining any in-flight frame written before stop).
+        let eof_deadline = Instant::now() + Duration::from_secs(1);
+        let mut buf = [0u8; 256];
+        loop {
+            assert!(
+                Instant::now() < eof_deadline,
+                "peer did not observe EOF after transport shutdown"
+            );
+            match tokio::time::timeout(Duration::from_millis(200), server_sock.read(&mut buf)).await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) => break,
+                Err(_) => panic!("timed out waiting for peer EOF after transport shutdown"),
+            }
+        }
+
+        // 2. Writer error while `reader_task` is paused on full `inbound_tx` backpressure:
+        //    both tasks must exit cleanly via `shutdown_tx`, and `recv_event()` must surface
+        //    all already-buffered blocks followed by `Transient`.
+        let (mut transport2, mut server_sock2) = connect_mock_replay_transport(
+            chain_id,
+            peer_node_id,
+            initial_head,
+            20,
+            Duration::from_millis(25),
+            2,
+        )
+        .await;
+        for height in 11..=13 {
+            write_mock_p2p_block(&mut server_sock2, &synthetic_p2p_block(height)).await;
+        }
+        // Drop the peer socket while `inbound_tx` (cap 2) holds blocks #11..=#12 and
+        // `reader_task` is blocked trying to send block #13.
+        drop(server_sock2);
+
+        let finish_deadline = Instant::now() + Duration::from_secs(2);
+        while !transport2.tasks_finished() {
+            assert!(
+                Instant::now() < finish_deadline,
+                "writer error must wake backpressured reader and terminate both tasks cleanly"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        for expected in 11..=12 {
+            match tokio::time::timeout(Duration::from_secs(1), transport2.recv_event())
+                .await
+                .expect("buffered block timeout")
+            {
+                ReplayInbound::SignedBlock(sb) => assert_eq!(sb.block_num(), expected),
+                other => panic!("expected buffered SignedBlock #{expected}, got {other:?}"),
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(1), transport2.recv_event())
+            .await
+            .expect("transient error timeout")
+        {
+            ReplayInbound::Transient(_) => {}
+            other => panic!("expected Transient after writer/peer disconnect, got {other:?}"),
+        }
+        transport2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_from_p2p_reconnects_after_disconnect_and_answers_probes() {
+        use antelope_chain::{exec::LegacyBlockExecutor, legacy_dpos::LegacyReplayState};
+        use antelope_primitives::{FcDecode, FcReader, SignedBlock as PrimSignedBlock};
+        use antelope_state::ReversibleLimits;
+        use antelope_wasm_frontend::WasmConfig;
+        use tokio::net::TcpListener;
+
+        use crate::genesis::{
+            ALCOR_TESTNET_LEGACY_GENESIS_JSON, resolve_legacy_spring_genesis,
+            seed_legacy_genesis_chain_state,
+        };
+        use crate::p2p::{HandshakeMessage, SyncRequestMessage};
+
+        // Build real Alcor snapshot at #15 + real blocks #16..=#20.
+        let root = tempfile::tempdir().unwrap();
+        let spec = ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml"))
+            .expect("load alcor spec");
+        let chain_id = spec.network.chain_id;
+        let genesis =
+            resolve_legacy_spring_genesis(ALCOR_TESTNET_LEGACY_GENESIS_JSON, &spec, None).unwrap();
+        let mut source = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut source, &spec, &genesis).unwrap();
+        let mut leg = LegacyReplayState::from_genesis(
+            spec.clone(),
+            genesis.header.timestamp,
+            genesis.spring_genesis.initial_key,
+        )
+        .unwrap();
+        let mut exec =
+            LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)
+                .unwrap();
+        let mut reader = FcReader::new(include_bytes!(
+            "../../../core/antelope-chain/tests/fixtures/alcor_legacy_blocks_1_to_33.fc"
+        ));
+        let mut blocks = Vec::new();
+        while reader.remaining() != 0 {
+            blocks.push(PrimSignedBlock::fc_decode(&mut reader).unwrap());
+        }
+        for block in &blocks[1..=15] {
+            leg = leg.apply_block(&mut source, &mut exec, block).unwrap();
+        }
+        source.commit_irreversible_with_sync(15, true).unwrap();
+        source.pop_reversible_block().unwrap();
+        let snap_path = root.path().join("alcor-15.bin");
+        source
+            .export_to_v8_snapshot_writer(&mut File::create(&snap_path).unwrap())
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let p2p_blocks: Vec<SignedBlock> = blocks[15..20]
+            .iter()
+            .cloned()
+            .map(SignedBlock::from_primitives)
+            .collect();
+        let expected_head_id = blocks[19].block_id().unwrap();
+        let block_15_id = blocks[14].block_id().unwrap();
+        let block_20_id = expected_head_id;
+
+        let peer_task = tokio::spawn(async move {
+            let peer_node_id = Checksum256::from_bytes([0x99; 32]);
+
+            // Session 1: serve #16..=#17 (out-of-order to exercise buffered-drain loop),
+            // send Time + Handshake heartbeat probes, verify fresh head=#17 reply, then drop.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = s1.set_nodelay(true);
+            let NetMessage::Handshake(hs1) =
+                read_mock_p2p_frame(&mut s1, Duration::from_secs(2)).await
+            else {
+                panic!("expected initial handshake on session 1");
+            };
+            assert_eq!(hs1.fork_db_head_num, 15);
+            let peer_hs1 = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                15,
+                block_15_id,
+                20,
+                block_20_id,
+                1,
+            );
+            write_mock_p2p_frame(&mut s1, &NetMessage::Handshake(Box::new(peer_hs1))).await;
+
+            assert_eq!(
+                read_mock_p2p_frame(&mut s1, Duration::from_secs(2)).await,
+                NetMessage::SyncRequest(SyncRequestMessage {
+                    start_block: 16,
+                    end_block: 17,
+                })
+            );
+            // Send #17 before #16 so `pending` drain loop runs.
+            write_mock_p2p_block(&mut s1, &p2p_blocks[1]).await;
+            write_mock_p2p_block(&mut s1, &p2p_blocks[0]).await;
+
+            // Wait for SyncRequest(18..=19), which proves #16 and #17 are applied and head=#17
+            // has been published to the transport watch channel.
+            assert_eq!(
+                read_mock_p2p_frame(&mut s1, Duration::from_secs(2)).await,
+                NetMessage::SyncRequest(SyncRequestMessage {
+                    start_block: 18,
+                    end_block: 19,
+                })
+            );
+
+            // Probe both Time ping and Handshake heartbeat on session 1 before dropping it.
+            let ping_xmt = 1_700_000_123_456_789_000_i64;
+            write_mock_p2p_frame(
+                &mut s1,
+                &NetMessage::Time(TimeMessage {
+                    org: 0,
+                    rec: 0,
+                    xmt: ping_xmt,
+                    dst: 0,
+                }),
+            )
+            .await;
+            let rehs = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                15,
+                block_15_id,
+                20,
+                block_20_id,
+                2,
+            );
+            write_mock_p2p_frame(&mut s1, &NetMessage::Handshake(Box::new(rehs))).await;
+
+            let mut saw_time = false;
+            let mut saw_hs = false;
+            while !(saw_time && saw_hs) {
+                match read_mock_p2p_frame(&mut s1, Duration::from_secs(2)).await {
+                    NetMessage::Time(tm) if tm.org == ping_xmt => saw_time = true,
+                    NetMessage::Time(tm) if tm.org == 0 => {}
+                    NetMessage::Handshake(reply) => {
+                        assert_eq!(
+                            reply.fork_db_head_num, 17,
+                            "re-handshake reply must carry updated head #17"
+                        );
+                        saw_hs = true;
+                    }
+                    other => panic!("unexpected frame on session 1 probe: {other:?}"),
+                }
+            }
+            // Abruptly disconnect to force reconnect.
+            drop(s1);
+
+            // Session 2: accept reconnect, verify head=#17, and serve remaining blocks #18..=#20.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.set_nodelay(true);
+            let NetMessage::Handshake(hs2) =
+                read_mock_p2p_frame(&mut s2, Duration::from_secs(2)).await
+            else {
+                panic!("expected reconnect handshake on session 2");
+            };
+            assert_eq!(hs2.fork_db_head_num, 17);
+            let peer_hs2 = HandshakeMessage::new_full_node(
+                chain_id,
+                peer_node_id,
+                15,
+                block_15_id,
+                20,
+                block_20_id,
+                1,
+            );
+            write_mock_p2p_frame(&mut s2, &NetMessage::Handshake(Box::new(peer_hs2))).await;
+
+            assert_eq!(
+                read_mock_p2p_frame(&mut s2, Duration::from_secs(2)).await,
+                NetMessage::SyncRequest(SyncRequestMessage {
+                    start_block: 18,
+                    end_block: 19,
+                })
+            );
+            write_mock_p2p_block(&mut s2, &p2p_blocks[2]).await;
+            write_mock_p2p_block(&mut s2, &p2p_blocks[3]).await;
+
+            assert_eq!(
+                read_mock_p2p_frame(&mut s2, Duration::from_secs(2)).await,
+                NetMessage::SyncRequest(SyncRequestMessage {
+                    start_block: 20,
+                    end_block: 20,
+                })
+            );
+            write_mock_p2p_block(&mut s2, &p2p_blocks[4]).await;
+        });
+
+        let mut cfg = minimal_replay_cfg(snap_path.display().to_string());
+        cfg.chain_id = chain_id;
+        cfg.spec = spec;
+        cfg.backend = ReplayBackendKind::Mem;
+        cfg.temp_dir = Some(root.path().join("scratch"));
+        cfg.source = Some(ReplaySource::P2pPeer(peer_addr.to_string()));
+        cfg.max_blocks = None;
+        cfg.end_block = Some(20);
+        cfg.sync_batch_size = 2;
+        cfg.timeout = Duration::from_secs(5);
+
+        let report = tokio::time::timeout(Duration::from_secs(10), run_replay(cfg))
+            .await
+            .expect("P2P replay with reconnect timed out")
+            .expect("P2P replay with reconnect must succeed");
+        peer_task.await.unwrap();
+
+        assert_eq!(report.blocks_replayed, 5);
+        assert_eq!(report.head_block_num, 20);
+        assert_eq!(report.head_block_id, expected_head_id.to_string());
     }
 }
