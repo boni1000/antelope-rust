@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Bound, Deref, DerefMut};
 use std::path::Path;
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{
+    Checksum256, PROFILE_INTERFACE_VERSION, PersistedIdentity, SPRING_MODULE_NAME,
+    SPRING_MODULE_VERSION, SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION,
+};
 use hyperion_snapshot::types::{
     AccountMetadataRow, AccountRamCorrectionRow, AccountRow, BlockStateDataV8, BlockSummaryRow,
     CodeRow, DynamicGlobalPropertyRow, GeneratedTransactionRow, GlobalPropertyRow,
@@ -501,6 +504,34 @@ impl ChainState<MemBackend> {
     }
 }
 
+/// Outcome of a read-only persisted-identity check via
+/// [`ChainState::check_identity_without_stamping`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityCheckOutcome {
+    /// Database already carried a valid persisted identity matching `expected`.
+    Matched,
+    /// Database was unstamped and completely empty (no finalized, reversible, or live-overlay rows,
+    /// and no non-empty reserved Wire slots 34/35); eligible to stamp on a writable open.
+    UnstampedEmpty,
+    /// Database was an unstamped pre-Step-3 Spring (`beta.2`) database with matching
+    /// `GlobalPropertyRow.chain_id` and absent/empty reserved Wire slots 34/35; eligible to migrate
+    /// on a writable open.
+    UnstampedSpringMigratable,
+}
+
+/// Outcome of [`ChainState::verify_or_stamp_identity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityVerificationOutcome {
+    /// Database already carried a valid persisted identity matching `expected`.
+    Matched,
+    /// Database was empty; durably stamped `expected` for the first time.
+    StampedNew,
+    /// Database was an unstamped pre-Step-3 Spring (`beta.2`) database whose
+    /// `GlobalPropertyRow.chain_id` matched `expected.chain_id` and whose reserved Wire slots
+    /// 34/35 were absent or empty; durably stamped `expected` once.
+    MigratedUnstampedSpring,
+}
+
 impl ChainState<RedbBackend> {
     /// Opens or creates a persistent `redb 5.0`-backed [`ChainState`] at `db_path`.
     pub fn open_redb(
@@ -520,6 +551,27 @@ impl ChainState<RedbBackend> {
         limits: ReversibleLimits,
     ) -> Result<Self, StateError> {
         let backend = RedbBackend::open_or_create_with_cache(db_path, cache_bytes, durability)?;
+        Ok(Self::with_backend(backend, limits))
+    }
+
+    /// Opens an existing `redb 5.0`-backed [`ChainState`] strictly read-only without creating files
+    /// or writing identity stamps.
+    pub fn open_redb_read_only(
+        db_path: impl AsRef<Path>,
+        limits: ReversibleLimits,
+    ) -> Result<Self, StateError> {
+        let backend = RedbBackend::open_read_only(db_path)?;
+        Ok(Self::with_backend(backend, limits))
+    }
+
+    /// Opens an existing `redb 5.0`-backed [`ChainState`] strictly read-only with an explicit page
+    /// cache size.
+    pub fn open_redb_read_only_with_cache(
+        db_path: impl AsRef<Path>,
+        cache_bytes: usize,
+        limits: ReversibleLimits,
+    ) -> Result<Self, StateError> {
+        let backend = RedbBackend::open_read_only_with_cache(db_path, cache_bytes)?;
         Ok(Self::with_backend(backend, limits))
     }
 }
@@ -544,6 +596,27 @@ impl ChainState<MdbxBackend> {
         limits: ReversibleLimits,
     ) -> Result<Self, StateError> {
         let backend = MdbxBackend::open_or_create_with_options(db_dir, durability, options)?;
+        Ok(Self::with_backend(backend, limits))
+    }
+
+    /// Opens an existing `libmdbx 0.9`-backed [`ChainState`] directory strictly read-only
+    /// (`MDBX_RDONLY`) without creating directories, running write transactions, or stamping.
+    pub fn open_mdbx_read_only(
+        db_dir: impl AsRef<Path>,
+        limits: ReversibleLimits,
+    ) -> Result<Self, StateError> {
+        let backend = MdbxBackend::open_read_only(db_dir)?;
+        Ok(Self::with_backend(backend, limits))
+    }
+
+    /// Opens an existing `libmdbx 0.9`-backed [`ChainState`] directory strictly read-only with
+    /// explicit table/reader limits.
+    pub fn open_mdbx_read_only_with_options(
+        db_dir: impl AsRef<Path>,
+        options: MdbxOptions,
+        limits: ReversibleLimits,
+    ) -> Result<Self, StateError> {
+        let backend = MdbxBackend::open_read_only_with_options(db_dir, options)?;
         Ok(Self::with_backend(backend, limits))
     }
 }
@@ -620,6 +693,147 @@ impl<B: FinalizedBackend> ChainState<B> {
     #[must_use]
     pub const fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Reads the persisted chain/profile [`PersistedIdentity`] from backend metadata strictly
+    /// outside [`StorageSlot::ALL`] (`Ok(None)` if unstamped; fails closed on corruption).
+    pub fn persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+        self.backend.read_persisted_identity()
+    }
+
+    /// Returns `true` iff both finalized backend slots (`StorageSlot::ALL`) and in-memory
+    /// uncommitted/reversible overlays are completely empty.
+    pub fn is_empty_state(&self) -> Result<bool, StateError> {
+        if self.reversible.total_blocks() > 0 {
+            return Ok(false);
+        }
+        if self.live_overlay.iter().any(|m| !m.is_empty()) {
+            return Ok(false);
+        }
+        self.backend.is_empty_finalized()
+    }
+
+    /// Returns `true` iff any permanently retired pre-#116 Wire database artifact is present:
+    /// either a non-empty reserved Wire table (`wire_kv` / `wire_kv_index`, slots 34/35) OR the
+    /// retired `wire_kv_limits:v1` metadata key inside [`StorageSlot::SnapshotMeta`].
+    pub fn has_reserved_wire_artifacts(&self) -> Result<bool, StateError> {
+        if self.backend.has_non_empty_reserved_wire_slots()? {
+            return Ok(true);
+        }
+        Ok(self
+            .get_slot(
+                StorageSlot::SnapshotMeta,
+                crate::backend::RESERVED_WIRE_KV_LIMITS_META_KEY,
+            )?
+            .is_some())
+    }
+
+    /// Strictly read-only identity check that NEVER writes a stamp.
+    ///
+    /// - Validates `expected` (non-empty strings, non-zero `chain_id`).
+    /// - If an identity record is already persisted: fails closed on corruption, ANY field
+    ///   mismatch (`profile_id`, `module_name`, `module_version`, `interface_version`,
+    ///   `storage_schema_version`, `chain_id`), OR a non-zero `GlobalPropertyRow.chain_id`
+    ///   contradicting `expected.chain_id`.
+    /// - If unstamped:
+    ///   - Refuses immediately if any permanently retired pre-#116 Wire artifact is present
+    ///     (non-empty `wire_kv` / `wire_kv_index` slots 34/35 OR `wire_kv_limits:v1` in
+    ///     [`StorageSlot::SnapshotMeta`]).
+    ///   - If the state DB is empty (zero finalized, reversible, and live-overlay rows): returns
+    ///     [`IdentityCheckOutcome::UnstampedEmpty`].
+    ///   - If non-empty: enforces Spring-only migration (refuses any non-Spring `expected`
+    ///     identity), decodes `GlobalPropertyRow`, requires non-zero `chain_id` matching
+    ///     `expected.chain_id`, and returns [`IdentityCheckOutcome::UnstampedSpringMigratable`].
+    pub fn check_identity_without_stamping(
+        &self,
+        expected: &PersistedIdentity,
+    ) -> Result<IdentityCheckOutcome, StateError> {
+        expected.validate().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid expected persisted identity: {e}"))
+        })?;
+
+        if let Some(found) = self.backend.read_persisted_identity()? {
+            if let Some(mismatch) = expected.describe_mismatch(&found) {
+                return Err(StateError::InvalidOperation(format!(
+                    "state database persisted identity mismatch: {mismatch} (found: {found}; expected: {expected})"
+                )));
+            }
+            if let Some(gp) = self.get_global_property()? {
+                let gp_chain_id = Checksum256::from_bytes(gp.chain_id);
+                if !gp_chain_id.is_zero() && gp_chain_id != expected.chain_id {
+                    return Err(StateError::InvalidOperation(format!(
+                        "state database persisted identity chain_id {} contradicts global_property_object (belongs to chain_id {gp_chain_id})",
+                        expected.chain_id
+                    )));
+                }
+            }
+            return Ok(IdentityCheckOutcome::Matched);
+        }
+
+        // Pre-#116 Wire DB guard: permanently retired slots 34 (`wire_kv`) and 35
+        // (`wire_kv_index`) MUST be absent or empty AND `wire_kv_limits:v1` MUST be absent
+        // before accepting or stamping an unstamped DB.
+        if self.has_reserved_wire_artifacts()? {
+            return Err(StateError::InvalidOperation(
+                "refusing to open or migrate unstamped state database: pre-#116 Wire storage artifacts (`wire_kv` / `wire_kv_index` slots 34/35 or `wire_kv_limits:v1`) are present"
+                    .to_owned(),
+            ));
+        }
+
+        if self.is_empty_state()? {
+            return Ok(IdentityCheckOutcome::UnstampedEmpty);
+        }
+
+        // Non-empty unstamped DB (`beta.2`): strictly Spring-only migration.
+        if !expected.is_builtin_spring() {
+            return Err(StateError::InvalidOperation(format!(
+                "refusing to migrate unstamped non-empty state database for non-Spring identity ({expected}): only built-in Spring (profile='{SPRING_PROFILE_ID}', module='{SPRING_MODULE_NAME}@{SPRING_MODULE_VERSION}', interface_version={PROFILE_INTERFACE_VERSION}, storage_schema_version={SPRING_STORAGE_SCHEMA_VERSION}) may migrate unstamped databases"
+            )));
+        }
+
+        let gp = self.get_global_property()?.ok_or_else(|| {
+            StateError::InvalidOperation(
+                "refusing to migrate unstamped non-empty state database: missing global_property_object"
+                    .to_owned(),
+            )
+        })?;
+        let found_cid = Checksum256::from_bytes(gp.chain_id);
+        if found_cid.is_zero() {
+            return Err(StateError::InvalidOperation(
+                "refusing to migrate unstamped non-empty state database: global_property_object has all-zero chain_id"
+                    .to_owned(),
+            ));
+        }
+        if found_cid != expected.chain_id {
+            return Err(StateError::InvalidOperation(format!(
+                "unstamped state database belongs to chain_id {found_cid}, refusing to open against expected chain_id {}",
+                expected.chain_id
+            )));
+        }
+        Ok(IdentityCheckOutcome::UnstampedSpringMigratable)
+    }
+
+    /// Verifies the persisted identity against `expected`, stamping `expected` durably once if the
+    /// database is newly created/empty or an eligible unstamped Spring (`beta.2`) database.
+    ///
+    /// Fails closed on any corruption, mismatch, non-empty reserved Wire slots 34/35, missing/zero
+    /// `GlobalPropertyRow.chain_id`, or non-Spring migration attempt — without modifying on-disk
+    /// state.
+    pub fn verify_or_stamp_identity(
+        &self,
+        expected: &PersistedIdentity,
+    ) -> Result<IdentityVerificationOutcome, StateError> {
+        match self.check_identity_without_stamping(expected)? {
+            IdentityCheckOutcome::Matched => Ok(IdentityVerificationOutcome::Matched),
+            IdentityCheckOutcome::UnstampedEmpty => {
+                self.backend.write_persisted_identity(expected)?;
+                Ok(IdentityVerificationOutcome::StampedNew)
+            }
+            IdentityCheckOutcome::UnstampedSpringMigratable => {
+                self.backend.write_persisted_identity(expected)?;
+                Ok(IdentityVerificationOutcome::MigratedUnstampedSpring)
+            }
+        }
     }
 
     /// Returns the highest block number persisted to the finalized backend.
@@ -7274,6 +7488,21 @@ mod tests {
             fn disk_bytes(&self) -> u64 {
                 self.inner.disk_bytes()
             }
+            fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+                self.inner.read_persisted_identity()
+            }
+            fn write_persisted_identity(
+                &self,
+                identity: &PersistedIdentity,
+            ) -> Result<(), StateError> {
+                self.inner.write_persisted_identity(identity)
+            }
+            fn is_empty_finalized(&self) -> Result<bool, StateError> {
+                self.inner.is_empty_finalized()
+            }
+            fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+                self.inner.has_non_empty_reserved_wire_slots()
+            }
         }
 
         // Pre-seed key 900 in backend so deleting it inside a multi-block batch is verified.
@@ -8208,5 +8437,48 @@ mod tests {
         );
         assert_eq!(lim.max_resident_bytes, 0);
         assert!(lim.wal_spill_dir.is_some());
+    }
+
+    #[test]
+    fn mem_backend_corrupt_persisted_identity_fails_closed() {
+        let chain_a = Checksum256([0x11; 32]);
+        let expected = PersistedIdentity::spring(chain_a);
+        let valid_bytes = expected.encode().expect("encode valid identity");
+
+        let mut flipped_crc = valid_bytes.clone();
+        let last_idx = flipped_crc.len() - 1;
+        flipped_crc[last_idx] ^= 0x01;
+
+        let mut wrong_magic = valid_bytes.clone();
+        wrong_magic[0] ^= 0xFF;
+
+        let mut trailing_byte = valid_bytes.clone();
+        trailing_byte.push(0x00);
+
+        let truncated = valid_bytes[..valid_bytes.len() - 1].to_vec();
+
+        for (label, raw) in [
+            ("empty", Vec::new()),
+            ("truncated", truncated),
+            ("wrong_magic", wrong_magic),
+            ("flipped_crc", flipped_crc),
+            ("trailing_byte", trailing_byte),
+        ] {
+            let backend = MemBackend::new();
+            backend.set_raw_identity_bytes_for_test(Some(raw));
+            let state = ChainState::with_backend(backend, ReversibleLimits::default());
+            assert!(
+                state.persisted_identity().is_err(),
+                "{label}: persisted_identity must fail closed"
+            );
+            assert!(
+                state.check_identity_without_stamping(&expected).is_err(),
+                "{label}: check_identity_without_stamping must fail closed"
+            );
+            assert!(
+                state.verify_or_stamp_identity(&expected).is_err(),
+                "{label}: verify_or_stamp_identity must fail closed"
+            );
+        }
     }
 }

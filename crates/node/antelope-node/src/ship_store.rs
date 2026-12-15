@@ -45,7 +45,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use antelope_finality::crc32_ieee;
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, MAX_PERSISTED_IDENTITY_ENCODED_BYTES, PersistedIdentity};
 use flate2::Compression;
 use flate2::bufread::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -91,7 +91,16 @@ pub const HYBRID_CUTOFF_FILENAME: &str = "hybrid_cutoff.toml";
 /// Current schema version for `hybrid_cutoff.toml`.
 pub const HYBRID_CUTOFF_MANIFEST_VERSION: u32 = 1;
 
+/// Filename of the crash-atomic canonical [`PersistedIdentity`] sidecar inside a SHiP directory.
+///
+/// Works uniformly across `NativeV1` (`Monolithic`), `NativeV2`, `Spring`, and `Hybrid` formats
+/// without altering `ship_history.log` or segment headers.
+pub const SHIP_IDENTITY_FILENAME: &str = "ship_identity.bin";
+
+const SHIP_IDENTITY_TMP_PREFIX: &str = ".tmp.ship_identity.";
+
 static HYBRID_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Staging filename used during crash-safe log compaction.
 const SHIP_LOG_COMPACT_TMP_FILENAME: &str = "ship_history.log.compact.tmp";
@@ -500,6 +509,20 @@ pub struct ShipDiskStoreOptions {
     /// Columnar Zstd chunk-sealing and `tip.wal` trim durability strategy (`NativeV2`/`Hybrid`;
     /// default [`ZstdChunkSyncMode::Strict`]).
     pub chunk_sync: ZstdChunkSyncMode,
+    /// Optional canonical persisted chain/profile identity verified on open and stamped atomically
+    /// to [`SHIP_IDENTITY_FILENAME`] on newly created or eligible unstamped Spring stores.
+    pub expected_identity: Option<PersistedIdentity>,
+}
+
+impl ShipDiskStoreOptions {
+    /// Sets [`Self::expected_identity`] (and matching [`Self::chain_id`]) for fail-closed SHiP
+    /// identity verification and stamping on open.
+    #[must_use]
+    pub fn with_expected_identity(mut self, identity: PersistedIdentity) -> Self {
+        self.chain_id = Some(identity.chain_id);
+        self.expected_identity = Some(identity);
+        self
+    }
 }
 
 impl Default for ShipDiskStoreOptions {
@@ -523,6 +546,7 @@ impl Default for ShipDiskStoreOptions {
             tail_recovery: TailRecoveryMode::Bounded,
             max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
             chunk_sync: ZstdChunkSyncMode::Strict,
+            expected_identity: None,
         }
     }
 }
@@ -4522,6 +4546,19 @@ pub fn detect_ship_storage_format(
     detect_ship_storage_format_with_retained(dir.as_ref(), None)
 }
 
+/// Outcome of a read-only persisted-identity check on a SHiP directory via
+/// [`ShipDiskStore::verify_identity_read_only`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipIdentityCheckOutcome {
+    /// Directory already carried a valid `ship_identity.bin` matching `expected`.
+    Matched,
+    /// Directory is empty / contains no SHiP artifacts yet; eligible to stamp on writable open.
+    UnstampedEmpty,
+    /// Directory holds an unstamped pre-Step-3 Spring (`beta.2`) SHiP archive that passed all
+    /// Spring-only and manifest consistency checks; eligible to stamp on writable open.
+    UnstampedSpringMigratable,
+}
+
 /// Unified, crash-safe, zero-`unsafe`, multi-format on-disk archive for SHiP v1 block records.
 ///
 /// Supports [`ShipStorageFormat::NativeV1`], [`ShipStorageFormat::NativeV2`] (64-block columnar
@@ -4539,6 +4576,8 @@ pub struct ShipDiskStore {
     zlib_level: u32,
     /// Chain id recorded in the initial-state manifest (PRR-061).
     chain_id: Option<Checksum256>,
+    /// Verified or stamped canonical persisted identity (`ship_identity.bin`).
+    persisted_identity: Option<PersistedIdentity>,
 }
 
 impl ShipDiskStore {
@@ -4603,12 +4642,113 @@ impl ShipDiskStore {
         )
     }
 
+    /// Strictly read-only inspection of `ship_identity.bin` inside `dir`.
+    ///
+    /// Returns `Ok(None)` if `ship_identity.bin` does not exist; fails closed with
+    /// [`ShipStoreError::Corrupt`] on truncation, bad magic/version, CRC-32 mismatch, trailing
+    /// bytes, or invalid fields. Never creates directories or writes any file.
+    pub fn read_persisted_identity(
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<PersistedIdentity>, ShipStoreError> {
+        read_ship_identity_file(dir.as_ref())
+    }
+
+    /// Strictly read-only inspection returning any non-zero `chain_id` recorded in `dir` across
+    /// `ship_identity.bin`, `hybrid_cutoff.toml`, and `ship_initial_state.toml`.
+    ///
+    /// Fails closed on corrupt files or conflicting chain IDs between manifests. Never writes.
+    pub fn inspect_existing_chain_id(
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<Checksum256>, ShipStoreError> {
+        inspect_existing_ship_chain_id(dir.as_ref(), false)
+    }
+
+    /// Strictly read-only verification of a SHiP directory against `expected` without ever writing
+    /// `ship_identity.bin` or creating files.
+    pub fn verify_identity_read_only(
+        dir: impl AsRef<Path>,
+        expected: &PersistedIdentity,
+        retained_dir_hint: Option<&Path>,
+    ) -> Result<ShipIdentityCheckOutcome, ShipStoreError> {
+        verify_ship_identity_read_only_inner(dir.as_ref(), expected, retained_dir_hint, false)
+    }
+
+    /// Internal read-only verification allowing `--delete-state-history` to tolerate a damaged
+    /// `ship_initial_state.toml` (which is deleted before reopen) while still enforcing strict
+    /// fail-closed validation on `ship_identity.bin` and `hybrid_cutoff.toml`.
+    pub(crate) fn verify_identity_read_only_with_opts(
+        dir: &Path,
+        expected: &PersistedIdentity,
+        retained_dir_hint: Option<&Path>,
+        skip_initial_state_manifest: bool,
+    ) -> Result<ShipIdentityCheckOutcome, ShipStoreError> {
+        verify_ship_identity_read_only_inner(
+            dir,
+            expected,
+            retained_dir_hint,
+            skip_initial_state_manifest,
+        )
+    }
+
+    /// Atomically writes `ship_identity.bin` inside `dir` (temp file inside `dir`, `sync_all`,
+    /// atomic rename, Unix parent-dir `sync_all`). Used when preserving identity across `repack`.
+    pub(crate) fn write_persisted_identity_atomic(
+        dir: &Path,
+        identity: &PersistedIdentity,
+    ) -> Result<(), ShipStoreError> {
+        cleanup_stale_identity_tmp_files(dir);
+        write_ship_identity_atomic(dir, identity)
+    }
+
+    /// Returns the verified or stamped canonical [`PersistedIdentity`] for this store, if any.
+    #[must_use]
+    pub fn persisted_identity(&self) -> Option<&PersistedIdentity> {
+        self.persisted_identity.as_ref()
+    }
+
     fn open_internal(
         dir: &Path,
-        options: ShipDiskStoreOptions,
+        mut options: ShipDiskStoreOptions,
         empty_default: ShipStorageFormat,
         auto_adopt_frame_blocks: bool,
     ) -> Result<Self, ShipStoreError> {
+        // Verify persisted identity strictly BEFORE opening or creating any format files so
+        // mismatched, corrupt, or non-Spring-migrated directories fail closed untouched.
+        let (identity_plan, active_identity) = if let Some(ref expected) = options.expected_identity
+        {
+            expected.validate().map_err(|e| {
+                ShipStoreError::InvalidConfig(format!("invalid expected SHiP identity: {e}"))
+            })?;
+            if let Some(opt_cid) = options.chain_id
+                && opt_cid != expected.chain_id
+            {
+                return Err(ShipStoreError::InvalidConfig(format!(
+                    "configured SHiP chain_id {opt_cid} conflicts with expected_identity chain_id {}",
+                    expected.chain_id
+                )));
+            }
+            options.chain_id = Some(expected.chain_id);
+            let had_manifest_chain_id = Self::inspect_existing_chain_id(dir)?.is_some();
+            let outcome =
+                Self::verify_identity_read_only(dir, expected, options.retained_dir.as_deref())?;
+            (
+                Some((expected.clone(), outcome, had_manifest_chain_id)),
+                Some(expected.clone()),
+            )
+        } else {
+            let existing = Self::read_persisted_identity(dir)?;
+            if let (Some(found), Some(opt_cid)) = (&existing, options.chain_id)
+                && found.chain_id != opt_cid
+            {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "SHiP store at {} belongs to chain_id {}, refusing to open against configured chain_id {opt_cid}",
+                    dir.display(),
+                    found.chain_id
+                )));
+            }
+            (None, existing)
+        };
+
         let detected =
             detect_ship_storage_format_with_retained(dir, options.retained_dir.as_deref())?;
         let chosen = match (options.format, detected) {
@@ -4685,8 +4825,28 @@ impl ShipDiskStore {
             max_inline_payload_bytes,
             zlib_level,
             chain_id,
+            persisted_identity: active_identity,
         };
         store.load_initial_state()?;
+        if let Some((expected, outcome, had_manifest_chain_id)) = identity_plan
+            && matches!(
+                outcome,
+                ShipIdentityCheckOutcome::UnstampedEmpty
+                    | ShipIdentityCheckOutcome::UnstampedSpringMigratable
+            )
+        {
+            if outcome == ShipIdentityCheckOutcome::UnstampedSpringMigratable
+                && !had_manifest_chain_id
+            {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    chain_id = %expected.chain_id,
+                    "stamping unstamped non-empty Spring SHiP store without a pre-existing SHiP manifest chain_id (`hybrid_cutoff.toml` or `ship_initial_state.toml`); identity bound from configured chain_id"
+                );
+            }
+            cleanup_stale_identity_tmp_files(dir);
+            write_ship_identity_atomic(dir, &expected)?;
+        }
         Ok(store)
     }
 
@@ -5780,7 +5940,7 @@ fn discard_pending_spring_initial_state(
 // Multi-Format Detection, Path, Manifest & Range Helpers
 // ============================================================================
 
-fn detect_ship_storage_format_with_retained(
+pub(crate) fn detect_ship_storage_format_with_retained(
     dir: &Path,
     retained_dir_hint: Option<&Path>,
 ) -> Result<Option<ShipStorageFormat>, ShipStoreError> {
@@ -6064,6 +6224,8 @@ pub fn repair_ship_store(opts: &ShipRepairOptions) -> Result<ShipRepairReport, S
             detected,
         });
     }
+    // Fail closed on a corrupt `ship_identity.bin` before creating any backup or mutating files.
+    let _ = ShipDiskStore::read_persisted_identity(dir)?;
 
     let mut streams = ShipStreamMask::ALL;
     let candidates: Vec<String> = match detected {
@@ -6323,6 +6485,270 @@ fn write_hybrid_manifest_atomic(
     #[cfg(unix)]
     sync_dir(dir)?;
     Ok(())
+}
+
+fn read_ship_identity_file(dir: &Path) -> Result<Option<PersistedIdentity>, ShipStoreError> {
+    let path = dir.join(SHIP_IDENTITY_FILENAME);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ShipStoreError::Io(err)),
+    };
+    let max_read = (MAX_PERSISTED_IDENTITY_ENCODED_BYTES + 1) as u64;
+    let mut buf = Vec::with_capacity(MAX_PERSISTED_IDENTITY_ENCODED_BYTES.min(512));
+    file.take(max_read).read_to_end(&mut buf)?;
+    PersistedIdentity::decode_exact(&buf)
+        .map(Some)
+        .map_err(|err| {
+            ShipStoreError::Corrupt(format!(
+                "corrupt SHiP identity sidecar {}: {err}",
+                path.display()
+            ))
+        })
+}
+
+/// Reads `hybrid_cutoff.toml` chain_id strictly read-only.
+///
+/// Returns:
+/// - `Ok(None)` when `hybrid_cutoff.toml` is absent,
+/// - `Ok(Some(None))` when present with an empty `chain_id` field,
+/// - `Ok(Some(Some(cid)))` when present with a parsed `chain_id`.
+fn read_hybrid_cutoff_chain_id(dir: &Path) -> Result<Option<Option<Checksum256>>, ShipStoreError> {
+    let manifest_path = dir.join(HYBRID_CUTOFF_FILENAME);
+    let raw = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ShipStoreError::Io(err)),
+    };
+    let manifest: HybridCutoffManifest = toml::from_str(&raw).map_err(|err| {
+        ShipStoreError::Corrupt(format!(
+            "failed to parse {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    if manifest.version != HYBRID_CUTOFF_MANIFEST_VERSION {
+        return Err(ShipStoreError::Corrupt(format!(
+            "unsupported {} version {} (expected {HYBRID_CUTOFF_MANIFEST_VERSION})",
+            manifest_path.display(),
+            manifest.version
+        )));
+    }
+    let trimmed = manifest.chain_id.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(None));
+    }
+    let cid = Checksum256::from_str(trimmed).map_err(|err| {
+        ShipStoreError::Corrupt(format!(
+            "invalid chain_id in {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    Ok(Some(Some(cid)))
+}
+
+fn inspect_existing_ship_chain_id(
+    dir: &Path,
+    skip_initial_state_manifest: bool,
+) -> Result<Option<Checksum256>, ShipStoreError> {
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let mut found: Option<Checksum256> = None;
+    if let Some(id) = read_ship_identity_file(dir)? {
+        found = Some(id.chain_id);
+    }
+    if let Some(Some(cid)) = read_hybrid_cutoff_chain_id(dir)?
+        && !cid.is_zero()
+    {
+        if let Some(prev) = found
+            && prev != cid
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP directory {} has conflicting chain_id values ({prev} vs {} {cid})",
+                dir.display(),
+                HYBRID_CUTOFF_FILENAME
+            )));
+        }
+        found = Some(cid);
+    }
+    if !skip_initial_state_manifest
+        && let Some((_, Some(cid))) = initial_state::read_manifest_with_chain_id(dir)?
+        && !cid.is_zero()
+    {
+        if let Some(prev) = found
+            && prev != cid
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP directory {} has conflicting chain_id values ({prev} vs {} {cid})",
+                dir.display(),
+                initial_state::SHIP_INITIAL_STATE_MANIFEST_FILENAME
+            )));
+        }
+        found = Some(cid);
+    }
+    Ok(found)
+}
+
+fn verify_ship_identity_read_only_inner(
+    dir: &Path,
+    expected: &PersistedIdentity,
+    retained_dir_hint: Option<&Path>,
+    skip_initial_state_manifest: bool,
+) -> Result<ShipIdentityCheckOutcome, ShipStoreError> {
+    expected.validate().map_err(|e| {
+        ShipStoreError::InvalidConfig(format!("invalid expected SHiP identity: {e}"))
+    })?;
+
+    if !dir.exists() {
+        return Ok(ShipIdentityCheckOutcome::UnstampedEmpty);
+    }
+
+    let persisted = read_ship_identity_file(dir)?;
+    let hybrid_cid = read_hybrid_cutoff_chain_id(dir)?;
+    let init_manifest = if skip_initial_state_manifest {
+        None
+    } else {
+        initial_state::read_manifest_with_chain_id(dir)?
+    };
+
+    if let Some(found) = persisted {
+        if let Some(mismatch) = expected.describe_mismatch(&found) {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP store persisted identity mismatch at {}: {mismatch} (found: {found}; expected: {expected})",
+                dir.display()
+            )));
+        }
+        if let Some(Some(cid)) = hybrid_cid
+            && !cid.is_zero()
+            && cid != expected.chain_id
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP store at {} ({}) belongs to chain_id {cid}, contradicting expected chain_id {}",
+                dir.display(),
+                HYBRID_CUTOFF_FILENAME,
+                expected.chain_id
+            )));
+        }
+        if let Some((_, Some(cid))) = init_manifest
+            && !cid.is_zero()
+            && cid != expected.chain_id
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP store at {} ({}) belongs to chain_id {cid}, contradicting expected chain_id {}",
+                dir.display(),
+                initial_state::SHIP_INITIAL_STATE_MANIFEST_FILENAME,
+                expected.chain_id
+            )));
+        }
+        return Ok(ShipIdentityCheckOutcome::Matched);
+    }
+
+    let detected = detect_ship_storage_format_with_retained(dir, retained_dir_hint)?;
+    let has_existing_artifacts = detected.is_some() || init_manifest.is_some();
+    if !has_existing_artifacts {
+        return Ok(ShipIdentityCheckOutcome::UnstampedEmpty);
+    }
+
+    // Existing non-empty unstamped SHiP store (`beta.2`): strictly Spring-only migration.
+    if !expected.is_builtin_spring() {
+        return Err(ShipStoreError::Corrupt(format!(
+            "refusing to migrate unstamped non-empty SHiP store at {} for non-Spring identity ({expected}): only built-in Spring may migrate unstamped SHiP archives",
+            dir.display()
+        )));
+    }
+
+    if let Some(cid_opt) = hybrid_cid {
+        match cid_opt {
+            None => {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "refusing to migrate unstamped Hybrid SHiP store at {}: {} is missing a non-zero chain_id",
+                    dir.display(),
+                    HYBRID_CUTOFF_FILENAME
+                )));
+            }
+            Some(cid) if cid.is_zero() => {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "refusing to migrate unstamped Hybrid SHiP store at {}: {} has all-zero chain_id",
+                    dir.display(),
+                    HYBRID_CUTOFF_FILENAME
+                )));
+            }
+            Some(cid) if cid != expected.chain_id => {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "unstamped Hybrid SHiP store at {} belongs to chain_id {cid}, refusing to open against expected chain_id {}",
+                    dir.display(),
+                    expected.chain_id
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some((_, Some(cid))) = init_manifest {
+        if cid.is_zero() {
+            return Err(ShipStoreError::Corrupt(format!(
+                "refusing to migrate unstamped SHiP store at {}: {} has all-zero chain_id",
+                dir.display(),
+                initial_state::SHIP_INITIAL_STATE_MANIFEST_FILENAME
+            )));
+        }
+        if cid != expected.chain_id {
+            return Err(ShipStoreError::Corrupt(format!(
+                "unstamped SHiP store at {} ({}) belongs to chain_id {cid}, refusing to open against expected chain_id {}",
+                dir.display(),
+                initial_state::SHIP_INITIAL_STATE_MANIFEST_FILENAME,
+                expected.chain_id
+            )));
+        }
+    }
+
+    Ok(ShipIdentityCheckOutcome::UnstampedSpringMigratable)
+}
+
+fn cleanup_stale_identity_tmp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with(SHIP_IDENTITY_TMP_PREFIX)
+            && name.ends_with(".tmp")
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_ship_identity_atomic(
+    dir: &Path,
+    identity: &PersistedIdentity,
+) -> Result<(), ShipStoreError> {
+    let encoded = identity.encode().map_err(|err| {
+        ShipStoreError::InvalidConfig(format!("invalid SHiP persisted identity: {err}"))
+    })?;
+    let seq = IDENTITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = dir.join(format!("{SHIP_IDENTITY_TMP_PREFIX}{pid}.{seq}.tmp"));
+    let dst_path = dir.join(SHIP_IDENTITY_FILENAME);
+    let write_res = (|| -> Result<(), ShipStoreError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(&encoded)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &dst_path)?;
+        #[cfg(unix)]
+        sync_dir(dir)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 const fn clamp_half_open_range(range: (u32, u32), min_begin: u32, max_end: u32) -> (u32, u32) {

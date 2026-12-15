@@ -11,6 +11,7 @@ pub mod block;
 pub mod bls_wire;
 pub mod checksum;
 pub mod codec;
+pub mod identity;
 pub mod name;
 pub mod spec;
 pub mod time;
@@ -37,6 +38,12 @@ pub use codec::{
     CodecError, FcBytes, FcDecode, FcEncode, FcRawString, FcReader, FcSha256Writer, FcWriter,
     MAX_BLOCK_EXTENSIONS, MAX_HEADER_EXTENSIONS, MAX_NUM_ARRAY_ELEMENTS, MAX_SIZE_OF_BYTE_ARRAYS,
     MAX_TRANSACTION_EXTENSIONS, VarInt32, VarUint32, varuint32_encoded_len,
+};
+pub use identity::{
+    MAX_PERSISTED_IDENTITY_ENCODED_BYTES, MAX_PERSISTED_IDENTITY_STRING_LEN,
+    PERSISTED_IDENTITY_FORMAT_VERSION, PERSISTED_IDENTITY_MAGIC, PROFILE_INTERFACE_VERSION,
+    PersistedIdentity, PersistedIdentityError, SPRING_MODULE_NAME, SPRING_MODULE_VERSION,
+    SPRING_PROFILE_ID, SPRING_STORAGE_SCHEMA_VERSION,
 };
 pub use name::{Name, NameError};
 pub use spec::{ChainSpec, ForkExtensions, IdentitySpec, NetworkSpec, ProtocolProfile, SpecError};

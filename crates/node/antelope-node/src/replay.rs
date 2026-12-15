@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{ExecutionTier, TxAccessRecord};
-use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
+use antelope_primitives::{ChainSpec, Checksum256, FcEncode, PersistedIdentity};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
     BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, SnapshotInput, TableMutation,
@@ -975,6 +975,8 @@ where
     };
 
     let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg, &disk_guard).await?;
+    let expected_identity =
+        PersistedIdentity::for_profile(cfg.spec.extensions.profile, cfg.chain_id);
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
@@ -986,6 +988,9 @@ where
                 None => open_scratch_reversible_wal(None)?,
             };
             let state = ChainState::new_in_memory(limits);
+            state
+                .verify_or_stamp_identity(&expected_identity)
+                .context("in-memory replay state identity verification failed")?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
@@ -1000,9 +1005,23 @@ where
             let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
                 anyhow!("--redb-path <PATH> is required when --backend redb is selected")
             })?;
+            crate::store_identity::verify_existing_state_db_read_only(
+                ReplayBackendKind::Redb,
+                redb_path,
+                &expected_identity,
+                false,
+            )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(redb_path))?;
             let state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
                 .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
+            state
+                .verify_or_stamp_identity(&expected_identity)
+                .with_context(|| {
+                    format!(
+                        "replay redb state identity verification failed at {}",
+                        redb_path.display()
+                    )
+                })?;
             run_replay_with_state(
                 &cfg,
                 &snapshot_path,
@@ -1017,6 +1036,12 @@ where
             let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
                 anyhow!("--mdbx-path <DIR> is required when --backend mdbx is selected")
             })?;
+            crate::store_identity::verify_existing_state_db_read_only(
+                ReplayBackendKind::Mdbx,
+                mdbx_path,
+                &expected_identity,
+                false,
+            )?;
             let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
             let load_opts = replay_snapshot_load_options(&cfg, Some(mdbx_path))?;
             let t_load = Instant::now();
@@ -1035,6 +1060,14 @@ where
             disk_guard.check()?;
             let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
                 .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
+            state
+                .verify_or_stamp_identity(&expected_identity)
+                .with_context(|| {
+                    format!(
+                        "replay mdbx state identity verification failed at {}",
+                        mdbx_path.display()
+                    )
+                })?;
             run_replay_with_loaded_state(
                 &cfg,
                 state,

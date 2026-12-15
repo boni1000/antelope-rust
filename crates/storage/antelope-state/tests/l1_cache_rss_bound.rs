@@ -145,6 +145,27 @@ impl FinalizedBackend for SyntheticBackend {
     fn disk_bytes(&self) -> u64 {
         0
     }
+
+    fn read_persisted_identity(
+        &self,
+    ) -> Result<Option<antelope_state::PersistedIdentity>, StateError> {
+        Ok(None)
+    }
+
+    fn write_persisted_identity(
+        &self,
+        _identity: &antelope_state::PersistedIdentity,
+    ) -> Result<(), StateError> {
+        Ok(())
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        Ok(true)
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        Ok(false)
+    }
 }
 
 #[test]

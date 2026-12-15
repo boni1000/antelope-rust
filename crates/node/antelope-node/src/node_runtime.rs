@@ -54,8 +54,9 @@ use antelope_finality::{
 };
 use antelope_primitives::{
     Action, ActionReceipt, BlockHeader, BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode,
-    FinalityLeafNode, IncrementalMerkleTree, Name, PackedTransaction, ProposerPolicy,
-    SavannaValidState, SignedBlock, TimingSpec, Transaction, TransactionReceiptTrx, WirePublicKey,
+    FinalityLeafNode, IncrementalMerkleTree, Name, PackedTransaction, PersistedIdentity,
+    ProposerPolicy, SavannaValidState, SignedBlock, TimingSpec, Transaction, TransactionReceiptTrx,
+    WirePublicKey,
 };
 #[cfg(test)]
 use antelope_state::DurabilityMode;
@@ -5995,6 +5996,8 @@ fn open_and_probe_state_with_limits(
     durability: NodeDurabilityConfig,
     l1_cache_cfg: Option<L1CacheConfig>,
 ) -> Result<(OpenedChainState, ResumeDecision)> {
+    let expected_identity =
+        PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
     match config.backend {
         ReplayBackendKind::Mem => {
             let opened = if let Some(l1_cfg) = l1_cache_cfg {
@@ -6003,6 +6006,9 @@ fn open_and_probe_state_with_limits(
                 let (writer, reader) = cached.into_split_handles();
                 let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
                 let state = ChainState::with_backend(writer, limits);
+                state
+                    .verify_or_stamp_identity(&expected_identity)
+                    .context("in-memory state identity verification failed")?;
                 OpenedChainState::MemCached {
                     state: Box::new(state),
                     shared_backend,
@@ -6013,6 +6019,9 @@ fn open_and_probe_state_with_limits(
                 let shared_backend: Arc<dyn FinalizedBackend> =
                     Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
                 let state = ChainState::with_backend(backend, limits);
+                state
+                    .verify_or_stamp_identity(&expected_identity)
+                    .context("in-memory state identity verification failed")?;
                 OpenedChainState::Mem {
                     state: Box::new(state),
                     shared_backend,
@@ -6030,11 +6039,14 @@ fn open_and_probe_state_with_limits(
                 .redb_path
                 .clone()
                 .unwrap_or_else(|| config.data_dir.join("state.redb"));
+            let has_import_marker =
+                crate::snapshot_import_marker::snapshot_import_marker_path(&path).exists();
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
             let raw_backend =
                 RedbBackend::open_or_create(&path, durability.state_redb_durability())
                     .with_context(|| format!("failed opening redb state at {}", path.display()))?;
+            let state_label = path.display().to_string();
             if let Some(l1_cfg) = l1_cache_cfg {
                 let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
                 let l1_stats = cached.stats_handle();
@@ -6042,12 +6054,19 @@ fn open_and_probe_state_with_limits(
                 let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
                 let state = ChainState::with_backend(writer, limits);
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                verify_or_stamp_opened_state(
+                    &state,
+                    &expected_identity,
+                    config.reset_from_snapshot,
+                    has_import_marker,
+                    &state_label,
+                )?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
                     true,
                     config.reset_from_snapshot,
-                    &path.display().to_string(),
+                    &state_label,
                 )?;
                 Ok((
                     OpenedChainState::RedbCached {
@@ -6065,12 +6084,19 @@ fn open_and_probe_state_with_limits(
                 // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
                 // the marker file is gone; checked before anything reads the partial store.
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                verify_or_stamp_opened_state(
+                    &state,
+                    &expected_identity,
+                    config.reset_from_snapshot,
+                    has_import_marker,
+                    &state_label,
+                )?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
                     true,
                     config.reset_from_snapshot,
-                    &path.display().to_string(),
+                    &state_label,
                 )?;
                 Ok((
                     OpenedChainState::Redb {
@@ -6086,6 +6112,8 @@ fn open_and_probe_state_with_limits(
                 .mdbx_path
                 .clone()
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
+            let has_import_marker =
+                crate::snapshot_import_marker::snapshot_import_marker_path(&path).exists();
             // PRR-058: never resume a store whose snapshot import did not complete.
             ensure_no_interrupted_snapshot_import(&path, config.reset_from_snapshot)?;
             let raw_backend = MdbxBackend::open_or_create_with_options(
@@ -6094,6 +6122,7 @@ fn open_and_probe_state_with_limits(
                 mdbx_options,
             )
             .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            let state_label = path.display().to_string();
             if let Some(l1_cfg) = l1_cache_cfg {
                 let cached = CachedFinalizedBackend::new(raw_backend, l1_cfg);
                 let l1_stats = cached.stats_handle();
@@ -6101,12 +6130,19 @@ fn open_and_probe_state_with_limits(
                 let shared_backend: Arc<dyn FinalizedBackend> = Arc::new(reader);
                 let state = ChainState::with_backend(writer, limits);
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                verify_or_stamp_opened_state(
+                    &state,
+                    &expected_identity,
+                    config.reset_from_snapshot,
+                    has_import_marker,
+                    &state_label,
+                )?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
                     true,
                     config.reset_from_snapshot,
-                    &path.display().to_string(),
+                    &state_label,
                 )?;
                 Ok((
                     OpenedChainState::MdbxCached {
@@ -6124,12 +6160,19 @@ fn open_and_probe_state_with_limits(
                 // PRR-058: the state layer's in-DB sentinel proves an incomplete import even when
                 // the marker file is gone; checked before anything reads the partial store.
                 ensure_no_incomplete_snapshot_load(&state, &path, config.reset_from_snapshot)?;
+                verify_or_stamp_opened_state(
+                    &state,
+                    &expected_identity,
+                    config.reset_from_snapshot,
+                    has_import_marker,
+                    &state_label,
+                )?;
                 let decision = inspect_persisted_state(
                     &state,
                     config.chain_id,
                     true,
                     config.reset_from_snapshot,
-                    &path.display().to_string(),
+                    &state_label,
                 )?;
                 Ok((
                     OpenedChainState::Mdbx {
@@ -6140,6 +6183,30 @@ fn open_and_probe_state_with_limits(
                 ))
             }
         }
+    }
+}
+
+fn verify_or_stamp_opened_state<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    expected_identity: &PersistedIdentity,
+    reset_from_snapshot: bool,
+    has_import_marker: bool,
+    state_label: &str,
+) -> Result<()> {
+    if reset_from_snapshot && (has_import_marker || state.has_incomplete_snapshot_load()?) {
+        crate::store_identity::verify_state_identity_read_only(
+            state,
+            expected_identity,
+            true,
+            state_label,
+        )
+    } else {
+        state
+            .verify_or_stamp_identity(expected_identity)
+            .with_context(|| {
+                format!("state database identity verification failed ({state_label})")
+            })?;
+        Ok(())
     }
 }
 
@@ -6604,6 +6671,44 @@ impl NodeRuntime {
             );
         }
 
+        // Step 3 PR 1a: verify ALL co-located stores (BlockLog, ShipDiskStore, and existing
+        // persistent state DB) strictly read-only BEFORE opening any store read-write or stamping
+        // any persisted identity.
+        let expected_identity =
+            PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
+        {
+            let preflight_expected = expected_identity.clone();
+            let preflight_backend = probe_cfg.backend;
+            let preflight_state_path = persistent_state_path(&probe_cfg);
+            let preflight_blocks_dir = blocks_dir.clone();
+            let preflight_blocks_spring_dir = storage_cfg.blocks_spring_dir.clone();
+            let preflight_blocks_spring_ret = storage_cfg.blocks_spring_retained_dir.clone();
+            let preflight_ship_dir = config.ship_dir.clone();
+            let preflight_ship_spring_dir = storage_cfg.ship_spring_dir.clone();
+            let preflight_reset = probe_cfg.reset_from_snapshot;
+            let preflight_skip_ship_init = storage_cfg.ship_delete_state_history;
+            tokio::task::spawn_blocking(move || {
+                crate::store_identity::verify_colocated_stores_read_only(
+                    &crate::store_identity::ColocatedStoreCheck {
+                        expected: &preflight_expected,
+                        state_backend: preflight_backend,
+                        state_path: preflight_state_path.as_deref(),
+                        blocks_dir: Some(preflight_blocks_dir.as_path()),
+                        blocks_retained_dir: None,
+                        blocks_spring_dir: preflight_blocks_spring_dir.as_deref(),
+                        blocks_spring_retained_dir: preflight_blocks_spring_ret.as_deref(),
+                        ship_dir: preflight_ship_dir.as_deref(),
+                        ship_retained_dir: None,
+                        ship_spring_dir: preflight_ship_spring_dir.as_deref(),
+                        reset_from_snapshot: preflight_reset,
+                        skip_ship_initial_state_manifest: preflight_skip_ship_init,
+                    },
+                )
+            })
+            .await
+            .map_err(|e| anyhow!("co-located store identity preflight task panicked: {e}"))??;
+        }
+
         let mdbx_options = storage_cfg.mdbx_options()?;
         let wal_settings = storage_cfg.reversible_wal_settings(&config.data_dir);
         let state_durability = storage_cfg.durability;
@@ -6782,6 +6887,7 @@ impl NodeRuntime {
             let wal_settings_reopen = storage_cfg.reversible_wal_settings(&config.data_dir);
             let reopen_mdbx_durability = state_durability.state_mdbx_durability();
             let reopen_l1_cfg = l1_cache_cfg.clone();
+            let reopen_expected_identity = expected_identity.clone();
             let (reopened_state, reopened_wal_guard) =
                 tokio::task::spawn_blocking(move || -> Result<_> {
                     let (limits, wal_guard) = open_node_reversible_wal(&wal_settings_reopen)?;
@@ -6806,6 +6912,9 @@ impl NodeRuntime {
                             "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
                         );
                         state
+                            .verify_or_stamp_identity(&reopen_expected_identity)
+                            .context("failed verifying/stamping state identity after snapshot bulk import")?;
+                        state
                             .sync_backend()
                             .context("failed syncing state after snapshot bulk import")?;
                         OpenedChainState::MdbxCached {
@@ -6824,6 +6933,9 @@ impl NodeRuntime {
                                 .context("failed checking snapshot load sentinel after bulk import")?,
                             "snapshot import returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
                         );
+                        state
+                            .verify_or_stamp_identity(&reopen_expected_identity)
+                            .context("failed verifying/stamping state identity after snapshot bulk import")?;
                         state
                             .sync_backend()
                             .context("failed syncing state after snapshot bulk import")?;
@@ -10177,6 +10289,8 @@ pub(crate) fn open_runtime_ship_store(
     } else {
         storage_cfg.ship_format
     };
+    let expected_identity =
+        PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
     let ship_opts = ShipDiskStoreOptions {
         format: ship_effective_format,
         retain_blocks,
@@ -10196,6 +10310,7 @@ pub(crate) fn open_runtime_ship_store(
             finality_data: config.finality_data_history,
         },
         chunk_sync: storage_cfg.durability.ship.zstd_chunk_sync(),
+        expected_identity: Some(expected_identity),
         ..ShipDiskStoreOptions::default()
     };
     if let Some(lib) = initial_committed_lib {
@@ -10346,6 +10461,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 ) {
     let mut ready_tx = Some(ready_tx);
     let init_res = (|| -> Result<Option<(Box<WriterContext<B>>, WriterStartupState)>> {
+        let expected_identity =
+            PersistedIdentity::for_profile(config.spec.extensions.profile, config.chain_id);
         let mut boot_is_genesis = false;
         let mut genesis_raw_block: Option<Vec<u8>> = None;
         let resumed_checkpoint = match bootstrap_source {
@@ -10424,6 +10541,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     "snapshot import from {} returned but the state still carries the in-progress snapshot load sentinel; refusing to use it",
                     snap_path.display()
                 );
+                state
+                    .verify_or_stamp_identity(&expected_identity)
+                    .context("failed verifying/stamping state identity after snapshot import")?;
                 if let Some(marker) = import_marker {
                     state
                         .sync_backend()
@@ -10473,6 +10593,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                             )?,
                             "genesis bootstrap returned but the state still carries the in-progress snapshot load sentinel; refusing to use it"
                         );
+                        state
+                            .verify_or_stamp_identity(&expected_identity)
+                            .context("failed verifying/stamping state identity after Savanna genesis bootstrap")?;
                         if let Some(marker) = import_marker {
                             state
                                 .sync_backend()
@@ -10529,6 +10652,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                             );
                         }
                         seed_res.context("failed seeding persistent legacy genesis state")?;
+                        state
+                            .verify_or_stamp_identity(&expected_identity)
+                            .context("failed verifying/stamping state identity after legacy genesis bootstrap")?;
                         if let Some(marker) = import_marker {
                             let marker_path = marker.path().to_path_buf();
                             marker.complete().with_context(|| {

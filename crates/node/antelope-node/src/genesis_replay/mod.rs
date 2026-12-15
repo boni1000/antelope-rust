@@ -18,7 +18,7 @@ use crate::{
     ship_server::BlockPosition,
     ship_store::ShipStreamMask,
 };
-use antelope_primitives::{Checksum256, FcDecode, FcEncode, SignedBlock};
+use antelope_primitives::{Checksum256, FcDecode, FcEncode, PersistedIdentity, SignedBlock};
 use anyhow::{Context, Result, ensure};
 use archive::GenesisReplayArchive;
 
@@ -120,6 +120,20 @@ where
         check_interval,
         probe_timeout,
     )?;
+    let expected_identity =
+        PersistedIdentity::for_profile(spec.extensions.profile, genesis.chain_id);
+    if let Some(log_cid) = crate::store_identity::inspect_block_log_chain_id_read_only(
+        &blocks_dir,
+        blocks_retained_dir.as_deref(),
+    )? && log_cid != expected_identity.chain_id
+    {
+        anyhow::bail!(
+            "finalized block log at {} belongs to chain_id {log_cid}, refusing to backfill SHiP for chain_id {}",
+            blocks_dir.display(),
+            expected_identity.chain_id
+        );
+    }
+
     let blocks = BlockLog::open_with_config(
         &blocks_dir,
         BlockLogConfig::default()
@@ -154,6 +168,7 @@ where
             sync_on_append: false,
             chain_id: Some(genesis.chain_id),
             streams,
+            expected_identity: Some(expected_identity),
             ..Default::default()
         },
     )?;

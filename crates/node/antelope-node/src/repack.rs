@@ -615,6 +615,7 @@ where
     .map_err(map_disk_guard_start_error)?;
 
     let detected_src = resolve_ship_source_format(&opts.src_dir, opts.src_format)?;
+    let src_identity = ShipDiskStore::read_persisted_identity(&opts.src_dir)?;
     let src = ShipSource::open_ro(&opts.src_dir, detected_src)?;
 
     let (Some(src_first), Some(src_last)) = (src.first_block_num(), src.last_block_num()) else {
@@ -715,6 +716,10 @@ where
         })?;
         dst.finish(range_last, opts.max_retained_files.is_none())?;
     } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
+
+    if let Some(ref identity) = src_identity {
+        ShipDiskStore::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
+    }
 
     let verified_blocks = if opts.verify_after {
         verify_repacked_ship(&src, opts, range_first, range_last, include_raw_in_dst)?
@@ -2260,6 +2265,9 @@ enum ShipSource {
 
 impl ShipSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        // Read-only open verifies `ship_identity.bin` if present (fail closed on corruption)
+        // and never stamps an unstamped directory.
+        let _ = ShipDiskStore::read_persisted_identity(dir)?;
         match format {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1ShipReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {
@@ -2323,6 +2331,99 @@ impl ShipSource {
             Self::NativeV2(s) => Ok(s.get_ship_block(block_num)?),
             Self::Spring(s) => Ok(s.get_block(block_num)?),
         }
+    }
+}
+
+/// Strictly read-only probe comparing an overlapping block height's `block_id` between a
+/// co-located block log (`NativeV1`, `NativeV2`, `Spring`, or `Hybrid`) and an unstamped SHiP
+/// store (`NativeV1`, `NativeV2`, or `Spring`) that carries no recorded manifest `chain_id`.
+///
+/// Prefers the earliest overlapping block height (`overlap_start`) so a legitimate reversible
+/// tip fork does not trigger a false positive while a cross-chain SHiP archive fails closed.
+/// Returns `None` if either store is empty, has no overlap, or cannot be probed read-only
+/// (e.g., pending tail recovery). Never creates files, acquires write locks, or mutates disk.
+pub(crate) fn probe_colocated_block_log_ship_overlap_ro(
+    blocks_dir: &Path,
+    blocks_retained_dir: Option<&Path>,
+    ship_dir: &Path,
+    ship_retained_dir: Option<&Path>,
+) -> Option<(u32, Checksum256, Checksum256)> {
+    use crate::block_log::BlockLogFormat;
+    use crate::ship_store::ShipStorageFormat;
+
+    let ship_fmt =
+        crate::ship_store::detect_ship_storage_format_with_retained(ship_dir, ship_retained_dir)
+            .ok()??;
+    let ship_repack_fmt = match ship_fmt {
+        ShipStorageFormat::NativeV1 => RepackFormat::NativeV1,
+        ShipStorageFormat::NativeV2 => RepackFormat::NativeV2,
+        ShipStorageFormat::Spring => RepackFormat::Spring,
+        ShipStorageFormat::Hybrid | ShipStorageFormat::Auto => return None,
+    };
+    let ship_src = ShipSource::open_ro(ship_dir, ship_repack_fmt).ok()?;
+    let (s_first, s_last) = (ship_src.first_block_num()?, ship_src.last_block_num()?);
+
+    let probe_source = |blocks_src: &BlocksSource| -> Option<(u32, Checksum256, Checksum256)> {
+        let (b_first, b_last) = (blocks_src.first_block_num()?, blocks_src.last_block_num()?);
+        let overlap_start = b_first.max(s_first);
+        let overlap_end = b_last.min(s_last);
+        if overlap_start > overlap_end {
+            return None;
+        }
+        for height in [overlap_start, overlap_end] {
+            if let Ok(Some(b_id)) = blocks_src.get_block_id_by_num(height)
+                && let Ok(Some(s_id)) = ship_src.get_block_id(height)
+            {
+                return Some((height, b_id, s_id));
+            }
+        }
+        None
+    };
+
+    let blocks_fmt =
+        crate::block_log::detect_on_disk_format(blocks_dir, blocks_retained_dir).ok()??;
+    match blocks_fmt {
+        BlockLogFormat::NativeV1 => {
+            let src = BlocksSource::open_ro(blocks_dir, RepackFormat::NativeV1).ok()?;
+            probe_source(&src)
+        }
+        BlockLogFormat::NativeV2 => {
+            let src = BlocksSource::open_ro(blocks_dir, RepackFormat::NativeV2).ok()?;
+            probe_source(&src)
+        }
+        BlockLogFormat::Spring => {
+            let src = BlocksSource::open_ro(blocks_dir, RepackFormat::Spring).ok()?;
+            probe_source(&src)
+        }
+        BlockLogFormat::Hybrid => {
+            // Check the read-only Spring prefix first (earliest finalized history), then cutoff
+            // manifest block ID, then active NativeV2 segments.
+            let cutoff_path = blocks_dir.join(crate::block_log::HYBRID_CUTOFF_FILENAME);
+            if let Ok(raw) = fs::read_to_string(&cutoff_path)
+                && let Ok(manifest) = toml::from_str::<crate::block_log::HybridCutoffManifest>(&raw)
+            {
+                let spring_dir = Path::new(&manifest.spring_dir);
+                if spring_dir.is_dir()
+                    && let Ok(src) = BlocksSource::open_ro(spring_dir, RepackFormat::Spring)
+                    && let Some(hit) = probe_source(&src)
+                {
+                    return Some(hit);
+                }
+                if manifest.cutoff_block >= s_first
+                    && manifest.cutoff_block <= s_last
+                    && let Ok(cutoff_id) = Checksum256::from_str(manifest.cutoff_block_id.trim())
+                    && !cutoff_id.is_zero()
+                    && let Ok(Some(s_id)) = ship_src.get_block_id(manifest.cutoff_block)
+                {
+                    return Some((manifest.cutoff_block, cutoff_id, s_id));
+                }
+            }
+            if let Ok(src) = BlocksSource::open_ro(blocks_dir, RepackFormat::NativeV2) {
+                return probe_source(&src);
+            }
+            None
+        }
+        BlockLogFormat::Auto => None,
     }
 }
 

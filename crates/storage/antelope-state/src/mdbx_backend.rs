@@ -20,11 +20,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use antelope_primitives::PersistedIdentity;
 use libmdbx::{DatabaseOptions, Mode, PageSize, ReadWriteOptions, SyncMode, WriteFlags};
 
 use crate::backend::{
-    BulkLoadWriter, DurabilityMode, FinalizedBackend, MvccScanPage, MvccWatermark,
-    SCAN_PAGE_INITIAL_CAP_MAX, SlotScanVisitor, SlotVisitor, StorageWriteOp, decode_watermark_pair,
+    BulkLoadWriter, DurabilityMode, FinalizedBackend, IDENTITY_META_KEY, IDENTITY_META_TABLE_NAME,
+    MvccScanPage, MvccWatermark, RESERVED_WIRE_SLOT_TABLE_NAMES, SCAN_PAGE_INITIAL_CAP_MAX,
+    SlotScanVisitor, SlotVisitor, StorageWriteOp, decode_watermark_pair,
 };
 use crate::snapshot_io::{SnapshotInput, SnapshotLoadOptions, SnapshotLoadSummary};
 use crate::state::{ChainState, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY};
@@ -51,7 +53,12 @@ const DEFAULT_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024;
 /// Default maximum simultaneous MVCC readers (`126` standard MDBX reader-table slots).
 const DEFAULT_MAX_READERS: u32 = 126;
 
-/// Default maximum named tables (`64 >= NUM_STORAGE_SLOTS (34)`).
+/// Minimum named tables required by MDBX: all 34 physical [`StorageSlot`]s + 1 dedicated
+/// [`IDENTITY_META_TABLE_NAME`] DBI + 2 permanently retired Wire DBIs (`wire_kv`,
+/// `wire_kv_index`) probed during unstamped Spring migration checks.
+const MIN_MDBX_MAX_TABLES: u64 = (NUM_STORAGE_SLOTS + 3) as u64;
+
+/// Default maximum named tables (`64 >= MIN_MDBX_MAX_TABLES (37)`).
 const DEFAULT_MAX_TABLES: u64 = 64;
 
 /// Configuration options for opening an [`MdbxBackend`].
@@ -65,7 +72,7 @@ pub struct MdbxOptions {
     pub growth_step_bytes: usize,
     /// Maximum concurrent MVCC readers (default: `126`).
     pub max_readers: u32,
-    /// Maximum named tables (clamped to `>= NUM_STORAGE_SLOTS`; default: `64`).
+    /// Maximum named tables (clamped to `>= NUM_STORAGE_SLOTS + 3`; default: `64`).
     pub max_tables: u64,
     /// Optional page size in bytes when creating a brand-new MDBX environment (`None` = OS
     /// default page size, preserving exact existing Spring-family database layout). Ignored
@@ -210,18 +217,22 @@ mod ffi_bridge {
         THREAD_SHARD.with(|&idx| idx)
     }
 
-    /// Sole owner of the `libmdbx` environment, its 34 perma-opened table handles, and its
-    /// sharded pool of reset `RO` transactions.
+    /// Sole owner of the `libmdbx` environment, its 34 perma-opened table handles (in RW mode),
+    /// and its sharded pool of reset `RO` transactions.
     pub(super) struct MdbxEnvOwner {
         /// Sharded parked (`mdbx_txn_reset`) `RO` transactions — declared BEFORE `db` AND
         /// explicitly drained in `Drop::drop` so every `MDBX_txn` aborts before `MDBX_env` closes.
         ro_pool: [Mutex<Option<MdbxTransaction<'static, RO, MdbxWriteKind>>>; RO_POOL_SHARDS],
-        /// Permanently opened `MDBX_dbi` table handles across all 34 [`StorageSlot`]s.
-        tables: [Table<'static>; NUM_STORAGE_SLOTS],
+        /// Permanently opened `MDBX_dbi` table handles across all 34 [`StorageSlot`]s (`Some` in
+        /// read-write mode; `None` in strictly read-only mode where existing tables are opened
+        /// lazily on `RO` transactions without mutating the database).
+        tables: Option<[Table<'static>; NUM_STORAGE_SLOTS]>,
         /// Sole-owner heap-pinned `libmdbx` environment (never cloned; dropped LAST).
         db: Arc<MdbxDatabase<MdbxWriteKind>>,
         /// Monotonic unique ID distinguishing multiple `MdbxBackend` instances on one thread.
         env_id: u64,
+        /// `true` iff opened in `Mode::ReadOnly` (`MDBX_RDONLY`).
+        read_only: bool,
         txns_created: AtomicU64,
         txns_renewed: AtomicU64,
         txns_reset: AtomicU64,
@@ -399,14 +410,51 @@ mod ffi_bridge {
 
             Ok(Self {
                 ro_pool: std::array::from_fn(|_| Mutex::new(None)),
-                tables,
+                tables: Some(tables),
                 db,
                 env_id: NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed),
+                read_only: false,
                 txns_created: AtomicU64::new(0),
                 txns_renewed: AtomicU64::new(0),
                 txns_reset: AtomicU64::new(0),
                 bulk_restore_poisoned: AtomicBool::new(false),
             })
+        }
+
+        pub(super) fn open_read_only(
+            dir_path: &Path,
+            db_opts: DatabaseOptions,
+        ) -> Result<Self, StateError> {
+            let db = Arc::new(
+                MdbxDatabase::<MdbxWriteKind>::open_with_options(dir_path, db_opts)
+                    .map_err(|e| map_mdbx_err("open_read_only", e))?,
+            );
+            Ok(Self {
+                ro_pool: std::array::from_fn(|_| Mutex::new(None)),
+                tables: None,
+                db,
+                env_id: NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed),
+                read_only: true,
+                txns_created: AtomicU64::new(0),
+                txns_renewed: AtomicU64::new(0),
+                txns_reset: AtomicU64::new(0),
+                bulk_restore_poisoned: AtomicBool::new(false),
+            })
+        }
+
+        #[inline]
+        pub(super) const fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        #[inline]
+        pub(super) fn ensure_writable(&self, op: &'static str) -> Result<(), StateError> {
+            if self.read_only {
+                return Err(StateError::Backend(format!(
+                    "mdbx backend is opened read-only; refusing {op}"
+                )));
+            }
+            Ok(())
         }
 
         #[inline]
@@ -702,6 +750,7 @@ mod ffi_bridge {
         }
 
         pub(super) fn begin_bulk_load(&self) -> Result<MdbxBulkLoadWriter<'_>, StateError> {
+            self.ensure_writable("begin_bulk_load")?;
             self.ensure_not_bulk_poisoned()?;
             self.unpin_current_thread();
             let env_guard = BulkEnvGuard::enter(self)?;
@@ -720,7 +769,28 @@ mod ffi_bridge {
 
         #[inline]
         pub(super) fn table_for(&self, slot: StorageSlot) -> &Table<'_> {
-            &self.tables[slot as usize]
+            &self
+                .tables
+                .as_ref()
+                .expect("table_for called on writable MdbxEnvOwner")[slot as usize]
+        }
+
+        #[inline]
+        pub(super) fn with_ro_slot_table<R>(
+            &self,
+            txn: &MdbxTransaction<'static, RO, MdbxWriteKind>,
+            slot: StorageSlot,
+            ctx: &'static str,
+            f: impl FnOnce(&Table<'_>) -> Result<R, StateError>,
+        ) -> Result<Option<R>, StateError> {
+            if let Some(ref tables) = self.tables {
+                return Ok(Some(f(&tables[slot as usize])?));
+            }
+            match txn.open_table(Some(slot.table_name())) {
+                Ok(tbl) => Ok(Some(f(&tbl)?)),
+                Err(MdbxError::NotFound) => Ok(None),
+                Err(err) => Err(map_mdbx_err(ctx, err)),
+            }
         }
 
         pub(super) fn ro_pool_stats(&self) -> MdbxRoPoolStats {
@@ -1963,6 +2033,102 @@ impl FinalizedBackend for MdbxWriteMapBulkBackend {
     fn disk_bytes(&self) -> u64 {
         dir_disk_bytes(&self.dir_path)
     }
+
+    fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+        let ro = self
+            .env
+            .db()
+            .begin_ro_txn()
+            .map_err(|e| map_mdbx_err("writemap read_persisted_identity begin_ro_txn", e))?;
+        match ro.open_table(Some(IDENTITY_META_TABLE_NAME)) {
+            Ok(tbl) => {
+                let val: Option<Cow<'_, [u8]>> = ro
+                    .get(&tbl, IDENTITY_META_KEY)
+                    .map_err(|e| map_mdbx_err("writemap read_persisted_identity get", e))?;
+                match val {
+                    None => Ok(None),
+                    Some(raw) => PersistedIdentity::decode_exact(raw.as_ref())
+                        .map(Some)
+                        .map_err(|e| {
+                            StateError::InvalidOperation(format!(
+                                "corrupt persisted state identity in '{}': {e}",
+                                self.dir_path.display()
+                            ))
+                        }),
+                }
+            }
+            Err(libmdbx::Error::NotFound) => Ok(None),
+            Err(e) => Err(map_mdbx_err(
+                "writemap read_persisted_identity open_table",
+                e,
+            )),
+        }
+    }
+
+    fn write_persisted_identity(&self, identity: &PersistedIdentity) -> Result<(), StateError> {
+        self.env.ensure_not_bulk_poisoned()?;
+        let encoded = identity.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state identity: {e}"))
+        })?;
+        let rw = self
+            .env
+            .db()
+            .begin_rw_txn()
+            .map_err(|e| map_mdbx_err("writemap write_persisted_identity begin_rw_txn", e))?;
+        let tbl = rw
+            .create_table(Some(IDENTITY_META_TABLE_NAME), libmdbx::TableFlags::empty())
+            .map_err(|e| map_mdbx_err("writemap write_persisted_identity create_table", e))?;
+        rw.put(&tbl, IDENTITY_META_KEY, &encoded, WriteFlags::UPSERT)
+            .map_err(|e| map_mdbx_err("writemap write_persisted_identity put", e))?;
+        rw.commit()
+            .map_err(|e| map_mdbx_err("writemap write_persisted_identity commit", e))?;
+        let _ = self
+            .env
+            .db()
+            .sync(true)
+            .map_err(|e| map_mdbx_err("writemap write_persisted_identity sync", e))?;
+        Ok(())
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        let ro = self
+            .env
+            .db()
+            .begin_ro_txn()
+            .map_err(|e| map_mdbx_err("writemap is_empty_finalized begin_ro_txn", e))?;
+        for slot in StorageSlot::ALL {
+            let stat = ro
+                .table_stat(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("writemap is_empty_finalized table_stat", e))?;
+            if stat.entries() > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        let ro = self
+            .env
+            .db()
+            .begin_ro_txn()
+            .map_err(|e| map_mdbx_err("writemap reserved wire slot begin_ro_txn", e))?;
+        for table_name in RESERVED_WIRE_SLOT_TABLE_NAMES {
+            match ro.open_table(Some(table_name)) {
+                Ok(tbl) => {
+                    let stat = ro
+                        .table_stat(&tbl)
+                        .map_err(|e| map_mdbx_err("writemap reserved wire slot table_stat", e))?;
+                    if stat.entries() > 0 {
+                        return Ok(true);
+                    }
+                }
+                Err(libmdbx::Error::NotFound) => continue,
+                Err(e) => return Err(map_mdbx_err("writemap reserved wire slot open_table", e)),
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Production `libmdbx 0.9` embedded writable-mmap B+tree finalized backend with MVCC across all
@@ -2037,7 +2203,7 @@ impl MdbxBackend {
             )));
         }
 
-        let max_tables = options.max_tables.max(NUM_STORAGE_SLOTS as u64);
+        let max_tables = options.max_tables.max(MIN_MDBX_MAX_TABLES);
         let max_readers = options.max_readers.max(RO_POOL_SHARDS as u32);
         let page_size = if dir_path.join("mdbx.dat").exists() {
             None
@@ -2086,6 +2252,64 @@ impl MdbxBackend {
         })
     }
 
+    /// Opens an existing `libmdbx 0.9` state database directory strictly read-only (`MDBX_RDONLY`)
+    /// without creating directories, running write transactions, or stamping identity metadata.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StateError> {
+        Self::open_read_only_with_options(path, MdbxOptions::default())
+    }
+
+    /// Opens an existing `libmdbx 0.9` state database directory strictly read-only with explicit
+    /// table/reader limits.
+    pub fn open_read_only_with_options(
+        path: impl AsRef<Path>,
+        options: MdbxOptions,
+    ) -> Result<Self, StateError> {
+        let dir_path = path.as_ref().to_path_buf();
+        if !dir_path.join("mdbx.dat").is_file() {
+            return Err(StateError::Backend(format!(
+                "mdbx read-only open failed: '{}' does not contain mdbx.dat",
+                dir_path.display()
+            )));
+        }
+
+        let max_tables = options.max_tables.max(MIN_MDBX_MAX_TABLES);
+        let max_readers = options.max_readers.max(RO_POOL_SHARDS as u32);
+        let db_opts = DatabaseOptions {
+            max_tables: Some(max_tables),
+            max_readers: Some(max_readers),
+            page_size: None,
+            mode: Mode::ReadOnly,
+            no_rdahead: true,
+            no_meminit: true,
+            liforeclaim: false,
+            ..DatabaseOptions::default()
+        };
+
+        let env = Arc::new(MdbxEnvOwner::open_read_only(&dir_path, db_opts)?);
+        if let Some(required_max_key_size) = options.min_max_key_size_bytes {
+            let actual_max_key_size = env.max_key_size()?;
+            if actual_max_key_size < required_max_key_size {
+                let actual_page_size = env.page_size().unwrap_or(0);
+                return Err(StateError::Backend(format!(
+                    "mdbx environment '{}' has max_key_size={actual_max_key_size} B (page_size={actual_page_size} B), which is below required minimum {required_max_key_size} B; recreate the database with a larger page size",
+                    dir_path.display()
+                )));
+            }
+        }
+
+        Ok(Self {
+            env,
+            dir_path,
+            durability: DurabilityMode::Durable,
+        })
+    }
+
+    /// Returns `true` iff this handle was opened strictly read-only (`MDBX_RDONLY`).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.env.is_read_only()
+    }
+
     /// Exclusively imports a Spring v8 or Leap v6 snapshot directly into `path` using
     /// `MDBX_WRITEMAP` + `MDBX_SAFE_NOSYNC` + `MDBX_APPEND` (zero `malloc` shadow pages, zero
     /// `txn_dpl_search`, zero `pwrite` double-copy), then durably syncs (`db.sync(true)`) and
@@ -2120,7 +2344,7 @@ impl MdbxBackend {
             )));
         }
 
-        let max_tables = options.max_tables.max(NUM_STORAGE_SLOTS as u64);
+        let max_tables = options.max_tables.max(MIN_MDBX_MAX_TABLES);
         let max_readers = options.max_readers.max(RO_POOL_SHARDS as u32);
         let page_size = if dir_path.join("mdbx.dat").exists() {
             None
@@ -2230,10 +2454,14 @@ impl MdbxBackend {
 impl FinalizedBackend for MdbxBackend {
     fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
         self.env.with_ro_txn(|txn| {
-            let val: Option<Cow<'_, [u8]>> = txn
-                .get(self.env.table_for(slot), key)
-                .map_err(|e| map_mdbx_err("get", e))?;
-            Ok(val.map(Cow::into_owned))
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "get open_table", |tbl| {
+                    let val: Option<Cow<'_, [u8]>> =
+                        txn.get(tbl, key).map_err(|e| map_mdbx_err("get", e))?;
+                    Ok(val.map(Cow::into_owned))
+                })?
+                .flatten())
         })
     }
 
@@ -2244,15 +2472,20 @@ impl FinalizedBackend for MdbxBackend {
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, StateError> {
         self.env.with_ro_txn(|txn| {
-            let val: Option<Cow<'_, [u8]>> = txn
-                .get(self.env.table_for(slot), key)
-                .map_err(|e| map_mdbx_err("get_with_bytes", e))?;
-            if let Some(bytes) = val {
-                f(bytes.as_ref());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "get_with_bytes open_table", |tbl| {
+                    let val: Option<Cow<'_, [u8]>> = txn
+                        .get(tbl, key)
+                        .map_err(|e| map_mdbx_err("get_with_bytes", e))?;
+                    if let Some(bytes) = val {
+                        f(bytes.as_ref());
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?
+                .unwrap_or(false))
         })
     }
 
@@ -2271,24 +2504,29 @@ impl FinalizedBackend for MdbxBackend {
         f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<bool, StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("lower_bound_with_bytes cursor", e))?;
-            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
-                cursor
-                    .first()
-                    .map_err(|e| map_mdbx_err("lower_bound_with_bytes first", e))?
-            } else {
-                cursor
-                    .set_range(target)
-                    .map_err(|e| map_mdbx_err("lower_bound_with_bytes set_range", e))?
-            };
-            if let Some((k, v)) = entry {
-                f(k.as_ref(), v.as_ref());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "lower_bound_with_bytes open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("lower_bound_with_bytes cursor", e))?;
+                    let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                        cursor
+                            .first()
+                            .map_err(|e| map_mdbx_err("lower_bound_with_bytes first", e))?
+                    } else {
+                        cursor
+                            .set_range(target)
+                            .map_err(|e| map_mdbx_err("lower_bound_with_bytes set_range", e))?
+                    };
+                    if let Some((k, v)) = entry {
+                        f(k.as_ref(), v.as_ref());
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?
+                .unwrap_or(false))
         })
     }
 
@@ -2299,31 +2537,36 @@ impl FinalizedBackend for MdbxBackend {
         f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<bool, StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("upper_bound_with_bytes cursor", e))?;
-            let first: Option<MdbxPair<'_>> = if target.is_empty() {
-                cursor
-                    .first()
-                    .map_err(|e| map_mdbx_err("upper_bound_with_bytes first", e))?
-            } else {
-                cursor
-                    .set_range(target)
-                    .map_err(|e| map_mdbx_err("upper_bound_with_bytes set_range", e))?
-            };
-            let entry = match first {
-                Some((k, v)) if k.as_ref() > target => Some((k, v)),
-                Some(_) => cursor
-                    .next()
-                    .map_err(|e| map_mdbx_err("upper_bound_with_bytes next", e))?,
-                None => None,
-            };
-            if let Some((k, v)) = entry {
-                f(k.as_ref(), v.as_ref());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "upper_bound_with_bytes open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("upper_bound_with_bytes cursor", e))?;
+                    let first: Option<MdbxPair<'_>> = if target.is_empty() {
+                        cursor
+                            .first()
+                            .map_err(|e| map_mdbx_err("upper_bound_with_bytes first", e))?
+                    } else {
+                        cursor
+                            .set_range(target)
+                            .map_err(|e| map_mdbx_err("upper_bound_with_bytes set_range", e))?
+                    };
+                    let entry = match first {
+                        Some((k, v)) if k.as_ref() > target => Some((k, v)),
+                        Some(_) => cursor
+                            .next()
+                            .map_err(|e| map_mdbx_err("upper_bound_with_bytes next", e))?,
+                        None => None,
+                    };
+                    if let Some((k, v)) = entry {
+                        f(k.as_ref(), v.as_ref());
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?
+                .unwrap_or(false))
         })
     }
 
@@ -2337,26 +2580,31 @@ impl FinalizedBackend for MdbxBackend {
             return Ok(false);
         }
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("prev_before_with_bytes cursor", e))?;
-            let entry: Option<MdbxPair<'_>> = match cursor
-                .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
-                .map_err(|e| map_mdbx_err("prev_before_with_bytes set_range", e))?
-            {
-                Some(_) => cursor
-                    .prev()
-                    .map_err(|e| map_mdbx_err("prev_before_with_bytes prev", e))?,
-                None => cursor
-                    .last()
-                    .map_err(|e| map_mdbx_err("prev_before_with_bytes last", e))?,
-            };
-            if let Some((k, v)) = entry {
-                f(k.as_ref(), v.as_ref());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "prev_before_with_bytes open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("prev_before_with_bytes cursor", e))?;
+                    let entry: Option<MdbxPair<'_>> = match cursor
+                        .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
+                        .map_err(|e| map_mdbx_err("prev_before_with_bytes set_range", e))?
+                    {
+                        Some(_) => cursor
+                            .prev()
+                            .map_err(|e| map_mdbx_err("prev_before_with_bytes prev", e))?,
+                        None => cursor
+                            .last()
+                            .map_err(|e| map_mdbx_err("prev_before_with_bytes last", e))?,
+                    };
+                    if let Some((k, v)) = entry {
+                        f(k.as_ref(), v.as_ref());
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?
+                .unwrap_or(false))
         })
     }
 
@@ -2367,28 +2615,33 @@ impl FinalizedBackend for MdbxBackend {
         f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<bool, StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("prev_le_with_bytes cursor", e))?;
-            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
-                match cursor
-                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                    .map_err(|e| map_mdbx_err("prev_le_with_bytes first", e))?
-                {
-                    Some((k, v)) if k.is_empty() => Some((k, v)),
-                    _ => None,
-                }
-            } else {
-                cursor
-                    .set_upperbound(target)
-                    .map_err(|e| map_mdbx_err("prev_le_with_bytes set_upperbound", e))?
-            };
-            if let Some((k, v)) = entry {
-                f(k.as_ref(), v.as_ref());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "prev_le_with_bytes open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("prev_le_with_bytes cursor", e))?;
+                    let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                        match cursor
+                            .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                            .map_err(|e| map_mdbx_err("prev_le_with_bytes first", e))?
+                        {
+                            Some((k, v)) if k.is_empty() => Some((k, v)),
+                            _ => None,
+                        }
+                    } else {
+                        cursor
+                            .set_upperbound(target)
+                            .map_err(|e| map_mdbx_err("prev_le_with_bytes set_upperbound", e))?
+                    };
+                    if let Some((k, v)) = entry {
+                        f(k.as_ref(), v.as_ref());
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?
+                .unwrap_or(false))
         })
     }
 
@@ -2399,26 +2652,31 @@ impl FinalizedBackend for MdbxBackend {
         f: SlotScanVisitor<'_>,
     ) -> Result<(), StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("lower_bound_while cursor", e))?;
-            let mut entry: Option<MdbxPair<'_>> = if target.is_empty() {
-                cursor
-                    .first()
-                    .map_err(|e| map_mdbx_err("lower_bound_while first", e))?
-            } else {
-                cursor
-                    .set_range(target)
-                    .map_err(|e| map_mdbx_err("lower_bound_while set_range", e))?
-            };
-            while let Some((k, v)) = entry {
-                if f(k.as_ref(), v.as_ref()).is_break() {
-                    break;
-                }
-                entry = cursor
-                    .next()
-                    .map_err(|e| map_mdbx_err("lower_bound_while next", e))?;
-            }
+            let _ =
+                self.env
+                    .with_ro_slot_table(txn, slot, "lower_bound_while open_table", |tbl| {
+                        let mut cursor = txn
+                            .cursor(tbl)
+                            .map_err(|e| map_mdbx_err("lower_bound_while cursor", e))?;
+                        let mut entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                            cursor
+                                .first()
+                                .map_err(|e| map_mdbx_err("lower_bound_while first", e))?
+                        } else {
+                            cursor
+                                .set_range(target)
+                                .map_err(|e| map_mdbx_err("lower_bound_while set_range", e))?
+                        };
+                        while let Some((k, v)) = entry {
+                            if f(k.as_ref(), v.as_ref()).is_break() {
+                                break;
+                            }
+                            entry = cursor
+                                .next()
+                                .map_err(|e| map_mdbx_err("lower_bound_while next", e))?;
+                        }
+                        Ok(())
+                    })?;
             Ok(())
         })
     }
@@ -2430,33 +2688,38 @@ impl FinalizedBackend for MdbxBackend {
         f: SlotScanVisitor<'_>,
     ) -> Result<(), StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("upper_bound_while cursor", e))?;
-            let first: Option<MdbxPair<'_>> = if target.is_empty() {
-                cursor
-                    .first()
-                    .map_err(|e| map_mdbx_err("upper_bound_while first", e))?
-            } else {
-                cursor
-                    .set_range(target)
-                    .map_err(|e| map_mdbx_err("upper_bound_while set_range", e))?
-            };
-            let mut entry = match first {
-                Some((k, v)) if k.as_ref() > target => Some((k, v)),
-                Some(_) => cursor
-                    .next()
-                    .map_err(|e| map_mdbx_err("upper_bound_while next", e))?,
-                None => None,
-            };
-            while let Some((k, v)) = entry {
-                if f(k.as_ref(), v.as_ref()).is_break() {
-                    break;
-                }
-                entry = cursor
-                    .next()
-                    .map_err(|e| map_mdbx_err("upper_bound_while next", e))?;
-            }
+            let _ =
+                self.env
+                    .with_ro_slot_table(txn, slot, "upper_bound_while open_table", |tbl| {
+                        let mut cursor = txn
+                            .cursor(tbl)
+                            .map_err(|e| map_mdbx_err("upper_bound_while cursor", e))?;
+                        let first: Option<MdbxPair<'_>> = if target.is_empty() {
+                            cursor
+                                .first()
+                                .map_err(|e| map_mdbx_err("upper_bound_while first", e))?
+                        } else {
+                            cursor
+                                .set_range(target)
+                                .map_err(|e| map_mdbx_err("upper_bound_while set_range", e))?
+                        };
+                        let mut entry = match first {
+                            Some((k, v)) if k.as_ref() > target => Some((k, v)),
+                            Some(_) => cursor
+                                .next()
+                                .map_err(|e| map_mdbx_err("upper_bound_while next", e))?,
+                            None => None,
+                        };
+                        while let Some((k, v)) = entry {
+                            if f(k.as_ref(), v.as_ref()).is_break() {
+                                break;
+                            }
+                            entry = cursor
+                                .next()
+                                .map_err(|e| map_mdbx_err("upper_bound_while next", e))?;
+                        }
+                        Ok(())
+                    })?;
             Ok(())
         })
     }
@@ -2471,28 +2734,33 @@ impl FinalizedBackend for MdbxBackend {
             return Ok(());
         }
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("prev_before_while cursor", e))?;
-            let mut entry: Option<MdbxPair<'_>> = match cursor
-                .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
-                .map_err(|e| map_mdbx_err("prev_before_while set_range", e))?
-            {
-                Some(_) => cursor
-                    .prev()
-                    .map_err(|e| map_mdbx_err("prev_before_while prev", e))?,
-                None => cursor
-                    .last()
-                    .map_err(|e| map_mdbx_err("prev_before_while last", e))?,
-            };
-            while let Some((k, v)) = entry {
-                if f(k.as_ref(), v.as_ref()).is_break() {
-                    break;
-                }
-                entry = cursor
-                    .prev()
-                    .map_err(|e| map_mdbx_err("prev_before_while prev", e))?;
-            }
+            let _ =
+                self.env
+                    .with_ro_slot_table(txn, slot, "prev_before_while open_table", |tbl| {
+                        let mut cursor = txn
+                            .cursor(tbl)
+                            .map_err(|e| map_mdbx_err("prev_before_while cursor", e))?;
+                        let mut entry: Option<MdbxPair<'_>> = match cursor
+                            .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
+                            .map_err(|e| map_mdbx_err("prev_before_while set_range", e))?
+                        {
+                            Some(_) => cursor
+                                .prev()
+                                .map_err(|e| map_mdbx_err("prev_before_while prev", e))?,
+                            None => cursor
+                                .last()
+                                .map_err(|e| map_mdbx_err("prev_before_while last", e))?,
+                        };
+                        while let Some((k, v)) = entry {
+                            if f(k.as_ref(), v.as_ref()).is_break() {
+                                break;
+                            }
+                            entry = cursor
+                                .prev()
+                                .map_err(|e| map_mdbx_err("prev_before_while prev", e))?;
+                        }
+                        Ok(())
+                    })?;
             Ok(())
         })
     }
@@ -2504,30 +2772,35 @@ impl FinalizedBackend for MdbxBackend {
         f: SlotScanVisitor<'_>,
     ) -> Result<(), StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("prev_le_while cursor", e))?;
-            let mut entry: Option<MdbxPair<'_>> = if target.is_empty() {
-                match cursor
-                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                    .map_err(|e| map_mdbx_err("prev_le_while first", e))?
-                {
-                    Some((k, v)) if k.is_empty() => Some((k, v)),
-                    _ => None,
-                }
-            } else {
-                cursor
-                    .set_upperbound(target)
-                    .map_err(|e| map_mdbx_err("prev_le_while set_upperbound", e))?
-            };
-            while let Some((k, v)) = entry {
-                if f(k.as_ref(), v.as_ref()).is_break() {
-                    break;
-                }
-                entry = cursor
-                    .prev()
-                    .map_err(|e| map_mdbx_err("prev_le_while prev", e))?;
-            }
+            let _ = self
+                .env
+                .with_ro_slot_table(txn, slot, "prev_le_while open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("prev_le_while cursor", e))?;
+                    let mut entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                        match cursor
+                            .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                            .map_err(|e| map_mdbx_err("prev_le_while first", e))?
+                        {
+                            Some((k, v)) if k.is_empty() => Some((k, v)),
+                            _ => None,
+                        }
+                    } else {
+                        cursor
+                            .set_upperbound(target)
+                            .map_err(|e| map_mdbx_err("prev_le_while set_upperbound", e))?
+                    };
+                    while let Some((k, v)) = entry {
+                        if f(k.as_ref(), v.as_ref()).is_break() {
+                            break;
+                        }
+                        entry = cursor
+                            .prev()
+                            .map_err(|e| map_mdbx_err("prev_le_while prev", e))?;
+                    }
+                    Ok(())
+                })?;
             Ok(())
         })
     }
@@ -2538,19 +2811,24 @@ impl FinalizedBackend for MdbxBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("lower_bound cursor", e))?;
-            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
-                cursor
-                    .first()
-                    .map_err(|e| map_mdbx_err("lower_bound first", e))?
-            } else {
-                cursor
-                    .set_range(target)
-                    .map_err(|e| map_mdbx_err("lower_bound set_range", e))?
-            };
-            Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "lower_bound open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("lower_bound cursor", e))?;
+                    let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                        cursor
+                            .first()
+                            .map_err(|e| map_mdbx_err("lower_bound first", e))?
+                    } else {
+                        cursor
+                            .set_range(target)
+                            .map_err(|e| map_mdbx_err("lower_bound set_range", e))?
+                    };
+                    Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+                })?
+                .flatten())
         })
     }
 
@@ -2560,28 +2838,35 @@ impl FinalizedBackend for MdbxBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("upper_bound cursor", e))?;
-            let first: Option<MdbxPair<'_>> = if target.is_empty() {
-                cursor
-                    .first()
-                    .map_err(|e| map_mdbx_err("upper_bound first", e))?
-            } else {
-                cursor
-                    .set_range(target)
-                    .map_err(|e| map_mdbx_err("upper_bound set_range", e))?
-            };
-            match first {
-                Some((k, v)) if k.as_ref() > target => Ok(Some((k.into_owned(), v.into_owned()))),
-                Some(_) => {
-                    let next: Option<MdbxPair<'_>> = cursor
-                        .next()
-                        .map_err(|e| map_mdbx_err("upper_bound next", e))?;
-                    Ok(next.map(|(k, v)| (k.into_owned(), v.into_owned())))
-                }
-                None => Ok(None),
-            }
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "upper_bound open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("upper_bound cursor", e))?;
+                    let first: Option<MdbxPair<'_>> = if target.is_empty() {
+                        cursor
+                            .first()
+                            .map_err(|e| map_mdbx_err("upper_bound first", e))?
+                    } else {
+                        cursor
+                            .set_range(target)
+                            .map_err(|e| map_mdbx_err("upper_bound set_range", e))?
+                    };
+                    match first {
+                        Some((k, v)) if k.as_ref() > target => {
+                            Ok(Some((k.into_owned(), v.into_owned())))
+                        }
+                        Some(_) => {
+                            let next: Option<MdbxPair<'_>> = cursor
+                                .next()
+                                .map_err(|e| map_mdbx_err("upper_bound next", e))?;
+                            Ok(next.map(|(k, v)| (k.into_owned(), v.into_owned())))
+                        }
+                        None => Ok(None),
+                    }
+                })?
+                .flatten())
         })
     }
 
@@ -2594,21 +2879,26 @@ impl FinalizedBackend for MdbxBackend {
             return Ok(None);
         }
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("prev_before cursor", e))?;
-            let entry: Option<MdbxPair<'_>> = match cursor
-                .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
-                .map_err(|e| map_mdbx_err("prev_before set_range", e))?
-            {
-                Some(_) => cursor
-                    .prev()
-                    .map_err(|e| map_mdbx_err("prev_before prev", e))?,
-                None => cursor
-                    .last()
-                    .map_err(|e| map_mdbx_err("prev_before last", e))?,
-            };
-            Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "prev_before open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("prev_before cursor", e))?;
+                    let entry: Option<MdbxPair<'_>> = match cursor
+                        .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
+                        .map_err(|e| map_mdbx_err("prev_before set_range", e))?
+                    {
+                        Some(_) => cursor
+                            .prev()
+                            .map_err(|e| map_mdbx_err("prev_before prev", e))?,
+                        None => cursor
+                            .last()
+                            .map_err(|e| map_mdbx_err("prev_before last", e))?,
+                    };
+                    Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+                })?
+                .flatten())
         })
     }
 
@@ -2618,68 +2908,92 @@ impl FinalizedBackend for MdbxBackend {
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("prev_le cursor", e))?;
-            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
-                match cursor
-                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                    .map_err(|e| map_mdbx_err("prev_le first", e))?
-                {
-                    Some((k, v)) if k.is_empty() => Some((k, v)),
-                    _ => None,
-                }
-            } else {
-                // `libmdbx::Cursor::set_upperbound` maps to `MDBX_TO_KEY_LESSER_OR_EQUAL`
-                // (largest key <= target) in a single B-tree probe.
-                cursor
-                    .set_upperbound(target)
-                    .map_err(|e| map_mdbx_err("prev_le set_upperbound", e))?
-            };
-            Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "prev_le open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("prev_le cursor", e))?;
+                    let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                        match cursor
+                            .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                            .map_err(|e| map_mdbx_err("prev_le first", e))?
+                        {
+                            Some((k, v)) if k.is_empty() => Some((k, v)),
+                            _ => None,
+                        }
+                    } else {
+                        // `libmdbx::Cursor::set_upperbound` maps to `MDBX_TO_KEY_LESSER_OR_EQUAL`
+                        // (largest key <= target) in a single B-tree probe.
+                        cursor
+                            .set_upperbound(target)
+                            .map_err(|e| map_mdbx_err("prev_le set_upperbound", e))?
+                    };
+                    Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+                })?
+                .flatten())
         })
     }
 
     fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
         self.env.with_ro_txn(|txn| {
-            let stat = txn
-                .table_stat(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("table_stat", e))?;
-            Ok(stat.entries() as u64)
+            Ok(self
+                .env
+                .with_ro_slot_table(txn, slot, "slot_len open_table", |tbl| {
+                    let stat = txn
+                        .table_stat(tbl)
+                        .map_err(|e| map_mdbx_err("table_stat", e))?;
+                    Ok(stat.entries() as u64)
+                })?
+                .unwrap_or(0))
         })
     }
 
     fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError> {
         self.env.with_ro_txn(|txn| {
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("for_each cursor", e))?;
-            if let Some((k, v)) = cursor
-                .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                .map_err(|e| map_mdbx_err("for_each first", e))?
-            {
-                f(k.as_ref(), v.as_ref())?;
-                while let Some((nk, nv)) = cursor
-                    .next::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                    .map_err(|e| map_mdbx_err("for_each next", e))?
-                {
-                    f(nk.as_ref(), nv.as_ref())?;
-                }
-            }
+            let _ = self
+                .env
+                .with_ro_slot_table(txn, slot, "for_each open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("for_each cursor", e))?;
+                    if let Some((k, v)) = cursor
+                        .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                        .map_err(|e| map_mdbx_err("for_each first", e))?
+                    {
+                        f(k.as_ref(), v.as_ref())?;
+                        while let Some((nk, nv)) = cursor
+                            .next::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                            .map_err(|e| map_mdbx_err("for_each next", e))?
+                        {
+                            f(nk.as_ref(), nv.as_ref())?;
+                        }
+                    }
+                    Ok(())
+                })?;
             Ok(())
         })
     }
 
     fn read_watermark(&self) -> Result<MvccWatermark, StateError> {
         self.env.with_ro_txn(|txn| {
-            let meta_tbl = self.env.table_for(StorageSlot::SnapshotMeta);
-            let v2_raw: Option<Cow<'_, [u8]>> = txn
-                .get(meta_tbl, META_CHECKPOINT_V2_KEY)
-                .map_err(|e| map_mdbx_err("read_watermark v2 get", e))?;
-            let v1_raw: Option<Cow<'_, [u8]>> = txn
-                .get(meta_tbl, META_CHECKPOINT_KEY)
-                .map_err(|e| map_mdbx_err("read_watermark v1 get", e))?;
-            decode_watermark_pair(v2_raw.as_deref(), v1_raw.as_deref())
+            Ok(self
+                .env
+                .with_ro_slot_table(
+                    txn,
+                    StorageSlot::SnapshotMeta,
+                    "read_watermark open_table",
+                    |meta_tbl| {
+                        let v2_raw: Option<Cow<'_, [u8]>> = txn
+                            .get(meta_tbl, META_CHECKPOINT_V2_KEY)
+                            .map_err(|e| map_mdbx_err("read_watermark v2 get", e))?;
+                        let v1_raw: Option<Cow<'_, [u8]>> = txn
+                            .get(meta_tbl, META_CHECKPOINT_KEY)
+                            .map_err(|e| map_mdbx_err("read_watermark v1 get", e))?;
+                        decode_watermark_pair(v2_raw.as_deref(), v1_raw.as_deref())
+                    },
+                )?
+                .unwrap_or_default())
         })
     }
 
@@ -2705,14 +3019,23 @@ impl FinalizedBackend for MdbxBackend {
         // (`PRR-045`), or acquire one pooled MVCC `RO` transaction (`RoTxnGuard`) that resets
         // immediately on return so freelist pages never remain pinned.
         self.env.with_ro_txn(|txn| {
-            let meta_tbl = self.env.table_for(StorageSlot::SnapshotMeta);
-            let v2_raw: Option<Cow<'_, [u8]>> = txn
-                .get(meta_tbl, META_CHECKPOINT_V2_KEY)
-                .map_err(|e| map_mdbx_err("scan_prefix watermark v2 get", e))?;
-            let v1_raw: Option<Cow<'_, [u8]>> = txn
-                .get(meta_tbl, META_CHECKPOINT_KEY)
-                .map_err(|e| map_mdbx_err("scan_prefix watermark v1 get", e))?;
-            let watermark = decode_watermark_pair(v2_raw.as_deref(), v1_raw.as_deref())?;
+            let watermark = self
+                .env
+                .with_ro_slot_table(
+                    txn,
+                    StorageSlot::SnapshotMeta,
+                    "scan_prefix open meta_table",
+                    |meta_tbl| {
+                        let v2_raw: Option<Cow<'_, [u8]>> = txn
+                            .get(meta_tbl, META_CHECKPOINT_V2_KEY)
+                            .map_err(|e| map_mdbx_err("scan_prefix watermark v2 get", e))?;
+                        let v1_raw: Option<Cow<'_, [u8]>> = txn
+                            .get(meta_tbl, META_CHECKPOINT_KEY)
+                            .map_err(|e| map_mdbx_err("scan_prefix watermark v1 get", e))?;
+                        decode_watermark_pair(v2_raw.as_deref(), v1_raw.as_deref())
+                    },
+                )?
+                .unwrap_or_default();
 
             if limit == 0 {
                 return Ok(MvccScanPage {
@@ -2723,77 +3046,88 @@ impl FinalizedBackend for MdbxBackend {
                 });
             }
 
-            let mut cursor = txn
-                .cursor(self.env.table_for(slot))
-                .map_err(|e| map_mdbx_err("scan_prefix cursor", e))?;
+            let page = self
+                .env
+                .with_ro_slot_table(txn, slot, "scan_prefix open_table", |tbl| {
+                    let mut cursor = txn
+                        .cursor(tbl)
+                        .map_err(|e| map_mdbx_err("scan_prefix cursor", e))?;
 
-            let mut current: Option<MdbxPair<'_>> = match after_key {
-                Some(ak) if ak >= prefix => {
-                    let first: Option<MdbxPair<'_>> = if ak.is_empty() {
-                        cursor
-                            .first()
-                            .map_err(|e| map_mdbx_err("scan_prefix first", e))?
-                    } else {
-                        cursor
-                            .set_range(ak)
-                            .map_err(|e| map_mdbx_err("scan_prefix set_range", e))?
+                    let mut current: Option<MdbxPair<'_>> = match after_key {
+                        Some(ak) if ak >= prefix => {
+                            let first: Option<MdbxPair<'_>> = if ak.is_empty() {
+                                cursor
+                                    .first()
+                                    .map_err(|e| map_mdbx_err("scan_prefix first", e))?
+                            } else {
+                                cursor
+                                    .set_range(ak)
+                                    .map_err(|e| map_mdbx_err("scan_prefix set_range", e))?
+                            };
+                            match first {
+                                Some((k, v)) if k.as_ref() > ak => Some((k, v)),
+                                Some(_) => cursor
+                                    .next()
+                                    .map_err(|e| map_mdbx_err("scan_prefix skip after_key", e))?,
+                                None => None,
+                            }
+                        }
+                        _ => {
+                            if prefix.is_empty() {
+                                cursor
+                                    .first()
+                                    .map_err(|e| map_mdbx_err("scan_prefix first", e))?
+                            } else {
+                                cursor
+                                    .set_range(prefix)
+                                    .map_err(|e| map_mdbx_err("scan_prefix set_range", e))?
+                            }
+                        }
                     };
-                    match first {
-                        Some((k, v)) if k.as_ref() > ak => Some((k, v)),
-                        Some(_) => cursor
+
+                    let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+                    let mut used_bytes = 0usize;
+                    let mut has_more = false;
+                    while let Some((k, v)) = current {
+                        if !k.as_ref().starts_with(prefix) {
+                            break;
+                        }
+                        let row_bytes = k.len().saturating_add(v.len());
+                        if rows.len() == limit
+                            || (max_bytes > 0
+                                && !rows.is_empty()
+                                && used_bytes.saturating_add(row_bytes) > max_bytes)
+                        {
+                            has_more = true;
+                            break;
+                        }
+                        used_bytes = used_bytes.saturating_add(row_bytes);
+                        rows.push((k.into_owned(), v.into_owned()));
+                        current = cursor
                             .next()
-                            .map_err(|e| map_mdbx_err("scan_prefix skip after_key", e))?,
-                        None => None,
+                            .map_err(|e| map_mdbx_err("scan_prefix next", e))?;
                     }
-                }
-                _ => {
-                    if prefix.is_empty() {
-                        cursor
-                            .first()
-                            .map_err(|e| map_mdbx_err("scan_prefix first", e))?
+
+                    let next_cursor = if has_more {
+                        rows.last().map(|(k, _)| k.clone())
                     } else {
-                        cursor
-                            .set_range(prefix)
-                            .map_err(|e| map_mdbx_err("scan_prefix set_range", e))?
-                    }
-                }
-            };
+                        None
+                    };
 
-            let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
-            let mut used_bytes = 0usize;
-            let mut has_more = false;
-            while let Some((k, v)) = current {
-                if !k.as_ref().starts_with(prefix) {
-                    break;
-                }
-                let row_bytes = k.len().saturating_add(v.len());
-                if rows.len() == limit
-                    || (max_bytes > 0
-                        && !rows.is_empty()
-                        && used_bytes.saturating_add(row_bytes) > max_bytes)
-                {
-                    has_more = true;
-                    break;
-                }
-                used_bytes = used_bytes.saturating_add(row_bytes);
-                rows.push((k.into_owned(), v.into_owned()));
-                current = cursor
-                    .next()
-                    .map_err(|e| map_mdbx_err("scan_prefix next", e))?;
-            }
+                    Ok(MvccScanPage {
+                        watermark,
+                        rows,
+                        next_cursor,
+                        has_more,
+                    })
+                })?;
 
-            let next_cursor = if has_more {
-                rows.last().map(|(k, _)| k.clone())
-            } else {
-                None
-            };
-
-            Ok(MvccScanPage {
+            Ok(page.unwrap_or(MvccScanPage {
                 watermark,
-                rows,
-                next_cursor,
-                has_more,
-            })
+                rows: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            }))
         })
     }
 
@@ -2802,6 +3136,7 @@ impl FinalizedBackend for MdbxBackend {
         ops: &[StorageWriteOp],
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError> {
+        self.env.ensure_writable("apply_batch")?;
         self.env.ensure_not_bulk_poisoned()?;
         if ops.is_empty() {
             return Ok(());
@@ -2847,6 +3182,7 @@ impl FinalizedBackend for MdbxBackend {
         ops: &[&StorageWriteOp],
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError> {
+        self.env.ensure_writable("apply_batch_refs")?;
         self.env.ensure_not_bulk_poisoned()?;
         if ops.is_empty() {
             return Ok(());
@@ -2909,6 +3245,7 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn clear_all(&self) -> Result<(), StateError> {
+        self.env.ensure_writable("clear_all")?;
         self.env.ensure_not_bulk_poisoned()?;
         let rw = self
             .env
@@ -2925,6 +3262,7 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn sync(&self) -> Result<(), StateError> {
+        self.env.ensure_writable("sync")?;
         self.env.ensure_not_bulk_poisoned()?;
         let _ = self
             .env
@@ -2935,6 +3273,7 @@ impl FinalizedBackend for MdbxBackend {
     }
 
     fn sync_async(&self) -> Result<(), StateError> {
+        self.env.ensure_writable("sync_async")?;
         self.env.ensure_not_bulk_poisoned()?;
         match self.durability {
             DurabilityMode::Durable => self.sync(),
@@ -2950,6 +3289,101 @@ impl FinalizedBackend for MdbxBackend {
 
     fn disk_bytes(&self) -> u64 {
         dir_disk_bytes(&self.dir_path)
+    }
+
+    fn read_persisted_identity(&self) -> Result<Option<PersistedIdentity>, StateError> {
+        self.env
+            .with_ro_txn(|txn| match txn.open_table(Some(IDENTITY_META_TABLE_NAME)) {
+                Ok(tbl) => {
+                    let val: Option<Cow<'_, [u8]>> = txn
+                        .get(&tbl, IDENTITY_META_KEY)
+                        .map_err(|e| map_mdbx_err("read_persisted_identity get", e))?;
+                    match val {
+                        None => Ok(None),
+                        Some(raw) => PersistedIdentity::decode_exact(raw.as_ref())
+                            .map(Some)
+                            .map_err(|e| {
+                                StateError::InvalidOperation(format!(
+                                    "corrupt persisted state identity in '{}': {e}",
+                                    self.dir_path.display()
+                                ))
+                            }),
+                    }
+                }
+                Err(libmdbx::Error::NotFound) => Ok(None),
+                Err(e) => Err(map_mdbx_err("read_persisted_identity open_table", e)),
+            })
+    }
+
+    fn write_persisted_identity(&self, identity: &PersistedIdentity) -> Result<(), StateError> {
+        self.env.ensure_writable("write_persisted_identity")?;
+        self.env.ensure_not_bulk_poisoned()?;
+        let encoded = identity.encode().map_err(|e| {
+            StateError::InvalidOperation(format!("invalid persisted state identity: {e}"))
+        })?;
+        self.env.unpin_current_thread();
+        let rw = self
+            .env
+            .db()
+            .begin_rw_txn()
+            .map_err(|e| map_mdbx_err("write_persisted_identity begin_rw_txn", e))?;
+        let tbl = rw
+            .create_table(Some(IDENTITY_META_TABLE_NAME), libmdbx::TableFlags::empty())
+            .map_err(|e| map_mdbx_err("write_persisted_identity create_table", e))?;
+        rw.put(&tbl, IDENTITY_META_KEY, &encoded, WriteFlags::UPSERT)
+            .map_err(|e| map_mdbx_err("write_persisted_identity put", e))?;
+        rw.commit()
+            .map_err(|e| map_mdbx_err("write_persisted_identity commit", e))?;
+        if self.durability != DurabilityMode::Durable {
+            let _ = self
+                .env
+                .db()
+                .sync(true)
+                .map_err(|e| map_mdbx_err("write_persisted_identity sync", e))?;
+        }
+        Ok(())
+    }
+
+    fn is_empty_finalized(&self) -> Result<bool, StateError> {
+        self.env.with_ro_txn(|txn| {
+            for slot in StorageSlot::ALL {
+                let entries = self.env.with_ro_slot_table(
+                    txn,
+                    slot,
+                    "is_empty_finalized open_table",
+                    |tbl| {
+                        let stat = txn
+                            .table_stat(tbl)
+                            .map_err(|e| map_mdbx_err("is_empty_finalized table_stat", e))?;
+                        Ok(stat.entries() as u64)
+                    },
+                )?;
+                if entries.unwrap_or(0) > 0 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    fn has_non_empty_reserved_wire_slots(&self) -> Result<bool, StateError> {
+        self.env.with_ro_txn(|txn| {
+            for table_name in RESERVED_WIRE_SLOT_TABLE_NAMES {
+                match txn.open_table(Some(table_name)) {
+                    Ok(tbl) => {
+                        let stat = txn
+                            .table_stat(&tbl)
+                            .map_err(|e| map_mdbx_err("reserved wire slot table_stat", e))?;
+                        if stat.entries() > 0 {
+                            return Ok(true);
+                        }
+                    }
+                    Err(libmdbx::Error::NotFound) => continue,
+                    Err(e) => return Err(map_mdbx_err("reserved wire slot open_table", e)),
+                }
+            }
+            Ok(false)
+        })
     }
 }
 
