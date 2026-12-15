@@ -6711,6 +6711,7 @@ mod prr045_read_view_metrics_tests {
             DiskSpaceSnapshot {
                 total_bytes: 100 * GIB,
                 available_bytes: 25 * GIB,
+                reserved_bytes: 0,
                 fs_id: Some(1),
             },
         );
@@ -6719,6 +6720,7 @@ mod prr045_read_view_metrics_tests {
             DiskSpaceSnapshot {
                 total_bytes: 200 * GIB,
                 available_bytes: 100 * GIB,
+                reserved_bytes: 0,
                 fs_id: Some(2),
             },
         );

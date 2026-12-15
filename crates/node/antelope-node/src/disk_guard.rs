@@ -1,18 +1,21 @@
 //! Proactive filesystem free-space shutdown guard for `antelope-node`.
 //!
 //! Monitors all distinct filesystems backing the node's storage roles (`data_dir`, persistent
-//! `state`, `blocks`, `ship`, and `snapshot_temp`) both during startup pre-flight and on a
-//! periodic background timer. When any monitored mount reaches `max_disk_usage_pct` or falls
-//! below `min_free_disk_gb`, the guard initiates a clean flush and non-zero shutdown before the
-//! filesystem hits 100% full (preventing silent `ENOSPC` stalls or half-written state).
+//! `state`, `blocks`, `ship`, `reversible_wal`, `snapshot_dir`, and `snapshot_temp`) both during
+//! startup pre-flight and on a periodic background timer. When any monitored mount reaches
+//! `max_disk_usage_pct` or falls below `min_free_disk_gb`, the guard initiates a clean flush and
+//! non-zero shutdown before the filesystem hits 100% full (preventing silent `ENOSPC` stalls or
+//! half-written state).
 //!
 //! # Platform Support & Safety
 //! - **Unix:** 100% safe Rust via `rustix::fs::statvfs` (zero `unsafe`), using unprivileged
-//!   available blocks (`f_bavail * f_frsize`) to match `df` and Spring.
+//!   available blocks (`f_bavail * f_frsize`) and GNU `df` `Use%` root-reserve semantics
+//!   (`used / (used + available)`).
 //! - **Windows:** Tiny isolated Win32 `GetDiskFreeSpaceExW` / `GetVolumePathNameW` helper using
 //!   `free_bytes_available_to_caller` (unprivileged/quota-aware).
-//! - **Bounded Telemetry:** Prometheus metrics expose only the 5 fixed [`DiskGuardRole`] labels
-//!   (`data_dir`, `state`, `blocks`, `ship`, `snapshot_temp`) — never unbounded filesystem paths.
+//! - **Bounded Telemetry:** Prometheus metrics expose only the 7 fixed [`DiskGuardRole`] labels
+//!   (`data_dir`, `state`, `blocks`, `ship`, `reversible_wal`, `snapshot_dir`, `snapshot_temp`) —
+//!   never unbounded filesystem paths.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -49,7 +52,7 @@ const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0;
 /// Fixed, bounded storage role label monitored by the disk free-space guard.
 ///
 /// Priority order for mount deduplication follows variant declaration order:
-/// `DataDir > State > Blocks > Ship > SnapshotTemp`.
+/// `DataDir > State > Blocks > Ship > ReversibleWal > SnapshotDir > SnapshotTemp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskGuardRole {
@@ -61,6 +64,10 @@ pub enum DiskGuardRole {
     Blocks,
     /// Persistent SHiP archive directory (`[ship].dir`).
     Ship,
+    /// Unfinalized reversible-block WAL spillover directory (`[node].reversible_wal_dir`).
+    ReversibleWal,
+    /// Periodic/admin snapshot export directory (`[snapshots].dir`).
+    SnapshotDir,
     /// Explicit temporary snapshot staging/sort spill directory (`[node].snapshot_temp_dir`).
     SnapshotTemp,
 }
@@ -74,6 +81,8 @@ impl DiskGuardRole {
             Self::State => "state",
             Self::Blocks => "blocks",
             Self::Ship => "ship",
+            Self::ReversibleWal => "reversible_wal",
+            Self::SnapshotDir => "snapshot_dir",
             Self::SnapshotTemp => "snapshot_temp",
         }
     }
@@ -93,25 +102,38 @@ pub struct DiskSpaceSnapshot {
     /// Unprivileged free space available to the current process in bytes (`f_bavail` on Unix,
     /// `free_bytes_available_to_caller` on Windows).
     pub available_bytes: u64,
+    /// Root-reserved free bytes unavailable to unprivileged processes
+    /// (`(f_bfree - f_bavail) * f_frsize` on Unix filesystems such as ext4; `0` on Windows).
+    pub reserved_bytes: u64,
     /// Optional platform filesystem/volume identifier used to deduplicate mounts sharing one disk.
     pub fs_id: Option<u64>,
 }
 
 impl DiskSpaceSnapshot {
-    /// Bytes currently unavailable to the process (`total_bytes.saturating_sub(available_bytes)`).
+    /// Actually allocated bytes on disk, excluding root-reserved free space (`total - (avail + reserved)`).
     #[must_use]
     pub const fn used_bytes(&self) -> u64 {
-        self.total_bytes.saturating_sub(self.available_bytes)
+        self.total_bytes
+            .saturating_sub(self.available_bytes.saturating_add(self.reserved_bytes))
     }
 
-    /// Percentage of the filesystem used (`0.0..=100.0`). Returns `0.0` when `total_bytes == 0`
-    /// so virtual/empty filesystems never yield `NaN` or `inf`.
+    /// Total capacity usable by unprivileged processes (`used_bytes + available_bytes`), matching
+    /// GNU `df`'s `Use%` denominator (`blocks - (bfree - bavail)`).
+    #[must_use]
+    pub const fn usable_total_bytes(&self) -> u64 {
+        self.used_bytes().saturating_add(self.available_bytes)
+    }
+
+    /// Percentage of unprivileged filesystem capacity used (`0.0..=100.0`), matching GNU `df`
+    /// `Use%`: `0.0%` on an empty ext4 disk with 5% root reserve, `100.0%` when `available_bytes == 0`.
+    /// Returns `0.0` when `usable_total_bytes == 0` so virtual/empty filesystems never yield `NaN`/`inf`.
     #[must_use]
     pub fn used_pct(&self) -> f64 {
-        if self.total_bytes == 0 {
+        let usable_total = self.usable_total_bytes();
+        if usable_total == 0 {
             0.0
         } else {
-            (self.used_bytes() as f64 / self.total_bytes as f64) * 100.0
+            (self.used_bytes() as f64 / usable_total as f64) * 100.0
         }
     }
 
@@ -186,9 +208,13 @@ fn probe_existing_dir(dir: &Path) -> Result<DiskSpaceSnapshot> {
         st.f_bsize
     };
     let total_bytes = st.f_blocks.saturating_mul(frsize);
-    // Use unprivileged `f_bavail` (matching `df` and Spring), NOT `f_bfree` which counts
-    // root-reserved blocks unavailable to non-root node processes.
+    // Use unprivileged `f_bavail` for available space and separate root-reserved blocks
+    // (`f_bfree - f_bavail`) so `used_pct()` matches GNU `df` `Use%` exactly on ext4.
     let available_bytes = st.f_bavail.saturating_mul(frsize);
+    let reserved_bytes = st
+        .f_bfree
+        .saturating_sub(st.f_bavail)
+        .saturating_mul(frsize);
     let fs_id = fs::metadata(dir)
         .ok()
         .map(|m| m.dev())
@@ -196,6 +222,7 @@ fn probe_existing_dir(dir: &Path) -> Result<DiskSpaceSnapshot> {
     Ok(DiskSpaceSnapshot {
         total_bytes,
         available_bytes,
+        reserved_bytes,
         fs_id,
     })
 }
@@ -273,6 +300,7 @@ fn probe_existing_dir(dir: &Path) -> Result<DiskSpaceSnapshot> {
     Ok(DiskSpaceSnapshot {
         total_bytes: total_number_of_bytes,
         available_bytes: free_available_to_caller,
+        reserved_bytes: 0,
         fs_id,
     })
 }
@@ -451,7 +479,10 @@ pub fn evaluate_snapshot(
     cfg: DiskGuardConfig,
 ) -> Option<DiskGuardTrip> {
     let used_pct = snap.used_pct();
-    if cfg.max_disk_usage_pct > 0.0 && snap.total_bytes > 0 && used_pct >= cfg.max_disk_usage_pct {
+    if cfg.max_disk_usage_pct > 0.0
+        && snap.usable_total_bytes() > 0
+        && used_pct >= cfg.max_disk_usage_pct
+    {
         return Some(DiskGuardTrip {
             role,
             path: path.to_path_buf(),
@@ -482,16 +513,18 @@ pub struct DiskGuardTarget {
 }
 
 /// Builds candidate storage targets in mount-deduplication priority order:
-/// `DataDir`, `State`, `Blocks`, `Ship`, `SnapshotTemp`.
+/// `DataDir`, `State`, `Blocks`, `Ship`, `ReversibleWal`, `SnapshotDir`, `SnapshotTemp`.
 #[must_use]
 pub fn collect_targets(
     data_dir: &Path,
     state_path: Option<&Path>,
     blocks_dir: Option<&Path>,
     ship_dir: Option<&Path>,
+    reversible_wal_dir: Option<&Path>,
+    snapshot_dir: Option<&Path>,
     snapshot_temp_dir: Option<&Path>,
 ) -> Vec<DiskGuardTarget> {
-    let mut targets = Vec::with_capacity(5);
+    let mut targets = Vec::with_capacity(7);
     targets.push(DiskGuardTarget {
         role: DiskGuardRole::DataDir,
         path: data_dir.to_path_buf(),
@@ -511,6 +544,18 @@ pub fn collect_targets(
     if let Some(p) = ship_dir {
         targets.push(DiskGuardTarget {
             role: DiskGuardRole::Ship,
+            path: p.to_path_buf(),
+        });
+    }
+    if let Some(p) = reversible_wal_dir {
+        targets.push(DiskGuardTarget {
+            role: DiskGuardRole::ReversibleWal,
+            path: p.to_path_buf(),
+        });
+    }
+    if let Some(p) = snapshot_dir {
+        targets.push(DiskGuardTarget {
+            role: DiskGuardRole::SnapshotDir,
             path: p.to_path_buf(),
         });
     }
@@ -705,6 +750,8 @@ mod tests {
         assert_eq!(DiskGuardRole::State.as_str(), "state");
         assert_eq!(DiskGuardRole::Blocks.as_str(), "blocks");
         assert_eq!(DiskGuardRole::Ship.as_str(), "ship");
+        assert_eq!(DiskGuardRole::ReversibleWal.as_str(), "reversible_wal");
+        assert_eq!(DiskGuardRole::SnapshotDir.as_str(), "snapshot_dir");
         assert_eq!(DiskGuardRole::SnapshotTemp.as_str(), "snapshot_temp");
     }
 
@@ -713,18 +760,22 @@ mod tests {
         let zero = DiskSpaceSnapshot {
             total_bytes: 0,
             available_bytes: 0,
+            reserved_bytes: 0,
             fs_id: None,
         };
         assert_eq!(zero.used_bytes(), 0);
+        assert_eq!(zero.usable_total_bytes(), 0);
         assert_eq!(zero.used_pct(), 0.0);
         assert!(zero.used_pct().is_finite());
 
         let half = DiskSpaceSnapshot {
             total_bytes: 100 * GIB,
             available_bytes: 50 * GIB,
+            reserved_bytes: 0,
             fs_id: Some(7),
         };
         assert_eq!(half.used_bytes(), 50 * GIB);
+        assert_eq!(half.usable_total_bytes(), 100 * GIB);
         assert!((half.used_pct() - 50.0).abs() < 1e-9);
         assert!((half.free_gb() - 50.0).abs() < 1e-9);
         assert!((half.total_gb() - 100.0).abs() < 1e-9);
@@ -733,10 +784,74 @@ mod tests {
         let weird = DiskSpaceSnapshot {
             total_bytes: 10 * GIB,
             available_bytes: 12 * GIB,
+            reserved_bytes: 0,
             fs_id: None,
         };
         assert_eq!(weird.used_bytes(), 0);
         assert_eq!(weird.used_pct(), 0.0);
+    }
+
+    #[test]
+    fn snapshot_math_matches_gnu_df_ext4_root_reserve_parity() {
+        let path = Path::new("/var/lib/antelope/chain-data");
+        let cfg = DiskGuardConfig::default(); // 98.0%
+
+        // 1000 GiB ext4 filesystem with standard 5% (50 GiB) root-reserved blocks:
+        // 1. Completely empty disk -> 0.00% used (NOT 5.00%).
+        let empty = DiskSpaceSnapshot {
+            total_bytes: 1000 * GIB,
+            available_bytes: 950 * GIB,
+            reserved_bytes: 50 * GIB,
+            fs_id: Some(42),
+        };
+        assert_eq!(empty.used_bytes(), 0);
+        assert_eq!(empty.usable_total_bytes(), 950 * GIB);
+        assert!((empty.used_pct() - 0.0).abs() < 1e-9);
+        assert!(evaluate_snapshot(DiskGuardRole::DataDir, path, empty, cfg).is_none());
+
+        // 2. Just below 98%: 20 GiB available out of 950 GiB usable -> 930/950 = 97.8947% (passes).
+        let below = DiskSpaceSnapshot {
+            total_bytes: 1000 * GIB,
+            available_bytes: 20 * GIB,
+            reserved_bytes: 50 * GIB,
+            fs_id: Some(42),
+        };
+        assert_eq!(below.used_bytes(), 930 * GIB);
+        assert_eq!(below.usable_total_bytes(), 950 * GIB);
+        assert!(below.used_pct() < 98.0);
+        assert!(evaluate_snapshot(DiskGuardRole::DataDir, path, below, cfg).is_none());
+
+        // 3. Exact 98.00% trip: 19 GiB available out of 950 GiB usable -> 931/950 = 98.00% (trips).
+        let at_98 = DiskSpaceSnapshot {
+            total_bytes: 1000 * GIB,
+            available_bytes: 19 * GIB,
+            reserved_bytes: 50 * GIB,
+            fs_id: Some(42),
+        };
+        assert_eq!(at_98.used_bytes(), 931 * GIB);
+        assert_eq!(at_98.usable_total_bytes(), 950 * GIB);
+        assert!((at_98.used_pct() - 98.0).abs() < 1e-9);
+        let trip = evaluate_snapshot(DiskGuardRole::DataDir, path, at_98, cfg)
+            .expect("19/950 avail on 5%-reserved ext4 must trip at exact 98.00%");
+        assert_eq!(trip.threshold, DiskGuardThreshold::MaxUsagePct(98.0));
+        assert!(trip.to_string().contains("used=98.00%"), "{trip}");
+
+        // 4. Non-root ENOSPC: 0 GiB available while 50 GiB root reserve remains -> 100.00% used.
+        let non_root_enospc = DiskSpaceSnapshot {
+            total_bytes: 1000 * GIB,
+            available_bytes: 0,
+            reserved_bytes: 50 * GIB,
+            fs_id: Some(42),
+        };
+        assert_eq!(non_root_enospc.used_bytes(), 950 * GIB);
+        assert_eq!(non_root_enospc.usable_total_bytes(), 950 * GIB);
+        assert!((non_root_enospc.used_pct() - 100.0).abs() < 1e-9);
+        let trip_full = evaluate_snapshot(DiskGuardRole::DataDir, path, non_root_enospc, cfg)
+            .expect("0 avail must trip at 100.00%");
+        assert!(
+            trip_full.to_string().contains("used=100.00%"),
+            "{trip_full}"
+        );
     }
 
     #[test]
@@ -813,12 +928,13 @@ mod tests {
 
     #[test]
     fn evaluate_snapshot_checks_pct_gb_and_whichever_triggers_first() {
-        let path = Path::new("/mnt/chain-data");
+        let path = Path::new("/var/lib/antelope/chain-data");
 
         // 1. Both disabled -> never trips even at 100% full.
         let full = DiskSpaceSnapshot {
             total_bytes: 100 * GIB,
             available_bytes: 0,
+            reserved_bytes: 0,
             fs_id: Some(1),
         };
         assert!(
@@ -840,6 +956,7 @@ mod tests {
         let below = DiskSpaceSnapshot {
             total_bytes: 1000 * GIB,
             available_bytes: 21 * GIB, // 97.9% used
+            reserved_bytes: 0,
             fs_id: Some(1),
         };
         assert!(evaluate_snapshot(DiskGuardRole::DataDir, path, below, pct_cfg).is_none());
@@ -847,6 +964,7 @@ mod tests {
         let exact = DiskSpaceSnapshot {
             total_bytes: 1000 * GIB,
             available_bytes: 20 * GIB, // 98.0% used
+            reserved_bytes: 0,
             fs_id: Some(1),
         };
         let trip = evaluate_snapshot(DiskGuardRole::DataDir, path, exact, pct_cfg)
@@ -854,7 +972,10 @@ mod tests {
         assert_eq!(trip.threshold, DiskGuardThreshold::MaxUsagePct(98.0));
         let rendered = trip.to_string();
         assert!(rendered.contains("role=data_dir"), "{rendered}");
-        assert!(rendered.contains("/mnt/chain-data"), "{rendered}");
+        assert!(
+            rendered.contains("/var/lib/antelope/chain-data"),
+            "{rendered}"
+        );
         assert!(rendered.contains("used=98.00%"), "{rendered}");
         assert!(rendered.contains("free=20.00 GiB"), "{rendered}");
         assert!(rendered.contains("total=1000.00 GiB"), "{rendered}");
@@ -869,6 +990,7 @@ mod tests {
         let low_gb_only = DiskSpaceSnapshot {
             total_bytes: 100 * GIB,
             available_bytes: 49 * GIB, // 51% used (< 98%), but 49 GiB < 50 GiB!
+            reserved_bytes: 0,
             fs_id: Some(2),
         };
         let trip = evaluate_snapshot(DiskGuardRole::Blocks, path, low_gb_only, both_cfg)
@@ -886,6 +1008,7 @@ mod tests {
         let exact_gb = DiskSpaceSnapshot {
             total_bytes: 100 * GIB,
             available_bytes: 50 * GIB,
+            reserved_bytes: 0,
             fs_id: Some(2),
         };
         assert!(evaluate_snapshot(DiskGuardRole::Blocks, path, exact_gb, both_cfg).is_none());
@@ -894,6 +1017,7 @@ mod tests {
         let pct_only = DiskSpaceSnapshot {
             total_bytes: 10_000 * GIB,
             available_bytes: 100 * GIB, // 99% used (>= 98%), 100 GiB free (>= 50 GiB)
+            reserved_bytes: 0,
             fs_id: Some(3),
         };
         let trip = evaluate_snapshot(DiskGuardRole::Ship, path, pct_only, both_cfg)
@@ -904,6 +1028,7 @@ mod tests {
         let zero_total = DiskSpaceSnapshot {
             total_bytes: 0,
             available_bytes: 0,
+            reserved_bytes: 0,
             fs_id: None,
         };
         assert!(evaluate_snapshot(DiskGuardRole::DataDir, path, zero_total, pct_cfg).is_none());
@@ -936,7 +1061,7 @@ mod tests {
     #[test]
     fn preflight_counts_transient_probe_error_without_false_failing() {
         let data = PathBuf::from("data");
-        let candidates = collect_targets(&data, None, None, None, None);
+        let candidates = collect_targets(&data, None, None, None, None, None, None);
         let prober = MapProber::new(vec![(data.clone(), Err("transient EIO".to_owned()))]);
 
         let outcome = run_preflight(candidates, &prober, DiskGuardConfig::default())
@@ -954,6 +1079,8 @@ mod tests {
         let state = PathBuf::from("state-nvme");
         let blocks = PathBuf::from("blocks-hdd");
         let ship = PathBuf::from("ship-hdd");
+        let wal = PathBuf::from("reversible-wal-nvme");
+        let snap_dir = PathBuf::from("snapshots-vol");
         let snap_tmp = PathBuf::from("snap-tmp");
 
         let candidates = collect_targets(
@@ -961,21 +1088,27 @@ mod tests {
             Some(&state),
             Some(&blocks),
             Some(&ship),
+            Some(&wal),
+            Some(&snap_dir),
             Some(&snap_tmp),
         );
-        assert_eq!(candidates.len(), 5);
+        assert_eq!(candidates.len(), 7);
 
         let healthy = |fs_id: u64| DiskSpaceSnapshot {
             total_bytes: 100 * GIB,
             available_bytes: 60 * GIB,
+            reserved_bytes: 0,
             fs_id: Some(fs_id),
         };
-        // data + snap_tmp share fs 10; state is fs 20; blocks + ship share fs 30.
+        // data + snap_tmp share fs 10; state is fs 20; blocks + ship share fs 30;
+        // reversible_wal is fs 40; snapshot_dir is fs 50.
         let prober = MapProber::new(vec![
             (data.clone(), Ok(healthy(10))),
             (state.clone(), Ok(healthy(20))),
             (blocks.clone(), Ok(healthy(30))),
             (ship.clone(), Ok(healthy(30))),
+            (wal.clone(), Ok(healthy(40))),
+            (snap_dir.clone(), Ok(healthy(50))),
             (snap_tmp.clone(), Ok(healthy(10))),
         ]);
         let outcome = run_preflight(candidates.clone(), &prober, DiskGuardConfig::default())
@@ -986,21 +1119,26 @@ mod tests {
             vec![
                 DiskGuardRole::DataDir,
                 DiskGuardRole::State,
-                DiskGuardRole::Blocks
+                DiskGuardRole::Blocks,
+                DiskGuardRole::ReversibleWal,
+                DiskGuardRole::SnapshotDir,
             ]
         );
         let snap = outcome.metrics.snapshot();
         assert!(!snap.tripped);
         assert_eq!(snap.probe_errors_total, 0);
-        assert_eq!(snap.mounts.len(), 3);
+        assert_eq!(snap.mounts.len(), 5);
         assert_eq!(snap.mounts[0].role, DiskGuardRole::DataDir);
         assert_eq!(snap.mounts[1].role, DiskGuardRole::State);
         assert_eq!(snap.mounts[2].role, DiskGuardRole::Blocks);
+        assert_eq!(snap.mounts[3].role, DiskGuardRole::ReversibleWal);
+        assert_eq!(snap.mounts[4].role, DiskGuardRole::SnapshotDir);
 
         // Separate full blocks mount trips preflight and names role=blocks + path.
         let full_blocks = DiskSpaceSnapshot {
             total_bytes: 100 * GIB,
             available_bytes: GIB, // 99% used
+            reserved_bytes: 0,
             fs_id: Some(30),
         };
         let trip_prober = MapProber::new(vec![
@@ -1008,6 +1146,8 @@ mod tests {
             (state, Ok(healthy(20))),
             (blocks.clone(), Ok(full_blocks)),
             (ship, Ok(full_blocks)),
+            (wal, Ok(healthy(40))),
+            (snap_dir, Ok(healthy(50))),
             (snap_tmp, Ok(healthy(10))),
         ]);
         let trip = run_preflight(candidates, &trip_prober, DiskGuardConfig::default())

@@ -6093,6 +6093,8 @@ impl NodeRuntime {
                 state_path.as_deref(),
                 Some(&blocks_dir),
                 config.ship_dir.as_deref(),
+                storage_cfg.reversible_wal_dir.as_deref(),
+                config.snapshot_dir.as_deref(),
                 storage_cfg.snapshot_temp_dir.as_deref(),
             );
             let preflight_prober = Arc::clone(&disk_prober);
@@ -29933,11 +29935,13 @@ mod durability_cadence_tests {
             data_snap: DiskSpaceSnapshot {
                 total_bytes: 500 * GIB,
                 available_bytes: 250 * GIB, // 50% used
+                reserved_bytes: 0,
                 fs_id: Some(100),
             },
             blocks_snap: DiskSpaceSnapshot {
                 total_bytes: 1000 * GIB,
                 available_bytes: 10 * GIB, // 99.0% used
+                reserved_bytes: 0,
                 fs_id: Some(200),
             },
         });
@@ -30036,6 +30040,7 @@ mod durability_cadence_tests {
         let prober = Arc::new(DynamicProber::new(DiskSpaceSnapshot {
             total_bytes: 200 * GIB,
             available_bytes: 100 * GIB, // 50% used, 100 GiB free
+            reserved_bytes: 0,
             fs_id: Some(42),
         }));
 
@@ -30089,6 +30094,7 @@ mod durability_cadence_tests {
         prober.set(ProbeBehavior::Ok(DiskSpaceSnapshot {
             total_bytes: 200 * GIB,
             available_bytes: 3 * GIB, // 98.50% used
+            reserved_bytes: 0,
             fs_id: Some(42),
         }));
 
@@ -30139,6 +30145,7 @@ mod durability_cadence_tests {
         prober.set(ProbeBehavior::Ok(DiskSpaceSnapshot {
             total_bytes: 200 * GIB,
             available_bytes: 120 * GIB,
+            reserved_bytes: 0,
             fs_id: Some(42),
         }));
         let mut restart_cfg = cfg;
