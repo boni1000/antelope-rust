@@ -1664,7 +1664,11 @@ pub const RSA_SHA256_VERIFY_INTRINSIC: HostIntrinsic = entry(
 );
 
 pub use antelope_wasm_engine::{
-    ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
+    ALL_BUILTIN_EXTENSION_IDS, ALL_INTRINSIC_IDS, BUILTIN_EXTENSION_ID_COUNT,
+    BUILTIN_HOST_FUNCTION_COUNT, BuiltinExtensionId, HostActivation, HostActivationPolicy,
+    HostFunctionEntry, HostFunctionId, HostFunctionOwnership, HostFunctionRegistry,
+    HostRegistryError, INTRINSIC_ID_COUNT, IntrinsicId, ModuleHostFunctionSpec,
+    UNKNOWN_INTRINSIC_ID, lookup_builtin_host_function_id, lookup_intrinsic_id,
 };
 
 const fn build_all_host_intrinsics() -> [HostIntrinsic; TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT]
@@ -1702,8 +1706,47 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-// Compile-time lockstep guarantee: `IntrinsicId` discriminants `0..199` map 1:1 to
-// `HOST_INTRINSICS[0..197]` followed by `PQ_HOST_INTRINSICS[0..2]`.
+const fn find_extension_meta(name: &'static str) -> HostIntrinsic {
+    let mut i = 0;
+    while i < MODERN_CRYPTO_INTRINSIC_COUNT {
+        if const_str_eq(MODERN_CRYPTO_HOST_INTRINSICS[i].name, name) {
+            return MODERN_CRYPTO_HOST_INTRINSICS[i];
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < MODERN_CRYPTO_V2_HOST_INTRINSICS.len() {
+        if const_str_eq(MODERN_CRYPTO_V2_HOST_INTRINSICS[j].name, name) {
+            return MODERN_CRYPTO_V2_HOST_INTRINSICS[j];
+        }
+        j += 1;
+    }
+    if const_str_eq(RSA_SHA256_VERIFY_INTRINSIC.name, name) {
+        return RSA_SHA256_VERIFY_INTRINSIC;
+    }
+    panic!("missing built-in extension metadata")
+}
+
+const fn build_builtin_extension_intrinsics() -> [HostIntrinsic; BUILTIN_EXTENSION_ID_COUNT] {
+    let mut out = [RSA_SHA256_VERIFY_INTRINSIC; BUILTIN_EXTENSION_ID_COUNT];
+    let mut i = 0;
+    while i < BUILTIN_EXTENSION_ID_COUNT {
+        out[i] = find_extension_meta(ALL_BUILTIN_EXTENSION_IDS[i].name());
+        i += 1;
+    }
+    out
+}
+
+/// Ordered static metadata table of all 11 built-in extension intrinsics, indexed directly by
+/// [`BuiltinExtensionId::as_usize`].
+pub const BUILTIN_EXTENSION_INTRINSICS: [HostIntrinsic; BUILTIN_EXTENSION_ID_COUNT] =
+    build_builtin_extension_intrinsics();
+
+// Compile-time lockstep guarantee:
+// 1. `IntrinsicId` discriminants `0..200` map 1:1 to `HOST_INTRINSICS[0..197]` followed by
+//    `PQ_HOST_INTRINSICS[0..3]`.
+// 2. `BuiltinExtensionId` discriminants `0..11` map 1:1 to `BUILTIN_EXTENSION_INTRINSICS[0..11]`,
+//    and every built-in extension is context-free-allowed, non-cf-only, and non-privileged.
 const _: () = {
     assert!(INTRINSIC_ID_COUNT == TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT);
     let mut i = 0;
@@ -1713,6 +1756,15 @@ const _: () = {
             ALL_INTRINSIC_IDS[i].name()
         ));
         i += 1;
+    }
+    let mut j = 0;
+    while j < BUILTIN_EXTENSION_ID_COUNT {
+        let item = &BUILTIN_EXTENSION_INTRINSICS[j];
+        assert!(const_str_eq(item.name, ALL_BUILTIN_EXTENSION_IDS[j].name()));
+        assert!(item.context_free_allowed);
+        assert!(!item.context_free_only);
+        assert!(!item.privileged_only);
+        j += 1;
     }
 };
 
@@ -1754,6 +1806,12 @@ pub const fn lookup_intrinsic_by_id(id: IntrinsicId) -> &'static HostIntrinsic {
     &ALL_HOST_INTRINSICS[id.as_usize()]
 }
 
+/// Returns static metadata for a built-in extension intrinsic in O(1) via direct array indexing.
+#[inline(always)]
+pub const fn lookup_builtin_extension_by_id(id: BuiltinExtensionId) -> &'static HostIntrinsic {
+    &BUILTIN_EXTENSION_INTRINSICS[id.as_usize()]
+}
+
 /// Looks up a Modern Profile `(0, 1)` cross-chain verification `env.*` intrinsic in
 /// [`MODERN_CRYPTO_HOST_INTRINSICS`].
 #[inline]
@@ -1763,22 +1821,18 @@ pub fn lookup_modern_crypto_intrinsic(name: &str) -> Option<&'static HostIntrins
         .find(|item| item.name == name)
 }
 
-/// Looks up an `env.*` host intrinsic by exact symbol name across the 197 Spring intrinsics,
-/// the post-quantum registry, and the runtime-selected crypto extensions.
+/// Looks up an `env.*` host intrinsic by exact symbol name across all 211 built-in host
+/// functions (197 Spring + 3 PQ + 11 built-in extensions) in O(1) via the unified numeric
+/// host-function registry table.
 #[inline]
 pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
-    lookup_intrinsic_id(name)
-        .map(lookup_intrinsic_by_id)
-        .or_else(|| lookup_crypto_extension(name))
-}
-
-/// Lookup for extensions with no link-time Spring intrinsic ID.
-pub(crate) fn lookup_crypto_extension(name: &str) -> Option<&'static HostIntrinsic> {
-    lookup_modern_crypto_intrinsic(name)
-        .or_else(|| lookup_modern_crypto_v2_intrinsic(name))
-        .or_else(|| {
-            (name == RSA_SHA256_VERIFY_INTRINSIC.name).then_some(&RSA_SHA256_VERIFY_INTRINSIC)
-        })
+    let id = lookup_builtin_host_function_id(name)?;
+    if let Some(core_id) = id.as_core_intrinsic() {
+        Some(lookup_intrinsic_by_id(core_id))
+    } else {
+        id.as_builtin_extension()
+            .map(lookup_builtin_extension_by_id)
+    }
 }
 
 /// Iterates over all `env.*` intrinsics activated by `gate`.
@@ -1941,5 +1995,52 @@ mod tests {
         assert_eq!(genesis_intrinsics().count(), 168);
         assert_eq!(feature_gated_intrinsics().count(), 29);
         assert_eq!(ActivationGate::ALL_FEATURE_GATES.len(), 11);
+    }
+
+    #[test]
+    fn host_function_registry_matches_all_211_host_intrinsic_metadata_entries() {
+        let reg = HostFunctionRegistry::builtin();
+        assert_eq!(reg.len(), BUILTIN_HOST_FUNCTION_COUNT);
+        assert_eq!(reg.len(), 211);
+
+        let expected_gate = |act: HostActivation| -> ActivationGate {
+            match act {
+                HostActivation::SpringGenesis => ActivationGate::Genesis,
+                HostActivation::SpringPreactivateFeature => ActivationGate::PreactivateFeature,
+                HostActivation::SpringGetSender => ActivationGate::GetSender,
+                HostActivation::SpringWtmsigBlockSignatures => {
+                    ActivationGate::WtmsigBlockSignatures
+                }
+                HostActivation::SpringActionReturnValue => ActivationGate::ActionReturnValue,
+                HostActivation::SpringConfigurableWasmLimits => {
+                    ActivationGate::ConfigurableWasmLimits
+                }
+                HostActivation::SpringBlockchainParameters => ActivationGate::BlockchainParameters,
+                HostActivation::SpringGetCodeHash => ActivationGate::GetCodeHash,
+                HostActivation::SpringGetBlockNum => ActivationGate::GetBlockNum,
+                HostActivation::SpringCryptoPrimitives => ActivationGate::CryptoPrimitives,
+                HostActivation::SpringBlsPrimitives => ActivationGate::BlsPrimitives,
+                HostActivation::SpringSavanna => ActivationGate::Savanna,
+                HostActivation::PqSignatures => ActivationGate::PqSignatures,
+                HostActivation::ModernCryptoV1 => ActivationGate::ModernCryptoV1,
+                HostActivation::ModernCryptoV2 => ActivationGate::ModernCryptoV2,
+                HostActivation::RsaSha256Verify => ActivationGate::RsaSha256Verify,
+                other => panic!("unexpected built-in activation {other:?}"),
+            }
+        };
+
+        for (idx, entry) in reg.entries().iter().enumerate() {
+            let meta = if idx < INTRINSIC_ID_COUNT {
+                lookup_intrinsic_by_id(ALL_INTRINSIC_IDS[idx])
+            } else {
+                lookup_builtin_extension_by_id(ALL_BUILTIN_EXTENSION_IDS[idx - INTRINSIC_ID_COUNT])
+            };
+            assert_eq!(entry.name, meta.name);
+            assert_eq!(expected_gate(entry.activation), meta.gate);
+            assert_eq!(entry.context_free_allowed, meta.context_free_allowed);
+            assert_eq!(entry.context_free_only, meta.context_free_only);
+            assert_eq!(entry.privileged_only, meta.privileged_only);
+            assert_eq!(lookup_intrinsic(&entry.name), Some(meta));
+        }
     }
 }

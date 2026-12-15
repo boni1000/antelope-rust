@@ -6,6 +6,7 @@
 //! It registers no consensus, execution, or storage hooks — only its constant descriptor and
 //! read-only spec/node-config validation hooks.
 
+pub mod host_registry;
 pub mod slot_map;
 
 use antelope_node::config::ConfigBackend;

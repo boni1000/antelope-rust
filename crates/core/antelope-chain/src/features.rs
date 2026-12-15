@@ -1064,6 +1064,16 @@ impl FeatureSet {
             .is_some_and(|builtin| self.activated.contains_key(&builtin))
     }
 
+    /// Returns all currently activated protocol feature digests in deterministic order.
+    #[must_use]
+    pub fn activated_digests(&self) -> Vec<Checksum256> {
+        let mut all: BTreeSet<Checksum256> = self.activated_digests.clone();
+        for builtin in self.activated.keys() {
+            all.insert(builtin.default_digest());
+        }
+        all.into_iter().collect()
+    }
+
     /// Returns the number of activated builtin protocol features.
     #[must_use]
     pub fn activated_count(&self) -> usize {

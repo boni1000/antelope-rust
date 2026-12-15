@@ -1246,6 +1246,108 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
     Ok(Some(res))
 }
 
+/// Direct numeric-ID dispatch helper for `env.ed25519_verify` (zero per-call string matching).
+///
+/// Callers MUST verify activation gating before invoking this dispatcher (enforced by
+/// [`crate::HostRuntime`]).
+#[inline]
+pub(crate) fn dispatch_ed25519_verify<B: HostBackend>(
+    args: &[u64],
+    mem: &[u8],
+    view: LinearMemoryView,
+    backend: &B,
+) -> Result<Option<u64>, HostError> {
+    if args.len() < 6 {
+        return Err(HostError::Execution {
+            reason: format!("ed25519_verify requires 6 arguments, got {}", args.len()),
+        });
+    }
+    let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+    let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+    let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
+    if sig_r.len() != ED25519_SIGNATURE_LEN
+        || pub_r.len() != ED25519_PUBLIC_KEY_LEN
+        || first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN
+    {
+        return Ok(Some(u64::from((-1i32) as u32)));
+    }
+    let ok = verify_ed25519(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false);
+    backend
+        .check_deadline()
+        .map_err(|_| HostError::DeadlineExceeded)?;
+    Ok(Some(if ok { 0 } else { u64::from((-1i32) as u32) }))
+}
+
+/// Direct numeric-ID dispatch helper for `env.schnorr_bip340_verify` (zero per-call string matching).
+#[inline]
+pub(crate) fn dispatch_schnorr_bip340_verify<B: HostBackend>(
+    args: &[u64],
+    mem: &[u8],
+    view: LinearMemoryView,
+    backend: &B,
+) -> Result<Option<u64>, HostError> {
+    if args.len() < 6 {
+        return Err(HostError::Execution {
+            reason: format!(
+                "schnorr_bip340_verify requires 6 arguments, got {}",
+                args.len()
+            ),
+        });
+    }
+    let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+    let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+    let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
+        return Err(HostError::Crypto {
+            reason: format!(
+                "schnorr_bip340_verify message length {} exceeds cap {MAX_MODERN_CRYPTO_MESSAGE_LEN}",
+                first_r.len()
+            ),
+        });
+    }
+    backend
+        .check_deadline()
+        .map_err(|_| HostError::DeadlineExceeded)?;
+    let ok = if sig_r.len() != BIP340_SIGNATURE_LEN || pub_r.len() != BIP340_PUBLIC_KEY_LEN {
+        false
+    } else {
+        verify_schnorr_bip340(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
+    };
+    Ok(Some(u64::from(ok)))
+}
+
+/// Direct numeric-ID dispatch helper for `env.p256_verify` (zero per-call string matching).
+#[inline]
+pub(crate) fn dispatch_p256_verify<B: HostBackend>(
+    args: &[u64],
+    mem: &[u8],
+    view: LinearMemoryView,
+    backend: &B,
+) -> Result<Option<u64>, HostError> {
+    if args.len() < 6 {
+        return Err(HostError::Execution {
+            reason: format!("p256_verify requires 6 arguments, got {}", args.len()),
+        });
+    }
+    let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+    let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+    let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    backend
+        .check_deadline()
+        .map_err(|_| HostError::DeadlineExceeded)?;
+    let ok = if first_r.len() != P256_DIGEST_LEN
+        || sig_r.len() != P256_SIGNATURE_LEN
+        || (pub_r.len() != P256_COMPRESSED_PUBLIC_KEY_LEN
+            && pub_r.len() != P256_UNCOMPRESSED_PUBLIC_KEY_LEN)
+    {
+        false
+    } else {
+        verify_p256_ecdsa(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
+    };
+    Ok(Some(u64::from(ok)))
+}
+
 /// Dispatches cross-chain cryptographic verification intrinsics
 /// (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
 ///
@@ -1254,7 +1356,7 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
 ///
 /// Semantics:
 /// - `ed25519_verify(msg_ptr, msg_len, sig_ptr, sig_len, pub_ptr, pub_len) -> i32`:
-///   aligned bit-for-bit with Spring C++ (`alcor-chain` `crypto.cpp:228-235`):
+///   aligned bit-for-bit with Spring C++ (`crypto.cpp:228-235`):
 ///   enforces `core_precondition` no-aliasing on non-empty spans, returns **`0`** on a valid
 ///   strict Ed25519 signature and **`-1`** (`u64::from((-1i32) as u32)`) on invalid signature,
 ///   wrong sizes, small-order/non-canonical encodings, or `msg_len > 64 KiB` (never traps on
@@ -1270,73 +1372,14 @@ pub fn try_dispatch_modern_crypto<B: HostBackend>(
     view: LinearMemoryView,
     backend: &B,
 ) -> Result<Option<Option<u64>>, HostError> {
-    if !matches!(
-        symbol,
-        "ed25519_verify" | "schnorr_bip340_verify" | "p256_verify"
-    ) {
-        return Ok(None);
-    }
-    if args.len() < 6 {
-        return Err(HostError::Execution {
-            reason: format!("{symbol} requires 6 arguments, got {}", args.len()),
-        });
-    }
-
-    let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-    let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
-    let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
-
-    if symbol == "ed25519_verify" {
-        check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
-        if sig_r.len() != ED25519_SIGNATURE_LEN
-            || pub_r.len() != ED25519_PUBLIC_KEY_LEN
-            || first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN
-        {
-            return Ok(Some(Some(u64::from((-1i32) as u32))));
-        }
-        let ok = verify_ed25519(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false);
-        backend
-            .check_deadline()
-            .map_err(|_| HostError::DeadlineExceeded)?;
-        return Ok(Some(Some(if ok { 0 } else { u64::from((-1i32) as u32) })));
-    }
-
-    let ok = match symbol {
+    match symbol {
+        "ed25519_verify" => dispatch_ed25519_verify(args, mem, view, backend).map(Some),
         "schnorr_bip340_verify" => {
-            if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
-                return Err(HostError::Crypto {
-                    reason: format!(
-                        "schnorr_bip340_verify message length {} exceeds cap {MAX_MODERN_CRYPTO_MESSAGE_LEN}",
-                        first_r.len()
-                    ),
-                });
-            }
-            backend
-                .check_deadline()
-                .map_err(|_| HostError::DeadlineExceeded)?;
-            if sig_r.len() != BIP340_SIGNATURE_LEN || pub_r.len() != BIP340_PUBLIC_KEY_LEN {
-                false
-            } else {
-                verify_schnorr_bip340(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
-            }
+            dispatch_schnorr_bip340_verify(args, mem, view, backend).map(Some)
         }
-        "p256_verify" => {
-            backend
-                .check_deadline()
-                .map_err(|_| HostError::DeadlineExceeded)?;
-            if first_r.len() != P256_DIGEST_LEN
-                || sig_r.len() != P256_SIGNATURE_LEN
-                || (pub_r.len() != P256_COMPRESSED_PUBLIC_KEY_LEN
-                    && pub_r.len() != P256_UNCOMPRESSED_PUBLIC_KEY_LEN)
-            {
-                false
-            } else {
-                verify_p256_ecdsa(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
-            }
-        }
-        _ => unreachable!(),
-    };
-    Ok(Some(Some(u64::from(ok))))
+        "p256_verify" => dispatch_p256_verify(args, mem, view, backend).map(Some),
+        _ => Ok(None),
+    }
 }
 
 // =============================================================================

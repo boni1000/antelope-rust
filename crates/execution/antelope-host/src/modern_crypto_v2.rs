@@ -11,27 +11,31 @@ use antelope_crypto::{
 };
 
 use crate::{
-    GuardPageSemantics, HostBackend, HostError, LinearMemoryView, MAX_MODERN_CRYPTO_MESSAGE_LEN,
-    builtins::check_no_aliasing,
+    BuiltinExtensionId, GuardPageSemantics, HostBackend, HostError, LinearMemoryView,
+    MAX_MODERN_CRYPTO_MESSAGE_LEN, builtins::check_no_aliasing,
 };
 
 const INVALID: u64 = u32::MAX as u64;
 
-pub(crate) fn dispatch(
-    name: &'static str,
+pub(crate) fn dispatch_id(
+    ext_id: BuiltinExtensionId,
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
     backend: &impl HostBackend,
 ) -> Result<u64, HostError> {
-    let arity = match name {
-        "ed25519_scalar_mult_base" => 4,
-        "ed25519_verify_batch" => 8,
+    let arity = match ext_id {
+        BuiltinExtensionId::Ed25519ScalarMultBase => 4,
+        BuiltinExtensionId::Ed25519VerifyBatch => 8,
         _ => 6,
     };
     if args.len() != arity {
         return Err(HostError::Execution {
-            reason: format!("{name} requires {arity} arguments, got {}", args.len()),
+            reason: format!(
+                "{} requires {arity} arguments, got {}",
+                ext_id.name(),
+                args.len()
+            ),
         });
     }
     let span =
@@ -45,14 +49,14 @@ pub(crate) fn dispatch(
     let b = span(2)?;
     // Verification has read-only inputs. The existing V1 Schnorr intrinsic
     // retains its own return convention and over-cap behavior.
-    if name == "ed25519_verify_batch" {
+    if ext_id == BuiltinExtensionId::Ed25519VerifyBatch {
         let sigs = span(4)?;
         let pubs = span(6)?;
         let ok = verify_ed25519_batch(&mem[a], &mem[b], &mem[sigs], &mem[pubs], checktime)?;
         checktime()?;
         return Ok(if ok { 0 } else { INVALID });
     }
-    if name == "bip340_verify" {
+    if ext_id == BuiltinExtensionId::Bip340Verify {
         let pk = span(4)?;
         let ok = a.len() <= MAX_MODERN_CRYPTO_MESSAGE_LEN
             && verify_schnorr_bip340(&mem[pk], &mem[a], &mem[b]).unwrap_or(false);
@@ -64,7 +68,10 @@ pub(crate) fn dispatch(
     let (second, out) = if arity == 4 { (0..0, b) } else { (b, span(4)?) };
     check_no_aliasing(&[&out, &a])?;
     check_no_aliasing(&[&out, &second])?;
-    let width = if name.starts_with("secp256k1_") {
+    let width = if matches!(
+        ext_id,
+        BuiltinExtensionId::Secp256k1PointAdd | BuiltinExtensionId::Secp256k1WeightedSum
+    ) {
         33
     } else {
         32
@@ -87,13 +94,15 @@ pub(crate) fn dispatch(
             Ok(0)
         }};
     }
-    match name {
-        "ed25519_point_add" => write_point!(ed25519_point_add(x, y)),
-        "ed25519_scalar_mult_base" => write_point!(ed25519_scalar_mult_base(x)),
-        "ed25519_weighted_sum" => write_point!(ed25519_weighted_sum(x, y)),
-        "secp256k1_point_add" => write_point!(secp256k1_point_add(x, y)),
-        "secp256k1_weighted_sum" => write_point!(secp256k1_weighted_sum(x, y)),
-        _ => Err(HostError::UnimplementedIntrinsic { name }),
+    match ext_id {
+        BuiltinExtensionId::Ed25519PointAdd => write_point!(ed25519_point_add(x, y)),
+        BuiltinExtensionId::Ed25519ScalarMultBase => write_point!(ed25519_scalar_mult_base(x)),
+        BuiltinExtensionId::Ed25519WeightedSum => write_point!(ed25519_weighted_sum(x, y)),
+        BuiltinExtensionId::Secp256k1PointAdd => write_point!(secp256k1_point_add(x, y)),
+        BuiltinExtensionId::Secp256k1WeightedSum => write_point!(secp256k1_weighted_sum(x, y)),
+        _ => Err(HostError::UnimplementedIntrinsic {
+            name: ext_id.name(),
+        }),
     }
 }
 

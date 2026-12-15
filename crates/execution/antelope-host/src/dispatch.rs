@@ -2,6 +2,11 @@
 //! any [`HostBackend`] with verbatim Spring (`e6a99f68b`) guard-page pointer validation,
 //! precondition enforcement, and explicit [`HostError::UnimplementedIntrinsic`] reporting.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
 use antelope_primitives::{Checksum256, FcDecode, FcReader, Name, Transaction};
 use antelope_softfloat::{F32Bits, F64Bits, F128Bits, f128_to_f64};
 use antelope_wasm_engine::{HostContext, TrapKind};
@@ -10,32 +15,235 @@ use crate::backend::{
     DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError,
 };
 use crate::builtins::{
-    check_no_aliasing, try_dispatch_compiler_builtin_id, try_dispatch_crypto_id,
-    try_dispatch_modern_crypto,
+    check_no_aliasing, dispatch_ed25519_verify, dispatch_p256_verify,
+    dispatch_schnorr_bip340_verify, try_dispatch_compiler_builtin_id, try_dispatch_crypto_id,
 };
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
 use crate::registry::{
-    FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
-    lookup_crypto_extension, lookup_intrinsic_id,
+    ActivationGate, BuiltinExtensionId, FLAG_CF_ALLOWED, FLAG_CF_ONLY, FLAG_PRIVILEGED,
+    HostActivation, HostFunctionId, HostFunctionOwnership, HostFunctionRegistry, HostRegistryError,
+    INTRINSIC_FLAGS, INTRINSIC_ID_COUNT, IntrinsicId, ModuleHostFunctionSpec, UNKNOWN_INTRINSIC_ID,
+    lookup_builtin_host_function_id,
 };
 
 /// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
 const MAX_ASSERT_MESSAGE: usize = 1024;
+
+/// Execution context passed to profile-module custom host functions registered in a
+/// [`HostDispatchTable`].
+pub struct CustomHostCallContext<'a> {
+    /// Contract account currently executing (`receiver`).
+    pub receiver: Name,
+    /// Raw WebAssembly arguments passed by the contract (zero-extended `i32`/`f32`, raw `i64`/`f64`).
+    pub args: &'a [u64],
+    /// Mutable contract linear memory slice (`&mut []` if no linear memory is declared).
+    pub mem: &'a mut [u8],
+    /// Guard-page view of linear memory for [`GuardPageSemantics`] span validation.
+    pub view: LinearMemoryView,
+    /// `true` when executing inside a context-free action.
+    pub is_context_free: bool,
+    /// `true` when executing inside a read-only transaction.
+    pub is_read_only: bool,
+    /// `true` when `receiver` is a privileged account.
+    pub is_privileged_receiver: bool,
+    deadline_check: &'a (dyn Fn() -> Result<(), HostError> + 'a),
+}
+
+impl CustomHostCallContext<'_> {
+    /// Checks the active transaction wall-clock deadline so profile-module host functions
+    /// performing caller-supplied loops can checkpoint cleanly.
+    #[inline]
+    pub fn check_deadline(&self) -> Result<(), HostError> {
+        (self.deadline_check)()
+    }
+}
+
+/// Type-erased deterministic handler for a profile-module `env.*` host function.
+pub type CustomHostHandler =
+    Arc<dyn Fn(&mut CustomHostCallContext<'_>) -> Result<Option<u64>, HostError> + Send + Sync>;
+
+struct CustomHostSlot {
+    name: Box<str>,
+    activation: HostActivation,
+    flags: u8,
+    handler: CustomHostHandler,
+}
+
+enum DispatchSlot {
+    BuiltinExtension(BuiltinExtensionId),
+    Custom(CustomHostSlot),
+}
+
+/// Immutable, thread-safe numeric-ID dispatch table binding a validated
+/// [`HostFunctionRegistry`] to O(1) slots for all non-core host functions (`id >= 200`).
+///
+/// Core intrinsics (`0..200`) are always owned by [`HostRuntime::dispatch_id`] and cannot
+/// be overridden or shadowed.
+pub struct HostDispatchTable {
+    registry: Arc<HostFunctionRegistry>,
+    slots: Box<[DispatchSlot]>,
+}
+
+impl fmt::Debug for HostDispatchTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostDispatchTable")
+            .field("entry_count", &self.registry.len())
+            .field("fingerprint", &self.registry.fingerprint())
+            .finish()
+    }
+}
+
+impl HostDispatchTable {
+    /// Returns a shared reference to the validated [`HostFunctionRegistry`].
+    #[inline]
+    pub fn registry(&self) -> &HostFunctionRegistry {
+        &self.registry
+    }
+
+    /// Returns a cloned `Arc` handle to the validated [`HostFunctionRegistry`].
+    #[inline]
+    pub fn registry_arc(&self) -> Arc<HostFunctionRegistry> {
+        Arc::clone(&self.registry)
+    }
+
+    /// Returns the deterministic SHA-256 fingerprint of this dispatch table's registry.
+    #[inline]
+    pub fn fingerprint(&self) -> Checksum256 {
+        self.registry.fingerprint()
+    }
+
+    /// Looks up the numeric [`HostFunctionId`] for an `"env"` import name in this table.
+    #[inline]
+    pub fn lookup_id(&self, name: &str) -> Option<HostFunctionId> {
+        self.registry.lookup_id(name)
+    }
+}
+
+/// Fail-closed builder for constructing a [`HostDispatchTable`] with profile-module host
+/// functions alongside the immutable core and built-in extension tables.
+#[derive(Default)]
+pub struct HostDispatchTableBuilder {
+    specs: Vec<ModuleHostFunctionSpec>,
+    handlers: Vec<(String, CustomHostHandler)>,
+}
+
+impl HostDispatchTableBuilder {
+    /// Creates an empty [`HostDispatchTableBuilder`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a profile-module host function specification and its handler.
+    pub fn register<F>(mut self, spec: ModuleHostFunctionSpec, handler: F) -> Self
+    where
+        F: Fn(&mut CustomHostCallContext<'_>) -> Result<Option<u64>, HostError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let name = spec.name.clone();
+        self.specs.push(spec);
+        self.handlers.push((name, Arc::new(handler)));
+        self
+    }
+
+    /// Validates all specifications against core ownership rules, assigns deterministic
+    /// sorted numeric IDs (`200..N`), computes the SHA-256 registry fingerprint, and builds
+    /// the O(1) numeric-ID dispatch table.
+    pub fn build(self) -> Result<HostDispatchTable, HostRegistryError> {
+        let registry = Arc::new(HostFunctionRegistry::with_module_functions(&self.specs)?);
+        let mut handler_map: BTreeMap<String, CustomHostHandler> =
+            self.handlers.into_iter().collect();
+
+        let non_core = &registry.entries()[INTRINSIC_ID_COUNT..];
+        let mut slots = Vec::with_capacity(non_core.len());
+        for entry in non_core {
+            match entry.ownership {
+                HostFunctionOwnership::BuiltinExtension => {
+                    assert!(
+                        entry.context_free_allowed
+                            && !entry.context_free_only
+                            && !entry.privileged_only,
+                        "built-in extension `{}` must be context_free_allowed && !context_free_only && !privileged_only",
+                        entry.name
+                    );
+                    let ext_id = entry
+                        .builtin_extension
+                        .expect("built-in extension entry carries BuiltinExtensionId");
+                    slots.push(DispatchSlot::BuiltinExtension(ext_id));
+                }
+                HostFunctionOwnership::ProfileModule => {
+                    let handler = handler_map
+                        .remove(&entry.name)
+                        .expect("validated module host function has a registered handler");
+                    let mut flags = 0u8;
+                    if entry.context_free_allowed {
+                        flags |= FLAG_CF_ALLOWED;
+                    }
+                    if entry.context_free_only {
+                        flags |= FLAG_CF_ONLY;
+                    }
+                    if entry.privileged_only {
+                        flags |= FLAG_PRIVILEGED;
+                    }
+                    slots.push(DispatchSlot::Custom(CustomHostSlot {
+                        name: entry.name.clone().into_boxed_str(),
+                        activation: entry.activation,
+                        flags,
+                        handler,
+                    }));
+                }
+                HostFunctionOwnership::Core => {
+                    unreachable!("core entries occupy 0..INTRINSIC_ID_COUNT");
+                }
+            }
+        }
+
+        Ok(HostDispatchTable {
+            registry,
+            slots: slots.into_boxed_slice(),
+        })
+    }
+}
 
 /// Production `env.*` host dispatcher implementing [`HostContext`] over any [`HostBackend`].
 pub struct HostRuntime<B: HostBackend> {
     backend: B,
     exit_code: Option<i32>,
     modern_crypto_v1_override: Option<bool>,
+    dispatch_table: Option<Arc<HostDispatchTable>>,
 }
 
 impl<B: HostBackend> HostRuntime<B> {
-    /// Wraps `backend` in a fresh [`HostRuntime`] for one `apply()` invocation.
+    /// Wraps `backend` in a fresh [`HostRuntime`] for one `apply()` invocation using the
+    /// built-in [`HostFunctionRegistry::builtin`] table (zero heap allocation).
     pub const fn new(backend: B) -> Self {
         Self {
             backend,
             exit_code: None,
             modern_crypto_v1_override: None,
+            dispatch_table: None,
+        }
+    }
+
+    /// Attaches a custom [`HostDispatchTable`] (e.g., for a non-Spring profile such as
+    /// `test_v0`) for numeric-ID dispatch of profile-module host functions.
+    pub fn with_dispatch_table(mut self, table: Arc<HostDispatchTable>) -> Self {
+        self.dispatch_table = Some(table);
+        self
+    }
+
+    /// Installs or replaces the custom [`HostDispatchTable`] on this runtime instance.
+    pub fn set_dispatch_table(&mut self, table: Option<Arc<HostDispatchTable>>) {
+        self.dispatch_table = table;
+    }
+
+    /// Returns the active [`HostFunctionRegistry`] governing numeric IDs for this runtime.
+    #[inline]
+    pub fn host_registry(&self) -> &HostFunctionRegistry {
+        match &self.dispatch_table {
+            Some(tbl) => tbl.registry(),
+            None => HostFunctionRegistry::builtin(),
         }
     }
 
@@ -73,8 +281,8 @@ impl<B: HostBackend> HostRuntime<B> {
         self.backend
     }
 
-    /// Dispatches a single `env.*` host call by symbol name, returning structured
-    /// [`HostError`] on failure.
+    /// Dispatches a single `env.*` host call by symbol name, resolving through the unified
+    /// registry in O(1) and dispatching by numeric ID.
     #[inline]
     pub fn dispatch(
         &mut self,
@@ -82,21 +290,83 @@ impl<B: HostBackend> HostRuntime<B> {
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
-        if let Some(id) = lookup_intrinsic_id(symbol) {
-            return self.dispatch_id(id, args, linear_memory);
+        let host_id = match &self.dispatch_table {
+            None => lookup_builtin_host_function_id(symbol),
+            Some(tbl) => tbl.lookup_id(symbol),
+        };
+        match host_id {
+            Some(id) => self.dispatch_host_id(id.as_u16(), symbol, args, linear_memory),
+            None => Self::unknown_intrinsic_err(symbol),
         }
-        if let Some(meta) = lookup_crypto_extension(symbol) {
-            return self.dispatch_crypto_extension(meta, args, linear_memory);
-        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unknown_intrinsic_err(symbol: &str) -> Result<Option<u64>, HostError> {
         Err(HostError::UnknownIntrinsic {
             symbol: symbol.to_owned(),
         })
     }
 
-    #[inline(never)]
-    fn dispatch_crypto_extension(
+    /// Dispatches any link-time-resolved `env.*` host call by its unified numeric registry ID
+    /// (`0..200` core intrinsics, `200..N` built-in extensions and profile-module host
+    /// functions) with zero per-call string lookup.
+    #[inline]
+    pub fn dispatch_host_id(
         &mut self,
-        meta: &'static HostIntrinsic,
+        host_id: u16,
+        fallback_symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
+        if let Some(core_id) = IntrinsicId::from_u16(host_id) {
+            return self.dispatch_id(core_id, args, linear_memory);
+        }
+        if self.dispatch_table.is_none() {
+            if let Some(ext_id) = BuiltinExtensionId::from_builtin_host_id(host_id) {
+                return self.dispatch_builtin_extension(ext_id, args, linear_memory);
+            }
+            return Self::unknown_intrinsic_err(fallback_symbol);
+        }
+        self.dispatch_table_non_core_id(host_id, fallback_symbol, args, linear_memory)
+    }
+
+    #[inline(never)]
+    fn dispatch_table_non_core_id(
+        &mut self,
+        host_id: u16,
+        fallback_symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
+        let Some(tbl) = self.dispatch_table.as_ref() else {
+            return Self::unknown_intrinsic_err(fallback_symbol);
+        };
+        let slot_idx = (host_id as usize).wrapping_sub(INTRINSIC_ID_COUNT);
+        let Some(slot) = tbl.slots.get(slot_idx) else {
+            return Self::unknown_intrinsic_err(fallback_symbol);
+        };
+        match slot {
+            DispatchSlot::BuiltinExtension(ext_id) => {
+                let ext_id = *ext_id;
+                self.dispatch_builtin_extension(ext_id, args, linear_memory)
+            }
+            DispatchSlot::Custom(_) => {
+                // Clone the `Arc<HostDispatchTable>` handle briefly so `self.backend` can
+                // be borrowed without aliasing `self.dispatch_table`.
+                let tbl_arc = Arc::clone(tbl);
+                let DispatchSlot::Custom(custom) = &tbl_arc.slots[slot_idx] else {
+                    unreachable!();
+                };
+                self.dispatch_custom_slot(custom, args, linear_memory)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn dispatch_custom_slot(
+        &mut self,
+        slot: &CustomHostSlot,
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
@@ -105,57 +375,144 @@ impl<B: HostBackend> HostRuntime<B> {
             .check_deadline()
             .map_err(|_| HostError::DeadlineExceeded)?;
 
-        // Precondition 2: enforce activation gate (`ed25519_verify` may be enabled standalone
-        // via chain-spec genesis `custom_intrinsics`, e.g. Alcor Testnet, without exposing
-        // `schnorr_bip340_verify` or `p256_verify`).
-        use crate::ActivationGate;
-        let gate_active = match meta.gate {
-            ActivationGate::RsaSha256Verify => self.backend.is_rsa_sha256_verify_active(),
-            ActivationGate::ModernCryptoV2 => self.backend.is_modern_crypto_v2_active(meta.name),
-            ActivationGate::ModernCryptoV1 if meta.name == "ed25519_verify" => self
-                .modern_crypto_v1_override
-                .unwrap_or_else(|| self.backend.is_ed25519_verify_active()),
-            ActivationGate::ModernCryptoV1 => self.is_modern_crypto_v1_active(),
-            _ => false,
-        };
-        if !gate_active {
-            return Err(HostError::FeatureGateInactive {
-                gate: meta.gate,
-                name: meta.name,
+        // Precondition 2: enforce protocol-feature activation gate (registered != callable).
+        if let HostActivation::ProtocolFeature(digest) = slot.activation
+            && !self.backend.is_feature_activated(&digest)
+        {
+            return Err(HostError::ProtocolFeatureInactive {
+                digest,
+                name: slot.name.to_string(),
             });
         }
 
-        // Precondition 3: context-free / privileged guards.
-        if self.backend.is_context_free() && !meta.context_free_allowed {
-            return Err(HostError::ContextFreeViolation { name: meta.name });
+        // Precondition 3: context-free and privileged checks.
+        if self.backend.is_context_free() && (slot.flags & FLAG_CF_ALLOWED) == 0 {
+            return Err(HostError::ContextFreeViolation {
+                name: Cow::Owned(slot.name.to_string()),
+            });
         }
-        if meta.context_free_only && !self.backend.is_context_free() {
-            return Err(HostError::ContextFreeViolation { name: meta.name });
+        if (slot.flags & FLAG_CF_ONLY) != 0 && !self.backend.is_context_free() {
+            return Err(HostError::ContextFreeViolation {
+                name: Cow::Owned(slot.name.to_string()),
+            });
         }
-        if meta.privileged_only && !self.backend.is_privileged_receiver() {
+        if (slot.flags & FLAG_PRIVILEGED) != 0 && !self.backend.is_privileged_receiver() {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.backend.receiver(),
-                name: meta.name,
+                name: Cow::Owned(slot.name.to_string()),
             });
         }
 
+        let mut empty = [];
         let (view, mem): (LinearMemoryView, &mut [u8]) = match linear_memory {
             Some(slice) => (
                 LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
                 slice,
             ),
-            None => (LinearMemoryView::no_memory(), &mut []),
+            None => (LinearMemoryView::no_memory(), &mut empty),
         };
-        if meta.gate == ActivationGate::RsaSha256Verify {
-            return crate::rsa_sha256::dispatch(args, mem, view, &mut self.backend).map(Some);
-        }
-        if meta.gate == ActivationGate::ModernCryptoV2 {
-            return crate::modern_crypto_v2::dispatch(meta.name, args, mem, view, &self.backend)
-                .map(Some);
-        }
 
-        try_dispatch_modern_crypto(meta.name, args, mem, view, &self.backend)?
-            .ok_or(HostError::UnimplementedIntrinsic { name: meta.name })
+        let receiver = self.backend.receiver();
+        let is_context_free = self.backend.is_context_free();
+        let is_read_only = self.backend.is_read_only();
+        let is_privileged_receiver = self.backend.is_privileged_receiver();
+        let deadline_check = || {
+            self.backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)
+        };
+        let mut ctx = CustomHostCallContext {
+            receiver,
+            args,
+            mem,
+            view,
+            is_context_free,
+            is_read_only,
+            is_privileged_receiver,
+            deadline_check: &deadline_check,
+        };
+        (slot.handler)(&mut ctx)
+    }
+
+    #[inline(never)]
+    fn dispatch_builtin_extension(
+        &mut self,
+        ext_id: BuiltinExtensionId,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
+        // Precondition 1: check wall-clock transaction deadline.
+        self.backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+
+        let mut empty = [];
+        let (view, mem): (LinearMemoryView, &mut [u8]) = match linear_memory {
+            Some(slice) => (
+                LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
+                slice,
+            ),
+            None => (LinearMemoryView::no_memory(), &mut empty),
+        };
+
+        // Precondition 2 + direct numeric-ID dispatch (zero per-call string lookup).
+        match ext_id {
+            BuiltinExtensionId::Ed25519Verify => {
+                let active = self
+                    .modern_crypto_v1_override
+                    .unwrap_or_else(|| self.backend.is_ed25519_verify_active());
+                if !active {
+                    return Err(HostError::FeatureGateInactive {
+                        gate: ActivationGate::ModernCryptoV1,
+                        name: ext_id.name(),
+                    });
+                }
+                dispatch_ed25519_verify(args, mem, view, &self.backend)
+            }
+            BuiltinExtensionId::SchnorrBip340Verify => {
+                if !self.is_modern_crypto_v1_active() {
+                    return Err(HostError::FeatureGateInactive {
+                        gate: ActivationGate::ModernCryptoV1,
+                        name: ext_id.name(),
+                    });
+                }
+                dispatch_schnorr_bip340_verify(args, mem, view, &self.backend)
+            }
+            BuiltinExtensionId::P256Verify => {
+                if !self.is_modern_crypto_v1_active() {
+                    return Err(HostError::FeatureGateInactive {
+                        gate: ActivationGate::ModernCryptoV1,
+                        name: ext_id.name(),
+                    });
+                }
+                dispatch_p256_verify(args, mem, view, &self.backend)
+            }
+            BuiltinExtensionId::VerifyRsaSha256Sig => {
+                if !self.backend.is_rsa_sha256_verify_active() {
+                    return Err(HostError::FeatureGateInactive {
+                        gate: ActivationGate::RsaSha256Verify,
+                        name: ext_id.name(),
+                    });
+                }
+                crate::rsa_sha256::dispatch(args, mem, view, &mut self.backend).map(Some)
+            }
+            BuiltinExtensionId::Bip340Verify
+            | BuiltinExtensionId::Ed25519PointAdd
+            | BuiltinExtensionId::Ed25519ScalarMultBase
+            | BuiltinExtensionId::Ed25519VerifyBatch
+            | BuiltinExtensionId::Ed25519WeightedSum
+            | BuiltinExtensionId::Secp256k1PointAdd
+            | BuiltinExtensionId::Secp256k1WeightedSum => {
+                if !self.backend.is_modern_crypto_v2_active(ext_id.name()) {
+                    return Err(HostError::FeatureGateInactive {
+                        gate: ActivationGate::ModernCryptoV2,
+                        name: ext_id.name(),
+                    });
+                }
+                crate::modern_crypto_v2::dispatch_id(ext_id, args, mem, view, &self.backend)
+                    .map(Some)
+            }
+        }
     }
 
     /// Dispatches a single link-time-resolved `env.*` host call by compact [`IntrinsicId`],
@@ -176,17 +533,21 @@ impl<B: HostBackend> HostRuntime<B> {
 
         // Precondition 2: context-free action restrictions
         if self.backend.is_context_free() && (flags & FLAG_CF_ALLOWED) == 0 {
-            return Err(HostError::ContextFreeViolation { name: id.name() });
+            return Err(HostError::ContextFreeViolation {
+                name: Cow::Borrowed(id.name()),
+            });
         }
         if (flags & FLAG_CF_ONLY) != 0 && !self.backend.is_context_free() {
-            return Err(HostError::ContextFreeViolation { name: id.name() });
+            return Err(HostError::ContextFreeViolation {
+                name: Cow::Borrowed(id.name()),
+            });
         }
 
         // Precondition 3: privileged account restriction (`privileged_check`)
         if (flags & FLAG_PRIVILEGED) != 0 && !self.backend.is_privileged_receiver() {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.backend.receiver(),
-                name: id.name(),
+                name: Cow::Borrowed(id.name()),
             });
         }
 
@@ -1469,6 +1830,11 @@ impl<B: HostBackend> HostContext for HostRuntime<B> {
     }
 
     #[inline]
+    fn host_registry(&self) -> Option<&HostFunctionRegistry> {
+        Some(HostRuntime::host_registry(self))
+    }
+
+    #[inline]
     fn check_deadline(&self) -> Result<(), TrapKind> {
         self.backend.check_deadline()
     }
@@ -1503,14 +1869,13 @@ impl<B: HostBackend> HostContext for HostRuntime<B> {
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, TrapKind> {
-        match IntrinsicId::from_u16(intrinsic_id) {
-            Some(id) => self
-                .dispatch_id(id, args, linear_memory)
-                .map_err(TrapKind::from),
-            None => self
-                .dispatch(symbol, args, linear_memory)
-                .map_err(TrapKind::from),
+        if intrinsic_id != UNKNOWN_INTRINSIC_ID {
+            return self
+                .dispatch_host_id(intrinsic_id, symbol, args, linear_memory)
+                .map_err(TrapKind::from);
         }
+        self.dispatch(symbol, args, linear_memory)
+            .map_err(TrapKind::from)
     }
 
     #[inline]
@@ -2190,9 +2555,7 @@ mod tests {
         rt.backend_mut().context_free = true;
         assert!(matches!(
             rt.dispatch_id(IntrinsicId::DbFindI64, &[0, 0, 0, 0], Some(&mut mem)),
-            Err(HostError::ContextFreeViolation {
-                name: "db_find_i64"
-            })
+            Err(HostError::ContextFreeViolation { ref name }) if name == "db_find_i64"
         ));
         rt.backend_mut().context_free = false;
         assert!(matches!(
@@ -2201,10 +2564,7 @@ mod tests {
                 &[alice.as_u64(), 1],
                 Some(&mut mem)
             ),
-            Err(HostError::PrivilegedRequired {
-                name: "set_privileged",
-                ..
-            })
+            Err(HostError::PrivilegedRequired { ref name, .. }) if name == "set_privileged"
         ));
 
         // 5. `get_code_hash` 43-byte stack-encoded payload matches exact `FcWriter` output
@@ -3033,9 +3393,7 @@ mod tests {
         let mut rt = HostRuntime::new(backend);
         assert!(matches!(
             rt.dispatch("get_context_free_data", &[0, 64, 32], Some(&mut mem)),
-            Err(HostError::ContextFreeViolation {
-                name: "get_context_free_data"
-            })
+            Err(HostError::ContextFreeViolation { ref name }) if name == "get_context_free_data"
         ));
         assert!(matches!(
             rt.dispatch_id(
@@ -3043,9 +3401,7 @@ mod tests {
                 &[0, 64, 32],
                 Some(&mut mem)
             ),
-            Err(HostError::ContextFreeViolation {
-                name: "get_context_free_data"
-            })
+            Err(HostError::ContextFreeViolation { ref name }) if name == "get_context_free_data"
         ));
 
         // 2. Context-free action succeeds and reads CFD blob (and returns -1 for OOB index).
