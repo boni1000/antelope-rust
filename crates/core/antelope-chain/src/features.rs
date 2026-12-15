@@ -2079,7 +2079,7 @@ impl FeatureSet {
 
     /// Returns all currently activated protocol feature digests on this fork head.
     #[must_use]
-    pub const fn activated_digests(&self) -> &BTreeSet<Checksum256> {
+    pub const fn activated_digest_set(&self) -> &BTreeSet<Checksum256> {
         &self.activated_digests
     }
 
@@ -2617,6 +2617,16 @@ impl FeatureSet {
             .get_by_digest(digest)
             .and_then(|entry| entry.core_builtin)
             .is_some_and(|builtin| self.activated.contains_key(&builtin))
+    }
+
+    /// Returns all currently activated protocol feature digests in deterministic order.
+    #[must_use]
+    pub fn activated_digests(&self) -> Vec<Checksum256> {
+        let mut all: BTreeSet<Checksum256> = self.activated_digests.clone();
+        for builtin in self.activated.keys() {
+            all.insert(builtin.default_digest());
+        }
+        all.into_iter().collect()
     }
 
     /// Returns the number of activated builtin protocol features.

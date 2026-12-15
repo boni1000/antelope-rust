@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use antelope_wasm_engine::{
     ApplyInvocation, EngineError, ExecutionOutcome, HostContext, IntrinsicId, TrapKind,
-    UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
 };
 use antelope_wasm_frontend::InternalExportNames;
 use wasmtime::{
@@ -45,6 +44,7 @@ pub(crate) struct PreparedDataSegment {
 pub(crate) struct EnvImportMeta {
     pub name: String,
     pub func_ty: FuncType,
+    pub host_fn_id: u16,
 }
 
 /// Dynamic linear-memory page ceiling enforced by Wasmtime's `Store::limiter` on every
@@ -522,12 +522,13 @@ pub(crate) fn register_env_import(
     linker: &mut Linker<CachedStoreState>,
     name: &str,
     func_ty: &FuncType,
+    host_fn_id: u16,
 ) -> Result<(), EngineError> {
     let params: Vec<ValType> = func_ty.params().collect();
     let results: Vec<ValType> = func_ty.results().collect();
 
     let sym: Arc<str> = Arc::from(name);
-    let intrinsic_id = lookup_intrinsic_id(name).map_or(UNKNOWN_INTRINSIC_ID, IntrinsicId::as_u16);
+    let intrinsic_id = host_fn_id;
     let map_err = |err: WasmtimeError| EngineError::InstantiationFailed {
         reason: format!("failed to link `env.{name}`: {err}"),
     };
@@ -535,16 +536,17 @@ pub(crate) fn register_env_import(
     use ValType::{F32, F64, I32, I64};
 
     // Ultra-fast direct inline bindings for Spring's 4 pure memory builtins (`memcpy`, `memmove`,
-    // `memset`, `memcmp`) when linked with their canonical `(i32, i32, i32) -> i32` signature.
+    // `memset`, `memcmp`) when linked with their canonical core ID and `(i32, i32, i32) -> i32`
+    // signature.
     if matches!(
         (params.as_slice(), results.as_slice()),
         ([I32, I32, I32], [I32])
     ) {
-        let inline_op = match name {
-            "memcpy" => Some(InlineMemBuiltin::Memcpy),
-            "memmove" => Some(InlineMemBuiltin::Memmove),
-            "memset" => Some(InlineMemBuiltin::Memset),
-            "memcmp" => Some(InlineMemBuiltin::Memcmp),
+        let inline_op = match IntrinsicId::from_u16(intrinsic_id) {
+            Some(IntrinsicId::Memcpy) => Some(InlineMemBuiltin::Memcpy),
+            Some(IntrinsicId::Memmove) => Some(InlineMemBuiltin::Memmove),
+            Some(IntrinsicId::Memset) => Some(InlineMemBuiltin::Memset),
+            Some(IntrinsicId::Memcmp) => Some(InlineMemBuiltin::Memcmp),
             _ => None,
         };
         if let Some(op) = inline_op {
@@ -1698,7 +1700,7 @@ pub(crate) fn build_module_linker(
 ) -> Result<Linker<CachedStoreState>, EngineError> {
     let mut linker: Linker<CachedStoreState> = Linker::new(engine);
     for env in env_imports {
-        register_env_import(&mut linker, &env.name, &env.func_ty)?;
+        register_env_import(&mut linker, &env.name, &env.func_ty, env.host_fn_id)?;
     }
     for name in injected_imports {
         register_injected_import(&mut linker, name)?;

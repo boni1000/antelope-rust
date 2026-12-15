@@ -280,6 +280,13 @@ pub trait ProfileModule: Send + Sync {
     /// Consensus-affecting hook: MUST be implemented explicitly by every profile module (no
     /// silent default fallback to Spring).
     fn custom_feature_policy(&self) -> CustomFeaturePolicy;
+
+    /// Chain HTTP routes (new routes and explicitly declared core `/v1/chain/*` overrides) and
+    /// chain validation error rules served only while this profile is selected. Validated fail
+    /// closed at startup by [`crate::http_routes::ChainRouteRegistry::build`]. Default: none.
+    fn http_routes(&self) -> crate::http_routes::ProfileHttpRoutes {
+        crate::http_routes::ProfileHttpRoutes::NONE
+    }
 }
 
 /// Core's built-in `"spring"` profile module, always registered at index `0`.
@@ -818,6 +825,11 @@ impl<'a> ProfileRegistry<'a> {
     #[must_use]
     pub fn descriptors(&self) -> Vec<ProfileModuleDescriptor> {
         self.entries.iter().map(|e| e.resolved.descriptor).collect()
+    }
+
+    /// Iterates compiled-in modules with their resolved handles in registration order.
+    pub(crate) fn modules(&self) -> impl Iterator<Item = (ResolvedProfile, &'a dyn ProfileModule)> {
+        self.entries.iter().map(|e| (e.resolved, e.module))
     }
 
     /// Formats all compiled-in profiles with their module names and versions, e.g.

@@ -319,11 +319,15 @@ dependencies = [
  "antelope-chain",
  "antelope-crypto",
  "antelope-finality",
+ "antelope-host",
  "antelope-node",
  "antelope-primitives",
  "antelope-snapshot",
  "antelope-state",
+ "antelope-wasm-engine",
  "antelope-wasm-frontend",
+ "antelope-wasm-wasmi",
+ "antelope-wasm-wasmtime",
  "clap",
  "hex",
  "serde_json",
@@ -333,6 +337,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "wat",
 ]
 
 [[package]]

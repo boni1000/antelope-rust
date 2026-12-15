@@ -67,6 +67,10 @@ use crate::account_system_rows::{
     render_system_fields_with_timing, zero_subjective_cpu_bill_limit,
 };
 use crate::ha_mesh::{HaHandoffRequest, HaHandoffResponse, HaMeshStatus};
+use crate::http_routes::{
+    ChainRouteRegistry, CoreChainRoute, CoreChainRouteSpec, CoreDispatch, CoreRouteGate,
+    RouteTarget, sanitize_module_error_response,
+};
 use crate::producer::{
     ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus, ProducerRuntimeOptions,
     ProducerRuntimeOptionsUpdate,
@@ -183,6 +187,9 @@ pub struct HttpApiConfig {
     pub server_version_string: String,
     /// Full version banner emitted in `/v1/chain/get_info` (`server_full_version_string`).
     pub server_full_version_string: String,
+    /// Immutable startup chain route and error-mapping registry consulted after every core
+    /// access check. Defaults to core's built-in Spring registry (today's exact routes).
+    pub route_registry: Arc<ChainRouteRegistry>,
 }
 
 pub(crate) fn validate_light_stream_origin(
@@ -229,6 +236,7 @@ impl HttpApiConfig {
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
             server_full_version_string: format!("antelope-rust-v{ver}"),
+            route_registry: ChainRouteRegistry::spring(),
         }
     }
 
@@ -945,7 +953,10 @@ impl SpringRpcError {
     pub fn from_chain_error(err: &ChainError) -> Self {
         match err {
             ChainError::Spec(msg) => classify_chain_spec_error(msg),
-            ChainError::ValidationFailed { reason, .. } => classify_chain_validation_error(reason),
+            ChainError::ValidationFailed { reason, .. } => {
+                crate::http_routes::classify_validation_with_active_profile(reason)
+                    .unwrap_or_else(|| classify_chain_validation_error(reason))
+            }
             ChainError::FilterListRejected { kind, detail, .. } => match kind {
                 FilterListViolation::ActorWhitelist => {
                     Self::ActorWhitelistException(detail.clone())
@@ -1034,7 +1045,7 @@ fn classify_chain_spec_error(msg: &str) -> SpringRpcError {
 
 /// Strips the outer `"block validation failed at height N: "` Display prefix if present so
 /// errors wrapped via `ChainError::to_string()` classify identically to raw `reason` strings.
-fn strip_validation_failed_prefix(raw: &str) -> &str {
+pub(crate) fn strip_validation_failed_prefix(raw: &str) -> &str {
     const PREFIX: &str = "block validation failed at height ";
     if let Some(rest) = raw.strip_prefix(PREFIX)
         && let Some((digits, tail)) = rest.split_once(": ")
@@ -1048,7 +1059,7 @@ fn strip_validation_failed_prefix(raw: &str) -> &str {
 
 /// Extracts the inner `HostError` message from `exec.rs`'s formatted
 /// `WASM trap on <recv> <= <code>::<act>: HostAbort { message: "<msg>" }` string.
-fn extract_host_abort_message(s: &str) -> Option<&str> {
+pub(crate) fn extract_host_abort_message(s: &str) -> Option<&str> {
     const MARKER: &str = "HostAbort { message: \"";
     let start = s.find(MARKER)? + MARKER.len();
     let rest = &s[start..];
@@ -3050,44 +3061,6 @@ async fn handle_connection(
 // Route dispatch & Spring endpoint implementations (blocking worker pool)
 // ============================================================================
 
-const BASE_SUPPORTED_APIS: &[&str] = &[
-    "/v1/chain/abi_bin_to_json",
-    "/v1/chain/abi_json_to_bin",
-    "/v1/chain/compute_transaction",
-    "/v1/chain/get_abi",
-    "/v1/chain/get_account",
-    "/v1/chain/get_action_proof",
-    "/v1/chain/get_activated_protocol_features",
-    "/v1/chain/get_block",
-    "/v1/chain/get_block_header",
-    "/v1/chain/get_block_header_state",
-    "/v1/chain/get_block_info",
-    "/v1/chain/get_code",
-    "/v1/chain/get_code_hash",
-    "/v1/chain/get_consensus_parameters",
-    "/v1/chain/get_currency_balance",
-    "/v1/chain/get_currency_stats",
-    "/v1/chain/get_finalizer_info",
-    "/v1/chain/get_info",
-    "/v1/chain/get_light_bootstrap",
-    LIGHT_STREAM_INFO_PATH,
-    "/v1/chain/get_producer_schedule",
-    "/v1/chain/get_producers",
-    "/v1/chain/get_raw_abi",
-    "/v1/chain/get_raw_block",
-    "/v1/chain/get_raw_code_and_abi",
-    "/v1/chain/get_required_keys",
-    "/v1/chain/get_table_by_scope",
-    "/v1/chain/get_table_rows",
-    "/v1/chain/get_transaction_id",
-    "/v1/chain/push_transaction",
-    "/v1/chain/push_transactions",
-    "/v1/chain/send_read_only_transaction",
-    "/v1/chain/send_transaction",
-    "/v1/chain/send_transaction2",
-    "/v1/node/get_supported_apis",
-];
-
 #[cfg(test)]
 fn dispatch_http_request(
     config: &HttpApiConfig,
@@ -3237,23 +3210,337 @@ fn dispatch_http_request_with_context(
         return (status, encode_json_bytes(&spring_err));
     }
 
-    let result: Result<(u16, Value), ApiError> = match normalized {
-        "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
-        "/v1/node/get_supported_apis" => Ok((
+    // Core access checks above (verb validation, producer/HA loopback and Bearer checks) and
+    // the connection-level limits run before the immutable route registry is consulted.
+    let routes = &*config.route_registry;
+    let _error_rules = routes.enter_error_scope();
+    let ctx = CoreDispatch {
+        config,
+        service,
+        is_post,
+        method,
+        method_tag,
+        path,
+        body,
+        cancel,
+    };
+    let result: Result<(u16, Value), ApiError> = match routes.lookup(normalized) {
+        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route(spec, &ctx),
+        Some(RouteTarget::Module(entry)) => {
+            return match crate::http_routes::run_module_route(entry, &ctx) {
+                Ok((status, val)) => (status, encode_json_bytes(&val)),
+                Err(err) => {
+                    let (status, spring_err) = err.to_spring_response(method_tag);
+                    let (status, spring_err) =
+                        sanitize_module_error_response(status, spring_err, method_tag);
+                    (status, encode_json_bytes(&spring_err))
+                }
+            };
+        }
+        None => match normalized {
+            "/v1/producer/create_snapshot" => {
+                if !config.enable_admin_snapshot_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/create_snapshot is disabled (enable_admin_snapshot_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_create_snapshot(service)
+                }
+            }
+            "/v1/producer/pause" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/pause is disabled (enable_producer_api = false)".into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    service
+                        .producer_pause()
+                        .map(|()| (201, json!({ "result": "ok" })))
+                }
+            }
+            "/v1/producer/resume" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/resume is disabled (enable_producer_api = false)".into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    service
+                        .producer_resume()
+                        .map(|()| (201, json!({ "result": "ok" })))
+                }
+            }
+            "/v1/producer/paused" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/paused is disabled (enable_producer_api = false)".into(),
+                    ))
+                } else {
+                    service
+                        .producer_paused()
+                        .map(|paused| (200, Value::Bool(paused)))
+                }
+            }
+            "/v1/producer/get_runtime_options" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/get_runtime_options is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else {
+                    service.producer_get_runtime_options().and_then(|opts| {
+                        serde_json::to_value(opts)
+                            .map(|v| (200, v))
+                            .map_err(|e| ApiError::Internal(e.to_string()))
+                    })
+                }
+            }
+            "/v1/producer/update_runtime_options" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/update_runtime_options is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_update_runtime_options(service, body)
+                }
+            }
+            "/v1/producer/schedule_protocol_feature_activations" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/schedule_protocol_feature_activations is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_schedule_protocol_feature_activations(service, body)
+                }
+            }
+            "/v1/producer/pause_finalizer" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/pause_finalizer is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    service
+                        .producer_pause_finalizer()
+                        .map(|()| (201, json!({ "result": "ok", "finalizer_paused": true })))
+                }
+            }
+            "/v1/producer/resume_finalizer" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/resume_finalizer is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    service
+                        .producer_resume_finalizer()
+                        .map(|()| (201, json!({ "result": "ok", "finalizer_paused": false })))
+                }
+            }
+            "/v1/producer/drain" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/drain is disabled (enable_producer_api = false)".into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_producer_drain(service, body)
+                }
+            }
+            "/v1/producer/drain_status" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/drain_status is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else {
+                    service.producer_drain_status().and_then(|st| {
+                        serde_json::to_value(st)
+                            .map(|v| (200, v))
+                            .map_err(|e| ApiError::Internal(e.to_string()))
+                    })
+                }
+            }
+            "/v1/producer/get_whitelist_blacklist" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/get_whitelist_blacklist is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else {
+                    handle_get_whitelist_blacklist(service)
+                }
+            }
+            "/v1/producer/set_whitelist_blacklist" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/set_whitelist_blacklist is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_set_whitelist_blacklist(service, body)
+                }
+            }
+            "/v1/producer/get_greylist" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/get_greylist is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else {
+                    handle_get_greylist(service)
+                }
+            }
+            "/v1/producer/add_greylist_accounts" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/add_greylist_accounts is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_add_greylist_accounts(service, body)
+                }
+            }
+            "/v1/producer/remove_greylist_accounts" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/remove_greylist_accounts is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_remove_greylist_accounts(service, body)
+                }
+            }
+            "/v1/producer/get_subjective_billing" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/get_subjective_billing is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else {
+                    handle_get_subjective_billing(service, body)
+                }
+            }
+            "/v1/producer/set_subjective_billing" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/producer/set_subjective_billing is disabled (enable_producer_api = false)"
+                            .into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    handle_set_subjective_billing(service, body)
+                }
+            }
+            "/v1/ha/status" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/ha/status is disabled (enable_producer_api = false)".into(),
+                    ))
+                } else {
+                    service.ha_status().and_then(|st| {
+                        serde_json::to_value(st)
+                            .map(|v| (200, v))
+                            .map_err(|e| ApiError::Internal(e.to_string()))
+                    })
+                }
+            }
+            "/v1/ha/handoff" => {
+                if !config.enable_producer_api {
+                    Err(ApiError::Forbidden(
+                        "/v1/ha/handoff is disabled (enable_producer_api = false)".into(),
+                    ))
+                } else if !is_post {
+                    return method_not_allowed(method, normalized);
+                } else {
+                    serde_json::from_slice::<HaHandoffRequest>(body)
+                        .map_err(|e| {
+                            ApiError::BadRequest(format!("invalid ha handoff request: {e}"))
+                        })
+                        .and_then(|req| service.ha_handoff(&req))
+                        .and_then(|resp| {
+                            serde_json::to_value(resp)
+                                .map(|v| (200, v))
+                                .map_err(|e| ApiError::Internal(e.to_string()))
+                        })
+                }
+            }
+            _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
+        },
+    };
+
+    match result {
+        Ok((status, val)) => (status, encode_json_bytes(&val)),
+        Err(err) => {
+            let (status, spring_err) = err.to_spring_response(method_tag);
+            (status, encode_json_bytes(&spring_err))
+        }
+    }
+}
+
+/// Runs one core chain route exactly as the former hard-coded router did: config gates first
+/// (unknown route `404`), then the method check (`405`), then the core handler.
+pub(crate) fn dispatch_core_chain_route(
+    spec: &CoreChainRouteSpec,
+    ctx: &CoreDispatch<'_>,
+) -> Result<(u16, Value), ApiError> {
+    let CoreDispatch {
+        config,
+        service,
+        is_post,
+        method,
+        method_tag,
+        path,
+        body,
+        cancel,
+    } = *ctx;
+    let gated_off = match spec.gate {
+        CoreRouteGate::Always => false,
+        CoreRouteGate::LightStream => !service.supports_light_stream(),
+        CoreRouteGate::AccountQueries => !config.enable_account_queries,
+    };
+    if gated_off {
+        return Err(ApiError::NotFound(format!("unknown API route '{path}'")));
+    }
+    if !spec.methods.allows(is_post) {
+        require_post(is_post, method, method_tag)?;
+    }
+    match spec.route {
+        CoreChainRoute::GetInfo => handle_get_info(config, service).map(|v| (200, v)),
+        CoreChainRoute::NodeGetSupportedApis => Ok((
             200,
             handle_get_supported_apis(config, service.supports_light_stream()),
         )),
-        "/v1/chain/get_block" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block(config, service, body, false, cancel)),
-        "/v1/chain/get_raw_block" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block(config, service, body, true, cancel)),
-        "/v1/chain/get_block_header" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block_header(service, body)),
-        "/v1/chain/get_block_info" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block_info(service, body)),
-        "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_block_header_state(service, body)),
-        LIGHT_STREAM_INFO_PATH if service.supports_light_stream() => {
+        CoreChainRoute::GetBlock => handle_get_block(config, service, body, false, cancel),
+        CoreChainRoute::GetRawBlock => handle_get_block(config, service, body, true, cancel),
+        CoreChainRoute::GetBlockHeader => handle_get_block_header(service, body),
+        CoreChainRoute::GetBlockInfo => handle_get_block_info(service, body),
+        CoreChainRoute::GetBlockHeaderState => handle_get_block_header_state(service, body),
+        CoreChainRoute::GetLightStreamInfo => {
             let mut info = json!({
                 "websocket_path": crate::light_stream::PATH,
                 "webtransport_url": config.light_webtransport_url,
@@ -3263,338 +3550,61 @@ fn dispatch_http_request_with_context(
             }
             Ok((200, info))
         }
-        "/v1/chain/get_light_bootstrap" => handle_get_light_bootstrap(service, body),
-        "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_action_proof(service, body)),
-        "/v1/chain/get_activated_protocol_features" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_activated_protocol_features(service, body)),
-        "/v1/chain/get_account" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_account(config, service, body, cancel)),
+        CoreChainRoute::GetLightBootstrap => handle_get_light_bootstrap(service, body),
+        CoreChainRoute::GetActionProof => handle_get_action_proof(service, body),
+        CoreChainRoute::GetActivatedProtocolFeatures => {
+            handle_get_activated_protocol_features(service, body)
+        }
+        CoreChainRoute::GetAccount => handle_get_account(config, service, body, cancel),
         // Spring registers this route only with `enable-account-queries` (PRR-044); otherwise it
-        // falls through to the unknown-endpoint arm.
-        "/v1/chain/get_accounts_by_authorizers" if config.enable_account_queries => {
-            require_post(is_post, method, method_tag)
-                .and_then(|()| handle_get_accounts_by_authorizers(service, body))
+        // is an unknown endpoint (gated above).
+        CoreChainRoute::GetAccountsByAuthorizers => {
+            handle_get_accounts_by_authorizers(service, body)
         }
-        "/v1/chain/get_abi" => {
-            require_post(is_post, method, method_tag).and_then(|()| handle_get_abi(service, body))
+        CoreChainRoute::GetAbi => handle_get_abi(service, body),
+        CoreChainRoute::GetRawAbi => handle_get_raw_abi(service, body),
+        CoreChainRoute::GetCode => handle_get_code(service, body),
+        CoreChainRoute::GetCodeHash => handle_get_code_hash(service, body),
+        CoreChainRoute::GetConsensusParameters => handle_get_consensus_parameters(service),
+        CoreChainRoute::GetTransactionId => {
+            handle_get_transaction_id(config, service, body, cancel)
         }
-        "/v1/chain/get_raw_abi" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_raw_abi(service, body)),
-        "/v1/chain/get_code" => {
-            require_post(is_post, method, method_tag).and_then(|()| handle_get_code(service, body))
+        CoreChainRoute::GetRawCodeAndAbi => handle_get_raw_code_and_abi(service, body),
+        CoreChainRoute::AbiJsonToBin => handle_abi_json_to_bin(config, service, body, cancel),
+        CoreChainRoute::AbiBinToJson => handle_abi_bin_to_json(config, service, body, cancel),
+        CoreChainRoute::GetTableByScope => handle_get_table_by_scope(config, service, body),
+        CoreChainRoute::GetTableRows => handle_get_table_rows(config, service, body, cancel),
+        CoreChainRoute::GetCurrencyBalance => handle_get_currency_balance(service, body),
+        CoreChainRoute::GetCurrencyStats => handle_get_currency_stats(service, body),
+        CoreChainRoute::GetFinalizerInfo => handle_get_finalizer_info(service),
+        CoreChainRoute::GetProducerSchedule => handle_get_producer_schedule(service),
+        CoreChainRoute::GetProducers => handle_get_producers(config, service, body, cancel),
+        CoreChainRoute::GetRequiredKeys => handle_get_required_keys(config, service, body, cancel),
+        CoreChainRoute::PushTransaction | CoreChainRoute::SendTransaction => {
+            handle_push_transaction(config, service, body, false, 202, cancel)
         }
-        "/v1/chain/get_code_hash" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_code_hash(service, body)),
-        "/v1/chain/get_consensus_parameters" => handle_get_consensus_parameters(service),
-        "/v1/chain/get_transaction_id" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_transaction_id(config, service, body, cancel)),
-        "/v1/chain/get_raw_code_and_abi" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_raw_code_and_abi(service, body)),
-        "/v1/chain/abi_json_to_bin" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_abi_json_to_bin(config, service, body, cancel)),
-        "/v1/chain/abi_bin_to_json" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_abi_bin_to_json(config, service, body, cancel)),
-        "/v1/chain/get_table_by_scope" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_table_by_scope(config, service, body)),
-        "/v1/chain/get_table_rows" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_table_rows(config, service, body, cancel)),
-        "/v1/chain/get_currency_balance" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_currency_balance(service, body)),
-        "/v1/chain/get_currency_stats" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_currency_stats(service, body)),
-        "/v1/chain/get_finalizer_info" => handle_get_finalizer_info(service),
-        "/v1/chain/get_producer_schedule" => handle_get_producer_schedule(service),
-        "/v1/chain/get_producers" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_producers(config, service, body, cancel)),
-        "/v1/chain/get_required_keys" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_required_keys(config, service, body, cancel)),
-        "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
-            require_post(is_post, method, method_tag)
-                .and_then(|()| handle_push_transaction(config, service, body, false, 202, cancel))
-        }
-        "/v1/chain/push_transactions" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_push_transactions(config, service, body, cancel)),
-        "/v1/chain/send_transaction2" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_send_transaction2(config, service, body, cancel)),
+        CoreChainRoute::PushTransactions => handle_push_transactions(config, service, body, cancel),
+        CoreChainRoute::SendTransaction2 => handle_send_transaction2(config, service, body, cancel),
         // Spring registers it unconditionally and runs it as a `dry_run` transaction
         // (`chain_plugin.cpp:2602`, PRR-012).
-        "/v1/chain/compute_transaction" => {
-            require_post(is_post, method, method_tag).and_then(|()| {
-                require_params_body(body)?;
-                handle_compute_transaction(config, service, body, cancel)
-            })
+        CoreChainRoute::ComputeTransaction => {
+            require_params_body(body)?;
+            handle_compute_transaction(config, service, body, cancel)
         }
-        "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
-            .and_then(|()| {
-                // Spring `CALL_ASYNC` parses the (required) params before the handler checks
-                // the read-only gate, so body errors win over `unsupported_feature`.
-                require_params_body(body)?;
-                parse_json_object(body)?;
-                // Spring `chain_plugin.cpp:2614`: the route stays registered, and fails with
-                // `unsupported_feature` when read-only execution is disabled (PRR-012).
-                if config.read_only_trx_enabled {
-                    handle_push_transaction(config, service, body, true, 200, cancel)
-                } else {
-                    Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
-                        crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
-                    )))
-                }
-            }),
-        "/v1/producer/create_snapshot" => {
-            if !config.enable_admin_snapshot_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/create_snapshot is disabled (enable_admin_snapshot_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
+        CoreChainRoute::SendReadOnlyTransaction => {
+            // Spring `CALL_ASYNC` parses the (required) params before the handler checks
+            // the read-only gate, so body errors win over `unsupported_feature`.
+            require_params_body(body)?;
+            parse_json_object(body)?;
+            // Spring `chain_plugin.cpp:2614`: the route stays registered, and fails with
+            // `unsupported_feature` when read-only execution is disabled (PRR-012).
+            if config.read_only_trx_enabled {
+                handle_push_transaction(config, service, body, true, 200, cancel)
             } else {
-                handle_create_snapshot(service)
+                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                    crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
+                )))
             }
-        }
-        "/v1/producer/pause" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/pause is disabled (enable_producer_api = false)".into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                service
-                    .producer_pause()
-                    .map(|()| (201, json!({ "result": "ok" })))
-            }
-        }
-        "/v1/producer/resume" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/resume is disabled (enable_producer_api = false)".into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                service
-                    .producer_resume()
-                    .map(|()| (201, json!({ "result": "ok" })))
-            }
-        }
-        "/v1/producer/paused" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/paused is disabled (enable_producer_api = false)".into(),
-                ))
-            } else {
-                service
-                    .producer_paused()
-                    .map(|paused| (200, Value::Bool(paused)))
-            }
-        }
-        "/v1/producer/get_runtime_options" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/get_runtime_options is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else {
-                service.producer_get_runtime_options().and_then(|opts| {
-                    serde_json::to_value(opts)
-                        .map(|v| (200, v))
-                        .map_err(|e| ApiError::Internal(e.to_string()))
-                })
-            }
-        }
-        "/v1/producer/update_runtime_options" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/update_runtime_options is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_update_runtime_options(service, body)
-            }
-        }
-        "/v1/producer/schedule_protocol_feature_activations" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/schedule_protocol_feature_activations is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_schedule_protocol_feature_activations(service, body)
-            }
-        }
-        "/v1/producer/pause_finalizer" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/pause_finalizer is disabled (enable_producer_api = false)".into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                service
-                    .producer_pause_finalizer()
-                    .map(|()| (201, json!({ "result": "ok", "finalizer_paused": true })))
-            }
-        }
-        "/v1/producer/resume_finalizer" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/resume_finalizer is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                service
-                    .producer_resume_finalizer()
-                    .map(|()| (201, json!({ "result": "ok", "finalizer_paused": false })))
-            }
-        }
-        "/v1/producer/drain" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/drain is disabled (enable_producer_api = false)".into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_producer_drain(service, body)
-            }
-        }
-        "/v1/producer/drain_status" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/drain_status is disabled (enable_producer_api = false)".into(),
-                ))
-            } else {
-                service.producer_drain_status().and_then(|st| {
-                    serde_json::to_value(st)
-                        .map(|v| (200, v))
-                        .map_err(|e| ApiError::Internal(e.to_string()))
-                })
-            }
-        }
-        "/v1/producer/get_whitelist_blacklist" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/get_whitelist_blacklist is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else {
-                handle_get_whitelist_blacklist(service)
-            }
-        }
-        "/v1/producer/set_whitelist_blacklist" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/set_whitelist_blacklist is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_set_whitelist_blacklist(service, body)
-            }
-        }
-        "/v1/producer/get_greylist" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/get_greylist is disabled (enable_producer_api = false)".into(),
-                ))
-            } else {
-                handle_get_greylist(service)
-            }
-        }
-        "/v1/producer/add_greylist_accounts" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/add_greylist_accounts is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_add_greylist_accounts(service, body)
-            }
-        }
-        "/v1/producer/remove_greylist_accounts" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/remove_greylist_accounts is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_remove_greylist_accounts(service, body)
-            }
-        }
-        "/v1/producer/get_subjective_billing" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/get_subjective_billing is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else {
-                handle_get_subjective_billing(service, body)
-            }
-        }
-        "/v1/producer/set_subjective_billing" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/producer/set_subjective_billing is disabled (enable_producer_api = false)"
-                        .into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                handle_set_subjective_billing(service, body)
-            }
-        }
-        "/v1/ha/status" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/ha/status is disabled (enable_producer_api = false)".into(),
-                ))
-            } else {
-                service.ha_status().and_then(|st| {
-                    serde_json::to_value(st)
-                        .map(|v| (200, v))
-                        .map_err(|e| ApiError::Internal(e.to_string()))
-                })
-            }
-        }
-        "/v1/ha/handoff" => {
-            if !config.enable_producer_api {
-                Err(ApiError::Forbidden(
-                    "/v1/ha/handoff is disabled (enable_producer_api = false)".into(),
-                ))
-            } else if !is_post {
-                return method_not_allowed(method, normalized);
-            } else {
-                serde_json::from_slice::<HaHandoffRequest>(body)
-                    .map_err(|e| ApiError::BadRequest(format!("invalid ha handoff request: {e}")))
-                    .and_then(|req| service.ha_handoff(&req))
-                    .and_then(|resp| {
-                        serde_json::to_value(resp)
-                            .map(|v| (200, v))
-                            .map_err(|e| ApiError::Internal(e.to_string()))
-                    })
-            }
-        }
-        _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
-    };
-
-    match result {
-        Ok((status, val)) => (status, encode_json_bytes(&val)),
-        Err(err) => {
-            let (status, spring_err) = err.to_spring_response(method_tag);
-            (status, encode_json_bytes(&spring_err))
         }
     }
 }
@@ -3806,8 +3816,8 @@ fn handle_get_info(
 }
 
 fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool) -> Value {
-    // `BASE_SUPPORTED_APIS` is kept strictly sorted (unit-tested) for the `binary_search`.
-    let mut apis: Vec<&str> = BASE_SUPPORTED_APIS.to_vec();
+    // The registry's base listing is kept strictly sorted (unit-tested) for the `binary_search`.
+    let mut apis: Vec<&str> = config.route_registry.base_supported_apis().to_vec();
     if !supports_light_stream {
         apis.retain(|&api| api != LIGHT_STREAM_INFO_PATH);
     }
@@ -8933,8 +8943,11 @@ mod tests {
         // `handle_get_supported_apis` inserts the optional route with `binary_search`, which
         // needs the whole base list sorted and free of duplicates.
         assert!(
-            BASE_SUPPORTED_APIS.windows(2).all(|w| w[0] < w[1]),
-            "BASE_SUPPORTED_APIS must stay strictly sorted"
+            cfg.route_registry
+                .base_supported_apis()
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "the registry's base supported API listing must stay strictly sorted"
         );
     }
 

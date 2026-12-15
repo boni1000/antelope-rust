@@ -191,6 +191,10 @@ impl HostContext for RecordingHost {
         Name::from_raw(1)
     }
 
+    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+        None
+    }
+
     fn check_deadline(&self) -> Result<(), TrapKind> {
         Ok(())
     }

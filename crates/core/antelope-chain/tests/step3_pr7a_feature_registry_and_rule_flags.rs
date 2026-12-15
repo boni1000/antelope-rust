@@ -1254,7 +1254,7 @@ fn competing_forks_same_block_height_distinct_rule_flags_savanna_and_legacy() {
     .unwrap();
     let legacy_fork_a = RuleFlags::compute_from_digests(
         &registry,
-        legacy_parent.features().activated_digests(),
+        legacy_parent.features().activated_digest_set(),
         &[
             ProtocolFeature::PreactivateFeature.default_digest(),
             fork_a_digest,
@@ -1262,7 +1262,7 @@ fn competing_forks_same_block_height_distinct_rule_flags_savanna_and_legacy() {
     );
     let legacy_fork_b = RuleFlags::compute_from_digests(
         &registry,
-        legacy_parent.features().activated_digests(),
+        legacy_parent.features().activated_digest_set(),
         &[fork_b_digest],
     );
     assert!(legacy_fork_a.preactivate_feature_enabled());
@@ -1368,7 +1368,7 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
             .collect();
 
         if let Some(ctrl) = savanna_ctrl.as_mut() {
-            let parent_digests = ctrl.features().activated_digests().clone();
+            let parent_digests = ctrl.features().activated_digest_set().clone();
             let raw = blk.to_fc_bytes().unwrap();
             let out = ctrl.apply_block_detailed(&raw).unwrap();
             assert_eq!(
@@ -1387,7 +1387,7 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
             );
             prev_flags = out.rule_flags;
         } else {
-            let parent_digests = legacy.features().activated_digests().clone();
+            let parent_digests = legacy.features().activated_digest_set().clone();
             let parent_registry = Arc::clone(legacy.features().registry_arc());
             let (next, traces, _) = legacy
                 .apply_block_with_history(&mut db, &mut executor, blk, false)
@@ -1456,7 +1456,7 @@ fn spring_refactor_gate_ranges_rule_flags_parity_across_every_block() {
         .filter(|b| b.block_num() > handoff_bn)
     {
         let bn = blk.block_num();
-        let parent_digests = ctrl.features().activated_digests().clone();
+        let parent_digests = ctrl.features().activated_digest_set().clone();
         let header_activations: Vec<Checksum256> = blk
             .signed_header
             .header

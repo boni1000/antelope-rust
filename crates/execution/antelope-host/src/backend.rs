@@ -43,6 +43,10 @@ pub enum HostError {
         gate: ActivationGate,
         name: &'static str,
     },
+    /// Contract called a protocol-feature-gated module host function while its feature digest
+    /// is inactive.
+    #[error("host function `{name}` requires inactive protocol feature {digest}")]
+    ProtocolFeatureInactive { digest: Checksum256, name: String },
     /// Linear memory pointer validation failed (`eos-vm` guard-page rules).
     #[error("pointer validation error: {0}")]
     Pointer(#[from] PointerError),
@@ -57,10 +61,15 @@ pub enum HostError {
     AbortCalled,
     /// Non-context-free intrinsic invoked inside a context-free action.
     #[error("intrinsic `{name}` cannot be called from a context-free action")]
-    ContextFreeViolation { name: &'static str },
+    ContextFreeViolation {
+        name: std::borrow::Cow<'static, str>,
+    },
     /// Privileged intrinsic invoked by a non-privileged account.
     #[error("account `{receiver}` does not have privilege to call `{name}`")]
-    PrivilegedRequired { receiver: Name, name: &'static str },
+    PrivilegedRequired {
+        receiver: Name,
+        name: std::borrow::Cow<'static, str>,
+    },
     /// Contract attempted to mutate state during a read-only transaction.
     #[error("read-only transaction cannot execute `{op}`")]
     ReadOnlyViolation { op: &'static str },

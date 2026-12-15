@@ -20,6 +20,7 @@ use antelope_primitives::Checksum256;
 use antelope_softfloat::{INJECTED_MODULE_NAME, SoftFloatOp};
 use serde::{Deserialize, Serialize};
 
+use crate::host_registry::HostFunctionId;
 use crate::profile::{FrontendError, ProfileId, ValidatedModule};
 use crate::signatures::WasmValType;
 use crate::validator::{
@@ -187,6 +188,24 @@ pub struct RewrittenModule {
     pub env_import_in_table: bool,
     /// Active linear-memory data segments in original application order.
     pub initial_data_segments: Vec<ActiveDataSegment>,
+    /// Deterministic SHA-256 fingerprint of the [`crate::HostFunctionRegistry`] used to
+    /// validate this module (`None` only for unchecked/external-import-check modules).
+    pub host_registry_fingerprint: Option<Checksum256>,
+    /// Link-time `"env"` host import numeric IDs resolved from the execution profile's
+    /// [`crate::HostFunctionRegistry`] during validation.
+    pub resolved_env_imports: Vec<(String, HostFunctionId)>,
+}
+
+impl RewrittenModule {
+    /// Looks up the deterministic numeric [`HostFunctionId`] resolved during validation
+    /// for an `"env"` host import name.
+    #[inline]
+    pub fn resolved_env_import_id(&self, name: &str) -> Option<HostFunctionId> {
+        self.resolved_env_imports
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, id)| *id)
+    }
 }
 
 /// Frozen module rewriting trait transforming a [`ValidatedModule`] into an engine-neutral
@@ -290,6 +309,8 @@ impl ModuleRewriter for AntelopeModuleRewriter {
             has_start,
             env_import_in_table,
             initial_data_segments,
+            host_registry_fingerprint: validated.host_registry_fingerprint,
+            resolved_env_imports: validated.resolved_env_imports.clone(),
         })
     }
 }

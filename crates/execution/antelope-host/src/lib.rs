@@ -28,15 +28,23 @@ pub use backend::{
     HostBackend, HostError, InMemoryHostBackend,
 };
 pub use builtins::MAX_MODERN_CRYPTO_MESSAGE_LEN;
-pub use dispatch::HostRuntime;
+pub use dispatch::{
+    CustomHostCallContext, CustomHostHandler, HostDispatchTable, HostDispatchTableBuilder,
+    HostRuntime,
+};
 pub use memory::{GuardPageSemantics, LinearMemoryView, PointerError};
 pub use registry::{
-    ALL_INTRINSIC_IDS, ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT,
-    HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT, IntrinsicCategory, IntrinsicId,
-    MODERN_CRYPTO_HOST_INTRINSICS, MODERN_CRYPTO_INTRINSIC_COUNT, MODERN_CRYPTO_V2_HOST_INTRINSICS,
-    PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT, RSA_SHA256_VERIFY_INTRINSIC, TOTAL_INTRINSIC_COUNT,
-    UNKNOWN_INTRINSIC_ID, feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate,
-    lookup_intrinsic, lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
+    ALL_BUILTIN_EXTENSION_IDS, ALL_INTRINSIC_IDS, ActivationGate, BUILTIN_EXTENSION_ID_COUNT,
+    BUILTIN_EXTENSION_INTRINSICS, BUILTIN_HOST_FUNCTION_COUNT, BuiltinExtensionId,
+    FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT, HOST_INTRINSICS, HostActivation,
+    HostActivationPolicy, HostFunctionEntry, HostFunctionId, HostFunctionOwnership,
+    HostFunctionRegistry, HostIntrinsic, HostRegistryError, INTRINSIC_ID_COUNT, IntrinsicCategory,
+    IntrinsicId, MODERN_CRYPTO_HOST_INTRINSICS, MODERN_CRYPTO_INTRINSIC_COUNT,
+    MODERN_CRYPTO_V2_HOST_INTRINSICS, ModuleHostFunctionSpec, PQ_HOST_INTRINSICS,
+    PQ_INTRINSIC_COUNT, RSA_SHA256_VERIFY_INTRINSIC, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID,
+    feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate,
+    lookup_builtin_extension_by_id, lookup_builtin_host_function_id, lookup_intrinsic,
+    lookup_intrinsic_by_id, lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
     lookup_modern_crypto_v2_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
 };
 
@@ -85,6 +93,10 @@ impl<S: HostServices> HostDispatcher<S> {
 impl<S: HostServices> HostContext for HostDispatcher<S> {
     fn receiver(&self) -> Name {
         self.services.receiver()
+    }
+
+    fn host_registry(&self) -> Option<&HostFunctionRegistry> {
+        Some(HostFunctionRegistry::builtin())
     }
 
     fn check_deadline(&self) -> Result<(), TrapKind> {

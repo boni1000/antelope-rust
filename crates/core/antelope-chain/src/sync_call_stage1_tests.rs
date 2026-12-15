@@ -254,6 +254,10 @@ impl<B: FinalizedBackend> HostContext for TestNestedHostContext<'_, B> {
         self.runtime.receiver()
     }
 
+    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+        Some(self.runtime.host_registry())
+    }
+
     fn check_deadline(&self) -> Result<(), TrapKind> {
         self.runtime.check_deadline()
     }

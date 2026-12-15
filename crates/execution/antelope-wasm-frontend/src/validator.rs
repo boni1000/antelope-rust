@@ -16,6 +16,7 @@ use antelope_primitives::Checksum256;
 use antelope_softfloat::SoftFloatOp;
 
 use crate::config::{ParserRelaxations, ValidationMode, WasmConfig};
+use crate::host_registry::{HostActivationPolicy, HostFunctionId, HostFunctionRegistry};
 use crate::profile::{FrontendError, ProfileId, ValidatedModule};
 use crate::signatures::{WasmValType, lookup_host_signature};
 
@@ -444,12 +445,41 @@ impl<'a> BinaryCursor<'a> {
 /// Validates a raw Antelope `(0, 0)` WebAssembly binary under `mode` (`Setcode` vs `Apply`),
 /// `config`, and `whitelisted_intrinsics`, returning a [`ValidatedModule`] with canonical
 /// W3C MVP bytes and detected SoftFloat / `memory.grow` metadata.
+/// Validates a raw Antelope legacy `(0, 0)` WebAssembly contract module against
+/// [`HostFunctionRegistry::builtin`] with [`HostActivationPolicy::EMPTY`].
 pub fn validate_legacy_module(
     code_hash: Checksum256,
     wasm: &[u8],
     mode: ValidationMode,
     config: &WasmConfig,
     whitelisted_intrinsics: &[&str],
+) -> Result<ValidatedModule, FrontendError> {
+    validate_module_with_registry(
+        ProfileId::LEGACY,
+        HostFunctionRegistry::builtin(),
+        code_hash,
+        wasm,
+        mode,
+        config,
+        whitelisted_intrinsics,
+        &HostActivationPolicy::EMPTY,
+    )
+}
+
+/// Validates a raw Antelope WebAssembly contract module against a unified
+/// [`HostFunctionRegistry`] and [`HostActivationPolicy`], enforcing `WasmConfig` limits,
+/// parser relaxations, linkability ("registered != callable"), exact WASM signatures,
+/// and resolving every `"env"` import to its deterministic numeric [`HostFunctionId`].
+#[allow(clippy::too_many_arguments)]
+pub fn validate_module_with_registry(
+    profile: ProfileId,
+    registry: &HostFunctionRegistry,
+    code_hash: Checksum256,
+    wasm: &[u8],
+    mode: ValidationMode,
+    config: &WasmConfig,
+    whitelisted_intrinsics: &[&str],
+    policy: &HostActivationPolicy<'_>,
 ) -> Result<ValidatedModule, FrontendError> {
     config.validate()?;
     let relaxations = ParserRelaxations::for_mode(mode);
@@ -462,14 +492,27 @@ pub fn validate_legacy_module(
         });
     }
 
-    let (decoded, uses_memory_grow, needs_canonical_reencode, used_softfloat_ops) =
-        decode_and_validate_mvp(
-            wasm,
-            enforce_deploy_caps,
-            relaxations,
-            config,
-            Some(whitelisted_intrinsics),
-        )?;
+    let import_check = RegistryImportCheck {
+        profile_id: profile,
+        registry,
+        mode,
+        whitelisted_intrinsics,
+        policy,
+    };
+
+    let (
+        decoded,
+        uses_memory_grow,
+        needs_canonical_reencode,
+        used_softfloat_ops,
+        resolved_env_imports,
+    ) = decode_and_validate_mvp(
+        wasm,
+        enforce_deploy_caps,
+        relaxations,
+        config,
+        Some(import_check),
+    )?;
 
     let canonical_wasm = if needs_canonical_reencode {
         encode_mvp_module(&decoded)
@@ -478,12 +521,14 @@ pub fn validate_legacy_module(
     };
 
     Ok(ValidatedModule {
-        profile: ProfileId::LEGACY,
+        profile,
         code_hash,
         mode,
         raw_wasm: canonical_wasm,
         uses_memory_grow,
         used_softfloat_ops,
+        host_registry_fingerprint: Some(registry.fingerprint()),
+        resolved_env_imports,
     })
 }
 
@@ -508,8 +553,13 @@ pub fn validate_module_with_external_import_check(
         });
     }
 
-    let (decoded, uses_memory_grow, needs_canonical_reencode, used_softfloat_ops) =
-        decode_and_validate_mvp(wasm, enforce_deploy_caps, relaxations, config, None)?;
+    let (
+        decoded,
+        uses_memory_grow,
+        needs_canonical_reencode,
+        used_softfloat_ops,
+        resolved_env_imports,
+    ) = decode_and_validate_mvp(wasm, enforce_deploy_caps, relaxations, config, None)?;
 
     let canonical_wasm = if needs_canonical_reencode {
         encode_mvp_module(&decoded)
@@ -524,6 +574,8 @@ pub fn validate_module_with_external_import_check(
         raw_wasm: canonical_wasm,
         uses_memory_grow,
         used_softfloat_ops,
+        host_registry_fingerprint: None,
+        resolved_env_imports,
     })
 }
 
@@ -531,7 +583,7 @@ pub fn validate_module_with_external_import_check(
 /// for both validated contract modules and the embedded `antelope-softfloat` library, with
 /// zero `wasmparser` hardcoded caps).
 pub(crate) fn decode_mvp_module_unchecked_host(wasm: &[u8]) -> Result<MvpModule, FrontendError> {
-    let (module, _, _, _) = decode_and_validate_mvp(
+    let (module, _, _, _, _) = decode_and_validate_mvp(
         wasm,
         false,
         ParserRelaxations::SETCODE_POST_LIMITS2,
@@ -625,13 +677,29 @@ fn check_section_elements(
     Ok(())
 }
 
+struct RegistryImportCheck<'a> {
+    profile_id: ProfileId,
+    registry: &'a HostFunctionRegistry,
+    mode: ValidationMode,
+    whitelisted_intrinsics: &'a [&'a str],
+    policy: &'a HostActivationPolicy<'a>,
+}
+
+type DecodedMvpResult = (
+    MvpModule,
+    bool,
+    bool,
+    Vec<SoftFloatOp>,
+    Vec<(String, HostFunctionId)>,
+);
+
 fn decode_and_validate_mvp(
     wasm: &[u8],
     enforce_deploy_caps: bool,
     relaxations: ParserRelaxations,
     config: &WasmConfig,
-    whitelisted_intrinsics: Option<&[&str]>,
-) -> Result<(MvpModule, bool, bool, Vec<SoftFloatOp>), FrontendError> {
+    import_check: Option<RegistryImportCheck<'_>>,
+) -> Result<DecodedMvpResult, FrontendError> {
     if wasm.len() < 8 {
         return Err(FrontendError::InvalidWasmHeader);
     }
@@ -640,11 +708,16 @@ fn decode_and_validate_mvp(
         return Err(FrontendError::InvalidWasmHeader);
     }
 
-    let whitelist_set: Option<BTreeSet<&str>> =
-        whitelisted_intrinsics.map(|wl| wl.iter().copied().collect());
+    let whitelist_set: BTreeSet<&str> = match &import_check {
+        Some(check) if enforce_deploy_caps => {
+            check.whitelisted_intrinsics.iter().copied().collect()
+        }
+        _ => BTreeSet::new(),
+    };
     let max_sym = enforce_deploy_caps.then_some(config.max_symbol_bytes);
 
     let mut module = MvpModule::default();
+    let mut resolved_env_imports: Vec<(String, HostFunctionId)> = Vec::new();
     let mut last_section_id: u8 = 0;
     let mut saw_code_section = false;
     let mut uses_memory_grow = false;
@@ -731,34 +804,56 @@ fn decode_and_validate_mvp(
                         val_err(format!("import references out-of-bounds type {type_idx}"))
                     })?;
 
-                    if let Some(ref wl) = whitelist_set {
-                        if enforce_deploy_caps {
-                            if mod_name != "env" {
+                    if let Some(ref check) = import_check {
+                        if mod_name == "env" {
+                            let Some(entry) = check.registry.lookup_by_name(&field_name) else {
+                                if enforce_deploy_caps
+                                    && !whitelist_set.contains(field_name.as_str())
+                                {
+                                    return Err(val_err(format!(
+                                        "no mapping for imported function {mod_name}.{field_name}"
+                                    )));
+                                }
                                 return Err(val_err(format!(
-                                    "import from forbidden module `{mod_name}.{field_name}`"
+                                    "missing host signature for {mod_name}.{field_name}"
                                 )));
-                            }
-                            if !wl.contains(field_name.as_str()) {
+                            };
+                            if !check.registry.is_import_linkable(
+                                entry,
+                                check.profile_id,
+                                check.mode,
+                                &whitelist_set,
+                                check.policy,
+                            ) {
                                 return Err(val_err(format!(
                                     "no mapping for imported function {mod_name}.{field_name}"
                                 )));
                             }
-                        } else if mod_name != "env" && mod_name != "eosio_injection" {
+                            if func_ty.params.as_slice() != entry.params.as_slice()
+                                || func_ty.results.as_slice() != entry.results.as_slice()
+                            {
+                                return Err(val_err(format!(
+                                    "signature mismatch on imported function {mod_name}.{field_name}"
+                                )));
+                            }
+                            resolved_env_imports.push((field_name.clone(), entry.id));
+                        } else if !enforce_deploy_caps && mod_name == "eosio_injection" {
+                            let expected = lookup_host_signature(&mod_name, &field_name)
+                                .ok_or_else(|| {
+                                    val_err(format!(
+                                        "missing host signature for {mod_name}.{field_name}"
+                                    ))
+                                })?;
+                            if func_ty.params.as_slice() != expected.params
+                                || func_ty.results.as_slice() != expected.results
+                            {
+                                return Err(val_err(format!(
+                                    "signature mismatch on imported function {mod_name}.{field_name}"
+                                )));
+                            }
+                        } else {
                             return Err(val_err(format!(
                                 "import from forbidden module `{mod_name}.{field_name}`"
-                            )));
-                        }
-                        let expected =
-                            lookup_host_signature(&mod_name, &field_name).ok_or_else(|| {
-                                val_err(format!(
-                                    "missing host signature for {mod_name}.{field_name}"
-                                ))
-                            })?;
-                        if func_ty.params.as_slice() != expected.params
-                            || func_ty.results.as_slice() != expected.results
-                        {
-                            return Err(val_err(format!(
-                                "signature mismatch on imported function {mod_name}.{field_name}"
                             )));
                         }
                     }
@@ -1088,7 +1183,7 @@ fn decode_and_validate_mvp(
     }
 
     // Antelope contract entry-point requirement when checking a contract (not internal helper lib).
-    if whitelist_set.is_some() {
+    if import_check.is_some() {
         let mut found_apply = false;
         for exp in &module.exports {
             if exp.name == "apply" {
@@ -1137,6 +1232,7 @@ fn decode_and_validate_mvp(
         uses_memory_grow,
         needs_canonical_reencode,
         used_softfloat_ops,
+        resolved_env_imports,
     ))
 }
 

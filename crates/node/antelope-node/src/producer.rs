@@ -207,6 +207,11 @@ pub struct ProducerNodeConfig {
     /// Read-only transaction options (Spring `read-only-threads` and window options, PRR-012).
     /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
     pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
+
+    /// Immutable startup chain HTTP route registry built for the resolved profile
+    /// ([`crate::http_routes::ChainRouteRegistry::build`]). `None` serves core's built-in Spring
+    /// routes. The runtime refuses a registry built for a different profile.
+    pub http_route_registry: Option<std::sync::Arc<crate::http_routes::ChainRouteRegistry>>,
 }
 
 impl fmt::Debug for ProducerNodeConfig {
@@ -300,6 +305,7 @@ impl Default for ProducerNodeConfig {
             http_read_mode: crate::read_view::HttpReadMode::Head,
             http_read_view_concurrency: crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
+            http_route_registry: None,
         }
     }
 }

@@ -20,7 +20,7 @@ use antelope_finality::{
     SavannaBootstrapState, VerifiedPqQcProof, VerifiedQcProof, verify_pq_qc_with_proof,
     verify_qc_with_proof,
 };
-use antelope_host::HostRuntime;
+use antelope_host::{HostDispatchTable, HostRuntime};
 use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader,
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
@@ -41,8 +41,8 @@ use antelope_state::{
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
 use antelope_wasm_frontend::profile::ProfileId;
 use antelope_wasm_frontend::{
-    FEAT_ALL, MODERN_CRYPTO_V2_HOST_SIGNATURES, ValidationMode, WasmConfig, WasmFrontend,
-    whitelisted_intrinsics_for_mask,
+    ExecutionProfile, FEAT_ALL, HostActivationPolicy, MODERN_CRYPTO_V2_HOST_SIGNATURES,
+    ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
 };
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
 use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedModule};
@@ -590,7 +590,22 @@ impl EngineBackend {
         wasm_cfg: &WasmConfig,
         cranelift_cache_dir: Option<&Path>,
         module_cache_cap: usize,
+        execution_profile: Option<&Arc<dyn ExecutionProfile>>,
     ) -> Result<Self, ChainError> {
+        let wasmi_frontend = || match execution_profile {
+            Some(profile) => WasmFrontend::for_wasmi_with_profile(Arc::clone(profile)),
+            None => WasmFrontend::for_wasmi(),
+        };
+        let native_frontend = || match execution_profile {
+            Some(profile) => WasmFrontend::for_native_compiled_with_profile(Arc::clone(profile)),
+            None => WasmFrontend::for_native_compiled(),
+        };
+        let sw_frontend = || match execution_profile {
+            Some(profile) => {
+                WasmFrontend::for_in_module_softfloat_with_profile(Arc::clone(profile))
+            }
+            None => WasmFrontend::for_in_module_softfloat(),
+        };
         match tier {
             ExecutionTier::Wasmi => {
                 let wasmi_cfg = WasmiEngineConfig {
@@ -603,7 +618,7 @@ impl EngineBackend {
                     ChainError::Spec(format!("failed initializing wasmi engine: {e}"))
                 })?;
                 Ok(Self::Wasmi {
-                    frontend: WasmFrontend::for_wasmi(),
+                    frontend: wasmi_frontend(),
                     engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
@@ -613,7 +628,7 @@ impl EngineBackend {
                     ChainError::Spec(format!("failed initializing Wasmtime Winch engine: {e}"))
                 })?;
                 Ok(Self::Wasmtime {
-                    frontend: WasmFrontend::for_native_compiled(),
+                    frontend: native_frontend(),
                     engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
@@ -628,7 +643,7 @@ impl EngineBackend {
                     engine = engine.with_cache_dir(dir.to_path_buf());
                 }
                 Ok(Self::Wasmtime {
-                    frontend: WasmFrontend::for_native_compiled(),
+                    frontend: native_frontend(),
                     engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
@@ -641,7 +656,7 @@ impl EngineBackend {
                     engine = engine.with_cache_dir(dir.to_path_buf());
                 }
                 Ok(Self::Wasmtime {
-                    frontend: WasmFrontend::for_native_compiled(),
+                    frontend: native_frontend(),
                     engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
@@ -651,8 +666,8 @@ impl EngineBackend {
                     ChainError::Spec(format!("failed initializing Lockstep engine: {e}"))
                 })?;
                 Ok(Self::Lockstep {
-                    wasmi_frontend: WasmFrontend::for_wasmi(),
-                    wasmtime_frontend: WasmFrontend::for_in_module_softfloat(),
+                    wasmi_frontend: wasmi_frontend(),
+                    wasmtime_frontend: sw_frontend(),
                     engine: Arc::new(engine),
                     modules: PreparedModuleLru::new(module_cache_cap),
                 })
@@ -686,19 +701,19 @@ fn validate_and_rewrite_for_abi(
     raw_wasm: &[u8],
     wasm_cfg: &WasmConfig,
     whitelisted: &[&str],
-    custom_intrinsics: &[&str],
+    policy: &HostActivationPolicy<'_>,
     block_num: u32,
     err_prefix: &str,
 ) -> Result<antelope_wasm_frontend::RewrittenModule, ChainError> {
     frontend
-        .validate_and_rewrite_for_profile(
+        .validate_and_rewrite_for_profile_with_policy(
             profile,
             code_hash,
             raw_wasm,
             ValidationMode::Apply,
             wasm_cfg,
             whitelisted,
-            custom_intrinsics,
+            policy,
         )
         .map_err(|e| ChainError::ValidationFailed {
             block_num,
@@ -712,6 +727,9 @@ struct PreparedCache {
     cranelift_cache_dir: Option<PathBuf>,
     module_cache_cap: usize,
     evictions_before_rebuild: u64,
+    execution_profile: Option<Arc<dyn ExecutionProfile>>,
+    host_dispatch_table: Option<Arc<HostDispatchTable>>,
+    setcode_frontend: WasmFrontend,
     backend: EngineBackend,
     hits: u64,
     misses: u64,
@@ -746,13 +764,17 @@ impl PreparedCache {
         module_cache_cap: usize,
     ) -> Result<Self, ChainError> {
         let cap = module_cache_cap.max(1);
-        let backend = EngineBackend::build(tier, wasm_cfg, cranelift_cache_dir.as_deref(), cap)?;
+        let backend =
+            EngineBackend::build(tier, wasm_cfg, cranelift_cache_dir.as_deref(), cap, None)?;
         Ok(Self {
             tier,
             active_wasm_cfg: *wasm_cfg,
             cranelift_cache_dir,
             module_cache_cap: cap,
             evictions_before_rebuild: 0,
+            execution_profile: None,
+            host_dispatch_table: None,
+            setcode_frontend: WasmFrontend::for_wasmi(),
             backend,
             hits: 0,
             misses: 0,
@@ -762,6 +784,51 @@ impl PreparedCache {
             winch_fallbacks: 0,
             last_winch_fallback: None,
         })
+    }
+
+    #[inline]
+    fn setcode_frontend(&self) -> &WasmFrontend {
+        &self.setcode_frontend
+    }
+
+    #[inline]
+    fn host_dispatch_table(&self) -> Option<&Arc<HostDispatchTable>> {
+        self.host_dispatch_table.as_ref()
+    }
+
+    #[inline]
+    fn has_module_host_functions(&self) -> bool {
+        self.execution_profile
+            .as_ref()
+            .is_some_and(|p| p.host_registry().has_module_functions())
+    }
+
+    fn set_execution_host(
+        &mut self,
+        profile: Arc<dyn ExecutionProfile>,
+        dispatch_table: Arc<HostDispatchTable>,
+    ) -> Result<(), ChainError> {
+        if profile.host_registry().fingerprint() != dispatch_table.fingerprint() {
+            return Err(ChainError::Spec(format!(
+                "execution profile host registry fingerprint {} does not match host dispatch table fingerprint {}",
+                profile.host_registry().fingerprint(),
+                dispatch_table.fingerprint()
+            )));
+        }
+        self.evictions_before_rebuild = self
+            .evictions_before_rebuild
+            .saturating_add(self.backend.evictions());
+        self.setcode_frontend = WasmFrontend::for_wasmi_with_profile(Arc::clone(&profile));
+        self.backend = EngineBackend::build(
+            self.tier,
+            &self.active_wasm_cfg,
+            self.cranelift_cache_dir.as_deref(),
+            self.module_cache_cap,
+            Some(&profile),
+        )?;
+        self.execution_profile = Some(profile);
+        self.host_dispatch_table = Some(dispatch_table);
+        Ok(())
     }
 
     #[inline]
@@ -794,6 +861,7 @@ impl PreparedCache {
                 &self.active_wasm_cfg,
                 Some(dir.as_path()),
                 self.module_cache_cap,
+                self.execution_profile.as_ref(),
             )?;
         }
         self.cranelift_cache_dir = Some(dir);
@@ -842,6 +910,7 @@ impl PreparedCache {
                 wasm_cfg,
                 self.cranelift_cache_dir.as_deref(),
                 self.module_cache_cap,
+                self.execution_profile.as_ref(),
             )?;
             self.active_wasm_cfg = *wasm_cfg;
         }
@@ -897,6 +966,7 @@ impl PreparedCache {
             wasm_cfg,
             whitelisted,
             custom_intrinsics,
+            &[],
             allow_modern_profile,
             block_num,
             None,
@@ -929,12 +999,18 @@ impl PreparedCache {
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
         custom_intrinsics: &[&str],
+        active_feature_digests: &[Checksum256],
         allow_modern_profile: bool,
         block_num: u32,
         wait_until: Option<Instant>,
     ) -> Result<(usize, bool), PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
-        let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
+        let valid_profile = profile.is_legacy()
+            || (allow_modern_profile && profile.is_modern())
+            || self
+                .execution_profile
+                .as_ref()
+                .is_some_and(|p| p.profile_id() == profile);
         if !valid_profile {
             return Err(ChainError::ValidationFailed {
                 block_num,
@@ -943,6 +1019,10 @@ impl PreparedCache {
             .into());
         }
         self.ensure_wasm_config(wasm_cfg)?;
+        let policy = HostActivationPolicy {
+            enabled_custom_intrinsics: custom_intrinsics,
+            active_feature_digests,
+        };
         let key = (code_hash, vm_type, vm_version);
         match &mut self.backend {
             EngineBackend::Wasmi {
@@ -961,7 +1041,7 @@ impl PreparedCache {
                     raw_wasm,
                     wasm_cfg,
                     whitelisted,
-                    custom_intrinsics,
+                    &policy,
                     block_num,
                     "WASM frontend validation/rewrite failed",
                 )?;
@@ -995,7 +1075,7 @@ impl PreparedCache {
                     raw_wasm,
                     wasm_cfg,
                     whitelisted,
-                    custom_intrinsics,
+                    &policy,
                     block_num,
                     "WASM frontend validation/rewrite failed",
                 )?;
@@ -1048,7 +1128,7 @@ impl PreparedCache {
                     raw_wasm,
                     wasm_cfg,
                     whitelisted,
-                    custom_intrinsics,
+                    &policy,
                     block_num,
                     "WASM frontend (wasmi) validation/rewrite failed",
                 )?;
@@ -1059,7 +1139,7 @@ impl PreparedCache {
                     raw_wasm,
                     wasm_cfg,
                     whitelisted,
-                    custom_intrinsics,
+                    &policy,
                     block_num,
                     "WASM frontend (wasmtime) validation/rewrite failed",
                 )?;
@@ -1105,16 +1185,24 @@ impl PreparedCache {
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
         custom_intrinsics: &[&str],
+        active_feature_digests: &[Checksum256],
         block_num: u32,
         wait_until: Option<Instant>,
     ) -> Result<usize, PrepareMissError> {
         let profile = ProfileId::new(vm_type, vm_version);
         let key = (code_hash, vm_type, vm_version);
+        let sw_frontend = match &self.execution_profile {
+            Some(p) => WasmFrontend::for_in_module_softfloat_with_profile(Arc::clone(p)),
+            None => WasmFrontend::for_in_module_softfloat(),
+        };
+        let policy = HostActivationPolicy {
+            enabled_custom_intrinsics: custom_intrinsics,
+            active_feature_digests,
+        };
         if let EngineBackend::Wasmtime {
             engine, modules, ..
         } = &mut self.backend
         {
-            let sw_frontend = WasmFrontend::for_in_module_softfloat();
             let rewritten = validate_and_rewrite_for_abi(
                 &sw_frontend,
                 profile,
@@ -1122,7 +1210,7 @@ impl PreparedCache {
                 raw_wasm,
                 wasm_cfg,
                 whitelisted,
-                custom_intrinsics,
+                &policy,
                 block_num,
                 "WASM software-bounds fallback rewrite failed",
             )?;
@@ -2183,6 +2271,22 @@ pub struct SavannaChainController<B: FinalizedBackend> {
 }
 
 impl<B: FinalizedBackend> SavannaChainController<B> {
+    /// Configures a custom [`ExecutionProfile`] and [`HostDispatchTable`] (e.g., for
+    /// non-Spring profiles such as `test_v0`) for both `setcode` validation and `apply`
+    /// execution, clearing any previously cached modules.
+    ///
+    /// Fails closed if the profile's host-function registry fingerprint does not match
+    /// the dispatch table's fingerprint.
+    pub fn with_execution_host(
+        mut self,
+        profile: Arc<dyn ExecutionProfile>,
+        dispatch_table: Arc<HostDispatchTable>,
+    ) -> Result<Self, ChainError> {
+        self.wasm_cache
+            .set_execution_host(profile, dispatch_table)?;
+        Ok(self)
+    }
+
     /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
     /// Spring v8 portable Savanna snapshot using the default [`ExecutionTier::Wasmi`] tier.
     pub fn from_chain_state(spec: ChainSpec, state: ChainState<B>) -> Result<Self, ChainError> {
@@ -8341,7 +8445,10 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         Some(flag) => backend.with_cancel_flag(flag),
         None => backend,
     };
-    let mut runtime = HostRuntime::new(backend);
+    let mut runtime = match wasm_cache.host_dispatch_table() {
+        Some(tbl) => HostRuntime::new(backend).with_dispatch_table(Arc::clone(tbl)),
+        None => HostRuntime::new(backend),
+    };
     let e_t0 = Instant::now();
     let res = pinned.execute(
         invocation,
@@ -8600,20 +8707,30 @@ fn execute_action_tree<B: FinalizedBackend>(
             let native_out = if is_setcode {
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
                 let custom_intrinsics_refs = env.effective_custom_intrinsics();
+                let active_feature_digests = if wasm_cache.has_module_host_functions() {
+                    env.features.activated_digests()
+                } else {
+                    Vec::new()
+                };
                 let setcode_profile = peek_setcode_profile(act, system_account);
+                let setcode_frontend = wasm_cache.setcode_frontend();
+                let policy = HostActivationPolicy {
+                    enabled_custom_intrinsics: &custom_intrinsics_refs,
+                    active_feature_digests: &active_feature_digests,
+                };
                 env.ensure_whitelisted_intrinsics(state)?;
                 env.with_cached_whitelisted_intrinsics(|wl_refs| {
                     let validator = |code: &[u8]| -> Result<(), ChainError> {
                         let hash = antelope_crypto::sha256(code);
-                        WasmFrontend::for_wasmi()
-                            .validate_for_profile(
+                        setcode_frontend
+                            .validate_for_profile_with_policy(
                                 setcode_profile,
                                 hash,
                                 code,
                                 ValidationMode::Setcode,
                                 &wasm_cfg_for_setcode,
                                 wl_refs,
-                                &custom_intrinsics_refs,
+                                &policy,
                             )
                             .map(|_| ())
                             .map_err(|e| ChainError::ValidationFailed {
@@ -8738,6 +8855,11 @@ fn execute_action_tree<B: FinalizedBackend>(
                 // Speculative execution has one, and so does block production (its
                 // production deadline). Applying a block has none and is unchanged.
                 let wait_until = tx_deadline.hard_cap;
+                let active_feature_digests = if wasm_cache.has_module_host_functions() {
+                    env.features.activated_digests()
+                } else {
+                    Vec::new()
+                };
                 let prepared = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {
                         match wasm_cache.prepare_on_miss_until(
@@ -8748,6 +8870,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             &wasm_cfg,
                             wl_refs,
                             &custom_refs,
+                            &active_feature_digests,
                             allow_modern_profile,
                             env.block_num,
                             wait_until,
@@ -8873,6 +8996,11 @@ fn execute_action_tree<B: FinalizedBackend>(
                         reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
                     })?;
                 let custom_refs = env.effective_custom_intrinsics();
+                let active_feature_digests = if wasm_cache.has_module_host_functions() {
+                    env.features.activated_digests()
+                } else {
+                    Vec::new()
+                };
                 let fb_compile_t0 = Instant::now();
                 let fb_slot = env
                     .with_whitelisted_intrinsics(state, |wl_refs| {
@@ -8884,6 +9012,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             &wasm_cfg,
                             wl_refs,
                             &custom_refs,
+                            &active_feature_digests,
                             env.block_num,
                             tx_deadline.hard_cap,
                         ) {
@@ -11653,6 +11782,60 @@ mod tests {
         let json = serde_json::to_string(r1).unwrap();
         let decoded: TxAccessRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(&decoded, r1);
+    }
+
+    #[test]
+    fn prepared_cache_set_execution_host_enforces_fingerprint_match_and_routes_validation() {
+        use antelope_host::HostDispatchTableBuilder;
+        use antelope_wasm_frontend::{
+            HostActivation, LegacyProfile, ModuleHostFunctionSpec, RegistryExecutionProfile,
+            WasmValType,
+        };
+
+        let table = Arc::new(
+            HostDispatchTableBuilder::new()
+                .register(
+                    ModuleHostFunctionSpec::new(
+                        "test_v0_chain_probe",
+                        vec![WasmValType::I64],
+                        vec![WasmValType::I64],
+                        HostActivation::ProfileGenesis,
+                    ),
+                    |ctx| Ok(Some(ctx.args[0].wrapping_add(1))),
+                )
+                .build()
+                .expect("custom dispatch table"),
+        );
+
+        let mut cache = PreparedCache::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)
+            .expect("prepared cache");
+
+        // Mismatched profile (Spring LegacyProfile) vs custom dispatch table MUST fail closed!
+        let err = cache
+            .set_execution_host(Arc::new(LegacyProfile), Arc::clone(&table))
+            .expect_err("fingerprint mismatch must fail closed");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "unexpected error: {err}"
+        );
+
+        // Matched profile + dispatch table succeeds and wires setcode_frontend to the custom registry.
+        let profile: Arc<dyn ExecutionProfile> = Arc::new(RegistryExecutionProfile::new(
+            ProfileId::LEGACY,
+            table.registry_arc(),
+        ));
+        cache
+            .set_execution_host(profile, Arc::clone(&table))
+            .expect("matched execution host succeeds");
+        assert_eq!(
+            cache
+                .setcode_frontend()
+                .profile()
+                .host_registry()
+                .fingerprint(),
+            table.fingerprint()
+        );
+        assert!(cache.has_module_host_functions());
     }
 }
 
