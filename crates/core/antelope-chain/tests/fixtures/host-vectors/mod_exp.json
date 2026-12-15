@@ -457,6 +457,7 @@
   },
   {
    "id": "speculative/cost-107",
+   "applies_to": "speculative",
    "inputs": {
     "base": {
      "data": {
@@ -496,6 +497,7 @@
   },
   {
    "id": "speculative/exp-too-long",
+   "applies_to": "speculative",
    "inputs": {
     "base": {
      "data": {

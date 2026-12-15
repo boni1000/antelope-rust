@@ -8,8 +8,8 @@ implementation reads the same files in its own unit test. A case describes one c
 `bip340_verify.json`, and `ed25519_verify_batch.json` are the draft-1 files currently
 vendored here.
 
-Draft 2 adds fixed-width pointers and void success. The six draft-1 files are
-unchanged. Use `schema_version: 2` for the new conventions below.
+Draft 2 adds fixed-width pointers, void success and execution-mode constraints.
+The six draft-1 files are unchanged. Use `schema_version: 2` for the new conventions below.
 
 ## Files
 
@@ -34,6 +34,13 @@ In scope: functions whose result depends only on their arguments and linear memo
 
 Out of scope for draft 1: functions that read chain state, CPU billing, deadlines,
 and the bytes left in memory after a trap.
+
+An unmarked case describes a consensus rule that holds in every execution mode.
+In draft 2, `applies_to: "speculative"` marks a local policy expectation, not a
+reason to reject a block. `applies_to: "block_validation"` is for validation only.
+The speculative runner rejects unsupported modes rather than silently running
+them under the wrong rules. The `mod_exp` cost of 106 is permitted in both modes;
+the two rejection cases apply only to speculative execution.
 
 ## File layout
 
@@ -75,6 +82,8 @@ pointer and exactly `N` bytes. For example, `sha256` takes a `(ptr, len)` input
 and a `fixed_bytes: 32` output. Its explicit output may be `{ "ptr": 256 }`
 or include 32 bytes of `data`. Do not supply `len`. Placed data must also be
 exactly `N` bytes. Only spans may declare a positive fixed width.
+The schema cannot match input names to declarations. Every consumer must check
+these widths and reject a bare `ptr` on a variable-length span.
 
 Memory not written by the case is zero. Every argument in `args` must appear in
 `inputs`; a case may not name an argument the file does not declare.
@@ -90,8 +99,7 @@ A case expects exactly one of:
   string, including untouched bytes. The fixtures prefill outputs with sentinels
   and the contract compares them and the neighboring in-bounds guard bytes.
   `sha3` copies at most 32 bytes. `blake2_f` and `mod_exp` leave the output
-  unchanged on `-1` and preserve oversized tails on success. The two cost-limit
-  cases for `mod_exp` describe **speculative** execution, not block validation.
+  unchanged on `-1` and preserve oversized tails on success.
 - `{ "trap": kind }`: the call aborts the transaction.
   - `access_violation`: a span reaches outside linear memory, or the module has no memory.
   - `aliasing`: two non-empty spans that the function forbids to overlap do overlap.

@@ -158,7 +158,7 @@ core_vectors! {
     assert_ripemd160, 19, "c44f3d9c3807454219e333c1cebaa4e31257c9d6bf4f210f73f00b022463476c";
     sha3, 20, "626b037b9a62d40b67b050b19ed8a7ea8e5ed5882ed2af8cccbbd1d08ce75898";
     blake2_f, 18, "bdd4f4a88a0c8c4962699ec977f3a679b05a41aa486d7a2d235cc29704cf6b52";
-    mod_exp, 19, "f2c60a580f3e4228fdd25f69f692804a9e5cd295866221bb804fdc67a8cebc1e";
+    mod_exp, 19, "2a301b7015b9ca85b8f03a0b591fede5a920718526b008429e695269fecab028";
 }
 
 /// The account every generated case contract is deployed to.
@@ -952,11 +952,24 @@ struct RawExpect {
     note: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExecutionMode {
+    #[default]
+    #[serde(skip)]
+    All,
+    Speculative,
+    #[serde(other)]
+    Unsupported,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct RawCase {
     id: String,
+    #[serde(default)]
+    applies_to: ExecutionMode,
     description: Option<String>,
     tags: Option<Vec<String>>,
     memory: Option<RawMemory>,
@@ -1496,6 +1509,19 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
     let mut cases = Vec::with_capacity(raw.cases.len());
     for case in &raw.cases {
         let id = &case.id;
+        // This runner executes calls via push_transaction_speculative, not block application.
+        match case.applies_to {
+            ExecutionMode::All => {}
+            _ if raw.schema_version == 1 => {
+                return Err(format!("case `{id}`: applies_to requires schema v2"));
+            }
+            ExecutionMode::Speculative => {}
+            ExecutionMode::Unsupported => {
+                return Err(format!(
+                    "case `{id}`: applies_to mode not supported by this runner"
+                ));
+            }
+        }
         let well_formed = id.bytes().enumerate().all(|(at, b)| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (at > 0 && b"_./-".contains(&b))
         });
@@ -2698,6 +2724,19 @@ fn loader_rejects_an_unknown_schema_version() {
         v.as_object_mut().unwrap().remove("schema_version");
     });
     assert!(e.contains("schema_version"), "{e}");
+}
+
+#[test]
+fn loader_never_runs_an_expectation_in_the_wrong_mode() {
+    let e = load_error(|v| v["cases"][0]["applies_to"] = "speculative".into());
+    assert!(e.contains("requires schema v2"), "{e}");
+    for mode in ["block_validation", "other"] {
+        let e = load_error(|v| {
+            v["schema_version"] = 2.into();
+            v["cases"][0]["applies_to"] = mode.into();
+        });
+        assert!(e.contains("applies_to mode not supported"), "{e}");
+    }
 }
 
 #[test]

@@ -13,9 +13,19 @@
         "properties": {
           "args": { "items": { "not": { "required": ["fixed_bytes"] } } },
           "signature": { "properties": { "result": { "$ref": "#/$defs/valtype" } } },
-          "cases": { "items": { "properties": {
-            "inputs": { "additionalProperties": { "if": { "required": ["ptr"] }, "then": { "anyOf": [{ "required": ["data"] }, { "required": ["len"] }] } } }
-          } } }
+          "cases": {
+            "items": {
+              "not": { "required": ["applies_to"] },
+              "properties": {
+                "inputs": {
+                  "additionalProperties": {
+                    "if": { "required": ["ptr"] },
+                    "then": { "anyOf": [{ "required": ["data"] }, { "required": ["len"] }] }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -269,6 +279,10 @@
           "pattern": "^[a-z0-9][a-z0-9_./-]*$"
         },
         "description": { "type": "string" },
+        "applies_to": {
+          "description": "Execution mode for this expectation. Omit when the outcome is the same in every mode.",
+          "enum": ["speculative", "block_validation"]
+        },
         "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "memory": { "$ref": "#/$defs/memory" },
         "inputs": {

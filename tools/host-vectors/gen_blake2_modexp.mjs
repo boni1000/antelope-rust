@@ -171,12 +171,14 @@ const modCases = [
   success("speculative/cost-106", "speculative", atLimit, modPow("01".repeat(2049), "01000001", "0101")),
   {
     id: "speculative/cost-107",
+    applies_to: "speculative",
     inputs: { ...overLimit, out: repeated("a5", 257) },
     expect: { trap: "other", note: "subjective_block_production_exception: 5 * 7 + 8 * 9 = 107 exceeds 106" },
     source: "speculative",
   },
   {
     id: "speculative/exp-too-long",
+    applies_to: "speculative",
     inputs: { ...operands("03", "0005", "11"), out: repeated("a5", 1) },
     expect: { trap: "other", note: "subjective_block_production_exception: exponent length exceeds both base and modulus lengths, even with a leading zero" },
     source: "speculative",
