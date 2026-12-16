@@ -125,16 +125,22 @@ const ED25519_VERIFY_BATCH: Vendored = Vendored {
 };
 
 // Same genesis imports as the legacy files, but the key variant requires WEBAUTHN_KEY.
-const RECOVER_KEY_WEBAUTHN: Vendored = Vendored {
-    name: "recover_key_webauthn.json",
-    text: include_str!("fixtures/host-vectors/recover_key_webauthn.json"),
-    sha256_lf: "57d1202f93cc1e76545a5809c94b72f0d12c7d2c97cc8eaa166a1b62a74025e5",
-};
-const ASSERT_RECOVER_KEY_WEBAUTHN: Vendored = Vendored {
-    name: "assert_recover_key_webauthn.json",
-    text: include_str!("fixtures/host-vectors/assert_recover_key_webauthn.json"),
-    sha256_lf: "6b3c101a759cea3515c7799c3f5f31a8be4472d952a2d3a67c4e8e5da3be0012",
-};
+const RECOVER_KEY_WEBAUTHN: (Vendored, usize) = (
+    Vendored {
+        name: "recover_key_webauthn.json",
+        text: include_str!("fixtures/host-vectors/recover_key_webauthn.json"),
+        sha256_lf: "aadda1e7527fd385ba21ddad52c646e6c6270eb5d6bbfbadbbc9af14b401dc73",
+    },
+    21,
+);
+const ASSERT_RECOVER_KEY_WEBAUTHN: (Vendored, usize) = (
+    Vendored {
+        name: "assert_recover_key_webauthn.json",
+        text: include_str!("fixtures/host-vectors/assert_recover_key_webauthn.json"),
+        sha256_lf: "d0c0e9edb6174b79fcfd593991c118321534dbf88a043022e0192d9dd83413c7",
+    },
+    21,
+);
 
 // Keep the fixture path, pinned digest, and case count together. Compile one test
 // per import so failures in one intrinsic don't mask the remaining functions.
@@ -1471,10 +1477,10 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
     {
-        Some(1 | 2) => {}
+        Some(1..=3) => {}
         other => {
             return Err(format!(
-                "schema_version {other:?} is not supported; this runner reads 1 and 2"
+                "schema_version {other:?} is not supported; this runner reads 1 through 3"
             ));
         }
     }
@@ -1529,7 +1535,7 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         return Err("signature.params does not match the declared args".to_owned());
     }
     let result = match &raw.signature.result {
-        serde_json::Value::Null if raw.schema_version == 2 => None,
+        serde_json::Value::Null if raw.schema_version >= 2 => None,
         serde_json::Value::String(s) if s == "i32" => Some(TY_I32),
         value => {
             return Err(format!(
@@ -1560,8 +1566,8 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
     let requires_feature = match &raw.requires_feature {
         RawPrerequisite::None => None,
         RawPrerequisite::WebauthnKey { feature_digest } => {
-            if raw.schema_version < 2 {
-                return Err("requires_feature requires schema v2".to_owned());
+            if raw.schema_version < 3 {
+                return Err("requires_feature requires schema v3".to_owned());
             }
             if activation != Activation::Genesis
                 || raw.module.as_deref().unwrap_or("env") != "env"
@@ -2297,8 +2303,8 @@ fn vendored_vector_files_match_their_pinned_hashes() {
         &LMS_VERIFY,
         &BIP340_VERIFY,
         &ED25519_VERIFY_BATCH,
-        &RECOVER_KEY_WEBAUTHN,
-        &ASSERT_RECOVER_KEY_WEBAUTHN,
+        &RECOVER_KEY_WEBAUTHN.0,
+        &ASSERT_RECOVER_KEY_WEBAUTHN.0,
     ];
     for vendored in files.iter().chain(CORE_CRYPTO) {
         let lf_text = vendored.text.replace("\r\n", "\n");
@@ -2337,11 +2343,11 @@ fn assert_vectors_hold_on_every_tier(vendored: &Vendored, expected_cases: usize)
 
 #[test]
 fn webauthn_recovery_needs_activation_at_call_time_not_deployment() {
-    for (vendored, name) in [
+    for ((vendored, count), name) in [
         (&RECOVER_KEY_WEBAUTHN, "recover_key"),
         (&ASSERT_RECOVER_KEY_WEBAUTHN, "assert_recover_key"),
     ] {
-        let mut file = assert_vectors_hold_on_every_tier(vendored, 19);
+        let mut file = assert_vectors_hold_on_every_tier(vendored, *count);
         assert_eq!(file.function, name);
         assert_eq!(file.activation, Activation::Genesis);
         assert_eq!(
@@ -2926,7 +2932,7 @@ fn loader_writes_explicit_spans_in_argument_order_and_skips_what_does_not_fit() 
 
 #[test]
 fn loader_rejects_an_unknown_schema_version() {
-    let e = load_error(|v| v["schema_version"] = 3.into());
+    let e = load_error(|v| v["schema_version"] = 4.into());
     assert!(e.contains("schema_version"), "{e}");
     let e = load_error(|v| {
         v.as_object_mut().unwrap().remove("schema_version");
@@ -2953,10 +2959,15 @@ fn loader_rejects_invalid_runtime_prerequisites() {
         "feature_name": "WEBAUTHN_KEY",
         "feature_digest": ProtocolFeature::WebauthnKey.default_digest().to_string(),
     });
-    let err = load_error(|v| v["requires_feature"] = valid.clone());
-    assert!(err.contains("requires schema v2"), "{err}");
+    for version in [1, 2] {
+        let err = load_error(|v| {
+            v["schema_version"] = version.into();
+            v["requires_feature"] = valid.clone();
+        });
+        assert!(err.contains("requires schema v3"), "{err}");
+    }
     let err = load_error(|v| {
-        v["schema_version"] = 2.into();
+        v["schema_version"] = 3.into();
         v["requires_feature"] = valid;
     });
     assert!(err.contains("genesis recovery import"), "{err}");
@@ -2965,7 +2976,8 @@ fn loader_rejects_invalid_runtime_prerequisites() {
         serde_json::json!({"feature_name":"UNKNOWN", "feature_digest":"00".repeat(32)}),
         serde_json::json!({"feature_name":"WEBAUTHN_KEY", "feature_digest":"00".repeat(32)}),
     ] {
-        let mut value: serde_json::Value = serde_json::from_str(RECOVER_KEY_WEBAUTHN.text).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(RECOVER_KEY_WEBAUTHN.0.text).unwrap();
         value["requires_feature"] = bad;
         assert!(
             load_value(&value).is_err(),

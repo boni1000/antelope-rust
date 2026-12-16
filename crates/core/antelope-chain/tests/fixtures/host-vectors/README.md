@@ -1,4 +1,4 @@
-# Host function test vectors (drafts 1 and 2)
+# Host function test vectors (drafts 1–3)
 
 Each JSON file covers one host function and one feature configuration. Each
 implementation reads the same files in its own unit test. A case describes one call
@@ -9,7 +9,8 @@ implementation reads the same files in its own unit test. A case describes one c
 vendored here.
 
 Draft 2 adds fixed-width pointers, void success and execution-mode constraints.
-The six draft-1 files are unchanged. Use `schema_version: 2` for the new conventions below.
+Draft 3 adds `requires_feature` for calls that depend on features beyond import
+activation. The two WebAuthn files use draft 3; older files keep their versions.
 
 ## Files
 
@@ -28,8 +29,8 @@ The six draft-1 files are unchanged. Use `schema_version: 2` for the new convent
 | `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 21 | `0` success, `-1` invalid size |
 | `recover_key.json` | `env.recover_key` | `genesis` | 36 | `34` packed K1/R1 key or trap |
 | `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 42 | void or mismatch/decode/activation trap |
-| `recover_key_webauthn.json` | `env.recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 19 | full packed size, prefix copy or trap |
-| `assert_recover_key_webauthn.json` | `env.assert_recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 19 | void or trap |
+| `recover_key_webauthn.json` | `env.recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 21 | full packed size, prefix copy or trap |
+| `assert_recover_key_webauthn.json` | `env.assert_recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 21 | void or trap |
 | `k1_recover.json` | `env.k1_recover` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 25 | `0` success, `-1` failure |
 | `alt_bn128_add.json` | `env.alt_bn128_add` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 30 | `0` success, `-1` failure |
 | `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
@@ -68,7 +69,7 @@ used to select these transactions for inclusion.
 |---|---|
 | `function`, `module`, `signature` | The import and its WebAssembly type. A runner asserts these against its own table. |
 | `activation` | `protocol_feature` with the feature digest, or `genesis`. A runner asserts the digest equals the one in its chain configuration. `before` states what happens to a contract importing the function before activation. |
-| `requires_feature` | Optional in draft 2. Match both `feature_name` and `feature_digest` against the chain, then enable that feature for every call in this file. Reject unsupported prerequisites. This does not change when the import becomes available. |
+| `requires_feature` | Optional in draft 3, forbidden in drafts 1 and 2. Match both `feature_name` and `feature_digest` against the chain, then enable that feature for every call in this file. Reject unsupported prerequisites. This does not change when the import becomes available. |
 | `args` | Logical arguments in call order. A `span` or `out_span` takes two wasm params (pointer, length) unless it declares `fixed_bytes`; a scalar takes one. |
 | `memory` | Default linear memory: `{ "pages": n }`, or `"none"` for a module without memory. A case may override it. |
 | `blobs` | Named byte strings reused by cases (keys, long signatures). |

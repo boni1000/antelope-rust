@@ -1,6 +1,6 @@
 {
  "$schema": "host-vectors.schema.json",
- "schema_version": 2,
+ "schema_version": 3,
  "function": "assert_recover_key",
  "module": "env",
  "signature": {
@@ -44,6 +44,10 @@
   "pub": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c6964"
  },
  "sources": {
+  "algebra": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_recover_key.mjs answers: SEC 1 v2.0 section 4.1.6, SEC 2 v2.0 sections 2.4.1-2; R=G, r=x(G), z=SHA-256(abc), s=z +/- r mod n recovers +/-G. Cross-checked with node:crypto verify (IEEE P1363). Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. Equality returns void."
+  },
   "assertion": {
    "kind": "oracle",
    "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/src/crypto/elliptic_webauthn.cpp:219-274. gen_recover_key.mjs webauthn: P-256 R=G, s=SHA256(authData || SHA256(clientJSON)) + x(G) mod n; node:crypto verifies against G. Negate s and R together for the other parity. FC packs tag 2, the compressed point, presence (UV overrides UP), and length-prefixed RP ID without the HTTPS scheme or port."
@@ -547,6 +551,56 @@
     "note": "same point but different key variant"
    },
    "source": "match"
+  },
+  {
+   "id": "k1/generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "r1/generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2f2"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
   }
  ]
 }

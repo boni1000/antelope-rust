@@ -96,12 +96,13 @@ const wa = webauthn();
 const nonPointX = scalar(5n);
 throws(() => ECDH.convertKey("02" + nonPointX, "secp256k1", "hex", "hex", "compressed"));
 
-function activeVectors(asserting, host, initial) {
+function activeVectors(asserting, host, initial, algebra) {
   const requires_feature = {
     feature_name: "WEBAUTHN_KEY",
     feature_digest: "4fca8bd82bbd181e714e283f83e1b45d95ca5af40fb89ad3977b653c448f78c2",
   };
   const sources = {
+    algebra,
     assertion: { kind: "oracle", ref: `${host}: Spring libraries/libfc/src/crypto/elliptic_webauthn.cpp:219-274. ` +
       "gen_recover_key.mjs webauthn: P-256 R=G, s=SHA256(authData || SHA256(clientJSON)) + x(G) mod n; " +
       "node:crypto verifies against G. Negate s and R together for the other parity. FC packs tag 2, the compressed " +
@@ -157,7 +158,11 @@ function activeVectors(asserting, host, initial) {
     }
     add("key/oversized", "pack", { pub: hex(blobs.pub + "a55a") }, success(wa.pub, wa.pub + "a55a"));
   }
-  return { requires_feature, blobs, sources, cases };
+  // These use the same inputs and expected keys as the two-key genesis cases.
+  for (const [curve, { sig, pub }] of [["k1", k1], ["r1", r1]]) {
+    add(`${curve}/generator`, "algebra", { sig: hex(sig), pub: hex(initial(pub)) }, success(pub));
+  }
+  return { schema_version: 3, requires_feature, blobs, sources, cases };
 }
 
 function vectors(asserting) {
@@ -290,7 +295,7 @@ function vectors(asserting) {
   };
   for (const [suffix, data] of [
     ["", { blobs, sources, cases }],
-    ["_webauthn", activeVectors(asserting, host, initial)],
+    ["_webauthn", activeVectors(asserting, host, initial, sources.algebra)],
   ]) {
     const filename = `${name}${suffix}.json`;
     writeFileSync(join(process.argv[2], filename), JSON.stringify({ ...file, ...data }, null, 1) + "\n");
