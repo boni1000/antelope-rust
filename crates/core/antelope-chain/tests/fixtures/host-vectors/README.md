@@ -30,8 +30,8 @@ activation, and `chain_settings` on a case. Only the files that use either are
 | `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 21 | `0` success, `-1` invalid size |
 | `recover_key.json` | `env.recover_key` | `genesis` | 36 | `34` packed K1/R1 key or trap |
 | `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 42 | void or mismatch/decode/activation trap |
-| `recover_key_webauthn.json` | `env.recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 23 | full packed size, prefix copy or trap |
-| `assert_recover_key_webauthn.json` | `env.assert_recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 23 | void or trap |
+| `recover_key_webauthn.json` | `env.recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 25 | full packed size, prefix copy or trap |
+| `assert_recover_key_webauthn.json` | `env.assert_recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 25 | void or trap |
 | `k1_recover.json` | `env.k1_recover` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 25 | `0` success, `-1` failure |
 | `alt_bn128_add.json` | `env.alt_bn128_add` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 30 | `0` success, `-1` failure |
 | `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
