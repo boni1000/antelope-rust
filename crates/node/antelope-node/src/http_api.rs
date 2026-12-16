@@ -69,7 +69,8 @@ use crate::account_system_rows::{
 use crate::ha_mesh::{HaHandoffRequest, HaHandoffResponse, HaMeshStatus};
 use crate::http_routes::{
     ChainRouteRegistry, CoreChainRoute, CoreChainRouteSpec, CoreDispatch, CoreRouteGate,
-    RouteTarget, sanitize_module_error_response,
+    DEFAULT_HTTP_MAX_MODULE_RESPONSE_BYTES, RouteTarget, encode_bounded_module_response,
+    sanitize_module_error_response,
 };
 use crate::producer::{
     ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus, ProducerRuntimeOptions,
@@ -187,6 +188,10 @@ pub struct HttpApiConfig {
     pub server_version_string: String,
     /// Full version banner emitted in `/v1/chain/get_info` (`server_full_version_string`).
     pub server_full_version_string: String,
+    /// Hard maximum encoded JSON response size in bytes for profile module HTTP routes
+    /// (default `4 MiB`). Responses exceeding this cap are discarded before writing and
+    /// replaced with HTTP `500` and a fixed safe Spring error body.
+    pub max_module_response_bytes: usize,
     /// Immutable startup chain route and error-mapping registry consulted after every core
     /// access check. Defaults to core's built-in Spring registry (today's exact routes).
     pub route_registry: Arc<ChainRouteRegistry>,
@@ -236,6 +241,7 @@ impl HttpApiConfig {
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
             server_full_version_string: format!("antelope-rust-v{ver}"),
+            max_module_response_bytes: DEFAULT_HTTP_MAX_MODULE_RESPONSE_BYTES,
             route_registry: ChainRouteRegistry::spring(),
         }
     }
@@ -245,6 +251,11 @@ impl HttpApiConfig {
         if self.max_body_bytes == 0 {
             return Err(HttpApiError::InvalidConfig(
                 "max_body_bytes must be > 0".into(),
+            ));
+        }
+        if self.max_module_response_bytes == 0 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_module_response_bytes must be > 0".into(),
             ));
         }
         if self.max_header_bytes < 256 {
@@ -340,6 +351,7 @@ impl fmt::Debug for HttpApiConfig {
                 "server_full_version_string",
                 &self.server_full_version_string,
             )
+            .field("max_module_response_bytes", &self.max_module_response_bytes)
             .finish()
     }
 }
@@ -550,6 +562,16 @@ pub enum SpringRpcError {
     EosioAssertMessageException(String),
     /// `3050004` (`eosio_assert_code_exception`, HTTP `500`) — `eosio_assert_code` numeric assertion failure.
     EosioAssertCodeException(String),
+    /// `3050004` (`eosio_assert_code_exception`, allowed HTTP status `400`/`404`/`409`/`422`/`500`)
+    /// — a contract `eosio_assert_code` failure mapped by the active profile module's
+    /// assertion-code mapper to an allowed HTTP status and bounded diagnostic message.
+    MappedAssertionCode {
+        /// Allowed HTTP status from [`crate::http_routes::AssertionHttpStatus`].
+        http_code: u16,
+        /// Bounded diagnostic message (core-truncated to
+        /// [`crate::http_routes::MAX_MODULE_ERROR_DETAIL_BYTES`]).
+        detail: String,
+    },
     /// `3050008` (`abort_called`, HTTP `500`) — contract invoked `abort()`.
     AbortCalled(String),
     /// `3050009` (`inline_action_too_big`, HTTP `500`) — inline action exceeded maximum size limit.
@@ -642,7 +664,7 @@ impl SpringRpcError {
             Self::ActionValidateException(_) => 3_050_000,
             Self::AccountNameExistsException(_) => 3_050_001,
             Self::EosioAssertMessageException(_) => 3_050_003,
-            Self::EosioAssertCodeException(_) => 3_050_004,
+            Self::EosioAssertCodeException(_) | Self::MappedAssertionCode { .. } => 3_050_004,
             Self::AbortCalled(_) => 3_050_008,
             Self::InlineActionTooBig(_) => 3_050_009,
             Self::UnauthorizedRamUsageIncrease(_) => 3_050_010,
@@ -699,7 +721,9 @@ impl SpringRpcError {
             Self::ActionValidateException(_) => "action_validate_exception",
             Self::AccountNameExistsException(_) => "account_name_exists_exception",
             Self::EosioAssertMessageException(_) => "eosio_assert_message_exception",
-            Self::EosioAssertCodeException(_) => "eosio_assert_code_exception",
+            Self::EosioAssertCodeException(_) | Self::MappedAssertionCode { .. } => {
+                "eosio_assert_code_exception"
+            }
             Self::AbortCalled(_) => "abort_called",
             Self::InlineActionTooBig(_) => "inline_action_too_big",
             Self::UnauthorizedRamUsageIncrease(_) => "unauthorized_ram_usage_increase",
@@ -758,7 +782,9 @@ impl SpringRpcError {
             Self::ActionValidateException(_) => "Action validate exception",
             Self::AccountNameExistsException(_) => "Account name already exists",
             Self::EosioAssertMessageException(_) => "eosio_assert_message assertion failure",
-            Self::EosioAssertCodeException(_) => "eosio_assert_code assertion failure",
+            Self::EosioAssertCodeException(_) | Self::MappedAssertionCode { .. } => {
+                "eosio_assert_code assertion failure"
+            }
             Self::AbortCalled(_) => "Abort Called",
             Self::InlineActionTooBig(_) => "Inline Action exceeds maximum size limit",
             Self::UnauthorizedRamUsageIncrease(_) => {
@@ -822,7 +848,8 @@ impl SpringRpcError {
             Self::PluginException(_) => 403,
             Self::DeadlineException(_) => 408,
             Self::TxDuplicate(_) => 409,
-            Self::InvalidHttpRequest { http_code, .. } => *http_code,
+            Self::InvalidHttpRequest { http_code, .. }
+            | Self::MappedAssertionCode { http_code, .. } => *http_code,
             Self::ServiceUnavailable(_) => 503,
             Self::ChainException(_)
             | Self::AbiException(_)
@@ -925,6 +952,7 @@ impl SpringRpcError {
             | Self::ActionBlacklistException(m)
             | Self::KeyBlacklistException(m)
             | Self::InvalidHttpRequest { detail: m, .. }
+            | Self::MappedAssertionCode { detail: m, .. }
             | Self::ActionProofDetailsOmitted(m)
             | Self::ServiceUnavailable(m) => m.as_str(),
         }
@@ -954,7 +982,7 @@ impl SpringRpcError {
         match err {
             ChainError::Spec(msg) => classify_chain_spec_error(msg),
             ChainError::ValidationFailed { reason, .. } => {
-                crate::http_routes::classify_validation_with_active_profile(reason)
+                crate::http_routes::classify_assertion_code_with_active_profile(reason)
                     .unwrap_or_else(|| classify_chain_validation_error(reason))
             }
             ChainError::FilterListRejected { kind, detail, .. } => match kind {
@@ -1349,12 +1377,15 @@ impl ApiError {
         (500, response)
     }
 
-    /// Marks an error returned by executing a pushed transaction. Duplicates (`409`) and a full
-    /// queue (`503`) are answered before execution, so they keep their own status.
+    /// Marks an error returned by executing a pushed transaction. Duplicates (`409`), a full
+    /// queue (`503`), and profile-mapped contract assertion codes (`MappedAssertionCode`) keep
+    /// their own allowed HTTP status.
     fn into_transaction_failure(self) -> Self {
         match self {
             Self::Spring(
-                err @ (SpringRpcError::TxDuplicate(_) | SpringRpcError::ServiceUnavailable(_)),
+                err @ (SpringRpcError::TxDuplicate(_)
+                | SpringRpcError::ServiceUnavailable(_)
+                | SpringRpcError::MappedAssertionCode { .. }),
             ) => Self::Spring(err),
             Self::Spring(err) => Self::TransactionFailed(err),
             other => other,
@@ -1757,6 +1788,17 @@ pub trait ChainApiService: Send + Sync + 'static {
     /// Reads complete account metadata, resources, and permissions for `/v1/chain/get_account`.
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError>;
 
+    /// Reads account metadata together with the head block height observed when the read ran.
+    ///
+    /// Default implementation pairs [`Self::get_info`]'s `head_block_num` with
+    /// [`Self::get_account`]. Chain-backed services override this to return the exact block
+    /// height of the single state view/writer job that served the read.
+    fn get_account_at_block(&self, account: Name) -> Result<(u32, AccountQueryInfo), ApiError> {
+        let info = self.get_info()?;
+        let account = self.get_account(account)?;
+        Ok((info.head_block_num, account))
+    }
+
     /// Reads everything `/v1/chain/get_account` renders: the account, its `eosio.any` linked
     /// actions and the raw system contract rows (PRR-064). A chain-backed service should read
     /// all of it from one state view; the default composes [`Self::get_account`],
@@ -1769,8 +1811,22 @@ pub trait ChainApiService: Send + Sync + 'static {
     /// Reads raw binary `abi_def` bytes for `account` (`Vec::new()` if account exists with no ABI).
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError>;
 
+    /// Reads raw binary `abi_def` bytes together with the head block height observed for the read.
+    fn get_abi_bytes_at_block(&self, account: Name) -> Result<(u32, Vec<u8>), ApiError> {
+        let info = self.get_info()?;
+        let abi = self.get_abi_bytes(account)?;
+        Ok((info.head_block_num, abi))
+    }
+
     /// Reads deployed contract `code_hash` for `account`.
     fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError>;
+
+    /// Reads deployed contract `code_hash` together with the head block height observed for the read.
+    fn get_code_hash_at_block(&self, account: Name) -> Result<(u32, Checksum256), ApiError> {
+        let info = self.get_info()?;
+        let hash = self.get_code_hash(account)?;
+        Ok((info.head_block_num, hash))
+    }
 
     /// Reads raw deployed WASM bytecode and raw binary ABI bytes for `account`.
     fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError>;
@@ -3228,7 +3284,12 @@ fn dispatch_http_request_with_context(
         Some(RouteTarget::Core(spec)) => dispatch_core_chain_route(spec, &ctx),
         Some(RouteTarget::Module(entry)) => {
             return match crate::http_routes::run_module_route(entry, &ctx) {
-                Ok((status, val)) => (status, encode_json_bytes(&val)),
+                Ok((status, val)) => encode_bounded_module_response(
+                    status,
+                    &val,
+                    config.max_module_response_bytes,
+                    method_tag,
+                ),
                 Err(err) => {
                     let (status, spring_err) = err.to_spring_response(method_tag);
                     let (status, spring_err) =

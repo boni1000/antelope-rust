@@ -1899,10 +1899,12 @@ enum ApiTrxMode {
 /// HTTP API work the chain writer runs from the [`WriterApiQueue`] between its own commands
 /// (PRR-012, PRR-045). Queries run under a [`QueryBudget`] built from the request deadline and
 /// cancel flag; transactions run with that deadline as a hard cap.
+type BlockScopedReply<T> = ApiReply<Result<(u32, Option<T>), ChainError>>;
+
 enum WriterApiJob {
     GetAccount {
         account: Name,
-        reply: ApiReply<Result<Option<AccountQueryInfo>, ChainError>>,
+        reply: BlockScopedReply<AccountQueryInfo>,
     },
     GetAccountDetails {
         query: AccountDetailsQuery,
@@ -1910,11 +1912,11 @@ enum WriterApiJob {
     },
     GetAbi {
         account: Name,
-        reply: ApiReply<Result<Option<Vec<u8>>, ChainError>>,
+        reply: BlockScopedReply<Vec<u8>>,
     },
     GetCodeHash {
         account: Name,
-        reply: ApiReply<Result<Option<Checksum256>, ChainError>>,
+        reply: BlockScopedReply<Checksum256>,
     },
     GetRawCodeAndAbi {
         account: Name,
@@ -3656,27 +3658,35 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
-        let maybe = if let Some(view) = &self.read_view {
+        self.get_account_at_block(account).map(|(_, info)| info)
+    }
+
+    fn get_account_at_block(&self, account: Name) -> Result<(u32, AccountQueryInfo), ApiError> {
+        let (block_num, maybe) = if let Some(view) = &self.read_view {
             let timing = self.timing;
             self.in_view(view, |scope, _| {
                 let Some((slot, time_us)) = scope.head_time() else {
                     return Err(scope.missing_head_header());
                 };
-                antelope_chain::get_account_info(
+                let block_num = scope.watermark.lib_block_num;
+                let info = antelope_chain::get_account_info(
                     scope.state,
                     account,
-                    scope.watermark.lib_block_num,
+                    block_num,
                     slot,
                     time_us,
                     timing,
                 )
-                .map_err(ApiError::from)
+                .map_err(ApiError::from)?;
+                Ok((block_num, info))
             })?
         } else {
             self.call_api(|reply| WriterApiJob::GetAccount { account, reply })?
                 .map_err(ApiError::from)?
         };
-        maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
+        maybe
+            .map(|info| (block_num, info))
+            .ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     /// One writer job reads the account, its `eosio.any` links and the system contract rows
@@ -3704,27 +3714,45 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
-        let maybe = if let Some(view) = &self.read_view {
+        self.get_abi_bytes_at_block(account).map(|(_, abi)| abi)
+    }
+
+    fn get_abi_bytes_at_block(&self, account: Name) -> Result<(u32, Vec<u8>), ApiError> {
+        let (block_num, maybe) = if let Some(view) = &self.read_view {
             self.in_view(view, |scope, _| {
-                antelope_chain::get_abi_bytes(scope.state, account).map_err(ApiError::from)
+                let block_num = scope.watermark.lib_block_num;
+                let abi =
+                    antelope_chain::get_abi_bytes(scope.state, account).map_err(ApiError::from)?;
+                Ok((block_num, abi))
             })?
         } else {
             self.call_api(|reply| WriterApiJob::GetAbi { account, reply })?
                 .map_err(ApiError::from)?
         };
-        maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
+        maybe
+            .map(|abi| (block_num, abi))
+            .ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
-        let maybe = if let Some(view) = &self.read_view {
+        self.get_code_hash_at_block(account).map(|(_, hash)| hash)
+    }
+
+    fn get_code_hash_at_block(&self, account: Name) -> Result<(u32, Checksum256), ApiError> {
+        let (block_num, maybe) = if let Some(view) = &self.read_view {
             self.in_view(view, |scope, _| {
-                antelope_chain::get_code_hash(scope.state, account).map_err(ApiError::from)
+                let block_num = scope.watermark.lib_block_num;
+                let hash =
+                    antelope_chain::get_code_hash(scope.state, account).map_err(ApiError::from)?;
+                Ok((block_num, hash))
             })?
         } else {
             self.call_api(|reply| WriterApiJob::GetCodeHash { account, reply })?
                 .map_err(ApiError::from)?
         };
-        maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
+        maybe
+            .map(|hash| (block_num, hash))
+            .ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
@@ -13166,16 +13194,22 @@ fn run_api_job<B: FinalizedBackend>(
     };
     match job {
         WriterApiJob::GetAccount { account, reply } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_account_info(account)));
+            let block_num = ctx.ctrl.head().block_num;
+            let _ = reply.send(Ok(ctx
+                .ctrl
+                .get_account_info(account)
+                .map(|v| (block_num, v))));
         }
         WriterApiJob::GetAccountDetails { query, reply } => {
             let _ = reply.send(Ok(read_account_details(&ctx.ctrl, &query)));
         }
         WriterApiJob::GetAbi { account, reply } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_abi_bytes(account)));
+            let block_num = ctx.ctrl.head().block_num;
+            let _ = reply.send(Ok(ctx.ctrl.get_abi_bytes(account).map(|v| (block_num, v))));
         }
         WriterApiJob::GetCodeHash { account, reply } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_code_hash(account)));
+            let block_num = ctx.ctrl.head().block_num;
+            let _ = reply.send(Ok(ctx.ctrl.get_code_hash(account).map(|v| (block_num, v))));
         }
         WriterApiJob::GetRawCodeAndAbi { account, reply } => {
             let _ = reply.send(Ok(ctx.ctrl.get_raw_code_and_abi(account)));
