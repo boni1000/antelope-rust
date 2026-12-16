@@ -2261,6 +2261,105 @@ mod tests {
         .unwrap();
     }
 
+    /// Packs a WebAuthn assertion over `digest` whose client data names `origin`.
+    fn packed_webauthn_assertion(digest: &Checksum256, origin: &str, rp_id: &[u8]) -> Vec<u8> {
+        let mut auth_data = antelope_crypto::sha256(rp_id).as_bytes().to_vec();
+        auth_data.extend_from_slice(&[0x01, 0, 0, 0, 0]);
+        let client_json = format!(
+            r#"{{"origin":"{origin}","type":"webauthn.get","challenge":"{}"}}"#,
+            antelope_crypto::base64url::encode(digest.as_bytes())
+        )
+        .into_bytes();
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(antelope_crypto::sha256(&client_json).as_bytes());
+        let compact_signature =
+            antelope_crypto::sign_r1_compact(&[0x37; 32], &antelope_crypto::sha256(&signed))
+                .unwrap();
+        let mut w = FcWriter::new();
+        WireSignature::WebAuthn(antelope_primitives::WireWebAuthnSignature {
+            compact_signature,
+            auth_data,
+            client_json,
+        })
+        .fc_encode(&mut w)
+        .unwrap();
+        w.into_bytes()
+    }
+
+    #[test]
+    fn recover_key_packs_a_webauthn_key_without_validating_its_relying_party_id() {
+        // Spring's `recover_key` packs the recovered key as it is (crypto.cpp:74-81). The
+        // "non empty rpid" rule runs only when a WebAuthn key is unpacked
+        // (elliptic_webauthn.hpp:55-63), so recovery returns such a key and
+        // `assert_recover_key`, which unpacks the caller's copy, refuses it.
+        let alice = Name::from_str("alice").unwrap();
+        let digest = Checksum256([0xa7; 32]);
+        for origin in ["https://", "https://:8443"] {
+            let mut rt = HostRuntime::new(InMemoryHostBackend::new(alice));
+            let mut mem = vec![0u8; 4096];
+            mem[128..160].copy_from_slice(digest.as_bytes());
+            let sig = packed_webauthn_assertion(&digest, origin, b"");
+            mem[300..300 + sig.len()].copy_from_slice(&sig);
+
+            // A control with a relying party ID, to learn the recovered point.
+            let control =
+                packed_webauthn_assertion(&digest, "https://example.invalid", b"example.invalid");
+            mem[1300..1300 + control.len()].copy_from_slice(&control);
+            let control_len = rt
+                .dispatch(
+                    "recover_key",
+                    &[128, 1300, control.len() as u64, 2300, 64],
+                    Some(&mut mem),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(control_len, 51);
+            assert_eq!(mem[2300], 2);
+
+            mem[1000..1064].fill(0xee);
+            let packed_len = rt
+                .dispatch(
+                    "recover_key",
+                    &[128, 300, sig.len() as u64, 1000, 64],
+                    Some(&mut mem),
+                )
+                .unwrap_or_else(|e| panic!("{origin}: {e}"))
+                .unwrap();
+            // Variant tag, 33-byte point, presence, zero-length relying party ID.
+            assert_eq!(packed_len, 36, "{origin}");
+            assert_eq!(mem[1000], 2, "{origin}");
+            assert_eq!(mem[1001], 0x02 | (mem[1001] & 1), "{origin}");
+            assert_eq!(&mem[1034..1036], &[1, 0], "{origin}");
+            assert_eq!(&mem[1036..1064], &[0xee; 28], "{origin}");
+
+            // A 33-byte destination receives the prefix and the full size.
+            mem[1100..1140].fill(0xee);
+            let packed_len = rt
+                .dispatch(
+                    "recover_key",
+                    &[128, 300, sig.len() as u64, 1100, 33],
+                    Some(&mut mem),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(packed_len, 36, "{origin}");
+            let (prefix, rest) = mem[1000..1140].split_at(100);
+            assert_eq!(&rest[..33], &prefix[..33], "{origin}");
+            assert_eq!(&rest[33..], &[0xee; 7], "{origin}");
+
+            // The same key cannot be handed back: unpacking it fails.
+            assert!(
+                rt.dispatch(
+                    "assert_recover_key",
+                    &[128, 300, sig.len() as u64, 1000, 36],
+                    Some(&mut mem)
+                )
+                .is_err(),
+                "{origin}"
+            );
+        }
+    }
+
     #[test]
     fn db_primary_and_secondary_plus_nan_rejection_and_unimplemented_error() {
         let alice = Name::from_str("alice").unwrap();
