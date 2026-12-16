@@ -294,6 +294,58 @@
    "source": "checks"
   },
   {
+   "id": "signature/header-35",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02236b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "header above 34"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "signature/header-33",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02216b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "elliptic_r1.cpp:81-97: recovery x = x(G) + n exceeds the P-256 field"
+   },
+   "source": "checks"
+  },
+  {
    "id": "client/wrong-challenge",
    "inputs": {
     "digest": {

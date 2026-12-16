@@ -129,17 +129,17 @@ const RECOVER_KEY_WEBAUTHN: (Vendored, usize) = (
     Vendored {
         name: "recover_key_webauthn.json",
         text: include_str!("fixtures/host-vectors/recover_key_webauthn.json"),
-        sha256_lf: "aadda1e7527fd385ba21ddad52c646e6c6270eb5d6bbfbadbbc9af14b401dc73",
+        sha256_lf: "d8139ee489a7941a1fd32e7e8610b5fa7e7a1df7ade6cad21f8378e32be6ba04",
     },
-    21,
+    23,
 );
 const ASSERT_RECOVER_KEY_WEBAUTHN: (Vendored, usize) = (
     Vendored {
         name: "assert_recover_key_webauthn.json",
         text: include_str!("fixtures/host-vectors/assert_recover_key_webauthn.json"),
-        sha256_lf: "d0c0e9edb6174b79fcfd593991c118321534dbf88a043022e0192d9dd83413c7",
+        sha256_lf: "cc81d2ffa1d7f38314f8629f01651d490472c5ef741c59e1e5522e20b3fc7515",
     },
-    21,
+    23,
 );
 
 // Keep the fixture path, pinned digest, and case count together. Compile one test

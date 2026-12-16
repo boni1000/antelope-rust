@@ -133,6 +133,15 @@ function activeVectors(asserting, host, initial, algebra) {
   add("signature/trailing", "wire", { sig: hex(wa.sig + "ff") }, success(wa.pub));
   add("signature/truncated", "wire", { sig: hex(wa.sig.slice(0, -2)) }, other("missing last client JSON byte"));
   add("signature/header-30", "checks", { sig: hex("021e" + wa.sig.slice(4)) }, other("header below 31"));
+  // Start with parity zero so incorrectly masking either recovery ID would recover the matching key.
+  const parityZero = wa.sig.startsWith("021f") ? wa.sig : webauthn({ highS: true }).sig;
+  strictEqual(parityZero.slice(0, 4), "021f");
+  add("signature/header-35", "checks", { sig: hex("0223" + parityZero.slice(4)) }, other("header above 34"));
+  // Header 33 is permitted, but recovery ID 2 selects x = r + n (Spring elliptic_r1.cpp:81-97).
+  const p256Prime = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+  ok(BigInt("0x" + parityZero.slice(4, 68)) + r1.n >= p256Prime);
+  add("signature/header-33", "checks", { sig: hex("0221" + parityZero.slice(4)) },
+    other("elliptic_r1.cpp:81-97: recovery x = x(G) + n exceeds the P-256 field"));
   add("client/wrong-challenge", "checks", { digest: hex("00".repeat(32), 256) }, other("digest differs from challenge"));
   for (const [id, options, reason] of [
     ["client/registration", { type: "webauthn.create" }, "not an assertion"],
