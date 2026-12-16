@@ -130,6 +130,20 @@ function activeVectors(asserting, host, initial, algebra) {
     const { sig, pub } = webauthn(options);
     add(id, "assertion", { sig: hex(sig), pub: hex(initial(pub)) }, success(pub));
   }
+  // An origin with nothing after the scheme, or only a port, gives an empty RP ID. Recovery
+  // returns that key; a packed key with an empty RP ID does not unpack, so the assertion fails.
+  sources.emptyRpId = rule(`${host}: elliptic_webauthn.cpp:233 takes the RP ID from the origin between "https://" and ` +
+    "the last colon, which is empty for \"https://\" and \"https://:8443\"; line 243 then needs the SHA-256 of the " +
+    "empty string in the authenticator data. The recovering constructor (elliptic_webauthn.hpp:36) does not run " +
+    "post_init, so recover_key packs and returns the 36-byte key. Unpacking a key runs post_init " +
+    "(elliptic_webauthn.hpp:62 and elliptic_webauthn.cpp:276-277, \"webauthn pubkey must have non empty rpid\"), so assert_recover_key fails " +
+    "on its public key argument.");
+  for (const [id, origin] of [["key/rp-id-empty", "https://"], ["key/rp-id-empty-with-port", "https://:8443"]]) {
+    const { sig, pub } = webauthn({ host: "", origin });
+    strictEqual(pub.length / 2, 36);
+    add(id, "emptyRpId", { sig: hex(sig), pub: hex(initial(pub)) },
+      asserting ? other("public key with an empty RP ID does not unpack") : success(pub));
+  }
   add("signature/trailing", "wire", { sig: hex(wa.sig + "ff") }, success(wa.pub));
   add("signature/truncated", "wire", { sig: hex(wa.sig.slice(0, -2)) }, other("missing last client JSON byte"));
   add("signature/header-30", "checks", { sig: hex("021e" + wa.sig.slice(4)) }, other("header below 31"));
