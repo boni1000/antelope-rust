@@ -6,11 +6,14 @@
 //! - Per-function built-in `IntrinsicId` dispatch (`dispatch.rs:164`, **3% median gate**):
 //!   1. `host_call_current_time` — `IntrinsicId::CurrentTime`
 //!   2. `host_call_db_find_i64`  — `IntrinsicId::DbFindI64` (64-row table)
-//!   3. `host_call_db_get_i64`   — `IntrinsicId::DbGetI64` (32-byte row read into linear memory)
-//!   4. `host_call_sha256_64b`   — `IntrinsicId::Sha256` (64-byte linear-memory digest)
-//!   5. `host_call_is_feature_activated_known` — `IntrinsicId::IsFeatureActivated` via
+//!   3. `host_call_db_get_i64`   — legacy `InMemoryHostBackend` `IntrinsicId::DbGetI64`
+//!      (allocating test-double `v.clone()`; **`REPORT_ONLY`**, non-gating)
+//!   4. `host_call_db_get_i64_zero_copy` — `IntrinsicId::DbGetI64` zero-copy `db_get_i64_into`
+//!      (32-byte row read directly into linear memory; **3% median gate**)
+//!   5. `host_call_sha256_64b`   — `IntrinsicId::Sha256` (64-byte linear-memory digest)
+//!   6. `host_call_is_feature_activated_known` — `IntrinsicId::IsFeatureActivated` via
 //!      `ApplyHostBackend` for an active registered Spring digest
-//!   6. `host_call_is_feature_activated_unknown` — `IntrinsicId::IsFeatureActivated` via
+//!   7. `host_call_is_feature_activated_unknown` — `IntrinsicId::IsFeatureActivated` via
 //!      `ApplyHostBackend` for an unknown digest (single registry lookup, zero scan/hashing)
 //! - Extension intrinsic dispatch (`dispatch.rs:79` -> `lookup_crypto_extension`):
 //!   - `extension_intrinsic_dispatch` — `HostRuntime::dispatch("ed25519_verify", ...)` with
@@ -63,7 +66,10 @@ use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
 };
 use antelope_finality::{FinalityCore, FinalizerAuthority, FinalizerPolicy};
-use antelope_host::{HostBackend, HostRuntime, InMemoryHostBackend, IntrinsicId};
+use antelope_host::{
+    CodeHashInfo, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError, HostRuntime,
+    InMemoryHostBackend, IntrinsicId,
+};
 use antelope_primitives::{
     Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
     Checksum256, CompressionType, FcDecode, FcEncode, FcWriter, FinalityExtension,
@@ -82,6 +88,7 @@ use antelope_state::{
         WasmConfig as StateWasmConfig,
     },
 };
+use antelope_wasm_engine::TrapKind;
 use antelope_wasm_frontend::{FEAT_ALL, whitelisted_intrinsics_for_mask};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -182,6 +189,7 @@ enum GateStatus {
     Faster,
     Regression,
     NoBaseline,
+    ReportOnly,
 }
 
 impl GateStatus {
@@ -191,6 +199,7 @@ impl GateStatus {
             Self::Faster => "FASTER",
             Self::Regression => "REGRESSION",
             Self::NoBaseline => "NO_BASELINE",
+            Self::ReportOnly => "REPORT_ONLY",
         }
     }
 }
@@ -310,6 +319,7 @@ struct BenchMeta {
     description: &'static str,
     ops_per_trial: u64,
     max_regression_pct: f64,
+    report_only: bool,
 }
 
 const BENCH_CATALOG: &[BenchMeta] = &[
@@ -318,72 +328,91 @@ const BENCH_CATALOG: &[BenchMeta] = &[
         description: "Built-in IntrinsicId::CurrentTime host dispatch (dispatch_id)",
         ops_per_trial: 15_000_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "host_call_db_find_i64",
         description: "Built-in IntrinsicId::DbFindI64 host dispatch over 64-row table",
         ops_per_trial: 2_000_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "host_call_db_get_i64",
-        description: "Built-in IntrinsicId::DbGetI64 host dispatch reading 32B row into memory",
+        description: "Legacy InMemoryHostBackend DbGetI64 (allocating test-double v.clone(); report-only)",
         ops_per_trial: 1_500_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: true,
+    },
+    BenchMeta {
+        name: "host_call_db_get_i64_zero_copy",
+        description: "Built-in IntrinsicId::DbGetI64 zero-copy db_get_i64_into reading 32B row into memory",
+        ops_per_trial: 1_500_000,
+        max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "host_call_sha256_64b",
         description: "Built-in IntrinsicId::Sha256 host dispatch over 64B linear-memory slice",
         ops_per_trial: 800_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "host_call_is_feature_activated_known",
         description: "ApplyHostBackend::is_feature_activated for an active registered digest (RuleFlags lookup)",
         ops_per_trial: 2_000_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "host_call_is_feature_activated_unknown",
         description: "ApplyHostBackend::is_feature_activated for an unknown digest (single lookup, zero scan/hash)",
         ops_per_trial: 2_000_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "extension_intrinsic_dispatch",
         description: "HostRuntime::dispatch(\"ed25519_verify\") early return before curve math (sig_len=63)",
         ops_per_trial: 2_000_000,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "extension_intrinsic_call",
         description: "HostRuntime::dispatch(\"ed25519_verify\") full RFC 8032 TEST 2 verification",
         ops_per_trial: 1_500,
         max_regression_pct: GATE_STANDARD_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "per_tx_apply",
         description: "Full Spring tx apply + K1 recovery + Wasmi KV upsert + receipt/mroot (800 txs/trial)",
         ops_per_trial: 800,
         max_regression_pct: GATE_STRICT_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "state_point_lookup",
         description: "ChainState::kv_get -> FinalizedBackend::get across 4,096 populated KV rows",
         ops_per_trial: 400_000,
         max_regression_pct: GATE_STANDARD_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "ship_delta_build",
         description: "build_ship_block_deltas_ordered + to_ship_bytes across all 19 SHIP_TABLE_ORDER tables",
         ops_per_trial: 1_600,
         max_regression_pct: GATE_STANDARD_PCT,
+        report_only: false,
     },
     BenchMeta {
         name: "snapshot_export",
         description: "ChainState::export_to_v8_snapshot_writer across populated multi-table state (25 sections)",
         ops_per_trial: 25,
         max_regression_pct: GATE_STANDARD_PCT,
+        report_only: false,
     },
 ];
 
@@ -531,6 +560,8 @@ struct BenchStats {
     description: String,
     ops_per_trial: u64,
     max_regression_pct: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    report_only: bool,
     median_ns_per_op: f64,
     min_ns_per_op: f64,
     p25_ns_per_op: f64,
@@ -590,6 +621,7 @@ fn compute_stats(meta: BenchMeta, samples_ns_per_op: &[f64]) -> BenchStats {
         description: meta.description.to_owned(),
         ops_per_trial: meta.ops_per_trial,
         max_regression_pct: meta.max_regression_pct,
+        report_only: meta.report_only,
         median_ns_per_op: median,
         min_ns_per_op: min_v,
         p25_ns_per_op: p25,
@@ -795,6 +827,7 @@ fn build_workload(name: &str) -> Result<Box<dyn BenchWorkload>> {
         "host_call_current_time" => Box::new(HostCurrentTimeWorkload::new(meta)),
         "host_call_db_find_i64" => Box::new(HostDbFindWorkload::new(meta)),
         "host_call_db_get_i64" => Box::new(HostDbGetWorkload::new(meta)),
+        "host_call_db_get_i64_zero_copy" => Box::new(HostDbGetZeroCopyWorkload::new(meta)),
         "host_call_sha256_64b" => Box::new(HostSha256Workload::new(meta)),
         "host_call_is_feature_activated_known" => {
             Box::new(HostIsFeatureActivatedWorkload::new(meta, true))
@@ -971,6 +1004,470 @@ impl HostDbGetWorkload {
 }
 
 impl BenchWorkload for HostDbGetWorkload {
+    fn meta(&self) -> BenchMeta {
+        self.meta
+    }
+
+    fn run_trial_ns(&mut self) -> u64 {
+        let ops = self.meta.ops_per_trial;
+        let mut wake = 0u64;
+        for i in 0..32_000u64 {
+            let itr = self.itrs[(i & 63) as usize];
+            wake = wake.wrapping_add(
+                self.rt
+                    .dispatch_id(
+                        black_box(IntrinsicId::DbGetI64),
+                        &[itr, 256, 32],
+                        Some(&mut self.mem),
+                    )
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        black_box(wake);
+
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..ops {
+            let itr = self.itrs[(i & 63) as usize];
+            let sz = self
+                .rt
+                .dispatch_id(
+                    black_box(IntrinsicId::DbGetI64),
+                    &[itr, 256, 32],
+                    Some(&mut self.mem),
+                )
+                .unwrap()
+                .unwrap();
+            acc = acc.wrapping_add(sz).wrapping_add(u64::from(self.mem[256]));
+        }
+        black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    }
+}
+
+/// Zero-copy [`HostBackend`] wrapper around [`InMemoryHostBackend`] strictly for benchmarking
+/// `IntrinsicId::DbGetI64` without per-call `Vec<u8>` heap allocation (`v.clone()`), mirroring
+/// production `ApplyHostBackend::db_get_i64_into` without modifying `crates/execution/`.
+struct ZeroCopyDbGetBackend {
+    inner: InMemoryHostBackend,
+    itr_slots: Vec<Option<(u64, u64, u64, u64)>>,
+}
+
+impl ZeroCopyDbGetBackend {
+    fn new(inner: InMemoryHostBackend) -> Self {
+        Self {
+            inner,
+            itr_slots: Vec::new(),
+        }
+    }
+
+    fn record_itr(&mut self, itr: i32, key: (u64, u64, u64, u64)) {
+        if let Ok(idx) = usize::try_from(itr) {
+            if idx >= self.itr_slots.len() {
+                self.itr_slots.resize(idx + 1, None);
+            }
+            self.itr_slots[idx] = Some(key);
+        }
+    }
+}
+
+impl HostBackend for ZeroCopyDbGetBackend {
+    fn receiver(&self) -> Name {
+        self.inner.receiver()
+    }
+
+    fn action_data(&self) -> &[u8] {
+        self.inner.action_data()
+    }
+
+    fn set_action_return_value(&mut self, data: &[u8]) -> Result<(), HostError> {
+        self.inner.set_action_return_value(data)
+    }
+
+    fn current_time_us(&self) -> u64 {
+        self.inner.current_time_us()
+    }
+
+    fn publication_time_us(&self) -> u64 {
+        self.inner.publication_time_us()
+    }
+
+    fn block_num(&self) -> u32 {
+        self.inner.block_num()
+    }
+
+    fn sender(&self) -> Name {
+        self.inner.sender()
+    }
+
+    fn is_feature_activated(&self, feature_digest: &Checksum256) -> bool {
+        self.inner.is_feature_activated(feature_digest)
+    }
+
+    fn get_code_hash(&self, account: Name) -> Result<CodeHashInfo, HostError> {
+        self.inner.get_code_hash(account)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn is_context_free(&self) -> bool {
+        self.inner.is_context_free()
+    }
+
+    fn is_speculative_block(&self) -> bool {
+        self.inner.is_speculative_block()
+    }
+
+    fn is_privileged_receiver(&self) -> bool {
+        self.inner.is_privileged_receiver()
+    }
+
+    fn is_modern_crypto_v1_active(&self) -> bool {
+        self.inner.is_modern_crypto_v1_active()
+    }
+
+    fn is_rsa_sha256_verify_active(&self) -> bool {
+        self.inner.is_rsa_sha256_verify_active()
+    }
+
+    fn is_modern_crypto_v2_active(&self, name: &str) -> bool {
+        self.inner.is_modern_crypto_v2_active(name)
+    }
+
+    fn check_deadline(&self) -> Result<(), TrapKind> {
+        self.inner.check_deadline()
+    }
+
+    fn contracts_console(&self) -> bool {
+        self.inner.contracts_console()
+    }
+
+    fn console_append(&mut self, text: &str) {
+        self.inner.console_append(text);
+    }
+
+    fn require_auth(&mut self, account: Name) -> Result<(), HostError> {
+        self.inner.require_auth(account)
+    }
+
+    fn require_auth2(&mut self, account: Name, permission: Name) -> Result<(), HostError> {
+        self.inner.require_auth2(account, permission)
+    }
+
+    fn has_auth(&self, account: Name) -> bool {
+        self.inner.has_auth(account)
+    }
+
+    fn require_recipient(&mut self, recipient: Name) -> Result<(), HostError> {
+        self.inner.require_recipient(recipient)
+    }
+
+    fn is_account(&self, account: Name) -> bool {
+        self.inner.is_account(account)
+    }
+
+    fn send_inline(&mut self, serialized_action: &[u8]) -> Result<(), HostError> {
+        self.inner.send_inline(serialized_action)
+    }
+
+    fn send_context_free_inline(&mut self, serialized_action: &[u8]) -> Result<(), HostError> {
+        self.inner.send_context_free_inline(serialized_action)
+    }
+
+    fn db_store_i64(
+        &mut self,
+        scope: Name,
+        table: Name,
+        payer: Name,
+        id: u64,
+        data: &[u8],
+    ) -> Result<i32, HostError> {
+        let itr = self.inner.db_store_i64(scope, table, payer, id, data)?;
+        self.record_itr(
+            itr,
+            (
+                self.inner.receiver.as_u64(),
+                scope.as_u64(),
+                table.as_u64(),
+                id,
+            ),
+        );
+        Ok(itr)
+    }
+
+    fn db_update_i64(&mut self, iterator: i32, payer: Name, data: &[u8]) -> Result<(), HostError> {
+        self.inner.db_update_i64(iterator, payer, data)
+    }
+
+    fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
+        self.inner.db_remove_i64(iterator)?;
+        if let Ok(idx) = usize::try_from(iterator)
+            && let Some(slot) = self.itr_slots.get_mut(idx)
+        {
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
+        self.inner.db_get_i64(iterator)
+    }
+
+    fn db_get_i64_into(&self, iterator: i32, dst: &mut [u8]) -> Result<usize, HostError> {
+        let (code, scope, table, pk) = usize::try_from(iterator)
+            .ok()
+            .and_then(|idx| self.itr_slots.get(idx).copied().flatten())
+            .ok_or_else(|| HostError::Database {
+                reason: format!("invalid or removed iterator {iterator}"),
+            })?;
+        let (_, payload) = self
+            .inner
+            .kv_tables
+            .get(&(code, scope, table))
+            .and_then(|rows| rows.get(&pk))
+            .ok_or_else(|| HostError::Database {
+                reason: "row missing".to_owned(),
+            })?;
+        if dst.is_empty() {
+            return Ok(payload.len());
+        }
+        let copy_len = dst.len().min(payload.len());
+        dst[..copy_len].copy_from_slice(&payload[..copy_len]);
+        Ok(copy_len)
+    }
+
+    fn db_next_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
+        let prev = usize::try_from(iterator)
+            .ok()
+            .and_then(|idx| self.itr_slots.get(idx).copied().flatten());
+        let (next_itr, next_pk) = self.inner.db_next_i64(iterator)?;
+        if let (Some((code, scope, table, _)), Some(pk)) = (prev, next_pk) {
+            self.record_itr(next_itr, (code, scope, table, pk));
+        }
+        Ok((next_itr, next_pk))
+    }
+
+    fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
+        let prev = usize::try_from(iterator)
+            .ok()
+            .and_then(|idx| self.itr_slots.get(idx).copied().flatten());
+        let (prev_itr, prev_pk) = self.inner.db_previous_i64(iterator)?;
+        if let (Some((code, scope, table, _)), Some(pk)) = (prev, prev_pk) {
+            self.record_itr(prev_itr, (code, scope, table, pk));
+        }
+        Ok((prev_itr, prev_pk))
+    }
+
+    fn db_find_i64(
+        &mut self,
+        code: Name,
+        scope: Name,
+        table: Name,
+        id: u64,
+    ) -> Result<i32, HostError> {
+        let itr = self.inner.db_find_i64(code, scope, table, id)?;
+        if itr >= 0 {
+            self.record_itr(itr, (code.as_u64(), scope.as_u64(), table.as_u64(), id));
+        }
+        Ok(itr)
+    }
+
+    fn db_lowerbound_i64(
+        &mut self,
+        code: Name,
+        scope: Name,
+        table: Name,
+        id: u64,
+    ) -> Result<i32, HostError> {
+        let itr = self.inner.db_lowerbound_i64(code, scope, table, id)?;
+        if itr >= 0 {
+            let tkey = (code.as_u64(), scope.as_u64(), table.as_u64());
+            if let Some(pk) = self
+                .inner
+                .kv_tables
+                .get(&tkey)
+                .and_then(|rows| rows.range(id..).next())
+                .map(|(&pk, _)| pk)
+            {
+                self.record_itr(itr, (tkey.0, tkey.1, tkey.2, pk));
+            }
+        }
+        Ok(itr)
+    }
+
+    fn db_upperbound_i64(
+        &mut self,
+        code: Name,
+        scope: Name,
+        table: Name,
+        id: u64,
+    ) -> Result<i32, HostError> {
+        let itr = self.inner.db_upperbound_i64(code, scope, table, id)?;
+        if itr >= 0 {
+            let tkey = (code.as_u64(), scope.as_u64(), table.as_u64());
+            if let Some(pk) = self
+                .inner
+                .kv_tables
+                .get(&tkey)
+                .and_then(|rows| {
+                    rows.range((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
+                        .next()
+                })
+                .map(|(&pk, _)| pk)
+            {
+                self.record_itr(itr, (tkey.0, tkey.1, tkey.2, pk));
+            }
+        }
+        Ok(itr)
+    }
+
+    fn db_end_i64(&mut self, code: Name, scope: Name, table: Name) -> Result<i32, HostError> {
+        self.inner.db_end_i64(code, scope, table)
+    }
+
+    fn db_sec_store(
+        &mut self,
+        scope: Name,
+        table: Name,
+        payer: Name,
+        id: u64,
+        secondary: DbSecondaryKey,
+    ) -> Result<i32, HostError> {
+        self.inner.db_sec_store(scope, table, payer, id, secondary)
+    }
+
+    fn db_sec_update(
+        &mut self,
+        kind: DbSecondaryKind,
+        iterator: i32,
+        payer: Name,
+        secondary: DbSecondaryKey,
+    ) -> Result<(), HostError> {
+        self.inner.db_sec_update(kind, iterator, payer, secondary)
+    }
+
+    fn db_sec_remove(&mut self, kind: DbSecondaryKind, iterator: i32) -> Result<(), HostError> {
+        self.inner.db_sec_remove(kind, iterator)
+    }
+
+    fn db_sec_find_primary(
+        &mut self,
+        kind: DbSecondaryKind,
+        code: Name,
+        scope: Name,
+        table: Name,
+        primary: u64,
+    ) -> Result<(i32, Option<DbSecondaryKey>), HostError> {
+        self.inner
+            .db_sec_find_primary(kind, code, scope, table, primary)
+    }
+
+    fn db_sec_find_secondary(
+        &mut self,
+        code: Name,
+        scope: Name,
+        table: Name,
+        secondary: DbSecondaryKey,
+    ) -> Result<(i32, Option<u64>), HostError> {
+        self.inner
+            .db_sec_find_secondary(code, scope, table, secondary)
+    }
+
+    fn db_sec_lowerbound(
+        &mut self,
+        code: Name,
+        scope: Name,
+        table: Name,
+        secondary: DbSecondaryKey,
+    ) -> Result<(i32, Option<(u64, DbSecondaryKey)>), HostError> {
+        self.inner.db_sec_lowerbound(code, scope, table, secondary)
+    }
+
+    fn db_sec_upperbound(
+        &mut self,
+        code: Name,
+        scope: Name,
+        table: Name,
+        secondary: DbSecondaryKey,
+    ) -> Result<(i32, Option<(u64, DbSecondaryKey)>), HostError> {
+        self.inner.db_sec_upperbound(code, scope, table, secondary)
+    }
+
+    fn db_sec_end(
+        &mut self,
+        kind: DbSecondaryKind,
+        code: Name,
+        scope: Name,
+        table: Name,
+    ) -> Result<i32, HostError> {
+        self.inner.db_sec_end(kind, code, scope, table)
+    }
+
+    fn db_sec_next(
+        &mut self,
+        kind: DbSecondaryKind,
+        iterator: i32,
+    ) -> Result<(i32, Option<u64>), HostError> {
+        self.inner.db_sec_next(kind, iterator)
+    }
+
+    fn db_sec_previous(
+        &mut self,
+        kind: DbSecondaryKind,
+        iterator: i32,
+    ) -> Result<(i32, Option<u64>), HostError> {
+        self.inner.db_sec_previous(kind, iterator)
+    }
+}
+
+fn seeded_zero_copy_host_runtime() -> (Name, Name, Name, HostRuntime<ZeroCopyDbGetBackend>) {
+    let contract = n("benchhost");
+    let scope = n("benchhost");
+    let table = n("items");
+    let mut backend = ZeroCopyDbGetBackend::new(InMemoryHostBackend::new(contract));
+    for pk in 0u64..64 {
+        let val = [pk as u8; 32];
+        backend
+            .db_store_i64(scope, table, contract, pk, &val)
+            .expect("seed zero-copy host kv row");
+    }
+    (contract, scope, table, HostRuntime::new(backend))
+}
+
+struct HostDbGetZeroCopyWorkload {
+    meta: BenchMeta,
+    rt: HostRuntime<ZeroCopyDbGetBackend>,
+    itrs: [u64; 64],
+    mem: Vec<u8>,
+}
+
+impl HostDbGetZeroCopyWorkload {
+    fn new(meta: BenchMeta) -> Self {
+        let (contract, scope, table, mut rt) = seeded_zero_copy_host_runtime();
+        let mut itrs = [0u64; 64];
+        for (pk, slot) in itrs.iter_mut().enumerate() {
+            *slot = rt
+                .dispatch_id(
+                    IntrinsicId::DbFindI64,
+                    &[contract.as_u64(), scope.as_u64(), table.as_u64(), pk as u64],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+        }
+        Self {
+            meta,
+            rt,
+            itrs,
+            mem: vec![0u8; 65_536],
+        }
+    }
+}
+
+impl BenchWorkload for HostDbGetZeroCopyWorkload {
     fn meta(&self) -> BenchMeta {
         self.meta
     }
@@ -2795,10 +3292,21 @@ fn run_interleaved_ab(
             meta.max_regression_pct,
             mode,
         );
+        let row_gating = gating && !meta.report_only;
+        let (row_effective_limit, row_rule, row_status, row_regressed) = if meta.report_only {
+            (None, GateRule::None, GateStatus::ReportOnly, false)
+        } else {
+            (
+                Some(eval.effective_limit_ns),
+                eval.rule,
+                eval.status,
+                eval.regressed,
+            )
+        };
         comparisons.push(BenchComparison {
             name: pr_stats.name.clone(),
             mode,
-            gating,
+            gating: row_gating,
             base_median_ns: Some(base_stats.median_ns_per_op),
             pr_median_ns: pr_stats.median_ns_per_op,
             delta_ns: Some(eval.delta_ns),
@@ -2808,10 +3316,10 @@ fn run_interleaved_ab(
             base_iqr_pct: Some(base_stats.iqr_pct),
             pr_iqr_pct: pr_stats.iqr_pct,
             gate_pct: eval.pct_gate_pct,
-            effective_limit_ns: Some(eval.effective_limit_ns),
-            rule: eval.rule,
-            status: eval.status,
-            regressed: eval.regressed,
+            effective_limit_ns: row_effective_limit,
+            rule: row_rule,
+            status: row_status,
+            regressed: row_regressed,
         });
         pr_stats_all.push(pr_stats.clone());
         rows.push(InterleavedRow {
@@ -2873,9 +3381,22 @@ fn run_interleaved_ab(
     let mut all_pass = true;
     for row in &rows {
         if let Some(cmp) = row.compared.as_deref() {
-            if cmp.eval.regressed {
-                all_pass = false;
-            }
+            let (gate_str, rule_str, status_str) = if row.pr.report_only {
+                (
+                    "-".to_owned(),
+                    GateRule::None.as_str(),
+                    GateStatus::ReportOnly.as_str(),
+                )
+            } else {
+                if cmp.eval.regressed {
+                    all_pass = false;
+                }
+                (
+                    cmp.eval.format_gate_limit(),
+                    cmp.eval.rule.as_str(),
+                    cmp.eval.status.as_str(),
+                )
+            };
             println!(
                 "{:<40} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>+10.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>11}",
                 row.pr.name,
@@ -2887,9 +3408,9 @@ fn run_interleaved_ab(
                 cmp.paired_median_delta_ns,
                 cmp.base.iqr_pct,
                 row.pr.iqr_pct,
-                cmp.eval.format_gate_limit(),
-                cmp.eval.rule.as_str(),
-                cmp.eval.status.as_str()
+                gate_str,
+                rule_str,
+                status_str
             );
         } else {
             println!(
@@ -2945,8 +3466,13 @@ fn print_results_table(report: &BenchReport) {
     );
     println!("{}", "-".repeat(124));
     for b in &report.benchmarks {
+        let gate_col = if b.report_only {
+            "report".to_owned()
+        } else {
+            format!("{:.2}", b.max_regression_pct)
+        };
         println!(
-            "{:<40} {:>10} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>7.2} {:>7.2} {:>8.2}",
+            "{:<40} {:>10} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>7.2} {:>7.2} {:>8}",
             b.name,
             b.ops_per_trial,
             b.median_ns_per_op,
@@ -2955,7 +3481,7 @@ fn print_results_table(report: &BenchReport) {
             b.max_ns_per_op,
             b.iqr_pct,
             b.cv_pct,
-            b.max_regression_pct
+            gate_col
         );
     }
 }
@@ -2969,8 +3495,9 @@ fn evaluate_baseline_report(
     let mut gate_passed = true;
     let mut comparisons = Vec::with_capacity(current_benchmarks.len());
     for curr in current_benchmarks {
+        let row_gating = gating && !curr.report_only;
         let Some(base) = baseline.benchmarks.iter().find(|b| b.name == curr.name) else {
-            comparisons.push(BenchComparison::no_baseline(curr, mode, gating));
+            comparisons.push(BenchComparison::no_baseline(curr, mode, row_gating));
             continue;
         };
         let eval = evaluate_gate(
@@ -2979,13 +3506,23 @@ fn evaluate_baseline_report(
             curr.max_regression_pct,
             mode,
         );
-        if gating && eval.regressed {
-            gate_passed = false;
-        }
+        let (effective_limit_ns, rule, status, regressed) = if curr.report_only {
+            (None, GateRule::None, GateStatus::ReportOnly, false)
+        } else {
+            if row_gating && eval.regressed {
+                gate_passed = false;
+            }
+            (
+                Some(eval.effective_limit_ns),
+                eval.rule,
+                eval.status,
+                eval.regressed,
+            )
+        };
         comparisons.push(BenchComparison {
             name: curr.name.clone(),
             mode,
-            gating,
+            gating: row_gating,
             base_median_ns: Some(base.median_ns_per_op),
             pr_median_ns: curr.median_ns_per_op,
             delta_ns: Some(eval.delta_ns),
@@ -2995,10 +3532,10 @@ fn evaluate_baseline_report(
             base_iqr_pct: Some(base.iqr_pct),
             pr_iqr_pct: curr.iqr_pct,
             gate_pct: eval.pct_gate_pct,
-            effective_limit_ns: Some(eval.effective_limit_ns),
-            rule: eval.rule,
-            status: eval.status,
-            regressed: eval.regressed,
+            effective_limit_ns,
+            rule,
+            status,
+            regressed,
         });
     }
     (gate_passed, comparisons)
@@ -3056,11 +3593,15 @@ fn compare_against_baseline_report(
             );
             continue;
         }
-        let gate_str = match cmp.rule {
-            GateRule::Floor | GateRule::CumFloor => {
-                format!("{:.2}ns", cmp.effective_limit_ns.unwrap_or(0.0))
+        let gate_str = if cmp.status == GateStatus::ReportOnly {
+            "-".to_owned()
+        } else {
+            match cmp.rule {
+                GateRule::Floor | GateRule::CumFloor => {
+                    format!("{:.2}ns", cmp.effective_limit_ns.unwrap_or(0.0))
+                }
+                _ => format!("{:.2}%", cmp.gate_pct),
             }
-            _ => format!("{:.2}%", cmp.gate_pct),
         };
         println!(
             "{:<40} {:>11.2} {:>11.2} {:>+9.2} {:>+11.2} {:>8.2} {:>8.2} {:>8} {:>9} {:>11}",
@@ -3448,11 +3989,21 @@ mod tests {
     }
 
     fn sample_stats(name: &str, median_ns_per_op: f64, max_regression_pct: f64) -> BenchStats {
+        sample_stats_with_report_only(name, median_ns_per_op, max_regression_pct, false)
+    }
+
+    fn sample_stats_with_report_only(
+        name: &str,
+        median_ns_per_op: f64,
+        max_regression_pct: f64,
+        report_only: bool,
+    ) -> BenchStats {
         BenchStats {
             name: name.to_owned(),
             description: String::new(),
             ops_per_trial: 1_000,
             max_regression_pct,
+            report_only,
             median_ns_per_op,
             min_ns_per_op: median_ns_per_op,
             p25_ns_per_op: median_ns_per_op,
@@ -3671,5 +4222,196 @@ mod tests {
         assert_eq!(report.pr_bin_sha256, None);
         assert_eq!(report.base_bin_sha256, None);
         assert_eq!(report.cumulative_base_bin_sha256, None);
+    }
+
+    #[test]
+    fn report_only_rows_never_fail_gate_while_zero_copy_db_get_gates_strictly() {
+        let legacy_meta = find_meta("host_call_db_get_i64").expect("legacy db_get meta");
+        assert!(legacy_meta.report_only);
+        let zc_meta = find_meta("host_call_db_get_i64_zero_copy").expect("zero-copy db_get meta");
+        assert!(!zc_meta.report_only);
+        assert!((zc_meta.max_regression_pct - GATE_STRICT_PCT).abs() < 1e-12);
+
+        let baseline = BenchReport {
+            schema_version: 2,
+            build_profile: "release".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            warmup: 5,
+            trials: 30,
+            pr_bin_sha256: None,
+            base_bin_sha256: None,
+            cumulative_base_bin_sha256: None,
+            benchmarks: vec![
+                sample_stats_with_report_only("host_call_db_get_i64", 34.0, GATE_STRICT_PCT, true),
+                sample_stats("host_call_db_get_i64_zero_copy", 20.0, GATE_STRICT_PCT),
+            ],
+            comparisons: Vec::new(),
+        };
+
+        // 1. Huge +50% slowdown on report-only `host_call_db_get_i64` with passing zero-copy row
+        //    MUST NOT fail either PerPr (3%) or Cumulative (6%) gating runs.
+        let report_only_spike = vec![
+            sample_stats_with_report_only("host_call_db_get_i64", 51.0, GATE_STRICT_PCT, true),
+            sample_stats("host_call_db_get_i64_zero_copy", 20.5, GATE_STRICT_PCT),
+        ];
+        for mode in [GateMode::PerPr, GateMode::Cumulative] {
+            let (passed, cmps) = evaluate_baseline_report(
+                &report_only_spike,
+                &baseline,
+                mode,
+                ComparisonSource::InterleavedBinary.is_gating(),
+            );
+            assert!(
+                passed,
+                "report_only row must never fail gate in mode={mode:?}"
+            );
+            assert_eq!(cmps.len(), 2);
+            assert_eq!(cmps[0].name, "host_call_db_get_i64");
+            assert!(!cmps[0].gating);
+            assert!(!cmps[0].regressed);
+            assert_eq!(cmps[0].status, GateStatus::ReportOnly);
+            assert_eq!(cmps[0].rule, GateRule::None);
+            assert_eq!(cmps[0].effective_limit_ns, None);
+            assert!((cmps[0].delta_pct.unwrap() - 50.0).abs() < 1e-9);
+            assert_eq!(cmps[1].name, "host_call_db_get_i64_zero_copy");
+            assert!(cmps[1].gating);
+            assert!(!cmps[1].regressed);
+            assert_eq!(cmps[1].status, GateStatus::Pass);
+        }
+
+        // 2. `host_call_db_get_i64_zero_copy` gates strictly at 3.00% PerPr and 6.00% Cumulative.
+        let zc_per_pr_fail = vec![
+            sample_stats_with_report_only("host_call_db_get_i64", 34.0, GATE_STRICT_PCT, true),
+            sample_stats("host_call_db_get_i64_zero_copy", 20.80, GATE_STRICT_PCT), // +4.0% > 3.0%
+        ];
+        let (per_pr_ok, per_pr_cmps) = evaluate_baseline_report(
+            &zc_per_pr_fail,
+            &baseline,
+            GateMode::PerPr,
+            ComparisonSource::InterleavedBinary.is_gating(),
+        );
+        assert!(
+            !per_pr_ok,
+            "+4.0% on zero-copy db_get must fail 3% per-PR gate"
+        );
+        assert!(per_pr_cmps[1].gating);
+        assert!(per_pr_cmps[1].regressed);
+        assert_eq!(per_pr_cmps[1].status, GateStatus::Regression);
+        assert_eq!(per_pr_cmps[1].rule, GateRule::Pct);
+
+        // +4.0% stays within the 6.00% cumulative cap, whereas +7.0% fails it.
+        let (cum_4pct_ok, cum_4pct_cmps) = evaluate_baseline_report(
+            &zc_per_pr_fail,
+            &baseline,
+            GateMode::Cumulative,
+            ComparisonSource::InterleavedBinary.is_gating(),
+        );
+        assert!(cum_4pct_ok, "+4.0% should pass 6% cumulative gate");
+        assert_eq!(cum_4pct_cmps[1].status, GateStatus::Pass);
+        assert_eq!(cum_4pct_cmps[1].rule, GateRule::CumPct);
+
+        let zc_cum_fail = vec![
+            sample_stats_with_report_only("host_call_db_get_i64", 34.0, GATE_STRICT_PCT, true),
+            sample_stats("host_call_db_get_i64_zero_copy", 21.40, GATE_STRICT_PCT), // +7.0% > 6.0%
+        ];
+        let (cum_7pct_ok, cum_7pct_cmps) = evaluate_baseline_report(
+            &zc_cum_fail,
+            &baseline,
+            GateMode::Cumulative,
+            ComparisonSource::InterleavedBinary.is_gating(),
+        );
+        assert!(
+            !cum_7pct_ok,
+            "+7.0% on zero-copy db_get must fail 6% cumulative gate"
+        );
+        assert!(cum_7pct_cmps[1].regressed);
+        assert_eq!(cum_7pct_cmps[1].status, GateStatus::Regression);
+        assert_eq!(cum_7pct_cmps[1].rule, GateRule::CumPct);
+    }
+
+    #[test]
+    fn zero_copy_db_get_backend_matches_in_memory_backend_semantics() {
+        let (contract, scope, table, mut legacy_rt) = seeded_host_runtime();
+        let (_, _, _, mut zc_rt) = seeded_zero_copy_host_runtime();
+        let mut legacy_mem = vec![0u8; 65_536];
+        let mut zc_mem = vec![0u8; 65_536];
+
+        for pk in 0u64..64 {
+            let legacy_itr = legacy_rt
+                .dispatch_id(
+                    IntrinsicId::DbFindI64,
+                    &[contract.as_u64(), scope.as_u64(), table.as_u64(), pk],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let zc_itr = zc_rt
+                .dispatch_id(
+                    IntrinsicId::DbFindI64,
+                    &[contract.as_u64(), scope.as_u64(), table.as_u64(), pk],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(legacy_itr, zc_itr);
+
+            // Empty buffer (size query): returns full 32-byte payload length.
+            let legacy_sz = legacy_rt
+                .dispatch_id(
+                    IntrinsicId::DbGetI64,
+                    &[legacy_itr, 256, 0],
+                    Some(&mut legacy_mem),
+                )
+                .unwrap()
+                .unwrap();
+            let zc_sz = zc_rt
+                .dispatch_id(IntrinsicId::DbGetI64, &[zc_itr, 256, 0], Some(&mut zc_mem))
+                .unwrap()
+                .unwrap();
+            assert_eq!(legacy_sz, 32);
+            assert_eq!(zc_sz, legacy_sz);
+
+            // Partial read (12 bytes) and full read (32 bytes): byte-identical linear memory writes.
+            for len in [12u64, 32u64] {
+                legacy_mem[256..288].fill(0xAA);
+                zc_mem[256..288].fill(0xAA);
+                let l_n = legacy_rt
+                    .dispatch_id(
+                        IntrinsicId::DbGetI64,
+                        &[legacy_itr, 256, len],
+                        Some(&mut legacy_mem),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let z_n = zc_rt
+                    .dispatch_id(
+                        IntrinsicId::DbGetI64,
+                        &[zc_itr, 256, len],
+                        Some(&mut zc_mem),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(l_n, len);
+                assert_eq!(z_n, l_n);
+                assert_eq!(legacy_mem[256..288], zc_mem[256..288]);
+                assert!(
+                    zc_mem[256..256 + len as usize]
+                        .iter()
+                        .all(|&b| b == pk as u8)
+                );
+            }
+        }
+
+        // Invalid iterator returns database error just like InMemoryHostBackend.
+        assert!(
+            zc_rt
+                .dispatch_id(
+                    IntrinsicId::DbGetI64,
+                    &[u64::from((-1i32) as u32), 256, 32],
+                    Some(&mut zc_mem)
+                )
+                .is_err()
+        );
     }
 }
