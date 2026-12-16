@@ -4,17 +4,39 @@
 
 use num_bigint::BigUint;
 
-use crate::builtins::{modpow_with_deadline, sha256_checked};
+use crate::builtins::{modpow_with_deadline, sha256_checked_with_deadline};
 use crate::{GuardPageSemantics, HostBackend, HostError, LinearMemoryView};
+
+/// Non-generic host hooks consumed by [`dispatch`] so RSA verification compiles once in
+/// `antelope-host` rather than being re-monomorphized per [`HostBackend`].
+pub(crate) trait RsaHostHooks {
+    fn check_deadline(&self) -> Result<(), HostError>;
+    fn contracts_console(&self) -> bool;
+    fn console_append(&mut self, text: &str);
+}
+
+impl<B: HostBackend> RsaHostHooks for B {
+    fn check_deadline(&self) -> Result<(), HostError> {
+        HostBackend::check_deadline(self).map_err(|_| HostError::DeadlineExceeded)
+    }
+
+    fn contracts_console(&self) -> bool {
+        HostBackend::contracts_console(self)
+    }
+
+    fn console_append(&mut self, text: &str) {
+        HostBackend::console_append(self, text);
+    }
+}
 
 // RFC 8017 §9.2, DER DigestInfo prefix for SHA-256, including the NULL parameter.
 const SHA256_PREFIX: &[u8] =
     b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20";
 const DIGEST_INFO_LEN: usize = SHA256_PREFIX.len() + 32;
 
-fn invalid(backend: &mut impl HostBackend, reason: &str) -> u64 {
-    if backend.contracts_console() {
-        backend.console_append(&format!("[ERROR] verify_rsa_sha256_sig: {reason}\n"));
+fn invalid(hooks: &mut dyn RsaHostHooks, reason: &str) -> u64 {
+    if hooks.contracts_console() {
+        hooks.console_append(&format!("[ERROR] verify_rsa_sha256_sig: {reason}\n"));
     }
     0
 }
@@ -31,11 +53,12 @@ fn hex_integer(input: &[u8]) -> Option<BigUint> {
     BigUint::parse_bytes(input, 16)
 }
 
+#[inline(never)]
 pub(crate) fn dispatch(
     args: &[u64],
     mem: &[u8],
     view: LinearMemoryView,
-    backend: &mut impl HostBackend,
+    hooks: &mut dyn RsaHostHooks,
 ) -> Result<u64, HostError> {
     if args.len() != 8 {
         return Err(HostError::Execution {
@@ -56,17 +79,14 @@ pub(crate) fn dispatch(
         || modulus.len() != sig.len()
         || !modulus.len().is_multiple_of(2)
     {
-        return Ok(invalid(backend, "At least 1 param has an invalid length"));
+        return Ok(invalid(hooks, "At least 1 param has an invalid length"));
     }
 
-    let digest = sha256_checked(&mem[msg], backend)?;
+    let digest = sha256_checked_with_deadline(&mem[msg], &|| hooks.check_deadline())?;
     let width = modulus.len() / 2;
     if width < DIGEST_INFO_LEN + 11 {
         // Preserve the original contract console text.
-        return Ok(invalid(
-            backend,
-            "Intended encoding message lenght too short",
-        ));
+        return Ok(invalid(hooks, "Intended encoding message lenght too short"));
     }
     let parse = || {
         Some((
@@ -77,12 +97,12 @@ pub(crate) fn dispatch(
     };
     let Some((s, e, n)) = parse() else {
         return Ok(invalid(
-            backend,
+            hooks,
             "Unexpected content found while parsing character string.",
         ));
     };
     if n == BigUint::ZERO {
-        return Ok(invalid(backend, "Integer Division by zero."));
+        return Ok(invalid(hooks, "Integer Division by zero."));
     }
     // An encoded message starts with 00 01. A smaller modulus or an
     // exponent of zero cannot produce that many significant bits.
@@ -93,10 +113,8 @@ pub(crate) fn dispatch(
     // and the width from the original string, including any leading zeros.
     // Use the same interruptible arithmetic as mod_exp without importing
     // that separate intrinsic's speculative limits.
-    let recovered = modpow_with_deadline(&s, &e, &n, backend)?.to_bytes_be();
-    backend
-        .check_deadline()
-        .map_err(|_| HostError::DeadlineExceeded)?;
+    let recovered = modpow_with_deadline(&s, &e, &n, &|| hooks.check_deadline())?.to_bytes_be();
+    hooks.check_deadline()?;
     // BigUint omits the first 00 of 00 01 FF ... FF 00 DigestInfo.
     let separator = width - DIGEST_INFO_LEN - 2;
     let valid = recovered.len() == width - 1
