@@ -894,10 +894,13 @@ impl RegisteredFeature {
 /// bucket placement and probe chains are 100% deterministic across OS processes, eliminating
 /// per-process `RandomState` seed variance on `is_feature_activated` hot-path lookups.
 ///
-/// The table is immutable after startup and holds at most core + [`MAX_PROFILE_PROTOCOL_FEATURES`]
-/// entries, so untrusted contract calls cannot insert keys or build hash-flooding chains. All 32
-/// bytes of the [`Checksum256`] digest are mixed so crafted digests sharing an 8-byte prefix hash
-/// independently, and `HashMap` always verifies full 32-byte equality on hit.
+/// # Security Scope
+/// This hasher is **NOT collision-resistant** (`w0 ^ w1.rotate_left(13)` and
+/// `w2 ^ w3.rotate_left(29)` are linear, so crafted inputs flipping matching bit pairs produce
+/// identical 64-bit hashes). It is safe **ONLY** because `ProtocolFeatureRegistry::by_digest` is
+/// built at startup from trusted input (core features, chain spec, and profile module) with no
+/// untrusted inserts, and `HashMap` always verifies full 32-byte key equality on hit. It **MUST
+/// NOT** be reused for any map that untrusted input can insert into.
 #[derive(Debug, Default)]
 struct DeterministicDigestHasher {
     state: u64,
@@ -3295,7 +3298,7 @@ mod tests {
             assert!(active_flags.is_digest_active(&digest, &registry));
 
             // Crafted digest sharing the exact first 8 bytes (and differing only in later bytes)
-            // MUST miss cleanly and hash differently.
+            // MUST miss cleanly.
             let mut same_prefix = *digest.as_bytes();
             same_prefix[8] ^= 0x01;
             let same_prefix_digest = Checksum256::from_bytes(same_prefix);
@@ -3364,5 +3367,31 @@ mod tests {
                 "flipping top bit of word {word_idx} must change digest hash"
             );
         }
+
+        // Intentional non-cryptographic linearity check: flipping bit 13 of word 0 with bit 0 of
+        // word 1 (canceling `w0 ^ w1.rotate_left(13)`) or bit 29 of word 2 with bit 0 of word 3
+        // (canceling `w2 ^ w3.rotate_left(29)`) produces the exact same 64-bit hash, yet both
+        // crafted digests MUST miss cleanly while the registered digest still resolves accurately.
+        let mut collide_w0_w1 = *sav_digest.as_bytes();
+        collide_w0_w1[1] ^= 1 << 5; // bit 13 of word 0
+        collide_w0_w1[8] ^= 1 << 0; // bit 0 of word 1 (rotates left by 13 -> bit 13)
+        let collide_w0_w1 = Checksum256::from_bytes(collide_w0_w1);
+        assert_eq!(build_hasher.hash_one(collide_w0_w1), h1);
+        assert!(registry.get_by_digest(&collide_w0_w1).is_none());
+        assert!(!active_flags.is_digest_active(&collide_w0_w1, &registry));
+
+        let mut collide_w2_w3 = *sav_digest.as_bytes();
+        collide_w2_w3[19] ^= 1 << 5; // bit 29 of word 2
+        collide_w2_w3[24] ^= 1 << 0; // bit 0 of word 3 (rotates left by 29 -> bit 29)
+        let collide_w2_w3 = Checksum256::from_bytes(collide_w2_w3);
+        assert_eq!(build_hasher.hash_one(collide_w2_w3), h1);
+        assert!(registry.get_by_digest(&collide_w2_w3).is_none());
+        assert!(!active_flags.is_digest_active(&collide_w2_w3, &registry));
+
+        assert_eq!(
+            registry.get_by_digest(&sav_digest).map(|e| e.core_builtin),
+            Some(Some(ProtocolFeature::Savanna))
+        );
+        assert!(active_flags.is_digest_active(&sav_digest, &registry));
     }
 }
