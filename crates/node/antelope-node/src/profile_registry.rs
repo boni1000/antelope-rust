@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use antelope_chain::{
     CodeCacheBinding, CodeCacheBindingError, CustomFeaturePolicy, FeatureRegistryError,
+    NativeActionRegistry, NativeActionRegistryError, ProfileNativeActionOverrides,
     ProfileShipTables, ProtocolFeatureRegistry, ProtocolFeatureRegistryBuilder, ShipRegistryError,
 };
 use antelope_primitives::{
@@ -302,6 +303,15 @@ pub trait ProfileModule: Send + Sync {
     /// module explicitly declares its SHiP surface, [`ProfileShipTables::NONE`] for none.
     fn ship_tables(&self) -> ProfileShipTables;
 
+    /// Declares this profile's native system action overrides (static list of declared core
+    /// native action names plus matching stateless function pointers).
+    ///
+    /// Consensus-affecting hook: MUST be implemented explicitly by every profile module
+    /// ([`ProfileNativeActionOverrides::NONE`] for none; no silent default fallback to Spring).
+    /// Validated fail closed during [`ProfileRegistry::new`] before any store, directory, or
+    /// listener opens.
+    fn native_action_overrides(&self) -> ProfileNativeActionOverrides;
+
     /// Chain HTTP routes (new routes and explicitly declared core `/v1/chain/*` overrides) and
     /// chain validation error rules served only while this profile is selected. Validated fail
     /// closed at startup by [`crate::http_routes::ChainRouteRegistry::build`]. Default: none.
@@ -360,18 +370,24 @@ impl ProfileModule for BuiltinSpringProfileModule {
         // Spring's 19 core SHiP tables are owned by core's `ShipTableRegistry`.
         ProfileShipTables::NONE
     }
+
+    fn native_action_overrides(&self) -> ProfileNativeActionOverrides {
+        // Spring's 8 core native actions are owned by core's static `CORE_NATIVE_ACTIONS` table.
+        ProfileNativeActionOverrides::NONE
+    }
 }
 
 /// Compact, copyable handle to a profile resolved once at startup from [`ProfileRegistry`].
 ///
 /// Passed down into runtime components so hot paths never perform string lookups or map queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedProfile {
     profile_index: u16,
     is_spring: bool,
     descriptor: ProfileModuleDescriptor,
     storage_schema: ProfileStorageSchema,
     ship_tables: ProfileShipTables,
+    native_action_overrides: ProfileNativeActionOverrides,
 }
 
 impl ResolvedProfile {
@@ -441,6 +457,31 @@ impl ResolvedProfile {
         } else {
             ShipRegistry::build(&self.slot_map(), self.ship_tables)
                 .expect("profile SHiP tables validated at ProfileRegistry::new")
+        }
+    }
+
+    /// Returns the static native action override declarations validated when this profile was
+    /// registered ([`ProfileNativeActionOverrides::NONE`] on `"spring"`).
+    #[must_use]
+    pub const fn native_action_overrides(&self) -> ProfileNativeActionOverrides {
+        self.native_action_overrides
+    }
+
+    /// Builds this profile's immutable startup [`NativeActionRegistry`]. Built-in `"spring"`
+    /// always returns the shared zero-override core singleton.
+    #[must_use]
+    pub fn native_action_registry(&self) -> Arc<NativeActionRegistry> {
+        if self.is_spring {
+            NativeActionRegistry::spring_shared()
+        } else {
+            Arc::new(
+                NativeActionRegistry::from_profile_overrides(
+                    self.descriptor.profile_id,
+                    self.descriptor.module_version,
+                    self.native_action_overrides,
+                )
+                .expect("profile native action overrides validated at ProfileRegistry::new"),
+            )
         }
     }
 
@@ -737,6 +778,22 @@ pub enum ProfileRegistryError {
         #[source]
         source: Box<ShipRegistryError>,
     },
+    /// A profile module declared invalid native action overrides (undeclared handler, non-core
+    /// action name, duplicate declaration/handler, or missing handler for a declared override).
+    #[error(
+        "profile '{profile_id}' ({module_name} v{module_version}) declared invalid native action overrides: {source}"
+    )]
+    InvalidNativeActionOverrides {
+        /// Profile ID of the offending module.
+        profile_id: &'static str,
+        /// Module name.
+        module_name: &'static str,
+        /// Module version.
+        module_version: &'static str,
+        /// Underlying native action registry error.
+        #[source]
+        source: Box<NativeActionRegistryError>,
+    },
 }
 
 struct RegisteredProfile<'a> {
@@ -746,6 +803,7 @@ struct RegisteredProfile<'a> {
     module: &'a dyn ProfileModule,
     base_feature_registry: Arc<ProtocolFeatureRegistry>,
     custom_feature_policy: CustomFeaturePolicy,
+    native_action_registry: Arc<NativeActionRegistry>,
 }
 
 /// Immutable startup registry mapping validated profile IDs to compiled-in [`ProfileModule`]s.
@@ -787,6 +845,7 @@ impl<'a> ProfileRegistry<'a> {
             descriptor: SPRING_MODULE_DESCRIPTOR,
             storage_schema: ProfileStorageSchema::SPRING,
             ship_tables: ProfileShipTables::NONE,
+            native_action_overrides: ProfileNativeActionOverrides::NONE,
         };
         let mut entries = Vec::with_capacity(modules.len() + 1);
         let mut by_id = BTreeMap::new();
@@ -800,6 +859,7 @@ impl<'a> ProfileRegistry<'a> {
             module: &BUILTIN_SPRING_MODULE,
             base_feature_registry: ProtocolFeatureRegistry::spring_shared(),
             custom_feature_policy: BUILTIN_SPRING_MODULE.custom_feature_policy(),
+            native_action_registry: NativeActionRegistry::spring_shared(),
         });
         by_id.insert(SPRING_PROFILE_ID, 0);
         snapshot_schemas.push((SPRING_PROFILE_ID, ProfileSnapshotSchema::SPRING));
@@ -926,6 +986,23 @@ impl<'a> ProfileRegistry<'a> {
                 claimed_ship_names.insert(table.row_struct.name, desc.profile_id);
             }
 
+            let native_action_overrides = module.native_action_overrides();
+            let native_action_registry = Arc::new(
+                NativeActionRegistry::from_profile_overrides(
+                    desc.profile_id,
+                    desc.module_version,
+                    native_action_overrides,
+                )
+                .map_err(|source| {
+                    ProfileRegistryError::InvalidNativeActionOverrides {
+                        profile_id: desc.profile_id,
+                        module_name: desc.module_name,
+                        module_version: desc.module_version,
+                        source: Box::new(source),
+                    }
+                })?,
+            );
+
             let idx = entries.len();
             let profile_index = u16::try_from(idx)
                 .map_err(|_| ProfileRegistryError::TooManyModules { max: max_modules })?;
@@ -936,12 +1013,14 @@ impl<'a> ProfileRegistry<'a> {
                     descriptor: desc,
                     storage_schema,
                     ship_tables,
+                    native_action_overrides,
                 },
                 slot_map,
                 snapshot_registry: SnapshotSectionRegistry::spring(),
                 module,
                 base_feature_registry,
                 custom_feature_policy,
+                native_action_registry,
             });
             by_id.insert(desc.profile_id, idx);
             snapshot_schemas.push((desc.profile_id, snapshot_schema));
@@ -1022,6 +1101,27 @@ impl<'a> ProfileRegistry<'a> {
             });
         }
         Ok(Arc::clone(&entry.snapshot_registry))
+    }
+
+    /// Returns the immutable startup-validated [`NativeActionRegistry`] for a validated
+    /// [`ResolvedProfile`] handle (`"spring"` always returns the core zero-override singleton).
+    pub fn native_action_registry(
+        &self,
+        resolved: ResolvedProfile,
+    ) -> Result<Arc<NativeActionRegistry>, ProfileRegistryError> {
+        let Some(entry) = self.entries.get(usize::from(resolved.profile_index)) else {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: resolved.descriptor.profile_id.to_owned(),
+            });
+        };
+        if entry.resolved != resolved {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: entry.resolved.descriptor.profile_id.to_owned(),
+            });
+        }
+        Ok(Arc::clone(&entry.native_action_registry))
     }
 
     /// Returns all compiled-in profile descriptors in deterministic registration order (always
@@ -1168,8 +1268,9 @@ impl<'a> ProfileRegistry<'a> {
             })
     }
 
-    /// Emits the single startup `tracing::info!` visibility banner recording the active profile ID
-    /// and all compiled-in profile modules with their versions (Constraint #17).
+    /// Emits the single startup `tracing::info!` visibility banner recording the active profile ID,
+    /// all compiled-in profile modules with their versions (Constraint #17), and any active
+    /// declared native action overrides (profile, action name, module version).
     pub fn log_startup_banner(&self, active: ResolvedProfile) {
         let compiled_modules = self.available_modules_summary();
         tracing::info!(
@@ -1183,6 +1284,29 @@ impl<'a> ProfileRegistry<'a> {
             active.module_name(),
             active.module_version(),
             compiled_modules,
+        );
+        if let Some(entry) = self.entries.get(usize::from(active.profile_index))
+            && entry.resolved == active
+        {
+            log_native_action_overrides(&entry.native_action_registry);
+        }
+    }
+}
+
+/// Emits one `tracing::info!` startup log line per active declared native action override naming
+/// the profile, action name, and module version. Emits nothing when no overrides are active
+/// (including built-in `"spring"`).
+pub fn log_native_action_overrides(registry: &NativeActionRegistry) {
+    for ov in registry.declared_overrides() {
+        tracing::info!(
+            target: "node",
+            profile = ov.profile_id,
+            action = ov.action_name,
+            module_version = ov.module_version,
+            "NATIVE ACTION OVERRIDE profile={} action={} module_version={}",
+            ov.profile_id,
+            ov.action_name,
+            ov.module_version,
         );
     }
 }
@@ -1255,6 +1379,10 @@ mod tests {
 
         fn ship_tables(&self) -> ProfileShipTables {
             ProfileShipTables::NONE
+        }
+
+        fn native_action_overrides(&self) -> ProfileNativeActionOverrides {
+            ProfileNativeActionOverrides::NONE
         }
     }
 

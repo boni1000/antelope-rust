@@ -1932,6 +1932,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                resolved_profile.native_action_registry(),
                 code_binding,
                 &rpc_client,
                 max_rpc_bytes,
@@ -1981,6 +1982,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                resolved_profile.native_action_registry(),
                 code_binding,
                 &rpc_client,
                 max_rpc_bytes,
@@ -2038,6 +2040,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 state,
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                resolved_profile.native_action_registry(),
                 code_binding,
                 &rpc_client,
                 max_rpc_bytes,
@@ -2063,6 +2066,7 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     mut state: ChainState<B>,
     feature_registry: Arc<ProtocolFeatureRegistry>,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
+    native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
     code_binding: antelope_chain::CodeCacheBinding,
     rpc_client: &Client,
     max_rpc_bytes: usize,
@@ -2130,6 +2134,8 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     .context("failed initializing SavannaChainController from v8 snapshot")?;
     ctrl.set_ship_table_registry(ship_table_registry)
         .context("failed configuring SHiP table registry on shadow controller")?;
+    ctrl.set_native_action_registry(native_action_registry)
+        .context("failed configuring native action registry on shadow controller")?;
     ctrl.set_code_cache_binding(code_binding)
         .context("failed binding shadow controller compiled-code cache")?;
     ctrl.set_contracts_console(cfg.contracts_console);

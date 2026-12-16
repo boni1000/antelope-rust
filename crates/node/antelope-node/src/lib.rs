@@ -66,9 +66,12 @@ pub mod wormwire;
 pub mod zstd_segment;
 
 pub use antelope_chain::{
-    MAX_SHIP_ROW_BYTES, ModuleShipEncodeError, ModuleShipRowEncoder, ModuleShipTable,
-    ProfileShipTables, ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff,
-    ShipTableRegistry,
+    CORE_NATIVE_ACTIONS, CoreNativeAction, CoreNativeActionSpec, CoreNativeAuthRule,
+    DeclaredNativeActionOverride, MAX_SHIP_ROW_BYTES, ModuleShipEncodeError, ModuleShipRowEncoder,
+    ModuleShipTable, NativeActionContext, NativeActionHandler, NativeActionOutput,
+    NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
+    NativeActionRegistryError, NativeActionState, ProfileNativeActionOverrides, ProfileShipTables,
+    ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff, ShipTableRegistry,
 };
 pub use antelope_state::{
     CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,
@@ -85,6 +88,6 @@ pub use cli::{Cli, Commands, run, run_with_registry};
 pub use profile_registry::{
     NodeProfileConfigView, ProfileModule, ProfileModuleDescriptor, ProfileRegistry,
     ProfileRegistryError, ProfileValidationError, ResolvedProfile, SPRING_MODULE_DESCRIPTOR,
-    reject_unclaimed_extension_keys,
+    log_native_action_overrides, reject_unclaimed_extension_keys,
 };
 pub use ship_registry::ShipRegistry;

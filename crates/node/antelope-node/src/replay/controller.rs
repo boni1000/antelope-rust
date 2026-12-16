@@ -37,15 +37,18 @@ pub(super) struct ReplayController<'a, B: FinalizedBackend> {
     need_deltas: bool,
     need_tx_access_log: bool,
     ship_table_registry: Arc<ShipTableRegistry>,
+    native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
 }
 
 impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         cfg: &'a ReplayConfig,
         mut state: ChainState<B>,
         wasm_cfg: &WasmConfig,
         feature_registry: Arc<ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
+        native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
         code_binding: CodeCacheBinding,
         cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
@@ -72,6 +75,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             executor
                 .set_code_cache_binding(code_binding.clone())
                 .context("failed binding legacy replay executor compiled-code cache")?;
+            executor.set_native_action_registry(Arc::clone(&native_action_registry));
             executor.set_contracts_console(cfg.contracts_console);
             executor.set_capture_tx_access_log(need_tx_access_log);
             state.set_capture_last_write_set(need_deltas);
@@ -91,6 +95,8 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             .context("failed to initialize SavannaChainController from loaded snapshot")?;
             ctrl.set_code_cache_binding(code_binding.clone())
                 .context("failed binding Savanna replay controller compiled-code cache")?;
+            ctrl.set_native_action_registry(Arc::clone(&native_action_registry))
+                .context("failed binding Savanna replay controller native action registry")?;
             Self::savanna(
                 ctrl,
                 cfg,
@@ -107,6 +113,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             need_deltas,
             need_tx_access_log,
             ship_table_registry,
+            native_action_registry,
         })
     }
 
@@ -262,6 +269,8 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 }
                 ctrl.set_code_cache_binding(self.code_binding.clone())
                     .context("failed binding post-handoff Savanna replay compiled-code cache")?;
+                ctrl.set_native_action_registry(Arc::clone(&self.native_action_registry))
+                    .context("failed binding post-handoff Savanna replay native action registry")?;
                 self.phase = Some(Self::savanna(
                     ctrl,
                     self.cfg,
@@ -605,6 +614,9 @@ custom_features = []
             fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
                 antelope_chain::ProfileShipTables::NONE
             }
+            fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
+                antelope_chain::ProfileNativeActionOverrides::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&spec)?;
@@ -680,6 +692,7 @@ custom_features = []
             &WasmConfig::SPRING_DEFAULT,
             Arc::clone(&feature_registry),
             ShipTableRegistry::spring_shared(),
+            resolved_profile.native_action_registry(),
             CodeCacheBinding::spring_builtin(),
             None,
         )
@@ -700,6 +713,7 @@ custom_features = []
             &WasmConfig::SPRING_DEFAULT,
             feature_registry,
             ShipTableRegistry::spring_shared(),
+            resolved_profile.native_action_registry(),
             tv0_binding.clone(),
             Some(cache_dir.path().to_path_buf()),
         )?;

@@ -8,6 +8,7 @@
 
 pub mod features;
 pub mod host_registry;
+pub mod native_actions;
 pub mod ship;
 pub mod slot_map;
 pub mod snapshot;
@@ -153,6 +154,10 @@ impl ProfileModule for TestV0ProfileModule {
 
     fn ship_tables(&self) -> antelope_node::ProfileShipTables {
         ship::TEST_V0_SHIP_TABLES
+    }
+
+    fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
+        native_actions::TEST_V0_NATIVE_ACTION_OVERRIDES
     }
 
     fn http_routes(&self) -> antelope_node::http_routes::ProfileHttpRoutes {

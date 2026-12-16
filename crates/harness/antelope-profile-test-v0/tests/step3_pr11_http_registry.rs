@@ -876,6 +876,10 @@ impl ProfileModule for RouteProbeModule {
         antelope_node::ProfileShipTables::NONE
     }
 
+    fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
+        antelope_node::ProfileNativeActionOverrides::NONE
+    }
+
     fn http_routes(&self) -> ProfileHttpRoutes {
         self.routes
     }
