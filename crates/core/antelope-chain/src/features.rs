@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use antelope_primitives::{ChainSpec, Checksum256, FcSha256Writer};
@@ -887,6 +888,68 @@ impl RegisteredFeature {
     }
 }
 
+/// Fixed-seed deterministic hasher for immutable [`ProtocolFeatureRegistry`] digest lookups.
+///
+/// Replaces `std::collections::hash_map::RandomState` on `ProtocolFeatureRegistry::by_digest` so
+/// bucket placement and probe chains are 100% deterministic across OS processes, eliminating
+/// per-process `RandomState` seed variance on `is_feature_activated` hot-path lookups.
+///
+/// The table is immutable after startup and holds at most core + [`MAX_PROFILE_PROTOCOL_FEATURES`]
+/// entries, so untrusted contract calls cannot insert keys or build hash-flooding chains. All 32
+/// bytes of the [`Checksum256`] digest are mixed so crafted digests sharing an 8-byte prefix hash
+/// independently, and `HashMap` always verifies full 32-byte equality on hit.
+#[derive(Debug, Default)]
+struct DeterministicDigestHasher {
+    state: u64,
+}
+
+impl DeterministicDigestHasher {
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+}
+
+impl Hasher for DeterministicDigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        if let [c0, c1, c2, c3] = chunks
+            && remainder.is_empty()
+        {
+            let w0 = u64::from_le_bytes(*c0);
+            let w1 = u64::from_le_bytes(*c1);
+            let w2 = u64::from_le_bytes(*c2);
+            let w3 = u64::from_le_bytes(*c3);
+            let a = (self.state ^ Self::SEED ^ w0 ^ w1.rotate_left(13)).wrapping_mul(Self::K1);
+            let b = (w2 ^ w3.rotate_left(29)).wrapping_mul(Self::K2);
+            let mut h = a ^ b;
+            h = (h ^ (h >> 32)).wrapping_mul(Self::K1);
+            h ^= h >> 32;
+            self.state = h;
+            return;
+        }
+
+        let mut h = self.state ^ Self::SEED;
+        for chunk in chunks {
+            let w = u64::from_le_bytes(*chunk);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(Self::K1);
+        }
+        for &byte in remainder {
+            h = (h.rotate_left(5) ^ u64::from(byte)).wrapping_mul(Self::K1);
+        }
+        h = (h ^ (h >> 32)).wrapping_mul(Self::K1);
+        h ^= h >> 32;
+        self.state = h;
+    }
+}
+
+type DigestHashMap<V> = HashMap<Checksum256, V, BuildHasherDefault<DeterministicDigestHasher>>;
+
 /// Builder constructing an immutable startup [`ProtocolFeatureRegistry`].
 ///
 /// Pre-populates all core-owned protocol features (Spring's 23 builtins plus core-owned gated
@@ -895,7 +958,7 @@ impl RegisteredFeature {
 #[derive(Debug, Clone)]
 pub struct ProtocolFeatureRegistryBuilder {
     entries: Vec<RegisteredFeature>,
-    by_digest: HashMap<Checksum256, FeatureSlot>,
+    by_digest: DigestHashMap<FeatureSlot>,
     by_codename: HashMap<String, Checksum256>,
     profile_feature_count: usize,
     enabled_custom_features: BTreeSet<String>,
@@ -912,7 +975,7 @@ impl ProtocolFeatureRegistryBuilder {
     #[must_use]
     pub fn new() -> Self {
         let mut entries = Vec::with_capacity(32);
-        let mut by_digest = HashMap::with_capacity(32);
+        let mut by_digest = DigestHashMap::with_capacity_and_hasher(32, BuildHasherDefault::new());
         let mut by_codename = HashMap::with_capacity(32);
 
         for feature in ProtocolFeature::known_features() {
@@ -1203,7 +1266,7 @@ fn compute_core_gate_bits(custom_features: &BTreeSet<String>) -> u64 {
 #[derive(Debug, Clone)]
 pub struct ProtocolFeatureRegistry {
     entries: Vec<RegisteredFeature>,
-    by_digest: HashMap<Checksum256, FeatureSlot>,
+    by_digest: DigestHashMap<FeatureSlot>,
     profile_feature_count: usize,
     enabled_custom_features: BTreeSet<String>,
     base_gate_flags: u64,
@@ -3210,5 +3273,96 @@ mod tests {
             "{err_unknown}"
         );
         assert!(err_unknown.contains(&unknown.to_string()), "{err_unknown}");
+    }
+
+    #[test]
+    fn by_digest_lookup_is_exact_and_deterministic_without_random_state() {
+        use std::hash::BuildHasher;
+
+        let registry = ProtocolFeatureRegistry::spring_shared();
+        let active_fs = FeatureSet::all_savanna_active(1);
+        let active_flags = active_fs.rule_flags();
+
+        // Every registered Spring builtin feature resolves to its exact entry and active bit.
+        for feature in ProtocolFeature::ALL {
+            let digest = feature.default_digest();
+            let entry = registry
+                .get_by_digest(&digest)
+                .expect("registered Spring builtin digest must resolve");
+            assert_eq!(entry.digest(), digest);
+            assert_eq!(entry.core_builtin, Some(feature));
+            assert_eq!(entry.codename(), feature.codename());
+            assert!(active_flags.is_digest_active(&digest, &registry));
+
+            // Crafted digest sharing the exact first 8 bytes (and differing only in later bytes)
+            // MUST miss cleanly and hash differently.
+            let mut same_prefix = *digest.as_bytes();
+            same_prefix[8] ^= 0x01;
+            let same_prefix_digest = Checksum256::from_bytes(same_prefix);
+            assert!(registry.get_by_digest(&same_prefix_digest).is_none());
+            assert!(!active_flags.is_digest_active(&same_prefix_digest, &registry));
+
+            // Crafted digest differing only in the final bit (bit 63 of word 3) MUST also miss.
+            let mut flipped_tail = *digest.as_bytes();
+            flipped_tail[31] ^= 0x80;
+            let flipped_tail_digest = Checksum256::from_bytes(flipped_tail);
+            assert!(registry.get_by_digest(&flipped_tail_digest).is_none());
+            assert!(!active_flags.is_digest_active(&flipped_tail_digest, &registry));
+        }
+
+        // Core-owned gated extensions also resolve to their exact entries.
+        for feature in ProtocolFeature::PQ_FEATURES
+            .into_iter()
+            .chain([ProtocolFeature::ModernCryptoV2])
+        {
+            let digest = feature.default_digest();
+            let entry = registry
+                .get_by_digest(&digest)
+                .expect("core gated extension digest must resolve");
+            assert_eq!(entry.core_builtin, Some(feature));
+            assert_eq!(entry.codename(), feature.codename());
+        }
+        let mldsa_digest = alcor_mldsa_verify_feature_digest();
+        let mldsa_entry = registry
+            .get_by_digest(&mldsa_digest)
+            .expect("ALCOR_MLDSA_VERIFY digest must resolve");
+        assert_eq!(mldsa_entry.codename(), "ALCOR_MLDSA_VERIFY");
+
+        // Unknown digests (zero, all-ones, benchmark unknown sentinel) return None / false.
+        for unknown_bytes in [[0x00; 32], [0xff; 32], [0xa5; 32]] {
+            let unknown = Checksum256::from_bytes(unknown_bytes);
+            assert!(registry.get_by_digest(&unknown).is_none());
+            assert!(!active_flags.is_digest_active(&unknown, &registry));
+        }
+
+        // Determinism: two independently built registries produce identical hash values and
+        // identical bucket iteration order (impossible under RandomState across distinct maps).
+        let reg_a = ProtocolFeatureRegistry::builder()
+            .build()
+            .expect("build registry A");
+        let reg_b = ProtocolFeatureRegistry::builder()
+            .build()
+            .expect("build registry B");
+        let keys_a: Vec<Checksum256> = reg_a.by_digest.keys().copied().collect();
+        let keys_b: Vec<Checksum256> = reg_b.by_digest.keys().copied().collect();
+        assert_eq!(keys_a, keys_b);
+
+        let build_hasher = BuildHasherDefault::<DeterministicDigestHasher>::new();
+        let sav_digest = ProtocolFeature::Savanna.default_digest();
+        let h1 = build_hasher.hash_one(sav_digest);
+        let h2 = BuildHasherDefault::<DeterministicDigestHasher>::new().hash_one(sav_digest);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, 0);
+
+        // Changing any of the four 8-byte words changes the hash output.
+        for word_idx in 0..4 {
+            let mut mutated = *sav_digest.as_bytes();
+            mutated[word_idx * 8 + 7] ^= 0x80;
+            let h_mut = build_hasher.hash_one(Checksum256::from_bytes(mutated));
+            assert_ne!(
+                h1, h_mut,
+                "flipping top bit of word {word_idx} must change digest hash"
+            );
+        }
     }
 }
