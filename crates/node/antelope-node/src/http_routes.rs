@@ -15,34 +15,63 @@
 //!   byte-for-byte, so registration checks and dispatch can never disagree.
 //! - Overriding a core `/v1/chain/*` route must be declared ([`ModuleRouteKind::Override`]), is
 //!   active only while the declaring module's profile is selected, and is logged one line each in
-//!   the startup banner. Any undeclared collision (with a core route or between two modules)
-//!   fails startup closed.
+//!   the startup banner (including profile id, module name, and module version). Protected
+//!   transaction intake routes (`push_transaction`, `push_transactions`, `send_transaction`,
+//!   `send_transaction2`, `compute_transaction`, `send_read_only_transaction`) and config-gated
+//!   core routes can never be overridden. Any undeclared collision (with a core route or between
+//!   two modules) fails startup closed.
 //! - Core access checks (HTTP framing, body/header caps, smuggling guards, CORS/`OPTIONS`,
 //!   concurrency semaphore, request timeout/cancel, verb validation, producer/HA loopback and
 //!   Bearer checks) all run in core code **before** registry dispatch; module routes cannot opt
 //!   out of any of them.
+//! - **Cooperative handler time bound:** core enforces `HttpApiConfig::request_timeout` at the
+//!   connection layer (answering HTTP `408`, setting the request's cancel flag, and retaining the
+//!   concurrency permit until the worker returns). Because blocking handlers run synchronously on
+//!   `tokio::task::spawn_blocking`, cancellation is **cooperative**: handlers must check
+//!   [`ModuleRouteRequest::is_cancelled`] (and core re-checks cancellation and the outer deadline
+//!   before every delegation or chain read).
+//! - **Core-bounded module responses & call fan-out:** encoded module JSON responses are checked
+//!   against `HttpApiConfig::max_module_response_bytes` (default
+//!   [`DEFAULT_HTTP_MAX_MODULE_RESPONSE_BYTES`]) before any bytes are written; over-cap responses
+//!   are discarded and replaced with HTTP `500` and a fixed safe error body. Delegation via
+//!   [`ModuleRouteRequest::invoke_core_chain_route`] allows read-only core chain routes by
+//!   default (capped at [`MAX_MODULE_READ_CALLS_PER_REQUEST`] total chain reads per request across
+//!   both [`ModuleChainView`] and `invoke_core_chain_route`); single-transaction intake routes
+//!   require explicit opt-in via [`ModuleRoute::with_intake_delegation`] (logged in the startup
+//!   banner) and are capped at [`MAX_MODULE_INTAKE_CALLS_PER_REQUEST`] (`1`) call per request
+//!   under the outer request's deadline, cancellation, and concurrency/accounting context.
 //! - Module handlers are stateless `fn` pointers receiving only the request body, a curated
-//!   read-only chain view and the core `/v1/chain/*` handlers; never the node configuration,
-//!   request headers, Bearer tokens or another request's context. Their responses and errors are
-//!   re-rendered by core into the canonical Spring error envelope.
-//! - Profile-scoped chain validation error rules ([`ChainErrorClassifier`]) are stateless `fn`
-//!   pointers that pick a canonical [`SpringErrorClass`]; core supplies the code, name, `what`,
-//!   HTTP status and detail. They are active only while their profile is selected and never see
-//!   contract-originated trap payloads, which keep core's anti-spoofing classification.
+//!   read-only chain view ([`ModuleChainView`], pairing every state read with its observed
+//!   `block_num` because two reads in one handler may observe different head blocks) and guarded
+//!   core `/v1/chain/*` delegation; never the node configuration, request headers, Bearer tokens
+//!   or another request's context. Their responses and errors are re-rendered by core into the
+//!   canonical Spring error envelope.
+//! - Profile-scoped error mapping ([`AssertionCodeMapper`]) applies **strictly to numeric
+//!   contract `eosio_assert_code` failures** (`HostAbort { message: "assertion failure with error
+//!   code: <u64>" }` or its direct unwrapped form), mapping only to the closed safe HTTP status
+//!   allowlist ([`AssertionHttpStatus`]: `400`, `404`, `409`, `422`, `500`) with a message
+//!   bounded to [`MAX_MODULE_ERROR_DETAIL_BYTES`]. Contract `eosio_assert` / `eosio_assert_message`
+//!   aborts, non-assertion `HostAbort`s, WASM traps, and all core error classes (auth, rate limit,
+//!   overload, deadlines, internal) are never offered to module mappers and cannot be altered.
 
 use std::cell::Cell;
 use std::fmt;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use antelope_chain::{AccountQueryInfo, ChainInfoSnapshot};
-use antelope_primitives::{Checksum256, Name, SignedBlock, TimingSpec};
+use antelope_primitives::{
+    Checksum256, Name, SPRING_MODULE_NAME, SPRING_MODULE_VERSION, SPRING_PROFILE_ID, SignedBlock,
+    TimingSpec,
+};
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, SpringErrorResponse, SpringRpcError,
+    current_request_context,
 };
 use crate::profile_registry::{ProfileRegistry, ResolvedProfile};
 
@@ -85,6 +114,24 @@ pub const MAX_MODULE_ROUTE_PATH_BYTES: usize = 128;
 
 /// Maximum byte length of a module route error detail after core sanitization.
 pub const MAX_MODULE_ERROR_DETAIL_BYTES: usize = 1024;
+
+/// Default hard upper bound on encoded JSON response bytes produced by a module HTTP route
+/// handler (`4 MiB`). Over-cap responses are discarded before any bytes are written and answered
+/// with HTTP `500` and [`MODULE_RESPONSE_TOO_LARGE_MESSAGE`].
+pub const DEFAULT_HTTP_MAX_MODULE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Fixed safe error message emitted when a module route handler's encoded JSON response exceeds
+/// `HttpApiConfig::max_module_response_bytes`.
+pub const MODULE_RESPONSE_TOO_LARGE_MESSAGE: &str =
+    "profile route handler response exceeded size limit";
+
+/// Maximum number of core transaction intake delegations one module HTTP request may perform via
+/// [`ModuleRouteRequest::invoke_core_chain_route`].
+pub const MAX_MODULE_INTAKE_CALLS_PER_REQUEST: usize = 1;
+
+/// Maximum number of chain state reads one module HTTP request may perform across
+/// [`ModuleChainView`] and read-only [`ModuleRouteRequest::invoke_core_chain_route`] calls.
+pub const MAX_MODULE_READ_CALLS_PER_REQUEST: usize = 16;
 
 const CHAIN_NAMESPACE: &str = "chain";
 const SUPPORTED_APIS_PATH: &str = "/v1/node/get_supported_apis";
@@ -176,6 +223,43 @@ pub enum CoreChainRoute {
     SendTransaction,
     SendTransaction2,
     NodeGetSupportedApis,
+}
+
+impl CoreChainRoute {
+    /// Returns `true` iff this route is a protected transaction intake endpoint that profile
+    /// modules may never override at startup (`push_transaction`, `push_transactions`,
+    /// `send_transaction`, `send_transaction2`, `compute_transaction`,
+    /// `send_read_only_transaction`).
+    #[must_use]
+    pub const fn is_intake_route(self) -> bool {
+        matches!(
+            self,
+            Self::PushTransaction
+                | Self::PushTransactions
+                | Self::SendTransaction
+                | Self::SendTransaction2
+                | Self::ComputeTransaction
+                | Self::SendReadOnlyTransaction
+        )
+    }
+
+    /// Returns `true` iff this route is a single-transaction intake endpoint that a module route
+    /// may delegate to at most once per request when it explicitly opts in via
+    /// [`ModuleRoute::with_intake_delegation`].
+    ///
+    /// Batch `/v1/chain/push_transactions` is deliberately excluded so a single module HTTP
+    /// request cannot fan out a batch of up to 1,000 transactions behind one intake call.
+    #[must_use]
+    pub const fn is_delegatable_intake_route(self) -> bool {
+        matches!(
+            self,
+            Self::PushTransaction
+                | Self::SendTransaction
+                | Self::SendTransaction2
+                | Self::ComputeTransaction
+                | Self::SendReadOnlyTransaction
+        )
+    }
 }
 
 /// One entry of core's built-in chain route table.
@@ -415,8 +499,18 @@ impl ModuleRouteKind {
     }
 }
 
-/// Stateless module route handler. Errors are re-rendered by core into the canonical Spring
-/// error envelope; success statuses outside `200..=299` are refused by core.
+/// Stateless module route handler.
+///
+/// Errors are re-rendered by core into the canonical Spring error envelope; success statuses
+/// outside `200..=299` are refused by core; encoded JSON responses exceeding
+/// `HttpApiConfig::max_module_response_bytes` are discarded before writing and answered with
+/// HTTP `500` and a fixed safe error body.
+///
+/// **Cooperative time bound:** handlers run synchronously on the blocking worker pool under the
+/// outer HTTP request's deadline. Once `request_timeout` elapses, core immediately answers the
+/// client with HTTP `408` and sets [`ModuleRouteRequest::is_cancelled`], keeping the concurrency
+/// permit held until the handler returns. Long-running handlers must poll `req.is_cancelled()`
+/// cooperatively.
 pub type ModuleRouteHandler = fn(&ModuleRouteRequest<'_>) -> Result<ModuleRouteResponse, ApiError>;
 
 /// One route declared by a profile module.
@@ -429,12 +523,18 @@ pub struct ModuleRoute {
     pub methods: RouteMethods,
     /// New route or declared core override.
     pub kind: ModuleRouteKind,
+    /// Whether this route is explicitly declared to delegate to a single-transaction core intake
+    /// route (`push_transaction`, `send_transaction`, `send_transaction2`, `compute_transaction`,
+    /// `send_read_only_transaction`) via [`ModuleRouteRequest::invoke_core_chain_route`].
+    /// Default is `false` (read-only core chain routes only).
+    pub allow_intake_delegation: bool,
     /// Stateless handler.
     pub handler: ModuleRouteHandler,
 }
 
 impl ModuleRoute {
-    /// Declares a new route.
+    /// Declares a new route (read-only core delegation only unless
+    /// [`Self::with_intake_delegation`] is chained).
     #[must_use]
     pub const fn add(
         path: &'static str,
@@ -445,11 +545,13 @@ impl ModuleRoute {
             path,
             methods,
             kind: ModuleRouteKind::Add,
+            allow_intake_delegation: false,
             handler,
         }
     }
 
-    /// Declares an explicit override of the core `/v1/chain/*` route at `path`.
+    /// Declares an explicit override of an always-on, non-intake core `/v1/chain/*` route at
+    /// `path`.
     #[must_use]
     pub const fn override_core(
         path: &'static str,
@@ -460,8 +562,20 @@ impl ModuleRoute {
             path,
             methods,
             kind: ModuleRouteKind::Override,
+            allow_intake_delegation: false,
             handler,
         }
+    }
+
+    /// Explicitly declares that this module route may delegate to a single-transaction core
+    /// intake route (`push_transaction`, `send_transaction`, `send_transaction2`,
+    /// `compute_transaction`, or `send_read_only_transaction`) at most once per HTTP request.
+    ///
+    /// Logged in the startup banner alongside the profile id, module name, and module version.
+    #[must_use]
+    pub const fn with_intake_delegation(mut self) -> Self {
+        self.allow_intake_delegation = true;
+        self
     }
 }
 
@@ -471,103 +585,114 @@ impl fmt::Debug for ModuleRoute {
             .field("path", &self.path)
             .field("methods", &self.methods)
             .field("kind", &self.kind)
+            .field("allow_intake_delegation", &self.allow_intake_delegation)
             .finish_non_exhaustive()
     }
 }
 
-/// Canonical Spring error classes a profile error rule may select. HTTP framing, server
-/// availability and admin-plugin classes are deliberately absent.
-#[allow(missing_docs)]
+/// Closed safe allowlist of HTTP status codes a profile module may assign to a numeric contract
+/// `eosio_assert_code` failure.
+///
+/// Core error classes — authentication/authorization (`401`/`403`), HTTP framing/limits
+/// (`405`/`413`/`431`), deadlines (`408`), rate limits (`429`), and server overload (`503`) —
+/// are deliberately excluded and can never be assigned or altered by any profile module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SpringErrorClass {
-    ChainType,
-    Abi,
-    Transaction,
-    TxNoAuths,
-    ExpiredTx,
-    TxExpTooFar,
-    InvalidRefBlock,
-    TxDuplicate,
-    ActionValidate,
-    AccountNameExists,
-    EosioAssertMessage,
-    EosioAssertCode,
-    InlineActionTooBig,
-    UnauthorizedRamUsageIncrease,
-    ContractTableQuery,
-    Wasm,
-    RamUsageExceeded,
-    TxNetUsageExceeded,
-    TxCpuUsageExceeded,
-    Deadline,
-    TxDuplicateSig,
-    TxIrrelevantSig,
-    UnsatisfiedAuthorization,
-    IrrelevantAuth,
-    UnsupportedFeature,
+#[repr(u16)]
+pub enum AssertionHttpStatus {
+    /// `400 Bad Request`
+    BadRequest = 400,
+    /// `404 Not Found`
+    NotFound = 404,
+    /// `409 Conflict`
+    Conflict = 409,
+    /// `422 Unprocessable Entity`
+    UnprocessableEntity = 422,
+    /// `500 Internal Service Error`
+    InternalServiceError = 500,
 }
 
-impl SpringErrorClass {
-    /// Builds the canonical [`SpringRpcError`] of this class carrying `detail` verbatim.
+impl AssertionHttpStatus {
+    /// Numeric HTTP status code (`400`, `404`, `409`, `422`, or `500`).
     #[must_use]
-    pub fn into_error(self, detail: String) -> SpringRpcError {
-        match self {
-            Self::ChainType => SpringRpcError::ChainTypeException(detail),
-            Self::Abi => SpringRpcError::AbiException(detail),
-            Self::Transaction => SpringRpcError::TransactionException(detail),
-            Self::TxNoAuths => SpringRpcError::TxNoAuths(detail),
-            Self::ExpiredTx => SpringRpcError::ExpiredTxException(detail),
-            Self::TxExpTooFar => SpringRpcError::TxExpTooFarException(detail),
-            Self::InvalidRefBlock => SpringRpcError::InvalidRefBlockException(detail),
-            Self::TxDuplicate => SpringRpcError::TxDuplicate(detail),
-            Self::ActionValidate => SpringRpcError::ActionValidateException(detail),
-            Self::AccountNameExists => SpringRpcError::AccountNameExistsException(detail),
-            Self::EosioAssertMessage => SpringRpcError::EosioAssertMessageException(detail),
-            Self::EosioAssertCode => SpringRpcError::EosioAssertCodeException(detail),
-            Self::InlineActionTooBig => SpringRpcError::InlineActionTooBig(detail),
-            Self::UnauthorizedRamUsageIncrease => {
-                SpringRpcError::UnauthorizedRamUsageIncrease(detail)
-            }
-            Self::ContractTableQuery => SpringRpcError::ContractTableQueryException(detail),
-            Self::Wasm => SpringRpcError::WasmException(detail),
-            Self::RamUsageExceeded => SpringRpcError::RamUsageExceeded(detail),
-            Self::TxNetUsageExceeded => SpringRpcError::TxNetUsageExceeded(detail),
-            Self::TxCpuUsageExceeded => SpringRpcError::TxCpuUsageExceeded(detail),
-            Self::Deadline => SpringRpcError::DeadlineException(detail),
-            Self::TxDuplicateSig => SpringRpcError::TxDuplicateSig(detail),
-            Self::TxIrrelevantSig => SpringRpcError::TxIrrelevantSig(detail),
-            Self::UnsatisfiedAuthorization => SpringRpcError::UnsatisfiedAuthorization(detail),
-            Self::IrrelevantAuth => SpringRpcError::IrrelevantAuthException(detail),
-            Self::UnsupportedFeature => SpringRpcError::UnsupportedFeature(detail),
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Parses a raw HTTP status code, returning `Some` iff it belongs to the closed safe allowlist.
+    #[must_use]
+    pub const fn from_u16(code: u16) -> Option<Self> {
+        match code {
+            400 => Some(Self::BadRequest),
+            404 => Some(Self::NotFound),
+            409 => Some(Self::Conflict),
+            422 => Some(Self::UnprocessableEntity),
+            500 => Some(Self::InternalServiceError),
+            _ => None,
         }
     }
 }
 
-/// Stateless profile-scoped chain validation error rule.
+/// Safe HTTP mapping returned by a profile module for one numeric contract `eosio_assert_code`
+/// error code.
 ///
-/// Receives the validation reason with any `"block validation failed at height N: "` prefix
-/// stripped. For non-trap validation errors on the active profile's chain, this rule runs
-/// **before** core's Spring validation classifier so the profile can assign a canonical
-/// [`SpringErrorClass`]; returning `None` (or panicking, which core catches) falls back to core's
-/// Spring classification. Contract-originated `HostAbort` and WASM trap payloads are never
-/// offered to profile rules, preserving core's anti-spoofing ordering.
-pub type ChainErrorClassifier = fn(&str) -> Option<SpringErrorClass>;
+/// Core renders the canonical Spring `eosio_assert_code_exception` (`3050004`) envelope with
+/// `status` and `message` truncated at a UTF-8 boundary to [`MAX_MODULE_ERROR_DETAIL_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertionCodeMapping {
+    /// HTTP status from the closed safe allowlist (`400`, `404`, `409`, `422`, `500`).
+    pub status: AssertionHttpStatus,
+    /// Bounded diagnostic detail message rendered inside `error.details[0].message`.
+    pub message: String,
+}
 
-/// Chain HTTP routes and error rules declared by a profile module
+impl AssertionCodeMapping {
+    /// Constructs a mapping for one contract assertion code.
+    #[must_use]
+    pub fn new(status: AssertionHttpStatus, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+/// Stateless profile-scoped contract assertion-code mapper.
+///
+/// Receives **only** the numeric `u64` error code extracted from a genuine contract
+/// `eosio_assert_code` failure (`HostAbort { message: "assertion failure with error code: <u64>" }`
+/// or its unwrapped equivalent). Returning `None` (or panicking, which core catches) falls back to
+/// core's standard Spring `eosio_assert_code_exception` (`3050004`, HTTP `500`).
+///
+/// # Explicit `HostAbort` & Core Error Classification Policy
+/// - **Contract `eosio_assert_code` `HostAbort`**: exact `"assertion failure with error code:"`
+///   prefix followed by a strict unsigned decimal `u64` — offered to this mapper.
+/// - **Contract `eosio_assert` / `eosio_assert_message` `HostAbort`**: NEVER offered to this
+///   mapper, even if the message text mimics `"assertion failure with error code: ..."`. Core
+///   always emits `EosioAssertMessageException` (`3050003`, HTTP `500`).
+/// - **Non-assertion `HostAbort`** (`missing authority of ...`, `abort() called`,
+///   `transaction execution deadline exceeded`, host intrinsic/pointer/arithmetic errors,
+///   inline action too big, etc.): NEVER offered to this mapper; core classifies them unchanged.
+/// - **Non-`HostAbort` WASM traps and all core error classes** (auth `401`/`403`, HTTP framing
+///   `400`/`405`/`413`/`431`, deadlines `408`, duplicate tx `409`, rate limit/overload `503`,
+///   filter/greylist, internal `500`): NEVER offered to this mapper and cannot have their HTTP
+///   status or error class changed by any module.
+pub type AssertionCodeMapper = fn(u64) -> Option<AssertionCodeMapping>;
+
+/// Chain HTTP routes and assertion-code error rules declared by a profile module
 /// ([`crate::ProfileModule::http_routes`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProfileHttpRoutes {
     /// Declared routes (new routes and explicit core overrides).
     pub routes: &'static [ModuleRoute],
-    /// Optional profile-scoped chain validation error rule.
-    pub chain_error_classifier: Option<ChainErrorClassifier>,
+    /// Optional profile-scoped contract `eosio_assert_code` HTTP error mapper.
+    pub assertion_code_mapper: Option<AssertionCodeMapper>,
 }
 
 impl ProfileHttpRoutes {
-    /// No routes and no error rules (core's Spring behavior).
+    /// No routes and no assertion-code error rules (core's Spring behavior).
     pub const NONE: Self = Self {
         routes: &[],
-        chain_error_classifier: None,
+        assertion_code_mapper: None,
     };
 }
 
@@ -618,10 +743,28 @@ pub(crate) struct CoreDispatch<'a> {
     pub(crate) cancel: &'a AtomicBool,
 }
 
+/// Result of one chain state read through [`ModuleChainView`], paired with the head block number
+/// observed when the read was served.
+///
+/// Because [`ChainApiService`] serves each query independently (without holding a chain-writer
+/// lock or long-lived MVCC read transaction across arbitrary module handler execution), two
+/// reads inside the same module handler may observe different head blocks as new blocks advance.
+/// Handlers that need to detect a height advance between reads can compare [`Self::block_num`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleChainRead<T> {
+    /// Head (or finalized, under `read_mode = irreversible`) block height observed for this read.
+    pub block_num: u32,
+    /// Value returned by the read.
+    pub value: T,
+}
+
 /// Request handed to a module route handler.
 pub struct ModuleRouteRequest<'a> {
     profile_id: &'static str,
     route_path: &'static str,
+    allow_intake_delegation: bool,
+    read_calls: Cell<usize>,
+    intake_calls: Cell<usize>,
     ctx: CoreDispatch<'a>,
 }
 
@@ -632,6 +775,9 @@ impl fmt::Debug for ModuleRouteRequest<'_> {
             .field("path", &self.route_path)
             .field("method", &self.method())
             .field("body_len", &self.ctx.body.len())
+            .field("allow_intake_delegation", &self.allow_intake_delegation)
+            .field("read_calls", &self.read_calls.get())
+            .field("intake_calls", &self.intake_calls.get())
             .finish()
     }
 }
@@ -661,29 +807,85 @@ impl<'a> ModuleRouteRequest<'a> {
         self.ctx.body
     }
 
-    /// `true` once core has timed this request out; long handlers should stop early.
+    /// `true` once core has timed this request out.
+    ///
+    /// **Cooperative time bound:** because module handlers run synchronously on the blocking
+    /// worker pool, core cannot preempt a running handler thread. Long-running handlers must poll
+    /// this flag and return promptly once it becomes `true`.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.ctx.cancel.load(Ordering::Relaxed)
+            || current_request_context().is_some_and(|ctx| ctx.expired())
     }
 
     /// Curated read-only chain view (the same budgeted service core read routes use).
+    ///
+    /// Shares this request's [`MAX_MODULE_READ_CALLS_PER_REQUEST`] cap and cooperative
+    /// cancellation/deadline checks with [`Self::invoke_core_chain_route`]. Two consecutive reads
+    /// may observe different head blocks; every state read returns [`ModuleChainRead<T>`] with
+    /// the observed `block_num`.
     #[must_use]
-    pub fn chain(&self) -> ModuleChainView<'a> {
+    pub fn chain(&self) -> ModuleChainView<'_> {
         ModuleChainView {
             service: self.ctx.service,
+            cancel: self.ctx.cancel,
+            read_calls: &self.read_calls,
         }
     }
 
-    /// Runs the **core** handler of a core `/v1/chain/*` route with `body`, under this request's
-    /// method, cancel flag, core gates and core checks (for example the core transaction push
-    /// path). Enforces `body.len() <= max_body_bytes` (returning HTTP `413` if exceeded).
-    /// Producer, HA, node and module routes are never reachable through this call.
+    fn ensure_not_cancelled(&self) -> Result<(), ApiError> {
+        if self.is_cancelled() {
+            return Err(ApiError::Timeout(
+                "module route request exceeded its deadline".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_read_call(&self) -> Result<(), ApiError> {
+        let count = self.read_calls.get();
+        if count >= MAX_MODULE_READ_CALLS_PER_REQUEST {
+            return Err(ApiError::Internal(format!(
+                "profile route '{}' exceeded per-request core chain read limit ({MAX_MODULE_READ_CALLS_PER_REQUEST})",
+                self.route_path
+            )));
+        }
+        self.read_calls.set(count + 1);
+        Ok(())
+    }
+
+    fn charge_intake_call(&self) -> Result<(), ApiError> {
+        let count = self.intake_calls.get();
+        if count >= MAX_MODULE_INTAKE_CALLS_PER_REQUEST {
+            return Err(ApiError::Internal(format!(
+                "profile route '{}' exceeded per-request transaction intake delegation limit ({MAX_MODULE_INTAKE_CALLS_PER_REQUEST})",
+                self.route_path
+            )));
+        }
+        self.intake_calls.set(count + 1);
+        Ok(())
+    }
+
+    /// Runs the **core** handler of a core `/v1/chain/*` route with `body`, under this outer
+    /// request's HTTP method, cancel flag, deadline (`RequestContext`), concurrency slot, and
+    /// `max_body_bytes` cap — never granting a fresh deadline or allowance.
+    ///
+    /// # Restrictions
+    /// - Read-only core `/v1/chain/*` routes are allowed by default, capped at
+    ///   [`MAX_MODULE_READ_CALLS_PER_REQUEST`] total chain reads per request (shared with
+    ///   [`ModuleChainView`]).
+    /// - Single-transaction intake routes (`push_transaction`, `send_transaction`,
+    ///   `send_transaction2`, `compute_transaction`, `send_read_only_transaction`) are allowed
+    ///   **only** if this route declared [`ModuleRoute::with_intake_delegation`] at startup, and
+    ///   are capped at [`MAX_MODULE_INTAKE_CALLS_PER_REQUEST`] (`1`) call per request.
+    /// - Batch `/v1/chain/push_transactions`, `/v1/node/*`, `/v1/producer/*`, `/v1/ha/*`, and
+    ///   module routes are never reachable through this call.
     pub fn invoke_core_chain_route(
         &self,
         path: &str,
         body: &[u8],
     ) -> Result<(u16, Value), ApiError> {
+        self.ensure_not_cancelled()?;
         let max_bytes = self.ctx.config.max_body_bytes;
         if body.len() > max_bytes {
             return Err(ApiError::Spring(SpringRpcError::InvalidHttpRequest {
@@ -694,6 +896,25 @@ impl<'a> ModuleRouteRequest<'a> {
         let spec = core_route_spec(path)
             .filter(|spec| spec.route != CoreChainRoute::NodeGetSupportedApis)
             .ok_or_else(|| ApiError::NotFound(format!("unknown core chain route '{path}'")))?;
+
+        if spec.route.is_intake_route() {
+            if !spec.route.is_delegatable_intake_route() {
+                return Err(ApiError::Forbidden(format!(
+                    "core route '{}' may not be delegated from a profile route",
+                    spec.path
+                )));
+            }
+            if !self.allow_intake_delegation {
+                return Err(ApiError::Forbidden(format!(
+                    "profile route '{}' is not declared for transaction intake delegation ('{}')",
+                    self.route_path, spec.path
+                )));
+            }
+            self.charge_intake_call()?;
+        } else {
+            self.charge_read_call()?;
+        }
+
         let ctx = CoreDispatch {
             path: spec.path,
             method_tag: spec.path,
@@ -705,47 +926,97 @@ impl<'a> ModuleRouteRequest<'a> {
 }
 
 /// Curated read-only chain queries available to module route handlers.
+///
+/// Each query runs independently against the node's [`ChainApiService`] (without pinning a
+/// chain-writer lock or long-lived MVCC read transaction across arbitrary handler code), so two
+/// reads in one handler may observe different head blocks. Every state read therefore returns
+/// [`ModuleChainRead<T>`] containing the `block_num` from which that read was served, and counts
+/// toward the request's [`MAX_MODULE_READ_CALLS_PER_REQUEST`] cap.
 #[derive(Clone, Copy)]
 pub struct ModuleChainView<'a> {
     service: &'a dyn ChainApiService,
+    cancel: &'a AtomicBool,
+    read_calls: &'a Cell<usize>,
 }
 
 impl fmt::Debug for ModuleChainView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModuleChainView").finish_non_exhaustive()
+        f.debug_struct("ModuleChainView")
+            .field("read_calls", &self.read_calls.get())
+            .finish_non_exhaustive()
     }
 }
 
 impl ModuleChainView<'_> {
-    /// Chain timing specification.
+    fn check_read_budget(&self) -> Result<(), ApiError> {
+        if self.cancel.load(Ordering::Relaxed)
+            || current_request_context().is_some_and(|ctx| ctx.expired())
+        {
+            return Err(ApiError::Timeout(
+                "module route request exceeded its deadline".into(),
+            ));
+        }
+        let count = self.read_calls.get();
+        if count >= MAX_MODULE_READ_CALLS_PER_REQUEST {
+            return Err(ApiError::Internal(format!(
+                "profile route exceeded per-request core chain read limit ({MAX_MODULE_READ_CALLS_PER_REQUEST})"
+            )));
+        }
+        self.read_calls.set(count + 1);
+        Ok(())
+    }
+
+    /// Chain timing specification (static chain metadata; does not consume a state read).
     #[must_use]
     pub fn timing_spec(&self) -> TimingSpec {
         self.service.timing_spec()
     }
 
-    /// Head, LIB and resource limits (as `/v1/chain/get_info`).
-    pub fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
-        self.service.get_info()
+    /// Head, LIB and resource limits (as `/v1/chain/get_info`), paired with `head_block_num`.
+    pub fn get_info(&self) -> Result<ModuleChainRead<ChainInfoSnapshot>, ApiError> {
+        self.check_read_budget()?;
+        let info = self.service.get_info()?;
+        Ok(ModuleChainRead {
+            block_num: info.head_block_num,
+            value: info,
+        })
     }
 
-    /// Signed block by height or id.
-    pub fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
-        self.service.get_signed_block(lookup)
+    /// Signed block by height or id, paired with the block's height.
+    pub fn get_signed_block(
+        &self,
+        lookup: BlockLookup,
+    ) -> Result<ModuleChainRead<SignedBlock>, ApiError> {
+        self.check_read_budget()?;
+        let block = self.service.get_signed_block(lookup)?;
+        Ok(ModuleChainRead {
+            block_num: block.block_num(),
+            value: block,
+        })
     }
 
-    /// Account metadata, resources and permissions.
-    pub fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
-        self.service.get_account(account)
+    /// Account metadata, resources and permissions, paired with the observed block height.
+    pub fn get_account(
+        &self,
+        account: Name,
+    ) -> Result<ModuleChainRead<AccountQueryInfo>, ApiError> {
+        self.check_read_budget()?;
+        let (block_num, value) = self.service.get_account_at_block(account)?;
+        Ok(ModuleChainRead { block_num, value })
     }
 
-    /// Raw binary ABI of `account`.
-    pub fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
-        self.service.get_abi_bytes(account)
+    /// Raw binary ABI of `account`, paired with the observed block height.
+    pub fn get_abi_bytes(&self, account: Name) -> Result<ModuleChainRead<Vec<u8>>, ApiError> {
+        self.check_read_budget()?;
+        let (block_num, value) = self.service.get_abi_bytes_at_block(account)?;
+        Ok(ModuleChainRead { block_num, value })
     }
 
-    /// Deployed code hash of `account`.
-    pub fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
-        self.service.get_code_hash(account)
+    /// Deployed code hash of `account`, paired with the observed block height.
+    pub fn get_code_hash(&self, account: Name) -> Result<ModuleChainRead<Checksum256>, ApiError> {
+        self.check_read_budget()?;
+        let (block_num, value) = self.service.get_code_hash_at_block(account)?;
+        Ok(ModuleChainRead { block_num, value })
     }
 }
 
@@ -801,10 +1072,34 @@ pub struct RouteTableEntry {
 pub struct DeclaredRouteOverride {
     /// Declaring profile id.
     pub profile_id: &'static str,
+    /// Declaring module name.
+    pub module_name: &'static str,
+    /// Declaring module version.
+    pub module_version: &'static str,
     /// Overridden core path.
     pub path: &'static str,
     /// Methods accepted by the override.
     pub methods: RouteMethods,
+    /// Whether this route also declared transaction intake delegation.
+    pub allow_intake_delegation: bool,
+}
+
+/// A module route explicitly declared for single-transaction intake delegation (logged in the
+/// startup banner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeclaredIntakeDelegation {
+    /// Declaring profile id.
+    pub profile_id: &'static str,
+    /// Declaring module name.
+    pub module_name: &'static str,
+    /// Declaring module version.
+    pub module_version: &'static str,
+    /// Canonical module route path.
+    pub path: &'static str,
+    /// Accepted HTTP methods.
+    pub methods: RouteMethods,
+    /// New route or declared core override.
+    pub kind: ModuleRouteKind,
 }
 
 /// Startup refusal raised while validating module route declarations.
@@ -875,6 +1170,14 @@ pub enum RouteRegistryError {
         /// Declared path.
         path: &'static str,
     },
+    /// Declared override targets a protected transaction intake route.
+    #[error("profile '{profile_id}' may not override protected transaction intake route {path:?}")]
+    OverrideProtectedIntakeRoute {
+        /// Declaring profile.
+        profile_id: &'static str,
+        /// Protected intake route path.
+        path: &'static str,
+    },
     /// Declared override targets a core route gated by node configuration.
     #[error("profile '{profile_id}' may not override config-gated core route {path:?}")]
     OverrideGatedCoreRoute {
@@ -921,22 +1224,31 @@ pub enum RouteRegistryError {
     },
 }
 
-/// Immutable startup chain HTTP route and error-mapping registry.
+/// Immutable startup chain HTTP route and assertion-code error-mapping registry.
 pub struct ChainRouteRegistry {
     profile_id: &'static str,
+    module_name: &'static str,
+    module_version: &'static str,
     entries: Vec<RouteEntry>,
     base_supported_apis: Vec<&'static str>,
     overrides: Vec<DeclaredRouteOverride>,
-    chain_error_classifier: Option<ChainErrorClassifier>,
+    intake_delegations: Vec<DeclaredIntakeDelegation>,
+    assertion_code_mapper: Option<AssertionCodeMapper>,
 }
 
 impl fmt::Debug for ChainRouteRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChainRouteRegistry")
             .field("profile_id", &self.profile_id)
+            .field("module_name", &self.module_name)
+            .field("module_version", &self.module_version)
             .field("routes", &self.entries.len())
             .field("overrides", &self.overrides)
-            .field("chain_error_rules", &self.chain_error_classifier.is_some())
+            .field("intake_delegations", &self.intake_delegations)
+            .field(
+                "assertion_code_mapper",
+                &self.assertion_code_mapper.is_some(),
+            )
             .finish()
     }
 }
@@ -948,7 +1260,9 @@ impl ChainRouteRegistry {
         static SPRING: OnceLock<Arc<ChainRouteRegistry>> = OnceLock::new();
         Arc::clone(SPRING.get_or_init(|| {
             Arc::new(Self::assemble(
-                antelope_primitives::SPRING_PROFILE_ID,
+                SPRING_PROFILE_ID,
+                SPRING_MODULE_NAME,
+                SPRING_MODULE_VERSION,
                 &[],
                 None,
             ))
@@ -991,17 +1305,22 @@ impl ChainRouteRegistry {
         let routes = active_routes.ok_or(RouteRegistryError::UnknownActiveProfile {
             profile_id: active.profile_id(),
         })?;
+        let descriptor = active.descriptor();
         Ok(Self::assemble(
-            active.profile_id(),
+            descriptor.profile_id,
+            descriptor.module_name,
+            descriptor.module_version,
             routes.routes,
-            routes.chain_error_classifier,
+            routes.assertion_code_mapper,
         ))
     }
 
     fn assemble(
         profile_id: &'static str,
+        module_name: &'static str,
+        module_version: &'static str,
         module_routes: &'static [ModuleRoute],
-        chain_error_classifier: Option<ChainErrorClassifier>,
+        assertion_code_mapper: Option<AssertionCodeMapper>,
     ) -> Self {
         let mut entries: Vec<RouteEntry> = CORE_CHAIN_ROUTES
             .iter()
@@ -1011,18 +1330,32 @@ impl ChainRouteRegistry {
             })
             .collect();
         let mut overrides = Vec::new();
+        let mut intake_delegations = Vec::new();
         for route in module_routes {
             let target = RouteTarget::Module(ModuleRouteEntry {
                 profile_id,
                 route: *route,
             });
+            if route.allow_intake_delegation {
+                intake_delegations.push(DeclaredIntakeDelegation {
+                    profile_id,
+                    module_name,
+                    module_version,
+                    path: route.path,
+                    methods: route.methods,
+                    kind: route.kind,
+                });
+            }
             match entries.binary_search_by(|e| e.path.cmp(route.path)) {
                 Ok(idx) => {
                     entries[idx].target = target;
                     overrides.push(DeclaredRouteOverride {
                         profile_id,
+                        module_name,
+                        module_version,
                         path: route.path,
                         methods: route.methods,
+                        allow_intake_delegation: route.allow_intake_delegation,
                     });
                 }
                 Err(idx) => entries.insert(
@@ -1054,10 +1387,13 @@ impl ChainRouteRegistry {
 
         Self {
             profile_id,
+            module_name,
+            module_version,
             entries,
             base_supported_apis,
             overrides,
-            chain_error_classifier,
+            intake_delegations,
+            assertion_code_mapper,
         }
     }
 
@@ -1065,6 +1401,18 @@ impl ChainRouteRegistry {
     #[must_use]
     pub const fn profile_id(&self) -> &'static str {
         self.profile_id
+    }
+
+    /// Active profile module name this registry was built for.
+    #[must_use]
+    pub const fn module_name(&self) -> &'static str {
+        self.module_name
+    }
+
+    /// Active profile module version this registry was built for.
+    #[must_use]
+    pub const fn module_version(&self) -> &'static str {
+        self.module_version
     }
 
     /// Immutable route table snapshot, sorted by path.
@@ -1098,31 +1446,63 @@ impl ChainRouteRegistry {
         &self.overrides
     }
 
+    /// Module routes explicitly declared for single-transaction intake delegation under the
+    /// selected profile.
+    #[must_use]
+    pub fn declared_intake_delegations(&self) -> &[DeclaredIntakeDelegation] {
+        &self.intake_delegations
+    }
+
     /// Sorted base `/v1/node/get_supported_apis` listing before per-request config gates.
     #[must_use]
     pub fn base_supported_apis(&self) -> &[&'static str] {
         &self.base_supported_apis
     }
 
-    /// Returns `true` iff the active profile registered a chain validation error rule.
+    /// Returns `true` iff the active profile registered a contract assertion-code error mapper.
     #[must_use]
-    pub const fn has_chain_error_rules(&self) -> bool {
-        self.chain_error_classifier.is_some()
+    pub const fn has_assertion_code_mapper(&self) -> bool {
+        self.assertion_code_mapper.is_some()
     }
 
-    /// Emits one `tracing::info!` line per active module route (declared overrides first), naming
-    /// the profile and path. Spring emits nothing.
+    /// Emits one `tracing::info!` line per active module override, intake delegation, added route,
+    /// and assertion-code mapper, naming the profile id, module name, module version, and path.
+    /// Spring emits nothing.
     pub fn log_startup_banner(&self) {
         for ov in &self.overrides {
             tracing::info!(
                 target: "node",
                 profile = ov.profile_id,
+                module = ov.module_name,
+                version = ov.module_version,
                 path = ov.path,
                 methods = ov.methods.as_str(),
-                "HTTP ROUTE OVERRIDE profile={} path={} methods={}",
+                intake_delegation = ov.allow_intake_delegation,
+                "HTTP ROUTE OVERRIDE profile={} module={} version={} path={} methods={} intake_delegation={}",
                 ov.profile_id,
+                ov.module_name,
+                ov.module_version,
                 ov.path,
                 ov.methods.as_str(),
+                ov.allow_intake_delegation,
+            );
+        }
+        for del in &self.intake_delegations {
+            tracing::info!(
+                target: "node",
+                profile = del.profile_id,
+                module = del.module_name,
+                version = del.module_version,
+                path = del.path,
+                methods = del.methods.as_str(),
+                kind = del.kind.as_str(),
+                "HTTP ROUTE INTAKE DELEGATION profile={} module={} version={} path={} methods={} kind={}",
+                del.profile_id,
+                del.module_name,
+                del.module_version,
+                del.path,
+                del.methods.as_str(),
+                del.kind.as_str(),
             );
         }
         for entry in &self.entries {
@@ -1132,21 +1512,31 @@ impl ChainRouteRegistry {
                 tracing::info!(
                     target: "node",
                     profile = m.profile_id,
+                    module = self.module_name,
+                    version = self.module_version,
                     path = entry.path,
                     methods = m.route.methods.as_str(),
-                    "HTTP ROUTE ADD profile={} path={} methods={}",
+                    intake_delegation = m.route.allow_intake_delegation,
+                    "HTTP ROUTE ADD profile={} module={} version={} path={} methods={} intake_delegation={}",
                     m.profile_id,
+                    self.module_name,
+                    self.module_version,
                     entry.path,
                     m.route.methods.as_str(),
+                    m.route.allow_intake_delegation,
                 );
             }
         }
-        if self.chain_error_classifier.is_some() {
+        if self.assertion_code_mapper.is_some() {
             tracing::info!(
                 target: "node",
                 profile = self.profile_id,
-                "HTTP ERROR RULES profile={} (chain validation errors)",
+                module = self.module_name,
+                version = self.module_version,
+                "HTTP ASSERTION ERROR RULES profile={} module={} version={} (contract assertion codes only)",
                 self.profile_id,
+                self.module_name,
+                self.module_version,
             );
         }
     }
@@ -1160,17 +1550,18 @@ impl ChainRouteRegistry {
             .map(|idx| self.entries[idx].target)
     }
 
-    /// Activates this registry's chain error rule on the current worker thread for one request.
-    /// Returns `None` (and touches nothing) when the profile has no rule, as on Spring.
+    /// Activates this registry's contract assertion-code mapper on the current worker thread for
+    /// one request. Returns `None` (and touches nothing) when the profile has no mapper, as on
+    /// Spring.
     ///
     /// **Threading invariant:** HTTP request dispatch is strictly synchronous inside
     /// `tokio::task::spawn_blocking` (there is never an `.await` between entering and dropping
-    /// this guard), so the thread-local classifier is always scoped to a single request on the
+    /// this guard), so the thread-local mapper is always scoped to a single request on the
     /// executing blocking thread and restored on drop.
     #[inline]
     pub(crate) fn enter_error_scope(&self) -> Option<ErrorRuleScope> {
-        let classifier = self.chain_error_classifier?;
-        let prev = ACTIVE_CHAIN_ERROR_CLASSIFIER.with(|c| c.replace(Some(classifier)));
+        let mapper = self.assertion_code_mapper?;
+        let prev = ACTIVE_ASSERTION_CODE_MAPPER.with(|c| c.replace(Some(mapper)));
         Some(ErrorRuleScope { prev })
     }
 }
@@ -1270,7 +1661,7 @@ fn validate_route(profile_id: &'static str, route: &ModuleRoute) -> Result<(), R
     }
 
     // 4. Core collisions: a core path is reachable only through a declared override, and only
-    //    always-on core `/v1/chain/*` routes may be overridden.
+    //    always-on, non-intake core `/v1/chain/*` routes may be overridden.
     let core_spec = core_route_spec(path);
     match route.kind {
         ModuleRouteKind::Add => {
@@ -1282,6 +1673,9 @@ fn validate_route(profile_id: &'static str, route: &ModuleRoute) -> Result<(), R
             let Some(spec) = core_spec.filter(|_| namespace == CHAIN_NAMESPACE) else {
                 return Err(RouteRegistryError::OverrideTargetNotCore { profile_id, path });
             };
+            if spec.route.is_intake_route() {
+                return Err(RouteRegistryError::OverrideProtectedIntakeRoute { profile_id, path });
+            }
             if spec.gate != CoreRouteGate::Always {
                 return Err(RouteRegistryError::OverrideGatedCoreRoute { profile_id, path });
             }
@@ -1356,38 +1750,96 @@ const fn hex_val(b: u8) -> Option<u8> {
 }
 
 thread_local! {
-    static ACTIVE_CHAIN_ERROR_CLASSIFIER: Cell<Option<ChainErrorClassifier>> = const { Cell::new(None) };
+    static ACTIVE_ASSERTION_CODE_MAPPER: Cell<Option<AssertionCodeMapper>> = const { Cell::new(None) };
 }
 
-/// Restores the previous per-thread chain error rule when one request finishes.
+/// Restores the previous per-thread assertion-code mapper when one request finishes.
 pub(crate) struct ErrorRuleScope {
-    prev: Option<ChainErrorClassifier>,
+    prev: Option<AssertionCodeMapper>,
 }
 
 impl Drop for ErrorRuleScope {
     fn drop(&mut self) {
-        ACTIVE_CHAIN_ERROR_CLASSIFIER.with(|c| c.set(self.prev));
+        ACTIVE_ASSERTION_CODE_MAPPER.with(|c| c.set(self.prev));
     }
 }
 
-/// Applies the active profile's chain validation error rule, if any. Contract-originated trap
-/// payloads are never offered to profile rules, so core's anti-spoofing order holds.
-pub(crate) fn classify_validation_with_active_profile(raw: &str) -> Option<SpringRpcError> {
-    let classifier = ACTIVE_CHAIN_ERROR_CLASSIFIER.with(Cell::get)?;
+/// Extracts the numeric `u64` error code **only** from a genuine contract `eosio_assert_code`
+/// failure.
+///
+/// # Explicit `HostAbort` & Anti-Spoofing Rules
+/// - `HostAbort { message: "assertion failure with error code: <u64>" }` where `<u64>` trims to
+///   strictly unsigned ASCII digits parsing as `u64`: returns `Some(code)`.
+/// - `HostAbort { message: "assertion failure with message: ..." }` (`eosio_assert` /
+///   `eosio_assert_message`): returns `None`, even if the message body mimics an error-code
+///   string.
+/// - Non-assertion `HostAbort` (`missing authority of ...`, `abort() called`,
+///   `transaction execution deadline exceeded`, host intrinsic/pointer/arithmetic errors, inline
+///   action too big, etc.): returns `None`.
+/// - Non-`HostAbort` WASM traps (`WASM trap on ...: Unreachable` / `DeadlineExceeded`): returns
+///   `None`.
+/// - Direct unwrapped `"assertion failure with error code: <u64>"` (with optional
+///   `"block validation failed at height N: "` prefix): returns `Some(code)` iff the remainder
+///   parses strictly as unsigned ASCII digits `u64`.
+/// - Every other core validation/auth/rate-limit/overload/internal error: returns `None`.
+pub(crate) fn extract_contract_assertion_code(raw: &str) -> Option<u64> {
+    const PREFIX: &str = "assertion failure with error code:";
     let trimmed = crate::http_api::strip_validation_failed_prefix(raw);
-    if crate::http_api::extract_host_abort_message(trimmed).is_some()
-        || trimmed.starts_with("WASM trap on ")
-    {
+    if let Some(host_msg) = crate::http_api::extract_host_abort_message(trimmed) {
+        return parse_strict_assertion_code(host_msg, PREFIX);
+    }
+    if trimmed.starts_with("WASM trap on ") {
         return None;
     }
-    catch_unwind(AssertUnwindSafe(|| classifier(trimmed)))
-        .ok()
-        .flatten()
-        .map(|class| class.into_error(raw.to_owned()))
+    parse_strict_assertion_code(trimmed, PREFIX)
 }
 
-/// Runs a module route handler behind core's method check, panic isolation and response
-/// validation.
+fn parse_strict_assertion_code(s: &str, prefix: &str) -> Option<u64> {
+    let head = s.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = s[prefix.len()..].trim();
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut cut = max_bytes;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+}
+
+/// Applies the active profile's contract assertion-code mapper, if any.
+///
+/// Only genuine numeric `eosio_assert_code` failures (see [`extract_contract_assertion_code`])
+/// are offered to the mapper. Core error classes (auth, deadlines, duplicate tx, overload,
+/// internal, non-assertion `HostAbort`s, `eosio_assert_message`, and non-`HostAbort` WASM traps)
+/// always return `None` here so core's classification and HTTP status cannot be altered.
+pub(crate) fn classify_assertion_code_with_active_profile(raw: &str) -> Option<SpringRpcError> {
+    let mapper = ACTIVE_ASSERTION_CODE_MAPPER.with(Cell::get)?;
+    let code = extract_contract_assertion_code(raw)?;
+    let mut mapping = catch_unwind(AssertUnwindSafe(|| mapper(code)))
+        .ok()
+        .flatten()?;
+    truncate_utf8_bytes(&mut mapping.message, MAX_MODULE_ERROR_DETAIL_BYTES);
+    if mapping.message.is_empty() {
+        mapping.message = format!("assertion failure with error code: {code}");
+    }
+    Some(SpringRpcError::MappedAssertionCode {
+        http_code: mapping.status.as_u16(),
+        detail: mapping.message,
+    })
+}
+
+/// Runs a module route handler behind core's method check, cooperative cancel check, panic
+/// isolation and response validation.
 pub(crate) fn run_module_route(
     entry: ModuleRouteEntry,
     ctx: &CoreDispatch<'_>,
@@ -1405,6 +1857,9 @@ pub(crate) fn run_module_route(
     let req = ModuleRouteRequest {
         profile_id: entry.profile_id,
         route_path: entry.route.path,
+        allow_intake_delegation: entry.route.allow_intake_delegation,
+        read_calls: Cell::new(0),
+        intake_calls: Cell::new(0),
         ctx: *ctx,
     };
     let handler = entry.route.handler;
@@ -1415,6 +1870,69 @@ pub(crate) fn run_module_route(
         )),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(ApiError::Internal("profile route handler failed".into())),
+    }
+}
+
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl BoundedJsonWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            overflowed: false,
+        }
+    }
+}
+
+impl io::Write for BoundedJsonWriter {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(chunk.len()) > self.max_bytes {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "module response exceeded max_module_response_bytes",
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encodes a module route handler's JSON response while enforcing `max_bytes` **before** any
+/// bytes are written to the socket.
+///
+/// If the encoded JSON exceeds `max_bytes` (or serialization fails), the partial buffer is
+/// discarded (no truncation, no payload/detail leak) and core answers HTTP `500` with the fixed
+/// safe Spring error body ([`MODULE_RESPONSE_TOO_LARGE_MESSAGE`]).
+pub(crate) fn encode_bounded_module_response(
+    status: u16,
+    val: &Value,
+    max_bytes: usize,
+    method_tag: &str,
+) -> (u16, Vec<u8>) {
+    let mut writer = BoundedJsonWriter::new(max_bytes);
+    match serde_json::to_writer(&mut writer, val) {
+        Ok(()) if !writer.overflowed => (status, writer.buf),
+        _ => {
+            let detail = if writer.overflowed {
+                MODULE_RESPONSE_TOO_LARGE_MESSAGE
+            } else {
+                "profile route handler failed"
+            };
+            let (err_status, spring_err) =
+                SpringRpcError::ChainException(detail.to_owned()).to_spring_response(method_tag);
+            let bytes = serde_json::to_vec(&spring_err).unwrap_or_else(|_| b"{}".to_vec());
+            (err_status, bytes)
+        }
     }
 }
 
@@ -1434,13 +1952,7 @@ pub(crate) fn sanitize_module_error_response(
         "antelope_node".clone_into(&mut detail.file);
         detail.line_number = 0;
         method_tag.clone_into(&mut detail.method);
-        if detail.message.len() > MAX_MODULE_ERROR_DETAIL_BYTES {
-            let mut cut = MAX_MODULE_ERROR_DETAIL_BYTES;
-            while !detail.message.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            detail.message.truncate(cut);
-        }
+        truncate_utf8_bytes(&mut detail.message, MAX_MODULE_ERROR_DETAIL_BYTES);
     }
     (status, resp)
 }
@@ -1462,8 +1974,11 @@ mod tests {
         let spring = ChainRouteRegistry::spring();
         assert!(spring.base_supported_apis().windows(2).all(|w| w[0] < w[1]));
         assert!(spring.declared_overrides().is_empty());
-        assert!(!spring.has_chain_error_rules());
+        assert!(spring.declared_intake_delegations().is_empty());
+        assert!(!spring.has_assertion_code_mapper());
         assert!(spring.enter_error_scope().is_none());
+        assert_eq!(spring.module_name(), SPRING_MODULE_NAME);
+        assert_eq!(spring.module_version(), SPRING_MODULE_VERSION);
         assert_eq!(spring.base_supported_apis().len(), 35);
         assert!(!spring.base_supported_apis().contains(&ACCOUNT_QUERIES_PATH));
         assert!(
@@ -1600,6 +2115,54 @@ mod tests {
                 ModuleRoute::override_core(SUPPORTED_APIS_PATH, RouteMethods::GetOrPost, noop),
                 "reserved",
             ),
+            (
+                ModuleRoute::override_core(
+                    "/v1/chain/push_transaction",
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
+                "intake",
+            ),
+            (
+                ModuleRoute::override_core(
+                    "/v1/chain/push_transactions",
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
+                "intake",
+            ),
+            (
+                ModuleRoute::override_core(
+                    "/v1/chain/send_transaction",
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
+                "intake",
+            ),
+            (
+                ModuleRoute::override_core(
+                    "/v1/chain/send_transaction2",
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
+                "intake",
+            ),
+            (
+                ModuleRoute::override_core(
+                    "/v1/chain/compute_transaction",
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
+                "intake",
+            ),
+            (
+                ModuleRoute::override_core(
+                    "/v1/chain/send_read_only_transaction",
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
+                "intake",
+            ),
         ];
         for (r, tag) in &bad {
             let err = validate_route("test_v0", r).expect_err(tag);
@@ -1611,6 +2174,10 @@ mod tests {
                     | (&"rns", RouteRegistryError::ReservedNamespace { .. })
                     | (&"ovr", RouteRegistryError::OverrideTargetNotCore { .. })
                     | (&"gated", RouteRegistryError::OverrideGatedCoreRoute { .. })
+                    | (
+                        &"intake",
+                        RouteRegistryError::OverrideProtectedIntakeRoute { .. }
+                    )
                     | (&"reserved", RouteRegistryError::ReservedRoute { .. })
             );
             assert!(matched, "{tag}: {err}");
@@ -1618,37 +2185,138 @@ mod tests {
     }
 
     #[test]
-    fn error_scope_is_restored_after_each_request() {
-        fn rule(raw: &str) -> Option<SpringErrorClass> {
-            raw.contains("needle")
-                .then_some(SpringErrorClass::UnsupportedFeature)
+    fn assertion_code_scope_maps_only_contract_assertion_codes_and_restores_on_drop() {
+        fn mapper(code: u64) -> Option<AssertionCodeMapping> {
+            match code {
+                42 => Some(AssertionCodeMapping::new(
+                    AssertionHttpStatus::Conflict,
+                    "custom conflict",
+                )),
+                99 => Some(AssertionCodeMapping::new(
+                    AssertionHttpStatus::UnprocessableEntity,
+                    "x".repeat(MAX_MODULE_ERROR_DETAIL_BYTES * 3),
+                )),
+                _ => None,
+            }
         }
-        let registry = ChainRouteRegistry::assemble("test_v0", &[], Some(rule));
-        assert!(classify_validation_with_active_profile("needle").is_none());
+        let registry =
+            ChainRouteRegistry::assemble("test_v0", "test-mod", "0.1.0", &[], Some(mapper));
+        let host_abort_code = "WASM trap on acct <= acct::act: HostAbort { message: \"assertion failure with error code: 42\" }";
+        assert!(classify_assertion_code_with_active_profile(host_abort_code).is_none());
         {
             let _scope = registry.enter_error_scope().expect("scope");
+            // 1. Contract eosio_assert_code HostAbort maps to allowed status + bounded message.
             assert_eq!(
-                classify_validation_with_active_profile("needle here"),
-                Some(SpringRpcError::UnsupportedFeature("needle here".into()))
+                classify_assertion_code_with_active_profile(host_abort_code),
+                Some(SpringRpcError::MappedAssertionCode {
+                    http_code: 409,
+                    detail: "custom conflict".into(),
+                })
             );
-            // Contract payloads keep core's anti-spoofing classification.
+            // 2. Unwrapped assertion code also maps; oversized message is truncated safely.
+            let mapped = classify_assertion_code_with_active_profile(
+                "block validation failed at height 7: assertion failure with error code: 99",
+            )
+            .expect("mapped 99");
+            match mapped {
+                SpringRpcError::MappedAssertionCode { http_code, detail } => {
+                    assert_eq!(http_code, 422);
+                    assert_eq!(detail.len(), MAX_MODULE_ERROR_DETAIL_BYTES);
+                }
+                other => panic!("unexpected variant: {other:?}"),
+            }
+            // 3. Unmapped code returns None (falls back to Spring 500 EosioAssertCodeException).
             assert!(
-                classify_validation_with_active_profile(
-                    "WASM trap on a <= b::c: HostAbort { message: \"needle\" }"
+                classify_assertion_code_with_active_profile(
+                    "WASM trap on acct <= acct::act: HostAbort { message: \"assertion failure with error code: 777\" }"
                 )
                 .is_none()
             );
+            // 4. eosio_assert_message spoofing an error code string is NEVER offered to mapper.
+            assert!(
+                classify_assertion_code_with_active_profile(
+                    "WASM trap on acct <= acct::act: HostAbort { message: \"assertion failure with message: assertion failure with error code: 42\" }"
+                )
+                .is_none()
+            );
+            // 5. Non-assertion HostAborts, non-HostAbort WASM traps, and core errors are NEVER offered.
+            for non_assert_code in [
+                "WASM trap on acct <= acct::act: HostAbort { message: \"missing authority of alice\" }",
+                "WASM trap on acct <= acct::act: HostAbort { message: \"abort() called\" }",
+                "WASM trap on acct <= acct::act: HostAbort { message: \"transaction execution deadline exceeded\" }",
+                "WASM trap on acct <= acct::act: HostAbort { message: \"assertion failure with error code: 42 extra\" }",
+                "WASM trap on acct <= acct::act: DeadlineExceeded",
+                "WASM trap on acct <= acct::act: Unreachable",
+                "missing authority of alice",
+                "duplicate transaction 0000",
+                "deadline exceeded",
+            ] {
+                assert!(
+                    classify_assertion_code_with_active_profile(non_assert_code).is_none(),
+                    "must not map {non_assert_code:?}"
+                );
+            }
         }
-        assert!(classify_validation_with_active_profile("needle").is_none());
+        assert!(classify_assertion_code_with_active_profile(host_abort_code).is_none());
     }
 
     #[test]
-    fn panicking_error_classifier_falls_back_to_core_without_crashing() {
-        fn panicking_rule(_raw: &str) -> Option<SpringErrorClass> {
-            panic!("classifier bug must not crash HTTP worker");
+    fn panicking_assertion_code_mapper_falls_back_to_core_without_crashing() {
+        fn panicking_mapper(_code: u64) -> Option<AssertionCodeMapping> {
+            panic!("mapper bug must not crash HTTP worker");
         }
-        let registry = ChainRouteRegistry::assemble("test_v0", &[], Some(panicking_rule));
+        let registry = ChainRouteRegistry::assemble(
+            "test_v0",
+            "test-mod",
+            "0.1.0",
+            &[],
+            Some(panicking_mapper),
+        );
         let _scope = registry.enter_error_scope().expect("scope");
-        assert!(classify_validation_with_active_profile("some validation error").is_none());
+        assert!(
+            classify_assertion_code_with_active_profile(
+                "WASM trap on acct <= acct::act: HostAbort { message: \"assertion failure with error code: 42\" }"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn assertion_http_status_allowlist_excludes_core_error_statuses() {
+        for allowed in [400, 404, 409, 422, 500] {
+            assert_eq!(
+                AssertionHttpStatus::from_u16(allowed).map(AssertionHttpStatus::as_u16),
+                Some(allowed)
+            );
+        }
+        for forbidden in [
+            200, 202, 302, 401, 403, 405, 408, 413, 429, 431, 502, 503, 504,
+        ] {
+            assert!(
+                AssertionHttpStatus::from_u16(forbidden).is_none(),
+                "status {forbidden} must not be allowed for module assertion mapping"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_module_response_rejects_oversized_payload_with_fixed_500() {
+        let big = serde_json::json!({ "secret_payload": "X".repeat(2048) });
+        let (status, bytes) =
+            encode_bounded_module_response(200, &big, 256, "/v1/test_v0/oversized");
+        assert_eq!(status, 500);
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).expect("valid error JSON");
+        assert_eq!(err.code, 500);
+        assert_eq!(err.error.name, "chain_exception");
+        assert_eq!(
+            err.error.details[0].message,
+            MODULE_RESPONSE_TOO_LARGE_MESSAGE
+        );
+        assert_eq!(err.error.details[0].file, "antelope_node");
+        assert_eq!(err.error.details[0].line_number, 0);
+        assert_eq!(err.error.details[0].method, "/v1/test_v0/oversized");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(!text.contains("secret_payload"));
+        assert!(!text.contains("XXXX"));
     }
 }
