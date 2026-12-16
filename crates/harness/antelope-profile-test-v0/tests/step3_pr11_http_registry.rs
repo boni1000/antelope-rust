@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_chain::{
     AccountQueryInfo, Asset, ChainError, ChainInfoSnapshot, CurrencyStats, ProducersQueryRequest,
@@ -25,10 +26,13 @@ use antelope_chain::{
 };
 use antelope_node::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiServer, SpringErrorResponse,
+    current_request_context,
 };
 use antelope_node::http_routes::{
-    ChainRouteRegistry, ModuleRoute, ModuleRouteKind, ModuleRouteRequest, ModuleRouteResponse,
-    ProfileHttpRoutes, RouteMethods, RouteOwner, RouteRegistryError,
+    AssertionCodeMapping, ChainRouteRegistry, MAX_MODULE_ERROR_DETAIL_BYTES,
+    MAX_MODULE_INTAKE_CALLS_PER_REQUEST, MAX_MODULE_READ_CALLS_PER_REQUEST,
+    MODULE_RESPONSE_TOO_LARGE_MESSAGE, ModuleRoute, ModuleRouteKind, ModuleRouteRequest,
+    ModuleRouteResponse, ProfileHttpRoutes, RouteMethods, RouteOwner, RouteRegistryError,
 };
 use antelope_node::monitor::{
     BlockLogBoundsFn, MonitorConfig, MonitorServer, TelemetryHub, TelemetryInit,
@@ -38,14 +42,17 @@ use antelope_node::{
     ProfileValidationError, ResolvedProfile, reject_unclaimed_extension_keys, run,
 };
 use antelope_primitives::{
-    BlockSlot, ChainSpec, Checksum256, Name, PROFILE_INTERFACE_VERSION, PackedTransaction,
-    SignedBlock, TimingSpec, Transaction, WirePublicKey,
+    BlockSlot, ChainSpec, Checksum256, FcEncode, FcWriter, Name, PROFILE_INTERFACE_VERSION,
+    PackedTransaction, SignedBlock, TimingSpec, Transaction, TransactionHeader, WirePublicKey,
 };
 use antelope_profile_test_v0::http_routes::{
-    TEST_V0_CHAIN_PING_ROUTE, TEST_V0_FROZEN_ACCOUNT_MARKER, TEST_V0_GET_INFO_PROFILE_FIELD,
-    TEST_V0_OVERRIDDEN_CORE_ROUTE, TEST_V0_PROFILE_INFO_ROUTE,
+    TEST_V0_CHAIN_PING_ROUTE, TEST_V0_FROZEN_ACCOUNT_ASSERT_CODE, TEST_V0_FROZEN_ACCOUNT_MESSAGE,
+    TEST_V0_GET_INFO_PROFILE_FIELD, TEST_V0_NOT_FOUND_ASSERT_CODE, TEST_V0_OVERRIDDEN_CORE_ROUTE,
+    TEST_V0_PROFILE_INFO_ROUTE, TEST_V0_SUBMIT_TX_ROUTE, TEST_V0_UNPROCESSABLE_ASSERT_CODE,
 };
-use antelope_profile_test_v0::{TEST_V0_MODULE, TEST_V0_PROFILE_ID};
+use antelope_profile_test_v0::{
+    TEST_V0_MODULE, TEST_V0_MODULE_NAME, TEST_V0_MODULE_VERSION, TEST_V0_PROFILE_ID,
+};
 use clap::Parser;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -123,27 +130,94 @@ fn sample_info() -> ChainInfoSnapshot {
     }
 }
 
-fn frozen_reason() -> String {
-    format!("{TEST_V0_FROZEN_ACCOUNT_MARKER}: frozenacct may not be queried")
-}
-
-fn spoof_reason() -> String {
+fn assert_code_host_abort(code: u64) -> String {
     format!(
-        "WASM trap on spoofacct <= spoofacct::act: HostAbort {{ message: \"assertion failure with message: {TEST_V0_FROZEN_ACCOUNT_MARKER}\" }}"
+        "WASM trap on acct <= acct::act: HostAbort {{ message: \"assertion failure with error code: {code}\" }}"
     )
 }
 
-/// Minimal chain service: a fixed `get_info`, chain validation errors for two marker accounts,
-/// and an optionally slow `get_info` for timeout checks.
+fn spoof_assert_message_host_abort(code: u64) -> String {
+    format!(
+        "WASM trap on spoofacct <= spoofacct::act: HostAbort {{ message: \"assertion failure with message: assertion failure with error code: {code}\" }}"
+    )
+}
+
+fn sample_packed_tx_json() -> String {
+    let trx = Transaction {
+        header: TransactionHeader {
+            expiration: 1_700_000_060,
+            ref_block_num: 1,
+            ref_block_prefix: 2,
+            max_net_usage_words: antelope_primitives::VarUint32(0),
+            max_cpu_usage_ms: 0,
+            delay_sec: antelope_primitives::VarUint32(0),
+        },
+        context_free_actions: Vec::new(),
+        actions: Vec::new(),
+        transaction_extensions: Vec::new(),
+    };
+    let mut writer = FcWriter::new();
+    trx.fc_encode(&mut writer).expect("encode tx");
+    let packed_trx_bytes = writer.into_bytes();
+    let packed_hex = packed_trx_bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    json!({
+        "signatures": [],
+        "compression": "none",
+        "packed_context_free_data": "",
+        "packed_trx": packed_hex,
+    })
+    .to_string()
+}
+
+fn sample_tx_trace() -> TransactionTrace {
+    TransactionTrace {
+        id: Checksum256::from_bytes([0xAB; 32]),
+        block_num: 4242,
+        block_time: BlockSlot::new(1000),
+        receipt: None,
+        net_usage: 0,
+        scheduled: false,
+        action_traces: Vec::new(),
+    }
+}
+
+/// Minimal chain service: configurable `get_info`, assertion-code / `HostAbort` / core error
+/// cases on `get_account` and `push_transaction`, call counters, and optional `RequestContext`
+/// recording.
 struct Pr11Service {
     get_info_delay: Option<Duration>,
+    head_block_num: AtomicU32,
+    advance_head_per_read: bool,
+    info_calls: AtomicUsize,
+    push_calls: AtomicUsize,
+    compute_calls: AtomicUsize,
+    push_error: Mutex<Option<ChainError>>,
+    observed_deadlines: Mutex<Vec<Instant>>,
+    observed_cancel_ptrs: Mutex<Vec<usize>>,
 }
 
 impl Pr11Service {
     fn new() -> Self {
         Self {
             get_info_delay: None,
+            head_block_num: AtomicU32::new(4242),
+            advance_head_per_read: false,
+            info_calls: AtomicUsize::new(0),
+            push_calls: AtomicUsize::new(0),
+            compute_calls: AtomicUsize::new(0),
+            push_error: Mutex::new(None),
+            observed_deadlines: Mutex::new(Vec::new()),
+            observed_cancel_ptrs: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_push_error(err: ChainError) -> Self {
+        let svc = Self::new();
+        *svc.push_error.lock().unwrap() = Some(err);
+        svc
     }
 }
 
@@ -157,10 +231,18 @@ impl ChainApiService for Pr11Service {
     }
 
     fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+        self.info_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(delay) = self.get_info_delay {
             std::thread::sleep(delay);
         }
-        Ok(sample_info())
+        let mut info = sample_info();
+        let bn = if self.advance_head_per_read {
+            self.head_block_num.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.head_block_num.load(Ordering::Relaxed)
+        };
+        info.head_block_num = bn;
+        Ok(info)
     }
 
     fn get_signed_block(&self, _lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
@@ -169,8 +251,30 @@ impl ChainApiService for Pr11Service {
 
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
         let reason = match account.to_string().as_str() {
-            "frozenacct" => frozen_reason(),
-            "spoofacct" => spoof_reason(),
+            "frozenacct" => assert_code_host_abort(TEST_V0_FROZEN_ACCOUNT_ASSERT_CODE),
+            "notfoundacct" => assert_code_host_abort(TEST_V0_NOT_FOUND_ASSERT_CODE),
+            "badinputacct" => assert_code_host_abort(TEST_V0_UNPROCESSABLE_ASSERT_CODE),
+            "unmappedacct" => assert_code_host_abort(999_999),
+            "spoofacct" => spoof_assert_message_host_abort(TEST_V0_FROZEN_ACCOUNT_ASSERT_CODE),
+            "authabort" => {
+                "WASM trap on authabort <= authabort::act: HostAbort { message: \"missing authority of alice\" }".to_owned()
+            }
+            "plainabort" => {
+                "WASM trap on plainabort <= plainabort::act: HostAbort { message: \"abort() called\" }".to_owned()
+            }
+            "deadabort" => {
+                "WASM trap on deadabort <= deadabort::act: HostAbort { message: \"transaction execution deadline exceeded\" }".to_owned()
+            }
+            "coreauth" => "missing authority of alice".to_owned(),
+            "coredup" => "duplicate transaction 1111".to_owned(),
+            "coredead" => "deadline exceeded".to_owned(),
+            "coreoverload" => {
+                return Err(ApiError::Spring(
+                    antelope_node::http_api::SpringRpcError::ServiceUnavailable(
+                        "server overloaded".into(),
+                    ),
+                ));
+            }
             other => return Err(ApiError::UnknownAccount(other.to_owned())),
         };
         Err(ApiError::from(ChainError::ValidationFailed {
@@ -232,7 +336,26 @@ impl ChainApiService for Pr11Service {
         _packed_trx: &PackedTransaction,
         _read_only: bool,
     ) -> Result<TransactionTrace, ApiError> {
-        unused()
+        self.push_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(ctx) = current_request_context() {
+            self.observed_deadlines.lock().unwrap().push(ctx.deadline);
+            self.observed_cancel_ptrs
+                .lock()
+                .unwrap()
+                .push(Arc::as_ptr(&ctx.cancel) as usize);
+        }
+        if let Some(err) = self.push_error.lock().unwrap().clone() {
+            return Err(ApiError::from(err));
+        }
+        Ok(sample_tx_trace())
+    }
+
+    fn compute_transaction(
+        &self,
+        _packed_trx: &PackedTransaction,
+    ) -> Result<TransactionTrace, ApiError> {
+        self.compute_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(sample_tx_trace())
     }
 }
 
@@ -341,7 +464,8 @@ async fn spring_route_table_and_supported_apis_byte_identical_with_test_v0_compi
         stock.base_supported_apis()
     );
     assert!(with_test_v0.declared_overrides().is_empty());
-    assert!(!with_test_v0.has_chain_error_rules());
+    assert!(with_test_v0.declared_intake_delegations().is_empty());
+    assert!(!with_test_v0.has_assertion_code_mapper());
     assert!(
         stock
             .route_table()
@@ -378,7 +502,7 @@ async fn spring_route_table_and_supported_apis_byte_identical_with_test_v0_compi
                     .expect("bind"),
             );
         }
-        let probes: [(&str, &str, &str); 12] = [
+        let probes: [(&str, &str, &str); 13] = [
             ("GET", "/v1/node/get_supported_apis", ""),
             ("POST", "/v1/node/get_supported_apis", "{}"),
             ("GET", TEST_V0_OVERRIDDEN_CORE_ROUTE, ""),
@@ -387,6 +511,7 @@ async fn spring_route_table_and_supported_apis_byte_identical_with_test_v0_compi
             ("POST", TEST_V0_PROFILE_INFO_ROUTE, "{}"),
             ("POST", TEST_V0_CHAIN_PING_ROUTE, "{}"),
             ("GET", TEST_V0_CHAIN_PING_ROUTE, ""),
+            ("POST", TEST_V0_SUBMIT_TX_ROUTE, "{}"),
             (
                 "POST",
                 "/v1/chain/get_account",
@@ -438,11 +563,23 @@ async fn spring_route_table_and_supported_apis_byte_identical_with_test_v0_compi
 async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
     let registry = test_v0_registry();
     assert_eq!(registry.profile_id(), TEST_V0_PROFILE_ID);
-    assert!(registry.has_chain_error_rules());
+    assert_eq!(registry.module_name(), TEST_V0_MODULE_NAME);
+    assert_eq!(registry.module_version(), TEST_V0_MODULE_VERSION);
+    assert!(registry.has_assertion_code_mapper());
     let overrides = registry.declared_overrides();
     assert_eq!(overrides.len(), 1);
     assert_eq!(overrides[0].profile_id, TEST_V0_PROFILE_ID);
+    assert_eq!(overrides[0].module_name, TEST_V0_MODULE_NAME);
+    assert_eq!(overrides[0].module_version, TEST_V0_MODULE_VERSION);
     assert_eq!(overrides[0].path, TEST_V0_OVERRIDDEN_CORE_ROUTE);
+    assert!(!overrides[0].allow_intake_delegation);
+
+    let delegations = registry.declared_intake_delegations();
+    assert_eq!(delegations.len(), 1);
+    assert_eq!(delegations[0].profile_id, TEST_V0_PROFILE_ID);
+    assert_eq!(delegations[0].module_name, TEST_V0_MODULE_NAME);
+    assert_eq!(delegations[0].module_version, TEST_V0_MODULE_VERSION);
+    assert_eq!(delegations[0].path, TEST_V0_SUBMIT_TX_ROUTE);
 
     let table = registry.route_table();
     let owner_of = |path: &str| {
@@ -465,6 +602,13 @@ async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
             kind: ModuleRouteKind::Override
         })
     );
+    assert_eq!(
+        owner_of(TEST_V0_SUBMIT_TX_ROUTE),
+        Some(RouteOwner::Profile {
+            profile_id: TEST_V0_PROFILE_ID,
+            kind: ModuleRouteKind::Add
+        })
+    );
     // Every other core route is untouched and still core-owned.
     let stock = ChainRouteRegistry::spring().route_table();
     for row in &stock {
@@ -472,7 +616,7 @@ async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
             assert!(table.contains(row), "core route changed: {row:?}");
         }
     }
-    assert_eq!(table.len(), stock.len() + 2);
+    assert_eq!(table.len(), stock.len() + 3);
 
     let test_v0 = HttpApiServer::bind(
         config_with(Arc::clone(&registry)),
@@ -496,20 +640,47 @@ async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
         assert_eq!(val["route"], TEST_V0_PROFILE_INFO_ROUTE);
         assert_eq!(val["method"], method);
         assert_eq!(val["head_block_num"], 4242);
+        assert_eq!(val["read_block_num"], 4242);
         assert_eq!(val["body_bytes"], body.len());
     }
-    // Trailing slashes normalize exactly like core routes; any other spelling is unknown.
+    // Trailing slashes normalize exactly like core routes; any non-canonical spelling (percent-
+    // encoded, dot-segment, doubled slash, upper-case) of BOTH module routes AND overridden core
+    // routes MUST answer 404.
     let (status, _) = call(t, "GET", "/v1/test_v0/get_profile_info/", "").await;
     assert_eq!(status, 200);
-    for spelling in [
-        "/v1/TEST_V0/get_profile_info",
-        "/v1/test_v0/get%5Fprofile_info",
-        "/v1/test_v0/./get_profile_info",
-        "/v1/chain/../test_v0/get_profile_info",
-        "//v1/test_v0/get_profile_info",
+    for (method, spelling) in [
+        // Module route under `/v1/<own_profile_id>/*`
+        ("GET", "/v1/TEST_V0/get_profile_info"),
+        ("GET", "/v1/test_v0/GET_PROFILE_INFO"),
+        ("GET", "/v1/test_v0/%67et_profile_info"),
+        ("GET", "/v1/test_v0/get%5Fprofile_info"),
+        ("GET", "/v1/test_v0/./get_profile_info"),
+        ("GET", "/v1/chain/../test_v0/get_profile_info"),
+        ("GET", "/v1/test_v0//get_profile_info"),
+        ("GET", "//v1/test_v0/get_profile_info"),
+        // Module route under `/v1/chain/*`
+        ("POST", "/v1/CHAIN/test_v0_ping"),
+        ("POST", "/v1/chain/TEST_V0_PING"),
+        ("POST", "/v1/chain/%74est_v0_ping"),
+        ("POST", "/v1/chain/foo/../test_v0_ping"),
+        ("POST", "/v1/chain//test_v0_ping"),
+        // Overridden core route (`/v1/chain/get_info`)
+        ("GET", "/v1/CHAIN/get_info"),
+        ("GET", "/v1/chain/GET_INFO"),
+        ("GET", "/v1/chain/%67et_info"),
+        ("GET", "/v1/chain/%70/../get_info"),
+        ("GET", "/v1/chain/foo/../get_info"),
+        ("GET", "/v1/chain/./get_info"),
+        ("GET", "/v1/chain//get_info"),
+        ("GET", "//v1/chain/get_info"),
+        // Protected intake route non-canonical spellings
+        ("POST", "/v1/CHAIN/push_transaction"),
+        ("POST", "/v1/chain/%70ush_transaction"),
+        ("POST", "/v1/chain/foo/../push_transaction"),
+        ("POST", "/v1/chain//push_transaction"),
     ] {
-        let (status, val) = call(t, "GET", spelling, "").await;
-        assert_eq!(status, 404, "{spelling}: {val}");
+        let (status, val) = call(t, method, spelling, "{}").await;
+        assert_eq!(status, 404, "{method} {spelling}: {val}");
         assert_canonical_error(&val, 404, &[]);
     }
 
@@ -549,6 +720,7 @@ async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
         .chain([
             TEST_V0_PROFILE_INFO_ROUTE.to_owned(),
             TEST_V0_CHAIN_PING_ROUTE.to_owned(),
+            TEST_V0_SUBMIT_TX_ROUTE.to_owned(),
         ])
         .collect();
     expected.sort();
@@ -560,31 +732,72 @@ async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
         .collect();
     assert_eq!(listed, expected);
 
-    // E. Profile-scoped error rule: canonical class, verbatim detail, canonical envelope.
+    // E. Profile-scoped assertion-code error mapping: contract `eosio_assert_code` `HostAbort`
+    //    maps to allowed HTTP statuses (409/404/422) under `test_v0` only; unmapped codes,
+    //    `eosio_assert_message` spoofs, non-assertion `HostAbort`s, and core error classes stay
+    //    strictly under core's Spring classification.
     let frozen = r#"{"account_name":"frozenacct"}"#;
     let (status, val) = call(t, "POST", "/v1/chain/get_account", frozen).await;
-    assert_eq!(status, 401, "{val}");
-    let err = assert_canonical_error(&val, 401, &[]);
-    assert_eq!(err.message, "UnAuthorized");
-    assert_eq!(err.error.code, 3_090_003);
-    assert_eq!(err.error.name, "unsatisfied_authorization");
-    assert_eq!(err.error.details[0].message, frozen_reason());
+    assert_eq!(status, 409, "{val}");
+    let err = assert_canonical_error(&val, 409, &[]);
+    assert_eq!(err.message, "Conflict");
+    assert_eq!(err.error.code, 3_050_004);
+    assert_eq!(err.error.name, "eosio_assert_code_exception");
+    assert_eq!(err.error.details[0].message, TEST_V0_FROZEN_ACCOUNT_MESSAGE);
     assert_eq!(err.error.details[0].method, "/v1/chain/get_account");
-    // Spring keeps today's exact classification (fallback `action_validate_exception`).
+
+    // Spring keeps today's exact classification (`eosio_assert_code_exception`, HTTP 500).
     let (status, val) = call(s, "POST", "/v1/chain/get_account", frozen).await;
     assert_eq!(status, 500, "{val}");
     let err = assert_canonical_error(&val, 500, &[]);
-    assert_eq!(err.error.code, 3_050_000);
-    assert_eq!(err.error.name, "action_validate_exception");
+    assert_eq!(err.error.code, 3_050_004);
+    assert_eq!(err.error.name, "eosio_assert_code_exception");
 
-    // Contract-originated payloads keep core's anti-spoofing order under both profiles.
-    let spoof = r#"{"account_name":"spoofacct"}"#;
-    for addr in [t, s] {
-        let (status, val) = call(addr, "POST", "/v1/chain/get_account", spoof).await;
-        assert_eq!(status, 500, "{val}");
-        let err = assert_canonical_error(&val, 500, &[]);
-        assert_eq!(err.error.code, 3_050_003);
-        assert_eq!(err.error.name, "eosio_assert_message_exception");
+    // Additional mapped assertion codes (404, 422) and unmapped code (500 fallback).
+    for (acct, expected_t_status) in [
+        ("notfoundacct", 404),
+        ("badinputacct", 422),
+        ("unmappedacct", 500),
+    ] {
+        let body = format!(r#"{{"account_name":"{acct}"}}"#);
+        let (status, val) = call(t, "POST", "/v1/chain/get_account", &body).await;
+        assert_eq!(status, expected_t_status, "{acct} under test_v0: {val}");
+        let err = assert_canonical_error(&val, expected_t_status, &[]);
+        assert_eq!(err.error.code, 3_050_004);
+        assert_eq!(err.error.name, "eosio_assert_code_exception");
+
+        let (status, val) = call(s, "POST", "/v1/chain/get_account", &body).await;
+        assert_eq!(status, 500, "{acct} under spring: {val}");
+        assert_canonical_error(&val, 500, &[]);
+    }
+
+    // Explicit HostAbort + core error class protection:
+    // - `eosio_assert_message` spoofing `"assertion failure with error code: 4242001"` -> 500 `3050003`
+    // - non-assertion `HostAbort` (`missing authority`, `abort() called`, `deadline`) -> core status
+    // - core error classes (`auth`, `duplicate`, `deadline`, `overload`) -> core status unchanged
+    for (acct, expected_status, expected_code, expected_name) in [
+        (
+            "spoofacct",
+            500,
+            3_050_003,
+            "eosio_assert_message_exception",
+        ),
+        ("authabort", 401, 3_090_003, "unsatisfied_authorization"),
+        ("plainabort", 500, 3_050_008, "abort_called"),
+        ("deadabort", 408, 3_080_006, "deadline_exception"),
+        ("coreauth", 401, 3_090_003, "unsatisfied_authorization"),
+        ("coredup", 409, 3_040_008, "tx_duplicate"),
+        ("coredead", 408, 3_080_006, "deadline_exception"),
+        ("coreoverload", 503, 3_000_000, "chain_exception"),
+    ] {
+        let body = format!(r#"{{"account_name":"{acct}"}}"#);
+        for addr in [t, s] {
+            let (status, val) = call(addr, "POST", "/v1/chain/get_account", &body).await;
+            assert_eq!(status, expected_status, "{acct}: {val}");
+            let err = assert_canonical_error(&val, expected_status, &[]);
+            assert_eq!(err.error.code, expected_code, "{acct}: {val}");
+            assert_eq!(err.error.name, expected_name, "{acct}: {val}");
+        }
     }
 
     // F. Under spring every test_v0 route is an unknown endpoint.
@@ -592,6 +805,7 @@ async fn test_v0_routes_override_and_error_mapping_active_only_under_test_v0() {
         ("GET", TEST_V0_PROFILE_INFO_ROUTE),
         ("POST", TEST_V0_PROFILE_INFO_ROUTE),
         ("POST", TEST_V0_CHAIN_PING_ROUTE),
+        ("POST", TEST_V0_SUBMIT_TX_ROUTE),
     ] {
         let (status, val) = call(s, method, path, "{}").await;
         assert_eq!(status, 404, "{path}: {val}");
@@ -624,7 +838,7 @@ impl RouteProbeModule {
             },
             routes: ProfileHttpRoutes {
                 routes,
-                chain_error_classifier: None,
+                assertion_code_mapper: None,
             },
         }
     }
@@ -837,6 +1051,47 @@ fn startup_refuses_reserved_shadowing_and_undeclared_collisions() {
         );
     }
 
+    // E2. Protected transaction intake routes are NEVER overridable (all 5 single-tx routes
+    //     plus batch `push_transactions`), including under non-canonical spellings.
+    for path in [
+        "/v1/chain/push_transaction",
+        "/v1/chain/push_transactions",
+        "/v1/chain/send_transaction",
+        "/v1/chain/send_transaction2",
+        "/v1/chain/compute_transaction",
+        "/v1/chain/send_read_only_transaction",
+    ] {
+        for methods in [GetOrPost, PostOnly, GetOnly] {
+            let err = refusal(
+                "pr11probe",
+                leak(ModuleRoute::override_core(path, methods, ok_handler)),
+            );
+            assert!(
+                matches!(err, RouteRegistryError::OverrideProtectedIntakeRoute { .. }),
+                "{path} {methods:?}: {err}"
+            );
+        }
+    }
+    for non_canon in [
+        "/v1/chain/%70ush_transaction",
+        "/v1/CHAIN/push_transaction",
+        "/v1/chain/push_transaction/",
+        "/v1/chain//push_transaction",
+        "/v1/chain/foo/../send_transaction",
+        "/v1/chain/SEND_TRANSACTION2",
+        "/v1/chain/%63ompute_transaction",
+        "/v1/chain/send_read_only_transaction/",
+    ] {
+        let err = refusal(
+            "pr11probe",
+            leak(ModuleRoute::override_core(non_canon, PostOnly, ok_handler)),
+        );
+        assert!(
+            matches!(err, RouteRegistryError::NonCanonicalPath { .. }),
+            "{non_canon}: {err}"
+        );
+    }
+
     // F. Duplicate declarations within one module, and collisions between two modules.
     static DUPLICATE: [ModuleRoute; 2] = [
         ModuleRoute::add("/v1/chain/pr11_dup", RouteMethods::PostOnly, ok_handler),
@@ -1044,14 +1299,11 @@ async fn test_v0_routes_inherit_core_middleware_limits_and_never_leak() {
     handle.wait_stopped().await.expect("stop");
 
     // 408: a slow module route is timed out and cancelled by core.
-    let slow = HttpApiServer::bind(
-        cfg,
-        Arc::new(Pr11Service {
-            get_info_delay: Some(Duration::from_millis(1500)),
-        }),
-    )
-    .await
-    .expect("bind slow");
+    let mut slow_svc = Pr11Service::new();
+    slow_svc.get_info_delay = Some(Duration::from_millis(1500));
+    let slow = HttpApiServer::bind(cfg, Arc::new(slow_svc))
+        .await
+        .expect("bind slow");
     for route in [TEST_V0_PROFILE_INFO_ROUTE, TEST_V0_OVERRIDDEN_CORE_ROUTE] {
         let raw = raw_exchange(slow.local_addr(), &request("POST", route, "{}", "")).await;
         let (status, _, body) = split_response(&raw);
@@ -1116,13 +1368,26 @@ fn oversized_core_call_handler(
         .map(|(status, val)| ModuleRouteResponse::with_status(status, val))
 }
 
-fn panicking_classifier(_reason: &str) -> Option<antelope_node::http_routes::SpringErrorClass> {
-    panic!("classifier panic at crates/secret/src/err.rs:99 with Bearer {PRODUCER_TOKEN}");
+fn panicking_assertion_mapper(_code: u64) -> Option<AssertionCodeMapping> {
+    panic!("mapper panic at crates/secret/src/err.rs:99 with Bearer {PRODUCER_TOKEN}");
+}
+
+fn oversized_response_handler(_: &ModuleRouteRequest<'_>) -> Result<ModuleRouteResponse, ApiError> {
+    Ok(ModuleRouteResponse::ok(json!({
+        "leaked_secret": PRODUCER_TOKEN,
+        "blob": "Z".repeat(8192),
+    })))
+}
+
+fn bounded_ok_response_handler(
+    _: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    Ok(ModuleRouteResponse::ok(json!({ "ok": true })))
 }
 
 #[tokio::test]
 async fn module_route_errors_and_panics_are_sanitized_into_canonical_envelope() {
-    static ROUTES: [ModuleRoute; 6] = [
+    static ROUTES: [ModuleRoute; 8] = [
         ModuleRoute::add(
             "/v1/pr11probe/panic",
             RouteMethods::GetOrPost,
@@ -1153,15 +1418,26 @@ async fn module_route_errors_and_panics_are_sanitized_into_canonical_envelope() 
             RouteMethods::GetOrPost,
             oversized_core_call_handler,
         ),
+        ModuleRoute::add(
+            "/v1/pr11probe/oversized_response",
+            RouteMethods::GetOrPost,
+            oversized_response_handler,
+        ),
+        ModuleRoute::add(
+            "/v1/pr11probe/small_response",
+            RouteMethods::GetOrPost,
+            bounded_ok_response_handler,
+        ),
     ];
     let mut probe = RouteProbeModule::new("pr11probe", &ROUTES);
-    probe.routes.chain_error_classifier = Some(panicking_classifier);
+    probe.routes.assertion_code_mapper = Some(panicking_assertion_mapper);
     let profiles = ProfileRegistry::new(&[&probe]).expect("profile registry");
     let registry = Arc::new(
         ChainRouteRegistry::build(&profiles, resolve(&profiles, "pr11probe")).expect("registry"),
     );
     let mut cfg = config_with(registry);
     cfg.max_body_bytes = 512;
+    cfg.max_module_response_bytes = 2048;
     cfg.producer_api_token = Some(PRODUCER_TOKEN.into());
     cfg.enable_producer_api = true;
     let handle = HttpApiServer::bind(cfg, Arc::new(Pr11Service::new()))
@@ -1179,6 +1455,25 @@ async fn module_route_errors_and_panics_are_sanitized_into_canonical_envelope() 
     let (status, _) = call(addr, "GET", "/v1/chain/get_info", "").await;
     assert_eq!(status, 200);
 
+    // Oversized module response is rejected BEFORE writing with HTTP 500 + fixed safe body
+    // (no truncation, no payload/secret leak), and subsequent requests succeed.
+    let (status, val) = call(addr, "GET", "/v1/pr11probe/oversized_response", "").await;
+    assert_eq!(status, 500, "{val}");
+    let err = assert_canonical_error(&val, 500, &secrets);
+    assert_eq!(err.error.name, "chain_exception");
+    assert_eq!(
+        err.error.details[0].message,
+        MODULE_RESPONSE_TOO_LARGE_MESSAGE
+    );
+    assert_eq!(
+        err.error.details[0].method,
+        "/v1/pr11probe/oversized_response"
+    );
+    assert!(!val.to_string().contains("ZZZZ"));
+    let (status, val) = call(addr, "GET", "/v1/pr11probe/small_response", "").await;
+    assert_eq!(status, 200, "{val}");
+    assert_eq!(val, json!({ "ok": true }));
+
     for path in ["/v1/pr11probe/redirect", "/v1/pr11probe/bogus_error"] {
         let (status, val) = call(addr, "GET", path, "").await;
         assert_eq!(status, 500, "{path}: {val}");
@@ -1189,7 +1484,7 @@ async fn module_route_errors_and_panics_are_sanitized_into_canonical_envelope() 
     let (status, val) = call(addr, "GET", "/v1/pr11probe/huge_error", "").await;
     assert_eq!(status, 400, "{val}");
     let err = assert_canonical_error(&val, 400, &secrets);
-    assert!(err.error.details[0].message.len() <= 1024);
+    assert!(err.error.details[0].message.len() <= MAX_MODULE_ERROR_DETAIL_BYTES);
     assert_eq!(err.error.details[0].method, "/v1/pr11probe/huge_error");
 
     let (status, val) = call(addr, "GET", "/v1/chain/pr11_core_probe", "").await;
@@ -1211,8 +1506,8 @@ async fn module_route_errors_and_panics_are_sanitized_into_canonical_envelope() 
     let err = assert_canonical_error(&val, 413, &secrets);
     assert_eq!(err.error.name, "invalid_http_request");
 
-    // A panicking profile `ChainErrorClassifier` is caught and falls back to core's Spring
-    // classification without crashing the worker or leaking the panic payload.
+    // A panicking profile `AssertionCodeMapper` is caught and falls back to core's Spring
+    // `eosio_assert_code_exception` (500) without crashing the worker or leaking the panic.
     let (status, val) = call(
         addr,
         "POST",
@@ -1222,8 +1517,8 @@ async fn module_route_errors_and_panics_are_sanitized_into_canonical_envelope() 
     .await;
     assert_eq!(status, 500, "{val}");
     let err = assert_canonical_error(&val, 500, &secrets);
-    assert_eq!(err.error.code, 3_050_000);
-    assert_eq!(err.error.name, "action_validate_exception");
+    assert_eq!(err.error.code, 3_050_004);
+    assert_eq!(err.error.name, "eosio_assert_code_exception");
     handle.wait_stopped().await.expect("stop");
 }
 
@@ -1316,7 +1611,7 @@ fn capture_banner(registry: &ChainRouteRegistry) -> String {
 }
 
 #[test]
-fn startup_banner_logs_each_declared_override_on_one_line() {
+fn startup_banner_logs_each_declared_override_and_delegation_with_module_version() {
     let logged = capture_banner(&test_v0_registry());
     let overrides: Vec<&str> = logged
         .lines()
@@ -1324,25 +1619,47 @@ fn startup_banner_logs_each_declared_override_on_one_line() {
         .collect();
     assert_eq!(overrides.len(), 1, "{logged}");
     assert!(
-        overrides[0].contains("profile=test_v0 path=/v1/chain/get_info methods=GET|POST"),
+        overrides[0].contains(&format!(
+            "profile={TEST_V0_PROFILE_ID} module={TEST_V0_MODULE_NAME} version={TEST_V0_MODULE_VERSION} path=/v1/chain/get_info methods=GET|POST intake_delegation=false"
+        )),
         "{}",
         overrides[0]
+    );
+    let delegations: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.contains("HTTP ROUTE INTAKE DELEGATION"))
+        .collect();
+    assert_eq!(delegations.len(), 1, "{logged}");
+    assert!(
+        delegations[0].contains(&format!(
+            "profile={TEST_V0_PROFILE_ID} module={TEST_V0_MODULE_NAME} version={TEST_V0_MODULE_VERSION} path={TEST_V0_SUBMIT_TX_ROUTE} methods=POST kind=add"
+        )),
+        "{}",
+        delegations[0]
     );
     let adds: Vec<&str> = logged
         .lines()
         .filter(|l| l.contains("HTTP ROUTE ADD"))
         .collect();
-    assert_eq!(adds.len(), 2, "{logged}");
+    assert_eq!(adds.len(), 3, "{logged}");
+    for path in [
+        TEST_V0_CHAIN_PING_ROUTE,
+        TEST_V0_PROFILE_INFO_ROUTE,
+        TEST_V0_SUBMIT_TX_ROUTE,
+    ] {
+        assert!(
+            adds.iter().any(|l| {
+                l.contains(&format!(
+                    "module={TEST_V0_MODULE_NAME} version={TEST_V0_MODULE_VERSION} path={path}"
+                ))
+            }),
+            "missing add banner for {path}: {logged}"
+        );
+    }
     assert!(
-        adds.iter()
-            .any(|l| l.contains("path=/v1/chain/test_v0_ping"))
-    );
-    assert!(
-        adds.iter()
-            .any(|l| l.contains("path=/v1/test_v0/get_profile_info"))
-    );
-    assert!(
-        logged.contains("HTTP ERROR RULES profile=test_v0"),
+        logged.contains(&format!(
+            "HTTP ASSERTION ERROR RULES profile={TEST_V0_PROFILE_ID} module={TEST_V0_MODULE_NAME} version={TEST_V0_MODULE_VERSION}"
+        )),
         "{logged}"
     );
 
@@ -1352,4 +1669,306 @@ fn startup_banner_logs_each_declared_override_on_one_line() {
         capture_banner(&spring_registry_with_test_v0_compiled_in()),
         ""
     );
+}
+
+// =============================================================================
+// 7. Restricted invoke_core_chain_route (read-only default, declared intake, caps, outer ctx)
+// =============================================================================
+
+fn undeclared_intake_handler(
+    req: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    let target = std::str::from_utf8(req.body())
+        .map_err(|_| ApiError::BadRequest("bad path".into()))?
+        .trim();
+    let tx = sample_packed_tx_json();
+    let (status, val) = req.invoke_core_chain_route(target, tx.as_bytes())?;
+    Ok(ModuleRouteResponse::with_status(status, val))
+}
+
+fn declared_double_intake_handler(
+    req: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    let tx = sample_packed_tx_json();
+    // 1st intake call succeeds (cap == 1).
+    let _first = req.invoke_core_chain_route("/v1/chain/push_transaction", tx.as_bytes())?;
+    // 2nd intake call in the same request MUST fail closed.
+    let (status, val) = req.invoke_core_chain_route("/v1/chain/send_transaction", tx.as_bytes())?;
+    Ok(ModuleRouteResponse::with_status(status, val))
+}
+
+fn declared_batch_intake_handler(
+    req: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    let batch = format!("[{}]", sample_packed_tx_json());
+    let (status, val) =
+        req.invoke_core_chain_route("/v1/chain/push_transactions", batch.as_bytes())?;
+    Ok(ModuleRouteResponse::with_status(status, val))
+}
+
+fn declared_single_intake_ctx_handler(
+    req: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    let outer_ctx = current_request_context().expect("outer RequestContext installed");
+    let tx = sample_packed_tx_json();
+    let (status, mut val) =
+        req.invoke_core_chain_route("/v1/chain/push_transaction", tx.as_bytes())?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "outer_cancel_ptr".to_owned(),
+            json!(Arc::as_ptr(&outer_ctx.cancel) as usize),
+        );
+    }
+    Ok(ModuleRouteResponse::with_status(status, val))
+}
+
+fn exact_read_cap_handler(req: &ModuleRouteRequest<'_>) -> Result<ModuleRouteResponse, ApiError> {
+    // Mixes `ModuleChainView::get_info` and `invoke_core_chain_route("/v1/chain/get_info")`
+    // up to the exact cap (`MAX_MODULE_READ_CALLS_PER_REQUEST`).
+    let half = MAX_MODULE_READ_CALLS_PER_REQUEST / 2;
+    let mut blocks = Vec::new();
+    for _ in 0..half {
+        let read = req.chain().get_info()?;
+        blocks.push(read.block_num);
+    }
+    for _ in half..MAX_MODULE_READ_CALLS_PER_REQUEST {
+        let _ = req.invoke_core_chain_route("/v1/chain/get_info", b"")?;
+    }
+    Ok(ModuleRouteResponse::ok(json!({
+        "reads": MAX_MODULE_READ_CALLS_PER_REQUEST,
+        "blocks": blocks,
+    })))
+}
+
+fn over_read_cap_handler(req: &ModuleRouteRequest<'_>) -> Result<ModuleRouteResponse, ApiError> {
+    for _ in 0..MAX_MODULE_READ_CALLS_PER_REQUEST {
+        let _ = req.invoke_core_chain_route("/v1/chain/get_info", b"")?;
+    }
+    // Call #17 MUST fail closed without hitting the service.
+    let _ = req.chain().get_info()?;
+    Ok(ModuleRouteResponse::ok(json!({ "unreachable": true })))
+}
+
+fn two_reads_block_num_handler(
+    req: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    let first = req.chain().get_info()?;
+    let second = req.chain().get_info()?;
+    Ok(ModuleRouteResponse::ok(json!({
+        "first_block_num": first.block_num,
+        "second_block_num": second.block_num,
+    })))
+}
+
+fn cancelled_before_intake_handler(
+    req: &ModuleRouteRequest<'_>,
+) -> Result<ModuleRouteResponse, ApiError> {
+    if let Some(ctx) = current_request_context() {
+        ctx.cancel.store(true, Ordering::Relaxed);
+    }
+    let tx = sample_packed_tx_json();
+    let (status, val) = req.invoke_core_chain_route("/v1/chain/push_transaction", tx.as_bytes())?;
+    Ok(ModuleRouteResponse::with_status(status, val))
+}
+
+#[tokio::test]
+async fn invoke_core_chain_route_enforces_intake_declaration_caps_and_outer_context() {
+    static ROUTES: [ModuleRoute; 8] = [
+        ModuleRoute::add(
+            "/v1/pr11cap/undeclared_intake",
+            RouteMethods::PostOnly,
+            undeclared_intake_handler,
+        ),
+        ModuleRoute::add(
+            "/v1/pr11cap/double_intake",
+            RouteMethods::PostOnly,
+            declared_double_intake_handler,
+        )
+        .with_intake_delegation(),
+        ModuleRoute::add(
+            "/v1/pr11cap/batch_intake",
+            RouteMethods::PostOnly,
+            declared_batch_intake_handler,
+        )
+        .with_intake_delegation(),
+        ModuleRoute::add(
+            "/v1/pr11cap/single_intake_ctx",
+            RouteMethods::PostOnly,
+            declared_single_intake_ctx_handler,
+        )
+        .with_intake_delegation(),
+        ModuleRoute::add(
+            "/v1/pr11cap/cancelled_intake",
+            RouteMethods::PostOnly,
+            cancelled_before_intake_handler,
+        )
+        .with_intake_delegation(),
+        ModuleRoute::add(
+            "/v1/pr11cap/exact_read_cap",
+            RouteMethods::GetOrPost,
+            exact_read_cap_handler,
+        ),
+        ModuleRoute::add(
+            "/v1/pr11cap/over_read_cap",
+            RouteMethods::GetOrPost,
+            over_read_cap_handler,
+        ),
+        ModuleRoute::add(
+            "/v1/pr11cap/two_reads",
+            RouteMethods::GetOrPost,
+            two_reads_block_num_handler,
+        ),
+    ];
+    let probe = RouteProbeModule::new("pr11cap", &ROUTES);
+    let profiles = ProfileRegistry::new(&[&probe]).expect("profile registry");
+    let registry = Arc::new(
+        ChainRouteRegistry::build(&profiles, resolve(&profiles, "pr11cap")).expect("registry"),
+    );
+    let mut svc = Pr11Service::new();
+    svc.advance_head_per_read = true;
+    let svc = Arc::new(svc);
+    let svc_dyn: Arc<dyn ChainApiService> = svc.clone();
+    let handle = HttpApiServer::bind(config_with(registry), svc_dyn)
+        .await
+        .expect("bind");
+    let addr = handle.local_addr();
+
+    // 1. Without `.with_intake_delegation()`, EVERY intake route is refused with 403 and the
+    //    inner service is NEVER invoked.
+    for intake in [
+        "/v1/chain/push_transaction",
+        "/v1/chain/push_transactions",
+        "/v1/chain/send_transaction",
+        "/v1/chain/send_transaction2",
+        "/v1/chain/compute_transaction",
+        "/v1/chain/send_read_only_transaction",
+    ] {
+        let (status, val) = call(addr, "POST", "/v1/pr11cap/undeclared_intake", intake).await;
+        assert_eq!(status, 403, "{intake}: {val}");
+        let err = assert_canonical_error(&val, 403, &[]);
+        assert_eq!(err.error.name, "plugin_exception");
+    }
+    assert_eq!(svc.push_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(svc.compute_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Even WITH `.with_intake_delegation()`, batch `/v1/chain/push_transactions` is refused.
+    let (status, val) = call(addr, "POST", "/v1/pr11cap/batch_intake", "{}").await;
+    assert_eq!(status, 403, "{val}");
+    assert_canonical_error(&val, 403, &[]);
+    assert_eq!(svc.push_calls.load(Ordering::Relaxed), 0);
+
+    // 3. Declared single-tx intake succeeds ONCE and inherits the EXACT outer RequestContext
+    //    (same cancel Arc and deadline, never a fresh allowance).
+    let (status, val) = call(addr, "POST", "/v1/pr11cap/single_intake_ctx", "{}").await;
+    assert_eq!(status, 202, "{val}");
+    assert_eq!(svc.push_calls.load(Ordering::Relaxed), 1);
+    let outer_ptr = val["outer_cancel_ptr"].as_u64().expect("outer ptr") as usize;
+    let observed_ptrs = svc.observed_cancel_ptrs.lock().unwrap().clone();
+    assert_eq!(observed_ptrs, vec![outer_ptr]);
+    assert_eq!(svc.observed_deadlines.lock().unwrap().len(), 1);
+
+    // 4. Attempting a 2nd intake call in the same request fails closed at cap == 1; service only
+    //    receives 1 push call (total becomes 2, not 3).
+    assert_eq!(MAX_MODULE_INTAKE_CALLS_PER_REQUEST, 1);
+    let (status, val) = call(addr, "POST", "/v1/pr11cap/double_intake", "{}").await;
+    assert_eq!(status, 500, "{val}");
+    let err = assert_canonical_error(&val, 500, &[]);
+    assert!(
+        err.error.details[0]
+            .message
+            .contains("transaction intake delegation limit"),
+        "{val}"
+    );
+    assert_eq!(svc.push_calls.load(Ordering::Relaxed), 2);
+
+    // 4b. Once the outer request's cancel flag is set, `invoke_core_chain_route` returns 408
+    //     immediately without ever invoking `service.push_transaction`.
+    let (status, val) = call(addr, "POST", "/v1/pr11cap/cancelled_intake", "{}").await;
+    assert_eq!(status, 408, "{val}");
+    let err = assert_canonical_error(&val, 408, &[]);
+    assert_eq!(err.error.name, "deadline_exception");
+    assert_eq!(svc.push_calls.load(Ordering::Relaxed), 2);
+
+    // 5. Read calls up to MAX_MODULE_READ_CALLS_PER_REQUEST succeed; read #17 fails closed
+    //    without hitting the service a 17th time.
+    svc.info_calls.store(0, Ordering::Relaxed);
+    let (status, val) = call(addr, "GET", "/v1/pr11cap/exact_read_cap", "").await;
+    assert_eq!(status, 200, "{val}");
+    assert_eq!(
+        svc.info_calls.load(Ordering::Relaxed),
+        MAX_MODULE_READ_CALLS_PER_REQUEST
+    );
+
+    svc.info_calls.store(0, Ordering::Relaxed);
+    let (status, val) = call(addr, "GET", "/v1/pr11cap/over_read_cap", "").await;
+    assert_eq!(status, 500, "{val}");
+    let err = assert_canonical_error(&val, 500, &[]);
+    assert!(
+        err.error.details[0]
+            .message
+            .contains("core chain read limit"),
+        "{val}"
+    );
+    assert_eq!(
+        svc.info_calls.load(Ordering::Relaxed),
+        MAX_MODULE_READ_CALLS_PER_REQUEST
+    );
+
+    // 6. Two reads in one handler expose the exact `block_num` each read observed.
+    let (status, val) = call(addr, "GET", "/v1/pr11cap/two_reads", "").await;
+    assert_eq!(status, 200, "{val}");
+    let b1 = val["first_block_num"].as_u64().expect("first block");
+    let b2 = val["second_block_num"].as_u64().expect("second block");
+    assert_eq!(b2, b1 + 1, "{val}");
+
+    handle.wait_stopped().await.expect("stop");
+}
+
+#[tokio::test]
+async fn push_transaction_and_delegated_submit_apply_assertion_code_mapping_under_test_v0() {
+    let tx_body = sample_packed_tx_json();
+    let assert_err = ChainError::ValidationFailed {
+        block_num: 10,
+        reason: assert_code_host_abort(TEST_V0_FROZEN_ACCOUNT_ASSERT_CODE),
+    };
+    let test_v0 = HttpApiServer::bind(
+        config_with(test_v0_registry()),
+        Arc::new(Pr11Service::with_push_error(assert_err.clone())),
+    )
+    .await
+    .expect("bind test_v0");
+    let spring = HttpApiServer::bind(
+        config_with(spring_registry_with_test_v0_compiled_in()),
+        Arc::new(Pr11Service::with_push_error(assert_err)),
+    )
+    .await
+    .expect("bind spring");
+
+    // Both direct `/v1/chain/push_transaction` and `test_v0`'s declared intake-delegating
+    // `/v1/test_v0/submit_tx` surface mapped contract assertion code 4242001 as HTTP 409
+    // under `test_v0` (preserved across `ApiError::into_transaction_failure`).
+    for path in ["/v1/chain/push_transaction", TEST_V0_SUBMIT_TX_ROUTE] {
+        let (status, val) = call(test_v0.local_addr(), "POST", path, &tx_body).await;
+        assert_eq!(status, 409, "{path}: {val}");
+        let err = assert_canonical_error(&val, 409, &[]);
+        assert_eq!(err.error.code, 3_050_004);
+        assert_eq!(err.error.name, "eosio_assert_code_exception");
+        assert_eq!(err.error.details[0].message, TEST_V0_FROZEN_ACCOUNT_MESSAGE);
+    }
+
+    // Under Spring, `/v1/chain/push_transaction` keeps HTTP 500 `eosio_assert_code_exception`.
+    let (status, val) = call(
+        spring.local_addr(),
+        "POST",
+        "/v1/chain/push_transaction",
+        &tx_body,
+    )
+    .await;
+    assert_eq!(status, 500, "{val}");
+    let err = assert_canonical_error(&val, 500, &[]);
+    assert_eq!(err.error.code, 3_050_004);
+    assert_eq!(err.error.name, "eosio_assert_code_exception");
+
+    test_v0.wait_stopped().await.expect("stop");
+    spring.wait_stopped().await.expect("stop");
 }
