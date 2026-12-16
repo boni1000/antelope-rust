@@ -156,6 +156,26 @@ const small = operands("03", "05", "0101");
 const padded = ["fe012345", "010203", "0000fedc"];
 const atLimit = { base: repeated("01", 2049), exp: bytes("01000001"), modulus: bytes("0101") };
 const overLimit = { base: bytes("03"), exp: repeated("01", 65), modulus: repeated("01", 257) };
+
+// Use the very same inputs, including the output prefill, in both execution modes.
+function policyTwins(id, args, reason) {
+  const expand = ({ data }) => data.hex ?? data.repeat.byte.repeat(data.repeat.count);
+  const result = modPow(expand(args.base), expand(args.exp), expand(args.modulus));
+  const inputs = { ...args, out: repeated("a5", result.length / 2) };
+  return [
+    {
+      id: `speculative/${id}`, applies_to: "speculative", inputs,
+      expect: { trap: "other", note: `subjective_block_production_exception: ${reason}` },
+      source: "speculative",
+    },
+    {
+      id: `validation/${id}`, applies_to: "block_validation", inputs,
+      expect: { return: 0, outputs: { out: result } },
+      source: "validation",
+    },
+  ];
+}
+
 const modCases = [
   success("eip198/fermat", "eip198", operands("03", pMinusOne, p), one),
   success("eip198/empty-base", "eip198", operands("", pMinusOne, p), zero),
@@ -169,20 +189,9 @@ const modCases = [
   failure("size/out-empty", small, 0),
   success("memory/large-out-at-end", "host", { ...small, base: { ptr: 0, ...small.base } }, modPow("03", "05", "0101"), { tail: 1, ptr: END - 3 }),
   success("speculative/cost-106", "speculative", atLimit, modPow("01".repeat(2049), "01000001", "0101")),
-  {
-    id: "speculative/cost-107",
-    applies_to: "speculative",
-    inputs: { ...overLimit, out: repeated("a5", 257) },
-    expect: { trap: "other", note: "subjective_block_production_exception: 5 * 7 + 8 * 9 = 107 exceeds 106" },
-    source: "speculative",
-  },
-  {
-    id: "speculative/exp-too-long",
-    applies_to: "speculative",
-    inputs: { ...operands("03", "0005", "11"), out: repeated("a5", 1) },
-    expect: { trap: "other", note: "subjective_block_production_exception: exponent length exceeds both base and modulus lengths, even with a leading zero" },
-    source: "speculative",
-  },
+  ...policyTwins("cost-107", overLimit, "5 * 7 + 8 * 9 = 107 exceeds 106"),
+  ...policyTwins("exp-too-long", operands("03", "0005", "11"),
+    "exponent length exceeds both base and modulus lengths, even with a leading zero"),
   memoryTrap("inputs-alias", { ...small, base: { ptr: 128, ...small.base }, exp: { ptr: 128, len: 1 },
     out: repeated("a5", 2) }, "aliasing"),
   memoryTrap("out-overlaps-modulus", { ...small, modulus: { ptr: 128, ...small.modulus }, out: { ptr: 129, len: 2 } }, "aliasing"),
@@ -203,4 +212,6 @@ writeVectors("mod_exp", [
     "empty exponent means zero; empty modulus or short out fails without copying; nonempty zero modulus yields zeros. Only modulus-width bytes are written. See spans for empty intersections and modPow for arithmetic." },
   speculative: { kind: "rule", ref: `${spring}mod_exp, speculative blocks only: for e = exp length and n = max(base, modulus lengths), ` +
     "require e <= n and 5*ceil_log2(e) + 8*ceil_log2(n) <= 106. At e=4, n=2049 the cost is 106; result from modPow." },
+  validation: { kind: "rule", ref: `${spring}mod_exp: is_speculative_block() is false during signed block validation. ` +
+    "Neither subjective operand limit applies. Expected full-width result from the BigInt modPow oracle." },
 }, modCases);

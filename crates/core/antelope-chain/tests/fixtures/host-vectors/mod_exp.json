@@ -60,6 +60,10 @@
    "kind": "rule",
    "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::mod_exp, speculative blocks only: for e = exp length and n = max(base, modulus lengths), require e <= n and 5*ceil_log2(e) + 8*ceil_log2(n) <= 106. At e=4, n=2049 the cost is 106; result from modPow."
   },
+  "validation": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/webassembly/crypto.cpp interface::mod_exp: is_speculative_block() is false during signed block validation. Neither subjective operand limit applies. Expected full-width result from the BigInt modPow oracle."
+  },
   "spans": {
    "kind": "rule",
    "ref": "Spring libraries/chain/webassembly/runtimes/eos-vm.cpp REGISTER_CF_HOST_FUNCTION (not legacy): webassembly/preconditions.hpp core_precondition/is_aliasing forbids any nonempty intersection, even between inputs; libraries/eos-vm/include/eosio/vm/execution_interface.hpp validate_pointer checks span bounds."
@@ -496,6 +500,48 @@
    "source": "speculative"
   },
   {
+   "id": "validation/cost-107",
+   "applies_to": "block_validation",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "repeat": {
+       "byte": "01",
+       "count": 65
+      }
+     }
+    },
+    "modulus": {
+     "data": {
+      "repeat": {
+       "byte": "01",
+       "count": 257
+      }
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 257
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "0036fcadb859911b09d1d2a8adf0a48c6bba89b974c8c42aa605d5a94304bea45abe6c2979fc8f1880097a1a7a881b3a573a49657129860d935467a1cd101e8f45100a3df148d61d385607ba769fe57dc54e35480728c6e25d71df8a9aada6a3ebde21b81b66a2d619119a2ba0a2ae29456bfaf8b8710a13a60d4c3a2dd26de93eaf893b7451461b4032b2e3cb69836d749dc398e02d8e2a15825e42add2b78599f7673864f3081d6e49337a286dc9f8c76b40d8a4802cb8fbe20ce4d5b96f021d2a336d9cd1ea8118f900a26819988459be9b66dec7b33e0ee022298a96c9e3766356860bb6b6db842b49f4ab7d5a8718a6015e972ca6e96af4b3eebfd94913d6"
+    }
+   },
+   "source": "validation"
+  },
+  {
    "id": "speculative/exp-too-long",
    "applies_to": "speculative",
    "inputs": {
@@ -528,6 +574,42 @@
     "note": "subjective_block_production_exception: exponent length exceeds both base and modulus lengths, even with a leading zero"
    },
    "source": "speculative"
+  },
+  {
+   "id": "validation/exp-too-long",
+   "applies_to": "block_validation",
+   "inputs": {
+    "base": {
+     "data": {
+      "hex": "03"
+     }
+    },
+    "exp": {
+     "data": {
+      "hex": "0005"
+     }
+    },
+    "modulus": {
+     "data": {
+      "hex": "11"
+     }
+    },
+    "out": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 1
+      }
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "out": "05"
+    }
+   },
+   "source": "validation"
   },
   {
    "id": "memory/inputs-alias",
