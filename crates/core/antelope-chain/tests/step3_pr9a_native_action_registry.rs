@@ -20,15 +20,16 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, AuthCheckConfig, Authority, CORE_NATIVE_ACTIONS, ChainError,
     ChainPermissionRow, CoreNativeAction, CoreNativeAuthRule, EOSIO_ACCOUNT, ExecutionTier,
-    FeatureSet, NATIVE_ACTION_CANCELDELAY, NATIVE_ACTION_DELETEAUTH, NATIVE_ACTION_LINKAUTH,
-    NATIVE_ACTION_NEWACCOUNT, NATIVE_ACTION_SETABI, NATIVE_ACTION_SETCODE,
-    NATIVE_ACTION_UNLINKAUTH, NATIVE_ACTION_UPDATEAUTH, NativeActionContext, NativeActionCtx,
-    NativeActionOutput, NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
+    FeatureSet, MAX_NATIVE_OVERRIDE_RAM_DELTAS, NATIVE_ACTION_CANCELDELAY,
+    NATIVE_ACTION_DELETEAUTH, NATIVE_ACTION_LINKAUTH, NATIVE_ACTION_NEWACCOUNT,
+    NATIVE_ACTION_SETABI, NATIVE_ACTION_SETCODE, NATIVE_ACTION_UNLINKAUTH,
+    NATIVE_ACTION_UPDATEAUTH, NativeActionContext, NativeActionCtx, NativeActionOutput,
+    NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
     NativeActionRegistryError, PermissionLookup, PermissionRecord, ProduceBlockRequest,
     ProfileNativeActionOverrides, ProtocolFeature, ProtocolFeatureRegistry, SavannaChainController,
     SpeculativeTrxOptions, StatePermissionLookup, check_actions_authorization,
@@ -1158,6 +1159,14 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
     // 4. Applying a valid block (produced cleanly by a non-panicking node) on a node with a
     //    panicking override MUST surface `ChainError::LocalFault` (NEVER `ValidationFailed`).
     let (clean_state, _) = build_savanna_state(&spec, false);
+    let clean_registry = Arc::new(
+        NativeActionRegistry::from_profile_overrides(
+            "test_v0",
+            "0.1.0",
+            ProfileNativeActionOverrides::NONE,
+        )
+        .unwrap(),
+    );
     let mut clean_prod = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
         clean_state,
@@ -1165,6 +1174,8 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
         None,
         ProtocolFeatureRegistry::spring_shared(),
     )
+    .unwrap()
+    .with_native_action_registry(clean_registry)
     .unwrap();
     clean_prod.set_emit_ship_deltas(false);
     let valid_block = clean_prod
@@ -1427,4 +1438,653 @@ fn override_error_fails_action_identically_to_core_and_ram_accounting_uses_core_
             .ram_usage,
         ok_abi.len() as u64
     );
+}
+
+#[test]
+fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
+    let spec = test_profile_spec();
+    let spring = spring_spec();
+
+    // 1. Even with zero overrides (`has_overrides() == false`), Spring's registry MUST refuse
+    //    dispatch under a non-Spring profile spec.
+    assert!(!NativeActionRegistry::spring().has_overrides());
+    let err = NativeActionRegistry::spring()
+        .verify_dispatch_allowed_for_spec(spec.extensions.profile.as_str())
+        .expect_err("Spring registry must fail closed on non-Spring profile");
+    assert!(matches!(err, ChainError::Spec(_)), "got {err:?}");
+
+    // 2. Direct dispatch with the default Spring registry against a `test_v0` spec fails closed
+    //    without mutating state.
+    let (mut state, genesis_id) = build_savanna_state(&spec, false);
+    let features = FeatureSet::all_savanna_active(1);
+    let rule_flags = features.rule_flags();
+    let setabi_act = make_setabi_action(n("alice"), n("alice"), b"should_not_apply");
+    let mut native_ctx = NativeActionCtx {
+        state: &mut state,
+        features: &features,
+        rule_flags,
+        block_num: 2,
+        pending_block_time_us: 1_700_000_000_000_000,
+        pending_block_slot: GENESIS_SLOT.0 + 1,
+        wasm_validator: None,
+    };
+    let direct_err = dispatch_native_action_with_registry(
+        &mut native_ctx,
+        Some(&spec),
+        EOSIO_ACCOUNT,
+        &setabi_act,
+        NativeActionRegistry::spring_ref(),
+    )
+    .expect_err("direct dispatch with default Spring registry must fail closed on test_v0");
+    assert!(
+        matches!(direct_err, ChainError::Spec(_)),
+        "expected ChainError::Spec, got {direct_err:?}"
+    );
+    assert!(
+        state
+            .get_account(n("alice").as_u64())
+            .unwrap()
+            .unwrap()
+            .abi
+            .is_empty(),
+        "state must remain untouched after fail-closed refusal"
+    );
+
+    // 3. `SavannaChainController` built for `test_v0` WITHOUT calling `set_native_action_registry`
+    //    (still holding the default Spring registry) MUST fail closed on speculative, produce, and
+    //    apply paths when a native action is dispatched.
+    let mut unbound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        spec.clone(),
+        state,
+        ExecutionTier::Wasmi,
+        None,
+        ProtocolFeatureRegistry::spring_shared(),
+    )
+    .expect("construct controller");
+    unbound_ctrl.set_emit_ship_deltas(false);
+    let tx = sign_tx(
+        &spec,
+        1,
+        genesis_id,
+        BlockSlot(GENESIS_SLOT.0 + 1),
+        setabi_act.clone(),
+        &alice_key(),
+    );
+
+    let spec_err = unbound_ctrl
+        .push_transaction_speculative_with_options(&tx, None, &SpeculativeTrxOptions::default())
+        .expect_err("speculative dispatch without profile registry must fail closed");
+    assert!(matches!(spec_err, ChainError::Spec(_)), "got {spec_err:?}");
+
+    let prod_err = unbound_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot(GENESIS_SLOT.0 + 1),
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx.clone()],
+                additional_protocol_feature_activations: Vec::new(),
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &producer_signer(),
+            None,
+        )
+        .expect_err("produce_block without profile registry must fail closed, not reject tx");
+    assert!(matches!(prod_err, ChainError::Spec(_)), "got {prod_err:?}");
+
+    // Produce a valid block on a properly bound controller, then apply it to the unbound
+    // controller — `apply_block_detailed` MUST fail closed with `ChainError::Spec`.
+    let empty_tv0_registry = Arc::new(
+        NativeActionRegistry::from_profile_overrides(
+            "test_v0",
+            "0.1.0",
+            ProfileNativeActionOverrides::NONE,
+        )
+        .expect("override-free test_v0 registry"),
+    );
+    assert!(
+        empty_tv0_registry
+            .verify_dispatch_allowed_for_spec(spring.extensions.profile.as_str())
+            .is_err(),
+        "override-free test_v0 registry must fail closed on spring spec"
+    );
+    let (prod_state, _) = build_savanna_state(&spec, false);
+    let mut bound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        spec.clone(),
+        prod_state,
+        ExecutionTier::Wasmi,
+        None,
+        ProtocolFeatureRegistry::spring_shared(),
+    )
+    .unwrap()
+    .with_native_action_registry(empty_tv0_registry)
+    .unwrap();
+    bound_ctrl.set_emit_ship_deltas(false);
+    let valid_block = bound_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot(GENESIS_SLOT.0 + 1),
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx],
+                additional_protocol_feature_activations: Vec::new(),
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &producer_signer(),
+            None,
+        )
+        .expect("bound override-free test_v0 controller produces cleanly");
+    assert_eq!(valid_block.detailed.outcome.transactions_applied, 1);
+
+    let apply_err = unbound_ctrl
+        .apply_block_detailed(&valid_block.raw_signed_block)
+        .expect_err("apply_block on unbound controller must fail closed");
+    assert!(
+        matches!(apply_err, ChainError::Spec(_)),
+        "got {apply_err:?}"
+    );
+
+    // 4. `LegacyBlockExecutor` with the default Spring registry refuses a `test_v0` spec.
+    let legacy =
+        LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None).unwrap();
+    let legacy_err = legacy
+        .native_action_registry()
+        .verify_dispatch_allowed_for_spec(spec.extensions.profile.as_str())
+        .expect_err("legacy executor with default Spring registry must refuse test_v0");
+    assert!(
+        matches!(legacy_err, ChainError::Spec(_)),
+        "got {legacy_err:?}"
+    );
+}
+
+static NO_AUTH_SETABI_HIT: AtomicBool = AtomicBool::new(false);
+static NO_AUTH_SETCODE_HIT: AtomicBool = AtomicBool::new(false);
+static NO_AUTH_NEWACCOUNT_HIT: AtomicBool = AtomicBool::new(false);
+
+fn no_auth_check_setabi_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    NO_AUTH_SETABI_HIT.store(true, Ordering::SeqCst);
+    Ok(NativeActionOutput::default())
+}
+
+fn no_auth_check_setcode_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    NO_AUTH_SETCODE_HIT.store(true, Ordering::SeqCst);
+    Ok(NativeActionOutput::default())
+}
+
+fn no_auth_check_newaccount_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    NO_AUTH_NEWACCOUNT_HIT.store(true, Ordering::SeqCst);
+    Ok(NativeActionOutput::default())
+}
+
+fn make_setcode_action(target: Name, actor: Name, wasm: &[u8]) -> Action {
+    let mut w = FcWriter::new();
+    target.fc_encode(&mut w).unwrap();
+    0u8.fc_encode(&mut w).unwrap();
+    0u8.fc_encode(&mut w).unwrap();
+    wasm.to_vec().fc_encode(&mut w).unwrap();
+    Action {
+        account: EOSIO_ACCOUNT,
+        name: NATIVE_ACTION_SETCODE,
+        authorization: vec![PermissionLevel {
+            actor,
+            permission: n("active"),
+        }],
+        data: w.into_bytes(),
+    }
+}
+
+fn make_newaccount_action(creator: Name, actor: Name, new_name: Name) -> Action {
+    let auth = single_key_auth(&alice_key());
+    let mut w = FcWriter::new();
+    creator.fc_encode(&mut w).unwrap();
+    new_name.fc_encode(&mut w).unwrap();
+    auth.fc_encode(&mut w).unwrap();
+    auth.fc_encode(&mut w).unwrap();
+    Action {
+        account: EOSIO_ACCOUNT,
+        name: NATIVE_ACTION_NEWACCOUNT,
+        authorization: vec![PermissionLevel {
+            actor,
+            permission: n("active"),
+        }],
+        data: w.into_bytes(),
+    }
+}
+
+#[test]
+fn core_enforces_actor_auth_before_any_override_on_newaccount_setcode_setabi() {
+    NO_AUTH_SETABI_HIT.store(false, Ordering::SeqCst);
+    NO_AUTH_SETCODE_HIT.store(false, Ordering::SeqCst);
+    NO_AUTH_NEWACCOUNT_HIT.store(false, Ordering::SeqCst);
+
+    const NO_AUTH_OVERRIDES: &[NativeActionOverride] = &[
+        NativeActionOverride::new("setabi", no_auth_check_setabi_override),
+        NativeActionOverride::new("setcode", no_auth_check_setcode_override),
+        NativeActionOverride::new("newaccount", no_auth_check_newaccount_override),
+    ];
+    let registry = Arc::new(
+        NativeActionRegistry::from_profile_overrides(
+            "test_v0",
+            "0.1.0",
+            ProfileNativeActionOverrides {
+                declared_overrides: &["setabi", "setcode", "newaccount"],
+                overrides: NO_AUTH_OVERRIDES,
+            },
+        )
+        .expect("build no-auth override registry"),
+    );
+
+    let spec = test_profile_spec();
+    let (state, genesis_id) = build_savanna_state(&spec, false);
+    let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+        spec.clone(),
+        state,
+        ExecutionTier::Wasmi,
+        None,
+        ProtocolFeatureRegistry::spring_shared(),
+    )
+    .unwrap()
+    .with_native_action_registry(Arc::clone(&registry))
+    .unwrap();
+    ctrl.set_emit_ship_deltas(false);
+
+    // 1. Validly signed by `eosio@active` (so `authority.rs` signature check passes!), but payload
+    //    targets `alice` for all three non-`special_auth` core natives (`setabi`, `setcode`,
+    //    `newaccount`). Core MUST refuse BEFORE calling any override (`hit == false`).
+    let mismatch_setabi = sign_tx(
+        &spec,
+        1,
+        genesis_id,
+        BlockSlot(GENESIS_SLOT.0 + 1),
+        make_setabi_action(n("alice"), EOSIO_ACCOUNT, b"hijack_abi"),
+        &producer_key(),
+    );
+    let mismatch_setcode = sign_tx(
+        &spec,
+        1,
+        genesis_id,
+        BlockSlot(GENESIS_SLOT.0 + 1),
+        make_setcode_action(n("alice"), EOSIO_ACCOUNT, b""),
+        &producer_key(),
+    );
+    let mismatch_newaccount = sign_tx(
+        &spec,
+        1,
+        genesis_id,
+        BlockSlot(GENESIS_SLOT.0 + 1),
+        make_newaccount_action(n("alice"), EOSIO_ACCOUNT, n("bob")),
+        &producer_key(),
+    );
+
+    for (label, tx) in [
+        ("setabi", &mismatch_setabi),
+        ("setcode", &mismatch_setcode),
+        ("newaccount", &mismatch_newaccount),
+    ] {
+        let err = ctrl
+            .push_transaction_speculative_with_options(tx, None, &SpeculativeTrxOptions::default())
+            .expect_err(&format!(
+                "core must reject mismatched actor on {label} before calling override"
+            ));
+        assert!(
+            matches!(err, ChainError::ValidationFailed { ref reason, .. } if reason.contains("missing authority of alice")),
+            "{label}: expected missing authority of alice, got {err:?}"
+        );
+    }
+    assert!(
+        !NO_AUTH_SETABI_HIT.load(Ordering::SeqCst),
+        "setabi override must never be reached on mismatched actor"
+    );
+    assert!(
+        !NO_AUTH_SETCODE_HIT.load(Ordering::SeqCst),
+        "setcode override must never be reached on mismatched actor"
+    );
+    assert!(
+        !NO_AUTH_NEWACCOUNT_HIT.load(Ordering::SeqCst),
+        "newaccount override must never be reached on mismatched actor"
+    );
+
+    // 2. Direct dispatch with empty authorization or truncated payload (< 8 bytes) MUST also
+    //    refuse before calling the override.
+    let (mut raw_state, _) = build_savanna_state(&spec, false);
+    let features = FeatureSet::all_savanna_active(1);
+    let rule_flags = features.rule_flags();
+    let empty_auth_act = Action {
+        account: EOSIO_ACCOUNT,
+        name: NATIVE_ACTION_SETABI,
+        authorization: Vec::new(),
+        data: make_setabi_action(n("alice"), n("alice"), b"x").data,
+    };
+    let truncated_act = Action {
+        account: EOSIO_ACCOUNT,
+        name: NATIVE_ACTION_SETABI,
+        authorization: vec![PermissionLevel {
+            actor: n("alice"),
+            permission: n("active"),
+        }],
+        data: vec![1, 2, 3],
+    };
+    for bad_act in [&empty_auth_act, &truncated_act] {
+        let mut native_ctx = NativeActionCtx {
+            state: &mut raw_state,
+            features: &features,
+            rule_flags,
+            block_num: 2,
+            pending_block_time_us: 1_700_000_000_000_000,
+            pending_block_slot: GENESIS_SLOT.0 + 1,
+            wasm_validator: None,
+        };
+        assert!(
+            dispatch_native_action_with_registry(
+                &mut native_ctx,
+                Some(&spec),
+                EOSIO_ACCOUNT,
+                bad_act,
+                &registry,
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        !NO_AUTH_SETABI_HIT.load(Ordering::SeqCst),
+        "setabi override must never be reached on missing auth or truncated actor payload"
+    );
+
+    // 3. Control: properly authorized `setabi` (`alice@active` targeting `alice`) reaches the
+    //    override cleanly.
+    let valid_tx = sign_tx(
+        &spec,
+        1,
+        genesis_id,
+        BlockSlot(GENESIS_SLOT.0 + 1),
+        make_setabi_action(n("alice"), n("alice"), b"ok"),
+        &alice_key(),
+    );
+    ctrl.push_transaction_speculative_with_options(
+        &valid_tx,
+        None,
+        &SpeculativeTrxOptions::default(),
+    )
+    .expect("authorized setabi should succeed");
+    assert!(
+        NO_AUTH_SETABI_HIT.load(Ordering::SeqCst),
+        "authorized setabi must reach the override"
+    );
+}
+
+fn ram_charge_non_authorizer_override(
+    ctx: &mut NativeActionContext<'_>,
+    act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    // Mutate state first to prove rollback leaves account ABI & RAM untouched when validation fails.
+    let mut out = ctx.invoke_core_handler(act)?;
+    out.ram_deltas.push((EOSIO_ACCOUNT, 64));
+    Ok(out)
+}
+
+fn ram_over_cap_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(n("alice"), 1); MAX_NATIVE_OVERRIDE_RAM_DELTAS + 1],
+    })
+}
+
+fn ram_overflow_positive_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(n("alice"), i64::MAX), (n("alice"), 1)],
+    })
+}
+
+fn ram_overflow_negative_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(n("alice"), i64::MIN), (n("alice"), -1)],
+    })
+}
+
+fn ram_valid_charge_and_refund_override(
+    _ctx: &mut NativeActionContext<'_>,
+    _act: &Action,
+) -> Result<NativeActionOutput, ChainError> {
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(n("alice"), 128), (EOSIO_ACCOUNT, -50)],
+    })
+}
+
+#[test]
+fn override_ram_deltas_validated_for_auth_cap_and_checked_arithmetic() {
+    let spec = test_profile_spec();
+
+    // Helper building a `test_v0` controller with one custom `setabi` override and `eosio` seeded
+    // with 500 bytes of RAM usage (for refund checks).
+    let make_ctrl = |handler: antelope_chain::NativeActionHandler| {
+        let (mut state, genesis_id) = build_savanna_state(&spec, false);
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: EOSIO_ACCOUNT.as_u64(),
+                net_usage: UsageAccumulator::default(),
+                cpu_usage: UsageAccumulator::default(),
+                ram_usage: 500,
+            })
+            .unwrap();
+        let mut builder =
+            NativeActionRegistryBuilder::new("test_v0", "0.1.0", &["setabi"]).unwrap();
+        builder.register_override("setabi", handler).unwrap();
+        let registry = Arc::new(builder.build().unwrap());
+        let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+            spec.clone(),
+            state,
+            ExecutionTier::Wasmi,
+            None,
+            ProtocolFeatureRegistry::spring_shared(),
+        )
+        .unwrap()
+        .with_native_action_registry(registry)
+        .unwrap();
+        ctrl.set_emit_ship_deltas(false);
+        (ctrl, genesis_id)
+    };
+
+    // 1. Positive RAM delta for a non-authorizing account (`eosio`) on an `alice`-authorized action
+    //    MUST be refused, and both `eosio` RAM and `alice` ABI/RAM MUST remain untouched.
+    {
+        let (mut ctrl, genesis_id) = make_ctrl(ram_charge_non_authorizer_override);
+        let tx = sign_tx(
+            &spec,
+            1,
+            genesis_id,
+            BlockSlot(GENESIS_SLOT.0 + 1),
+            make_setabi_action(n("alice"), n("alice"), b"should_roll_back"),
+            &alice_key(),
+        );
+        let err = ctrl
+            .push_transaction_speculative_with_options(&tx, None, &SpeculativeTrxOptions::default())
+            .expect_err("charging RAM to non-authorizing account must fail");
+        assert!(
+            matches!(err, ChainError::ValidationFailed { ref reason, .. } if reason.contains("non-authorizing account")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            ctrl.state()
+                .get_resource_usage(EOSIO_ACCOUNT.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            500
+        );
+        assert_eq!(
+            ctrl.state()
+                .get_resource_usage(n("alice").as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            0
+        );
+        assert!(
+            ctrl.state()
+                .get_account(n("alice").as_u64())
+                .unwrap()
+                .unwrap()
+                .abi
+                .is_empty()
+        );
+    }
+
+    // 2. Returning more than `MAX_NATIVE_OVERRIDE_RAM_DELTAS` entries MUST be refused.
+    {
+        let (mut ctrl, genesis_id) = make_ctrl(ram_over_cap_override);
+        let tx = sign_tx(
+            &spec,
+            1,
+            genesis_id,
+            BlockSlot(GENESIS_SLOT.0 + 1),
+            make_setabi_action(n("alice"), n("alice"), b"over_cap"),
+            &alice_key(),
+        );
+        let err = ctrl
+            .push_transaction_speculative_with_options(&tx, None, &SpeculativeTrxOptions::default())
+            .expect_err("over-cap ram_deltas list must fail");
+        assert!(
+            matches!(err, ChainError::ValidationFailed { ref reason, .. } if reason.contains("exceeding maximum")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            ctrl.state()
+                .get_resource_usage(n("alice").as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            0
+        );
+    }
+
+    // 3. Overflowing positive (`i64::MAX + 1`) and negative (`i64::MIN - 1`) RAM deltas MUST be
+    //    refused via checked arithmetic (never wrapping or panicking).
+    for (label, handler) in [
+        (
+            "positive overflow",
+            ram_overflow_positive_override as antelope_chain::NativeActionHandler,
+        ),
+        (
+            "negative overflow",
+            ram_overflow_negative_override as antelope_chain::NativeActionHandler,
+        ),
+    ] {
+        let (mut ctrl, genesis_id) = make_ctrl(handler);
+        let tx = sign_tx(
+            &spec,
+            1,
+            genesis_id,
+            BlockSlot(GENESIS_SLOT.0 + 1),
+            make_setabi_action(n("alice"), n("alice"), b"overflow"),
+            &alice_key(),
+        );
+        let err = ctrl
+            .push_transaction_speculative_with_options(&tx, None, &SpeculativeTrxOptions::default())
+            .expect_err(&format!("{label} must fail cleanly via checked arithmetic"));
+        assert!(
+            matches!(err, ChainError::ValidationFailed { ref reason, .. } if reason.contains("overflow")),
+            "{label}: unexpected error: {err:?}"
+        );
+        assert!(
+            !err.is_local_fault(),
+            "{label}: must be clean ValidationFailed, not panic"
+        );
+        assert_eq!(
+            ctrl.state()
+                .get_resource_usage(n("alice").as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            0
+        );
+    }
+
+    // 4. Valid positive RAM delta for authorizing account (`alice`) plus negative RAM refund for
+    //    another account (`eosio`) succeeds cleanly and updates RAM usage accurately.
+    {
+        let (mut ctrl, genesis_id) = make_ctrl(ram_valid_charge_and_refund_override);
+        let tx = sign_tx(
+            &spec,
+            1,
+            genesis_id,
+            BlockSlot(GENESIS_SLOT.0 + 1),
+            make_setabi_action(n("alice"), n("alice"), b"valid_ram"),
+            &alice_key(),
+        );
+        let produced = ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(GENESIS_SLOT.0 + 1),
+                    expected_producer: Some(EOSIO_ACCOUNT),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![tx],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &producer_signer(),
+                None,
+            )
+            .expect("valid positive auth RAM delta + negative refund must succeed");
+        assert_eq!(produced.detailed.outcome.transactions_applied, 1);
+        assert_eq!(
+            produced.detailed.transaction_traces[0].action_traces[0]
+                .account_ram_deltas
+                .get(&n("alice"))
+                .copied(),
+            Some(128)
+        );
+        assert_eq!(
+            produced.detailed.transaction_traces[0].action_traces[0]
+                .account_ram_deltas
+                .get(&EOSIO_ACCOUNT)
+                .copied(),
+            Some(-50)
+        );
+        assert_eq!(
+            ctrl.state()
+                .get_resource_usage(n("alice").as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            128
+        );
+        assert_eq!(
+            ctrl.state()
+                .get_resource_usage(EOSIO_ACCOUNT.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            450
+        );
+    }
 }

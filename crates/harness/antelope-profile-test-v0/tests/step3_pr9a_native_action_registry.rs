@@ -18,8 +18,8 @@ use std::time::Duration;
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainError, ChainPermissionRow, CustomFeaturePolicy,
     EOSIO_ACCOUNT, ExecutionTier, FeatureRegistryError, NATIVE_ACTION_SETABI, NativeActionContext,
-    NativeActionOutput, NativeActionOverride, NativeActionRegistryError, ProduceBlockRequest,
-    ProfileNativeActionOverrides, ProfileShipTables, ProtocolFeature,
+    NativeActionOutput, NativeActionOverride, NativeActionRegistry, NativeActionRegistryError,
+    ProduceBlockRequest, ProfileNativeActionOverrides, ProfileShipTables, ProtocolFeature,
     ProtocolFeatureRegistryBuilder, SavannaChainController, SpeculativeTrxOptions, eos_percent,
     put_chain_permission, well_known_name as n,
 };
@@ -1075,6 +1075,14 @@ async fn node_runtime_stops_node_as_local_fault_when_native_override_panics() {
 
     // Produce a valid signed block containing `eosio::setabi` using a clean controller.
     let (clean_state, _) = build_savanna_state(&spec, &[]);
+    let clean_registry = Arc::new(
+        NativeActionRegistry::from_profile_overrides(
+            "panic_v0",
+            "0.1.0",
+            ProfileNativeActionOverrides::NONE,
+        )
+        .expect("override-free panic_v0 registry"),
+    );
     let mut clean_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
         clean_state,
@@ -1082,6 +1090,8 @@ async fn node_runtime_stops_node_as_local_fault_when_native_override_panics() {
         None,
         Arc::clone(&feature_registry),
     )
+    .unwrap()
+    .with_native_action_registry(clean_registry)
     .unwrap();
     clean_ctrl.set_emit_ship_deltas(false);
     let setabi_tx = make_setabi_tx(

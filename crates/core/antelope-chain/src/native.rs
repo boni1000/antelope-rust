@@ -532,6 +532,13 @@ impl<B: FinalizedBackend> NativeActionState for ChainState<B> {
     }
 }
 
+/// Maximum number of RAM delta entries a profile native action override may return in a single
+/// [`NativeActionOutput::ram_deltas`].
+///
+/// Core enforces this cap along with authorizing-account and checked-arithmetic invariants before
+/// applying any RAM delta returned by an override.
+pub const MAX_NATIVE_OVERRIDE_RAM_DELTAS: usize = 16;
+
 /// Output returned by a [`NativeActionHandler`] (core Spring handler or declared profile override).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeActionOutput {
@@ -1050,20 +1057,14 @@ impl NativeActionRegistry {
         Ok(())
     }
 
-    /// Verifies that no profile override can run under a mismatched chain spec profile.
+    /// Verifies strictly that this registry's owning profile matches `spec_profile`.
     ///
-    /// Core's override-free `"spring"` registry is permitted as the default core-only fallback
-    /// when a controller has not attached a profile override table, whereas any registry carrying
-    /// overrides MUST match `spec_profile` byte-for-byte.
+    /// Fail-closed for every profile (including override-free registries): a controller running a
+    /// non-Spring profile MUST install a registry matching its own `profile_id` rather than
+    /// silently falling back to Spring's default registry.
     #[inline]
     pub fn verify_dispatch_allowed_for_spec(&self, spec_profile: &str) -> Result<(), ChainError> {
-        if self.has_any_override && self.profile_id != spec_profile {
-            return Err(ChainError::Spec(format!(
-                "native action overrides for profile '{}' cannot run under active profile '{spec_profile}'",
-                self.profile_id
-            )));
-        }
-        Ok(())
+        self.verify_matches_spec_profile(spec_profile)
     }
 }
 
@@ -1445,6 +1446,91 @@ fn validate_authority_keys_policy(
     Ok(())
 }
 
+/// Decodes the leading actor `Name` from a core native action payload and enforces core's actor
+/// authorization check strictly BEFORE any profile override handler runs.
+///
+/// All 8 core native action payloads begin with the target actor's `Name` (`creator` for
+/// `newaccount`, `canceling_auth.actor` for `canceldelay`, and `account` for `setcode`, `setabi`,
+/// `updateauth`, `deleteauth`, `linkauth`, and `unlinkauth`). Running this check in core ensures
+/// no profile override can skip or weaken actor authorization by omitting `require_actor_auth`.
+fn enforce_core_native_actor_auth(
+    native_action: CoreNativeAction,
+    act: &Action,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(&act.data);
+    let actor = match native_action {
+        CoreNativeAction::CancelDelay => {
+            PermissionLevel::fc_decode(&mut r)
+                .map_err(|e| decode_err(block_num, native_action.as_str(), e))?
+                .actor
+        }
+        CoreNativeAction::NewAccount
+        | CoreNativeAction::SetCode
+        | CoreNativeAction::SetAbi
+        | CoreNativeAction::UpdateAuth
+        | CoreNativeAction::DeleteAuth
+        | CoreNativeAction::LinkAuth
+        | CoreNativeAction::UnlinkAuth => {
+            Name::fc_decode(&mut r).map_err(|e| decode_err(block_num, native_action.as_str(), e))?
+        }
+    };
+    require_actor_auth(act, actor, block_num)
+}
+
+/// Validates RAM deltas returned by a profile native action override before core applies them.
+///
+/// Enforces:
+/// 1. Entry count `<= MAX_NATIVE_OVERRIDE_RAM_DELTAS`.
+/// 2. Every positive RAM delta (`delta > 0`) names an account present in `act.authorization`.
+/// 3. Per-account cumulative delta uses checked `i64` arithmetic (no wrap/overflow).
+fn validate_override_ram_deltas(
+    act: &Action,
+    ram_deltas: &[(Name, i64)],
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if ram_deltas.len() > MAX_NATIVE_OVERRIDE_RAM_DELTAS {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "native action override returned {} RAM deltas, exceeding maximum {}",
+                ram_deltas.len(),
+                MAX_NATIVE_OVERRIDE_RAM_DELTAS
+            ),
+        });
+    }
+    let mut totals: [(Name, i64); MAX_NATIVE_OVERRIDE_RAM_DELTAS] =
+        [(Name::EMPTY, 0); MAX_NATIVE_OVERRIDE_RAM_DELTAS];
+    let mut totals_len = 0usize;
+    for &(account, delta) in ram_deltas {
+        if delta > 0 && !act.authorization.iter().any(|p| p.actor == account) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "native action override attempted to charge positive RAM delta ({delta}) to non-authorizing account {account}"
+                ),
+            });
+        }
+        if let Some((_, sum)) = totals[..totals_len]
+            .iter_mut()
+            .find(|(acct, _)| *acct == account)
+        {
+            *sum = sum
+                .checked_add(delta)
+                .ok_or_else(|| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "native action override RAM delta overflow for account {account}"
+                    ),
+                })?;
+        } else {
+            totals[totals_len] = (account, delta);
+            totals_len += 1;
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_native_action_inner<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: Option<&ChainSpec>,
@@ -1488,7 +1574,8 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
     };
 
     let output = if let Some(override_handler) = registry.override_for(native_action) {
-        match catch_unwind(AssertUnwindSafe(|| override_handler(&mut handler_ctx, act))) {
+        enforce_core_native_actor_auth(native_action, act, block_num)?;
+        let out = match catch_unwind(AssertUnwindSafe(|| override_handler(&mut handler_ctx, act))) {
             Ok(res) => res?,
             Err(panic_payload) => {
                 let panic_msg = format_panic_payload(panic_payload.as_ref());
@@ -1503,7 +1590,9 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
                     reason: format!("panic caught in native action override: {panic_msg}"),
                 });
             }
-        }
+        };
+        validate_override_ram_deltas(act, &out.ram_deltas, block_num)?;
+        out
     } else {
         (native_action.spec().handler)(&mut handler_ctx, act)?
     };

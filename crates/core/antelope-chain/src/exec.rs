@@ -5634,8 +5634,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 Err(failure) => {
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
-                    if let TxExecError::LocalFault(err) = failure.err {
-                        return Err(err);
+                    match failure.err {
+                        TxExecError::LocalFault(err)
+                        | TxExecError::NonDeterministic(err @ ChainError::Spec(_)) => {
+                            return Err(err);
+                        }
+                        _ => {}
                     }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
@@ -7188,7 +7192,7 @@ impl From<ChainError> for TxExecError {
     fn from(err: ChainError) -> Self {
         match err {
             ChainError::LocalFault { .. } => Self::LocalFault(err),
-            ChainError::State(_) => Self::NonDeterministic(err),
+            ChainError::State(_) | ChainError::Spec(_) => Self::NonDeterministic(err),
             other => Self::Permanent(other),
         }
     }
@@ -9182,7 +9186,13 @@ fn execute_action_tree<B: FinalizedBackend>(
             env.invalidate_resource_caches();
             for (acct, delta) in native_out.ram_deltas {
                 add_pending_ram_usage(state, acct, delta, env.block_num)?;
-                *action_ram_deltas.entry(acct).or_insert(0) += delta;
+                let entry = action_ram_deltas.entry(acct).or_insert(0);
+                *entry = entry
+                    .checked_add(delta)
+                    .ok_or_else(|| ChainError::ValidationFailed {
+                        block_num: env.block_num,
+                        reason: format!("action RAM delta overflow for account {acct}"),
+                    })?;
                 if delta > 0 {
                     validate_ram_usage.insert(acct);
                 }
