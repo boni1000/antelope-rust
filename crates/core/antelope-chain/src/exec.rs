@@ -1739,7 +1739,7 @@ impl LegacyBlockExecutor {
         self.wasm_cache
             .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
         self.native_action_registry
-            .verify_dispatch_allowed_for_spec(spec.extensions.profile.as_str())?;
+            .verify_dispatch_allowed_for_spec_at(spec.extensions.profile.as_str(), block_num)?;
         let pending_slot = header.timestamp;
         let pending_block_time_us =
             spec.timing
@@ -5634,12 +5634,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 Err(failure) => {
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
-                    match failure.err {
-                        TxExecError::LocalFault(err)
-                        | TxExecError::NonDeterministic(err @ ChainError::Spec(_)) => {
-                            return Err(err);
-                        }
-                        _ => {}
+                    if let TxExecError::LocalFault(err) = failure.err {
+                        return Err(err);
                     }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {

@@ -1062,9 +1062,33 @@ impl NativeActionRegistry {
     /// Fail-closed for every profile (including override-free registries): a controller running a
     /// non-Spring profile MUST install a registry matching its own `profile_id` rather than
     /// silently falling back to Spring's default registry.
+    ///
+    /// Returns [`ChainError::LocalFault`] so a node-local wiring mismatch stops the node cleanly
+    /// instead of rejecting peer blocks as consensus-invalid.
     #[inline]
     pub fn verify_dispatch_allowed_for_spec(&self, spec_profile: &str) -> Result<(), ChainError> {
-        self.verify_matches_spec_profile(spec_profile)
+        self.verify_dispatch_allowed_for_spec_at(spec_profile, 0)
+    }
+
+    /// Same as [`Self::verify_dispatch_allowed_for_spec`], stamping `block_num` on the resulting
+    /// [`ChainError::LocalFault`].
+    #[inline]
+    pub fn verify_dispatch_allowed_for_spec_at(
+        &self,
+        spec_profile: &str,
+        block_num: u32,
+    ) -> Result<(), ChainError> {
+        if self.profile_id != spec_profile {
+            return Err(ChainError::LocalFault {
+                block_num,
+                component: format!("native_action_registry({})", self.profile_id),
+                reason: format!(
+                    "native action registry for profile '{}' cannot be used with chain spec profile '{spec_profile}'",
+                    self.profile_id
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1555,7 +1579,10 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
     };
 
     if let Some(chain_spec) = spec {
-        registry.verify_dispatch_allowed_for_spec(chain_spec.extensions.profile.as_str())?;
+        registry.verify_dispatch_allowed_for_spec_at(
+            chain_spec.extensions.profile.as_str(),
+            ctx.block_num,
+        )?;
     }
 
     let block_num = ctx.block_num;

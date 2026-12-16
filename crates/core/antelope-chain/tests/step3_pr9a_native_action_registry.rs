@@ -818,8 +818,8 @@ fn wrong_profile_override_is_refused_and_never_runs() {
         )
         .expect_err("wrong-profile registry must be refused");
         assert!(
-            matches!(err, ChainError::Spec(_)),
-            "unexpected error: {err}"
+            err.is_local_fault(),
+            "wrong-profile dispatch mismatch must surface LocalFault, got: {err}"
         );
         assert_eq!(
             WRONG_PROFILE_CALLS.load(Ordering::SeqCst),
@@ -1446,15 +1446,15 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
     let spring = spring_spec();
 
     // 1. Even with zero overrides (`has_overrides() == false`), Spring's registry MUST refuse
-    //    dispatch under a non-Spring profile spec.
+    //    dispatch under a non-Spring profile spec as a node-stopping `ChainError::LocalFault`.
     assert!(!NativeActionRegistry::spring().has_overrides());
     let err = NativeActionRegistry::spring()
         .verify_dispatch_allowed_for_spec(spec.extensions.profile.as_str())
         .expect_err("Spring registry must fail closed on non-Spring profile");
-    assert!(matches!(err, ChainError::Spec(_)), "got {err:?}");
+    assert!(err.is_local_fault(), "expected LocalFault, got {err:?}");
 
     // 2. Direct dispatch with the default Spring registry against a `test_v0` spec fails closed
-    //    without mutating state.
+    //    with `ChainError::LocalFault` without mutating state.
     let (mut state, genesis_id) = build_savanna_state(&spec, false);
     let features = FeatureSet::all_savanna_active(1);
     let rule_flags = features.rule_flags();
@@ -1477,8 +1477,8 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
     )
     .expect_err("direct dispatch with default Spring registry must fail closed on test_v0");
     assert!(
-        matches!(direct_err, ChainError::Spec(_)),
-        "expected ChainError::Spec, got {direct_err:?}"
+        matches!(direct_err, ChainError::LocalFault { block_num: 2, .. }),
+        "expected ChainError::LocalFault at block 2, got {direct_err:?}"
     );
     assert!(
         state
@@ -1491,8 +1491,8 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
     );
 
     // 3. `SavannaChainController` built for `test_v0` WITHOUT calling `set_native_action_registry`
-    //    (still holding the default Spring registry) MUST fail closed on speculative, produce, and
-    //    apply paths when a native action is dispatched.
+    //    (still holding the default Spring registry) MUST fail closed with `ChainError::LocalFault`
+    //    on speculative, produce, and apply paths when a native action is dispatched.
     let mut unbound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
         state,
@@ -1514,7 +1514,10 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
     let spec_err = unbound_ctrl
         .push_transaction_speculative_with_options(&tx, None, &SpeculativeTrxOptions::default())
         .expect_err("speculative dispatch without profile registry must fail closed");
-    assert!(matches!(spec_err, ChainError::Spec(_)), "got {spec_err:?}");
+    assert!(
+        spec_err.is_local_fault(),
+        "expected LocalFault, got {spec_err:?}"
+    );
 
     let prod_err = unbound_ctrl
         .produce_block(
@@ -1533,10 +1536,14 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
             None,
         )
         .expect_err("produce_block without profile registry must fail closed, not reject tx");
-    assert!(matches!(prod_err, ChainError::Spec(_)), "got {prod_err:?}");
+    assert!(
+        prod_err.is_local_fault(),
+        "expected LocalFault, got {prod_err:?}"
+    );
 
     // Produce a valid block on a properly bound controller, then apply it to the unbound
-    // controller — `apply_block_detailed` MUST fail closed with `ChainError::Spec`.
+    // controller — `apply_block_detailed` MUST fail closed with `ChainError::LocalFault`
+    // (stopping the node cleanly rather than treating a peer block as consensus-invalid).
     let empty_tv0_registry = Arc::new(
         NativeActionRegistry::from_profile_overrides(
             "test_v0",
@@ -1545,11 +1552,12 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
         )
         .expect("override-free test_v0 registry"),
     );
+    let empty_err = empty_tv0_registry
+        .verify_dispatch_allowed_for_spec(spring.extensions.profile.as_str())
+        .expect_err("override-free test_v0 registry must fail closed on spring spec");
     assert!(
-        empty_tv0_registry
-            .verify_dispatch_allowed_for_spec(spring.extensions.profile.as_str())
-            .is_err(),
-        "override-free test_v0 registry must fail closed on spring spec"
+        empty_err.is_local_fault(),
+        "expected LocalFault, got {empty_err:?}"
     );
     let (prod_state, _) = build_savanna_state(&spec, false);
     let mut bound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
@@ -1586,11 +1594,12 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
         .apply_block_detailed(&valid_block.raw_signed_block)
         .expect_err("apply_block on unbound controller must fail closed");
     assert!(
-        matches!(apply_err, ChainError::Spec(_)),
-        "got {apply_err:?}"
+        apply_err.is_local_fault(),
+        "expected LocalFault, got {apply_err:?}"
     );
 
-    // 4. `LegacyBlockExecutor` with the default Spring registry refuses a `test_v0` spec.
+    // 4. `LegacyBlockExecutor` with the default Spring registry refuses a `test_v0` spec as a
+    //    `ChainError::LocalFault`.
     let legacy =
         LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None).unwrap();
     let legacy_err = legacy
@@ -1598,8 +1607,8 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
         .verify_dispatch_allowed_for_spec(spec.extensions.profile.as_str())
         .expect_err("legacy executor with default Spring registry must refuse test_v0");
     assert!(
-        matches!(legacy_err, ChainError::Spec(_)),
-        "got {legacy_err:?}"
+        legacy_err.is_local_fault(),
+        "expected LocalFault, got {legacy_err:?}"
     );
 }
 
