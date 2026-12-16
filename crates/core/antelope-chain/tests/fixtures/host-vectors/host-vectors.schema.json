@@ -2,11 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "host-vectors.schema.json",
   "title": "Host function test vectors",
-  "description": "One file per WebAssembly host function. Draft 2 adds fixed-size pointers and void success.",
+  "description": "One WebAssembly host function per file. Draft 2 adds fixed-size pointers, void success and execution modes. Draft 3 adds runtime feature prerequisites.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "function", "signature", "activation", "args", "memory", "sources", "cases"],
   "allOf": [
+    {
+      "if": { "properties": { "schema_version": { "enum": [1, 2] } } },
+      "then": { "properties": { "requires_feature": false } }
+    },
     {
       "if": { "properties": { "schema_version": { "const": 1 } } },
       "then": {
@@ -37,7 +41,7 @@
   ],
   "properties": {
     "$schema": { "type": "string" },
-    "schema_version": { "enum": [1, 2] },
+    "schema_version": { "enum": [1, 2, 3] },
     "function": {
       "description": "Import name of the host function.",
       "type": "string",
@@ -59,6 +63,16 @@
       }
     },
     "activation": { "$ref": "#/$defs/activation" },
+    "requires_feature": {
+      "description": "Additional protocol feature required at call time, independent of the import activation rule.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature_name", "feature_digest"],
+      "properties": {
+        "feature_name": { "type": "string", "minLength": 1 },
+        "feature_digest": { "$ref": "#/$defs/digest" }
+      }
+    },
     "args": {
       "description": "Logical arguments in call order. A variable span uses a pointer and length. Scalars and fixed-size pointers use one parameter.",
       "type": "array",

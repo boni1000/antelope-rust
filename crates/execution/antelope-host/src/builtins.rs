@@ -1051,12 +1051,27 @@ fn dispatch_recover_key(
                 .map_err(|e| HostError::Crypto {
                     reason: format!("recover_key failed: {e}"),
                 })?;
-            let wire_pk = public_key_to_wire(&recovered)?;
-            let mut w = FcWriter::new();
-            wire_pk.fc_encode(&mut w).map_err(|e| HostError::Crypto {
-                reason: format!("pack recovered key: {e}"),
-            })?;
-            let packed = w.into_bytes();
+            let packed = match &recovered {
+                // Spring packs the recovered WebAuthn key as it is (crypto.cpp:77). Its
+                // "non empty rpid" rule belongs to unpacking a key
+                // (elliptic_webauthn.hpp:55-63), so it must not run on this path: an origin
+                // of `https://` or `https://:port` recovers a key with an empty relying
+                // party ID, and the call returns it.
+                PublicKey::WebAuthn(key) => {
+                    let mut packed = Vec::with_capacity(1 + key.len());
+                    packed.push(sig_which as u8);
+                    packed.extend_from_slice(key);
+                    packed
+                }
+                other => {
+                    let wire_pk = public_key_to_wire(other)?;
+                    let mut w = FcWriter::new();
+                    wire_pk.fc_encode(&mut w).map_err(|e| HostError::Crypto {
+                        reason: format!("pack recovered key: {e}"),
+                    })?;
+                    w.into_bytes()
+                }
+            };
 
             // Exact Spring crypto.cpp:75-90 destination buffer sizing rules:
             // - Key types >= 2 (WebAuthn): require pub_len >= 33, copy min(pub_len, packed.len()), return packed.len()
