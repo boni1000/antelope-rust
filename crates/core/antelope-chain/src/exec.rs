@@ -1971,6 +1971,15 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                     None,
                 )
             }
+            Err(TxExecError::Permanent(
+                err @ ChainError::ActionReceiptExtensionTooLarge { .. },
+            )) => {
+                // Oversized receipt extension in `onblock` is a deterministic transaction failure:
+                // rolls back cleanly without stopping block validation.
+                tx_session.undo()?;
+                exec_env.invalidate_all_caches();
+                (None, Some(err.to_string()), None)
+            }
             Err(non_det_err) => {
                 tx_session.undo()?;
                 exec_env.invalidate_all_caches();
@@ -2231,7 +2240,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         exec_env.invalidate_all_caches();
 
                         let failed_error_code = match &exec_err {
-                            ChainError::ActionAdmissionRefused { code, .. } => *code,
+                            ChainError::ActionAdmissionRefused { code, .. }
+                            | ChainError::ActionReceiptExtensionTooLarge { code, .. } => *code,
                             _ => 0,
                         };
                         let failed_trace = TransactionTrace {
@@ -5504,6 +5514,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         Some(format!("action admission refused (code {code}): {reason}")),
                         None,
                     )
+                }
+                Err(TxExecError::Permanent(
+                    err @ ChainError::ActionReceiptExtensionTooLarge { .. },
+                )) => {
+                    // Oversized receipt extension in `onblock` is a deterministic transaction
+                    // failure: rolls back cleanly without stopping block production.
+                    tx_session.undo()?;
+                    exec_env.invalidate_all_caches();
+                    (None, Some(err.to_string()), None)
                 }
                 Err(non_det_err) => {
                     tx_session.undo()?;
@@ -12660,6 +12679,744 @@ mod tests {
             _ => panic!("expected ValidationFailed on profile mismatch"),
         }
         assert_eq!(cache.stats().cached_modules, 0);
+    }
+
+    #[test]
+    fn step3_pr9b_intra_block_module_write_and_rollback_determinism_across_produce_and_validate() {
+        use crate::action_admission::{
+            ActionAdmissionContext, ActionAdmissionError, ActionAdmissionRefusal,
+            ActionAdmissionRegistry, ActionReceiptExtensionContext, ActionReceiptExtensionError,
+            ProfileActionHooks,
+        };
+        use crate::native::{
+            NativeActionContext, NativeActionOutput, NativeActionOverride, NativeActionRegistry,
+            ProfileNativeActionOverrides,
+        };
+        use crate::{Authority, ChainPermissionRow, put_chain_permission};
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::FinalityCore;
+        use antelope_primitives::{
+            Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot,
+            ChainSpec, Checksum256, CompressionType, FcDecode, FcEncode, FcReader, FcWriter,
+            KeyWeight, Name, PROFILE_INTERFACE_VERSION, PackedTransaction, PermissionLevel,
+            PersistedIdentity, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy,
+            SignedBlock, Transaction, TransactionHeader, TransactionReceipt,
+            TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus, VarUint32,
+        };
+        use antelope_state::{
+            ChainState, MemBackend, ModuleTableDeclaration, ReversibleLimits, SlotMap,
+            types::{
+                AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow,
+                ChainConfig, DynamicGlobalPropertyRow, ElasticLimitParameters,
+                GeneratedTransactionRow, GlobalPropertyRow, ProtocolStateRow, Ratio,
+                ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow,
+                ResourceUsageRow, UsageAccumulator, WasmConfig as StateWasmConfig,
+            },
+        };
+
+        fn n(s: &str) -> Name {
+            Name::from_raw(Name::encode_unchecked(s))
+        }
+
+        fn setabi_module_writer_override(
+            ctx: &mut NativeActionContext<'_>,
+            act: &Action,
+        ) -> Result<NativeActionOutput, ChainError> {
+            let mut r = FcReader::new(&act.data);
+            let account = Name::fc_decode(&mut r).map_err(|e| ChainError::ValidationFailed {
+                block_num: ctx.block_num(),
+                reason: format!("bad setabi account: {e}"),
+            })?;
+            let abi = Vec::<u8>::fc_decode(&mut r).map_err(|e| ChainError::ValidationFailed {
+                block_num: ctx.block_num(),
+                reason: format!("bad setabi bytes: {e}"),
+            })?;
+            ctx.require_actor_auth(act, account)?;
+            if let Some(val) = abi.strip_prefix(b"WRITE:") {
+                ctx.state_mut().put_module_table_row_for_test(
+                    "test_v0_state",
+                    b"intra_key",
+                    val.to_vec(),
+                )?;
+                return Ok(NativeActionOutput::default());
+            }
+            if abi.starts_with(b"ROLLBACK:") {
+                ctx.state_mut().put_module_table_row_for_test(
+                    "test_v0_state",
+                    b"rolled_back_key",
+                    b"ghost".to_vec(),
+                )?;
+                ctx.state_mut().put_module_table_row_for_test(
+                    "test_v0_state",
+                    b"intra_key",
+                    b"corrupted".to_vec(),
+                )?;
+                return Err(ChainError::ValidationFailed {
+                    block_num: ctx.block_num(),
+                    reason: "intentional rollback after module write".into(),
+                });
+            }
+            ctx.invoke_core_handler(act)
+        }
+
+        fn verify_intra_block_admission(
+            ctx: &ActionAdmissionContext<'_>,
+        ) -> Result<(), ActionAdmissionError> {
+            if ctx.action().name != n("probe") {
+                return Ok(());
+            }
+            if ctx
+                .tables()
+                .get_row("test_v0_state", b"rolled_back_key")?
+                .is_some()
+            {
+                return Err(ActionAdmissionError::Refused(ActionAdmissionRefusal::new(
+                    9901,
+                    "rolled-back module row leaked into subsequent tx",
+                )));
+            }
+            let by_name = ctx.tables().get_row("test_v0_state", b"intra_key")?;
+            let by_slot = ctx.tables().get_row_by_slot(64, b"intra_key")?;
+            if by_name.as_deref() != Some(b"from_tx1".as_slice()) || by_slot != by_name {
+                return Err(ActionAdmissionError::Refused(ActionAdmissionRefusal::new(
+                    9902,
+                    format!("unexpected intra_key: by_name={by_name:?} by_slot={by_slot:?}"),
+                )));
+            }
+            let mut rows = Vec::new();
+            ctx.tables().for_each_row("test_v0_state", &mut |k, v| {
+                rows.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })?;
+            if rows != vec![(b"intra_key".to_vec(), b"from_tx1".to_vec())] {
+                return Err(ActionAdmissionError::Refused(ActionAdmissionRefusal::new(
+                    9903,
+                    format!("unexpected for_each_row contents: {rows:?}"),
+                )));
+            }
+            Ok(())
+        }
+
+        fn emit_intra_block_receipt_ext(
+            ctx: &ActionReceiptExtensionContext<'_>,
+        ) -> Result<Option<Vec<u8>>, ActionReceiptExtensionError> {
+            if ctx.action().name != n("probe") {
+                return Ok(None);
+            }
+            Ok(ctx.tables().get_row("test_v0_state", b"intra_key")?)
+        }
+
+        let prod_key = PrivateKey::from_k1_bytes([0x31; 32]).unwrap();
+        let alice_key = PrivateKey::from_k1_bytes([0x32; 32]).unwrap();
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(prod_key.clone());
+
+        let spec = ChainSpec::from_toml_str(
+            r#"
+[network]
+name = "pr9b-intra-block"
+chain_id = "0909090909090909090909090909090909090909090909090909090909090909"
+
+[timing]
+block_interval_ms = 500
+blocks_per_round = 12
+epoch_ms = 946684800000
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+profile = "test_v0"
+key_types = ["K1", "R1", "WA", "BLS"]
+custom_intrinsics = []
+custom_features = []
+"#,
+        )
+        .unwrap();
+
+        let slot_map =
+            SlotMap::from_declarations(&[ModuleTableDeclaration::new("test_v0_state")]).unwrap();
+        let identity = PersistedIdentity {
+            chain_id: spec.network.chain_id,
+            profile_id: "test_v0".to_owned(),
+            module_name: "antelope-profile-test-v0".to_owned(),
+            module_version: "0.1.0".to_owned(),
+            interface_version: PROFILE_INTERFACE_VERSION,
+            storage_schema_version: 1,
+        };
+
+        const OVERRIDES: &[NativeActionOverride] = &[NativeActionOverride::new(
+            "setabi",
+            setabi_module_writer_override,
+        )];
+        let native_reg = Arc::new(
+            NativeActionRegistry::from_profile_overrides(
+                "test_v0",
+                "0.1.0",
+                ProfileNativeActionOverrides {
+                    declared_overrides: &["setabi"],
+                    overrides: OVERRIDES,
+                },
+            )
+            .unwrap(),
+        );
+        let admission_reg = Arc::new(
+            ActionAdmissionRegistry::from_profile_hooks(
+                "test_v0",
+                "0.1.0",
+                slot_map.clone(),
+                ProfileActionHooks {
+                    admission: Some(verify_intra_block_admission),
+                    receipt_extension: Some(emit_intra_block_receipt_ext),
+                },
+            )
+            .unwrap(),
+        );
+        let feature_reg = ProtocolFeatureRegistry::spring_shared();
+        let binding = CodeCacheBinding::new(
+            "test_v0",
+            "antelope-profile-test-v0",
+            "0.1.0",
+            antelope_wasm_frontend::HostFunctionRegistry::builtin().fingerprint(),
+        )
+        .unwrap();
+
+        let genesis_slot = BlockSlot(2_000_000);
+        let slot2 = BlockSlot(genesis_slot.0 + 1);
+        let slot2_us = spec.timing.slot_to_timestamp_us(slot2).unwrap();
+
+        let build_state = |with_deferred: bool| -> (ChainState<MemBackend>, Checksum256) {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            state
+                .verify_or_stamp_identity_and_activate_slot_map(&identity, &slot_map)
+                .unwrap();
+
+            let prod_pub = prod_key.public_key();
+            let alice_pub = alice_key.public_key();
+            let fin_sk = antelope_finality::BlsSecretKey::from_seed(&[0x5A; 32]).unwrap();
+            let finalizers = FinalizerPolicy {
+                generation: 1,
+                threshold: 1,
+                finalizers: vec![antelope_finality::FinalizerAuthority {
+                    description: "fin0".into(),
+                    weight: 1,
+                    public_key: fin_sk.public_key(),
+                }],
+            };
+            let proposers = ProposerPolicy {
+                proposal_time: genesis_slot,
+                proposer_schedule: ProducerAuthoritySchedule {
+                    version: 1,
+                    producers: vec![ProducerAuthority {
+                        producer_name: EOSIO_ACCOUNT,
+                        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                            threshold: 1,
+                            keys: vec![KeyWeight {
+                                key: prod_pub.clone(),
+                                weight: 1,
+                            }],
+                        }),
+                    }],
+                },
+            };
+            let genesis_header = BlockHeader {
+                timestamp: genesis_slot,
+                producer: EOSIO_ACCOUNT,
+                confirmed: 0,
+                previous: Checksum256::ZERO,
+                transaction_mroot: Checksum256::ZERO,
+                action_mroot: Checksum256::ZERO,
+                schedule_version: 1 << 31,
+                new_producers: None,
+                header_extensions: vec![
+                    HeaderExtension::Finality(antelope_primitives::FinalityExtension {
+                        qc_claim: antelope_primitives::QcClaim {
+                            block_num: 1,
+                            is_strong_qc: false,
+                        },
+                        new_finalizer_policy_diff: None,
+                        new_proposer_policy_diff: None,
+                    })
+                    .to_extension()
+                    .unwrap(),
+                ],
+            };
+            let genesis_id = genesis_header.block_id().unwrap();
+            let initial_digests: Vec<Checksum256> = ProtocolFeature::ALL
+                .into_iter()
+                .filter(|f| {
+                    !with_deferred
+                        || !matches!(
+                            f,
+                            ProtocolFeature::DisableDeferredTrxsStage1
+                                | ProtocolFeature::DisableDeferredTrxsStage2
+                        )
+                })
+                .map(ProtocolFeature::default_digest)
+                .collect();
+            let mut whitelisted: Vec<String> =
+                antelope_wasm_frontend::whitelisted_intrinsics_for_mask(
+                    antelope_wasm_frontend::FEAT_ALL,
+                )
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            whitelisted.sort_unstable();
+
+            let valid_state = SavannaValidState::default()
+                .advance(
+                    1,
+                    1,
+                    &FinalityLeafNode::new(
+                        1,
+                        genesis_slot,
+                        BlockSlot(0),
+                        Checksum256::ZERO,
+                        Checksum256::ZERO,
+                    ),
+                )
+                .unwrap();
+            let mut bs_writer = FcWriter::new();
+            bs_writer.write_raw(&[0, 1]);
+            genesis_id.fc_encode(&mut bs_writer).unwrap();
+            genesis_header.fc_encode(&mut bs_writer).unwrap();
+            Some(initial_digests.clone())
+                .fc_encode(&mut bs_writer)
+                .unwrap();
+            FinalityCore::create_for_genesis_block(genesis_id, genesis_slot)
+                .fc_encode(&mut bs_writer)
+                .unwrap();
+            let policy_digest = finalizers.digest().unwrap();
+            Some(finalizers).fc_encode(&mut bs_writer).unwrap();
+            Some(proposers).fc_encode(&mut bs_writer).unwrap();
+            bs_writer.write_raw(&[0; 5]);
+            1u32.fc_encode(&mut bs_writer).unwrap();
+            policy_digest.fc_encode(&mut bs_writer).unwrap();
+            genesis_slot.fc_encode(&mut bs_writer).unwrap();
+            Some(valid_state).fc_encode(&mut bs_writer).unwrap();
+            state.set_block_state_raw(bs_writer.into_bytes()).unwrap();
+
+            state
+                .put_dynamic_global_property(&DynamicGlobalPropertyRow {
+                    global_action_sequence: 100,
+                })
+                .unwrap();
+            state
+                .put_global_property(&GlobalPropertyRow {
+                    proposed_schedule_block_num: None,
+                    proposed_schedule: Default::default(),
+                    configuration: ChainConfig {
+                        max_block_net_usage: 1_048_576,
+                        target_block_net_usage_pct: 1000,
+                        max_transaction_net_usage: 524_288,
+                        base_per_transaction_net_usage: 12,
+                        net_usage_leeway: 500,
+                        context_free_discount_net_usage_num: 20,
+                        context_free_discount_net_usage_den: 100,
+                        max_block_cpu_usage: 200_000,
+                        target_block_cpu_usage_pct: 1000,
+                        max_transaction_cpu_usage: 150_000,
+                        min_transaction_cpu_usage: 100,
+                        max_transaction_lifetime: 3600,
+                        deferred_trx_expiration_window: 600,
+                        max_transaction_delay: 3_888_000,
+                        max_inline_action_size: 524_287,
+                        max_inline_action_depth: 6,
+                        max_authority_depth: 6,
+                        max_action_return_value_size: 256,
+                    },
+                    wasm_configuration: StateWasmConfig {
+                        max_mutable_global_bytes: 1024,
+                        max_table_elements: 1024,
+                        max_section_elements: 8192,
+                        max_linear_memory_init: 65536,
+                        max_func_local_bytes: 8192,
+                        max_nested_structures: 1024,
+                        max_symbol_bytes: 8192,
+                        max_module_bytes: 20 * 1024 * 1024,
+                        max_code_bytes: 20 * 1024 * 1024,
+                        max_pages: 528,
+                        max_call_depth: 251,
+                    },
+                    chain_id: *spec.network.chain_id.as_bytes(),
+                })
+                .unwrap();
+            state
+                .put_resource_limits_config(&ResourceLimitsConfigRow {
+                    cpu_limit_parameters: ElasticLimitParameters {
+                        target: 20_000,
+                        max: 200_000,
+                        periods: 120,
+                        max_multiplier: 1000,
+                        contract_rate: Ratio {
+                            numerator: 99,
+                            denominator: 100,
+                        },
+                        expand_rate: Ratio {
+                            numerator: 1000,
+                            denominator: 999,
+                        },
+                    },
+                    net_limit_parameters: ElasticLimitParameters {
+                        target: 104_857,
+                        max: 1_048_576,
+                        periods: 120,
+                        max_multiplier: 1000,
+                        contract_rate: Ratio {
+                            numerator: 99,
+                            denominator: 100,
+                        },
+                        expand_rate: Ratio {
+                            numerator: 1000,
+                            denominator: 999,
+                        },
+                    },
+                    account_cpu_usage_average_window: 86_400 * 2,
+                    account_net_usage_average_window: 86_400 * 2,
+                })
+                .unwrap();
+            state
+                .put_resource_limits_state(&ResourceLimitsStateRow {
+                    average_block_net_usage: UsageAccumulator::default(),
+                    average_block_cpu_usage: UsageAccumulator::default(),
+                    pending_net_usage: 0,
+                    pending_cpu_usage: 0,
+                    total_net_weight: 300_000,
+                    total_cpu_weight: 300_000,
+                    total_ram_bytes: 10_000_000,
+                    virtual_net_limit: 1_048_576 * 1000,
+                    virtual_cpu_limit: 200_000 * 1000,
+                })
+                .unwrap();
+            state
+                .put_block_summary(
+                    1,
+                    &BlockSummaryRow {
+                        block_id: *genesis_id.as_bytes(),
+                    },
+                )
+                .unwrap();
+            state
+                .put_protocol_state(&ProtocolStateRow {
+                    activated_protocol_features: initial_digests
+                        .iter()
+                        .map(|d| ActivatedProtocolFeature {
+                            feature_digest: d.0,
+                            activation_block_num: 1,
+                        })
+                        .collect(),
+                    preactivated_protocol_features: Vec::new(),
+                    whitelisted_intrinsics: whitelisted,
+                    num_supported_key_types: 3,
+                })
+                .unwrap();
+            for (acct, pk, priv_flag) in [
+                (EOSIO_ACCOUNT, prod_pub.clone(), ACCOUNT_FLAG_PRIVILEGED),
+                (n("alice"), alice_pub.clone(), 0u32),
+            ] {
+                state
+                    .put_account(&AccountRow {
+                        name: acct.as_u64(),
+                        creation_date: genesis_slot.0,
+                        abi: Vec::new(),
+                    })
+                    .unwrap();
+                state
+                    .put_account_metadata(&AccountMetadataRow {
+                        name: acct.as_u64(),
+                        recv_sequence: 0,
+                        auth_sequence: 0,
+                        code_sequence: 0,
+                        abi_sequence: 0,
+                        code_hash: [0u8; 32],
+                        last_code_update: 0,
+                        flags: priv_flag,
+                        vm_type: 0,
+                        vm_version: 0,
+                    })
+                    .unwrap();
+                state
+                    .put_resource_limits(&ResourceLimitsRow {
+                        owner: acct.as_u64(),
+                        net_weight: 100_000,
+                        cpu_weight: 100_000,
+                        ram_bytes: 1_000_000,
+                    })
+                    .unwrap();
+                state
+                    .put_resource_usage(&ResourceUsageRow {
+                        owner: acct.as_u64(),
+                        net_usage: UsageAccumulator::default(),
+                        cpu_usage: UsageAccumulator::default(),
+                        ram_usage: 10_000,
+                    })
+                    .unwrap();
+                let auth = Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight { key: pk, weight: 1 }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                };
+                put_chain_permission(
+                    &mut state,
+                    &ChainPermissionRow {
+                        parent: 0,
+                        owner: acct.as_u64(),
+                        name: n("owner").as_u64(),
+                        last_updated: 0,
+                        last_used: 0,
+                        auth: auth.clone(),
+                    },
+                )
+                .unwrap();
+                put_chain_permission(
+                    &mut state,
+                    &ChainPermissionRow {
+                        parent: n("owner").as_u64(),
+                        owner: acct.as_u64(),
+                        name: n("active").as_u64(),
+                        last_updated: 0,
+                        last_used: 0,
+                        auth,
+                    },
+                )
+                .unwrap();
+            }
+            state.flush_uncommitted_to_finalized().unwrap();
+            (state, genesis_id)
+        };
+
+        let make_ctrl = |state: ChainState<MemBackend>| {
+            let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+                spec.clone(),
+                state,
+                ExecutionTier::Wasmi,
+                None,
+                Arc::clone(&feature_reg),
+            )
+            .unwrap();
+            ctrl.set_native_action_registry(Arc::clone(&native_reg))
+                .unwrap();
+            ctrl.set_action_admission_registry(Arc::clone(&admission_reg))
+                .unwrap();
+            ctrl.set_code_cache_binding(binding.clone()).unwrap();
+            ctrl.set_emit_ship_deltas(false);
+            ctrl
+        };
+
+        let make_setabi_action = |abi: &[u8]| -> Action {
+            let mut w = FcWriter::new();
+            n("alice").fc_encode(&mut w).unwrap();
+            w.write_bytes(abi).unwrap();
+            Action {
+                account: EOSIO_ACCOUNT,
+                name: n("setabi"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data: w.into_bytes(),
+            }
+        };
+
+        let sign_tx = |genesis_id: Checksum256, actions: Vec<Action>, exp_off: u32| {
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: (slot2_us / 1_000_000) as u32 + 60 + exp_off,
+                    ref_block_num: 1,
+                    ref_block_prefix: u32::from_le_bytes(
+                        genesis_id.as_bytes()[8..12].try_into().unwrap(),
+                    ),
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions,
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
+            let sig = alice_key.sign_digest(&digest).unwrap();
+            PackedTransaction {
+                signatures: vec![sig],
+                compression: CompressionType::None,
+                packed_context_free_data: Vec::new(),
+                packed_trx: trx.to_fc_bytes().unwrap(),
+            }
+        };
+
+        // Part A: Real `produce_block` + `apply_block_detailed` with intra-block module write
+        // (`tx1`) + undone candidate transaction (`tx2`) + reader/extension transaction (`tx3`).
+        let (prod_state, genesis_id) = build_state(false);
+        let tx1 = sign_tx(genesis_id, vec![make_setabi_action(b"WRITE:from_tx1")], 1);
+        let tx2_rollback = sign_tx(genesis_id, vec![make_setabi_action(b"ROLLBACK:boom")], 2);
+        let tx3_probe = sign_tx(
+            genesis_id,
+            vec![Action {
+                account: n("alice"),
+                name: n("probe"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data: Vec::new(),
+            }],
+            3,
+        );
+
+        let mut prod_ctrl = make_ctrl(prod_state);
+        let produced = prod_ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: slot2,
+                    expected_producer: Some(EOSIO_ACCOUNT),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![tx1.clone(), tx2_rollback, tx3_probe.clone()],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce_block must succeed with tx1 + undone tx2 + tx3");
+        assert_eq!(produced.rejected_transactions.len(), 1);
+        assert_eq!(produced.detailed.transaction_traces.len(), 2);
+        assert_eq!(
+            produced.detailed.transaction_traces[1].action_traces[0]
+                .receipt_extension
+                .as_ref()
+                .expect("tx3 must emit intra-block module row into receipt extension")
+                .payload,
+            b"from_tx1"
+        );
+
+        // Fresh validator replays the produced block: MUST observe the exact same intra-block row
+        // written by `tx1` and recompute the exact same receipt extension & `action_mroot`.
+        let (val_state, _) = build_state(false);
+        let mut val_ctrl = make_ctrl(val_state);
+        let validated = val_ctrl
+            .apply_block_detailed(&produced.raw_signed_block)
+            .expect("validator must observe identical intra-block row and match action_mroot");
+        assert_eq!(
+            validated.outcome.action_mroot,
+            produced.detailed.outcome.action_mroot
+        );
+        assert_eq!(
+            validated.transaction_traces[1].action_traces[0].receipt_extension,
+            produced.detailed.transaction_traces[1].action_traces[0].receipt_extension
+        );
+
+        // Part B: Rolled-back deferred transaction inside a single validated block (`apply_block_detailed`):
+        // deferred tx writes `rolled_back_key` + corrupts `intra_key` then fails (`inner.undo()?`),
+        // followed in the SAME block by `tx1` + `tx3_probe` which must see zero trace of the undone
+        // deferred write!
+        let (mut def_state, def_genesis_id) = build_state(true);
+        let dtrx = Transaction {
+            header: TransactionHeader {
+                expiration: (slot2_us / 1_000_000) as u32 + 60,
+                ref_block_num: 1,
+                ref_block_prefix: 0,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![make_setabi_action(b"ROLLBACK:deferred_boom")],
+            transaction_extensions: Vec::new(),
+        };
+        let dtrx_id = dtrx.id().unwrap();
+        def_state
+            .put_generated_transaction(&GeneratedTransactionRow {
+                trx_id: *dtrx_id.as_bytes(),
+                sender: n("alice").as_u64(),
+                sender_id: 77,
+                payer: n("alice").as_u64(),
+                delay_until: slot2_us - 1_000_000,
+                expiration: slot2_us + 60_000_000,
+                published: slot2_us - 2_000_000,
+                packed_trx: dtrx.to_fc_bytes().unwrap(),
+            })
+            .unwrap();
+        def_state.flush_uncommitted_to_finalized().unwrap();
+
+        let tx1_def = sign_tx(
+            def_genesis_id,
+            vec![make_setabi_action(b"WRITE:from_tx1")],
+            10,
+        );
+        let tx3_def = sign_tx(
+            def_genesis_id,
+            vec![Action {
+                account: n("alice"),
+                name: n("probe"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data: Vec::new(),
+            }],
+            11,
+        );
+        // Build a valid Savanna block #2 template containing `[tx1_def, tx3_def]` with exact billed
+        // `net_usage_words`, then prepend the `SoftFail` deferred receipt before `tx1_def`.
+        let (tmpl_state, _) = build_state(true);
+        let mut tmpl_ctrl = make_ctrl(tmpl_state);
+        let tmpl_blk = tmpl_ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: slot2,
+                    expected_producer: Some(EOSIO_ACCOUNT),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![tx1_def, tx3_def],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .unwrap();
+        let mut sb = SignedBlock::from_fc_bytes(&tmpl_blk.raw_signed_block).unwrap();
+        sb.transactions.insert(
+            0,
+            TransactionReceipt {
+                header: TransactionReceiptHeader {
+                    status: TransactionStatus::SoftFail,
+                    cpu_usage_us: 100,
+                    net_usage_words: VarUint32(0),
+                },
+                trx: TransactionReceiptTrx::Id(dtrx_id),
+            },
+        );
+        sb.signed_header.header.transaction_mroot = sb.compute_transaction_mroot().unwrap();
+        let sb_id = sb.signed_header.header.block_id().unwrap();
+        sb.signed_header.producer_signature = prod_key.sign_digest(&sb_id).unwrap();
+        let mut def_val_ctrl = make_ctrl(def_state);
+        let def_val_out = def_val_ctrl
+            .apply_block_detailed(&sb.to_fc_bytes().unwrap())
+            .expect(
+                "rolled-back deferred tx write must not leak to subsequent txs during validation",
+            );
+        assert_eq!(def_val_out.transaction_traces.len(), 3);
+        assert_eq!(
+            def_val_out.transaction_traces[0].receipt.unwrap().status,
+            TransactionStatus::SoftFail
+        );
+        assert_eq!(
+            def_val_out.transaction_traces[2].action_traces[0]
+                .receipt_extension
+                .as_ref()
+                .expect("tx3 after undone deferred tx must emit clean tx1 value")
+                .payload,
+            b"from_tx1"
+        );
     }
 }
 

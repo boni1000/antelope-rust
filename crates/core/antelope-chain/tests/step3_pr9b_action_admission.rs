@@ -24,12 +24,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use antelope_chain::{
-    ACCOUNT_FLAG_PRIVILEGED, ActionAdmissionContext, ActionAdmissionError, ActionAdmissionRefusal,
-    ActionAdmissionRegistry, ActionAdmissionRegistryError, ActionEntryKind,
-    ActionReceiptExtensionContext, ActionReceiptExtensionError, Authority, ChainError,
-    ChainPermissionRow, CodeCacheBinding, EOSIO_ACCOUNT, ExecutionTier, NativeActionRegistry,
-    PermissionLevelWeight, ProduceBlockRequest, ProfileActionHooks, ProfileNativeActionOverrides,
-    ProtocolFeature, ProtocolFeatureRegistry, SavannaChainController, SpeculativeTrxOptions,
+    ACCOUNT_FLAG_PRIVILEGED, ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE, ActionAdmissionContext,
+    ActionAdmissionError, ActionAdmissionRefusal, ActionAdmissionRegistry,
+    ActionAdmissionRegistryError, ActionEntryKind, ActionReceiptExtensionContext,
+    ActionReceiptExtensionError, Authority, ChainError, ChainPermissionRow, CodeCacheBinding,
+    EOSIO_ACCOUNT, ExecutionTier, NativeActionRegistry, PermissionLevelWeight, ProduceBlockRequest,
+    ProfileActionHooks, ProfileNativeActionOverrides, ProtocolFeature, ProtocolFeatureRegistry,
+    RuleFlags, SavannaChainController, SpeculativeTrxOptions, SystemAccounts,
     exec::LegacyBlockExecutor, put_chain_permission, well_known_name as n,
 };
 use antelope_crypto::{LocalKeyStore, PrivateKey, sha256};
@@ -2222,9 +2223,18 @@ fn receipt_extension_bounded_domain_separated_recomputed_and_rejects_mismatched_
         .push_transaction_speculative_with_options(&ret_tx, None, &SpeculativeTrxOptions::default())
         .expect_err("oversized receipt extension must fail deterministically");
     assert!(
-        matches!(over_err, ChainError::ValidationFailed { .. }),
-        "expected deterministic ValidationFailed, got {over_err:?}"
+        matches!(
+            over_err,
+            ChainError::ActionReceiptExtensionTooLarge {
+                code: ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE,
+                actual_bytes,
+                max_bytes: MAX_RECEIPT_EXTENSION_BYTES,
+                ..
+            } if actual_bytes == MAX_RECEIPT_EXTENSION_BYTES + 1
+        ),
+        "expected ActionReceiptExtensionTooLarge with explicit code, got {over_err:?}"
     );
+    assert!(over_err.is_deterministic_tx_failure());
     assert!(!over_err.is_local_fault());
 
     // 3. End-to-end Savanna production + validation recomputation + mismatched action_mroot rejection!
@@ -2431,4 +2441,411 @@ fn receipt_extension_bounded_domain_separated_recomputed_and_rejects_mismatched_
         val3.outcome.finality_mroot_claim,
         Some(blk2_ext.detailed.validation_mroot)
     );
+}
+
+fn oversize_by_entry_kind_receipt_ext_hook(
+    ctx: &ActionReceiptExtensionContext<'_>,
+) -> Result<Option<Vec<u8>>, ActionReceiptExtensionError> {
+    let key: &[u8] = match ctx.entry_kind() {
+        ActionEntryKind::Input => b"oversize_input",
+        ActionEntryKind::Deferred => b"oversize_deferred",
+        ActionEntryKind::OnBlock => b"oversize_onblock",
+        _ => return Ok(None),
+    };
+    if ctx.tables().get_row("test_v0_state", key)?.is_some() {
+        return Ok(Some(vec![0xEF; MAX_RECEIPT_EXTENSION_BYTES + 1]));
+    }
+    Ok(None)
+}
+
+#[test]
+fn oversize_receipt_extension_fails_deterministically_on_input_deferred_and_onblock() {
+    let spec = test_v0_spec();
+    let reg = Arc::new(
+        ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            test_v0_slot_map(),
+            ProfileActionHooks {
+                admission: None,
+                receipt_extension: Some(oversize_by_entry_kind_receipt_ext_hook),
+            },
+        )
+        .unwrap(),
+    );
+    let slot2 = BlockSlot(GENESIS_SLOT.0 + 1);
+    let slot2_us = spec.timing.slot_to_timestamp_us(slot2).unwrap();
+
+    // 1. Input transaction: fails deterministically with `ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`
+    //    (NEVER LocalFault!) and is permanently rejected from block production without halting it.
+    let (mut st_in, genesis_id) = build_savanna_state(&spec, false, true);
+    st_in
+        .put_module_table_row("test_v0_state", b"oversize_input", vec![1])
+        .unwrap();
+    st_in.flush_uncommitted_to_finalized().unwrap();
+    let mut in_ctrl = make_tv0_ctrl(&spec, st_in, Arc::clone(&reg));
+    let input_tx = build_tx(
+        &spec,
+        genesis_id,
+        slot2,
+        Vec::new(),
+        vec![Action {
+            account: n("alice"),
+            name: n("write"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: n("active"),
+            }],
+            data: Vec::new(),
+        }],
+        &[&alice_key()],
+    );
+    let spec_err = in_ctrl
+        .push_transaction_speculative_with_options(
+            &input_tx,
+            None,
+            &SpeculativeTrxOptions::default(),
+        )
+        .expect_err("oversized receipt extension on input tx must fail deterministically");
+    assert!(
+        matches!(
+            spec_err,
+            ChainError::ActionReceiptExtensionTooLarge {
+                code: ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE,
+                actual_bytes,
+                max_bytes: MAX_RECEIPT_EXTENSION_BYTES,
+                ..
+            } if actual_bytes == MAX_RECEIPT_EXTENSION_BYTES + 1
+        ),
+        "unexpected input error: {spec_err:?}"
+    );
+    assert!(spec_err.is_deterministic_tx_failure());
+    assert!(!spec_err.is_local_fault());
+
+    let prod_in = in_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: slot2,
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![input_tx.clone()],
+                additional_protocol_feature_activations: Vec::new(),
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &producer_signer(),
+            None,
+        )
+        .expect("block production must not halt on oversized input tx receipt extension");
+    assert!(prod_in.detailed.transaction_traces.is_empty());
+    assert_eq!(prod_in.rejected_transactions.len(), 1);
+    assert!(prod_in.rejected_transactions[0].permanent);
+    assert!(
+        prod_in.rejected_transactions[0]
+            .reason
+            .contains(&ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE.to_string()),
+        "rejection reason should include code: {}",
+        prod_in.rejected_transactions[0].reason
+    );
+
+    // 2. Deferred transaction: settles deterministically as SoftFail with
+    //    `failed_dtrx_trace.1.error_code == Some(ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE)`
+    //    (NEVER LocalFault!), and block validation succeeds cleanly.
+    let dtrx = Transaction {
+        header: TransactionHeader {
+            expiration: (slot2_us / 1_000_000) as u32 + 60,
+            ref_block_num: 1,
+            ref_block_prefix: 0,
+            max_net_usage_words: VarUint32(0),
+            max_cpu_usage_ms: 0,
+            delay_sec: VarUint32(0),
+        },
+        context_free_actions: Vec::new(),
+        actions: vec![Action {
+            account: n("alice"),
+            name: n("write"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: n("active"),
+            }],
+            data: Vec::new(),
+        }],
+        transaction_extensions: Vec::new(),
+    };
+    let dtrx_id = dtrx.id().unwrap();
+    let dtrx_bytes = dtrx.to_fc_bytes().unwrap();
+
+    let (mut st_def, _) = build_savanna_state(&spec, true, true);
+    st_def
+        .put_generated_transaction(&GeneratedTransactionRow {
+            trx_id: *dtrx_id.as_bytes(),
+            sender: n("bob").as_u64(),
+            sender_id: 99,
+            payer: n("alice").as_u64(),
+            delay_until: slot2_us - 1_000_000,
+            expiration: slot2_us + 60_000_000,
+            published: slot2_us - 2_000_000,
+            packed_trx: dtrx_bytes,
+        })
+        .unwrap();
+    st_def
+        .put_module_table_row("test_v0_state", b"oversize_deferred", vec![1])
+        .unwrap();
+    st_def.flush_uncommitted_to_finalized().unwrap();
+
+    let (tmpl_state, _) = build_savanna_state(&spec, true, true);
+    let mut tmpl_ctrl = make_tv0_ctrl(&spec, tmpl_state, Arc::clone(&reg));
+    let empty_blk = tmpl_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: slot2,
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: Vec::new(),
+                additional_protocol_feature_activations: Vec::new(),
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &producer_signer(),
+            None,
+        )
+        .unwrap();
+    let mut sched_blk = SignedBlock::from_fc_bytes(&empty_blk.raw_signed_block).unwrap();
+    sched_blk.transactions.push(TransactionReceipt {
+        header: TransactionReceiptHeader {
+            status: TransactionStatus::SoftFail,
+            cpu_usage_us: 100,
+            net_usage_words: VarUint32(0),
+        },
+        trx: TransactionReceiptTrx::Id(dtrx_id),
+    });
+    sched_blk.signed_header.header.transaction_mroot =
+        sched_blk.compute_transaction_mroot().unwrap();
+    let bid = sched_blk.signed_header.header.block_id().unwrap();
+    sched_blk.signed_header.producer_signature = producer_key().sign_digest(&bid).unwrap();
+    let sched_raw = sched_blk.to_fc_bytes().unwrap();
+
+    let mut def_ctrl = make_tv0_ctrl(&spec, st_def, Arc::clone(&reg));
+    let def_out = def_ctrl
+        .apply_block_detailed(&sched_raw)
+        .expect("oversized deferred receipt extension must settle as SoftFail without halting");
+    assert_eq!(def_out.transaction_traces.len(), 1);
+    assert_eq!(
+        def_out.transaction_traces[0].receipt.unwrap().status,
+        TransactionStatus::SoftFail
+    );
+    assert_eq!(
+        def_out.ship_trace_extras[0]
+            .failed_dtrx_trace
+            .as_ref()
+            .unwrap()
+            .1
+            .error_code,
+        Some(ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE),
+        "failed_dtrx_trace must record ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE"
+    );
+
+    // 3. `onblock`: oversized receipt extension rolls back `onblock` cleanly without halting
+    //    either block production OR block validation, and a regular user tx in the same block
+    //    still executes and commits cleanly!
+    let make_onblock_over_state = || {
+        let (mut st, gid) = build_savanna_state(&spec, false, true);
+        st.put_module_table_row("test_v0_state", b"oversize_onblock", vec![1])
+            .unwrap();
+        st.flush_uncommitted_to_finalized().unwrap();
+        (st, gid)
+    };
+    let (st_ob_prod, _) = make_onblock_over_state();
+    let mut ob_prod_ctrl = make_tv0_ctrl(&spec, st_ob_prod, Arc::clone(&reg));
+    let prod_ob = ob_prod_ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: slot2,
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![input_tx],
+                additional_protocol_feature_activations: Vec::new(),
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &producer_signer(),
+            None,
+        )
+        .expect("oversized onblock receipt extension must NOT stop block production");
+    assert!(
+        prod_ob.detailed.onblock_trace.is_none(),
+        "oversized onblock must roll back cleanly"
+    );
+    assert!(
+        prod_ob
+            .detailed
+            .onblock_error
+            .as_deref()
+            .unwrap_or("")
+            .contains(&ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE.to_string()),
+        "onblock_error must carry deterministic code: {:?}",
+        prod_ob.detailed.onblock_error
+    );
+    assert_eq!(prod_ob.detailed.transaction_traces.len(), 1);
+    assert!(
+        ob_prod_ctrl
+            .state()
+            .kv_get(
+                n("alice").as_u64(),
+                n("alice").as_u64(),
+                n("items").as_u64(),
+                1
+            )
+            .unwrap()
+            .is_some(),
+        "user tx after rolled-back onblock must commit"
+    );
+
+    let (st_ob_val, _) = make_onblock_over_state();
+    let mut ob_val_ctrl = make_tv0_ctrl(&spec, st_ob_val, Arc::clone(&reg));
+    let val_ob = ob_val_ctrl
+        .apply_block_detailed(&prod_ob.raw_signed_block)
+        .expect("oversized onblock receipt extension must NOT stop block validation");
+    assert!(val_ob.onblock_trace.is_none());
+    assert_eq!(
+        val_ob.outcome.action_mroot,
+        prod_ob.detailed.outcome.action_mroot
+    );
+    assert_eq!(val_ob.transaction_traces.len(), 1);
+}
+
+#[test]
+fn read_view_intra_block_commit_and_tx_rollback_isolation() {
+    fn assert_intra_block_admission(
+        ctx: &ActionAdmissionContext<'_>,
+    ) -> Result<(), ActionAdmissionError> {
+        let by_name = ctx.tables().get_row("test_v0_state", b"k_committed")?;
+        let by_slot = ctx.tables().get_row_by_slot(64, b"k_committed")?;
+        assert_eq!(by_name.as_deref(), Some(b"from_tx1".as_slice()));
+        assert_eq!(by_slot, by_name);
+        assert_eq!(
+            ctx.tables().get_row("test_v0_state", b"k_rolled_back")?,
+            None,
+            "rolled-back tx row must NOT be visible"
+        );
+        let mut seen = Vec::new();
+        ctx.tables().for_each_row("test_v0_state", &mut |k, v| {
+            seen.push((k.to_vec(), v.to_vec()));
+            Ok(())
+        })?;
+        assert_eq!(
+            seen,
+            vec![(b"k_committed".to_vec(), b"from_tx1".to_vec())],
+            "for_each_row through validated slot_id must see committed row only"
+        );
+        Ok(())
+    }
+
+    fn emit_intra_block_ext(
+        ctx: &ActionReceiptExtensionContext<'_>,
+    ) -> Result<Option<Vec<u8>>, ActionReceiptExtensionError> {
+        Ok(ctx.tables().get_row("test_v0_state", b"k_committed")?)
+    }
+
+    let spec = test_v0_spec();
+    let (mut state, _) = build_savanna_state(&spec, false, true);
+    let reg = ActionAdmissionRegistry::from_profile_hooks(
+        "test_v0",
+        "0.1.0",
+        test_v0_slot_map(),
+        ProfileActionHooks {
+            admission: Some(assert_intra_block_admission),
+            receipt_extension: Some(emit_intra_block_ext),
+        },
+    )
+    .unwrap();
+    let feature_reg = ProtocolFeatureRegistry::spring_shared();
+    let act = Action {
+        account: n("alice"),
+        name: n("ping"),
+        authorization: Vec::new(),
+        data: Vec::new(),
+    };
+    let rcpt = ActionReceipt::default();
+
+    let mut blk = state.open_block_session().unwrap();
+    let sys_accounts = SystemAccounts::eosio_default();
+    // Tx 1 writes a module row and commits (`squash`) into the uncommitted block session.
+    {
+        let mut tx1 = blk.begin_transaction().unwrap();
+        tx1.put_module_table_row("test_v0_state", b"k_committed", b"from_tx1".to_vec())
+            .unwrap();
+        antelope_state::UndoSession::squash(tx1).unwrap();
+    }
+    // Tx 2 writes a new module row AND overwrites Tx 1's row, then rolls back (`undo`).
+    {
+        let mut tx2 = blk.begin_transaction().unwrap();
+        tx2.put_module_table_row("test_v0_state", b"k_rolled_back", b"ghost".to_vec())
+            .unwrap();
+        tx2.put_module_table_row("test_v0_state", b"k_committed", b"corrupted".to_vec())
+            .unwrap();
+        antelope_state::UndoSession::undo(tx2).unwrap();
+    }
+    // Tx 3 runs admission + receipt extension inside the same block session: MUST see Tx 1's
+    // committed row identically via get_row / get_row_by_slot / for_each_row and ZERO trace of
+    // Tx 2's undone writes!
+    {
+        let tx3 = blk.begin_transaction().unwrap();
+        reg.run_admission(
+            reg.admission_hook().unwrap(),
+            &tx3,
+            &act,
+            n("alice"),
+            n("alice"),
+            ActionEntryKind::Input,
+            false,
+            1,
+            0,
+            0,
+            Checksum256::ZERO,
+            2,
+            BlockSlot(GENESIS_SLOT.0 + 1),
+            spec.timing
+                .slot_to_timestamp_us(BlockSlot(GENESIS_SLOT.0 + 1))
+                .unwrap(),
+            RuleFlags::default(),
+            &feature_reg,
+            sys_accounts,
+        )
+        .expect("admission hook must observe committed intra-block row and zero rolled-back rows");
+        let ext = reg
+            .run_receipt_extension(
+                reg.receipt_extension_hook().unwrap(),
+                &tx3,
+                &act,
+                n("alice"),
+                n("alice"),
+                ActionEntryKind::Input,
+                false,
+                1,
+                0,
+                0,
+                Checksum256::ZERO,
+                2,
+                BlockSlot(GENESIS_SLOT.0 + 1),
+                spec.timing
+                    .slot_to_timestamp_us(BlockSlot(GENESIS_SLOT.0 + 1))
+                    .unwrap(),
+                RuleFlags::default(),
+                &feature_reg,
+                sys_accounts,
+                &rcpt,
+                &[],
+                &std::collections::BTreeMap::new(),
+            )
+            .expect("receipt extension hook must succeed")
+            .expect("receipt extension must emit committed intra-block row");
+        assert_eq!(ext.payload, b"from_tx1");
+    }
 }

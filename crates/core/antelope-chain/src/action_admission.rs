@@ -18,13 +18,21 @@
 //!   plus a [`ModuleTableReadView`] restricted strictly to the active profile's own module tables
 //!   resolved through [`SlotMap::resolve`]. Core tables, retired slots, other profiles' tables,
 //!   and any mutation are statically or fail-closed forbidden.
-//! - **Panic isolation:** A panic inside either hook is caught via [`std::panic::catch_unwind`]
-//!   and surfaced as [`ChainError::LocalFault`] so the node stops cleanly as a local fault
-//!   (never downgraded into a soft tx failure, failed `onblock`, or consensus invalid block).
-//! - **Additive, bounded, domain-separated receipt extension:** Receipt extensions never remove,
-//!   reorder, or rewrite core [`ActionReceipt`] fields. Core stamps the owning `profile_id` as
-//!   the domain, enforces `<= MAX_RECEIPT_EXTENSION_BYTES` deterministically, and delegates leaf
-//!   hashing and SHiP encoding to the single canonical implementation in `antelope-primitives`.
+//! - **Panic isolation & total/bounded hooks:** A panic inside either hook is caught via
+//!   [`std::panic::catch_unwind`] and surfaced as [`ChainError::LocalFault`] so the node stops
+//!   cleanly as a local fault (never downgraded into a soft tx failure, failed `onblock`, or
+//!   consensus invalid block). Hooks MUST be **total and bounded** by design: any panic reachable
+//!   from action data halts every node executing that transaction (including API nodes running it
+//!   speculatively), and [`ModuleTableReadView::for_each_row`] performs no deadline check so module
+//!   reads must be bounded in size.
+//! - **Single refusal point & additive, bounded receipt extension:** Only [`ActionAdmissionHook`]
+//!   may refuse an action; [`ActionReceiptExtensionHook`] has no rejection variant and can only
+//!   emit optional bytes (`<= MAX_RECEIPT_EXTENSION_BYTES`) or propagate storage errors. Receipt
+//!   extensions never remove, reorder, or rewrite core [`ActionReceipt`] fields. Core stamps the
+//!   owning `profile_id` as the domain, rejects oversized payloads deterministically with
+//!   [`ChainError::ActionReceiptExtensionTooLarge`] (code [`ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`]),
+//!   and delegates leaf hashing and SHiP encoding to the single canonical implementation in
+//!   `antelope-primitives`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,7 +50,7 @@ use antelope_state::{ResolvedSlot, SlotMap, StateError};
 use thiserror::Error;
 
 use crate::authority::SystemAccounts;
-use crate::controller::ChainError;
+use crate::controller::{ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE, ChainError};
 use crate::features::{ProtocolFeatureRegistry, RuleFlags};
 
 /// Deterministic classification of where an action execution originated.
@@ -223,8 +231,9 @@ impl<B: FinalizedBackend> ModuleTableReadView for ScopedModuleTableView<'_, B> {
         table: &str,
         f: &mut ModuleTableRowVisitor<'_>,
     ) -> Result<(), StateError> {
-        let _ = self.resolve_owned_module_slot_by_name(table)?;
-        self.state.for_each_module_table_row(table, |k, v| f(k, v))
+        let slot_id = self.resolve_owned_module_slot_by_name(table)?;
+        self.state
+            .for_each_module_table_row_by_slot(slot_id, |k, v| f(k, v))
     }
 }
 
@@ -580,12 +589,14 @@ impl<'a> ActionReceiptExtensionContext<'a> {
 }
 
 /// Error returned by an [`ActionReceiptExtensionHook`].
+///
+/// Deliberately exposes **no** business rejection variant: profile modules have a single refusal
+/// point (pre-dispatch [`ActionAdmissionHook`]). Receipt extension hooks may only propagate state
+/// store errors from [`ModuleTableReadView`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ActionReceiptExtensionError {
-    /// Deterministic consensus failure while building the receipt extension.
-    #[error("action receipt extension rejected: {0}")]
-    Rejected(String),
-    /// State store error (backend I/O failure or illegal table/slot access).
+    /// State store error (backend I/O failure -> non-deterministic `ChainError::State`, or illegal
+    /// table/slot access `StateError::InvalidOperation` -> `ChainError::LocalFault`).
     #[error("action receipt extension state error: {0}")]
     State(#[from] StateError),
 }
@@ -597,10 +608,15 @@ pub enum ActionReceiptExtensionError {
 ///   `act_digest`, `action_mroot` leaf, and SHiP `action_receipt_v0` byte-identical to Spring.
 /// - Returning `Ok(Some(bytes))` with `1..=MAX_RECEIPT_EXTENSION_BYTES` attaches one
 ///   domain-separated [`ActionReceiptExtension`] stamped by core with the active profile's ID.
-/// - Returning `Ok(Some(bytes))` with `bytes.len() > MAX_RECEIPT_EXTENSION_BYTES` is rejected
-///   deterministically by core as a transaction failure.
+/// - Returning `Ok(Some(bytes))` with `bytes.len() > MAX_RECEIPT_EXTENSION_BYTES` fails the
+///   enclosing transaction deterministically with [`ChainError::ActionReceiptExtensionTooLarge`]
+///   (code [`ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`]; rolls back `onblock` cleanly without
+///   stopping block production or validation).
 /// - Panicking is caught via [`std::panic::catch_unwind`] and stops the node as
 ///   [`ChainError::LocalFault`].
+/// - Hooks MUST be total and bounded: any panic reachable from action data halts every node
+///   executing the transaction (including API nodes running it speculatively), and
+///   [`ModuleTableReadView::for_each_row`] has no deadline check.
 pub type ActionReceiptExtensionHook =
     fn(&ActionReceiptExtensionContext<'_>) -> Result<Option<Vec<u8>>, ActionReceiptExtensionError>;
 
@@ -959,9 +975,6 @@ impl ActionAdmissionRegistry {
         };
         let raw = match catch_unwind(AssertUnwindSafe(|| hook(&ctx))) {
             Ok(Ok(opt)) => opt,
-            Ok(Err(ActionReceiptExtensionError::Rejected(reason))) => {
-                return Err(ChainError::ValidationFailed { block_num, reason });
-            }
             Ok(Err(ActionReceiptExtensionError::State(StateError::InvalidOperation(reason)))) => {
                 return Err(ChainError::LocalFault {
                     block_num,
@@ -993,18 +1006,22 @@ impl ActionAdmissionRegistry {
             return Ok(None);
         }
         if payload.len() > MAX_RECEIPT_EXTENSION_BYTES {
-            return Err(ChainError::ValidationFailed {
+            return Err(ChainError::ActionReceiptExtensionTooLarge {
                 block_num,
-                reason: format!(
-                    "action receipt extension payload length {} exceeds maximum {MAX_RECEIPT_EXTENSION_BYTES} bytes",
-                    payload.len()
-                ),
+                code: ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE,
+                profile_id: self.profile_id.to_owned(),
+                actual_bytes: payload.len(),
+                max_bytes: MAX_RECEIPT_EXTENSION_BYTES,
             });
         }
         let ext = ActionReceiptExtension::new(self.profile_id, payload).map_err(|e| {
-            ChainError::ValidationFailed {
+            ChainError::LocalFault {
                 block_num,
-                reason: format!("invalid action receipt extension: {e}"),
+                component: format!(
+                    "action_receipt_extension_hook({} v{})",
+                    self.profile_id, self.module_version
+                ),
+                reason: format!("internal invariant violation constructing receipt extension: {e}"),
             }
         })?;
         Ok(Some(ext))

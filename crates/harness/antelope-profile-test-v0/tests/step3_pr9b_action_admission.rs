@@ -1020,6 +1020,18 @@ fn test_v0_end_to_end_admission_onblock_feature_gating_receipt_ext_and_ship_trac
             &SpeculativeTrxOptions::default(),
         )
         .unwrap_err();
-    assert!(matches!(over_err, ChainError::ValidationFailed { .. }));
+    assert!(
+        matches!(
+            over_err,
+            ChainError::ActionReceiptExtensionTooLarge {
+                code: antelope_chain::ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE,
+                actual_bytes,
+                max_bytes: MAX_RECEIPT_EXTENSION_BYTES,
+                ..
+            } if actual_bytes == MAX_RECEIPT_EXTENSION_BYTES + 1
+        ),
+        "expected ActionReceiptExtensionTooLarge with explicit code, got {over_err:?}"
+    );
+    assert!(over_err.is_deterministic_tx_failure());
     assert!(!over_err.is_local_fault());
 }

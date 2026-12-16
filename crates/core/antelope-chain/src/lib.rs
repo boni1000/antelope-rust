@@ -42,7 +42,10 @@ pub use authority::{
     pq_key_hint, recover_transaction_keys, recover_transaction_keys_for_spec,
     resolve_transaction_keys_for_spec, validate_authority_key_types_for_spec, well_known_name,
 };
-pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+pub use controller::{
+    ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE, BlockApplyOutcome, ChainController, ChainError,
+    HeadState,
+};
 pub use deep_hooks::{
     DeepActionEvent, DeepBlockEvent, DeepEventSink, action_trace_to_deep_event,
     extract_block_deep_actions, extract_deep_actions,

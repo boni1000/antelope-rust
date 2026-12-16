@@ -401,9 +401,34 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn for_each_module_table_row(
         &self,
         table: &str,
-        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), StateError>,
+        f: impl FnMut(&[u8], &[u8]) -> Result<(), StateError>,
     ) -> Result<(), StateError> {
         let slot_id = self.resolve_active_module_slot(table)?;
+        self.for_each_module_table_row_by_slot(slot_id, f)
+    }
+
+    /// Visits every `(key, value)` row of the active profile's module slot `slot_id` (`>= 64`) in
+    /// ascending key order, resolved strictly through [`crate::SlotMap::resolve`]. Core slots
+    /// (`0..=33`), permanently retired slots (`34`, `35`), reserved core slots (`36..=63`), and
+    /// unassigned module slots are unconditionally refused.
+    pub fn for_each_module_table_row_by_slot(
+        &self,
+        slot_id: u8,
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        match self.slot_map.resolve(slot_id) {
+            Ok(crate::slot_map::ResolvedSlot::Module(_)) => {}
+            Ok(crate::slot_map::ResolvedSlot::Core(_)) => {
+                return Err(StateError::InvalidOperation(format!(
+                    "slot {slot_id} is a core table and cannot be scanned as a module table"
+                )));
+            }
+            Err(err) => {
+                return Err(StateError::InvalidOperation(format!(
+                    "slot {slot_id} is not an active module table in SlotMap: {err}"
+                )));
+            }
+        }
         let prefix = registry::module_row_prefix(slot_id);
         self.for_each_merged_in_slot(StorageSlot::SnapshotMeta, |k, v| {
             if let Some(row_key) = k.strip_prefix(prefix.as_slice()) {

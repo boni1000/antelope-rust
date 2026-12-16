@@ -176,12 +176,28 @@ impl FcDecode for Action {
 /// Core fields of [`ActionReceipt`] are never removed, reordered, or rewritten; this extension
 /// is strictly additive and completely absent (`None`) on built-in `"spring"` (and on any action
 /// where the active profile's receipt extension hook emits no bytes).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct ActionReceiptExtension {
     /// Owning profile identifier (`validate_profile_id`, never `"spring"`), stamped by core.
     pub domain: String,
     /// Bounded opaque extension payload (`1..=MAX_RECEIPT_EXTENSION_BYTES` bytes).
     pub payload: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ActionReceiptExtension {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawActionReceiptExtension {
+            domain: String,
+            payload: Vec<u8>,
+        }
+
+        let raw = RawActionReceiptExtension::deserialize(deserializer)?;
+        Self::new(raw.domain, raw.payload).map_err(serde::de::Error::custom)
+    }
 }
 
 impl ActionReceiptExtension {
@@ -2370,6 +2386,31 @@ mod tests {
             assert!(
                 truncated.unpack_context_free_data().is_err(),
                 "truncated zlib checksum ({bad_hex}) must return Err"
+            );
+        }
+    }
+
+    #[test]
+    fn action_receipt_extension_deserialize_enforces_domain_and_length_bounds() {
+        let valid_toml = "domain = \"test_v0\"\npayload = [1, 2, 3]\n";
+        let valid: ActionReceiptExtension =
+            toml::from_str(valid_toml).expect("valid extension deserializes");
+        assert_eq!(valid.domain, "test_v0");
+        assert_eq!(valid.payload, vec![1, 2, 3]);
+
+        // Empty domain, "spring" domain, invalid profile id, empty payload, and oversized payload
+        // must all fail at deserialize time.
+        let oversized = vec!["171"; MAX_RECEIPT_EXTENSION_BYTES + 1].join(", ");
+        for bad_toml in [
+            "domain = \"\"\npayload = [1]\n".to_owned(),
+            "domain = \"spring\"\npayload = [1]\n".to_owned(),
+            "domain = \"UPPER_BAD\"\npayload = [1]\n".to_owned(),
+            "domain = \"test_v0\"\npayload = []\n".to_owned(),
+            format!("domain = \"test_v0\"\npayload = [{oversized}]\n"),
+        ] {
+            assert!(
+                toml::from_str::<ActionReceiptExtension>(&bad_toml).is_err(),
+                "invalid ActionReceiptExtension must fail deserialization"
             );
         }
     }

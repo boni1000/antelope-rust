@@ -9,6 +9,10 @@ use thiserror::Error;
 
 use crate::features::{FeatureError, FeatureSet};
 
+/// Deterministic transaction failure code emitted when a profile module's receipt extension hook
+/// returns a payload exceeding [`antelope_primitives::MAX_RECEIPT_EXTENSION_BYTES`].
+pub const ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE: u64 = 3_050_011;
+
 /// Summary of the current head and irreversible watermark tracked by [`ChainController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeadState {
@@ -100,6 +104,29 @@ pub enum ChainError {
         /// Deterministic human-readable refusal reason.
         reason: String,
     },
+    /// Deterministic transaction failure emitted when a profile module's receipt extension hook
+    /// returns a payload exceeding [`antelope_primitives::MAX_RECEIPT_EXTENSION_BYTES`].
+    ///
+    /// Because payload size can depend on action data, this is strictly an ordinary deterministic
+    /// transaction failure with an explicit code ([`ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`]) —
+    /// NEVER a local fault that stops the node: it fails input transactions deterministically,
+    /// rolls back implicit `onblock` cleanly without halting block production or validation, and
+    /// records `code` in deferred `failed_extras.error_code`.
+    #[error(
+        "action receipt extension too large at height {block_num} (code {code}, profile '{profile_id}'): {actual_bytes} bytes exceeds maximum {max_bytes}"
+    )]
+    ActionReceiptExtensionTooLarge {
+        /// Failing block height.
+        block_num: u32,
+        /// Deterministic numeric error code ([`ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`]).
+        code: u64,
+        /// Owning profile identifier.
+        profile_id: String,
+        /// Actual byte length returned by the receipt extension hook.
+        actual_bytes: usize,
+        /// Configured maximum byte length (`MAX_RECEIPT_EXTENSION_BYTES`).
+        max_bytes: usize,
+    },
     /// Local-policy actor/contract/action/key filter list rejection (`3130001..=3130006`).
     ///
     /// Only emitted during speculative transaction admission and local block production;
@@ -181,7 +208,9 @@ impl ChainError {
     pub const fn is_deterministic_tx_failure(&self) -> bool {
         matches!(
             self,
-            Self::ValidationFailed { .. } | Self::ActionAdmissionRefused { .. }
+            Self::ValidationFailed { .. }
+                | Self::ActionAdmissionRefused { .. }
+                | Self::ActionReceiptExtensionTooLarge { .. }
         )
     }
 }
