@@ -296,16 +296,8 @@ impl<B: HostBackend> HostRuntime<B> {
         };
         match host_id {
             Some(id) => self.dispatch_host_id(id.as_u16(), symbol, args, linear_memory),
-            None => Self::unknown_intrinsic_err(symbol),
+            None => unknown_intrinsic_err(symbol),
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unknown_intrinsic_err(symbol: &str) -> Result<Option<u64>, HostError> {
-        Err(HostError::UnknownIntrinsic {
-            symbol: symbol.to_owned(),
-        })
     }
 
     /// Dispatches any link-time-resolved `env.*` host call by its unified numeric registry ID
@@ -326,7 +318,7 @@ impl<B: HostBackend> HostRuntime<B> {
             if let Some(ext_id) = BuiltinExtensionId::from_builtin_host_id(host_id) {
                 return self.dispatch_builtin_extension(ext_id, args, linear_memory);
             }
-            return Self::unknown_intrinsic_err(fallback_symbol);
+            return unknown_intrinsic_err(fallback_symbol);
         }
         self.dispatch_table_non_core_id(host_id, fallback_symbol, args, linear_memory)
     }
@@ -340,11 +332,11 @@ impl<B: HostBackend> HostRuntime<B> {
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
         let Some(tbl) = self.dispatch_table.as_ref() else {
-            return Self::unknown_intrinsic_err(fallback_symbol);
+            return unknown_intrinsic_err(fallback_symbol);
         };
         let slot_idx = (host_id as usize).wrapping_sub(INTRINSIC_ID_COUNT);
         let Some(slot) = tbl.slots.get(slot_idx) else {
-            return Self::unknown_intrinsic_err(fallback_symbol);
+            return unknown_intrinsic_err(fallback_symbol);
         };
         match slot {
             DispatchSlot::BuiltinExtension(ext_id) => {
@@ -509,8 +501,12 @@ impl<B: HostBackend> HostRuntime<B> {
                         name: ext_id.name(),
                     });
                 }
-                crate::modern_crypto_v2::dispatch_id(ext_id, args, mem, view, &self.backend)
-                    .map(Some)
+                crate::modern_crypto_v2::dispatch_id(ext_id, args, mem, view, &|| {
+                    self.backend
+                        .check_deadline()
+                        .map_err(|_| HostError::DeadlineExceeded)
+                })
+                .map(Some)
             }
         }
     }
@@ -575,9 +571,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 let buf_r =
                     GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
                 if payer == Name::EMPTY {
-                    return Err(HostError::Database {
-                        reason: "must specify a valid account to pay for new record".to_owned(),
-                    });
+                    return Err(err_db_empty_payer());
                 }
                 let itr = self
                     .backend
@@ -813,10 +807,7 @@ impl<B: HostBackend> HostRuntime<B> {
                     args[1] as u32,
                 )?;
                 if !cond {
-                    let truncated = &cstr[..cstr.len().min(MAX_ASSERT_MESSAGE)];
-                    return Err(HostError::AssertionFailed {
-                        message: String::from_utf8_lossy(truncated).into_owned(),
-                    });
+                    return err_assertion_failed(cstr);
                 }
                 Ok(None)
             }
@@ -825,11 +816,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 let msg_r =
                     GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
                 if !cond {
-                    let raw = &mem[msg_r];
-                    let truncated = &raw[..raw.len().min(MAX_ASSERT_MESSAGE)];
-                    return Err(HostError::AssertionFailed {
-                        message: String::from_utf8_lossy(truncated).into_owned(),
-                    });
+                    return err_assertion_failed(&mem[msg_r]);
                 }
                 Ok(None)
             }
@@ -843,9 +830,7 @@ impl<B: HostBackend> HostRuntime<B> {
             IntrinsicId::EosioExit => {
                 let code = args[0] as i32;
                 self.exit_code = Some(code);
-                Err(HostError::Execution {
-                    reason: format!("eosio_exit({code})"),
-                })
+                err_eosio_exit(code)
             }
 
             // =================================================================
@@ -1037,95 +1022,10 @@ impl<B: HostBackend> HostRuntime<B> {
         mem: &mut [u8],
         view: LinearMemoryView,
     ) -> Result<Option<u64>, HostError> {
-        match id {
-            IntrinsicId::Prints => {
-                let cstr = GuardPageSemantics::validate_cstr(
-                    mem,
-                    view.has_memory_section,
-                    args[0] as u32,
-                )?;
-                if self.backend.contracts_console() {
-                    let s = String::from_utf8_lossy(cstr);
-                    self.backend.console_append(&s);
-                }
-                Ok(None)
-            }
-            IntrinsicId::PrintsL => {
-                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-                if self.backend.contracts_console() {
-                    let s = String::from_utf8_lossy(&mem[r]);
-                    self.backend.console_append(&s);
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printi => {
-                if self.backend.contracts_console() {
-                    self.backend.console_append(&(args[0] as i64).to_string());
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printui => {
-                if self.backend.contracts_console() {
-                    self.backend.console_append(&args[0].to_string());
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printi128 => {
-                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                if self.backend.contracts_console() {
-                    let v = i128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
-                    self.backend.console_append(&v.to_string());
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printui128 => {
-                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                if self.backend.contracts_console() {
-                    let v = u128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
-                    self.backend.console_append(&v.to_string());
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printsf => {
-                if self.backend.contracts_console() {
-                    let v = f32::from_bits(F32Bits(args[0] as u32).0);
-                    self.backend.console_append(&format!("{v:.6e}"));
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printdf => {
-                if self.backend.contracts_console() {
-                    let v = f64::from_bits(F64Bits(args[0]).0);
-                    self.backend.console_append(&format!("{v:.15e}"));
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printqf => {
-                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                if self.backend.contracts_console() {
-                    let lo = u64::from_le_bytes(mem[r.start..r.start + 8].try_into().unwrap());
-                    let hi = u64::from_le_bytes(mem[r.start + 8..r.end].try_into().unwrap());
-                    let approx = f64::from_bits(f128_to_f64(F128Bits([lo, hi])).0);
-                    self.backend.console_append(&format!("{approx:.15e}"));
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printn => {
-                if self.backend.contracts_console() {
-                    self.backend
-                        .console_append(&Name::from_raw(args[0]).to_string());
-                }
-                Ok(None)
-            }
-            IntrinsicId::Printhex => {
-                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-                if self.backend.contracts_console() {
-                    self.backend.console_append(&hex::encode(&mem[r]));
-                }
-                Ok(None)
-            }
-            _ => Err(HostError::UnimplementedIntrinsic { name: id.name() }),
-        }
+        let capture = self.backend.contracts_console();
+        dispatch_console_id_impl(id, args, mem, view, capture, &mut |text| {
+            self.backend.console_append(text);
+        })
     }
 
     #[inline(never)]
@@ -1216,11 +1116,7 @@ impl<B: HostBackend> HostRuntime<B> {
                     GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
                 let replace_existing = (args[4] as u32) != 0;
                 let sender_id = u128::from_le_bytes(mem[sid_r].try_into().expect("16 bytes"));
-                let mut reader = FcReader::new(&mem[data_r.clone()]);
-                let _trx =
-                    Transaction::fc_decode(&mut reader).map_err(|e| HostError::Execution {
-                        reason: format!("send_deferred failed to unpack transaction: {e}"),
-                    })?;
+                validate_packed_transaction(&mem[data_r.clone()])?;
                 if self
                     .backend
                     .is_feature_activated(&DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST)
@@ -1568,9 +1464,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 };
                 check_sec_not_nan(key)?;
                 if payer == Name::EMPTY {
-                    return Err(HostError::Database {
-                        reason: "must specify a valid account to pay for new record".to_owned(),
-                    });
+                    return Err(err_db_empty_payer());
                 }
                 let itr = self.backend.db_sec_store(scope, table, payer, id, key)?;
                 Ok(Some(u64::from(itr as u32)))
@@ -1962,11 +1856,7 @@ fn validate_idx256_span(
     // Spring database.cpp:123-128: `legacy_span<uint128_t>` validated first, then assert `size == 2`.
     let range = GuardPageSemantics::validate_span(view, ptr, data_len, 16)?;
     if data_len != 2 {
-        return Err(HostError::Database {
-            reason: format!(
-                "invalid size of secondary key array for idx256: given {data_len} expected 2"
-            ),
-        });
+        return Err(err_db_idx256_len(data_len));
     }
     Ok(range)
 }
@@ -2036,11 +1926,165 @@ fn read_idx256_span(
 #[inline(always)]
 fn check_sec_not_nan(key: DbSecondaryKey) -> Result<(), HostError> {
     if key.is_nan() {
-        return Err(HostError::Database {
-            reason: "NaN is not permitted as a floating-point secondary index key".to_owned(),
-        });
+        return Err(err_db_nan_key());
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_intrinsic_err(symbol: &str) -> Result<Option<u64>, HostError> {
+    Err(HostError::UnknownIntrinsic {
+        symbol: symbol.to_owned(),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_db_empty_payer() -> HostError {
+    HostError::Database {
+        reason: "must specify a valid account to pay for new record".to_owned(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_db_idx256_len(data_len: u32) -> HostError {
+    HostError::Database {
+        reason: format!(
+            "invalid size of secondary key array for idx256: given {data_len} expected 2"
+        ),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_db_nan_key() -> HostError {
+    HostError::Database {
+        reason: "NaN is not permitted as a floating-point secondary index key".to_owned(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_assertion_failed(raw: &[u8]) -> Result<Option<u64>, HostError> {
+    let truncated = &raw[..raw.len().min(MAX_ASSERT_MESSAGE)];
+    Err(HostError::AssertionFailed {
+        message: String::from_utf8_lossy(truncated).into_owned(),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_eosio_exit(code: i32) -> Result<Option<u64>, HostError> {
+    Err(HostError::Execution {
+        reason: format!("eosio_exit({code})"),
+    })
+}
+
+#[inline(never)]
+fn validate_packed_transaction(bytes: &[u8]) -> Result<(), HostError> {
+    let mut reader = FcReader::new(bytes);
+    let _trx = Transaction::fc_decode(&mut reader).map_err(|e| HostError::Execution {
+        reason: format!("send_deferred failed to unpack transaction: {e}"),
+    })?;
+    Ok(())
+}
+
+#[inline(never)]
+fn dispatch_console_id_impl(
+    id: IntrinsicId,
+    args: &[u64],
+    mem: &[u8],
+    view: LinearMemoryView,
+    capture: bool,
+    console_append: &mut dyn FnMut(&str),
+) -> Result<Option<u64>, HostError> {
+    match id {
+        IntrinsicId::Prints => {
+            let cstr =
+                GuardPageSemantics::validate_cstr(mem, view.has_memory_section, args[0] as u32)?;
+            if capture {
+                let s = String::from_utf8_lossy(cstr);
+                console_append(&s);
+            }
+            Ok(None)
+        }
+        IntrinsicId::PrintsL => {
+            let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            if capture {
+                let s = String::from_utf8_lossy(&mem[r]);
+                console_append(&s);
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printi => {
+            if capture {
+                console_append(&(args[0] as i64).to_string());
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printui => {
+            if capture {
+                console_append(&args[0].to_string());
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printi128 => {
+            let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+            if capture {
+                let v = i128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
+                console_append(&v.to_string());
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printui128 => {
+            let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+            if capture {
+                let v = u128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
+                console_append(&v.to_string());
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printsf => {
+            if capture {
+                let v = f32::from_bits(F32Bits(args[0] as u32).0);
+                console_append(&format!("{v:.6e}"));
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printdf => {
+            if capture {
+                let v = f64::from_bits(F64Bits(args[0]).0);
+                console_append(&format!("{v:.15e}"));
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printqf => {
+            let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+            if capture {
+                let lo = u64::from_le_bytes(mem[r.start..r.start + 8].try_into().unwrap());
+                let hi = u64::from_le_bytes(mem[r.start + 8..r.end].try_into().unwrap());
+                let approx = f64::from_bits(f128_to_f64(F128Bits([lo, hi])).0);
+                console_append(&format!("{approx:.15e}"));
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printn => {
+            if capture {
+                console_append(&Name::from_raw(args[0]).to_string());
+            }
+            Ok(None)
+        }
+        IntrinsicId::Printhex => {
+            let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            if capture {
+                console_append(&hex::encode(&mem[r]));
+            }
+            Ok(None)
+        }
+        _ => Err(HostError::UnimplementedIntrinsic { name: id.name() }),
+    }
 }
 
 #[cfg(test)]
