@@ -44,6 +44,7 @@ enum Phase {
 pub(super) struct Engine {
     phase: Phase,
     ship_table_registry: Arc<ShipTableRegistry>,
+    native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
 }
 
 pub(super) struct BlockHistory {
@@ -66,6 +67,7 @@ impl Engine {
             tier,
             code_binding,
             ShipTableRegistry::spring_shared(),
+            antelope_chain::NativeActionRegistry::spring_shared(),
         )
     }
 
@@ -75,6 +77,7 @@ impl Engine {
         tier: ExecutionTier,
         code_binding: CodeCacheBinding,
         ship_table_registry: Arc<ShipTableRegistry>,
+        native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
     ) -> Result<Self> {
         let mut db =
             ChainState::with_backend(Arc::new(MemBackend::new()), ReversibleLimits::default());
@@ -90,6 +93,7 @@ impl Engine {
         );
         let mut executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
         executor.set_code_cache_binding(code_binding.clone())?;
+        executor.set_native_action_registry(Arc::clone(&native_action_registry));
         Ok(Self {
             phase: Phase::Legacy(Box::new(Legacy {
                 replay,
@@ -99,6 +103,7 @@ impl Engine {
                 tier,
             })),
             ship_table_registry,
+            native_action_registry,
         })
     }
 
@@ -179,6 +184,9 @@ impl Engine {
         controller
             .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
             .context("failed configuring SHiP table registry after genesis replay handoff")?;
+        controller
+            .set_native_action_registry(Arc::clone(&self.native_action_registry))
+            .context("failed configuring native action registry after genesis replay handoff")?;
         controller.set_code_cache_binding(legacy.code_binding)?;
         self.phase = Phase::Savanna {
             controller: Box::new(controller),

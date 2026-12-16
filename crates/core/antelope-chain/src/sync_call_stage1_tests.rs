@@ -444,6 +444,7 @@ fn run_root_with_nested_host(
         SystemAccounts::eosio_default(),
         &features,
         features.rule_flags(),
+        crate::native::NativeActionRegistry::spring_ref(),
         &[],
         &[],
         1,

@@ -11184,6 +11184,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 &storage_cfg,
                 Arc::clone(&feature_registry),
                 Arc::clone(resolved_profile.ship_registry().tables()),
+                resolved_profile.native_action_registry(),
                 code_binding,
                 state,
                 cranelift_cache_dir,
@@ -11248,6 +11249,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             .context("failed deriving compiled-code cache binding for resolved profile")?;
         ctrl.set_code_cache_binding(code_binding)
             .context("failed binding compiled-code cache to resolved profile")?;
+        ctrl.set_native_action_registry(resolved_profile.native_action_registry())
+            .context("failed binding native action registry to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
 
         // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.
@@ -13022,7 +13025,12 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
         opts,
     ) {
         Ok(trace) => trace,
-        Err(error) => return (Err(error), started.elapsed()),
+        Err(error) => {
+            if error.is_local_fault() {
+                let _ = mark_writer_fatal(ctx, anyhow::Error::new(error.clone()));
+            }
+            return (Err(error), started.elapsed());
+        }
     };
     let newly_queued = if !queues {
         false
@@ -13057,7 +13065,7 @@ impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
     }
 
     fn main_pending(&mut self) -> bool {
-        if self.stashed.is_some() {
+        if self.ctx.fatal_error.is_some() || self.stashed.is_some() {
             return true;
         }
         loop {
@@ -14833,9 +14841,14 @@ fn replay_saved_old_branch_with_qc_proofs<B: FinalizedBackend>(
             let qc = extract_qc_from_signed_block(&sb)?;
             ctx.fork_tree.matching_verified_qc_proof(&prev_id, &qc)
         });
-        let _ = ctx
+        if let Err(err) = ctx
             .ctrl
-            .apply_block_detailed_with_verified_qc(old_raw, old_qc_proof.as_ref());
+            .apply_block_detailed_with_verified_qc(old_raw, old_qc_proof.as_ref())
+            && err.is_local_fault()
+        {
+            let _ = mark_writer_fatal(ctx, err.into());
+            break;
+        }
     }
 }
 
@@ -14930,21 +14943,24 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                 .record_qc_lookup(parsed.block_num(), qc_proof_match.as_ref().map(|(_, k)| *k));
         }
         let qc_proof = qc_proof_match.map(|(proof, _)| proof);
-        let detailed = ctx
-            .ctrl
-            .apply_signed_block_with_sink_and_hints(
-                &parsed,
-                &raw_signed_block,
-                None,
-                qc_proof.as_ref(),
-                pre_recovered.as_ref(),
-            )
-            .with_context(|| {
-                format!(
+        let detailed = match ctx.ctrl.apply_signed_block_with_sink_and_hints(
+            &parsed,
+            &raw_signed_block,
+            None,
+            qc_proof.as_ref(),
+            pre_recovered.as_ref(),
+        ) {
+            Ok(detailed) => detailed,
+            Err(err) if err.is_local_fault() => {
+                return Err(mark_writer_fatal(ctx, err.into()));
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
                     "consensus validation failed after head #{}",
                     ctx.ctrl.head().block_num
-                )
-            })?;
+                )));
+            }
+        };
         let hs_snap = ctx.ctrl.header_state().clone();
         let valid_snap = ctx.ctrl.valid_state().clone();
         record_validated_block_watermark(
@@ -15283,6 +15299,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     received_qc: b_qc,
                     received_qc_proof: b_qc_proof,
                 });
+            }
+            Err(e) if e.is_local_fault() => {
+                return Err(mark_writer_fatal(ctx, e.into()));
             }
             Err(e) => {
                 // Prune the exact failing ancestor (and all descendants), matching
@@ -16758,6 +16777,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             );
             return Ok(None);
         }
+        Err(err) if err.is_local_fault() => {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
         Err(err) => return Err(err.into()),
     };
     if let Some(deadline_us) = wall_clock_deadline_us {
@@ -17603,10 +17625,16 @@ fn is_local_writer_failure(err: &anyhow::Error) -> bool {
     err.downcast_ref::<WriterUnavailableError>().is_some()
         || err.downcast_ref::<LocalApplyError>().is_some()
         || err.downcast_ref::<PostCommitSideEffectError>().is_some()
+        || err
+            .downcast_ref::<ChainError>()
+            .is_some_and(ChainError::is_local_fault)
         || err.chain().any(|cause| {
             cause.is::<WriterUnavailableError>()
                 || cause.is::<LocalApplyError>()
                 || cause.is::<PostCommitSideEffectError>()
+                || cause
+                    .downcast_ref::<ChainError>()
+                    .is_some_and(ChainError::is_local_fault)
         })
 }
 

@@ -16,6 +16,7 @@ use antelope_primitives::{
 use serde::{Deserialize, Serialize};
 
 use crate::controller::ChainError;
+use crate::native::{CoreNativeAction, CoreNativeAuthRule};
 
 /// Weighted delegated account permission (`eosio::chain::permission_level_weight`).
 #[derive(
@@ -293,11 +294,7 @@ pub fn lookup_minimum_permission_for_system(
     sys: SystemAccounts,
 ) -> Result<Option<Name>, ChainError> {
     if code == sys.system_account
-        && (action == well_known_name("updateauth")
-            || action == well_known_name("deleteauth")
-            || action == well_known_name("linkauth")
-            || action == well_known_name("unlinkauth")
-            || action == well_known_name("canceldelay"))
+        && CoreNativeAction::from_name(action).is_some_and(|native| native.spec().unlinkable)
     {
         return Err(ChainError::ValidationFailed {
             block_num: 0,
@@ -859,11 +856,7 @@ fn check_linkauth_authorization(
         }));
     }
     if (code == sys.system_account || !fix_linkauth_restriction_activated)
-        && (msg_type == well_known_name("updateauth")
-            || msg_type == well_known_name("deleteauth")
-            || msg_type == well_known_name("linkauth")
-            || msg_type == well_known_name("unlinkauth")
-            || msg_type == well_known_name("canceldelay"))
+        && CoreNativeAction::from_name(msg_type).is_some_and(|native| native.spec().unlinkable)
     {
         return Err(AuthCheckError::Trap(ChainError::ValidationFailed {
             block_num,
@@ -1336,27 +1329,34 @@ fn check_actions_authorization_classified(
     for act in actions {
         let mut special_case = false;
         let mut action_delay_us = effective_delay_us;
-        if act.account == sys.system_account {
+        if act.account == sys.system_account
+            && let Some(auth_rule) =
+                CoreNativeAction::from_name(act.name).and_then(|native| native.spec().special_auth)
+        {
             special_case = true;
-            if act.name == well_known_name("updateauth") {
-                check_updateauth_authorization(lookup, act, cfg.block_num)?;
-            } else if act.name == well_known_name("deleteauth") {
-                check_deleteauth_authorization(lookup, act, cfg.block_num)?;
-            } else if act.name == well_known_name("linkauth") {
-                check_linkauth_authorization(
-                    lookup,
-                    act,
-                    cfg.fix_linkauth_restriction_activated,
-                    cfg.block_num,
-                    sys,
-                )?;
-            } else if act.name == well_known_name("unlinkauth") {
-                check_unlinkauth_authorization(lookup, act, cfg.block_num, sys)?;
-            } else if act.name == well_known_name("canceldelay") {
-                let cancel_delay = check_canceldelay_authorization(lookup, act, cfg.block_num)?;
-                action_delay_us = action_delay_us.max(cancel_delay);
-            } else {
-                special_case = false;
+            match auth_rule {
+                CoreNativeAuthRule::UpdateAuth => {
+                    check_updateauth_authorization(lookup, act, cfg.block_num)?;
+                }
+                CoreNativeAuthRule::DeleteAuth => {
+                    check_deleteauth_authorization(lookup, act, cfg.block_num)?;
+                }
+                CoreNativeAuthRule::LinkAuth => {
+                    check_linkauth_authorization(
+                        lookup,
+                        act,
+                        cfg.fix_linkauth_restriction_activated,
+                        cfg.block_num,
+                        sys,
+                    )?;
+                }
+                CoreNativeAuthRule::UnlinkAuth => {
+                    check_unlinkauth_authorization(lookup, act, cfg.block_num, sys)?;
+                }
+                CoreNativeAuthRule::CancelDelay => {
+                    let cancel_delay = check_canceldelay_authorization(lookup, act, cfg.block_num)?;
+                    action_delay_us = action_delay_us.max(cancel_delay);
+                }
             }
         }
 

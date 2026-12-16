@@ -69,8 +69,14 @@ pub use host_adapter::{
     state_wasm_config_to_frontend,
 };
 pub use native::{
-    NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,
-    dispatch_native_action_for_spec, validate_authority,
+    CORE_NATIVE_ACTIONS, CoreNativeAction, CoreNativeActionSpec, CoreNativeAuthRule,
+    DeclaredNativeActionOverride, NATIVE_ACTION_CANCELDELAY, NATIVE_ACTION_DELETEAUTH,
+    NATIVE_ACTION_LINKAUTH, NATIVE_ACTION_NEWACCOUNT, NATIVE_ACTION_SETABI, NATIVE_ACTION_SETCODE,
+    NATIVE_ACTION_UNLINKAUTH, NATIVE_ACTION_UPDATEAUTH, NativeActionContext, NativeActionCtx,
+    NativeActionHandler, NativeActionOutput, NativeActionOverride, NativeActionRegistry,
+    NativeActionRegistryBuilder, NativeActionRegistryError, NativeActionState,
+    NativeDispatchOutcome, ProfileNativeActionOverrides, WasmValidatorFn, dispatch_native_action,
+    dispatch_native_action_for_spec, dispatch_native_action_with_registry, validate_authority,
 };
 pub use prerecover::{
     DEFAULT_MAX_PRE_RECOVERY_WORKERS, MAX_PRE_RECOVERY_WORKERS, PreRecoveredBlock, PreRecoveredTx,

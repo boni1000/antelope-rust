@@ -1,8 +1,32 @@
-//! Native `eosio` system contract action handlers (`eosio_contract.cpp:67-460`).
+//! Native `eosio` system contract action handlers (`eosio_contract.cpp:67-460`) and the
+//! immutable startup [`NativeActionRegistry`] with declared profile-module overrides.
 //!
 //! In Spring (`apply_context.cpp:86-109`), native handlers execute on `receiver == eosio`
 //! and `act.account == eosio` **before** any deployed `eosio` system-contract WASM runs
 //! (with `setcode` skipping WASM unless `FORWARD_SETCODE` is activated).
+//!
+//! # Registry Invariants
+//! - Core fills a compile-time static table ([`CORE_NATIVE_ACTIONS`]) reproducing Spring's exact
+//!   8 native handlers, `setcode` forwarding, read-only restrictions, and immutable per-native
+//!   authorization wiring (`authority.rs`). Per-action lookup is a `const`-keyed integer `match`
+//!   plus O(1) array indexing with zero string hashing and zero heap allocation.
+//! - Profile modules may override core native handlers only by explicitly declaring each core
+//!   native action name in [`ProfileNativeActionOverrides::declared_overrides`] and supplying a
+//!   matching plain function pointer ([`NativeActionHandler`]). Undeclared handlers, non-core
+//!   names, duplicate declarations/handlers, unfulfilled declarations, or any override on
+//!   built-in `"spring"` all fail startup closed.
+//! - Core authorization (`authority.rs`) always runs strictly before native dispatch and cannot
+//!   be skipped, weakened, or reordered by any override.
+//! - Overrides receive the exact same [`NativeActionContext`] as core handlers (no wider), read
+//!   protocol rules strictly from the block's [`RuleFlags`], and bill RAM through the same core
+//!   accounting path.
+//! - Panics inside profile override handlers are caught via [`std::panic::catch_unwind`] and
+//!   surfaced as [`ChainError::LocalFault`] so the node stops cleanly as a local fault instead
+//!   of producing a failed transaction receipt or consensus block rejection.
+
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, OnceLock};
 
 use antelope_crypto::{
     FnDsa512PublicKey, FnDsa1024PublicKey, LmsPublicKey, MlDsa65PublicKey, sha256,
@@ -10,7 +34,7 @@ use antelope_crypto::{
 };
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcReader, Name, PermissionLevel,
-    WirePublicKey,
+    SPRING_PROFILE_ID, WirePublicKey,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::keys::{encode_permission_key, encode_permission_link_key};
@@ -18,17 +42,19 @@ use antelope_state::ram::{
     BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LINK, setabi_ram_delta, setcode_ram_delta,
 };
 use antelope_state::state::ChainState;
+use antelope_state::store::StateError;
 use antelope_state::tables::StorageSlot;
 use antelope_state::types::{
-    AccountMetadataRow, AccountRow, CodeRow, PermissionLinkRow, ResourceLimitsRow,
-    ResourceUsageRow, UsageAccumulator,
+    AccountMetadataRow, AccountRow, CodeRow, GeneratedTransactionRow, GlobalPropertyRow,
+    PermissionLinkRow, ResourceLimitsRow, ResourceUsageRow, UsageAccumulator,
 };
+use thiserror::Error;
 
 use crate::authority::{
     Authority, SystemAccounts, validate_authority_key_types_for_spec, well_known_name,
 };
 use crate::controller::ChainError;
-use crate::features::{FeatureSet, RuleFlags};
+use crate::features::{FeatureSet, ProtocolFeatureRegistry, RuleFlags};
 use crate::filter_lists::TransactionFilterLists;
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, chain_newaccount_ram_delta,
@@ -38,6 +64,1018 @@ use crate::state_adapter::{
 
 /// Callback validating non-empty contract WASM bytecode during `eosio::setcode`.
 pub type WasmValidatorFn<'a> = &'a dyn Fn(&[u8]) -> Result<(), ChainError>;
+
+/// Compile-time canonical [`Name`] for `eosio::newaccount`.
+pub const NATIVE_ACTION_NEWACCOUNT: Name = Name::from_raw(Name::encode_unchecked("newaccount"));
+/// Compile-time canonical [`Name`] for `eosio::setcode`.
+pub const NATIVE_ACTION_SETCODE: Name = Name::from_raw(Name::encode_unchecked("setcode"));
+/// Compile-time canonical [`Name`] for `eosio::setabi`.
+pub const NATIVE_ACTION_SETABI: Name = Name::from_raw(Name::encode_unchecked("setabi"));
+/// Compile-time canonical [`Name`] for `eosio::updateauth`.
+pub const NATIVE_ACTION_UPDATEAUTH: Name = Name::from_raw(Name::encode_unchecked("updateauth"));
+/// Compile-time canonical [`Name`] for `eosio::deleteauth`.
+pub const NATIVE_ACTION_DELETEAUTH: Name = Name::from_raw(Name::encode_unchecked("deleteauth"));
+/// Compile-time canonical [`Name`] for `eosio::linkauth`.
+pub const NATIVE_ACTION_LINKAUTH: Name = Name::from_raw(Name::encode_unchecked("linkauth"));
+/// Compile-time canonical [`Name`] for `eosio::unlinkauth`.
+pub const NATIVE_ACTION_UNLINKAUTH: Name = Name::from_raw(Name::encode_unchecked("unlinkauth"));
+/// Compile-time canonical [`Name`] for `eosio::canceldelay`.
+pub const NATIVE_ACTION_CANCELDELAY: Name = Name::from_raw(Name::encode_unchecked("canceldelay"));
+
+/// Special core authorization check wired in `authority.rs` for unlinkable native actions.
+///
+/// Immutable core metadata: no profile module override may skip, weaken, reorder, or replace
+/// core native action authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreNativeAuthRule {
+    /// Spring `authorization_manager.cpp:329-349` (`eosio::updateauth`).
+    UpdateAuth,
+    /// Spring `authorization_manager.cpp:351-368` (`eosio::deleteauth`).
+    DeleteAuth,
+    /// Spring `authorization_manager.cpp:370-405` (`eosio::linkauth`).
+    LinkAuth,
+    /// Spring `authorization_manager.cpp:407-430` (`eosio::unlinkauth`).
+    UnlinkAuth,
+    /// Spring `authorization_manager.cpp:432-472` (`eosio::canceldelay`).
+    CancelDelay,
+}
+
+/// Canonical enumeration of Spring's 8 core native system-contract actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum CoreNativeAction {
+    /// `eosio::newaccount`.
+    NewAccount = 0,
+    /// `eosio::setcode`.
+    SetCode = 1,
+    /// `eosio::setabi`.
+    SetAbi = 2,
+    /// `eosio::updateauth`.
+    UpdateAuth = 3,
+    /// `eosio::deleteauth`.
+    DeleteAuth = 4,
+    /// `eosio::linkauth`.
+    LinkAuth = 5,
+    /// `eosio::unlinkauth`.
+    UnlinkAuth = 6,
+    /// `eosio::canceldelay`.
+    CancelDelay = 7,
+}
+
+impl CoreNativeAction {
+    /// Total number of core Spring native actions.
+    pub const COUNT: usize = 8;
+
+    /// All core native actions in canonical static table order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::NewAccount,
+        Self::SetCode,
+        Self::SetAbi,
+        Self::UpdateAuth,
+        Self::DeleteAuth,
+        Self::LinkAuth,
+        Self::UnlinkAuth,
+        Self::CancelDelay,
+    ];
+
+    /// Resolves a core native action directly from its 64-bit [`Name`] via a pure integer
+    /// `match` (zero string hashing, zero parsing, zero heap allocation).
+    #[inline]
+    #[must_use]
+    pub const fn from_name(name: Name) -> Option<Self> {
+        const NEWACCOUNT: u64 = NATIVE_ACTION_NEWACCOUNT.as_u64();
+        const SETCODE: u64 = NATIVE_ACTION_SETCODE.as_u64();
+        const SETABI: u64 = NATIVE_ACTION_SETABI.as_u64();
+        const UPDATEAUTH: u64 = NATIVE_ACTION_UPDATEAUTH.as_u64();
+        const DELETEAUTH: u64 = NATIVE_ACTION_DELETEAUTH.as_u64();
+        const LINKAUTH: u64 = NATIVE_ACTION_LINKAUTH.as_u64();
+        const UNLINKAUTH: u64 = NATIVE_ACTION_UNLINKAUTH.as_u64();
+        const CANCELDELAY: u64 = NATIVE_ACTION_CANCELDELAY.as_u64();
+        match name.as_u64() {
+            NEWACCOUNT => Some(Self::NewAccount),
+            SETCODE => Some(Self::SetCode),
+            SETABI => Some(Self::SetAbi),
+            UPDATEAUTH => Some(Self::UpdateAuth),
+            DELETEAUTH => Some(Self::DeleteAuth),
+            LINKAUTH => Some(Self::LinkAuth),
+            UNLINKAUTH => Some(Self::UnlinkAuth),
+            CANCELDELAY => Some(Self::CancelDelay),
+            _ => None,
+        }
+    }
+
+    /// Resolves a core native action from its exact canonical lowercase ASCII action name
+    /// (used strictly at startup when validating module override declarations).
+    #[must_use]
+    pub fn from_str_exact(name: &str) -> Option<Self> {
+        match name {
+            "newaccount" => Some(Self::NewAccount),
+            "setcode" => Some(Self::SetCode),
+            "setabi" => Some(Self::SetAbi),
+            "updateauth" => Some(Self::UpdateAuth),
+            "deleteauth" => Some(Self::DeleteAuth),
+            "linkauth" => Some(Self::LinkAuth),
+            "unlinkauth" => Some(Self::UnlinkAuth),
+            "canceldelay" => Some(Self::CancelDelay),
+            _ => None,
+        }
+    }
+
+    /// Fixed table index in `0..Self::COUNT`.
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Static core specification entry in [`CORE_NATIVE_ACTIONS`].
+    #[inline]
+    #[must_use]
+    pub const fn spec(self) -> &'static CoreNativeActionSpec {
+        &CORE_NATIVE_ACTIONS[self.index()]
+    }
+
+    /// Canonical lowercase action name string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.spec().name_str
+    }
+
+    /// Compile-time canonical [`Name`].
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> Name {
+        self.spec().name
+    }
+}
+
+/// One immutable entry in core's static Spring native action table ([`CORE_NATIVE_ACTIONS`]).
+#[derive(Clone, Copy)]
+pub struct CoreNativeActionSpec {
+    /// Core native action identifier.
+    pub action: CoreNativeAction,
+    /// Exact canonical action name string.
+    pub name_str: &'static str,
+    /// Compile-time canonical [`Name`].
+    pub name: Name,
+    /// Core Spring native action handler function pointer.
+    pub handler: NativeActionHandler,
+    /// `true` iff this action cannot be linked to a minimum permission (`authority.rs`).
+    pub unlinkable: bool,
+    /// Special core authorization rule evaluated in `authority.rs` before execution (`None` uses
+    /// standard `lookup_minimum_permission_for_system`).
+    pub special_auth: Option<CoreNativeAuthRule>,
+    /// `true` iff this native action is disallowed inside read-only transactions.
+    pub disallowed_in_read_only: bool,
+}
+
+impl fmt::Debug for CoreNativeActionSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreNativeActionSpec")
+            .field("action", &self.action)
+            .field("name_str", &self.name_str)
+            .field("name", &self.name)
+            .field("unlinkable", &self.unlinkable)
+            .field("special_auth", &self.special_auth)
+            .field("disallowed_in_read_only", &self.disallowed_in_read_only)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Core's static Spring native action table, indexed directly by [`CoreNativeAction::index`].
+///
+/// Reproduces Spring's exact 8 native handlers, `setcode` forwarding (`RuleFlags`), read-only
+/// disallow rules, and immutable `authority.rs` authorization rules.
+pub const CORE_NATIVE_ACTIONS: [CoreNativeActionSpec; CoreNativeAction::COUNT] = [
+    CoreNativeActionSpec {
+        action: CoreNativeAction::NewAccount,
+        name_str: "newaccount",
+        name: NATIVE_ACTION_NEWACCOUNT,
+        handler: apply_newaccount,
+        unlinkable: false,
+        special_auth: None,
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::SetCode,
+        name_str: "setcode",
+        name: NATIVE_ACTION_SETCODE,
+        handler: apply_setcode,
+        unlinkable: false,
+        special_auth: None,
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::SetAbi,
+        name_str: "setabi",
+        name: NATIVE_ACTION_SETABI,
+        handler: apply_setabi,
+        unlinkable: false,
+        special_auth: None,
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::UpdateAuth,
+        name_str: "updateauth",
+        name: NATIVE_ACTION_UPDATEAUTH,
+        handler: apply_updateauth,
+        unlinkable: true,
+        special_auth: Some(CoreNativeAuthRule::UpdateAuth),
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::DeleteAuth,
+        name_str: "deleteauth",
+        name: NATIVE_ACTION_DELETEAUTH,
+        handler: apply_deleteauth,
+        unlinkable: true,
+        special_auth: Some(CoreNativeAuthRule::DeleteAuth),
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::LinkAuth,
+        name_str: "linkauth",
+        name: NATIVE_ACTION_LINKAUTH,
+        handler: apply_linkauth,
+        unlinkable: true,
+        special_auth: Some(CoreNativeAuthRule::LinkAuth),
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::UnlinkAuth,
+        name_str: "unlinkauth",
+        name: NATIVE_ACTION_UNLINKAUTH,
+        handler: apply_unlinkauth,
+        unlinkable: true,
+        special_auth: Some(CoreNativeAuthRule::UnlinkAuth),
+        disallowed_in_read_only: true,
+    },
+    CoreNativeActionSpec {
+        action: CoreNativeAction::CancelDelay,
+        name_str: "canceldelay",
+        name: NATIVE_ACTION_CANCELDELAY,
+        handler: apply_canceldelay,
+        unlinkable: true,
+        special_auth: Some(CoreNativeAuthRule::CancelDelay),
+        disallowed_in_read_only: true,
+    },
+];
+
+/// Key/value byte pair returned by read-only slot scans on [`NativeActionState`].
+pub type SlotScanEntry = (Vec<u8>, Vec<u8>);
+
+/// Type-erased chain state surface exposed to both core native action handlers and declared
+/// profile overrides.
+///
+/// Scoped strictly to the exact state operations core native handlers perform — no wider.
+pub trait NativeActionState {
+    /// Looks up an `account_object` row by raw account name.
+    fn get_account(&self, name: u64) -> Result<Option<AccountRow>, StateError>;
+    /// Writes an `account_object` row.
+    fn put_account(&mut self, row: &AccountRow) -> Result<(), StateError>;
+    /// Looks up an `account_metadata_object` row by raw account name.
+    fn get_account_metadata(&self, name: u64) -> Result<Option<AccountMetadataRow>, StateError>;
+    /// Writes an `account_metadata_object` row.
+    fn put_account_metadata(&mut self, row: &AccountMetadataRow) -> Result<(), StateError>;
+    /// Looks up a `code_object` row by `(code_hash, vm_type, vm_version)`.
+    fn get_code(
+        &self,
+        code_hash: &[u8; 32],
+        vm_type: u8,
+        vm_version: u8,
+    ) -> Result<Option<CodeRow>, StateError>;
+    /// Writes a `code_object` row.
+    fn put_code(&mut self, row: &CodeRow) -> Result<(), StateError>;
+    /// Deletes a `code_object` row.
+    fn delete_code(
+        &mut self,
+        code_hash: &[u8; 32],
+        vm_type: u8,
+        vm_version: u8,
+    ) -> Result<bool, StateError>;
+    /// Reads a `permission_object` row (merging `last_used` from `permission_usage_object`).
+    fn get_chain_permission(
+        &self,
+        owner: u64,
+        name: u64,
+    ) -> Result<Option<ChainPermissionRow>, ChainError>;
+    /// Writes a `permission_object` row (and synchronizes `permission_usage_object`).
+    fn put_chain_permission(&mut self, row: &ChainPermissionRow) -> Result<(), ChainError>;
+    /// Deletes a `permission_object` row.
+    fn delete_permission(&mut self, owner: u64, name: u64) -> Result<bool, StateError>;
+    /// Reads a `permission_link_object` row.
+    fn get_permission_link(
+        &self,
+        account: u64,
+        code: u64,
+        message_type: u64,
+    ) -> Result<Option<PermissionLinkRow>, StateError>;
+    /// Writes a `permission_link_object` row.
+    fn put_permission_link(&mut self, row: &PermissionLinkRow) -> Result<(), StateError>;
+    /// Deletes a `permission_link_object` row.
+    fn delete_permission_link(
+        &mut self,
+        account: u64,
+        code: u64,
+        message_type: u64,
+    ) -> Result<bool, StateError>;
+    /// Reads the singleton `global_property_object` row.
+    fn get_global_property(&self) -> Result<Option<GlobalPropertyRow>, StateError>;
+    /// Writes a `resource_limits_object` row.
+    fn put_resource_limits(&mut self, row: &ResourceLimitsRow) -> Result<(), StateError>;
+    /// Writes a `resource_usage_object` row.
+    fn put_resource_usage(&mut self, row: &ResourceUsageRow) -> Result<(), StateError>;
+    /// Reads a `generated_transaction_object` row by `(sender, sender_id)`.
+    fn get_generated_transaction_by_sender_id(
+        &self,
+        sender: u64,
+        sender_id: u128,
+    ) -> Result<Option<GeneratedTransactionRow>, StateError>;
+    /// Deletes a `generated_transaction_object` row by `trx_id`.
+    fn delete_generated_transaction(&mut self, trx_id: &[u8; 32]) -> Result<bool, StateError>;
+    /// Read-only `lower_bound` scan in a core [`StorageSlot`].
+    fn lower_bound_slot(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+    ) -> Result<Option<SlotScanEntry>, StateError>;
+    /// Read-only `upper_bound` scan in a core [`StorageSlot`].
+    fn upper_bound_slot(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+    ) -> Result<Option<SlotScanEntry>, StateError>;
+    /// Returns `true` iff `account` has `ACCOUNT_FLAG_PRIVILEGED` set.
+    fn is_account_privileged(&self, account: Name) -> Result<bool, ChainError>;
+}
+
+impl<B: FinalizedBackend> NativeActionState for ChainState<B> {
+    fn get_account(&self, name: u64) -> Result<Option<AccountRow>, StateError> {
+        ChainState::get_account(self, name)
+    }
+
+    fn put_account(&mut self, row: &AccountRow) -> Result<(), StateError> {
+        ChainState::put_account(self, row)
+    }
+
+    fn get_account_metadata(&self, name: u64) -> Result<Option<AccountMetadataRow>, StateError> {
+        ChainState::get_account_metadata(self, name)
+    }
+
+    fn put_account_metadata(&mut self, row: &AccountMetadataRow) -> Result<(), StateError> {
+        ChainState::put_account_metadata(self, row)
+    }
+
+    fn get_code(
+        &self,
+        code_hash: &[u8; 32],
+        vm_type: u8,
+        vm_version: u8,
+    ) -> Result<Option<CodeRow>, StateError> {
+        ChainState::get_code(self, code_hash, vm_type, vm_version)
+    }
+
+    fn put_code(&mut self, row: &CodeRow) -> Result<(), StateError> {
+        ChainState::put_code(self, row)
+    }
+
+    fn delete_code(
+        &mut self,
+        code_hash: &[u8; 32],
+        vm_type: u8,
+        vm_version: u8,
+    ) -> Result<bool, StateError> {
+        ChainState::delete_code(self, code_hash, vm_type, vm_version)
+    }
+
+    fn get_chain_permission(
+        &self,
+        owner: u64,
+        name: u64,
+    ) -> Result<Option<ChainPermissionRow>, ChainError> {
+        get_chain_permission(self, owner, name)
+    }
+
+    fn put_chain_permission(&mut self, row: &ChainPermissionRow) -> Result<(), ChainError> {
+        put_chain_permission(self, row)
+    }
+
+    fn delete_permission(&mut self, owner: u64, name: u64) -> Result<bool, StateError> {
+        ChainState::delete_permission(self, owner, name)
+    }
+
+    fn get_permission_link(
+        &self,
+        account: u64,
+        code: u64,
+        message_type: u64,
+    ) -> Result<Option<PermissionLinkRow>, StateError> {
+        ChainState::get_permission_link(self, account, code, message_type)
+    }
+
+    fn put_permission_link(&mut self, row: &PermissionLinkRow) -> Result<(), StateError> {
+        ChainState::put_permission_link(self, row)
+    }
+
+    fn delete_permission_link(
+        &mut self,
+        account: u64,
+        code: u64,
+        message_type: u64,
+    ) -> Result<bool, StateError> {
+        ChainState::delete_permission_link(self, account, code, message_type)
+    }
+
+    fn get_global_property(&self) -> Result<Option<GlobalPropertyRow>, StateError> {
+        ChainState::get_global_property(self)
+    }
+
+    fn put_resource_limits(&mut self, row: &ResourceLimitsRow) -> Result<(), StateError> {
+        ChainState::put_resource_limits(self, row)
+    }
+
+    fn put_resource_usage(&mut self, row: &ResourceUsageRow) -> Result<(), StateError> {
+        ChainState::put_resource_usage(self, row)
+    }
+
+    fn get_generated_transaction_by_sender_id(
+        &self,
+        sender: u64,
+        sender_id: u128,
+    ) -> Result<Option<GeneratedTransactionRow>, StateError> {
+        ChainState::get_generated_transaction_by_sender_id(self, sender, sender_id)
+    }
+
+    fn delete_generated_transaction(&mut self, trx_id: &[u8; 32]) -> Result<bool, StateError> {
+        ChainState::delete_generated_transaction(self, trx_id)
+    }
+
+    fn lower_bound_slot(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+    ) -> Result<Option<SlotScanEntry>, StateError> {
+        ChainState::lower_bound_slot(self, slot, key)
+    }
+
+    fn upper_bound_slot(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+    ) -> Result<Option<SlotScanEntry>, StateError> {
+        ChainState::upper_bound_slot(self, slot, key)
+    }
+
+    fn is_account_privileged(&self, account: Name) -> Result<bool, ChainError> {
+        is_account_privileged(self, account)
+    }
+}
+
+/// Output returned by a [`NativeActionHandler`] (core Spring handler or declared profile override).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeActionOutput {
+    /// `true` iff WASM execution must be skipped for this action (`setcode` pre-`FORWARD_SETCODE`).
+    pub skip_wasm: bool,
+    /// Ordered signed `(account, ram_delta)` entries billed through core's RAM accounting path.
+    pub ram_deltas: Vec<(Name, i64)>,
+}
+
+/// Execution context passed identically to core Spring native handlers and declared profile
+/// overrides — no wider.
+///
+/// Protocol rule predicates come strictly from the block's [`RuleFlags`] (never from
+/// `FeatureSet::*_enabled()`).
+pub struct NativeActionContext<'a> {
+    state: &'a mut dyn NativeActionState,
+    rule_flags: RuleFlags,
+    feature_registry: &'a ProtocolFeatureRegistry,
+    block_num: u32,
+    pending_block_time_us: i64,
+    pending_block_slot: u32,
+    spec: Option<&'a ChainSpec>,
+    sys: SystemAccounts,
+    wasm_validator: Option<WasmValidatorFn<'a>>,
+    filter_lists: Option<&'a TransactionFilterLists>,
+    action: CoreNativeAction,
+}
+
+impl<'a> NativeActionContext<'a> {
+    /// Shared view of the current transaction undo session's chain state.
+    #[inline]
+    #[must_use]
+    pub fn state(&self) -> &dyn NativeActionState {
+        self.state
+    }
+
+    /// Mutable view of the current transaction undo session's chain state.
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut dyn NativeActionState {
+        self.state
+    }
+
+    /// Per-block [`RuleFlags`] computed once from the fork parent and verified header activations.
+    #[inline]
+    #[must_use]
+    pub const fn rule_flags(&self) -> RuleFlags {
+        self.rule_flags
+    }
+
+    /// Returns `true` iff protocol feature `digest` (core or profile-registered) is activated in
+    /// this block's [`RuleFlags`].
+    #[inline]
+    #[must_use]
+    pub fn is_feature_digest_active(&self, digest: &Checksum256) -> bool {
+        self.rule_flags
+            .is_digest_active(digest, self.feature_registry)
+    }
+
+    /// Current block height being executed.
+    #[inline]
+    #[must_use]
+    pub const fn block_num(&self) -> u32 {
+        self.block_num
+    }
+
+    /// Current pending block timestamp in microseconds since Unix epoch.
+    #[inline]
+    #[must_use]
+    pub const fn pending_block_time_us(&self) -> i64 {
+        self.pending_block_time_us
+    }
+
+    /// Current pending block wire slot (`account_object::creation_date`).
+    #[inline]
+    #[must_use]
+    pub const fn pending_block_slot(&self) -> u32 {
+        self.pending_block_slot
+    }
+
+    /// Active [`ChainSpec`], when dispatched on a spec-bound controller/executor.
+    #[inline]
+    #[must_use]
+    pub const fn chain_spec(&self) -> Option<&ChainSpec> {
+        self.spec
+    }
+
+    /// Resolved system account names (`eosio` / `eosio.*` or configured system prefix).
+    #[inline]
+    #[must_use]
+    pub const fn system_accounts(&self) -> SystemAccounts {
+        self.sys
+    }
+
+    /// Core native action currently being dispatched.
+    #[inline]
+    #[must_use]
+    pub const fn action(&self) -> CoreNativeAction {
+        self.action
+    }
+
+    /// Runs core's `setcode` WASM validator callback on non-empty bytecode, if configured.
+    pub fn validate_wasm(&self, code: &[u8]) -> Result<(), ChainError> {
+        if let Some(validate) = self.wasm_validator {
+            validate(code)?;
+        }
+        Ok(())
+    }
+
+    /// Enforces core's local-policy authority key blacklist (active only on speculative/producing
+    /// paths, never during peer block validation or replay).
+    pub fn check_authority_key_blacklist(&self, auth: &Authority) -> Result<(), ChainError> {
+        check_authority_key_blacklist(self.filter_lists, auth, self.block_num)
+    }
+
+    /// Enforces that `act.authorization` includes `actor`, matching core's `require_auth`.
+    pub fn require_actor_auth(&self, act: &Action, actor: Name) -> Result<(), ChainError> {
+        require_actor_auth(act, actor, self.block_num)
+    }
+
+    /// Delegates directly to the core Spring handler for [`Self::action`] without re-entering
+    /// any profile override.
+    pub fn invoke_core_handler(&mut self, act: &Action) -> Result<NativeActionOutput, ChainError> {
+        (self.action.spec().handler)(self, act)
+    }
+}
+
+/// Stateless plain function pointer implementing a core native action or a declared profile
+/// override.
+///
+/// Receives the exact same [`NativeActionContext`] as core native handlers (no captured state, no
+/// wider context). Returning `Err(...)` fails the action identically to a core native handler;
+/// panicking inside an override is caught via [`std::panic::catch_unwind`] and surfaced as
+/// [`ChainError::LocalFault`].
+pub type NativeActionHandler =
+    fn(&mut NativeActionContext<'_>, &Action) -> Result<NativeActionOutput, ChainError>;
+
+/// One native action override binding supplied by a profile module.
+#[derive(Clone, Copy)]
+pub struct NativeActionOverride {
+    /// Exact canonical core native action name (e.g. `"setabi"`).
+    pub action_name: &'static str,
+    /// Stateless plain function pointer implementing the override.
+    pub handler: NativeActionHandler,
+}
+
+impl NativeActionOverride {
+    /// Declares an override handler binding for core native action `action_name`.
+    #[must_use]
+    pub const fn new(action_name: &'static str, handler: NativeActionHandler) -> Self {
+        Self {
+            action_name,
+            handler,
+        }
+    }
+}
+
+impl fmt::Debug for NativeActionOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeActionOverride")
+            .field("action_name", &self.action_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for NativeActionOverride {
+    fn eq(&self, other: &Self) -> bool {
+        self.action_name == other.action_name && std::ptr::fn_addr_eq(self.handler, other.handler)
+    }
+}
+
+impl Eq for NativeActionOverride {}
+
+/// Static native action override declarations and handler bindings returned by a profile module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProfileNativeActionOverrides {
+    /// Static descriptor of core native action names declared as overridden by this module.
+    ///
+    /// Every registered override handler MUST appear here by exact name, every name here MUST
+    /// identify a core native action, and duplicates fail startup closed.
+    pub declared_overrides: &'static [&'static str],
+    /// Override handler bindings for the declared native actions.
+    pub overrides: &'static [NativeActionOverride],
+}
+
+impl ProfileNativeActionOverrides {
+    /// No native action overrides (core Spring handlers run unmodified).
+    pub const NONE: Self = Self {
+        declared_overrides: &[],
+        overrides: &[],
+    };
+
+    /// Returns `true` iff no declarations and no override handlers are present.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.declared_overrides.is_empty() && self.overrides.is_empty()
+    }
+}
+
+/// Active declared override record exposed for startup logging and inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeclaredNativeActionOverride {
+    /// Profile identifier owning this override.
+    pub profile_id: &'static str,
+    /// Core native action being overridden.
+    pub action: CoreNativeAction,
+    /// Exact canonical action name string.
+    pub action_name: &'static str,
+    /// Module version string from the declaring profile module's descriptor.
+    pub module_version: &'static str,
+}
+
+/// Startup refusal raised while validating a profile module's native action override declarations
+/// and handler bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NativeActionRegistryError {
+    /// Built-in `"spring"` profile attempted to declare or register a native action override.
+    #[error("built-in 'spring' profile may not override native action '{action_name}'")]
+    SpringOverridesForbidden {
+        /// Offending action name.
+        action_name: &'static str,
+    },
+    /// Module declared or registered an override for a name that is not a core native action.
+    #[error(
+        "profile '{profile_id}' declared native action override '{action_name}', which is not a core native action"
+    )]
+    NotCoreNativeAction {
+        /// Declaring profile ID.
+        profile_id: &'static str,
+        /// Invalid action name.
+        action_name: &'static str,
+    },
+    /// Module registered a handler for a core native action that was not declared in its static
+    /// descriptor.
+    #[error(
+        "profile '{profile_id}' registered override handler for core native action '{action_name}' without declaring it"
+    )]
+    UndeclaredOverride {
+        /// Declaring profile ID.
+        profile_id: &'static str,
+        /// Undeclared core native action name.
+        action_name: &'static str,
+    },
+    /// Module declared the same native action override more than once.
+    #[error("profile '{profile_id}' declared duplicate native action override '{action_name}'")]
+    DuplicateOverrideDeclaration {
+        /// Declaring profile ID.
+        profile_id: &'static str,
+        /// Duplicate action name.
+        action_name: &'static str,
+    },
+    /// Module registered two override handlers for the same native action.
+    #[error(
+        "profile '{profile_id}' registered duplicate override handler for native action '{action_name}'"
+    )]
+    DuplicateOverrideHandler {
+        /// Declaring profile ID.
+        profile_id: &'static str,
+        /// Duplicate action name.
+        action_name: &'static str,
+    },
+    /// Module declared a native action override in its static descriptor but supplied no handler.
+    #[error(
+        "profile '{profile_id}' declared native action override '{action_name}' without supplying a handler"
+    )]
+    MissingOverrideHandler {
+        /// Declaring profile ID.
+        profile_id: &'static str,
+        /// Declared action name missing a handler.
+        action_name: &'static str,
+    },
+}
+
+/// Startup builder constructing an immutable, fail-closed [`NativeActionRegistry`].
+pub struct NativeActionRegistryBuilder {
+    profile_id: &'static str,
+    module_version: &'static str,
+    declared: [bool; CoreNativeAction::COUNT],
+    overrides: [Option<NativeActionHandler>; CoreNativeAction::COUNT],
+    declared_order: Vec<CoreNativeAction>,
+}
+
+impl fmt::Debug for NativeActionRegistryBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeActionRegistryBuilder")
+            .field("profile_id", &self.profile_id)
+            .field("module_version", &self.module_version)
+            .field("declared_order", &self.declared_order)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeActionRegistryBuilder {
+    /// Creates a builder for `(profile_id, module_version)` validated against the static
+    /// `declared_overrides` action name list.
+    ///
+    /// Fails closed on:
+    /// - any override declaration on built-in `"spring"`,
+    /// - any declared name that is not a core native action,
+    /// - any duplicate declaration of one native action name.
+    pub fn new(
+        profile_id: &'static str,
+        module_version: &'static str,
+        declared_overrides: &[&'static str],
+    ) -> Result<Self, NativeActionRegistryError> {
+        let mut declared = [false; CoreNativeAction::COUNT];
+        let mut declared_order = Vec::with_capacity(declared_overrides.len());
+        for &action_name in declared_overrides {
+            if profile_id == SPRING_PROFILE_ID {
+                return Err(NativeActionRegistryError::SpringOverridesForbidden { action_name });
+            }
+            let Some(action) = CoreNativeAction::from_str_exact(action_name) else {
+                return Err(NativeActionRegistryError::NotCoreNativeAction {
+                    profile_id,
+                    action_name,
+                });
+            };
+            if declared[action.index()] {
+                return Err(NativeActionRegistryError::DuplicateOverrideDeclaration {
+                    profile_id,
+                    action_name,
+                });
+            }
+            declared[action.index()] = true;
+            declared_order.push(action);
+        }
+        Ok(Self {
+            profile_id,
+            module_version,
+            declared,
+            overrides: [None; CoreNativeAction::COUNT],
+            declared_order,
+        })
+    }
+
+    /// Registers a stateless override handler for `action_name`.
+    ///
+    /// Fails closed on:
+    /// - any override on built-in `"spring"`,
+    /// - an action name that is not a core native action,
+    /// - an action name that was not declared in `declared_overrides`,
+    /// - a second override handler for the same action name.
+    pub fn register_override(
+        &mut self,
+        action_name: &'static str,
+        handler: NativeActionHandler,
+    ) -> Result<&mut Self, NativeActionRegistryError> {
+        if self.profile_id == SPRING_PROFILE_ID {
+            return Err(NativeActionRegistryError::SpringOverridesForbidden { action_name });
+        }
+        let Some(action) = CoreNativeAction::from_str_exact(action_name) else {
+            return Err(NativeActionRegistryError::NotCoreNativeAction {
+                profile_id: self.profile_id,
+                action_name,
+            });
+        };
+        if !self.declared[action.index()] {
+            return Err(NativeActionRegistryError::UndeclaredOverride {
+                profile_id: self.profile_id,
+                action_name,
+            });
+        }
+        if self.overrides[action.index()].is_some() {
+            return Err(NativeActionRegistryError::DuplicateOverrideHandler {
+                profile_id: self.profile_id,
+                action_name,
+            });
+        }
+        self.overrides[action.index()] = Some(handler);
+        Ok(self)
+    }
+
+    /// Finalizes the immutable [`NativeActionRegistry`], failing closed if any declared override
+    /// was never supplied a handler.
+    pub fn build(self) -> Result<NativeActionRegistry, NativeActionRegistryError> {
+        let mut declared_overrides = Vec::with_capacity(self.declared_order.len());
+        for action in self.declared_order {
+            if self.overrides[action.index()].is_none() {
+                return Err(NativeActionRegistryError::MissingOverrideHandler {
+                    profile_id: self.profile_id,
+                    action_name: action.as_str(),
+                });
+            }
+            declared_overrides.push(DeclaredNativeActionOverride {
+                profile_id: self.profile_id,
+                action,
+                action_name: action.as_str(),
+                module_version: self.module_version,
+            });
+        }
+        let has_any_override = !declared_overrides.is_empty();
+        Ok(NativeActionRegistry {
+            profile_id: self.profile_id,
+            module_version: self.module_version,
+            overrides: self.overrides,
+            declared_overrides,
+            has_any_override,
+        })
+    }
+}
+
+/// Immutable startup registry dispatching core Spring native actions and declared profile
+/// overrides with zero per-action string hashing and zero heap allocation.
+pub struct NativeActionRegistry {
+    profile_id: &'static str,
+    module_version: &'static str,
+    overrides: [Option<NativeActionHandler>; CoreNativeAction::COUNT],
+    declared_overrides: Vec<DeclaredNativeActionOverride>,
+    has_any_override: bool,
+}
+
+impl fmt::Debug for NativeActionRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeActionRegistry")
+            .field("profile_id", &self.profile_id)
+            .field("module_version", &self.module_version)
+            .field("declared_overrides", &self.declared_overrides)
+            .finish()
+    }
+}
+
+impl NativeActionRegistry {
+    /// Core's built-in Spring registry with zero overrides.
+    #[must_use]
+    pub const fn spring() -> Self {
+        Self {
+            profile_id: SPRING_PROFILE_ID,
+            module_version: antelope_primitives::SPRING_MODULE_VERSION,
+            overrides: [None; CoreNativeAction::COUNT],
+            declared_overrides: Vec::new(),
+            has_any_override: false,
+        }
+    }
+
+    /// Shared immutable singleton for core's built-in Spring registry.
+    #[must_use]
+    pub fn spring_shared() -> Arc<Self> {
+        static SPRING: OnceLock<Arc<NativeActionRegistry>> = OnceLock::new();
+        Arc::clone(SPRING.get_or_init(|| Arc::new(Self::spring())))
+    }
+
+    /// Static reference to core's built-in Spring registry.
+    #[must_use]
+    pub fn spring_ref() -> &'static Self {
+        static SPRING: OnceLock<NativeActionRegistry> = OnceLock::new();
+        SPRING.get_or_init(Self::spring)
+    }
+
+    /// Validates and constructs an immutable [`NativeActionRegistry`] from a profile module's
+    /// static [`ProfileNativeActionOverrides`] declaration.
+    pub fn from_profile_overrides(
+        profile_id: &'static str,
+        module_version: &'static str,
+        profile_overrides: ProfileNativeActionOverrides,
+    ) -> Result<Self, NativeActionRegistryError> {
+        let mut builder = NativeActionRegistryBuilder::new(
+            profile_id,
+            module_version,
+            profile_overrides.declared_overrides,
+        )?;
+        for ov in profile_overrides.overrides {
+            builder.register_override(ov.action_name, ov.handler)?;
+        }
+        builder.build()
+    }
+
+    /// Profile identifier that owns this registry.
+    #[inline]
+    #[must_use]
+    pub const fn profile_id(&self) -> &'static str {
+        self.profile_id
+    }
+
+    /// Module version string stamped on active override logs and diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn module_version(&self) -> &'static str {
+        self.module_version
+    }
+
+    /// Returns `true` iff this registry belongs to core's built-in `"spring"` profile.
+    #[inline]
+    #[must_use]
+    pub fn is_spring(&self) -> bool {
+        self.profile_id == SPRING_PROFILE_ID
+    }
+
+    /// Returns `true` iff at least one core native action override is active.
+    #[inline]
+    #[must_use]
+    pub const fn has_overrides(&self) -> bool {
+        self.has_any_override
+    }
+
+    /// Lists all active declared overrides in deterministic registration order.
+    #[inline]
+    #[must_use]
+    pub fn declared_overrides(&self) -> &[DeclaredNativeActionOverride] {
+        &self.declared_overrides
+    }
+
+    /// O(1) array lookup returning the override handler for `action`, if declared for this profile.
+    #[inline]
+    #[must_use]
+    pub const fn override_for(&self, action: CoreNativeAction) -> Option<NativeActionHandler> {
+        self.overrides[action.index()]
+    }
+
+    /// Verifies strictly that this registry's owning profile matches `spec_profile`.
+    pub fn verify_matches_spec_profile(&self, spec_profile: &str) -> Result<(), ChainError> {
+        if self.profile_id != spec_profile {
+            return Err(ChainError::Spec(format!(
+                "native action registry for profile '{}' cannot be used with chain spec profile '{spec_profile}'",
+                self.profile_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verifies that no profile override can run under a mismatched chain spec profile.
+    ///
+    /// Core's override-free `"spring"` registry is permitted as the default core-only fallback
+    /// when a controller has not attached a profile override table, whereas any registry carrying
+    /// overrides MUST match `spec_profile` byte-for-byte.
+    #[inline]
+    pub fn verify_dispatch_allowed_for_spec(&self, spec_profile: &str) -> Result<(), ChainError> {
+        if self.has_any_override && self.profile_id != spec_profile {
+            return Err(ChainError::Spec(format!(
+                "native action overrides for profile '{}' cannot run under active profile '{spec_profile}'",
+                self.profile_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
 
 /// Context passed into [`dispatch_native_action`].
 pub struct NativeActionCtx<'a, B: FinalizedBackend> {
@@ -157,8 +1195,8 @@ pub fn validate_authority(auth: &Authority, block_num: u32) -> Result<(), ChainE
     Ok(())
 }
 
-fn validate_authority_precondition<B: FinalizedBackend>(
-    state: &ChainState<B>,
+fn validate_authority_precondition(
+    state: &dyn NativeActionState,
     auth: &Authority,
     code_permission: Name,
     block_num: u32,
@@ -181,12 +1219,12 @@ fn validate_authority_precondition<B: FinalizedBackend>(
         {
             continue;
         }
-        if get_chain_permission(
-            state,
-            a.permission.actor.as_u64(),
-            a.permission.permission.as_u64(),
-        )?
-        .is_none()
+        if state
+            .get_chain_permission(
+                a.permission.actor.as_u64(),
+                a.permission.permission.as_u64(),
+            )?
+            .is_none()
         {
             return Err(ChainError::ValidationFailed {
                 block_num,
@@ -205,21 +1243,13 @@ fn validate_authority_precondition<B: FinalizedBackend>(
 #[inline]
 #[must_use]
 pub(crate) fn has_native_action_handler(sys: SystemAccounts, receiver: Name, act: &Action) -> bool {
-    if receiver != sys.system_account || act.account != sys.system_account {
-        return false;
-    }
-    let action_name = act.name;
-    action_name == well_known_name("newaccount")
-        || action_name == well_known_name("setcode")
-        || action_name == well_known_name("setabi")
-        || action_name == well_known_name("updateauth")
-        || action_name == well_known_name("deleteauth")
-        || action_name == well_known_name("linkauth")
-        || action_name == well_known_name("unlinkauth")
-        || action_name == well_known_name("canceldelay")
+    receiver == sys.system_account
+        && act.account == sys.system_account
+        && CoreNativeAction::from_name(act.name).is_some()
 }
 
-/// Dispatches native `eosio` system contract actions (`eosio_contract.cpp`).
+/// Dispatches native `eosio` system contract actions (`eosio_contract.cpp`) using core's built-in
+/// Spring native action table.
 pub fn dispatch_native_action<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     receiver: Name,
@@ -232,27 +1262,53 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
         receiver,
         act,
         None,
+        NativeActionRegistry::spring_ref(),
     )
 }
 
 /// Dispatches native `eosio` system contract actions while strictly enforcing
-/// `spec.extensions.key_types` on `newaccount` / `updateauth` authorities.
+/// `spec.extensions.key_types` on `newaccount` / `updateauth` authorities using core's built-in
+/// Spring native action table.
 pub fn dispatch_native_action_for_spec<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
     spec: &ChainSpec,
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    let sys = SystemAccounts::from_identity(&spec.identity).map_err(|e| {
-        ChainError::ValidationFailed {
-            block_num: ctx.block_num,
-            reason: format!("invalid chain spec identity: {e}"),
-        }
-    })?;
-    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act, None)
+    dispatch_native_action_with_registry(
+        ctx,
+        Some(spec),
+        receiver,
+        act,
+        NativeActionRegistry::spring_ref(),
+    )
 }
 
-/// Hot-path variant of [`dispatch_native_action_for_spec`] reusing a pre-resolved
+/// Dispatches native system contract actions through an explicit startup [`NativeActionRegistry`].
+///
+/// Refuses fail-closed if `registry` carries overrides for a profile other than `spec`'s active
+/// profile. Panics inside a declared profile override are caught and returned as
+/// [`ChainError::LocalFault`].
+pub fn dispatch_native_action_with_registry<B: FinalizedBackend>(
+    ctx: &mut NativeActionCtx<'_, B>,
+    spec: Option<&ChainSpec>,
+    receiver: Name,
+    act: &Action,
+    registry: &NativeActionRegistry,
+) -> Result<NativeDispatchOutcome, ChainError> {
+    let sys = match spec {
+        Some(s) => SystemAccounts::from_identity(&s.identity).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: ctx.block_num,
+                reason: format!("invalid chain spec identity: {e}"),
+            }
+        })?,
+        None => SystemAccounts::eosio_default(),
+    };
+    dispatch_native_action_inner(ctx, spec, sys, receiver, act, None, registry)
+}
+
+/// Hot-path variant of [`dispatch_native_action_with_registry`] reusing a pre-resolved
 /// [`SystemAccounts`] without per-action string formatting or name parsing.
 ///
 /// `filter_lists` MUST be `Some(...)` ONLY for speculative signed transactions and local block
@@ -264,8 +1320,9 @@ pub(crate) fn dispatch_native_action_for_spec_and_system<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
     filter_lists: Option<&TransactionFilterLists>,
+    registry: &NativeActionRegistry,
 ) -> Result<NativeDispatchOutcome, ChainError> {
-    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act, filter_lists)
+    dispatch_native_action_inner(ctx, Some(spec), sys, receiver, act, filter_lists, registry)
 }
 
 /// Enforces Spring `eosio_contract.cpp:56-60` `check_key_list` on public keys written into
@@ -395,6 +1452,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
     filter_lists: Option<&TransactionFilterLists>,
+    registry: &NativeActionRegistry,
 ) -> Result<NativeDispatchOutcome, ChainError> {
     debug_assert_eq!(
         ctx.rule_flags.verify_matches_feature_set(ctx.features),
@@ -406,76 +1464,61 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
         return Ok(NativeDispatchOutcome::default());
     }
 
-    let action_name = act.name;
-    if action_name == well_known_name("newaccount") {
-        let deltas = apply_newaccount(ctx, spec, sys, act, filter_lists)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("setcode") {
-        let deltas = apply_setcode(ctx, spec, act)?;
-        let forward = ctx.rule_flags.forward_setcode_enabled();
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: !forward,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("setabi") {
-        let deltas = apply_setabi(ctx, act)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("updateauth") {
-        let deltas = apply_updateauth(ctx, spec, sys, act, filter_lists)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("deleteauth") {
-        let deltas = apply_deleteauth(ctx, act)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("linkauth") {
-        let deltas = apply_linkauth(ctx, sys.any_permission, act)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("unlinkauth") {
-        let deltas = apply_unlinkauth(ctx, act)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else if action_name == well_known_name("canceldelay") {
-        let deltas = apply_canceldelay(ctx, act)?;
-        Ok(NativeDispatchOutcome {
-            handled: true,
-            skip_wasm: false,
-            ram_deltas: deltas,
-        })
-    } else {
-        Ok(NativeDispatchOutcome::default())
+    let Some(native_action) = CoreNativeAction::from_name(act.name) else {
+        return Ok(NativeDispatchOutcome::default());
+    };
+
+    if let Some(chain_spec) = spec {
+        registry.verify_dispatch_allowed_for_spec(chain_spec.extensions.profile.as_str())?;
     }
+
+    let block_num = ctx.block_num;
+    let mut handler_ctx = NativeActionContext {
+        state: ctx.state,
+        rule_flags: ctx.rule_flags,
+        feature_registry: ctx.features.registry(),
+        block_num,
+        pending_block_time_us: ctx.pending_block_time_us,
+        pending_block_slot: ctx.pending_block_slot,
+        spec,
+        sys,
+        wasm_validator: ctx.wasm_validator,
+        filter_lists,
+        action: native_action,
+    };
+
+    let output = if let Some(override_handler) = registry.override_for(native_action) {
+        match catch_unwind(AssertUnwindSafe(|| override_handler(&mut handler_ctx, act))) {
+            Ok(res) => res?,
+            Err(panic_payload) => {
+                let panic_msg = format_panic_payload(panic_payload.as_ref());
+                return Err(ChainError::LocalFault {
+                    block_num,
+                    component: format!(
+                        "native_action_override({}::{} v{})",
+                        registry.profile_id(),
+                        native_action.as_str(),
+                        registry.module_version(),
+                    ),
+                    reason: format!("panic caught in native action override: {panic_msg}"),
+                });
+            }
+        }
+    } else {
+        (native_action.spec().handler)(&mut handler_ctx, act)?
+    };
+
+    Ok(NativeDispatchOutcome {
+        handled: true,
+        skip_wasm: output.skip_wasm,
+        ram_deltas: output.ram_deltas,
+    })
 }
 
-fn apply_newaccount<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
-    spec: Option<&ChainSpec>,
-    sys: SystemAccounts,
+fn apply_newaccount(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-    filter_lists: Option<&TransactionFilterLists>,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let creator =
         Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "newaccount", e))?;
@@ -488,10 +1531,10 @@ fn apply_newaccount<B: FinalizedBackend>(
     require_actor_auth(act, creator, ctx.block_num)?;
     validate_authority(&owner, ctx.block_num)?;
     validate_authority(&active, ctx.block_num)?;
-    validate_authority_keys_policy(&owner, spec, ctx.rule_flags, ctx.block_num)?;
-    validate_authority_keys_policy(&active, spec, ctx.rule_flags, ctx.block_num)?;
-    check_authority_key_blacklist(filter_lists, &owner, ctx.block_num)?;
-    check_authority_key_blacklist(filter_lists, &active, ctx.block_num)?;
+    validate_authority_keys_policy(&owner, ctx.spec, ctx.rule_flags, ctx.block_num)?;
+    validate_authority_keys_policy(&active, ctx.spec, ctx.rule_flags, ctx.block_num)?;
+    check_authority_key_blacklist(ctx.filter_lists, &owner, ctx.block_num)?;
+    check_authority_key_blacklist(ctx.filter_lists, &active, ctx.block_num)?;
 
     let name_str = name.to_string();
     if name.is_empty() || name_str.len() > 12 {
@@ -500,13 +1543,13 @@ fn apply_newaccount<B: FinalizedBackend>(
             reason: format!("invalid newaccount name '{name_str}'"),
         });
     }
-    let creator_priv = is_account_privileged(ctx.state, creator)?;
-    if !creator_priv && sys.has_system_prefix(name) {
+    let creator_priv = ctx.state.is_account_privileged(creator)?;
+    if !creator_priv && ctx.sys.has_system_prefix(name) {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
             reason: format!(
                 "only privileged accounts can create '{}*' accounts",
-                sys.account_prefix()
+                ctx.sys.account_prefix()
             ),
         });
     }
@@ -535,34 +1578,28 @@ fn apply_newaccount<B: FinalizedBackend>(
         vm_version: 0,
     })?;
 
-    validate_authority_precondition(ctx.state, &owner, sys.code_permission, ctx.block_num)?;
-    validate_authority_precondition(ctx.state, &active, sys.code_permission, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &owner, ctx.sys.code_permission, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &active, ctx.sys.code_permission, ctx.block_num)?;
 
     let owner_perm = well_known_name("owner").as_u64();
     let active_perm = well_known_name("active").as_u64();
 
-    put_chain_permission(
-        ctx.state,
-        &ChainPermissionRow {
-            parent: 0,
-            owner: name.as_u64(),
-            name: owner_perm,
-            last_updated: ctx.pending_block_time_us,
-            last_used: ctx.pending_block_time_us,
-            auth: owner.clone(),
-        },
-    )?;
-    put_chain_permission(
-        ctx.state,
-        &ChainPermissionRow {
-            parent: owner_perm,
-            owner: name.as_u64(),
-            name: active_perm,
-            last_updated: ctx.pending_block_time_us,
-            last_used: ctx.pending_block_time_us,
-            auth: active.clone(),
-        },
-    )?;
+    ctx.state.put_chain_permission(&ChainPermissionRow {
+        parent: 0,
+        owner: name.as_u64(),
+        name: owner_perm,
+        last_updated: ctx.pending_block_time_us,
+        last_used: ctx.pending_block_time_us,
+        auth: owner.clone(),
+    })?;
+    ctx.state.put_chain_permission(&ChainPermissionRow {
+        parent: owner_perm,
+        owner: name.as_u64(),
+        name: active_perm,
+        last_updated: ctx.pending_block_time_us,
+        last_used: ctx.pending_block_time_us,
+        auth: active.clone(),
+    })?;
     ctx.state.put_resource_limits(&ResourceLimitsRow {
         owner: name.as_u64(),
         net_weight: -1,
@@ -577,14 +1614,16 @@ fn apply_newaccount<B: FinalizedBackend>(
     })?;
 
     let ram_delta = chain_newaccount_ram_delta(&owner, &active);
-    Ok(vec![(name, ram_delta)])
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(name, ram_delta)],
+    })
 }
 
-fn apply_setcode<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
-    spec: Option<&ChainSpec>,
+fn apply_setcode(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account = Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "setcode", e))?;
     let vmtype = u8::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "setcode", e))?;
@@ -593,7 +1632,7 @@ fn apply_setcode<B: FinalizedBackend>(
 
     require_actor_auth(act, account, ctx.block_num)?;
     let allow_modern_profile = ctx.rule_flags.is_pq_signatures_enabled()
-        || spec.is_some_and(|s| {
+        || ctx.spec.is_some_and(|s| {
             s.extensions
                 .custom_intrinsics
                 .iter()
@@ -682,17 +1721,21 @@ fn apply_setcode<B: FinalizedBackend>(
     ctx.state.put_account_metadata(&meta)?;
 
     let delta = setcode_ram_delta(old_len, code.len());
-    Ok(if delta != 0 {
-        vec![(account, delta)]
-    } else {
-        Vec::new()
+    let forward = ctx.rule_flags.forward_setcode_enabled();
+    Ok(NativeActionOutput {
+        skip_wasm: !forward,
+        ram_deltas: if delta != 0 {
+            vec![(account, delta)]
+        } else {
+            Vec::new()
+        },
     })
 }
 
-fn apply_setabi<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
+fn apply_setabi(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account = Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "setabi", e))?;
     let abi = Vec::<u8>::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "setabi", e))?;
@@ -721,20 +1764,20 @@ fn apply_setabi<B: FinalizedBackend>(
     ctx.state.put_account_metadata(&meta)?;
 
     let delta = setabi_ram_delta(old_len, new_len);
-    Ok(if delta != 0 {
-        vec![(account, delta)]
-    } else {
-        Vec::new()
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: if delta != 0 {
+            vec![(account, delta)]
+        } else {
+            Vec::new()
+        },
     })
 }
 
-fn apply_updateauth<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
-    spec: Option<&ChainSpec>,
-    sys: SystemAccounts,
+fn apply_updateauth(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-    filter_lists: Option<&TransactionFilterLists>,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account =
         Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "updateauth", e))?;
@@ -746,7 +1789,7 @@ fn apply_updateauth<B: FinalizedBackend>(
 
     require_actor_auth(act, account, ctx.block_num)?;
     let perm_str = permission.to_string();
-    if permission.is_empty() || sys.has_system_prefix(permission) || permission == parent {
+    if permission.is_empty() || ctx.sys.has_system_prefix(permission) || permission == parent {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
             reason: format!("invalid updateauth permission '{perm_str}' / parent '{parent}'"),
@@ -759,8 +1802,8 @@ fn apply_updateauth<B: FinalizedBackend>(
         });
     }
     validate_authority(&auth, ctx.block_num)?;
-    validate_authority_keys_policy(&auth, spec, ctx.rule_flags, ctx.block_num)?;
-    check_authority_key_blacklist(filter_lists, &auth, ctx.block_num)?;
+    validate_authority_keys_policy(&auth, ctx.spec, ctx.rule_flags, ctx.block_num)?;
+    check_authority_key_blacklist(ctx.filter_lists, &auth, ctx.block_num)?;
 
     let owner = well_known_name("owner");
     let active = well_known_name("active");
@@ -795,12 +1838,16 @@ fn apply_updateauth<B: FinalizedBackend>(
         });
     }
 
-    validate_authority_precondition(ctx.state, &auth, sys.code_permission, ctx.block_num)?;
+    validate_authority_precondition(ctx.state, &auth, ctx.sys.code_permission, ctx.block_num)?;
 
     let parent_raw = if permission == owner {
         0u64
     } else {
-        if get_chain_permission(ctx.state, account.as_u64(), parent.as_u64())?.is_none() {
+        if ctx
+            .state
+            .get_chain_permission(account.as_u64(), parent.as_u64())?
+            .is_none()
+        {
             return Err(ChainError::ValidationFailed {
                 block_num: ctx.block_num,
                 reason: format!("parent permission {account}@{parent} does not exist"),
@@ -811,8 +1858,9 @@ fn apply_updateauth<B: FinalizedBackend>(
 
     let new_size = chain_permission_billable_size(&auth) as i64;
 
-    if let Some(mut existing) =
-        get_chain_permission(ctx.state, account.as_u64(), permission.as_u64())?
+    if let Some(mut existing) = ctx
+        .state
+        .get_chain_permission(account.as_u64(), permission.as_u64())?
     {
         if existing.parent != parent_raw {
             return Err(ChainError::ValidationFailed {
@@ -823,28 +1871,31 @@ fn apply_updateauth<B: FinalizedBackend>(
         let old_size = chain_permission_billable_size(&existing.auth) as i64;
         existing.auth = auth;
         existing.last_updated = ctx.pending_block_time_us;
-        put_chain_permission(ctx.state, &existing)?;
-        Ok(vec![(account, new_size - old_size)])
+        ctx.state.put_chain_permission(&existing)?;
+        Ok(NativeActionOutput {
+            skip_wasm: false,
+            ram_deltas: vec![(account, new_size - old_size)],
+        })
     } else {
-        put_chain_permission(
-            ctx.state,
-            &ChainPermissionRow {
-                parent: parent_raw,
-                owner: account.as_u64(),
-                name: permission.as_u64(),
-                last_updated: ctx.pending_block_time_us,
-                last_used: ctx.pending_block_time_us,
-                auth,
-            },
-        )?;
-        Ok(vec![(account, new_size)])
+        ctx.state.put_chain_permission(&ChainPermissionRow {
+            parent: parent_raw,
+            owner: account.as_u64(),
+            name: permission.as_u64(),
+            last_updated: ctx.pending_block_time_us,
+            last_used: ctx.pending_block_time_us,
+            auth,
+        })?;
+        Ok(NativeActionOutput {
+            skip_wasm: false,
+            ram_deltas: vec![(account, new_size)],
+        })
     }
 }
 
-fn apply_deleteauth<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
+fn apply_deleteauth(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account =
         Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "deleteauth", e))?;
@@ -890,7 +1941,9 @@ fn apply_deleteauth<B: FinalizedBackend>(
             .upper_bound_slot(StorageSlot::PermissionLink, &key)?;
     }
 
-    let existing = get_chain_permission(ctx.state, account.as_u64(), permission.as_u64())?
+    let existing = ctx
+        .state
+        .get_chain_permission(account.as_u64(), permission.as_u64())?
         .ok_or_else(|| ChainError::ValidationFailed {
             block_num: ctx.block_num,
             reason: format!("permission {account}@{permission} not found"),
@@ -906,7 +1959,9 @@ fn apply_deleteauth<B: FinalizedBackend>(
             break;
         }
         let child_name = u64::from_be_bytes(key[8..16].try_into().expect("8 bytes"));
-        if let Some(perm) = get_chain_permission(ctx.state, account.as_u64(), child_name)?
+        if let Some(perm) = ctx
+            .state
+            .get_chain_permission(account.as_u64(), child_name)?
             && perm.parent == permission.as_u64()
         {
             return Err(ChainError::ValidationFailed {
@@ -924,14 +1979,16 @@ fn apply_deleteauth<B: FinalizedBackend>(
     ctx.state
         .delete_permission(account.as_u64(), permission.as_u64())?;
     debug_assert!(old_size >= BILLABLE_SIZE_PERMISSION as i64);
-    Ok(vec![(account, -old_size)])
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(account, -old_size)],
+    })
 }
 
-fn apply_linkauth<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
-    any_permission: Name,
+fn apply_linkauth(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account = Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "linkauth", e))?;
     let code = Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "linkauth", e))?;
@@ -954,8 +2011,11 @@ fn apply_linkauth<B: FinalizedBackend>(
             reason: format!("linkauth references non-existent account ({account} or {code})"),
         });
     }
-    if requirement != any_permission
-        && get_chain_permission(ctx.state, account.as_u64(), requirement.as_u64())?.is_none()
+    if requirement != ctx.sys.any_permission
+        && ctx
+            .state
+            .get_chain_permission(account.as_u64(), requirement.as_u64())?
+            .is_none()
     {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
@@ -975,7 +2035,10 @@ fn apply_linkauth<B: FinalizedBackend>(
         }
         link.required_permission = requirement.as_u64();
         ctx.state.put_permission_link(&link)?;
-        Ok(Vec::new())
+        Ok(NativeActionOutput {
+            skip_wasm: false,
+            ram_deltas: Vec::new(),
+        })
     } else {
         ctx.state.put_permission_link(&PermissionLinkRow {
             account: account.as_u64(),
@@ -983,14 +2046,17 @@ fn apply_linkauth<B: FinalizedBackend>(
             message_type: msg_type.as_u64(),
             required_permission: requirement.as_u64(),
         })?;
-        Ok(vec![(account, BILLABLE_SIZE_PERMISSION_LINK as i64)])
+        Ok(NativeActionOutput {
+            skip_wasm: false,
+            ram_deltas: vec![(account, BILLABLE_SIZE_PERMISSION_LINK as i64)],
+        })
     }
 }
 
-fn apply_unlinkauth<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
+fn apply_unlinkauth(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let account =
         Name::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "unlinkauth", e))?;
@@ -1008,7 +2074,10 @@ fn apply_unlinkauth<B: FinalizedBackend>(
             reason: format!("no permission link found for ({account}, {code}, {msg_type})"),
         });
     }
-    Ok(vec![(account, -(BILLABLE_SIZE_PERMISSION_LINK as i64))])
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(account, -(BILLABLE_SIZE_PERMISSION_LINK as i64))],
+    })
 }
 
 pub(crate) fn delayed_sender_id(id: &Checksum256) -> u128 {
@@ -1016,10 +2085,10 @@ pub(crate) fn delayed_sender_id(id: &Checksum256) -> u128 {
     u128::from_le_bytes(id.as_bytes()[16..].try_into().expect("last 128 bits"))
 }
 
-fn apply_canceldelay<B: FinalizedBackend>(
-    ctx: &mut NativeActionCtx<'_, B>,
+fn apply_canceldelay(
+    ctx: &mut NativeActionContext<'_>,
     act: &Action,
-) -> Result<Vec<(Name, i64)>, ChainError> {
+) -> Result<NativeActionOutput, ChainError> {
     let mut r = FcReader::new(&act.data);
     let canceling_auth = PermissionLevel::fc_decode(&mut r)
         .map_err(|e| decode_err(ctx.block_num, "canceldelay", e))?;
@@ -1027,7 +2096,10 @@ fn apply_canceldelay<B: FinalizedBackend>(
         Checksum256::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "canceldelay", e))?;
     require_actor_auth(act, canceling_auth.actor, ctx.block_num)?;
     if ctx.rule_flags.disable_deferred_trxs_stage1_enabled() {
-        return Ok(Vec::new());
+        return Ok(NativeActionOutput {
+            skip_wasm: false,
+            ram_deltas: Vec::new(),
+        });
     }
     // Authorization has checked the original transaction. Only delayed user
     // inputs have a null sender. Never cancel a contract's generated row.
@@ -1035,11 +2107,17 @@ fn apply_canceldelay<B: FinalizedBackend>(
         .state
         .get_generated_transaction_by_sender_id(0, delayed_sender_id(&trx_id))?
     else {
-        return Ok(Vec::new());
+        return Ok(NativeActionOutput {
+            skip_wasm: false,
+            ram_deltas: Vec::new(),
+        });
     };
     ctx.state.delete_generated_transaction(&row.trx_id)?;
     let refund = antelope_state::generated_trx_billable_size(row.packed_trx.len()) as i64;
-    Ok(vec![(Name::from_raw(row.payer), -refund)])
+    Ok(NativeActionOutput {
+        skip_wasm: false,
+        ram_deltas: vec![(Name::from_raw(row.payer), -refund)],
+    })
 }
 
 /// Ensures `account_metadata_object::flags` privileged helper constant matches Spring.

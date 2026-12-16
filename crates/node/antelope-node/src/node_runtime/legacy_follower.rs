@@ -296,6 +296,7 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     refused: RefusedIds,
     ship: Option<LegacyShipRecorder>,
     ship_table_registry: Arc<ShipTableRegistry>,
+    native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -408,6 +409,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             spec,
             feature_registry,
             ShipTableRegistry::spring_shared(),
+            antelope_chain::NativeActionRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             tier,
             cache_dir,
@@ -424,6 +426,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         spec: ChainSpec,
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
+        native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
         code_binding: CodeCacheBinding,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
@@ -443,6 +446,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let wasm_config = state_wasm_config_to_frontend(&gp.wasm_configuration);
         let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir.clone())?;
         executor.set_code_cache_binding(code_binding.clone())?;
+        executor.set_native_action_registry(Arc::clone(&native_action_registry));
 
         let mut follower = Self {
             state,
@@ -457,6 +461,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             refused: RefusedIds::default(),
             ship,
             ship_table_registry,
+            native_action_registry,
             gate: None,
             failed: false,
         };
@@ -670,6 +675,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         controller
             .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
             .context("failed configuring SHiP table registry after legacy handoff")?;
+        controller
+            .set_native_action_registry(Arc::clone(&self.native_action_registry))
+            .context("failed configuring native action registry after legacy handoff")?;
         if let Some(dir) = self.cache_dir {
             controller.set_cranelift_cache_dir(dir)?;
         }
@@ -2003,6 +2011,9 @@ mod tests {
             fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
                 antelope_chain::ProfileShipTables::NONE
             }
+            fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
+                antelope_chain::ProfileNativeActionOverrides::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -2018,6 +2029,7 @@ mod tests {
             fixture.spec.clone(),
             Arc::clone(&feature_registry),
             ShipTableRegistry::spring_shared(),
+            resolved_profile.native_action_registry(),
             CodeCacheBinding::spring_builtin(),
             ExecutionTier::Cranelift,
             Some(unbound_cache_dir.path().to_path_buf()),
@@ -2050,6 +2062,7 @@ mod tests {
             fixture.spec.clone(),
             feature_registry,
             ShipTableRegistry::spring_shared(),
+            resolved_profile.native_action_registry(),
             tv0_binding.clone(),
             ExecutionTier::Cranelift,
             Some(bound_cache_dir.path().to_path_buf()),

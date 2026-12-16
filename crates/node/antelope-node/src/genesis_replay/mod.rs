@@ -212,6 +212,7 @@ where
         engine,
         code_binding,
         std::sync::Arc::clone(resolved_profile.ship_registry().tables()),
+        resolved_profile.native_action_registry(),
     )?;
     disk_guard.check()?;
     std::fs::create_dir(&ship_dir).with_context(|| {
