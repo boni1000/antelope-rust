@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use antelope_crypto::BlockSigner;
@@ -67,7 +67,8 @@ use crate::host_adapter::{
     state_wasm_config_to_frontend,
 };
 use crate::native::{
-    NativeActionCtx, dispatch_native_action_for_spec_and_system, has_native_action_handler,
+    CoreNativeAction, NATIVE_ACTION_SETCODE, NativeActionCtx, NativeActionRegistry,
+    dispatch_native_action_for_spec_and_system, has_native_action_handler,
 };
 use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
@@ -1625,6 +1626,7 @@ impl TxPolicyProposals {
 /// Consensus validation and block session commit are the caller's responsibility.
 pub struct LegacyBlockExecutor {
     wasm_cache: PreparedCache,
+    native_action_registry: Arc<NativeActionRegistry>,
     contracts_console: bool,
     capture_tx_access_log: bool,
 }
@@ -1657,9 +1659,22 @@ impl LegacyBlockExecutor {
     ) -> Result<Self, ChainError> {
         Ok(Self {
             wasm_cache: PreparedCache::new(tier, wasm_cfg, cranelift_cache_dir)?,
+            native_action_registry: NativeActionRegistry::spring_shared(),
             contracts_console: false,
             capture_tx_access_log: false,
         })
+    }
+
+    /// Configures the startup [`NativeActionRegistry`] used when dispatching native system
+    /// actions during legacy DPoS replay.
+    pub fn set_native_action_registry(&mut self, registry: Arc<NativeActionRegistry>) {
+        self.native_action_registry = registry;
+    }
+
+    /// Returns the active [`NativeActionRegistry`] backing this legacy executor.
+    #[must_use]
+    pub const fn native_action_registry(&self) -> &Arc<NativeActionRegistry> {
+        &self.native_action_registry
     }
 
     /// Enables or disables contract console output capture (`prints*`).
@@ -1723,6 +1738,8 @@ impl LegacyBlockExecutor {
         let block_num = block.block_num();
         self.wasm_cache
             .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
+        self.native_action_registry
+            .verify_dispatch_allowed_for_spec_at(spec.extensions.profile.as_str(), block_num)?;
         let pending_slot = header.timestamp;
         let pending_block_time_us =
             spec.timing
@@ -1762,6 +1779,7 @@ impl LegacyBlockExecutor {
             system_accounts,
             updated_features.as_ref().unwrap_or(features),
             rule_flags,
+            &self.native_action_registry,
             &active_schedule.producers,
             &proposal_base.producers,
             proposal_base.version.wrapping_add(1),
@@ -2167,7 +2185,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                             ));
                         }
                     }
-                    Err(TxExecError::NonDeterministic(e))
+                    Err(TxExecError::LocalFault(e))
+                    | Err(TxExecError::NonDeterministic(e))
                     | Err(TxExecError::TransientBudget(e)) => {
                         return Err(e);
                     }
@@ -2316,7 +2335,8 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                     }
                                     continue;
                                 }
-                                Err(TxExecError::NonDeterministic(e))
+                                Err(TxExecError::LocalFault(e))
+                                | Err(TxExecError::NonDeterministic(e))
                                 | Err(TxExecError::TransientBudget(e)) => {
                                     return Err(e);
                                 }
@@ -2491,6 +2511,7 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     latest_state_commitment: Option<(u32, Checksum256)>,
     deep_event_sink: Option<Box<dyn DeepEventSink>>,
     wasm_cache: PreparedCache,
+    native_action_registry: Arc<NativeActionRegistry>,
     contracts_console: bool,
     emit_ship_deltas: bool,
     ship_table_registry: Arc<ShipTableRegistry>,
@@ -2560,6 +2581,32 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub fn code_cache_binding(&self) -> &CodeCacheBinding {
         self.wasm_cache.code_cache_binding()
+    }
+
+    /// Configures the immutable startup [`NativeActionRegistry`] for this controller, failing
+    /// closed if the registry's profile does not match `self.spec.extensions.profile`.
+    pub fn set_native_action_registry(
+        &mut self,
+        registry: Arc<NativeActionRegistry>,
+    ) -> Result<(), ChainError> {
+        registry.verify_matches_spec_profile(self.spec.extensions.profile.as_str())?;
+        self.native_action_registry = registry;
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::set_native_action_registry`].
+    pub fn with_native_action_registry(
+        mut self,
+        registry: Arc<NativeActionRegistry>,
+    ) -> Result<Self, ChainError> {
+        self.set_native_action_registry(registry)?;
+        Ok(self)
+    }
+
+    /// Returns the active [`NativeActionRegistry`] backing this controller.
+    #[must_use]
+    pub const fn native_action_registry(&self) -> &Arc<NativeActionRegistry> {
+        &self.native_action_registry
     }
 
     /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
@@ -2751,6 +2798,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             latest_state_commitment: None,
             deep_event_sink: None,
             wasm_cache,
+            native_action_registry: NativeActionRegistry::spring_shared(),
             contracts_console: false,
             emit_ship_deltas: true,
             ship_table_registry: ShipTableRegistry::spring_shared(),
@@ -4094,6 +4142,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             self.system_accounts,
             &self.features,
             rule_flags,
+            &self.native_action_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -4576,6 +4625,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             self.system_accounts,
             next_features_ref,
             rule_flags,
+            &self.native_action_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -5293,6 +5343,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             self.system_accounts,
             next_features_ref,
             rule_flags,
+            &self.native_action_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -5583,10 +5634,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 Err(failure) => {
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
+                    if let TxExecError::LocalFault(err) = failure.err {
+                        return Err(err);
+                    }
                     let is_permanent_tx_error = matches!(failure.err, TxExecError::Permanent(_));
                     let (err, is_budget_deferral) = match failure.err {
                         TxExecError::TransientBudget(e) => (e, true),
                         TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
+                        TxExecError::LocalFault(_) => unreachable!("handled above"),
                     };
                     let prod_deadline_hit = req
                         .production_deadline
@@ -6175,6 +6230,7 @@ struct BlockExecEnv<'a> {
     timing: antelope_primitives::TimingSpec,
     features: &'a FeatureSet,
     rule_flags: RuleFlags,
+    native_action_registry: &'a NativeActionRegistry,
     active_producers: &'a [ProducerAuthority],
     last_proposed_producers: &'a [ProducerAuthority],
     next_proposer_version: u32,
@@ -6266,6 +6322,7 @@ impl<'a> BlockExecEnv<'a> {
         system_accounts: SystemAccounts,
         features: &'a FeatureSet,
         rule_flags: RuleFlags,
+        native_action_registry: &'a NativeActionRegistry,
         active_producers: &'a [ProducerAuthority],
         last_proposed_producers: &'a [ProducerAuthority],
         next_proposer_version: u32,
@@ -6293,6 +6350,7 @@ impl<'a> BlockExecEnv<'a> {
             timing: spec.timing,
             features,
             rule_flags,
+            native_action_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -7111,12 +7169,17 @@ enum TxExecError {
     Permanent(ChainError),
     TransientBudget(ChainError),
     NonDeterministic(ChainError),
+    /// Node-stopping local fault (e.g. panic caught inside a profile module override).
+    LocalFault(ChainError),
 }
 
 impl TxExecError {
     fn into_chain_error(self) -> ChainError {
         match self {
-            Self::Permanent(e) | Self::TransientBudget(e) | Self::NonDeterministic(e) => e,
+            Self::Permanent(e)
+            | Self::TransientBudget(e)
+            | Self::NonDeterministic(e)
+            | Self::LocalFault(e) => e,
         }
     }
 }
@@ -7124,7 +7187,8 @@ impl TxExecError {
 impl From<ChainError> for TxExecError {
     fn from(err: ChainError) -> Self {
         match err {
-            ChainError::State(_) => Self::NonDeterministic(err),
+            ChainError::LocalFault { .. } => Self::LocalFault(err),
+            ChainError::State(_) | ChainError::Spec(_) => Self::NonDeterministic(err),
             other => Self::Permanent(other),
         }
     }
@@ -8676,20 +8740,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
 
 #[inline]
 fn is_read_only_disallowed_native_action(name: Name) -> bool {
-    static DISALLOWED: OnceLock<[Name; 8]> = OnceLock::new();
-    let list = DISALLOWED.get_or_init(|| {
-        [
-            well_known_name("newaccount"),
-            well_known_name("setcode"),
-            well_known_name("setabi"),
-            well_known_name("updateauth"),
-            well_known_name("deleteauth"),
-            well_known_name("linkauth"),
-            well_known_name("unlinkauth"),
-            well_known_name("canceldelay"),
-        ]
-    });
-    list.contains(&name)
+    CoreNativeAction::from_name(name).is_some_and(|native| native.spec().disallowed_in_read_only)
 }
 
 /// Executes one prepared WASM contract slot inside a dedicated non-inlined frame so
@@ -9050,7 +9101,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     reason: format!("{} not allowed in read-only transaction", act.name),
                 }));
             }
-            let is_setcode = act.name == well_known_name("setcode");
+            let is_setcode = act.name == NATIVE_ACTION_SETCODE;
             let native_out = if is_setcode {
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
                 let custom_intrinsics_refs = env.effective_custom_intrinsics();
@@ -9101,6 +9152,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                         cur_receiver,
                         act,
                         active_filters,
+                        env.native_action_registry,
                     )
                 })?
             } else {
@@ -9120,6 +9172,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     cur_receiver,
                     act,
                     active_filters,
+                    env.native_action_registry,
                 )?
             };
             skip_wasm = native_out.skip_wasm;
@@ -9129,7 +9182,13 @@ fn execute_action_tree<B: FinalizedBackend>(
             env.invalidate_resource_caches();
             for (acct, delta) in native_out.ram_deltas {
                 add_pending_ram_usage(state, acct, delta, env.block_num)?;
-                *action_ram_deltas.entry(acct).or_insert(0) += delta;
+                let entry = action_ram_deltas.entry(acct).or_insert(0);
+                *entry = entry
+                    .checked_add(delta)
+                    .ok_or_else(|| ChainError::ValidationFailed {
+                        block_num: env.block_num,
+                        reason: format!("action RAM delta overflow for account {acct}"),
+                    })?;
                 if delta > 0 {
                     validate_ram_usage.insert(acct);
                 }

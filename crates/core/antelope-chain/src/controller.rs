@@ -131,9 +131,33 @@ pub enum ChainError {
         /// Diagnostic failure detail.
         reason: String,
     },
+    /// Unrecoverable node-local fault (for example a panic caught inside a profile module
+    /// native action override).
+    ///
+    /// Strictly a local fault that MUST stop the node — NEVER converted into a failed transaction
+    /// receipt (`SoftFail`/`HardFail`), mempool rejection, subjective failure billing, or a
+    /// consensus invalid-block rejection against a peer (other nodes would not agree).
+    #[error("local fault at height {block_num} in {component}: {reason}")]
+    LocalFault {
+        /// Pending or applied block height where the fault occurred (`0` if outside a block).
+        block_num: u32,
+        /// Faulting component identifier (e.g. `"native_action_override(test_v0::setabi v0.1.0)"`).
+        component: String,
+        /// Captured fault diagnostic detail.
+        reason: String,
+    },
     /// Placeholder stub not yet implemented in the current phase.
     #[error("chain controller operation '{0}' is not yet implemented")]
     Unimplemented(&'static str),
+}
+
+impl ChainError {
+    /// Returns `true` iff this error is a node-stopping local fault (never a consensus block
+    /// rejection or soft transaction failure).
+    #[must_use]
+    pub const fn is_local_fault(&self) -> bool {
+        matches!(self, Self::LocalFault { .. })
+    }
 }
 
 impl From<SpecError> for ChainError {

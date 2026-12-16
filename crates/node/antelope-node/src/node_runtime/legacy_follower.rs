@@ -296,6 +296,7 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     refused: RefusedIds,
     ship: Option<LegacyShipRecorder>,
     ship_table_registry: Arc<ShipTableRegistry>,
+    native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -408,6 +409,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             spec,
             feature_registry,
             ShipTableRegistry::spring_shared(),
+            antelope_chain::NativeActionRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             tier,
             cache_dir,
@@ -424,6 +426,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         spec: ChainSpec,
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
+        native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
         code_binding: CodeCacheBinding,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
@@ -443,6 +446,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let wasm_config = state_wasm_config_to_frontend(&gp.wasm_configuration);
         let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir.clone())?;
         executor.set_code_cache_binding(code_binding.clone())?;
+        executor.set_native_action_registry(Arc::clone(&native_action_registry));
 
         let mut follower = Self {
             state,
@@ -457,6 +461,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             refused: RefusedIds::default(),
             ship,
             ship_table_registry,
+            native_action_registry,
             gate: None,
             failed: false,
         };
@@ -670,6 +675,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         controller
             .set_ship_table_registry(Arc::clone(&self.ship_table_registry))
             .context("failed configuring SHiP table registry after legacy handoff")?;
+        controller
+            .set_native_action_registry(Arc::clone(&self.native_action_registry))
+            .context("failed configuring native action registry after legacy handoff")?;
         if let Some(dir) = self.cache_dir {
             controller.set_cranelift_cache_dir(dir)?;
         }
@@ -915,12 +923,15 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         }
         // Failed execution leaves us at the candidate's parent. A valid losing child
         // must also be popped. Both cases restore the old branch from verified bytes.
+        // Keep the follower permanently stopped on storage backend failures and node-local
+        // faults (e.g. a panicking profile native override or mismatched profile registry).
         self.switch_to(old.2)?;
         self.failed = matches!(
             packed,
-            Err(ChainError::State(
-                StateError::Backend(_) | StateError::NoActiveUndoSession
-            ))
+            Err(
+                ChainError::State(StateError::Backend(_) | StateError::NoActiveUndoSession)
+                    | ChainError::LocalFault { .. }
+            )
         );
         packed?;
         Ok(false)
@@ -2003,6 +2014,9 @@ mod tests {
             fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
                 antelope_chain::ProfileShipTables::NONE
             }
+            fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
+                antelope_chain::ProfileNativeActionOverrides::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -2018,6 +2032,7 @@ mod tests {
             fixture.spec.clone(),
             Arc::clone(&feature_registry),
             ShipTableRegistry::spring_shared(),
+            resolved_profile.native_action_registry(),
             CodeCacheBinding::spring_builtin(),
             ExecutionTier::Cranelift,
             Some(unbound_cache_dir.path().to_path_buf()),
@@ -2050,6 +2065,7 @@ mod tests {
             fixture.spec.clone(),
             feature_registry,
             ShipTableRegistry::spring_shared(),
+            resolved_profile.native_action_registry(),
             tv0_binding.clone(),
             ExecutionTier::Cranelift,
             Some(bound_cache_dir.path().to_path_buf()),
@@ -2073,6 +2089,106 @@ mod tests {
         let env = parse_compile_response(&std::fs::read(&aclr_files[0])?)
             .map_err(|e| anyhow::anyhow!("failed parsing .aclr envelope: {e}"))?;
         assert_eq!(env.binding, tv0_binding);
+        Ok(())
+    }
+
+    #[test]
+    fn local_fault_keeps_legacy_follower_permanently_stopped() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        fixture.spec.extensions.profile = "test_v0".parse().expect("valid profile id");
+        let block5 = fixture.base.clone().next(4, 1)?;
+
+        struct TestV0Module;
+        impl crate::profile_registry::ProfileModule for TestV0Module {
+            fn descriptor(&self) -> crate::profile_registry::ProfileModuleDescriptor {
+                crate::profile_registry::ProfileModuleDescriptor {
+                    profile_id: "test_v0",
+                    module_name: "antelope-profile-test-v0",
+                    module_version: "0.1.0",
+                    interface_version: antelope_primitives::PROFILE_INTERFACE_VERSION,
+                    storage_schema_version: 1,
+                }
+            }
+            fn storage_schema(&self) -> antelope_state::ProfileStorageSchema {
+                antelope_state::ProfileStorageSchema::SPRING
+            }
+            fn snapshot_schema(&self) -> antelope_state::ProfileSnapshotSchema {
+                antelope_state::ProfileSnapshotSchema::SPRING
+            }
+            fn validate_spec(
+                &self,
+                spec: &ChainSpec,
+            ) -> std::result::Result<(), crate::profile_registry::ProfileValidationError>
+            {
+                crate::profile_registry::reject_unclaimed_extension_keys("test_v0", spec, &[])
+            }
+            fn register_protocol_features(
+                &self,
+                _registry: &mut antelope_chain::ProtocolFeatureRegistryBuilder,
+            ) -> std::result::Result<(), antelope_chain::FeatureRegistryError> {
+                Ok(())
+            }
+            fn custom_feature_policy(&self) -> antelope_chain::CustomFeaturePolicy {
+                antelope_chain::CustomFeaturePolicy::InheritDeclared
+            }
+            fn ship_tables(&self) -> antelope_chain::ProfileShipTables {
+                antelope_chain::ProfileShipTables::NONE
+            }
+            fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
+                antelope_chain::ProfileNativeActionOverrides::NONE
+            }
+        }
+        let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
+        let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
+        let feature_registry =
+            profile_registry.build_feature_registry(resolved_profile, &fixture.spec)?;
+        let tv0_binding = resolved_profile.default_code_cache_binding()?;
+
+        // Wire a mismatched Spring native-action registry onto a `test_v0` legacy follower so
+        // applying block #5 fails with `ChainError::LocalFault`.
+        let mut follower = LegacyFollower::open_with_ship_and_features(
+            ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default()),
+            fixture.spec.clone(),
+            feature_registry,
+            ShipTableRegistry::spring_shared(),
+            antelope_chain::NativeActionRegistry::spring_shared(),
+            tv0_binding,
+            ExecutionTier::Wasmi,
+            None,
+            ForkDbStore::open(fixture.dir.path().join("fork_db_local_fault.dat"))?,
+            None,
+            None,
+            &mut |_, _, _| Ok(()),
+        )?;
+        assert!(!follower.failed());
+
+        let err = reversible(&mut follower, &block5)
+            .expect_err("mismatched native action registry must surface LocalFault");
+        assert!(
+            err.downcast_ref::<ChainError>()
+                .is_some_and(ChainError::is_local_fault),
+            "expected ChainError::LocalFault, got: {err:#}"
+        );
+        assert!(
+            follower.failed(),
+            "legacy follower must stay permanently stopped after ChainError::LocalFault"
+        );
+
+        // Subsequent block application and flush MUST be refused immediately without retrying.
+        let retry_err = reversible(&mut follower, &block5)
+            .expect_err("stopped legacy follower must refuse subsequent blocks");
+        assert!(
+            retry_err.to_string().contains("requires restart"),
+            "unexpected retry error: {retry_err:#}"
+        );
+        let flush_err = follower
+            .flush()
+            .expect_err("stopped legacy follower must refuse flush");
+        assert!(
+            flush_err.to_string().contains("requires restart"),
+            "unexpected flush error: {flush_err:#}"
+        );
+        assert!(follower.failed());
         Ok(())
     }
 }

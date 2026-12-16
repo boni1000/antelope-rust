@@ -162,6 +162,10 @@ impl ProfileModule for ShipProbeModule {
     fn ship_tables(&self) -> ProfileShipTables {
         self.ship
     }
+
+    fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
+        antelope_node::ProfileNativeActionOverrides::NONE
+    }
 }
 
 const PROBE_STORAGE_TABLES: &[ModuleTableDeclaration] = &[

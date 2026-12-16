@@ -95,6 +95,10 @@ impl ProfileModule for CustomStorageModule {
     fn ship_tables(&self) -> antelope_node::ProfileShipTables {
         antelope_node::ProfileShipTables::NONE
     }
+
+    fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
+        antelope_node::ProfileNativeActionOverrides::NONE
+    }
 }
 
 #[test]
