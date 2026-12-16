@@ -25,7 +25,7 @@ The six draft-1 files are unchanged. Use `schema_version: 2` for the new convent
 | `assert_sha1`, `assert_sha256`, `assert_sha512`, `assert_ripemd160` | `env.<name>` | `genesis` | 19 each | void or mismatch trap |
 | `sha3.json` | `env.sha3` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 20 | void, SHA3-256 or Keccak-256 |
 | `blake2_f.json` | `env.blake2_f` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 18 | `0` success, `-1` invalid size |
-| `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 19 | `0` success, `-1` invalid size |
+| `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 21 | `0` success, `-1` invalid size |
 | `recover_key.json` | `env.recover_key` | `genesis` | 36 | `34` packed K1/R1 key or trap |
 | `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 42 | void or mismatch/decode/activation trap |
 | `k1_recover.json` | `env.k1_recover` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 25 | `0` success, `-1` failure |
@@ -49,9 +49,16 @@ and the bytes left in memory after a trap.
 An unmarked case describes a consensus rule that holds in every execution mode.
 In draft 2, `applies_to: "speculative"` marks a local policy expectation, not a
 reason to reject a block. `applies_to: "block_validation"` is for validation only.
-The speculative runner rejects unsupported modes rather than silently running
-them under the wrong rules. The `mod_exp` cost of 106 is permitted in both modes;
-the two rejection cases apply only to speculative execution.
+Reject unsupported modes rather than silently running cases under the wrong rules.
+
+### Signed-block validation
+
+For `mod_exp`, cost 106 is permitted in both modes. The `cost-107` and
+`exp-too-long` pairs use identical operands and output prefill. A speculative
+push must trap. Apply the validation twin as a transaction in a signed block:
+the contract must observe return code `0` and the full modulus-width result.
+Local block production also applies the speculative limits, so it cannot be
+used to select these transactions for inclusion.
 
 ## File layout
 

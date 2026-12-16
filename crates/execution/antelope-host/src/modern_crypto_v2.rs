@@ -11,18 +11,19 @@ use antelope_crypto::{
 };
 
 use crate::{
-    BuiltinExtensionId, GuardPageSemantics, HostBackend, HostError, LinearMemoryView,
+    BuiltinExtensionId, GuardPageSemantics, HostError, LinearMemoryView,
     MAX_MODERN_CRYPTO_MESSAGE_LEN, builtins::check_no_aliasing,
 };
 
 const INVALID: u64 = u32::MAX as u64;
 
+#[inline(never)]
 pub(crate) fn dispatch_id(
     ext_id: BuiltinExtensionId,
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
-    backend: &impl HostBackend,
+    check_deadline: &dyn Fn() -> Result<(), HostError>,
 ) -> Result<u64, HostError> {
     let arity = match ext_id {
         BuiltinExtensionId::Ed25519ScalarMultBase => 4,
@@ -40,11 +41,7 @@ pub(crate) fn dispatch_id(
     }
     let span =
         |i: usize| GuardPageSemantics::validate_span(view, args[i] as u32, args[i + 1] as u32, 1);
-    let checktime = || {
-        backend
-            .check_deadline()
-            .map_err(|_| HostError::DeadlineExceeded)
-    };
+    let checktime = || check_deadline();
     let a = span(0)?;
     let b = span(2)?;
     // Verification has read-only inputs. The existing V1 Schnorr intrinsic
