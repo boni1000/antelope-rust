@@ -34,9 +34,14 @@
 //! # (`--cumulative-base` against pinned PR 0 `3b8de6d6172dc5516b4e18a0f3b32470b2439ed6` is REQUIRED
 //! # whenever the per-PR gate is required)
 //! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
-//!     --warmup 5 --trials 30 \
+//!     --warmup 5 --trials 30 --worker-respawn-every 3 \
 //!     --interleave-base /path/to/base_bench_step3_hotpaths \
 //!     --cumulative-base /path/to/pr0_bench_step3_hotpaths
+//!
+//! # Legacy single-worker mode (`--worker-respawn-every 0`) for before/after A/A comparisons:
+//! cargo run --release -p antelope-node --example bench_step3_hotpaths -- \
+//!     --warmup 5 --trials 30 --worker-respawn-every 0 \
+//!     --interleave-base /path/to/base_bench_step3_hotpaths
 //!
 //! # Quick check / report-only (non-gating — use single-core-pinned --interleave-base for gating):
 //! # capture JSON baseline and compare on the same host
@@ -141,11 +146,26 @@ const CUMULATIVE_GATE_PCT_MULTIPLIER: f64 = 2.0;
 /// = `+0.60 ns` or 10x `+0.20 ns` = `+2.00 ns` both fail loudly).
 const CUMULATIVE_SUB_NS_MAX_DELTA_NS: f64 = 0.50;
 
+/// Default cadence (in measured trials) for respawning both `--ab-worker` child processes
+/// during interleaved A/B runs (`3` -> 10 independent OS processes per binary over 30 trials).
+/// Passing `--worker-respawn-every 0` disables mid-benchmark respawning and preserves legacy
+/// single-worker behavior.
+const DEFAULT_WORKER_RESPAWN_EVERY: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum GateMode {
     PerPr,
     Cumulative,
+}
+
+impl GateMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerPr => "per_pr",
+            Self::Cumulative => "cumulative",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +464,12 @@ struct Cli {
     /// Number of independent measured trials per benchmark (must be >= 1; default 30).
     #[arg(long, default_value_t = 30)]
     trials: usize,
+    /// Respawn both `--ab-worker` child processes every N measured trials during interleaved A/B
+    /// runs so per-process state (ASLR heap layout, `HashMap` `RandomState`, allocator buckets)
+    /// averages across independent OS processes (default 3 -> 10 processes over 30 trials; 0
+    /// disables mid-benchmark respawning and preserves legacy single-worker behavior).
+    #[arg(long, default_value_t = DEFAULT_WORKER_RESPAWN_EVERY)]
+    worker_respawn_every: usize,
     /// Optional path to write the JSON benchmark report.
     #[arg(long)]
     json_out: Option<PathBuf>,
@@ -555,6 +581,8 @@ struct BenchReport {
     arch: String,
     warmup: usize,
     trials: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_respawn_every: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pr_bin_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3292,6 +3320,183 @@ impl WorkerHandle {
         }
         Ok(())
     }
+
+    fn shutdown_and_respawn(self) -> Result<Self> {
+        let label = self.label;
+        let binary = self.binary.clone();
+        self.shutdown()?;
+        Self::spawn(label, &binary)
+    }
+}
+
+/// Returns `true` when workers should be shut down and respawned immediately before
+/// measured trial `trial_idx` (`0..trials`).
+///
+/// Never triggers on `trial_idx == 0` (initial workers are already prepared), never triggers
+/// when `respawn_every == 0` (legacy persistent-worker mode), and never triggers at or past
+/// `trials` (no redundant respawn after the final measured trial).
+fn should_respawn_before_trial(trial_idx: usize, trials: usize, respawn_every: usize) -> bool {
+    respawn_every > 0
+        && trial_idx > 0
+        && trial_idx < trials
+        && trial_idx.is_multiple_of(respawn_every)
+}
+
+/// Number of untimed warmup rounds run on freshly respawned worker processes before resuming
+/// measurement (`1` when `warmup > 0`, `0` when `--warmup 0` was requested).
+const fn respawn_warmup_rounds(warmup: usize) -> usize {
+    if warmup > 0 { 1 } else { 0 }
+}
+
+fn run_interleaved_pair(
+    base_worker: &mut WorkerHandle,
+    pr_worker: &mut WorkerHandle,
+    base_first: bool,
+) -> Result<(u64, u64)> {
+    if base_first {
+        let b = base_worker.run_trial()?;
+        let p = pr_worker.run_trial()?;
+        Ok((b, p))
+    } else {
+        let p = pr_worker.run_trial()?;
+        let b = base_worker.run_trial()?;
+        Ok((b, p))
+    }
+}
+
+/// Cleanly shuts down both workers (`QUIT` + `wait`) and spawns a fresh pair in alternating order.
+fn respawn_fresh_workers(
+    base_worker: WorkerHandle,
+    pr_worker: WorkerHandle,
+    base_first: bool,
+) -> Result<(WorkerHandle, WorkerHandle)> {
+    let base_binary = base_worker.binary.clone();
+    let pr_binary = pr_worker.binary.clone();
+    if base_first {
+        base_worker.shutdown()?;
+        pr_worker.shutdown()?;
+        let new_base = WorkerHandle::spawn("base", &base_binary)?;
+        let new_pr = WorkerHandle::spawn("pr", &pr_binary)?;
+        Ok((new_base, new_pr))
+    } else {
+        pr_worker.shutdown()?;
+        base_worker.shutdown()?;
+        let new_pr = WorkerHandle::spawn("pr", &pr_binary)?;
+        let new_base = WorkerHandle::spawn("base", &base_binary)?;
+        Ok((new_base, new_pr))
+    }
+}
+
+/// Cleanly shuts down and respawns both workers symmetrically (alternating order), re-sends
+/// `PREP <bench_name>` using only the unmodified `PREP` / `RUN` / `QUIT` protocol, and runs
+/// `respawn_warmup` untimed warmup rounds before returning the fresh pair.
+fn respawn_and_prep_pair(
+    base_worker: WorkerHandle,
+    pr_worker: WorkerHandle,
+    bench_name: &str,
+    expected_ops_per_trial: u64,
+    respawn_warmup: usize,
+    base_first: bool,
+) -> Result<(WorkerHandle, WorkerHandle)> {
+    let (mut base_worker, mut pr_worker) =
+        respawn_fresh_workers(base_worker, pr_worker, base_first)?;
+
+    let (base_prep, pr_prep) = if base_first {
+        let b = base_worker.prep(bench_name)?;
+        let p = pr_worker.prep(bench_name)?;
+        (b, p)
+    } else {
+        let p = pr_worker.prep(bench_name)?;
+        let b = base_worker.prep(bench_name)?;
+        (b, p)
+    };
+    ensure!(
+        base_prep.ops_per_trial == expected_ops_per_trial
+            && pr_prep.ops_per_trial == expected_ops_per_trial,
+        "ops_per_trial changed across worker respawn for '{bench_name}': expected={expected_ops_per_trial}, base={}, pr={}",
+        base_prep.ops_per_trial,
+        pr_prep.ops_per_trial
+    );
+
+    for w in 0..respawn_warmup {
+        let warmup_base_first = if base_first {
+            w.is_multiple_of(2)
+        } else {
+            !w.is_multiple_of(2)
+        };
+        let _ = run_interleaved_pair(&mut base_worker, &mut pr_worker, warmup_base_first)?;
+    }
+
+    Ok((base_worker, pr_worker))
+}
+
+fn format_verdict_footer(comparisons: &[BenchComparison], mode: GateMode, gating: bool) -> String {
+    let mut gated_total = 0usize;
+    let mut gated_pass = 0usize;
+    let mut regressed_names = Vec::new();
+    let mut report_only_names = Vec::new();
+    let mut no_baseline_names = Vec::new();
+
+    for cmp in comparisons {
+        match cmp.status {
+            GateStatus::Pass | GateStatus::Faster => {
+                gated_total += 1;
+                gated_pass += 1;
+            }
+            GateStatus::Regression => {
+                gated_total += 1;
+                regressed_names.push(cmp.name.as_str());
+            }
+            GateStatus::ReportOnly => {
+                report_only_names.push(cmp.name.as_str());
+            }
+            GateStatus::NoBaseline => {
+                no_baseline_names.push(cmp.name.as_str());
+            }
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mode_str = mode.as_str();
+    let verdict_line = if gating {
+        if regressed_names.is_empty() {
+            format!(
+                "Verdict ({mode_str}, gating=true): PASS ({gated_pass}/{gated_total} gated passed)"
+            )
+        } else {
+            format!(
+                "Verdict ({mode_str}, gating=true): REGRESSION ({gated_pass}/{gated_total} gated passed; regressed: {})",
+                regressed_names.join(", ")
+            )
+        }
+    } else if regressed_names.is_empty() {
+        format!(
+            "Verdict ({mode_str}, gating=false, report-only): PASS ({gated_pass}/{gated_total} within limits)"
+        )
+    } else {
+        format!(
+            "Verdict ({mode_str}, gating=false, report-only): REGRESSION ({gated_pass}/{gated_total} within limits; regressed: {})",
+            regressed_names.join(", ")
+        )
+    };
+    lines.push(verdict_line);
+
+    if !report_only_names.is_empty() {
+        lines.push(format!(
+            "  REPORT_ONLY (non-gating, {}): {}",
+            report_only_names.len(),
+            report_only_names.join(", ")
+        ));
+    }
+    if !no_baseline_names.is_empty() {
+        lines.push(format!(
+            "  NO_BASELINE (uncompared, {}): {}",
+            no_baseline_names.len(),
+            no_baseline_names.join(", ")
+        ));
+    }
+
+    lines.join("\n")
 }
 
 struct InterleavedCompared {
@@ -3318,6 +3523,7 @@ fn run_interleaved_ab(
     base_binary: &Path,
     warmup: usize,
     trials: usize,
+    worker_respawn_every: usize,
     mode: GateMode,
 ) -> Result<InterleavedRunResult> {
     let self_binary = std::env::current_exe().context("locating current benchmark binary")?;
@@ -3327,11 +3533,21 @@ fn run_interleaved_ab(
     let mut pr_worker = WorkerHandle::spawn("pr", &self_binary)?;
 
     let gating = ComparisonSource::InterleavedBinary.is_gating();
+    let respawn_warmup = respawn_warmup_rounds(warmup);
+    let mut respawn_seq = 0usize;
     let mut rows = Vec::with_capacity(BENCH_CATALOG.len());
     let mut pr_stats_all = Vec::with_capacity(BENCH_CATALOG.len());
     let mut comparisons = Vec::with_capacity(BENCH_CATALOG.len());
 
-    for &meta in BENCH_CATALOG {
+    for (bench_idx, &meta) in BENCH_CATALOG.iter().enumerate() {
+        if worker_respawn_every > 0 && bench_idx > 0 {
+            let base_first = respawn_seq.is_multiple_of(2);
+            respawn_seq += 1;
+            let (new_base, new_pr) = respawn_fresh_workers(base_worker, pr_worker, base_first)?;
+            base_worker = new_base;
+            pr_worker = new_pr;
+        }
+
         let base_prep = base_worker.prep_or_missing(meta.name)?;
         let pr_prep = pr_worker.prep(meta.name)?;
 
@@ -3340,17 +3556,37 @@ fn run_interleaved_ab(
             ..
         } = base_prep
         else {
-            // Benchmark was added after the base binary (e.g., post-PR 0): still measure PR stats
-            // and emit `NO_BASELINE` (rule = none), never `PASS` and never aborting the run.
+            // Benchmark was added after the base binary (e.g., post-PR 0): do NOT respawn
+            // `base_worker` in a loop — still measure PR stats (with the same respawn cadence
+            // on `pr_worker` only) and emit `NO_BASELINE` (rule = none), never `PASS`.
+            for _ in 0..warmup {
+                let _ = pr_worker.run_trial()?;
+            }
             let mut pr_samples = Vec::with_capacity(trials);
-            for round in 0..(warmup + trials) {
-                let pr_ns = pr_worker.run_trial()?;
-                if round >= warmup {
-                    pr_samples.push(pr_ns as f64 / meta.ops_per_trial as f64);
+            for trial_idx in 0..trials {
+                if should_respawn_before_trial(trial_idx, trials, worker_respawn_every) {
+                    pr_worker = pr_worker.shutdown_and_respawn()?;
+                    let respawn_prep = pr_worker.prep(meta.name)?;
+                    ensure!(
+                        respawn_prep.ops_per_trial == meta.ops_per_trial,
+                        "ops_per_trial changed across PR worker respawn for '{}': expected={}, got={}",
+                        meta.name,
+                        meta.ops_per_trial,
+                        respawn_prep.ops_per_trial
+                    );
+                    for _ in 0..respawn_warmup {
+                        let _ = pr_worker.run_trial()?;
+                    }
                 }
+                let pr_ns = pr_worker.run_trial()?;
+                pr_samples.push(pr_ns as f64 / meta.ops_per_trial as f64);
             }
             let pr_stats = compute_stats(meta, &pr_samples);
-            comparisons.push(BenchComparison::no_baseline(&pr_stats, mode, gating));
+            comparisons.push(BenchComparison::no_baseline(
+                &pr_stats,
+                mode,
+                gating && !meta.report_only,
+            ));
             pr_stats_all.push(pr_stats.clone());
             rows.push(InterleavedRow {
                 pr: pr_stats,
@@ -3367,31 +3603,42 @@ fn run_interleaved_ab(
             pr_prep.ops_per_trial
         );
 
+        for w in 0..warmup {
+            let _ = run_interleaved_pair(&mut base_worker, &mut pr_worker, w.is_multiple_of(2))?;
+        }
+
         let mut base_samples = Vec::with_capacity(trials);
         let mut pr_samples = Vec::with_capacity(trials);
         let mut paired_deltas_ns = Vec::with_capacity(trials);
         let mut paired_deltas_pct = Vec::with_capacity(trials);
 
-        for round in 0..(warmup + trials) {
-            let (base_ns, pr_ns) = if round.is_multiple_of(2) {
-                let b = base_worker.run_trial()?;
-                let p = pr_worker.run_trial()?;
-                (b, p)
-            } else {
-                let p = pr_worker.run_trial()?;
-                let b = base_worker.run_trial()?;
-                (b, p)
-            };
+        for trial_idx in 0..trials {
+            if should_respawn_before_trial(trial_idx, trials, worker_respawn_every) {
+                let base_first = respawn_seq.is_multiple_of(2);
+                respawn_seq += 1;
+                let (new_base, new_pr) = respawn_and_prep_pair(
+                    base_worker,
+                    pr_worker,
+                    meta.name,
+                    base_ops_per_trial,
+                    respawn_warmup,
+                    base_first,
+                )?;
+                base_worker = new_base;
+                pr_worker = new_pr;
+            }
 
-            if round >= warmup {
-                let b_per_op = base_ns as f64 / meta.ops_per_trial as f64;
-                let p_per_op = pr_ns as f64 / meta.ops_per_trial as f64;
-                base_samples.push(b_per_op);
-                pr_samples.push(p_per_op);
-                paired_deltas_ns.push(p_per_op - b_per_op);
-                if b_per_op > 0.0 {
-                    paired_deltas_pct.push(((p_per_op - b_per_op) / b_per_op) * 100.0);
-                }
+            let round = warmup + trial_idx;
+            let (base_ns, pr_ns) =
+                run_interleaved_pair(&mut base_worker, &mut pr_worker, round.is_multiple_of(2))?;
+
+            let b_per_op = base_ns as f64 / meta.ops_per_trial as f64;
+            let p_per_op = pr_ns as f64 / meta.ops_per_trial as f64;
+            base_samples.push(b_per_op);
+            pr_samples.push(p_per_op);
+            paired_deltas_ns.push(p_per_op - b_per_op);
+            if b_per_op > 0.0 {
+                paired_deltas_pct.push(((p_per_op - b_per_op) / b_per_op) * 100.0);
             }
         }
 
@@ -3467,7 +3714,7 @@ fn run_interleaved_ab(
     match mode {
         GateMode::PerPr => {
             println!(
-                "\nStep 3 Interleaved A/B Results (mode=per_pr, gating=true, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)",
+                "\nStep 3 Interleaved A/B Results (mode=per_pr, gating=true, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, worker_respawn_every={worker_respawn_every}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, fixed_floor={FIXED_NS_FLOOR:.2}ns)",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
@@ -3476,7 +3723,7 @@ fn run_interleaved_ab(
         }
         GateMode::Cumulative => {
             println!(
-                "\nStep 3 Cumulative Interleaved A/B Results vs. PR 0 ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, gating=true, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)",
+                "\nStep 3 Cumulative Interleaved A/B Results vs. PR 0 ({PINNED_PR0_BASELINE_COMMIT}) (mode=cumulative, gating=true, profile={build_profile}, os={}, arch={}, warmup={warmup}, trials={trials}, worker_respawn_every={worker_respawn_every}, sub_ns_cutoff={SUB_NS_FLOOR_CUTOFF_NS:.1}ns, cum_floor={CUMULATIVE_SUB_NS_MAX_DELTA_NS:.2}ns, cum_pct_mult={CUMULATIVE_GATE_PCT_MULTIPLIER:.1}x)",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
@@ -3553,6 +3800,8 @@ fn run_interleaved_ab(
             );
         }
     }
+
+    println!("{}", format_verdict_footer(&comparisons, mode, gating));
 
     Ok(InterleavedRunResult {
         all_pass,
@@ -3740,6 +3989,7 @@ fn compare_against_baseline_report(
             cmp.status.as_str()
         );
     }
+    println!("{}", format_verdict_footer(&comparisons, mode, gating));
     (gate_passed, comparisons)
 }
 
@@ -3763,6 +4013,7 @@ fn write_json_report(
     out_path: &Path,
     warmup: usize,
     trials: usize,
+    worker_respawn_every: Option<usize>,
     digests: BinaryDigests,
     benchmarks: Vec<BenchStats>,
     comparisons: Vec<BenchComparison>,
@@ -3778,6 +4029,7 @@ fn write_json_report(
         arch: std::env::consts::ARCH.to_owned(),
         warmup,
         trials,
+        worker_respawn_every,
         pr_bin_sha256: digests.pr_bin_sha256,
         base_bin_sha256: digests.base_bin_sha256,
         cumulative_base_bin_sha256: digests.cumulative_base_bin_sha256,
@@ -3823,6 +4075,7 @@ fn run_standalone(
         arch: std::env::consts::ARCH.to_owned(),
         warmup,
         trials,
+        worker_respawn_every: None,
         pr_bin_sha256: Some(pr_bin_sha256.clone()),
         base_bin_sha256: None,
         cumulative_base_bin_sha256: None,
@@ -3851,6 +4104,7 @@ fn run_standalone(
             out_path,
             warmup,
             trials,
+            None,
             BinaryDigests {
                 pr_bin_sha256: Some(pr_bin_sha256),
                 base_bin_sha256: None,
@@ -3908,7 +4162,13 @@ fn run() -> Result<bool> {
         let mut digests = BinaryDigests::default();
 
         if let Some(base_binary) = &cli.interleave_base {
-            let mut res = run_interleaved_ab(base_binary, cli.warmup, cli.trials, GateMode::PerPr)?;
+            let mut res = run_interleaved_ab(
+                base_binary,
+                cli.warmup,
+                cli.trials,
+                cli.worker_respawn_every,
+                GateMode::PerPr,
+            )?;
             all_pass &= res.all_pass;
             last_pr_stats = res.pr_stats;
             all_comparisons.append(&mut res.comparisons);
@@ -3917,8 +4177,13 @@ fn run() -> Result<bool> {
         }
 
         if let Some(pr0_binary) = &cli.cumulative_base {
-            let mut res =
-                run_interleaved_ab(pr0_binary, cli.warmup, cli.trials, GateMode::Cumulative)?;
+            let mut res = run_interleaved_ab(
+                pr0_binary,
+                cli.warmup,
+                cli.trials,
+                cli.worker_respawn_every,
+                GateMode::Cumulative,
+            )?;
             all_pass &= res.all_pass;
             if last_pr_stats.is_empty() {
                 last_pr_stats = res.pr_stats;
@@ -3938,6 +4203,7 @@ fn run() -> Result<bool> {
                 out_path,
                 cli.warmup,
                 cli.trials,
+                Some(cli.worker_respawn_every),
                 digests,
                 last_pr_stats,
                 all_comparisons,
@@ -4157,6 +4423,7 @@ mod tests {
             arch: "x86_64".to_owned(),
             warmup: 5,
             trials: 30,
+            worker_respawn_every: None,
             pr_bin_sha256: None,
             base_bin_sha256: None,
             cumulative_base_bin_sha256: None,
@@ -4245,6 +4512,7 @@ mod tests {
             arch: "x86_64".to_owned(),
             warmup: 5,
             trials: 30,
+            worker_respawn_every: None,
             pr_bin_sha256: None,
             base_bin_sha256: None,
             cumulative_base_bin_sha256: None,
@@ -4342,9 +4610,32 @@ mod tests {
         }"#;
         let report: BenchReport = serde_json::from_str(legacy_json).expect("legacy v2 report");
         assert!(report.comparisons.is_empty());
+        assert_eq!(report.worker_respawn_every, None);
         assert_eq!(report.pr_bin_sha256, None);
         assert_eq!(report.base_bin_sha256, None);
         assert_eq!(report.cumulative_base_bin_sha256, None);
+
+        // Interleaved BenchReport serializes explicit `worker_respawn_every` (both non-zero and 0).
+        for cadence in [3usize, 0usize] {
+            let interleaved_report = BenchReport {
+                schema_version: 2,
+                build_profile: "release".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                warmup: 5,
+                trials: 30,
+                worker_respawn_every: Some(cadence),
+                pr_bin_sha256: None,
+                base_bin_sha256: None,
+                cumulative_base_bin_sha256: None,
+                benchmarks: Vec::new(),
+                comparisons: Vec::new(),
+            };
+            let json = serde_json::to_string(&interleaved_report).unwrap();
+            assert!(json.contains(&format!("\"worker_respawn_every\":{cadence}")));
+            let roundtrip: BenchReport = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip.worker_respawn_every, Some(cadence));
+        }
     }
 
     #[test]
@@ -4364,6 +4655,7 @@ mod tests {
             arch: "x86_64".to_owned(),
             warmup: 5,
             trials: 30,
+            worker_respawn_every: None,
             pr_bin_sha256: None,
             base_bin_sha256: None,
             cumulative_base_bin_sha256: None,
@@ -4567,5 +4859,163 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_worker_respawn_every_default_explicit_and_zero() {
+        let default_cli = Cli::try_parse_from(["bench_step3_hotpaths"]).expect("default CLI");
+        assert_eq!(
+            default_cli.worker_respawn_every,
+            DEFAULT_WORKER_RESPAWN_EVERY
+        );
+        assert_eq!(default_cli.worker_respawn_every, 3);
+
+        let explicit_cli = Cli::try_parse_from([
+            "bench_step3_hotpaths",
+            "--warmup",
+            "2",
+            "--trials",
+            "12",
+            "--worker-respawn-every",
+            "4",
+        ])
+        .expect("explicit respawn cadence");
+        assert_eq!(explicit_cli.warmup, 2);
+        assert_eq!(explicit_cli.trials, 12);
+        assert_eq!(explicit_cli.worker_respawn_every, 4);
+
+        let disabled_cli =
+            Cli::try_parse_from(["bench_step3_hotpaths", "--worker-respawn-every", "0"])
+                .expect("zero disables respawning");
+        assert_eq!(disabled_cli.worker_respawn_every, 0);
+
+        assert!(
+            Cli::try_parse_from(["bench_step3_hotpaths", "--worker-respawn-every", "-1"]).is_err()
+        );
+    }
+
+    #[test]
+    fn respawn_cadence_triggers_on_exact_boundaries_and_never_on_zero_or_after_last_trial() {
+        // Default cadence: 30 trials / every 3 -> 9 respawns (10 processes total), exact indices.
+        let triggers_30_by_3: Vec<usize> = (0..30)
+            .filter(|&idx| should_respawn_before_trial(idx, 30, 3))
+            .collect();
+        assert_eq!(triggers_30_by_3, vec![3, 6, 9, 12, 15, 18, 21, 24, 27]);
+        assert!(!should_respawn_before_trial(0, 30, 3));
+        assert!(!should_respawn_before_trial(30, 30, 3));
+
+        // Smoke-test cadence: 6 trials / every 3 -> single respawn before trial 3 (2 processes).
+        let triggers_6_by_3: Vec<usize> = (0..6)
+            .filter(|&idx| should_respawn_before_trial(idx, 6, 3))
+            .collect();
+        assert_eq!(triggers_6_by_3, vec![3]);
+        assert!(!should_respawn_before_trial(6, 6, 3));
+
+        // Non-divisible trial count: 7 trials / every 3 -> respawns before trials 3 and 6 only.
+        let triggers_7_by_3: Vec<usize> = (0..7)
+            .filter(|&idx| should_respawn_before_trial(idx, 7, 3))
+            .collect();
+        assert_eq!(triggers_7_by_3, vec![3, 6]);
+
+        // Cadence >= trials -> zero mid-benchmark respawns.
+        let triggers_3_by_3: Vec<usize> = (0..3)
+            .filter(|&idx| should_respawn_before_trial(idx, 3, 3))
+            .collect();
+        assert!(triggers_3_by_3.is_empty());
+
+        // Cadence == 1 -> respawns before every trial after 0, never after final trial.
+        let triggers_4_by_1: Vec<usize> = (0..4)
+            .filter(|&idx| should_respawn_before_trial(idx, 4, 1))
+            .collect();
+        assert_eq!(triggers_4_by_1, vec![1, 2, 3]);
+        assert!(!should_respawn_before_trial(4, 4, 1));
+
+        // Legacy mode (0) -> never triggers for any trial index.
+        let triggers_disabled: Vec<usize> = (0..=30)
+            .filter(|&idx| should_respawn_before_trial(idx, 30, 0))
+            .collect();
+        assert!(triggers_disabled.is_empty());
+
+        // Post-respawn warmup honors `--warmup 0` and caps subsequent respawns at 1 round.
+        assert_eq!(respawn_warmup_rounds(0), 0);
+        assert_eq!(respawn_warmup_rounds(1), 1);
+        assert_eq!(respawn_warmup_rounds(5), 1);
+    }
+
+    #[test]
+    fn verdict_footer_lists_report_only_and_no_baseline_rows_explicitly() {
+        let baseline = BenchReport {
+            schema_version: 2,
+            build_profile: "release".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            warmup: 5,
+            trials: 30,
+            worker_respawn_every: Some(3),
+            pr_bin_sha256: None,
+            base_bin_sha256: None,
+            cumulative_base_bin_sha256: None,
+            benchmarks: vec![
+                sample_stats("host_call_current_time", 2.90, GATE_STRICT_PCT),
+                sample_stats_with_report_only("host_call_db_get_i64", 34.0, GATE_STRICT_PCT, true),
+                sample_stats("per_tx_apply", 50_000.0, GATE_STRICT_PCT),
+            ],
+            comparisons: Vec::new(),
+        };
+
+        // Case 1: Cumulative PASS with both REPORT_ONLY and NO_BASELINE rows.
+        let current_pass = vec![
+            sample_stats("host_call_current_time", 2.92, GATE_STRICT_PCT),
+            sample_stats_with_report_only("host_call_db_get_i64", 42.0, GATE_STRICT_PCT, true),
+            sample_stats_with_report_only(
+                "host_call_db_get_i64_zero_copy",
+                10.5,
+                GATE_STRICT_PCT,
+                true,
+            ),
+            sample_stats(
+                "host_call_is_feature_activated_known",
+                14.0,
+                GATE_STRICT_PCT,
+            ),
+            sample_stats("per_tx_apply", 50_500.0, GATE_STRICT_PCT),
+        ];
+        let (passed, cmps) =
+            evaluate_baseline_report(&current_pass, &baseline, GateMode::Cumulative, true);
+        assert!(passed);
+        let footer = format_verdict_footer(&cmps, GateMode::Cumulative, true);
+        assert_eq!(
+            footer,
+            concat!(
+                "Verdict (cumulative, gating=true): PASS (2/2 gated passed)\n",
+                "  REPORT_ONLY (non-gating, 1): host_call_db_get_i64\n",
+                "  NO_BASELINE (uncompared, 2): host_call_db_get_i64_zero_copy, host_call_is_feature_activated_known"
+            )
+        );
+
+        // Case 2: PerPr REGRESSION with REPORT_ONLY rows and zero NO_BASELINE rows.
+        let current_fail = vec![
+            sample_stats("host_call_current_time", 2.92, GATE_STRICT_PCT),
+            sample_stats_with_report_only("host_call_db_get_i64", 42.0, GATE_STRICT_PCT, true),
+            sample_stats("per_tx_apply", 53_000.0, GATE_STRICT_PCT), // +6% > 3%
+        ];
+        let (per_pr_passed, per_pr_cmps) =
+            evaluate_baseline_report(&current_fail, &baseline, GateMode::PerPr, true);
+        assert!(!per_pr_passed);
+        let fail_footer = format_verdict_footer(&per_pr_cmps, GateMode::PerPr, true);
+        assert_eq!(
+            fail_footer,
+            concat!(
+                "Verdict (per_pr, gating=true): REGRESSION (1/2 gated passed; regressed: per_tx_apply)\n",
+                "  REPORT_ONLY (non-gating, 1): host_call_db_get_i64"
+            )
+        );
+
+        // Case 3: Non-gating JSON report marks report-only verdict while preserving row lists.
+        let json_footer = format_verdict_footer(&per_pr_cmps, GateMode::PerPr, false);
+        assert!(json_footer.starts_with(
+            "Verdict (per_pr, gating=false, report-only): REGRESSION (1/2 within limits; regressed: per_tx_apply)"
+        ));
+        assert!(json_footer.contains("REPORT_ONLY (non-gating, 1): host_call_db_get_i64"));
     }
 }

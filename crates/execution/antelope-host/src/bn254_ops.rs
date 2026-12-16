@@ -1281,14 +1281,11 @@ fn ate_loop_naf() -> Vec<i8> {
     naf
 }
 
-fn miller_loop<F>(
+fn miller_loop(
     pairs: &[(G1Affine, G2Affine)],
     frob: &Bn254Frobenius,
-    mut check_deadline: F,
-) -> Result<Fp12, HostError>
-where
-    F: FnMut() -> Result<(), HostError>,
-{
+    check_deadline: &mut dyn FnMut() -> Result<(), HostError>,
+) -> Result<Fp12, HostError> {
     if pairs.is_empty() {
         return Ok(Fp12::ONE);
     }
@@ -1372,6 +1369,14 @@ pub fn alt_bn128_pair<F>(pairs_bytes: &[u8], mut check_deadline: F) -> Result<i3
 where
     F: FnMut() -> Result<(), HostError>,
 {
+    alt_bn128_pair_impl(pairs_bytes, &mut check_deadline)
+}
+
+#[inline(never)]
+fn alt_bn128_pair_impl(
+    pairs_bytes: &[u8],
+    check_deadline: &mut dyn FnMut() -> Result<(), HostError>,
+) -> Result<i32, HostError> {
     if !pairs_bytes.len().is_multiple_of(192) {
         return Ok(-1);
     }
@@ -1398,7 +1403,7 @@ where
         return Ok(0);
     }
     let frob = Bn254Frobenius::compute();
-    let ml = miller_loop(&pairs, &frob, &mut check_deadline)?;
+    let ml = miller_loop(&pairs, &frob, check_deadline)?;
     check_deadline()?;
     let Some(fe) = ml.final_exponentiation(&frob) else {
         return Ok(-1);
