@@ -1,6 +1,6 @@
-# Host function test vectors (drafts 1 and 2)
+# Host function test vectors (drafts 1–3)
 
-One JSON file per host function, checked against `host-vectors.schema.json`. Each
+Each JSON file covers one host function and one feature configuration. Each
 implementation reads the same files in its own unit test. A case describes one call
 (arguments and linear memory) and the single outcome every implementation must produce.
 
@@ -9,7 +9,8 @@ implementation reads the same files in its own unit test. A case describes one c
 vendored here.
 
 Draft 2 adds fixed-width pointers, void success and execution-mode constraints.
-The six draft-1 files are unchanged. Use `schema_version: 2` for the new conventions below.
+Draft 3 adds `requires_feature` for calls that depend on features beyond import
+activation. The two WebAuthn files use draft 3; older files keep their versions.
 
 ## Files
 
@@ -28,6 +29,8 @@ The six draft-1 files are unchanged. Use `schema_version: 2` for the new convent
 | `mod_exp.json` | `env.mod_exp` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 21 | `0` success, `-1` invalid size |
 | `recover_key.json` | `env.recover_key` | `genesis` | 36 | `34` packed K1/R1 key or trap |
 | `assert_recover_key.json` | `env.assert_recover_key` | `genesis` | 42 | void or mismatch/decode/activation trap |
+| `recover_key_webauthn.json` | `env.recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 25 | full packed size, prefix copy or trap |
+| `assert_recover_key_webauthn.json` | `env.assert_recover_key` | `genesis`, requires `WEBAUTHN_KEY` | 25 | void or trap |
 | `k1_recover.json` | `env.k1_recover` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 25 | `0` success, `-1` failure |
 | `alt_bn128_add.json` | `env.alt_bn128_add` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 30 | `0` success, `-1` failure |
 | `alt_bn128_mul.json` | `env.alt_bn128_mul` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 33 | `0` success, `-1` failure |
@@ -66,6 +69,7 @@ used to select these transactions for inclusion.
 |---|---|
 | `function`, `module`, `signature` | The import and its WebAssembly type. A runner asserts these against its own table. |
 | `activation` | `protocol_feature` with the feature digest, or `genesis`. A runner asserts the digest equals the one in its chain configuration. `before` states what happens to a contract importing the function before activation. |
+| `requires_feature` | Optional in draft 3, forbidden in drafts 1 and 2. Match both `feature_name` and `feature_digest` against the chain, then enable that feature for every call in this file. Reject unsupported prerequisites. This does not change when the import becomes available. |
 | `args` | Logical arguments in call order. A `span` or `out_span` takes two wasm params (pointer, length) unless it declares `fixed_bytes`; a scalar takes one. |
 | `memory` | Default linear memory: `{ "pages": n }`, or `"none"` for a module without memory. A case may override it. |
 | `blobs` | Named byte strings reused by cases (keys, long signatures). |
@@ -181,7 +185,7 @@ and size rules are identified separately in each file's `sources`.
 
 The legacy recovery imports take a fixed digest pointer and FC-encoded signatures
 and keys. A K1 or R1 key needs 34 bytes: a variant tag and 33 compressed bytes.
-Run these two files before `WEBAUTHN_KEY` activation, with two supported key
+Run `recover_key.json` and `assert_recover_key.json` before `WEBAUTHN_KEY` activation, with two supported key
 types. WebAuthn (variant 2) decodes but is not yet permitted. The generator
 verifies the assertion against its matching R1 point before encoding it.
 The `unknown-tag` cases use 127, outside the known variant tables. Variant 3
@@ -193,6 +197,13 @@ uncompressed key even when the header has the compression bit set. Its vectors
 combine Spring's published answer with SEC 1 recovery identities. Zero digest
 and equal scalars let the generator check both high-X recovery IDs using only
 point decompression, independent of the implementation under test.
+
+The two `_webauthn.json` files reuse the inactive assertion with `WEBAUTHN_KEY`
+active (three supported key types). The imports remain available at genesis.
+The recovered key includes the presence byte and length-prefixed relying party
+ID. Unlike K1/R1, a 33-byte destination is enough: `recover_key` copies the
+prefix that fits but returns the full size. `assert_recover_key` compares the
+entire key, including the variant. The same generator writes all four files.
 
 The BN254 cases combine Spring's known answers and EIP-196/197 with explicit
 field, scalar and subgroup boundaries. In particular, the pairing cases

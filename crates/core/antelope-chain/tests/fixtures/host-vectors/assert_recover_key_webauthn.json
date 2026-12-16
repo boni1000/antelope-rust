@@ -1,0 +1,714 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 3,
+ "function": "assert_recover_key",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": null
+ },
+ "activation": {
+  "kind": "genesis"
+ },
+ "args": [
+  {
+   "name": "digest",
+   "kind": "span",
+   "fixed_bytes": 32
+  },
+  {
+   "name": "sig",
+   "kind": "span"
+  },
+  {
+   "name": "pub",
+   "kind": "span"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "requires_feature": {
+  "feature_name": "WEBAUTHN_KEY",
+  "feature_digest": "4fca8bd82bbd181e714e283f83e1b45d95ca5af40fb89ad3977b653c448f78c2"
+ },
+ "blobs": {
+  "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  "sig": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d",
+  "pub": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c6964"
+ },
+ "sources": {
+  "algebra": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_recover_key.mjs answers: SEC 1 v2.0 section 4.1.6, SEC 2 v2.0 sections 2.4.1-2; R=G, r=x(G), z=SHA-256(abc), s=z +/- r mod n recovers +/-G. Cross-checked with node:crypto verify (IEEE P1363). Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/include/fc/crypto/{signature,public_key,elliptic,elliptic_r1}.hpp and io/raw.hpp pack/unpack std::variant and fc::array: unsigned_int tag (K1=0, R1=1), then 65 signature or 33 compressed key bytes. Equality returns void."
+  },
+  "assertion": {
+   "kind": "oracle",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: Spring libraries/libfc/src/crypto/elliptic_webauthn.cpp:219-274. gen_recover_key.mjs webauthn: P-256 R=G, s=SHA256(authData || SHA256(clientJSON)) + x(G) mod n; node:crypto verifies against G. Negate s and R together for the other parity. FC packs tag 2, the compressed point, presence (UV overrides UP), and length-prefixed RP ID without the HTTPS scheme or port."
+  },
+  "checks": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: elliptic_webauthn.cpp:219-258 requires webauthn.get, matching raw digest, HTTPS origin, at least 37 authenticator bytes, matching RP-ID hash and a compact header in [31,35)."
+  },
+  "wire": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: fc::raw::unpack consumes each declared field; truncated fields fail, unused trailing bytes are ignored."
+  },
+  "emptyRpId": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: elliptic_webauthn.cpp:233 takes the RP ID from the origin between \"https://\" and the last colon, which is empty for \"https://\" and \"https://:8443\"; line 243 then needs the SHA-256 of the empty string in the authenticator data. The recovering constructor (elliptic_webauthn.hpp:36) does not run post_init, so recover_key packs and returns the 36-byte key. Unpacking a key runs post_init (elliptic_webauthn.hpp:62 and elliptic_webauthn.cpp:276-277, \"webauthn pubkey must have non empty rpid\"), so assert_recover_key fails on its public key argument."
+  },
+  "match": {
+   "kind": "rule",
+   "ref": "Spring e6a99f68b libraries/chain/webassembly/crypto.cpp interface::assert_recover_key: crypto.cpp:53-54 compares the entire recovered key including variant, presence and RP ID."
+  }
+ },
+ "cases": [
+  {
+   "id": "presence/present",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "assertion"
+  },
+  {
+   "id": "presence/none",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29659109afc9524d16caa08ab337965d5a8a277e136ebe0e1501d136d635f8ec7142526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90000000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296000f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "assertion"
+  },
+  {
+   "id": "presence/verified-with-port",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2963f1fe3716a143aa846cc5818c4df21fbd806bca0de5959642168b392b17b19892526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90500000000797b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c69643a38343433222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296020f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "assertion"
+  },
+  {
+   "id": "presence/verified-only",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29673ce9b99b247096c14813b8b3d8edc90386ae9df15e25188fdfa55c656352a4e2526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90400000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296020f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "assertion"
+  },
+  {
+   "id": "signature/high-s",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29694e6a4a4a31d7e859d8e65f6e25d5e8a8d6e7933d76d754759d27d4046355f892526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "assertion"
+  },
+  {
+   "id": "key/rp-id-128",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29651f28931c6a9cbfc12407a9656d8715d287d2936c5778a1d96a15b133620bf1c25569bc1717e3961076fd5d7332beb3670956fc8d6e969c265948100430791452a0100000000e5017b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612e62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262622e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2960180016161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612e62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262622e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "assertion"
+  },
+  {
+   "id": "key/rp-id-empty",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29622bc794aaa5a2a02b87725cc227f3d854ae1f761ce1c2e209926502abefa1f4d25e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8550100000000657b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2960100"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "public key with an empty RP ID does not unpack"
+   },
+   "source": "emptyRpId"
+  },
+  {
+   "id": "key/rp-id-empty-with-port",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29673defeaed8a4fcdc5bcad4f333ee66dcbc1a7952db19c763febba5659012e63425e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85501000000006a7b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f3a38343433222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2960100"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "public key with an empty RP ID does not unpack"
+   },
+   "source": "emptyRpId"
+  },
+  {
+   "id": "signature/trailing",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227dff"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "wire"
+  },
+  {
+   "id": "signature/truncated",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f5966494146613022"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "missing last client JSON byte"
+   },
+   "source": "wire"
+  },
+  {
+   "id": "signature/header-30",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021e6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "header below 31"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "signature/header-35",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02236b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "header above 34"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "signature/header-33",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02216b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2966b195b5a5ce2817b62719a091da2a1752f788179cfaa293d99e74d82b62dc5c82526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "elliptic_r1.cpp:81-97: recovery x = x(G) + n exceeds the P-256 field"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "client/wrong-challenge",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "digest differs from challenge"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "client/registration",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29630ea93ae4429d7140eb5d4d2df5a9f84fbc84fad6cde5a8d3de8581c0deeb9ce2526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000777b2274797065223a22776562617574686e2e637265617465222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "not an assertion"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "client/http",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964f4c7be0fdaf9f16f46b735045fe7d538ae775259c5ec6d9a02ac8a9d22b120e2526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000737b2274797065223a22776562617574686e2e676574222c226f726967696e223a22687474703a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "origin is not HTTPS"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "client/rp-id-mismatch",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "02206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29616b5d695d0bab8143b98d792cbddee6397bff0a1ff4e98867cc6f5891a0103742526789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b90100000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f616e6f746865722e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "origin differs from signed RP ID hash"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "auth/short",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "021f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29602d23d6a37eeb1e1ee706941598d52b48fd94183221a88b7f71cf0b0b458fcca2426789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b901000000747b2274797065223a22776562617574686e2e676574222c226f726967696e223a2268747470733a2f2f6578616d706c652e696e76616c6964222c226368616c6c656e6765223a22756e6757763438427a2d704251554465586134694937414459614f57463371637442445f59664941466130227d"
+     }
+    },
+    "pub": {
+     "data": {
+      "blob": "pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "authenticator data shorter than 37 bytes"
+   },
+   "source": "checks"
+  },
+  {
+   "id": "key/trailing",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c6964a5"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "wire"
+  },
+  {
+   "id": "key/truncated",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f6578616d706c652e696e76616c69"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "truncated RP ID"
+   },
+   "source": "wire"
+  },
+  {
+   "id": "key/wrong-presence",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296000f6578616d706c652e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "wrong presence"
+   },
+   "source": "match"
+  },
+  {
+   "id": "key/wrong-rp-id",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "02036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010f616e6f746865722e696e76616c6964"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "wrong RP ID"
+   },
+   "source": "match"
+  },
+  {
+   "id": "key/r1-same-point",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "blob": "sig"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+     }
+    }
+   },
+   "expect": {
+    "trap": "other",
+    "note": "same point but different key variant"
+   },
+   "source": "match"
+  },
+  {
+   "id": "k1/generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "001f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179834367d3e88de8b9696e1a3742c352d2bf7f08198149d033a4e31223038c1ec04"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  },
+  {
+   "id": "r1/generator",
+   "inputs": {
+    "digest": {
+     "ptr": 256,
+     "data": {
+      "blob": "digest"
+     }
+    },
+    "sig": {
+     "data": {
+      "hex": "01206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296258fe8b3702e123139fe27c3c15263166a1fe4771ceb0fb8b4f86de4ce35b2f2"
+     }
+    },
+    "pub": {
+     "data": {
+      "hex": "01036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+     }
+    }
+   },
+   "expect": {
+    "return": null
+   },
+   "source": "algebra"
+  }
+ ]
+}
