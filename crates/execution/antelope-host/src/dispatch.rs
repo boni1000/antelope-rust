@@ -3178,11 +3178,46 @@ mod tests {
         assert!(matches!(
             rt.dispatch(
                 "schnorr_bip340_verify",
-                &[0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                &[
+                    0,
+                    (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64,
+                    70_000,
+                    64,
+                    70_128,
+                    32
+                ],
                 Some(&mut big_mem),
             ),
             Err(HostError::Crypto { .. })
         ));
+        // Overlapping spans trap before any length rule, for each of the three functions
+        // and for each pair of arguments.
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            for args in [
+                [0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                [0, 32, 16, 64, 1000, 32],
+                [0, 32, 1000, 64, 1063, 32],
+                [1031, 32, 2000, 64, 1000, 32],
+            ] {
+                assert!(
+                    matches!(
+                        rt.dispatch(name, &args, Some(&mut big_mem)),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} {args:?}"
+                );
+            }
+            // Adjacent spans and empty spans do not overlap.
+            for args in [[0, 32, 32, 64, 96, 32], [0, 0, 0, 64, 64, 32]] {
+                assert!(
+                    !matches!(
+                        rt.dispatch(name, &args, Some(&mut big_mem)),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} {args:?}"
+                );
+            }
+        }
 
         // 4. Empty-message vectors (RFC 8032 TEST 1 & BIP-340 Vector 15), u32::MAX wraparound
         //    OOB traps, deadline trap, short args slice, and runtime override toggle.
