@@ -446,6 +446,228 @@ def _pe_section_vmas(objdump: str, binary: pathlib.Path) -> Dict[int, Tuple[int,
     return sections
 
 
+# `llvm-pdbutil` record parsing patterns for Windows PE/COFF `.pdb` symbol resolution.
+PDB_RECORD_HEADER_RE = re.compile(r"^\s*\d+\s*\|")
+PDB_PROC_RE = re.compile(r"\bS_[GL]PROC32(?:_ID)?\s+\[[^\]]+\]\s+`([^`]+)`")
+PDB_PUB_RE = re.compile(r"\bS_PUB32\s+\[[^\]]+\]\s+`([^`]+)`")
+PDB_ADDR_RE = re.compile(r"\baddr\s*=\s*(\d+):(\d+)")
+PDB_CODE_SIZE_RE = re.compile(r"\bcode size\s*=\s*(0x[0-9a-fA-F]+|\d+)")
+
+
+@dataclass(frozen=True)
+class PdbSymbolRange:
+    name: str
+    aliases: Tuple[str, ...]
+    start_va: int
+    stop_va: int
+    exact_size: bool
+
+
+def _parse_pdb_proc_symbols(
+    text: str, sections: Dict[int, Tuple[int, int]]
+) -> List[Tuple[int, int, int, str]]:
+    """Parse `S_GPROC32`/`S_LPROC32`/`S_GPROC32_ID`/`S_LPROC32_ID` records with exact `code size`.
+
+    Returns `(sec_idx, start_va, code_size, name)` tuples for records in valid PE sections.
+    """
+    records: List[Tuple[int, int, int, str]] = []
+    pending_name: Optional[str] = None
+    pending_sec: Optional[int] = None
+    pending_va: Optional[int] = None
+    pending_size: Optional[int] = None
+
+    def flush() -> None:
+        nonlocal pending_name, pending_sec, pending_va, pending_size
+        if (
+            pending_name is not None
+            and pending_sec is not None
+            and pending_va is not None
+            and pending_size is not None
+            and pending_size > 0
+        ):
+            records.append((pending_sec, pending_va, pending_size, pending_name))
+        pending_name = None
+        pending_sec = None
+        pending_va = None
+        pending_size = None
+
+    for line in text.splitlines():
+        if PDB_RECORD_HEADER_RE.match(line):
+            flush()
+            pm = PDB_PROC_RE.search(line)
+            if pm:
+                pending_name = pm.group(1)
+            continue
+        if pending_name is None:
+            pm = PDB_PROC_RE.search(line)
+            if pm:
+                pending_name = pm.group(1)
+            continue
+        if pending_sec is None:
+            am = PDB_ADDR_RE.search(line)
+            if am:
+                sec_idx = int(am.group(1))
+                sec_off = int(am.group(2))
+                if sec_idx in sections:
+                    pending_sec = sec_idx
+                    pending_va = sections[sec_idx][0] + sec_off
+        if pending_size is None:
+            sm = PDB_CODE_SIZE_RE.search(line)
+            if sm:
+                pending_size = int(sm.group(1), 0)
+        if pending_sec is not None and pending_size is not None:
+            flush()
+
+    flush()
+    return records
+
+
+def _parse_pdb_publics(
+    text: str, sections: Dict[int, Tuple[int, int]]
+) -> List[Tuple[int, int, str]]:
+    """Parse `S_PUB32` public symbols from `llvm-pdbutil dump -publics`.
+
+    Returns `(sec_idx, start_va, name)` tuples for records in valid PE sections.
+    """
+    records: List[Tuple[int, int, str]] = []
+    pending_name: Optional[str] = None
+
+    for line in text.splitlines():
+        if PDB_RECORD_HEADER_RE.match(line):
+            pending_name = None
+            pm = PDB_PUB_RE.search(line)
+            if pm:
+                pending_name = pm.group(1)
+            continue
+        if pending_name is None:
+            pm = PDB_PUB_RE.search(line)
+            if pm:
+                pending_name = pm.group(1)
+            continue
+        am = PDB_ADDR_RE.search(line)
+        if am:
+            sec_idx = int(am.group(1))
+            sec_off = int(am.group(2))
+            if sec_idx in sections:
+                va = sections[sec_idx][0] + sec_off
+                records.append((sec_idx, va, pending_name))
+            pending_name = None
+
+    return records
+
+
+def _build_pdb_symbol_index(
+    sections: Dict[int, Tuple[int, int]],
+    proc_records: Sequence[Tuple[int, int, int, str]],
+    pub_records: Sequence[Tuple[int, int, str]],
+) -> Tuple[List[PdbSymbolRange], Dict[int, str]]:
+    """Combine PDB proc records (exact `code size`) and `S_PUB32` publics into ranges and call map.
+
+    - Symbols with a `S_*PROC32` record get exact `stop_va = start_va + code_size`.
+    - Symbols present only in `S_PUB32` fall back to the next symbol VA in the same section.
+    - `addr_to_sym` combines both `S_PUB32` and `S_*PROC32` (preferring proc names when present)
+      for external call-target resolution.
+    """
+    proc_by_va: Dict[int, Tuple[int, int, List[str]]] = {}
+    pub_by_va: Dict[int, Tuple[int, List[str]]] = {}
+    vas_by_sec: Dict[int, set[int]] = {}
+    addr_to_sym: Dict[int, str] = {}
+
+    for sec_idx, va, name in pub_records:
+        vas_by_sec.setdefault(sec_idx, set()).add(va)
+        entry = pub_by_va.get(va)
+        if entry is None:
+            pub_by_va[va] = (sec_idx, [name])
+        elif name not in entry[1]:
+            entry[1].append(name)
+        addr_to_sym.setdefault(va, name)
+
+    for sec_idx, va, code_size, name in proc_records:
+        vas_by_sec.setdefault(sec_idx, set()).add(va)
+        entry = proc_by_va.get(va)
+        if entry is None:
+            proc_by_va[va] = (sec_idx, code_size, [name])
+        else:
+            prev_sec, prev_size, names = entry
+            if name not in names:
+                names.append(name)
+            if code_size > prev_size:
+                proc_by_va[va] = (prev_sec, code_size, names)
+        addr_to_sym[va] = name
+
+    sym_ranges: List[PdbSymbolRange] = []
+    for sec_idx, va_set in vas_by_sec.items():
+        if sec_idx not in sections:
+            continue
+        sec_vma, sec_size = sections[sec_idx]
+        sec_end = sec_vma + sec_size
+        sorted_vas = sorted(va_set)
+        for i, va in enumerate(sorted_vas):
+            next_va = sorted_vas[i + 1] if i + 1 < len(sorted_vas) else sec_end
+            if va in proc_by_va:
+                _, code_size, proc_names = proc_by_va[va]
+                pub_names = pub_by_va[va][1] if va in pub_by_va else []
+                aliases = tuple(dict.fromkeys([*proc_names, *pub_names]))
+                stop_va = min(va + code_size, sec_end)
+                sym_ranges.append(
+                    PdbSymbolRange(
+                        name=proc_names[0],
+                        aliases=aliases,
+                        start_va=va,
+                        stop_va=stop_va,
+                        exact_size=True,
+                    )
+                )
+            elif va in pub_by_va:
+                _, pub_names = pub_by_va[va]
+                aliases = tuple(dict.fromkeys(pub_names))
+                sym_ranges.append(
+                    PdbSymbolRange(
+                        name=pub_names[0],
+                        aliases=aliases,
+                        start_va=va,
+                        stop_va=next_va,
+                        exact_size=False,
+                    )
+                )
+
+    return sym_ranges, addr_to_sym
+
+
+def _match_pdb_symbol(
+    sym_ranges: Sequence[PdbSymbolRange], query: str, pdb_label: str
+) -> PdbSymbolRange:
+    """Match a symbol query against combined PDB proc + public symbol ranges."""
+    q_clean = _strip_rust_hash_suffix(query)
+    q_parts = [p for p in re.split(r"::", q_clean) if p]
+    exact = [
+        entry
+        for entry in sym_ranges
+        if any(a == query or _strip_rust_hash_suffix(a) == q_clean for a in entry.aliases)
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        names = ", ".join(e.name for e in exact[:5])
+        raise RuntimeError(
+            f"ambiguous exact PDB symbol '{query}' in {pdb_label} ({len(exact)} matches, e.g. {names})"
+        )
+    sub = [
+        entry
+        for entry in sym_ranges
+        if any(all(part in a for part in q_parts) for a in entry.aliases)
+    ]
+    if len(sub) == 1:
+        return sub[0]
+    if len(sub) > 1:
+        names = ", ".join(e.name for e in sub[:5])
+        raise RuntimeError(
+            f"ambiguous PDB symbol '{query}' in {pdb_label} ({len(sub)} matches, e.g. {names}); "
+            "pass a more specific symbol name"
+        )
+    raise RuntimeError(f"symbol '{query}' not found in {pdb_label}")
+
+
 def _disassemble_pe_via_pdb(
     objdump: str, binary: pathlib.Path, queries: Sequence[str]
 ) -> Optional[Tuple[Dict[str, DisasmFunction], Dict[int, str]]]:
@@ -461,74 +683,41 @@ def _disassemble_pe_via_pdb(
     if not sections:
         return None
 
-    proc = subprocess.run(
+    sym_proc = subprocess.run(
+        [pdbutil, "dump", "-symbols", str(pdb_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    proc_records = (
+        _parse_pdb_proc_symbols(sym_proc.stdout, sections) if sym_proc.returncode == 0 else []
+    )
+
+    pub_proc = subprocess.run(
         [pdbutil, "dump", "-publics", str(pdb_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
-    if proc.returncode != 0:
+    pub_records = (
+        _parse_pdb_publics(pub_proc.stdout, sections) if pub_proc.returncode == 0 else []
+    )
+
+    if not proc_records and not pub_records:
         return None
 
-    pub_re = re.compile(r"S_PUB32\s+\[[^\]]+\]\s+`([^`]+)`")
-    addr_re = re.compile(r"addr\s*=\s*(\d+):(\d+)")
-    pending_name: Optional[str] = None
-    by_section: Dict[int, List[Tuple[int, str]]] = {}
-    addr_to_sym: Dict[int, str] = {}
-
-    for line in proc.stdout.splitlines():
-        pm = pub_re.search(line)
-        if pm:
-            pending_name = pm.group(1)
-            continue
-        if pending_name is not None:
-            am = addr_re.search(line)
-            if am:
-                sec_idx = int(am.group(1))
-                sec_off = int(am.group(2))
-                if sec_idx in sections:
-                    va = sections[sec_idx][0] + sec_off
-                    by_section.setdefault(sec_idx, []).append((va, pending_name))
-                    addr_to_sym[va] = pending_name
-            pending_name = None
-
-    if not by_section:
+    sym_ranges, addr_to_sym = _build_pdb_symbol_index(sections, proc_records, pub_records)
+    if not sym_ranges:
         return None
-
-    # Sort each section by VA to derive each symbol's end address from the next symbol.
-    sym_ranges: List[Tuple[str, int, int]] = []
-    for sec_idx, items in by_section.items():
-        items.sort(key=lambda t: t[0])
-        sec_vma, sec_size = sections[sec_idx]
-        sec_end = sec_vma + sec_size
-        for i, (va, name) in enumerate(items):
-            next_va = sec_end
-            for j in range(i + 1, len(items)):
-                if items[j][0] > va:
-                    next_va = items[j][0]
-                    break
-            sym_ranges.append((name, va, next_va))
-
-    # Normalize Rust v0 symbol path components (`_RN...13evaluate_gate`) for substring matching.
-    def match_query(q: str) -> Tuple[str, int, int]:
-        q_parts = [p for p in re.split(r"::", _strip_rust_hash_suffix(q)) if p]
-        exact = [entry for entry in sym_ranges if entry[0] == q]
-        if len(exact) == 1:
-            return exact[0]
-        sub = [entry for entry in sym_ranges if all(part in entry[0] for part in q_parts)]
-        if len(sub) == 1:
-            return sub[0]
-        if len(sub) > 1:
-            names = ", ".join(e[0] for e in sub[:5])
-            raise RuntimeError(
-                f"ambiguous PDB symbol '{q}' in {pdb_path} ({len(sub)} matches, e.g. {names}); "
-                "pass a more specific symbol name"
-            )
-        raise RuntimeError(f"symbol '{q}' not found in {pdb_path}")
 
     result: Dict[str, DisasmFunction] = {}
     for q in queries:
-        sym_name, start_va, stop_va = match_query(q)
+        matched = _match_pdb_symbol(sym_ranges, q, str(pdb_path))
+        sym_name, start_va, stop_va = matched.name, matched.start_va, matched.stop_va
         dproc = subprocess.run(
             [
                 objdump,
@@ -540,6 +729,8 @@ def _disassemble_pe_via_pdb(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if dproc.returncode != 0:
@@ -795,6 +986,72 @@ def run_self_test() -> None:
         assert "not found" in str(exc)
     else:
         raise AssertionError("expected RuntimeError for missing symbol")
+
+    # 6. PDB exact `code size` bounds (`S_GPROC32`/`S_LPROC32`/`S_GPROC32_ID`/`S_LPROC32_ID`),
+    #    `S_PUB32` fallback, alias deduplication, and combined `addr_to_sym` call resolution.
+    pdb_sections = {1: (0x140001000, 0x200000)}
+    pdb_symbols_dump = """
+   236 | S_GPROC32 [size = 112] `antelope_host::backend::HostBackend::db_get_i64_into<InMemoryHostBackend>`
+         parent = 0, end = 968, addr = 0001:4096, code size = 170
+         type = `0x1001 (void ())`, debug start = 0, debug end = 0, flags = has fp | opt debuginfo
+   972 | S_LPROC32 [size = 88] `bench_step3_hotpaths::static_neighbor_helper`
+         parent = 0, end = 1200, addr = 0001:4272, code size = 64
+         type = `0x1001 (void ())`, debug start = 0, debug end = 0, flags = none
+  1204 | S_GPROC32_ID [size = 96] `antelope_host::dispatch::HostRuntime::dispatch_id<InMemoryHostBackend>`
+         parent = 0, end = 1600, addr = 0001:8192, code size = 13744
+         type = `0x1002 (void ())`, debug start = 0, debug end = 0, flags = has fp
+  1604 | S_LPROC32_ID [size = 84] `antelope_host::backend::local_helper_id`
+         parent = 0, end = 1900, addr = 0001:24576, code size = 48
+         type = `0x1002 (void ())`, debug start = 0, debug end = 0, flags = none
+"""
+    pdb_publics_dump = """
+  1000 | S_PUB32 [size = 128] `_RNvYNt_13antelope_host7backend19InMemoryHostBackend15db_get_i64_into`
+         flags = function, addr = 0001:4096
+  1200 | S_PUB32 [size = 64] `pub_only_before_static`
+         flags = function, addr = 0001:4200
+  1300 | S_PUB32 [size = 48] `memcpy`
+         flags = function, addr = 0001:25000
+  1400 | S_PUB32 [size = 64] `next_public_far_away`
+         flags = function, addr = 0001:26000
+"""
+    proc_recs = _parse_pdb_proc_symbols(pdb_symbols_dump, pdb_sections)
+    pub_recs = _parse_pdb_publics(pdb_publics_dump, pdb_sections)
+    assert len(proc_recs) == 4, f"expected 4 proc records, got {len(proc_recs)}"
+    assert len(pub_recs) == 4, f"expected 4 pub records, got {len(pub_recs)}"
+
+    sym_ranges, pdb_addr_to_sym = _build_pdb_symbol_index(pdb_sections, proc_recs, pub_recs)
+
+    # Exact `code size = 170` stops strictly at start_va + 170 (not over-reading into adjacent static).
+    by_demangled = _match_pdb_symbol(sym_ranges, "HostBackend::db_get_i64_into", "test.pdb")
+    by_mangled = _match_pdb_symbol(
+        sym_ranges, "_RNvYNt_13antelope_host7backend19InMemoryHostBackend15db_get_i64_into", "test.pdb"
+    )
+    assert by_demangled == by_mangled, "S_GPROC32 and S_PUB32 at same VA must deduplicate cleanly"
+    assert by_demangled.exact_size
+    assert by_demangled.start_va == 0x140001000 + 4096
+    assert by_demangled.stop_va == by_demangled.start_va + 170
+
+    # `S_GPROC32_ID` and `S_LPROC32_ID` also resolve with exact `code size`.
+    dispatch_rng = _match_pdb_symbol(sym_ranges, "HostRuntime::dispatch_id", "test.pdb")
+    assert dispatch_rng.exact_size
+    assert dispatch_rng.stop_va - dispatch_rng.start_va == 13744
+    local_id_rng = _match_pdb_symbol(sym_ranges, "local_helper_id", "test.pdb")
+    assert local_id_rng.exact_size
+    assert local_id_rng.stop_va - local_id_rng.start_va == 48
+
+    # `S_PUB32`-only symbol falls back to next symbol VA (tightened by adjacent `S_LPROC32`).
+    pub_only_rng = _match_pdb_symbol(sym_ranges, "pub_only_before_static", "test.pdb")
+    assert not pub_only_rng.exact_size
+    assert pub_only_rng.start_va == 0x140001000 + 4200
+    assert pub_only_rng.stop_va == 0x140001000 + 4272
+
+    # `addr_to_sym` combines BOTH `S_PUB32` (`memcpy`) and `S_*PROC32` (`static_neighbor_helper`, `local_helper_id`).
+    assert pdb_addr_to_sym[0x140001000 + 4096] == (
+        "antelope_host::backend::HostBackend::db_get_i64_into<InMemoryHostBackend>"
+    )
+    assert pdb_addr_to_sym[0x140001000 + 4272] == "bench_step3_hotpaths::static_neighbor_helper"
+    assert pdb_addr_to_sym[0x140001000 + 24576] == "antelope_host::backend::local_helper_id"
+    assert pdb_addr_to_sym[0x140001000 + 25000] == "memcpy"
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
