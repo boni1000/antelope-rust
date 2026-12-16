@@ -27,6 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
+use antelope_chain::trx::{
+    NetBillingConfig, bytes_to_net_usage_words, calculate_initial_net_usage,
+};
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainPermissionRow, EOSIO_ACCOUNT, ExecutionTier,
     MODERN_CRYPTO_V2_CUSTOM_FEATURE, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
@@ -36,14 +39,18 @@ use antelope_crypto::{
     CanonicalCheckMode, LocalKeyStore, PrivateKey, bls_public_key_from_secret,
     bls_secret_key_from_seed, recover_k1, sha256, sign_k1_compact,
 };
-use antelope_finality::{FinalityCore, FinalizerAuthority, FinalizerPolicy, SavannaBootstrapState};
+use antelope_finality::{
+    FinalityCore, FinalizerAuthority, FinalizerPolicy, NextHeaderBuildInput, SavannaBootstrapState,
+};
 use antelope_primitives::codec::{FcEncode, FcWriter};
 use antelope_primitives::{
     Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
     Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, HeaderExtension,
     IncrementalMerkleTree, KeyWeight, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SignedTransaction, Transaction,
-    TransactionHeader, VarUint32, WireBlsPublicKey, WirePublicKey, WireSignature,
+    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SignedBlock, SignedBlockHeader,
+    Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptHeader,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey,
+    WireSignature,
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
@@ -160,7 +167,7 @@ core_vectors! {
     assert_ripemd160, 19, "c44f3d9c3807454219e333c1cebaa4e31257c9d6bf4f210f73f00b022463476c";
     sha3, 20, "626b037b9a62d40b67b050b19ed8a7ea8e5ed5882ed2af8cccbbd1d08ce75898";
     blake2_f, 18, "bdd4f4a88a0c8c4962699ec977f3a679b05a41aa486d7a2d235cc29704cf6b52";
-    mod_exp, 19, "2a301b7015b9ca85b8f03a0b591fede5a920718526b008429e695269fecab028";
+    mod_exp, 21, "52cad4f0bade3217c89e79d3c0634ab0969b59e40875d8067afce28f1946322a";
     recover_key, 36, "88a0b605d7812363ad7ad59ddba4789417dd52fe2c03bd8a8b9042e4f6943a7b";
     assert_recover_key, 42, "b65bf3cdd14d044114bc98bd120b3a41c36065016d7c046fb914151f146eebed";
     k1_recover, 25, "b6ba14596f050de75771202fac2f5e07efe0763e9fa778abc2722690924f9925";
@@ -511,7 +518,7 @@ fn build_controller_with_tier(
     features: ActiveFeatures,
     k1_pk: WirePublicKey,
     accounts: &[(Name, bool)],
-) -> (SavannaChainController<MemBackend>, Checksum256, BlockSlot) {
+) -> SavannaChainController<MemBackend> {
     let genesis_block_num = 100u32;
     let genesis_slot = BlockSlot::new(10_000);
     let chain_id = spec.network.chain_id;
@@ -751,7 +758,7 @@ fn build_controller_with_tier(
     let mut ctrl = SavannaChainController::from_chain_state_with_tier(spec, state, tier)
         .expect("open controller");
     ctrl.set_max_transaction_time_us(u64::from(VECTOR_TX_BUDGET_US));
-    (ctrl, genesis_id, genesis_slot)
+    ctrl
 }
 
 fn encode_setcode_action(account: Name, vmtype: u8, vmversion: u8, code: &[u8]) -> Action {
@@ -778,7 +785,7 @@ fn make_signed_tx(
     ref_block_id: Checksum256,
     actions: Vec<Action>,
     k1_sk: &[u8; 32],
-) -> PackedTransaction {
+) -> (Transaction, PackedTransaction) {
     let exp_sec = ((spec.timing.slot_to_timestamp_ms(slot).unwrap() / 1000) + 600) as u32;
     let ref_prefix = u32::from_le_bytes(ref_block_id.as_bytes()[8..12].try_into().unwrap());
     let trx = Transaction {
@@ -796,19 +803,15 @@ fn make_signed_tx(
     };
     let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
     let sig = WireSignature::K1(sign_k1_compact(k1_sk, &digest).unwrap());
-    let signed = SignedTransaction {
-        transaction: trx,
-        signatures: vec![sig],
-        context_free_data: vec![],
-    };
     let mut w = FcWriter::new();
-    signed.transaction.fc_encode(&mut w).unwrap();
-    PackedTransaction {
-        signatures: signed.signatures,
+    trx.fc_encode(&mut w).unwrap();
+    let packed = PackedTransaction {
+        signatures: vec![sig],
         compression: CompressionType::None,
         packed_context_free_data: vec![],
         packed_trx: w.into_bytes(),
-    }
+    };
+    (trx, packed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -977,13 +980,14 @@ struct RawExpect {
     note: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ExecutionMode {
     #[default]
     #[serde(skip)]
     All,
     Speculative,
+    BlockValidation,
     #[serde(other)]
     Unsupported,
 }
@@ -1063,6 +1067,7 @@ enum WasmArg {
 #[derive(Clone, Debug)]
 struct Case {
     id: String,
+    applies_to: ExecutionMode,
     memory: Memory,
     /// The call's arguments, in WebAssembly parameter order.
     args: Vec<WasmArg>,
@@ -1275,6 +1280,7 @@ fn plan_call(
     // Pass 2: place the remaining spans and collect the writes in argument order.
     let mut call = Case {
         id: case.id.clone(),
+        applies_to: case.applies_to,
         memory,
         args: Vec::with_capacity(args.len()),
         image_base: 0,
@@ -1534,13 +1540,12 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
     let mut cases = Vec::with_capacity(raw.cases.len());
     for case in &raw.cases {
         let id = &case.id;
-        // This runner executes calls via push_transaction_speculative, not block application.
         match case.applies_to {
             ExecutionMode::All => {}
             _ if raw.schema_version == 1 => {
                 return Err(format!("case `{id}`: applies_to requires schema v2"));
             }
-            ExecutionMode::Speculative => {}
+            ExecutionMode::Speculative | ExecutionMode::BlockValidation => {}
             ExecutionMode::Unsupported => {
                 return Err(format!(
                     "case `{id}`: applies_to mode not supported by this runner"
@@ -1902,9 +1907,6 @@ struct TierChain {
     ctrl: SavannaChainController<MemBackend>,
     keys: LocalKeyStore,
     k1_sk: [u8; 32],
-    head_num: u32,
-    head_id: Checksum256,
-    slot: BlockSlot,
     deployed: Option<Vec<u8>>,
 }
 
@@ -1914,7 +1916,7 @@ impl TierChain {
         let (k1_sk, k1_pk) = deterministic_k1(11);
         let mut keys = LocalKeyStore::new();
         keys.insert_block_key(PrivateKey::K1(k1_sk));
-        let (ctrl, head_id, slot) = build_controller_with_tier(
+        let ctrl = build_controller_with_tier(
             spec.clone(),
             tier,
             features,
@@ -1927,9 +1929,6 @@ impl TierChain {
             ctrl,
             keys,
             k1_sk,
-            head_num: 100,
-            head_id,
-            slot,
             deployed: None,
         }
     }
@@ -1939,12 +1938,13 @@ impl TierChain {
         if self.deployed.as_deref() == Some(wasm) {
             return Ok(());
         }
-        let slot = BlockSlot::new(self.slot.as_u32() + 1);
-        let tx = make_signed_tx(
+        let head = self.ctrl.header_state();
+        let slot = BlockSlot::new(head.timestamp().as_u32() + 1);
+        let (_, tx) = make_signed_tx(
             &self.spec,
             slot,
-            self.head_num,
-            self.head_id,
+            head.block_num(),
+            head.block_id(),
             vec![encode_setcode_action(n(CASE_ACCOUNT), 0, 0, wasm)],
             &self.k1_sk,
         );
@@ -1966,9 +1966,6 @@ impl TierChain {
                 None,
             )
             .map_err(|e| format!("block production failed: {e}"))?;
-        self.slot = slot;
-        self.head_num += 1;
-        self.head_id = block.detailed.outcome.block_id;
         if !block.rejected_transactions.is_empty() {
             return Err(format!(
                 "setcode rejected: {:?}",
@@ -1979,15 +1976,81 @@ impl TierChain {
         Ok(())
     }
 
+    /// Production filters candidates speculatively. Construct a signed child with an
+    /// executed receipt instead, so only the validator decides whether the call is valid.
+    fn apply_signed_call(
+        &mut self,
+        slot: BlockSlot,
+        trx: &Transaction,
+        packed: PackedTransaction,
+    ) -> Result<(), antelope_chain::ChainError> {
+        let head = self.ctrl.header_state();
+        let net = calculate_initial_net_usage(
+            &packed,
+            trx,
+            &NetBillingConfig::default(),
+            head.block_num() + 1,
+        )?;
+        let receipt = TransactionReceipt {
+            header: TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: default_chain_config().min_transaction_cpu_usage,
+                net_usage_words: bytes_to_net_usage_words(net),
+            },
+            trx: TransactionReceiptTrx::Packed(Box::new(packed)),
+        };
+        let qc_claim = head.latest_qc_claim();
+        let child = head.build_next_header_state(
+            NextHeaderBuildInput {
+                timestamp: slot,
+                producer: EOSIO_ACCOUNT,
+                // A single receipt is its own Merkle root.
+                transaction_mroot: receipt.digest().unwrap(),
+                qc_claim,
+                finality_mroot_claim: head
+                    .finality_mroot_claim_for(self.ctrl.valid_state(), qc_claim)?,
+                new_protocol_feature_activations: vec![],
+                new_proposer_policy: None,
+                new_finalizer_policy: None,
+            },
+            &self.spec.timing,
+        )?;
+        let signature = sign_k1_compact(&self.k1_sk, &child.block_id).unwrap();
+        let block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: child.state.header().clone(),
+                producer_signature: WireSignature::K1(signature),
+            },
+            transactions: vec![receipt],
+            block_extensions: vec![],
+        };
+        let applied = self
+            .ctrl
+            .apply_block_detailed(&block.to_fc_bytes().unwrap())?;
+        let [trace] = applied.transaction_traces.as_slice() else {
+            panic!("expected the signed case transaction to be executed");
+        };
+        assert_eq!(trace.id, trx.id().unwrap());
+        assert!(
+            trace
+                .action_traces
+                .iter()
+                .any(|action| action.receiver == n(CASE_ACCOUNT) && action.receipt.is_some())
+        );
+        Ok(())
+    }
+
     /// Deploys the case's contract, calls it once, and reports what the call did.
     fn run(&mut self, file: &VectorFile, case: &Case) -> Result<Outcome, String> {
         self.deploy(&build_case_wasm(file, case))
             .map_err(|e| format!("deploy: {e}"))?;
-        let tx = make_signed_tx(
+        let head = self.ctrl.header_state();
+        let slot = BlockSlot::new(head.timestamp().as_u32() + 1);
+        let (trx, tx) = make_signed_tx(
             &self.spec,
-            BlockSlot::new(self.slot.as_u32() + 1),
-            self.head_num,
-            self.head_id,
+            slot,
+            head.block_num(),
+            head.block_id(),
             vec![Action {
                 account: n(CASE_ACCOUNT),
                 name: n("run"),
@@ -1999,9 +2062,16 @@ impl TierChain {
             }],
             &self.k1_sk,
         );
-        match self.ctrl.push_transaction_speculative(&tx, false) {
+        let result = if case.applies_to == ExecutionMode::BlockValidation {
+            self.apply_signed_call(slot, &trx, tx)
+        } else {
+            self.ctrl
+                .push_transaction_speculative(&tx, false)
+                .map(|_| ())
+        };
+        match result {
             // Success requires the return and every declared output and guard to match.
-            Ok(_) => match case.expect {
+            Ok(()) => match case.expect {
                 Outcome::Return(_) | Outcome::Void => Ok(case.expect),
                 Outcome::Trap(_) => Err("the transaction succeeded, which the contract for a \
                                          trap case never allows"
@@ -2357,6 +2427,7 @@ fn ed25519_verify_batch_matches_and_of_single_ed25519_verify() {
                                 .copy_from_slice(&pk);
                             let single_case = Case {
                                 id: format!("single/{}#{i}", case.id),
+                                applies_to: ExecutionMode::All,
                                 memory: Memory::Pages(3),
                                 args: vec![
                                     WasmArg::I32(msg_base as u32),
@@ -2512,6 +2583,25 @@ fn pq_genesis_intrinsics_cannot_be_deployed_on_non_pq_chain() {
                 )
             });
         }
+    }
+}
+
+#[test]
+fn signed_block_checks_mod_exp_output_on_every_tier() {
+    let file = load_vendored(&mod_exp::FILE);
+    let mut wrong = file
+        .cases
+        .iter()
+        .find(|c| c.applies_to == ExecutionMode::BlockValidation)
+        .expect("validation twin")
+        .clone();
+    wrong.outputs[0].1[0] ^= 1;
+    for tier in TIERS {
+        let errors = mismatches_on_tier(tier, &file, std::slice::from_ref(&wrong));
+        assert!(
+            matches!(errors.as_slice(), [error] if error.contains("output mismatch")),
+            "{tier:?}: {errors:?}"
+        );
     }
 }
 
@@ -2758,15 +2848,15 @@ fn loader_rejects_an_unknown_schema_version() {
 
 #[test]
 fn loader_never_runs_an_expectation_in_the_wrong_mode() {
-    let e = load_error(|v| v["cases"][0]["applies_to"] = "speculative".into());
-    assert!(e.contains("requires schema v2"), "{e}");
-    for mode in ["block_validation", "other"] {
-        let e = load_error(|v| {
-            v["schema_version"] = 2.into();
-            v["cases"][0]["applies_to"] = mode.into();
-        });
-        assert!(e.contains("applies_to mode not supported"), "{e}");
+    for mode in ["speculative", "block_validation"] {
+        let e = load_error(|v| v["cases"][0]["applies_to"] = mode.into());
+        assert!(e.contains("requires schema v2"), "{e}");
     }
+    let e = load_error(|v| {
+        v["schema_version"] = 2.into();
+        v["cases"][0]["applies_to"] = "other".into();
+    });
+    assert!(e.contains("applies_to mode not supported"), "{e}");
 }
 
 #[test]
