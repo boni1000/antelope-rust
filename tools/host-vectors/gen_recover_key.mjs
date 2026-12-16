@@ -60,35 +60,105 @@ const r1 = answers("01", "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a1
   0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n,
   r1Prefix);
 
-// Use a real assertion for the same digest, not just an unknown tag. Only the
-// feature gate should prevent this signature from recovering its matching key.
-function webauthn() {
+// The default assertion is shared by the before/after WEBAUTHN_KEY cases.
+function webauthn({ flags = 1, host = "example.invalid", origin = `https://${host}`,
+  type = "webauthn.get", authSize = 37, highS = false } = {}) {
   const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
-  const rp = Buffer.from("example.invalid");
+  const rp = Buffer.from(host);
   const client = Buffer.from(JSON.stringify({
-    type: "webauthn.get", origin: `https://${rp}`, challenge: Buffer.from(digest, "hex").toString("base64url"),
+    type, origin, challenge: Buffer.from(digest, "hex").toString("base64url"),
   }));
-  const auth = Buffer.concat([sha256(rp), Buffer.from([1, 0, 0, 0, 0])]); // user present, counter zero
+  const auth = Buffer.concat([sha256(rp), Buffer.from([flags, 0, 0, 0, 0])]).subarray(0, authSize);
   const signed = Buffer.concat([auth, sha256(client)]);
   const point = r1.pub.slice(2);
   const x = point.slice(2);
   const s = (BigInt("0x" + sha256(signed).toString("hex")) + BigInt("0x" + x)) % r1.n;
-  const high = s > r1.n / 2n;
-  const rs = x + scalar(high ? r1.n - s : s);
+  const negate = (s > r1.n / 2n) !== highS;
+  const rs = x + scalar(negate ? r1.n - s : s);
   checkSignature(r1Prefix, point, signed, rs);
-  // R1 generator has odd y; normalizing high S negates R.
-  const compact = byte(high ? 31 : 32) + rs;
+  // R1 generator has odd y; negating s negates R and flips parity.
+  const compact = byte(negate ? 31 : 32) + rs;
   function pack(bytes) {
-    ok(bytes.length < 128); // single-byte FC unsigned_int for these three fields
-    return byte(bytes.length) + bytes.toString("hex");
+    let len = bytes.length;
+    let prefix = "";
+    while (len >= 128) {
+      prefix += byte(128 | (len & 127));
+      len >>>= 7;
+    }
+    return prefix + byte(len) + bytes.toString("hex");
   }
-  return { sig: "02" + compact + pack(auth) + pack(client), pub: "02" + point + "01" + pack(rp) };
+  const presence = (flags & 4) ? 2 : (flags & 1);
+  return { sig: "02" + compact + pack(auth) + pack(client), pub: "02" + point + byte(presence) + pack(rp) };
 }
 const wa = webauthn();
 
 // A nonzero scalar need not be the x-coordinate of a point on the curve.
 const nonPointX = scalar(5n);
 throws(() => ECDH.convertKey("02" + nonPointX, "secp256k1", "hex", "hex", "compressed"));
+
+function activeVectors(asserting, host, initial) {
+  const requires_feature = {
+    feature_name: "WEBAUTHN_KEY",
+    feature_digest: "4fca8bd82bbd181e714e283f83e1b45d95ca5af40fb89ad3977b653c448f78c2",
+  };
+  const sources = {
+    assertion: { kind: "oracle", ref: `${host}: Spring libraries/libfc/src/crypto/elliptic_webauthn.cpp:219-274. ` +
+      "gen_recover_key.mjs webauthn: P-256 R=G, s=SHA256(authData || SHA256(clientJSON)) + x(G) mod n; " +
+      "node:crypto verifies against G. Negate s and R together for the other parity. FC packs tag 2, the compressed " +
+      "point, presence (UV overrides UP), and length-prefixed RP ID without the HTTPS scheme or port." },
+    checks: rule(`${host}: elliptic_webauthn.cpp:219-258 requires webauthn.get, matching raw digest, HTTPS origin, ` +
+      "at least 37 authenticator bytes, matching RP-ID hash and a compact header in [31,35)."),
+    wire: rule(`${host}: fc::raw::unpack consumes each declared field; truncated fields fail, unused trailing bytes are ignored.`),
+  };
+  const blobs = { digest, sig: wa.sig, pub: initial(wa.pub) };
+  const base = { digest: blob("digest", 256), sig: blob("sig"), pub: blob("pub") };
+  const cases = [];
+  function add(id, source, overrides, expect) {
+    cases.push({ id, inputs: { ...base, ...overrides }, expect, source });
+  }
+  const success = (key, written = key) => asserting ? { return: null }
+    : { return: key.length / 2, outputs: { pub: written } };
+  add("presence/present", "assertion", {}, success(wa.pub));
+  for (const [id, options] of [
+    ["presence/none", { flags: 0 }],
+    ["presence/verified-with-port", { flags: 5, origin: "https://example.invalid:8443" }],
+    ["presence/verified-only", { flags: 4 }],
+    ["signature/high-s", { highS: true }],
+    ["key/rp-id-128", { host: "a".repeat(60) + "." + "b".repeat(59) + ".invalid" }],
+  ]) {
+    const { sig, pub } = webauthn(options);
+    add(id, "assertion", { sig: hex(sig), pub: hex(initial(pub)) }, success(pub));
+  }
+  add("signature/trailing", "wire", { sig: hex(wa.sig + "ff") }, success(wa.pub));
+  add("signature/truncated", "wire", { sig: hex(wa.sig.slice(0, -2)) }, other("missing last client JSON byte"));
+  add("signature/header-30", "checks", { sig: hex("021e" + wa.sig.slice(4)) }, other("header below 31"));
+  add("client/wrong-challenge", "checks", { digest: hex("00".repeat(32), 256) }, other("digest differs from challenge"));
+  for (const [id, options, reason] of [
+    ["client/registration", { type: "webauthn.create" }, "not an assertion"],
+    ["client/http", { origin: "http://example.invalid" }, "origin is not HTTPS"],
+    ["client/rp-id-mismatch", { origin: "https://another.invalid" }, "origin differs from signed RP ID hash"],
+    ["auth/short", { authSize: 36 }, "authenticator data shorter than 37 bytes"],
+  ]) {
+    add(id, "checks", { sig: hex(webauthn(options).sig) }, other(reason));
+  }
+  if (asserting) {
+    sources.match = rule(`${host}: crypto.cpp:53-54 compares the entire recovered key including variant, presence and RP ID.`);
+    add("key/trailing", "wire", { pub: hex(wa.pub + "a5") }, success(wa.pub));
+    add("key/truncated", "wire", { pub: hex(wa.pub.slice(0, -2)) }, other("truncated RP ID"));
+    add("key/wrong-presence", "match", { pub: hex(webauthn({ flags: 0 }).pub) }, other("wrong presence"));
+    add("key/wrong-rp-id", "match", { pub: hex(webauthn({ host: "another.invalid" }).pub) }, other("wrong RP ID"));
+    add("key/r1-same-point", "match", { pub: hex(r1.pub) }, other("same point but different key variant"));
+  } else {
+    sources.pack = rule(`${host}: crypto.cpp:74-81 requires at least 33 bytes, copies the prefix that fits, ` +
+      "returns the entire variable-length packed key size and leaves any tail untouched.");
+    add("key/32-bytes", "pack", { pub: hex(blobs.pub.slice(0, 64)) }, other("destination smaller than 33 bytes"));
+    for (const n of [33, 34, wa.pub.length / 2 - 1]) {
+      add(`key/${n}-bytes`, "pack", { pub: hex(blobs.pub.slice(0, 2 * n)) }, success(wa.pub, wa.pub.slice(0, 2 * n)));
+    }
+    add("key/oversized", "pack", { pub: hex(blobs.pub + "a55a") }, success(wa.pub, wa.pub + "a55a"));
+  }
+  return { requires_feature, blobs, sources, cases };
+}
 
 function vectors(asserting) {
   const name = asserting ? "assert_recover_key" : "recover_key";
@@ -217,12 +287,15 @@ function vectors(asserting) {
       { name: "pub", kind: asserting ? "span" : "out_span" },
     ],
     memory: { pages: 1 },
-    blobs,
-    sources,
-    cases,
   };
-  writeFileSync(join(process.argv[2], `${name}.json`), JSON.stringify(file, null, 1) + "\n");
-  console.log(`${name}: ${cases.length} cases`);
+  for (const [suffix, data] of [
+    ["", { blobs, sources, cases }],
+    ["_webauthn", activeVectors(asserting, host, initial)],
+  ]) {
+    const filename = `${name}${suffix}.json`;
+    writeFileSync(join(process.argv[2], filename), JSON.stringify({ ...file, ...data }, null, 1) + "\n");
+    console.log(`${filename}: ${data.cases.length} cases`);
+  }
 }
 
 vectors(false);

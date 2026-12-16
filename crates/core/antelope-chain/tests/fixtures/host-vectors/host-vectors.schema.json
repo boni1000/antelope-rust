@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "host-vectors.schema.json",
   "title": "Host function test vectors",
-  "description": "One file per WebAssembly host function. Draft 2 adds fixed-size pointers and void success.",
+  "description": "One WebAssembly host function per file. Draft 2 adds fixed-size pointers, void success, execution modes and runtime feature prerequisites.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "function", "signature", "activation", "args", "memory", "sources", "cases"],
@@ -11,6 +11,7 @@
       "if": { "properties": { "schema_version": { "const": 1 } } },
       "then": {
         "properties": {
+          "requires_feature": false,
           "args": { "items": { "not": { "required": ["fixed_bytes"] } } },
           "signature": { "properties": { "result": { "$ref": "#/$defs/valtype" } } },
           "cases": {
@@ -59,6 +60,16 @@
       }
     },
     "activation": { "$ref": "#/$defs/activation" },
+    "requires_feature": {
+      "description": "Additional protocol feature required at call time, independent of the import activation rule.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature_name", "feature_digest"],
+      "properties": {
+        "feature_name": { "type": "string", "minLength": 1 },
+        "feature_digest": { "$ref": "#/$defs/digest" }
+      }
+    },
     "args": {
       "description": "Logical arguments in call order. A variable span uses a pointer and length. Scalars and fixed-size pointers use one parameter.",
       "type": "array",

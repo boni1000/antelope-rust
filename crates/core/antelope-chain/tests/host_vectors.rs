@@ -124,6 +124,18 @@ const ED25519_VERIFY_BATCH: Vendored = Vendored {
     sha256_lf: "52d7e456fbb9b260b63fad4262548aacfb86ce4f885bbc9012a13ebd6480d7b9",
 };
 
+// Same genesis imports as the legacy files, but the key variant requires WEBAUTHN_KEY.
+const RECOVER_KEY_WEBAUTHN: Vendored = Vendored {
+    name: "recover_key_webauthn.json",
+    text: include_str!("fixtures/host-vectors/recover_key_webauthn.json"),
+    sha256_lf: "57d1202f93cc1e76545a5809c94b72f0d12c7d2c97cc8eaa166a1b62a74025e5",
+};
+const ASSERT_RECOVER_KEY_WEBAUTHN: Vendored = Vendored {
+    name: "assert_recover_key_webauthn.json",
+    text: include_str!("fixtures/host-vectors/assert_recover_key_webauthn.json"),
+    sha256_lf: "6b3c101a759cea3515c7799c3f5f31a8be4472d952a2d3a67c4e8e5da3be0012",
+};
+
 // Keep the fixture path, pinned digest, and case count together. Compile one test
 // per import so failures in one intrinsic don't mask the remaining functions.
 macro_rules! core_vectors {
@@ -474,6 +486,8 @@ enum ActiveFeatures {
     /// None, and only the genesis functions whitelisted. A function that works here needs no
     /// protocol feature.
     None,
+    /// Keep the genesis import whitelist; enable only the WebAuthn key variant.
+    WebauthnOnly,
     /// Every standard feature, without private-fork protocol features.
     Standard,
     /// Every standard feature and the one that activates `mldsa_verify`.
@@ -589,6 +603,10 @@ fn build_controller_with_tier(
 
     let (mut activated_digests, feature_mask): (Vec<Checksum256>, u32) = match features {
         ActiveFeatures::None => (Vec::new(), FEAT_GENESIS),
+        ActiveFeatures::WebauthnOnly => (
+            vec![ProtocolFeature::WebauthnKey.default_digest()],
+            FEAT_GENESIS,
+        ),
         ActiveFeatures::Standard
         | ActiveFeatures::StandardAndMldsa
         | ActiveFeatures::StandardAndModernCryptoV2 => (
@@ -616,7 +634,7 @@ fn build_controller_with_tier(
                     .map(|sig| sig.name.to_owned()),
             );
         }
-        ActiveFeatures::None | ActiveFeatures::Standard => {}
+        ActiveFeatures::None | ActiveFeatures::WebauthnOnly | ActiveFeatures::Standard => {}
     }
     let activated_set: BTreeSet<Checksum256> = activated_digests.iter().copied().collect();
     // Genesis supports K1/R1. The WebAuthn variant is decoded but not usable until activation.
@@ -841,6 +859,8 @@ struct RawFile {
     module: Option<String>,
     signature: RawSignature,
     activation: RawActivation,
+    #[serde(default)]
+    requires_feature: RawPrerequisite,
     args: Vec<RawArg>,
     memory: RawMemory,
     limits: Option<BTreeMap<String, serde_json::Value>>,
@@ -869,6 +889,18 @@ enum RawActivation {
     Genesis {
         note: Option<String>,
     },
+}
+
+// Missing means the file uses only the import's usual activation environment.
+// An explicit null, unknown name or unknown field must not silently select genesis.
+#[derive(Default, Deserialize)]
+#[serde(tag = "feature_name", deny_unknown_fields)]
+enum RawPrerequisite {
+    #[default]
+    #[serde(skip)]
+    None,
+    #[serde(rename = "WEBAUTHN_KEY")]
+    WebauthnKey { feature_digest: String },
 }
 
 #[derive(Deserialize)]
@@ -1088,6 +1120,7 @@ struct VectorFile {
     params: Vec<u8>,
     result: Option<u8>,
     activation: Activation,
+    requires_feature: Option<ProtocolFeature>,
     cases: Vec<Case>,
 }
 
@@ -1524,6 +1557,25 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         }
         RawActivation::Genesis { .. } => Activation::Genesis,
     };
+    let requires_feature = match &raw.requires_feature {
+        RawPrerequisite::None => None,
+        RawPrerequisite::WebauthnKey { feature_digest } => {
+            if raw.schema_version < 2 {
+                return Err("requires_feature requires schema v2".to_owned());
+            }
+            if activation != Activation::Genesis
+                || raw.module.as_deref().unwrap_or("env") != "env"
+                || !matches!(raw.function.as_str(), "recover_key" | "assert_recover_key")
+            {
+                return Err("WEBAUTHN_KEY requires a genesis recovery import".to_owned());
+            }
+            let feature = ProtocolFeature::WebauthnKey;
+            if *feature_digest != feature.default_digest().to_string() {
+                return Err("wrong feature_digest for WEBAUTHN_KEY".to_owned());
+            }
+            Some(feature)
+        }
+    };
 
     for (name, source) in &raw.sources {
         if !["standard", "oracle", "rule", "observed"].contains(&source.kind.as_str()) {
@@ -1618,6 +1670,7 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
         params,
         result,
         activation,
+        requires_feature,
         cases,
     })
 }
@@ -2133,12 +2186,16 @@ fn mismatches_on_this_thread(
     cases: &[Case],
 ) -> Vec<String> {
     let known = known_function(&file.module, &file.function).expect("known vector function");
-    // A genesis function is run on a chain with no protocol feature at all, so that a pass
-    // cannot depend on one.
+    // Prove genesis imports need no feature unless the call uses a gated key variant.
     if file.activation == Activation::Genesis {
         assert_eq!(known.features, ActiveFeatures::None);
     }
-    let mut chain = TierChain::new(tier, known.spec, known.features);
+    let features = match file.requires_feature {
+        None => known.features,
+        Some(ProtocolFeature::WebauthnKey) => ActiveFeatures::WebauthnOnly,
+        Some(other) => panic!("unsupported runtime prerequisite: {other:?}"),
+    };
+    let mut chain = TierChain::new(tier, known.spec, features);
     let mut wrong = Vec::new();
     for case in cases {
         match chain.run(file, case) {
@@ -2240,6 +2297,8 @@ fn vendored_vector_files_match_their_pinned_hashes() {
         &LMS_VERIFY,
         &BIP340_VERIFY,
         &ED25519_VERIFY_BATCH,
+        &RECOVER_KEY_WEBAUTHN,
+        &ASSERT_RECOVER_KEY_WEBAUTHN,
     ];
     for vendored in files.iter().chain(CORE_CRYPTO) {
         let lf_text = vendored.text.replace("\r\n", "\n");
@@ -2274,6 +2333,35 @@ fn assert_vectors_hold_on_every_tier(vendored: &Vendored, expected_cases: usize)
         wrong.join("\n")
     );
     file
+}
+
+#[test]
+fn webauthn_recovery_needs_activation_at_call_time_not_deployment() {
+    for (vendored, name) in [
+        (&RECOVER_KEY_WEBAUTHN, "recover_key"),
+        (&ASSERT_RECOVER_KEY_WEBAUTHN, "assert_recover_key"),
+    ] {
+        let mut file = assert_vectors_hold_on_every_tier(vendored, 19);
+        assert_eq!(file.function, name);
+        assert_eq!(file.activation, Activation::Genesis);
+        assert_eq!(
+            file.requires_feature.take(),
+            Some(ProtocolFeature::WebauthnKey)
+        );
+        // Deploy and run the same successful assertion with only the prerequisite removed.
+        let present = file
+            .cases
+            .iter()
+            .find(|case| case.id == "presence/present")
+            .unwrap();
+        for tier in TIERS {
+            let wrong = mismatches_on_tier(tier, &file, std::slice::from_ref(present));
+            assert!(
+                matches!(wrong.as_slice(), [e] if e.contains("observed Trap(Other)")),
+                "{tier:?} {name}: {wrong:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2857,6 +2945,34 @@ fn loader_never_runs_an_expectation_in_the_wrong_mode() {
         v["cases"][0]["applies_to"] = "other".into();
     });
     assert!(e.contains("applies_to mode not supported"), "{e}");
+}
+
+#[test]
+fn loader_rejects_invalid_runtime_prerequisites() {
+    let valid = serde_json::json!({
+        "feature_name": "WEBAUTHN_KEY",
+        "feature_digest": ProtocolFeature::WebauthnKey.default_digest().to_string(),
+    });
+    let err = load_error(|v| v["requires_feature"] = valid.clone());
+    assert!(err.contains("requires schema v2"), "{err}");
+    let err = load_error(|v| {
+        v["schema_version"] = 2.into();
+        v["requires_feature"] = valid;
+    });
+    assert!(err.contains("genesis recovery import"), "{err}");
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::json!({"feature_name":"UNKNOWN", "feature_digest":"00".repeat(32)}),
+        serde_json::json!({"feature_name":"WEBAUTHN_KEY", "feature_digest":"00".repeat(32)}),
+    ] {
+        let mut value: serde_json::Value = serde_json::from_str(RECOVER_KEY_WEBAUTHN.text).unwrap();
+        value["requires_feature"] = bad;
+        assert!(
+            load_value(&value).is_err(),
+            "accepted {}",
+            value["requires_feature"]
+        );
+    }
 }
 
 #[test]
