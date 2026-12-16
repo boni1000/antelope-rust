@@ -704,10 +704,10 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             None
         }
         IntrinsicId::RecoverKey => {
-            dispatch_recover_key(args, mem, view, backend.num_supported_key_types())?
+            dispatch_recover_key(args, mem, view, &|| backend.num_supported_key_types())?
         }
         IntrinsicId::AssertRecoverKey => {
-            dispatch_assert_recover_key(args, mem, view, backend.num_supported_key_types())?
+            dispatch_assert_recover_key(args, mem, view, &|| backend.num_supported_key_types())?
         }
         IntrinsicId::K1Recover => dispatch_k1_recover(args, mem, view)?,
         IntrinsicId::Sha3 => {
@@ -750,7 +750,7 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             }
         }
         IntrinsicId::ModExp => {
-            dispatch_mod_exp(args, mem, view, backend.is_speculative_block(), &|| {
+            dispatch_mod_exp(args, mem, view, &|| backend.is_speculative_block(), &|| {
                 backend
                     .check_deadline()
                     .map_err(|_| HostError::DeadlineExceeded)
@@ -991,7 +991,7 @@ fn dispatch_recover_key(
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
-    num_supported_key_types: u32,
+    num_supported_key_types: &dyn Fn() -> u32,
 ) -> Result<Option<u64>, HostError> {
     let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -1006,7 +1006,7 @@ fn dispatch_recover_key(
         reason: format!("invalid packed signature: {e}"),
     })?;
     let sig_which = wire_key_type_index(&wire_sig);
-    if sig_which >= num_supported_key_types {
+    if sig_which >= num_supported_key_types() {
         return Err(HostError::Crypto {
             reason: "Unactivated signature type used during recover_key".to_owned(),
         });
@@ -1090,7 +1090,7 @@ fn dispatch_assert_recover_key(
     args: &[u64],
     mem: &[u8],
     view: LinearMemoryView,
-    num_supported_key_types: u32,
+    num_supported_key_types: &dyn Fn() -> u32,
 ) -> Result<Option<u64>, HostError> {
     let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -1108,12 +1108,12 @@ fn dispatch_assert_recover_key(
     let wire_pub = WirePublicKey::fc_decode(&mut pub_reader).map_err(|e| HostError::Crypto {
         reason: format!("invalid packed public key: {e}"),
     })?;
-    if wire_key_type_index(&wire_sig) >= num_supported_key_types {
+    if wire_key_type_index(&wire_sig) >= num_supported_key_types() {
         return Err(HostError::Crypto {
             reason: "Unactivated signature type used during assert_recover_key".to_owned(),
         });
     }
-    if wire_pubkey_type_index(&wire_pub) >= num_supported_key_types {
+    if wire_pubkey_type_index(&wire_pub) >= num_supported_key_types() {
         return Err(HostError::Crypto {
             reason: "Unactivated key type used when creating assert_recover_key".to_owned(),
         });
@@ -1192,7 +1192,7 @@ fn dispatch_mod_exp(
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
-    is_speculative_block: bool,
+    is_speculative_block: &dyn Fn() -> bool,
     check_deadline: &dyn Fn() -> Result<(), HostError>,
 ) -> Result<Option<u64>, HostError> {
     // crypto.cpp:156-194: base, exp, modulus, out -> i32 (0=ok, -1=fail)
@@ -1205,7 +1205,7 @@ fn dispatch_mod_exp(
         &mem[base_r],
         &mem[exp_r],
         &mem[mod_r],
-        is_speculative_block,
+        is_speculative_block(),
         check_deadline,
     )? {
         Some(res) if out_r.len() >= res.len() => {

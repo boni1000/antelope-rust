@@ -1022,10 +1022,7 @@ impl<B: HostBackend> HostRuntime<B> {
         mem: &mut [u8],
         view: LinearMemoryView,
     ) -> Result<Option<u64>, HostError> {
-        let capture = self.backend.contracts_console();
-        dispatch_console_id_impl(id, args, mem, view, capture, &mut |text| {
-            self.backend.console_append(text);
-        })
+        dispatch_console_id_impl(id, args, mem, view, &mut self.backend)
     }
 
     #[inline(never)]
@@ -1991,95 +1988,109 @@ fn validate_packed_transaction(bytes: &[u8]) -> Result<(), HostError> {
     Ok(())
 }
 
+trait ConsoleHostHooks {
+    fn contracts_console(&self) -> bool;
+    fn console_append(&mut self, text: &str);
+}
+
+impl<B: HostBackend> ConsoleHostHooks for B {
+    fn contracts_console(&self) -> bool {
+        HostBackend::contracts_console(self)
+    }
+
+    fn console_append(&mut self, text: &str) {
+        HostBackend::console_append(self, text);
+    }
+}
+
 #[inline(never)]
 fn dispatch_console_id_impl(
     id: IntrinsicId,
     args: &[u64],
     mem: &[u8],
     view: LinearMemoryView,
-    capture: bool,
-    console_append: &mut dyn FnMut(&str),
+    hooks: &mut dyn ConsoleHostHooks,
 ) -> Result<Option<u64>, HostError> {
     match id {
         IntrinsicId::Prints => {
             let cstr =
                 GuardPageSemantics::validate_cstr(mem, view.has_memory_section, args[0] as u32)?;
-            if capture {
+            if hooks.contracts_console() {
                 let s = String::from_utf8_lossy(cstr);
-                console_append(&s);
+                hooks.console_append(&s);
             }
             Ok(None)
         }
         IntrinsicId::PrintsL => {
             let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-            if capture {
+            if hooks.contracts_console() {
                 let s = String::from_utf8_lossy(&mem[r]);
-                console_append(&s);
+                hooks.console_append(&s);
             }
             Ok(None)
         }
         IntrinsicId::Printi => {
-            if capture {
-                console_append(&(args[0] as i64).to_string());
+            if hooks.contracts_console() {
+                hooks.console_append(&(args[0] as i64).to_string());
             }
             Ok(None)
         }
         IntrinsicId::Printui => {
-            if capture {
-                console_append(&args[0].to_string());
+            if hooks.contracts_console() {
+                hooks.console_append(&args[0].to_string());
             }
             Ok(None)
         }
         IntrinsicId::Printi128 => {
             let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-            if capture {
+            if hooks.contracts_console() {
                 let v = i128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
-                console_append(&v.to_string());
+                hooks.console_append(&v.to_string());
             }
             Ok(None)
         }
         IntrinsicId::Printui128 => {
             let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-            if capture {
+            if hooks.contracts_console() {
                 let v = u128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
-                console_append(&v.to_string());
+                hooks.console_append(&v.to_string());
             }
             Ok(None)
         }
         IntrinsicId::Printsf => {
-            if capture {
+            if hooks.contracts_console() {
                 let v = f32::from_bits(F32Bits(args[0] as u32).0);
-                console_append(&format!("{v:.6e}"));
+                hooks.console_append(&format!("{v:.6e}"));
             }
             Ok(None)
         }
         IntrinsicId::Printdf => {
-            if capture {
+            if hooks.contracts_console() {
                 let v = f64::from_bits(F64Bits(args[0]).0);
-                console_append(&format!("{v:.15e}"));
+                hooks.console_append(&format!("{v:.15e}"));
             }
             Ok(None)
         }
         IntrinsicId::Printqf => {
             let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-            if capture {
+            if hooks.contracts_console() {
                 let lo = u64::from_le_bytes(mem[r.start..r.start + 8].try_into().unwrap());
                 let hi = u64::from_le_bytes(mem[r.start + 8..r.end].try_into().unwrap());
                 let approx = f64::from_bits(f128_to_f64(F128Bits([lo, hi])).0);
-                console_append(&format!("{approx:.15e}"));
+                hooks.console_append(&format!("{approx:.15e}"));
             }
             Ok(None)
         }
         IntrinsicId::Printn => {
-            if capture {
-                console_append(&Name::from_raw(args[0]).to_string());
+            if hooks.contracts_console() {
+                hooks.console_append(&Name::from_raw(args[0]).to_string());
             }
             Ok(None)
         }
         IntrinsicId::Printhex => {
             let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-            if capture {
-                console_append(&hex::encode(&mem[r]));
+            if hooks.contracts_console() {
+                hooks.console_append(&hex::encode(&mem[r]));
             }
             Ok(None)
         }
