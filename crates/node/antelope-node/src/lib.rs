@@ -66,12 +66,16 @@ pub mod wormwire;
 pub mod zstd_segment;
 
 pub use antelope_chain::{
+    ActionAdmissionContext, ActionAdmissionError, ActionAdmissionHook, ActionAdmissionRefusal,
+    ActionAdmissionRegistry, ActionAdmissionRegistryError, ActionEntryKind,
+    ActionReceiptExtensionContext, ActionReceiptExtensionError, ActionReceiptExtensionHook,
     CORE_NATIVE_ACTIONS, CoreNativeAction, CoreNativeActionSpec, CoreNativeAuthRule,
     DeclaredNativeActionOverride, MAX_SHIP_ROW_BYTES, ModuleShipEncodeError, ModuleShipRowEncoder,
-    ModuleShipTable, NativeActionContext, NativeActionHandler, NativeActionOutput,
-    NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
-    NativeActionRegistryError, NativeActionState, ProfileNativeActionOverrides, ProfileShipTables,
-    ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff, ShipTableRegistry,
+    ModuleShipTable, ModuleTableReadView, NativeActionContext, NativeActionHandler,
+    NativeActionOutput, NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
+    NativeActionRegistryError, NativeActionState, ProfileActionHooks, ProfileNativeActionOverrides,
+    ProfileShipTables, ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff,
+    ShipTableRegistry,
 };
 pub use antelope_state::{
     CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,

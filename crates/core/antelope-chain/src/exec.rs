@@ -51,6 +51,7 @@ use antelope_wasm_wasmtime::{
 use serde::{Deserialize, Serialize};
 
 use crate::access_log::{TxAccessCollector, TxAccessRecord};
+use crate::action_admission::{ActionAdmissionRegistry, ActionEntryKind};
 use crate::authority::{
     AuthCheckConfig, DeferredTxLookupRecord, EOSIO_ACCOUNT, PermissionLookup, PermissionRecord,
     SystemAccounts, check_actions_authorization_dry_run_for_system,
@@ -1627,6 +1628,7 @@ impl TxPolicyProposals {
 pub struct LegacyBlockExecutor {
     wasm_cache: PreparedCache,
     native_action_registry: Arc<NativeActionRegistry>,
+    action_admission_registry: Arc<ActionAdmissionRegistry>,
     contracts_console: bool,
     capture_tx_access_log: bool,
 }
@@ -1660,6 +1662,7 @@ impl LegacyBlockExecutor {
         Ok(Self {
             wasm_cache: PreparedCache::new(tier, wasm_cfg, cranelift_cache_dir)?,
             native_action_registry: NativeActionRegistry::spring_shared(),
+            action_admission_registry: ActionAdmissionRegistry::spring_shared(),
             contracts_console: false,
             capture_tx_access_log: false,
         })
@@ -1675,6 +1678,18 @@ impl LegacyBlockExecutor {
     #[must_use]
     pub const fn native_action_registry(&self) -> &Arc<NativeActionRegistry> {
         &self.native_action_registry
+    }
+
+    /// Configures the startup [`ActionAdmissionRegistry`] used for pre-dispatch action admission
+    /// and receipt extensions during legacy DPoS replay.
+    pub fn set_action_admission_registry(&mut self, registry: Arc<ActionAdmissionRegistry>) {
+        self.action_admission_registry = registry;
+    }
+
+    /// Returns the active [`ActionAdmissionRegistry`] backing this legacy executor.
+    #[must_use]
+    pub const fn action_admission_registry(&self) -> &Arc<ActionAdmissionRegistry> {
+        &self.action_admission_registry
     }
 
     /// Enables or disables contract console output capture (`prints*`).
@@ -1740,6 +1755,8 @@ impl LegacyBlockExecutor {
             .verify_binding_matches_spec_profile(spec.extensions.profile.as_str(), block_num)?;
         self.native_action_registry
             .verify_dispatch_allowed_for_spec_at(spec.extensions.profile.as_str(), block_num)?;
+        self.action_admission_registry
+            .verify_dispatch_allowed_for_spec_at(spec.extensions.profile.as_str(), block_num)?;
         let pending_slot = header.timestamp;
         let pending_block_time_us =
             spec.timing
@@ -1780,6 +1797,7 @@ impl LegacyBlockExecutor {
             updated_features.as_ref().unwrap_or(features),
             rule_flags,
             &self.native_action_registry,
+            &self.action_admission_registry,
             &active_schedule.producers,
             &proposal_base.producers,
             proposal_base.version.wrapping_add(1),
@@ -1937,6 +1955,21 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                 tx_session.undo()?;
                 exec_env.invalidate_all_caches();
                 (None, Some(reason), None)
+            }
+            Err(TxExecError::Permanent(ChainError::ActionAdmissionRefused {
+                code,
+                reason,
+                ..
+            })) => {
+                // Refused `onblock` behaves identically to a failed `onblock` today: rolls back
+                // cleanly without stopping block validation.
+                tx_session.undo()?;
+                exec_env.invalidate_all_caches();
+                (
+                    None,
+                    Some(format!("action admission refused (code {code}): {reason}")),
+                    None,
+                )
             }
             Err(non_det_err) => {
                 tx_session.undo()?;
@@ -2191,12 +2224,16 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         return Err(e);
                     }
                     Err(TxExecError::Permanent(exec_err)) => {
-                        if !matches!(exec_err, ChainError::ValidationFailed { .. }) {
+                        if !exec_err.is_deterministic_tx_failure() {
                             return Err(exec_err);
                         }
                         inner.undo()?;
                         exec_env.invalidate_all_caches();
 
+                        let failed_error_code = match &exec_err {
+                            ChainError::ActionAdmissionRefused { code, .. } => *code,
+                            _ => 0,
+                        };
                         let failed_trace = TransactionTrace {
                             id: *trx_id,
                             block_num,
@@ -2209,7 +2246,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                         let failed_extras = ShipTraceExtras {
                             partial_header: dtrx_partial_header.clone(),
                             except: Some(exec_err.to_string()),
-                            error_code: Some(0),
+                            error_code: Some(failed_error_code),
                             elapsed_us: sched_t0.elapsed().as_micros() as i64,
                             ..ShipTraceExtras::default()
                         };
@@ -2341,7 +2378,7 @@ fn execute_validated_block_body<B: FinalizedBackend>(
                                     return Err(e);
                                 }
                                 Err(TxExecError::Permanent(onerror_err)) => {
-                                    if !matches!(onerror_err, ChainError::ValidationFailed { .. }) {
+                                    if !onerror_err.is_deterministic_tx_failure() {
                                         return Err(onerror_err);
                                     }
                                     onerror_sess.undo()?;
@@ -2512,6 +2549,7 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     deep_event_sink: Option<Box<dyn DeepEventSink>>,
     wasm_cache: PreparedCache,
     native_action_registry: Arc<NativeActionRegistry>,
+    action_admission_registry: Arc<ActionAdmissionRegistry>,
     contracts_console: bool,
     emit_ship_deltas: bool,
     ship_table_registry: Arc<ShipTableRegistry>,
@@ -2607,6 +2645,32 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub const fn native_action_registry(&self) -> &Arc<NativeActionRegistry> {
         &self.native_action_registry
+    }
+
+    /// Configures the immutable startup [`ActionAdmissionRegistry`] for this controller, failing
+    /// closed if the registry's profile does not match `self.spec.extensions.profile`.
+    pub fn set_action_admission_registry(
+        &mut self,
+        registry: Arc<ActionAdmissionRegistry>,
+    ) -> Result<(), ChainError> {
+        registry.verify_matches_spec_profile(self.spec.extensions.profile.as_str())?;
+        self.action_admission_registry = registry;
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::set_action_admission_registry`].
+    pub fn with_action_admission_registry(
+        mut self,
+        registry: Arc<ActionAdmissionRegistry>,
+    ) -> Result<Self, ChainError> {
+        self.set_action_admission_registry(registry)?;
+        Ok(self)
+    }
+
+    /// Returns the active [`ActionAdmissionRegistry`] backing this controller.
+    #[must_use]
+    pub const fn action_admission_registry(&self) -> &Arc<ActionAdmissionRegistry> {
+        &self.action_admission_registry
     }
 
     /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
@@ -2799,6 +2863,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             deep_event_sink: None,
             wasm_cache,
             native_action_registry: NativeActionRegistry::spring_shared(),
+            action_admission_registry: ActionAdmissionRegistry::spring_shared(),
             contracts_console: false,
             emit_ship_deltas: true,
             ship_table_registry: ShipTableRegistry::spring_shared(),
@@ -3747,6 +3812,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         opts: &SpeculativeTrxOptions,
     ) -> Result<TransactionTrace, ChainError> {
         let block_num = self.header_state.block_num().saturating_add(1);
+        self.action_admission_registry
+            .verify_dispatch_allowed_for_spec_at(
+                self.spec.extensions.profile.as_str(),
+                block_num,
+            )?;
         if opts
             .cancel
             .as_ref()
@@ -4143,6 +4213,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             &self.features,
             rule_flags,
             &self.native_action_registry,
+            &self.action_admission_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -4422,6 +4493,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 1. Verify block signatures & `transaction_mroot` (`controller.cpp:4289`).
         let block_num = block.block_num();
+        self.action_admission_registry
+            .verify_dispatch_allowed_for_spec_at(
+                self.spec.extensions.profile.as_str(),
+                block_num,
+            )?;
         reject_wallet_block_signatures(block_num, block)?;
         validate_block_signatures_for_spec(block_num, block, &self.spec)?;
         let block_pre_matched = pre_recovered.is_some_and(|pb| pb.matches_block_receipts(block));
@@ -4626,6 +4702,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             next_features_ref,
             rule_flags,
             &self.native_action_registry,
+            &self.action_admission_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -5142,6 +5219,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 block_num: u32::MAX,
                 reason: "block_num overflow during block production".into(),
             })?;
+        self.action_admission_registry
+            .verify_dispatch_allowed_for_spec_at(
+                self.spec.extensions.profile.as_str(),
+                block_num,
+            )?;
         let pending_slot = req.slot;
         let pending_block_time_us = self
             .spec
@@ -5344,6 +5426,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             next_features_ref,
             rule_flags,
             &self.native_action_registry,
+            &self.action_admission_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -5406,6 +5489,21 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
                     (None, Some(reason), None)
+                }
+                Err(TxExecError::Permanent(ChainError::ActionAdmissionRefused {
+                    code,
+                    reason,
+                    ..
+                })) => {
+                    // Refused `onblock` behaves identically to a failed `onblock` today: rolls
+                    // back cleanly without stopping block production.
+                    tx_session.undo()?;
+                    exec_env.invalidate_all_caches();
+                    (
+                        None,
+                        Some(format!("action admission refused (code {code}): {reason}")),
+                        None,
+                    )
                 }
                 Err(non_det_err) => {
                     tx_session.undo()?;
@@ -6231,6 +6329,7 @@ struct BlockExecEnv<'a> {
     features: &'a FeatureSet,
     rule_flags: RuleFlags,
     native_action_registry: &'a NativeActionRegistry,
+    action_admission_registry: &'a ActionAdmissionRegistry,
     active_producers: &'a [ProducerAuthority],
     last_proposed_producers: &'a [ProducerAuthority],
     next_proposer_version: u32,
@@ -6323,6 +6422,7 @@ impl<'a> BlockExecEnv<'a> {
         features: &'a FeatureSet,
         rule_flags: RuleFlags,
         native_action_registry: &'a NativeActionRegistry,
+        action_admission_registry: &'a ActionAdmissionRegistry,
         active_producers: &'a [ProducerAuthority],
         last_proposed_producers: &'a [ProducerAuthority],
         next_proposer_version: u32,
@@ -6351,6 +6451,7 @@ impl<'a> BlockExecEnv<'a> {
             features,
             rule_flags,
             native_action_registry,
+            action_admission_registry,
             active_producers,
             last_proposed_producers,
             next_proposer_version,
@@ -8375,6 +8476,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             Cow::Borrowed(act),
             act.account,
             Name::EMPTY,
+            ActionEntryKind::ContextFree,
             true,
             read_only,
             publication_time_us,
@@ -8395,6 +8497,12 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
     }
 
     // 2. Execute pre-scheduled top-level actions (ordinals `cfa_len+1..=cfa_len+act_len`).
+    let top_level_entry_kind = match billing_mode {
+        TxCpuBillingMode::ImplicitOnblock => ActionEntryKind::OnBlock,
+        TxCpuBillingMode::ValidateOnerror { .. } => ActionEntryKind::OnError,
+        _ if is_scheduled => ActionEntryKind::Deferred,
+        _ => ActionEntryKind::Input,
+    };
     for (idx, act) in trx.actions[..act_len].iter().enumerate() {
         let first_ordinal = (cfa_len.saturating_add(idx) as u32) + 1;
         let receiver = initial_receiver_override.unwrap_or(act.account);
@@ -8408,6 +8516,7 @@ fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
             Cow::Borrowed(act),
             receiver,
             Name::EMPTY,
+            top_level_entry_kind,
             false,
             read_only,
             publication_time_us,
@@ -8873,6 +8982,7 @@ fn execute_action_tree<B: FinalizedBackend>(
     act: Cow<'_, Action>,
     initial_receiver: Name,
     sender: Name,
+    initial_entry_kind: ActionEntryKind,
     context_free: bool,
     read_only: bool,
     publication_time_us: i64,
@@ -9087,6 +9197,41 @@ fn execute_action_tree<B: FinalizedBackend>(
         //    validation metadata ONLY for `<system>::setcode` (never on regular token/AMM actions!).
         let system_account = env.system_accounts.system_account;
         let is_native_eosio = cur_receiver == system_account && act.account == system_account;
+        if is_native_eosio && read_only && is_read_only_disallowed_native_action(act.name) {
+            return Err(TxExecError::Permanent(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("{} not allowed in read-only transaction", act.name),
+            }));
+        }
+        let cur_entry_kind = if idx == 1 {
+            initial_entry_kind
+        } else {
+            ActionEntryKind::Notification
+        };
+        // Pre-dispatch profile action admission hook: single null-pointer test on Spring (zero
+        // dynamic call, zero closure, zero lookup). Runs after core pre-checks and strictly before
+        // native/WASM dispatch; can only restrict, never admit what core refuses.
+        if let Some(admission_hook) = env.action_admission_registry.admission_hook() {
+            env.action_admission_registry.run_admission(
+                admission_hook,
+                state,
+                act,
+                cur_receiver,
+                cur_sender,
+                cur_entry_kind,
+                context_free,
+                cur_ordinal,
+                cur_creator,
+                recurse_depth,
+                *trx_id,
+                env.block_num,
+                env.pending_slot,
+                env.pending_block_time_us,
+                env.rule_flags,
+                env.features.registry(),
+                env.system_accounts,
+            )?;
+        }
         let has_native_handler = has_native_action_handler(env.system_accounts, cur_receiver, act);
         if has_native_handler && let Some(filters) = active_filters {
             filters
@@ -9095,12 +9240,6 @@ fn execute_action_tree<B: FinalizedBackend>(
         }
         let mut skip_wasm = false;
         let receiver_meta_post_native = if is_native_eosio {
-            if read_only && is_read_only_disallowed_native_action(act.name) {
-                return Err(TxExecError::Permanent(ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!("{} not allowed in read-only transaction", act.name),
-                }));
-            }
             let is_setcode = act.name == NATIVE_ACTION_SETCODE;
             let native_out = if is_setcode {
                 let wasm_cfg_for_setcode = env.global_props(state)?.1;
@@ -9694,6 +9833,35 @@ fn execute_action_tree<B: FinalizedBackend>(
             code_sequence: VarUint32(first_code_seq),
             abi_sequence: VarUint32(first_abi_seq),
         };
+        // Post-execution profile receipt extension hook: single null-pointer test on Spring.
+        // Strictly additive, length-bounded, domain-separated; never alters core receipt fields.
+        let receipt_extension =
+            if let Some(receipt_hook) = env.action_admission_registry.receipt_extension_hook() {
+                env.action_admission_registry.run_receipt_extension(
+                    receipt_hook,
+                    state,
+                    act,
+                    cur_receiver,
+                    cur_sender,
+                    cur_entry_kind,
+                    context_free,
+                    cur_ordinal,
+                    cur_creator,
+                    recurse_depth,
+                    *trx_id,
+                    env.block_num,
+                    env.pending_slot,
+                    env.pending_block_time_us,
+                    env.rule_flags,
+                    env.features.registry(),
+                    env.system_accounts,
+                    &receipt,
+                    &return_value,
+                    &action_ram_deltas,
+                )?
+            } else {
+                None
+            };
         let trace_act = if idx == notified_queue.len() {
             act_slot
                 .take()
@@ -9707,6 +9875,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             creator_action_ordinal: cur_creator,
             closest_unnotified_ancestor_action_ordinal: cur_closest_unnotified,
             receipt: Some(receipt),
+            receipt_extension,
             receiver: cur_receiver,
             act: trace_act,
             context_free,
@@ -9758,6 +9927,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 Cow::Owned(cfa_act),
                 cfa_account,
                 cfa_sender,
+                ActionEntryKind::ContextFreeInline,
                 true,
                 read_only,
                 publication_time_us,
@@ -9789,6 +9959,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 Cow::Owned(inl_act),
                 inl_account,
                 inl_sender,
+                ActionEntryKind::Inline,
                 false,
                 read_only,
                 publication_time_us,

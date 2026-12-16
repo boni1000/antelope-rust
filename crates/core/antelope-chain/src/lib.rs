@@ -5,6 +5,7 @@
 //! Layer 2 (`antelope-state`, `antelope-snapshot`), and Layer 4 peer (`antelope-finality`).
 
 pub mod access_log;
+pub mod action_admission;
 pub mod authority;
 pub mod controller;
 pub mod deep_hooks;
@@ -23,6 +24,12 @@ pub mod subjective_billing;
 pub mod trx;
 
 pub use access_log::{TxAccessCollector, TxAccessRecord, transaction_status_str};
+pub use action_admission::{
+    ActionAdmissionContext, ActionAdmissionError, ActionAdmissionHook, ActionAdmissionRefusal,
+    ActionAdmissionRegistry, ActionAdmissionRegistryError, ActionEntryKind,
+    ActionReceiptExtensionContext, ActionReceiptExtensionError, ActionReceiptExtensionHook,
+    ModuleTableReadView, ModuleTableRowVisitor, ProfileActionHooks, ScopedModuleTableView,
+};
 pub use antelope_wasm_wasmtime::{CodeCacheBinding, CodeCacheBindingError};
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,

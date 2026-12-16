@@ -84,6 +84,22 @@ pub enum ChainError {
         /// Diagnostic failure description.
         reason: String,
     },
+    /// Deterministic pre-dispatch action admission refusal returned by the active profile module's
+    /// admission hook.
+    ///
+    /// Treated identically to [`Self::ValidationFailed`] as an ordinary deterministic transaction
+    /// failure: never skips an action and continues, rolls back implicit `onblock` without
+    /// stopping block production or validation, triggers `eosio::onerror`/`HardFail` on deferred
+    /// transactions, and is never treated as a local fault.
+    #[error("action admission refused at height {block_num} (code {code}): {reason}")]
+    ActionAdmissionRefused {
+        /// Failing block height.
+        block_num: u32,
+        /// Deterministic numeric refusal code returned by the profile admission hook.
+        code: u64,
+        /// Deterministic human-readable refusal reason.
+        reason: String,
+    },
     /// Local-policy actor/contract/action/key filter list rejection (`3130001..=3130006`).
     ///
     /// Only emitted during speculative transaction admission and local block production;
@@ -157,6 +173,16 @@ impl ChainError {
     #[must_use]
     pub const fn is_local_fault(&self) -> bool {
         matches!(self, Self::LocalFault { .. })
+    }
+
+    /// Returns `true` iff this error is an ordinary deterministic consensus transaction failure
+    /// (as opposed to a local fault, storage error, or local policy filter rejection).
+    #[must_use]
+    pub const fn is_deterministic_tx_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::ValidationFailed { .. } | Self::ActionAdmissionRefused { .. }
+        )
     }
 }
 
