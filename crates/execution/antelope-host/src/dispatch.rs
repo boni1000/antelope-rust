@@ -2301,7 +2301,7 @@ mod tests {
             let sig = packed_webauthn_assertion(&digest, origin, b"");
             mem[300..300 + sig.len()].copy_from_slice(&sig);
 
-            // A control with a relying party ID, to learn the recovered point.
+            // A control with a relying party ID, to learn the signer's point.
             let control =
                 packed_webauthn_assertion(&digest, "https://example.invalid", b"example.invalid");
             mem[1300..1300 + control.len()].copy_from_slice(&control);
@@ -2328,7 +2328,8 @@ mod tests {
             // Variant tag, 33-byte point, presence, zero-length relying party ID.
             assert_eq!(packed_len, 36, "{origin}");
             assert_eq!(mem[1000], 2, "{origin}");
-            assert_eq!(mem[1001], 0x02 | (mem[1001] & 1), "{origin}");
+            // Both assertions are signed by the same key, so they recover the same point.
+            assert_eq!(&mem[1001..1034], &mem[2301..2334], "{origin}");
             assert_eq!(&mem[1034..1036], &[1, 0], "{origin}");
             assert_eq!(&mem[1036..1064], &[0xee; 28], "{origin}");
 
