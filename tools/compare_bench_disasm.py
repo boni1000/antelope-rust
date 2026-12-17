@@ -247,6 +247,10 @@ def _replace_trailing_hex_comment(
     return text
 
 
+# Linker-generated anonymous rustc `.rodata` symbol (`anon.<32-hex-hash>.<cgu-index>`).
+RUSTC_ANON_SYM_RE = re.compile(r"^anon\.[0-9a-fA-F]{32}\.\d+$")
+
+
 def _normalize_target_symbol(
     raw_sym: str,
     target_addr: int,
@@ -272,6 +276,13 @@ def _normalize_target_symbol(
         return f"<SELF{off_part}>"
     if sym_part.startswith("."):
         return f"<{sym_part}+REL>"
+    # GNU objdump ELF GOT/PLT slot offsets (`_DYNAMIC+0x...`) and anonymous rustc `.rodata`
+    # pool entries (`anon.<32-hex-hash>.<n>+0x...`) shift whenever unrelated symbols or strings
+    # are added to the binary; normalize only those two shapes while keeping named targets exact.
+    if off_part and sym_clean == "_DYNAMIC":
+        return "<_DYNAMIC+REL>"
+    if off_part and RUSTC_ANON_SYM_RE.fullmatch(sym_clean):
+        return "<anon+REL>"
     return f"<{sym_clean}{off_part}>"
 
 
@@ -1113,29 +1124,34 @@ def run_self_test() -> None:
     assert pdb_addr_to_sym[0x140001000 + 24576] == "antelope_host::backend::local_helper_id"
     assert pdb_addr_to_sym[0x140001000 + 25000] == "memcpy"
 
-    # 7. GNU objdump ELF normalization: trailing `.llvm.<digits>` suffixes on `anon.<hash>.<idx>`
-    #    labels and balanced nested `<...>` Rust trait/generic paths, plus negative DIFF checks.
+    # 7. GNU objdump ELF normalization: `_DYNAMIC+0x...` GOT offsets, anonymous rustc
+    #    `anon.<32-hex>.<n>[.llvm.<digits>]+0x...` `.rodata` labels, and balanced nested `<...>`
+    #    Rust trait/generic paths, while keeping named targets strictly compared.
     elf_base_disasm = """
 0000000000733b60 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns>:
   733b60:	push   %rbp
   733b61:	lea    0x1a010(%rip),%rdi        # 74db78 <anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.16888788522136170486+0x19e2>
-  733b68:	test   %rdi,%rdi
-  733b6b:	je     733b78 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x18>
-  733b6d:	call   1410000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
-  733b78:	pop    %rbp
-  733b79:	ret
-  733b7a:	nopl   0x0(%rax)
+  733b68:	lea    0x1a020(%rip),%rsi        # 74db90 <named_const_table+0x10>
+  733b6f:	call   *0x1200(%rip)             # 734d75 <_DYNAMIC+0x380>
+  733b75:	test   %rdi,%rdi
+  733b78:	je     733b85 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x25>
+  733b7a:	call   1410000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
+  733b85:	pop    %rbp
+  733b86:	ret
+  733b87:	nopl   0x0(%rax)
 """
     elf_pr_same_disasm = """
 0000000000733cb0 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns>:
   733cb0:	push   %rbp
-  733cb1:	lea    0x2b120(%rip),%rdi        # 75edd8 <anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.9858047787445617060+0x19e2>
-  733cb8:	test   %rdi,%rdi
-  733cbb:	je     733cc8 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x18>
-  733cbd:	call   1420000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
-  733cc8:	pop    %rbp
-  733cc9:	ret
-  733cca:	xchg   %ax,%ax
+  733cb1:	lea    0x2b120(%rip),%rdi        # 75edd8 <anon.163a614ebc7ac09090d9bfd5ee6bfc53.46.llvm.9858047787445617060+0x28d2>
+  733cb8:	lea    0x2b130(%rip),%rsi        # 75edf0 <named_const_table+0x10>
+  733cbf:	call   *0x1400(%rip)             # 7350c5 <_DYNAMIC+0x398>
+  733cc5:	test   %rdi,%rdi
+  733cc8:	je     733cd5 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x25>
+  733cca:	call   1420000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
+  733cd5:	pop    %rbp
+  733cd6:	ret
+  733cd7:	xchg   %ax,%ax
 """
     elf_base_fn = _select_matching_function(
         parse_objdump_functions(elf_base_disasm), "HostCurrentTimeWorkload", "elf_base"
@@ -1144,10 +1160,16 @@ def run_self_test() -> None:
         parse_objdump_functions(elf_pr_same_disasm), "HostCurrentTimeWorkload", "elf_same"
     )
     elf_same_norm = normalize_function(elf_base_fn)
-    assert "je <ADDR> <SELF+0x18>" in elf_same_norm, f"nested SELF branch malformed: {elf_same_norm}"
-    assert any(
-        "<anon.f9135d1f20fda632d1cc286862a5b1a7.92+0x19e2>" in line for line in elf_same_norm
-    ), f"anon label not normalized cleanly: {elf_same_norm}"
+    assert "je <ADDR> <SELF+0x25>" in elf_same_norm, f"nested SELF branch malformed: {elf_same_norm}"
+    assert any("# <ADDR> <anon+REL>" in line for line in elf_same_norm), (
+        f"anon label not normalized cleanly: {elf_same_norm}"
+    )
+    assert any("# <ADDR> <_DYNAMIC+REL>" in line for line in elf_same_norm), (
+        f"_DYNAMIC offset not normalized cleanly: {elf_same_norm}"
+    )
+    assert any("# <ADDR> <named_const_table+0x10>" in line for line in elf_same_norm), (
+        f"named target must be preserved verbatim: {elf_same_norm}"
+    )
     elf_same_res = compare_functions("HostCurrentTimeWorkload", elf_base_fn, elf_same_fn)
     assert elf_same_res.identical, f"expected ELF IDENTICAL, got {elf_same_res.diff_lines}"
     assert elf_same_res.alignment_shifted
@@ -1161,32 +1183,58 @@ def run_self_test() -> None:
     )
     assert not compare_functions("HostCurrentTimeWorkload", elf_base_fn, elf_diff_insn_fn).identical
 
-    # 7b. Negative ELF test: same instruction pointing at a different `anon` index must report DIFF.
-    elf_diff_anon_idx_fn = _select_matching_function(
+    # 7b. Negative ELF test: different named target in comment must report DIFF.
+    elf_diff_named_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("<named_const_table+0x10>", "<other_const_table+0x10>")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_named",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_named_fn
+    ).identical
+
+    # 7c. Negative ELF test: same named target with a different offset must report DIFF.
+    elf_diff_named_off_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("<named_const_table+0x10>", "<named_const_table+0x20>")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_named_off",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_named_off_fn
+    ).identical
+
+    # 7d. Negative ELF test: `_DYNAMIC+0x...` replaced by a named symbol must report DIFF.
+    elf_diff_dyn_vs_named_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("<_DYNAMIC+0x398>", "<custom_got_sym+0x398>")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_dyn_vs_named",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_dyn_vs_named_fn
+    ).identical
+
+    # 7e. Negative ELF test: non-32-hex `anon.*` label must NOT be collapsed into `<anon+REL>`.
+    elf_diff_fake_anon_fn = _select_matching_function(
         parse_objdump_functions(
             elf_pr_same_disasm.replace(
-                "anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.",
-                "anon.f9135d1f20fda632d1cc286862a5b1a7.93.llvm.",
+                "anon.163a614ebc7ac09090d9bfd5ee6bfc53.46.llvm.9858047787445617060+0x28d2",
+                "anon.not32hex.46+0x28d2",
             )
         ),
         "HostCurrentTimeWorkload",
-        "elf_diff_anon_idx",
+        "elf_diff_fake_anon",
     )
     assert not compare_functions(
-        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_anon_idx_fn
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_fake_anon_fn
     ).identical
 
-    # 7c. Negative ELF test: same `anon` label with a different offset must report DIFF.
-    elf_diff_offset_fn = _select_matching_function(
-        parse_objdump_functions(elf_pr_same_disasm.replace("+0x19e2>", "+0x19e4>")),
-        "HostCurrentTimeWorkload",
-        "elf_diff_offset",
-    )
-    assert not compare_functions(
-        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_offset_fn
-    ).identical
-
-    # 7d. Negative ELF test: call to a different function whose names differ only inside `<...>` must report DIFF.
+    # 7f. Negative ELF test: call to a different function whose names differ only inside `<...>` must report DIFF.
     elf_diff_nested_callee_fn = _select_matching_function(
         parse_objdump_functions(
             elf_pr_same_disasm.replace("InMemoryHostBackend", "AltHostBackend")
