@@ -5974,6 +5974,7 @@ fn handle_get_subjective_billing(
                 "decayed_failure_cpu_us": acct.decayed_failure_cpu_us,
                 "failures_in_window": acct.failures_in_window,
                 "throttled": acct.throttled,
+                "leeway_debt_us": acct.leeway_debt_us,
             }),
         );
     }
