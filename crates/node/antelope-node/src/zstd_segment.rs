@@ -230,6 +230,14 @@ pub enum ZstdSegmentError {
     /// Attempted to mutate a store opened in read-only mode.
     #[error("Zstd segment store is opened read-only")]
     ReadOnly,
+    /// A record passed to the offline bulk commit path is not irreversible or not contiguous.
+    #[error("bulk chunk rejected at block {block_num}: {detail}")]
+    BulkChunkRejected {
+        /// Offending block height.
+        block_num: u32,
+        /// Reason the writer refused the chunk.
+        detail: String,
+    },
     /// A single record carries more bytes than one chunk can hold and still be read back.
     #[error(
         "block {block_num} {stream} payload of {len} bytes exceeds the {limit}-byte per-chunk limit"
@@ -891,7 +899,91 @@ impl FileHeader {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One record inside a [`PreparedBulkChunk`], carrying the metadata needed to advance the
+/// store's head, LIB, and stream ranges without `tip.wal`.
+#[derive(Debug, Clone)]
+pub(crate) struct BulkChunkEntry {
+    pub(crate) block_num: u32,
+    pub(crate) block_id: Checksum256,
+    pub(crate) prev_block_id: Option<Checksum256>,
+    pub(crate) last_irreversible: BlockPosition,
+    pub(crate) has_raw_block: bool,
+    pub(crate) has_traces: bool,
+    pub(crate) has_deltas: bool,
+    pub(crate) has_finality_data: bool,
+}
+
+/// A fully encoded columnar chunk produced off the writer thread for direct bulk commit.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedBulkChunk {
+    kind: SegmentKind,
+    first_bn: u32,
+    last_bn: u32,
+    block_count: u16,
+    stream_mask: StreamMask,
+    entries: Vec<BulkChunkEntry>,
+    bytes: Vec<u8>,
+}
+
+impl ZstdSegmentStore {
+    /// Validates one offline bulk record before it is queued for compression: block height,
+    /// payload ceilings, and PRR-056 per-record chunk fit limits for `kind`.
+    pub(crate) fn validate_bulk_record(
+        kind: SegmentKind,
+        record: &ShipBlockRecord,
+        enabled_streams: StreamMask,
+        max_stream_override: Option<usize>,
+    ) -> Result<(), ZstdSegmentError> {
+        if record.block_num == 0 {
+            return Err(ZstdSegmentError::NonContiguous {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        let max_stream = max_stream_override.unwrap_or_else(|| bulk_max_stream_for_kind(kind));
+        let lens = match kind {
+            SegmentKind::Blocks => [record.raw_block.as_ref().map_or(0, Vec::len), 0, 0, 0],
+            SegmentKind::Ship => [
+                if enabled_streams.contains(StreamMask::RAW_BLOCK) {
+                    record.raw_block.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+                if enabled_streams.contains(StreamMask::TRACES) {
+                    record.traces.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+                if enabled_streams.contains(StreamMask::DELTAS) {
+                    record.deltas.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+                if enabled_streams.contains(StreamMask::FINALITY_DATA) {
+                    record.finality_data.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+            ],
+        };
+        check_record_fits_chunk(record.block_num, lens, max_stream)
+    }
+}
+
+impl PreparedBulkChunk {
+    pub(crate) fn entries(&self) -> &[BulkChunkEntry] {
+        &self.entries
+    }
+}
+
+fn bulk_max_stream_for_kind(kind: SegmentKind) -> usize {
+    match kind {
+        SegmentKind::Blocks => MAX_ZSTD_BLOCK_PAYLOAD_BYTES,
+        SegmentKind::Ship => MAX_ZSTD_SHIP_PAYLOAD_BYTES,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ChunkHeader {
     first_bn: u32,
     block_count: u16,
@@ -1619,19 +1711,22 @@ pub(crate) fn take_durability_trace_for_test() -> Vec<&'static str> {
     durability_trace::take()
 }
 
-/// Test-only count of `sync_data`/`sync_all` calls made through [`ZstdSegmentStore::sync_all`],
-/// used to verify offline repack entry points still reach the final barrier.
+// Test-only count of `sync_data`/`sync_all` calls made through `ZstdSegmentStore::sync_all`,
+// used to verify offline repack entry points still reach the final barrier. Thread-local so
+// parallel tests cannot satisfy each other's assertion.
 #[cfg(test)]
-static SYNC_ALL_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static SYNC_ALL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn reset_sync_all_calls_for_test() {
-    SYNC_ALL_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    SYNC_ALL_CALLS.set(0);
 }
 
 #[cfg(test)]
 pub(crate) fn sync_all_calls_for_test() -> u64 {
-    SYNC_ALL_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+    SYNC_ALL_CALLS.get()
 }
 
 #[cfg(not(test))]
@@ -2936,6 +3031,385 @@ impl ZstdSegmentStore {
         self.append_ship_record(record, last_irreversible, sync)
     }
 
+    /// Compresses a contiguous irreversible block range into a ready-to-commit chunk without
+    /// touching the destination or `tip.wal` (offline repack only).
+    ///
+    /// `irreversible_up_to` is the highest block known irreversible; every record at or below it
+    /// is accepted and recorded at its own block (matching the existing repack sink), while any
+    /// record above it is refused.
+    pub(crate) fn prepare_bulk_chunk(
+        kind: SegmentKind,
+        records: &[ShipBlockRecord],
+        irreversible_up_to: u32,
+        enabled_streams: StreamMask,
+        compression_level: u8,
+        max_stream_override: Option<usize>,
+    ) -> Result<PreparedBulkChunk, ZstdSegmentError> {
+        let mut stored = Vec::with_capacity(records.len());
+        for record in records {
+            if record.block_num > irreversible_up_to {
+                return Err(ZstdSegmentError::BulkChunkRejected {
+                    block_num: record.block_num,
+                    detail: format!(
+                        "record block {} is above irreversible block {irreversible_up_to}",
+                        record.block_num
+                    ),
+                });
+            }
+            let lib = BlockPosition {
+                block_num: record.block_num,
+                block_id: record.block_id,
+            };
+            stored.push(StoredRecord::from_ship(record, lib, enabled_streams));
+        }
+        Self::prepare_bulk_chunk_from_records(kind, &stored, compression_level, max_stream_override)
+    }
+
+    /// Number of leading records that fit one readable columnar chunk for `kind` (PRR-056),
+    /// using the same per-stream and total byte limits as the writer.
+    pub(crate) fn bulk_chunk_fit_count(
+        kind: SegmentKind,
+        records: &[ShipBlockRecord],
+        enabled_streams: StreamMask,
+        max_stream_override: Option<usize>,
+    ) -> usize {
+        let lens = records.iter().map(|rec| match kind {
+            SegmentKind::Blocks => [rec.raw_block.as_ref().map_or(0, Vec::len), 0, 0, 0],
+            SegmentKind::Ship => [
+                if enabled_streams.contains(StreamMask::RAW_BLOCK) {
+                    rec.raw_block.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+                if enabled_streams.contains(StreamMask::TRACES) {
+                    rec.traces.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+                if enabled_streams.contains(StreamMask::DELTAS) {
+                    rec.deltas.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+                if enabled_streams.contains(StreamMask::FINALITY_DATA) {
+                    rec.finality_data.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+            ],
+        });
+        chunk_fit_count(
+            lens,
+            max_stream_override.unwrap_or_else(|| bulk_max_stream_for_kind(kind)),
+        )
+    }
+
+    fn prepare_bulk_chunk_from_records(
+        kind: SegmentKind,
+        records: &[StoredRecord],
+        compression_level: u8,
+        max_stream_override: Option<usize>,
+    ) -> Result<PreparedBulkChunk, ZstdSegmentError> {
+        if records.is_empty() || records.len() > MAX_FRAME_BLOCKS as usize {
+            return Err(ZstdSegmentError::InvalidConfig(format!(
+                "bulk chunk record count {} out of range 1..={MAX_FRAME_BLOCKS}",
+                records.len()
+            )));
+        }
+        let max_stream = max_stream_override.unwrap_or_else(|| bulk_max_stream_for_kind(kind));
+        for rec in records {
+            if rec.last_irreversible.block_num < rec.block_num {
+                return Err(ZstdSegmentError::BulkChunkRejected {
+                    block_num: rec.block_num,
+                    detail: format!(
+                        "last_irreversible.block_num {} is behind record block {}",
+                        rec.last_irreversible.block_num, rec.block_num
+                    ),
+                });
+            }
+            check_record_fits_chunk(rec.block_num, stored_record_stream_lens(rec), max_stream)?;
+        }
+        let fit = chunk_fit_count(records.iter().map(stored_record_stream_lens), max_stream);
+        if fit != records.len() {
+            return Err(ZstdSegmentError::BulkChunkRejected {
+                block_num: records[fit].block_num,
+                detail: format!(
+                    "combined streams exceed a readable chunk (first {fit} of {} records fit)",
+                    records.len()
+                ),
+            });
+        }
+        let (header, bytes) = encode_chunk_frame(kind, records, compression_level)?;
+        Ok(PreparedBulkChunk {
+            kind,
+            first_bn: header.first_bn,
+            last_bn: header.first_bn + u32::from(header.block_count) - 1,
+            block_count: header.block_count,
+            stream_mask: header.stream_mask,
+            entries: records
+                .iter()
+                .map(|rec| BulkChunkEntry {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                    prev_block_id: rec.prev_block_id,
+                    last_irreversible: rec.last_irreversible,
+                    has_raw_block: rec.raw_block.is_some(),
+                    has_traces: rec.traces.is_some(),
+                    has_deltas: rec.deltas.is_some(),
+                    has_finality_data: rec.finality_data.is_some(),
+                })
+                .collect(),
+            bytes,
+        })
+    }
+
+    /// Seals the final active segment after an offline bulk commit run.
+    ///
+    /// Unlike the live seal path, this never consults `tip.wal`; the caller has already
+    /// committed every irreversible chunk. Returns `true` if a non-empty segment was rotated.
+    pub(crate) fn finish_bulk_commit(&mut self, seal_tail: bool) -> Result<bool, ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        self.ensure_not_sync_poisoned()?;
+        if !self.tip_entries.is_empty() {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "bulk finish requires an empty tip.wal (offline destination only)".into(),
+            ));
+        }
+        let rotated = if seal_tail && self.active_chunk_count > 0 {
+            self.rotate_active_segment()?;
+            self.enforce_retention()?;
+            true
+        } else {
+            false
+        };
+        if seal_tail {
+            // The live seal path leaves an empty header-only `tip.wal`; create the same file
+            // so offline bulk output is byte-identical to a live append + seal.
+            self.rewrite_tip_wal(&[], 0, 0)?;
+            self.recompute_stream_ranges()?;
+        }
+        Ok(rotated)
+    }
+
+    /// Writes the final unsealed tail directly to `tip.wal` for offline destinations that keep
+    /// a reversible/unsealed tail (`max_retained_files` set). All earlier chunks must already
+    /// have been committed, and `tip.wal` must be empty. The resulting file is byte-identical
+    /// to what the live append path would have left there.
+    pub(crate) fn write_bulk_tip_tail(
+        &mut self,
+        records: &[ShipBlockRecord],
+        enabled_streams: StreamMask,
+    ) -> Result<(), ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        self.ensure_not_sync_poisoned()?;
+        if !self.tip_entries.is_empty() {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "bulk tip tail requires an empty tip.wal".into(),
+            ));
+        }
+        if records.is_empty() {
+            self.rewrite_tip_wal(&[], 0, 0)?;
+            return Ok(());
+        }
+        let expected = self
+            .last_block_num()
+            .map_or(records[0].block_num, |last| last.saturating_add(1));
+        let max_stream = bulk_max_stream_for_kind(self.config.kind);
+        let mut stored = Vec::with_capacity(records.len());
+        for (idx, record) in records.iter().enumerate() {
+            let expected_bn = expected.saturating_add(idx as u32);
+            if record.block_num != expected_bn {
+                return Err(ZstdSegmentError::NonContiguous {
+                    expected: expected_bn,
+                    actual: record.block_num,
+                });
+            }
+            let lib = BlockPosition {
+                block_num: record.block_num,
+                block_id: record.block_id,
+            };
+            let rec = StoredRecord::from_ship(record, lib, enabled_streams);
+            check_record_fits_chunk(rec.block_num, stored_record_stream_lens(&rec), max_stream)?;
+            stored.push(rec);
+        }
+        self.rewrite_tip_wal(&stored, 0, 0)?;
+        let entries = self.tip_entries.clone();
+        for entry in &entries {
+            self.head = BlockPosition {
+                block_num: entry.block_num,
+                block_id: entry.block_id,
+            };
+            self.last_irreversible = entry.last_irreversible;
+            self.extend_stream_ranges_for_entry(*entry);
+        }
+        Ok(())
+    }
+
+    /// Writes a prepared bulk chunk directly into the active segment, skipping `tip.wal`.
+    ///
+    /// The caller supplies the single writer and commits chunks in block order; the store
+    /// validates contiguity, segment kind, and the expected segment first block before writing.
+    /// Returns `true` when the chunk ended the segment at a stride boundary (or PRR-056 short
+    /// chunk split), so the caller must rotate before committing the next chunk.
+    pub(crate) fn commit_bulk_chunk(
+        &mut self,
+        chunk: &PreparedBulkChunk,
+    ) -> Result<bool, ZstdSegmentError> {
+        if self.config.read_only {
+            return Err(ZstdSegmentError::ReadOnly);
+        }
+        self.ensure_not_sync_poisoned()?;
+        if chunk.kind != self.config.kind {
+            return Err(ZstdSegmentError::InvalidConfig(format!(
+                "bulk chunk kind {:?} does not match store kind {:?}",
+                chunk.kind, self.config.kind
+            )));
+        }
+        if !self.tip_entries.is_empty() {
+            return Err(ZstdSegmentError::InvalidConfig(
+                "bulk commit requires an empty tip.wal (offline destination only)".into(),
+            ));
+        }
+        let expected = self
+            .last_block_num()
+            .map_or(chunk.first_bn, |last| last.saturating_add(1));
+        if chunk.first_bn != expected {
+            return Err(ZstdSegmentError::NonContiguous {
+                expected,
+                actual: chunk.first_bn,
+            });
+        }
+        if chunk.bytes.len() as u64 > MAX_CHUNK_COMPRESSED_BYTES {
+            return Err(ZstdSegmentError::BulkChunkRejected {
+                block_num: chunk.first_bn,
+                detail: format!(
+                    "encoded chunk {} bytes exceeds ceiling {MAX_CHUNK_COMPRESSED_BYTES}",
+                    chunk.bytes.len()
+                ),
+            });
+        }
+        for entry in &chunk.entries {
+            if entry.last_irreversible.block_num < entry.block_num {
+                return Err(ZstdSegmentError::BulkChunkRejected {
+                    block_num: entry.block_num,
+                    detail: format!(
+                        "last_irreversible.block_num {} is behind record block {}",
+                        entry.last_irreversible.block_num, entry.block_num
+                    ),
+                });
+            }
+        }
+
+        // Write active.zseg/active.zidx exactly as commit_chunk_with_sync(sync=false) does.
+        let chunk_total_bytes = u32::try_from(chunk.bytes.len()).map_err(|_| {
+            ZstdSegmentError::Corrupt("bulk chunk total length exceeds u32::MAX".into())
+        })?;
+        let is_first_chunk = self.active_chunk_count == 0;
+        let new_first_bn = if is_first_chunk {
+            chunk.first_bn
+        } else {
+            self.active_first_block_num
+        };
+        let new_stream_mask = self.active_stream_mask.union(chunk.stream_mask);
+        let update_file_header = is_first_chunk || new_stream_mask != self.active_stream_mask;
+        let file_hdr = FileHeader {
+            kind: self.config.kind,
+            flags: u32::from(new_stream_mask.bits()),
+            first_block_num: new_first_bn,
+            frame_blocks: self.config.frame_blocks,
+            codec: ZSEG_CODEC_ZSTD,
+        };
+        let chunk_offset = self.active_zseg_bytes;
+        {
+            let data_file = self.ensure_active_data_open()?;
+            if update_file_header {
+                data_file.seek(SeekFrom::Start(0))?;
+                data_file.write_all(&file_hdr.encode())?;
+            }
+            data_file.seek(SeekFrom::Start(chunk_offset))?;
+            data_file.write_all(&chunk.bytes)?;
+        }
+        let zidx_entry = ZidxEntry {
+            chunk_offset,
+            chunk_total_bytes,
+            block_count: chunk.block_count,
+            stream_mask: chunk.stream_mask,
+        };
+        let zidx_offset = self.active_chunk_count * (ZIDX_ENTRY_BYTES as u64);
+        {
+            let zidx_file = self.ensure_active_zidx_open()?;
+            zidx_file.seek(SeekFrom::Start(zidx_offset))?;
+            zidx_file.write_all(&zidx_entry.encode())?;
+        }
+        self.active_first_block_num = new_first_bn;
+        self.active_last_block_num = chunk.last_bn;
+        self.active_chunk_count += 1;
+        self.active_stream_mask = new_stream_mask;
+        self.active_zseg_bytes = chunk_offset.saturating_add(chunk.bytes.len() as u64);
+        self.active_zidx_bytes = self.active_chunk_count * (ZIDX_ENTRY_BYTES as u64);
+
+        // Update head, LIB, and per-stream ranges without touching `tip.wal`.
+        for entry in &chunk.entries {
+            self.head = BlockPosition {
+                block_num: entry.block_num,
+                block_id: entry.block_id,
+            };
+            self.last_irreversible = entry.last_irreversible;
+            let tip = TipEntry {
+                file_offset: 0,
+                record_len: 0,
+                block_num: entry.block_num,
+                rec_flags: (if entry.prev_block_id.is_some() {
+                    REC_FLAG_HAS_PREV_BLOCK_ID
+                } else {
+                    0
+                }) | (if entry.has_raw_block {
+                    REC_FLAG_HAS_RAW_BLOCK
+                } else {
+                    0
+                }) | (if entry.has_traces {
+                    REC_FLAG_HAS_TRACES
+                } else {
+                    0
+                }) | (if entry.has_deltas {
+                    REC_FLAG_HAS_DELTAS
+                } else {
+                    0
+                }) | (if entry.has_finality_data {
+                    REC_FLAG_HAS_FINALITY_DATA
+                } else {
+                    0
+                }),
+                block_id: entry.block_id,
+                prev_block_id: entry.prev_block_id.unwrap_or(Checksum256::ZERO),
+                last_irreversible: entry.last_irreversible,
+                raw_len: 0,
+                traces_len: 0,
+                deltas_len: 0,
+                finality_len: 0,
+            };
+            self.extend_stream_ranges_for_entry(tip);
+        }
+
+        // Mirror flush_ready_chunks rotation triggers: stride boundary or PRR-056 short chunk.
+        let stride = self.effective_stride;
+        let rotates = if stride > 0 {
+            let rem_to_stride = stride - ((chunk.first_bn - 1) % stride);
+            u32::from(chunk.block_count) >= rem_to_stride
+        } else {
+            false
+        } || chunk.block_count < self.config.frame_blocks as u16;
+        if rotates {
+            self.rotate_active_segment()?;
+            self.enforce_retention()?;
+        }
+        Ok(rotates)
+    }
+
     /// Flushes any ready irreversible chunks in `tip.wal` with block numbers `<= up_to_block_num`.
     /// Returns the number of columnar Zstd chunks sealed into the active segment.
     pub fn flush_irreversible(&mut self, up_to_block_num: u32) -> Result<usize, ZstdSegmentError> {
@@ -3098,7 +3572,7 @@ impl ZstdSegmentStore {
             return Ok(());
         }
         #[cfg(test)]
-        SYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SYNC_ALL_CALLS.set(SYNC_ALL_CALLS.get().saturating_add(1));
         self.ensure_not_sync_poisoned()?;
         if let Some(f) = &self.active_data_file {
             f.sync_all()?;

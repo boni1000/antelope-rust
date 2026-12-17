@@ -2978,7 +2978,8 @@ fn map_zstd_error(err: ZstdSegmentError) -> BlockLogError {
         ZstdSegmentError::ReadOnly => {
             BlockLogError::Corrupt("NativeV2BlockLog is opened read-only".into())
         }
-        err @ ZstdSegmentError::RecordTooLarge { .. } => BlockLogError::Corrupt(err.to_string()),
+        err @ ZstdSegmentError::BulkChunkRejected { .. }
+        | err @ ZstdSegmentError::RecordTooLarge { .. } => BlockLogError::Corrupt(err.to_string()),
     }
 }
 
