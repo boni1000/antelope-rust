@@ -9034,6 +9034,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             .map(std::cell::Cell::get),
     )
     .with_custom_intrinsics(&env.spec.extensions.custom_intrinsics)
+    .with_bls_count_size_check(env.spec.extensions.bls_count_size_check)
     .with_already_notified_slice(notified_names)
     .with_auth_cache(&env.auth_cache)
     .with_pending_limits_cell(tx_pending_limits, &env.block_pending_limits)

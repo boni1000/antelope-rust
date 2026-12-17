@@ -113,12 +113,87 @@ function boundaries({ cases, args }) {
   trap("no-memory", none, "access_violation", "none");
 }
 
+// Chains differ in how wide the product of the count n and the element size is when it is
+// compared with a span length; the chain spec says which form a chain uses
+// (`[extensions].bls_count_size_check`). In 32 bits (Spring) a large count wraps, the check
+// passes with spans that do not hold n elements, and the elements are then read from linear
+// memory past the spans. In 64 bits the same call is a size mismatch. A case that differs
+// between the two forms is emitted twice, with identical inputs, each tagged with its form.
+function counts(file) {
+  const { cases, args, sources } = file;
+  if (!args.some(({ name }) => name === "n")) return;
+  // `chain_settings` is a schema v3 field.
+  file.schema_version = 3;
+  const first = cases[0];
+  strictEqual(first.inputs.n.value, 1);
+  const [a, b] = args.filter(({ kind }) => kind === "span").map(({ name }) => name);
+  const one = (name) => first.inputs[name].data.hex;
+  const size = one(a).length / 2;
+  const width = first.expect.outputs.out.length / 2;
+  sources.count = {
+    kind: "rule",
+    ref: "AntelopeIO/spring@e6a99f68b libraries/chain/webassembly/crypto.cpp:288, :323, :358: n is uint32_t, " +
+      "so n*96, n*32 and n*192 are 32-bit products that wrap. Element i is read at data() + i*size, past " +
+      "the span when the product wrapped (lines 306-316, 341-351, 362-370). An invalid point returns -1; " +
+      "a read outside linear memory is an access violation. A whole element is read before it is checked " +
+      "(bls12-381 472a13f1f8 src/g.cpp:76-96, :789-809), and bls_pairing reads both points of a pair first.",
+  };
+  sources.count_checked = {
+    kind: "rule",
+    ref: "docs/SPRING-FORK-BACKPORTS.md SB-03 (teloszero-core@6e0201c742 casts n to uint64_t in the three " +
+      "comparisons): with 64-bit products a count the spans cannot hold is a size mismatch. The call " +
+      "returns -1 before any element is read and writes nothing.",
+  };
+  // 2^27 times 96, 32 or 192 is a multiple of 2^32.
+  const wrap = 2 ** 27;
+  const untouched = { ptr: 1024, data: { repeat: { byte: "a5", count: width } } };
+  const trap = { trap: "access_violation" };
+  const failure = { return: -1, outputs: { out: "a5".repeat(width) } };
+  // The same outcome under both forms: one untagged case, run under each.
+  const both = (id, inputs) =>
+    cases.push({ id: `count/${id}`, inputs: { ...inputs, out: untouched }, expect: failure, source: "count" });
+  // Different outcomes: the 32-bit form walks linear memory, the 64-bit form returns -1.
+  const split = (id, inputs, wrapping) => {
+    inputs = { ...inputs, out: untouched };
+    cases.push({ id: `count/wrapping_u32/${id}`, chain_settings: { bls_count_size_check: "wrapping_u32" },
+      inputs, expect: wrapping, source: "count" });
+    cases.push({ id: `count/checked_u64/${id}`, chain_settings: { bls_count_size_check: "checked_u64" },
+      inputs, expect: failure, source: "count_checked" });
+  };
+  const empty = { [a]: { ptr: 4096, len: 0 }, [b]: { ptr: 4096, len: 0 } };
+
+  // Memory is zero from the pointers to the end, and zero bytes are the point at infinity:
+  // every element is valid until a read leaves memory.
+  split("valid-to-end", { ...empty, n: { value: wrap } }, trap);
+  split("high-bit", { ...empty, n: { value: 2 ** 31 } }, trap);
+  // The spans hold one element, the 32-bit product is zero: a size mismatch in both forms.
+  both("wrap-one-element", { [a]: { ptr: 4096, data: { hex: one(a) } }, [b]: { ptr: 2048, data: { hex: one(b) } },
+    n: { value: wrap } });
+  // Empty spans, with an invalid third element in memory behind the first pointer. The
+  // 32-bit form reaches it and returns -1, which is also what the 64-bit form returns.
+  both("wrap-invalid-ahead", { [a]: { ptr: 4096, len: 0, data: { hex: "00".repeat(2 * size) + "ff".repeat(size) } },
+    [b]: { ptr: 2048, len: 0 }, n: { value: wrap } });
+  // Spans that hold exactly two elements, with a count of 2^27 + 2. The third element of the
+  // first span lies outside memory.
+  const two = (name) => ({ hex: one(name) + one(name) });
+  split("exact-spans-at-end", { [a]: { ptr: page - 2 * size, data: two(a) }, [b]: { ptr: 2048, data: two(b) },
+    n: { value: wrap + 2 } }, trap);
+  // The same spans, with an invalid element in memory right after the first one.
+  both("wrap-invalid-after-spans", { [a]: { ptr: 4096, len: 2 * size, data: { hex: one(a) + one(a) + "ff".repeat(size) } },
+    [b]: { ptr: 2048, data: two(b) }, n: { value: wrap + 2 } });
+  // The count the ledger names for SB-03, 0x0800_0001, with spans that hold one element.
+  strictEqual(wrap + 1, 0x08000001);
+  split("ledger-sb03", { [a]: { ptr: page - size, data: { hex: one(a) } }, [b]: { ptr: 2048, data: { hex: one(b) } },
+    n: { value: wrap + 1 } }, trap);
+}
+
 const helpers = { vectors, le, p, g1, g2 };
 groupCases(helpers);
 fieldCases(helpers);
 mapAndPairingCases(helpers);
 for (const file of files) {
   boundaries(file);
+  counts(file);
   writeFileSync(join(process.argv[2], `${file.function}.json`), JSON.stringify(file, null, 1) + "\n");
   console.log(`${file.function}: ${file.cases.length} cases`);
 }

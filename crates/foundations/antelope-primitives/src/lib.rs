@@ -47,8 +47,8 @@ pub use identity::{
 };
 pub use name::{Name, NameError};
 pub use spec::{
-    ChainSpec, ForkExtensions, IdentitySpec, MAX_PROFILE_ID_LEN, NetworkSpec, ProfileIdError,
-    ProtocolProfile, SpecError, validate_profile_id,
+    BlsCountSizeCheck, ChainSpec, ForkExtensions, IdentitySpec, MAX_PROFILE_ID_LEN, NetworkSpec,
+    ProfileIdError, ProtocolProfile, SpecError, validate_profile_id,
 };
 pub use time::{BlockSlot, TimeError, TimingSpec};
 pub use transaction::{
