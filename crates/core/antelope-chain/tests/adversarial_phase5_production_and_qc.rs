@@ -760,8 +760,14 @@ fn build_controller_from_params(params: &BootstrapParams) -> SavannaChainControl
         seed_account(&mut state, *acct, pk, *priv_flag);
     }
 
-    SavannaChainController::from_chain_state(params.spec.clone(), state)
-        .expect("init SavannaChainController")
+    let mut ctrl = SavannaChainController::from_chain_state(params.spec.clone(), state)
+        .expect("init SavannaChainController");
+    // The default wall-clock limit for one transaction is 30 ms. A debug build on a busy CI
+    // runner can exceed that for an ordinary transaction, which then fails or is left out of the
+    // block (issue #164). Tests here that are about deadlines set their own in the request; for
+    // the rest, only the chain's own `max_transaction_cpu_usage` should apply.
+    ctrl.set_max_transaction_time_us(30_000_000);
+    ctrl
 }
 
 fn mk_setcode_action(account: Name, wasm: &[u8], auth: PermissionLevel) -> Action {
