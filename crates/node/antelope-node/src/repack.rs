@@ -424,15 +424,22 @@ where
     let worker_panic_block = 0u32;
     let read_queue: WorkQueue<ReadTask> = WorkQueue::new();
     let compress_queue: WorkQueue<CompressTask> = WorkQueue::new();
-    let budget = ByteBudget::new(repack_budget_limit(jobs));
-    // Read one record per task: a single record can approach the 256 MiB SHiP PRR-056
-    // ceiling, so holding several per worker would exceed the byte budget and deadlock.
+    let max_record_bytes = match kind {
+        SegmentKind::Blocks => MAX_SPRING_BLOCK_PAYLOAD_BYTES,
+        SegmentKind::Ship => MAX_SHIP_RECORD_PAYLOAD_BYTES,
+    };
+    let budget_limit = repack_budget_limit(jobs).max(max_record_bytes);
+    let budget = ByteBudget::new(budget_limit);
+    // Read one record per task and never admit more concurrent read workers than the budget
+    // can hold at the per-record PRR-056 ceiling; this rules out holding budget out of order
+    // while an earlier block waits to acquire it.
+    let read_workers = (budget_limit / max_record_bytes.max(1)).clamp(1, jobs);
     let read_task_blocks = 1;
-    let max_read_in_flight = jobs.saturating_mul(2).max(2) as u64;
+    let max_read_in_flight = read_workers.saturating_mul(2).max(2) as u64;
 
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<PipelineResult>();
-        for _ in 0..jobs {
+        for _ in 0..read_workers {
             let tx = tx.clone();
             let queue = &read_queue;
             let budget = &budget;
