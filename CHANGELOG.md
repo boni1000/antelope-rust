@@ -3,6 +3,41 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0-beta.3] - 2026-12-17
+
+Recommended upgrade delivering WebAuthn `recover_key` packing parity, Spring host-function buffer-overlap and BLS count-check alignment, complete Step 3 Spring-profile modularity with persisted store identity stamps, offline `blocks`/`ship` repack throughput and progress reporting, zero-CPU self-powerup & subjective leeway fixes, P2P keepalive for `antelope-node replay`, and expanded host-function vector coverage independently verified against Spring.
+
+### Upgrade & Operator Notes
+
+- **Recommended Upgrade — WebAuthn `recover_key` Fix (#170):** `v0.2.0-beta.1` and `v0.2.0-beta.2` contain a WebAuthn `recover_key` packing bug fixed in `#170` (verified across 50 new WebAuthn vectors on Spring `eos-vm`, `eos-vm-jit`, and `eos-vm-oc`). Upgrading is recommended for all nodes.
+- **Unactivated Buffer-Overlap Precondition Check (#172):** Aligns 10 newer host functions (`fndsa_verify`, `lms_verify`, `bip340_verify`, `ed25519_verify_batch`, `schnorr_bip340_verify`, `p256_verify`, and the 4 `ed25519` / `secp256k1` `point_add` and `weighted_sum` functions) with Spring's buffer-aliasing trap. **This fix has no activation gate:** networks that have activated any of these 10 functions must upgrade all nodes together (`pq-devnet` requires a reset); Vaulta, Telos, WAX, and Jungle4 are unaffected.
+- **Offline Repack Sync & Crash-Safety (#185):** Removes redundant per-64-block-chunk `fsync` calls during offline `blocks repack` and `ship repack` while preserving segment-rotation, archive, and final durability barriers plus crash-safe `.antelope.repack.incomplete` markers (retrying into an interrupted destination directory is refused until the directory is deleted). On non-rotational SSD, measured 2.0x faster on 100k WAX `spring -> native-v2` (`95.44s -> 47.58s`, 100% SHA-256 identical to `v0.2.0-beta.2`) and completed a full 3,000,000-block WAX Spring repack (`--stride 1000000 --verify`, `23.74 GB -> 14.37 GB`, `1.652x`) in `23m 50s`.
+- **Seamless `v0.2.0-beta.2 -> v0.2.0-beta.3` Migration & Downgrade Note (#136, #138, #142):** Existing `v0.2.0-beta.2` Spring data directories migrate atomically in place to canonical `PersistedIdentity` (`ANTIDENT` v1) stamps and `ANTFRKDB` v2 `fork_db.dat`. Non-`spring` chain profiles fail closed at startup (only `spring` is compiled in). If downgrading a `v0.2.0-beta.3` data directory back to `v0.2.0-beta.2`, the older binary treats `ANTFRKDB` v2 `fork_db.dat` as corrupt and quarantines it (`fork_db.dat.corrupt`), discarding only reversible blocks above LIB which automatically re-sync from peers.
+- **Known Issue (#190):** Issue `#190` is under investigation and was seen on a `v0.1.0-beta.7` producer.
+
+### Highlights
+
+- **Consensus, Host-Function & Replay Parity (#127, #135, #137, #146, #170, #172, #173, #175):**
+  - Fixes WebAuthn `recover_key` packing (#170), adds Spring-matching buffer-overlap precondition checks across 10 host functions (#172), and adds per-chain `bls_count_size_check` (`checked_u64` / `wrapping_u32`) matching `SB-03` (#173).
+  - Allows zero-CPU accounts to renew CPU (`eosio::powerup`) within their own transaction, hardens zero-CPU leeway accounting, and fixes subjective failure-throttle leeway handling (#127, #137, #175).
+  - Adds out-of-band P2P `time_message` keepalives during `antelope-node replay --p2p-peer` so heavy blocks no longer trigger peer heartbeat timeouts (#135), and preserves accurate block-production deadline causes (#146).
+- **Step 3 Spring-Profile Modularity & Persisted Store Identity (#134, #136, #138, #142, #143, #145, #147–#154, #157–#163, #165, #166, #169, #171, #176, #177, #184, #187):**
+  - Completes the Step 3 internal registry architecture (`ProfileRegistry`, `HostFunctionRegistry`, `.aclr` / `cwasm` profile binding, slot map, snapshot/feature/rule-flag/SHiP/native-action/action-admission/HTTP-route registries) with zero shipped non-Spring modules and canonical `PersistedIdentity` preflight across state, block log (`block_identity.bin`), SHiP, and `fork_db.dat` (`ANTFRKDB` v2).
+  - Verified against pinned Spring refactor golden gates and Linux cumulative Step 3 hot-path benchmarks (`3/3` pass on the Section 2.6 JCC-padded gating build).
+- **Storage, Repack & Disk Guard Hardening (#129, #131, #132, #183, #185):**
+  - Removes per-chunk `fsync` overhead in offline `blocks`/`ship` repack with crash-safe incomplete-destination markers (#185) and adds live progress reporting and `--json` summary output (#183).
+  - Hardens disk free-space guard probe health (#131), extends disk-guard protection to bulk commands (`repack`, `replay`, `snapshot`) (#132), and adds sharded L1 hot-row cache counters and documentation (#129).
+- **Shared Host-Function Vectors & Multi-Network Verification (#133, #139, #140, #141, #144, #156, #167, #168, #174):**
+  - Expands shared host-function vector suites (hashes, key/curve recovery, WebAuthn including empty `rpId`, BLS, `mod_exp` in signed blocks, and overlap traps), with **827/827** applicable vectors and **373/373** overlap/range trap cases independently confirmed across Spring `eos-vm`, `eos-vm-jit`, and `eos-vm-oc`.
+  - Adds WAX Mainnet state parity verification and evidence (#133, #139), plus CI and test-harness stability fixes (#130, #178, #179, #181).
+
+### Release Candidate Verification
+
+- **In-Place `v0.2.0-beta.2 -> v0.2.0-beta.3` Upgrades + 2x Clean Restarts (15/15 boots, 0 errors):** Verified across Jungle4, WAX Testnet (`spring/spring`), Telos, Vaulta, and 63 GB WAX Mainnet (`native-v2`, warm restarts in `6.0s`), with SHiP WebSocket block-ID parity and `.aclr` cache reuse.
+- **Mainnet Replays (`winch`, `mdbx`, 0 diffs):** Verified Telos, Vaulta, and WAX Mainnet replays agreeing identically between live P2P and offline block-log sources.
+- **Repack Identity vs `v0.2.0-beta.2`:** 100% SHA-256 byte-for-byte identical across `native-v1 -> native-v2`, `native-v2 -> native-v2`, `--max-retained-files` / `--archive-dir` eviction, `SIGKILL` recovery, 100k WAX `spring -> native-v2`, and full 3,000,000-block WAX `--stride 1000000 --verify`.
+- **macOS `arm64` Verification:** Verified clean release build, live Vaulta Savanna mainnet snapshot sync (`110s` import, `+11,574` blocks in `37s`), and `1s` warm restart at `119 MiB` live RSS with `62` `.aclr` cached contracts.
+
 ## [0.2.0-beta.2] - 2026-12-15
 
 Proactive disk free-space shutdown guard enabled by default on `antelope-node run`, opt-in Phase 1 scan-resistant 64-shard S3-FIFO L1 hot-row cache for finalized read tiers, Spring WebAuthn and legacy signature decoding parity, Operator Fleet Mesh & Tiered Storage RFC, and deterministic MPC E2E test harness hardening.

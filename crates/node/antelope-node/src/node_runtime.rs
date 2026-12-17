@@ -11213,6 +11213,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 Arc::clone(&feature_registry),
                 Arc::clone(resolved_profile.ship_registry().tables()),
                 resolved_profile.native_action_registry(),
+                resolved_profile.action_admission_registry(),
                 code_binding,
                 state,
                 cranelift_cache_dir,
@@ -11279,6 +11280,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             .context("failed binding compiled-code cache to resolved profile")?;
         ctrl.set_native_action_registry(resolved_profile.native_action_registry())
             .context("failed binding native action registry to resolved profile")?;
+        ctrl.set_action_admission_registry(resolved_profile.action_admission_registry())
+            .context("failed binding action admission registry to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
 
         // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.
@@ -20639,6 +20642,7 @@ mod tests {
                 creator_action_ordinal: 0,
                 closest_unnotified_ancestor_action_ordinal: 0,
                 receipt: Some(receipt),
+                receipt_extension: None,
                 receiver: Name::EMPTY,
                 act: Action {
                     data: vec![0x41; payload - 16],

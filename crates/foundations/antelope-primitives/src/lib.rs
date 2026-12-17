@@ -47,15 +47,16 @@ pub use identity::{
 };
 pub use name::{Name, NameError};
 pub use spec::{
-    ChainSpec, ForkExtensions, IdentitySpec, MAX_PROFILE_ID_LEN, NetworkSpec, ProfileIdError,
-    ProtocolProfile, SpecError, validate_profile_id,
+    BlsCountSizeCheck, ChainSpec, ForkExtensions, IdentitySpec, MAX_PROFILE_ID_LEN, NetworkSpec,
+    ProfileIdError, ProtocolProfile, SpecError, validate_profile_id,
 };
 pub use time::{BlockSlot, TimeError, TimingSpec};
 pub use transaction::{
-    Action, ActionReceipt, CompressionType, FINALITY_LEAF_VERSION_MAJOR,
+    Action, ActionReceipt, ActionReceiptExtension, CompressionType, FINALITY_LEAF_VERSION_MAJOR,
     FINALITY_LEAF_VERSION_MINOR, FIXED_NET_OVERHEAD_OF_PACKED_TRX, FinalityLeafNode,
-    IncrementalMerkleTree, MAX_DECOMPRESSED_TRX_BYTES, PackedTransaction, PermissionLevel,
-    SavannaValidState, SignedBlock, SignedTransaction, Transaction, TransactionHeader,
-    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
-    savanna_merkle_root,
+    IncrementalMerkleTree, MAX_DECOMPRESSED_TRX_BYTES, MAX_RECEIPT_EXTENSION_BYTES,
+    PackedTransaction, PermissionLevel, RECEIPT_EXTENSION_FIELD_DOMAIN,
+    RECEIPT_EXTENSION_LEGACY_DOMAIN, RECEIPT_EXTENSION_SAVANNA_DOMAIN, SavannaValidState,
+    SignedBlock, SignedTransaction, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus, savanna_merkle_root,
 };

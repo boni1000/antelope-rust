@@ -36,8 +36,8 @@ use sha2::{Digest as Sha2Digest, Sha256, Sha512};
 
 use crate::backend::{HostBackend, HostError};
 use crate::bls12_381_ops::{
-    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum, bls_g2_add,
-    bls_g2_map, bls_g2_weighted_sum, bls_pairing,
+    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum_in_memory,
+    bls_g2_add, bls_g2_map, bls_g2_weighted_sum_in_memory, bls_pairing_in_memory,
 };
 use crate::bn254_ops::{alt_bn128_add, alt_bn128_mul, alt_bn128_pair};
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
@@ -86,6 +86,11 @@ pub(crate) fn check_no_aliasing(ranges: &[&Range<usize>]) -> Result<(), HostErro
         }
     }
     Ok(())
+}
+
+/// The part of `mem` a contract can address: `view.byte_len` bytes, never more than `mem` holds.
+fn accessible(mem: &[u8], view: LinearMemoryView) -> &[u8] {
+    &mem[..mem.len().min(view.byte_len as usize)]
 }
 
 /// Chunk size used by Spring's `hash_with_checktime` (`config::hashing_checktime_block_size`).
@@ -835,11 +840,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 96 {
                 -1
             } else {
-                bls_g1_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_g1_weighted_sum_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    pts_r,
+                    scs_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -856,11 +869,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 192 {
                 -1
             } else {
-                bls_g2_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_g2_weighted_sum_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    pts_r,
+                    scs_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -877,11 +898,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 576 {
                 -1
             } else {
-                bls_pairing(&mem[g1_r], &mem[g2_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_pairing_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    g1_r,
+                    g2_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -1305,6 +1334,8 @@ fn dispatch_fndsa_verify(
     let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&msg_r, &sig_r, &pk_r])?;
     if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
         return Err(err_msg_cap(
             "fndsa_verify",
@@ -1345,6 +1376,8 @@ fn dispatch_lms_verify(
     let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&msg_r, &sig_r, &pk_r])?;
     if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
         return Err(err_msg_cap(
             "lms_verify",
@@ -1418,6 +1451,8 @@ pub(crate) fn dispatch_schnorr_bip340_verify<B: HostBackend>(
     let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
     if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
         return Err(err_msg_cap(
             "schnorr_bip340_verify",
@@ -1450,6 +1485,8 @@ pub(crate) fn dispatch_p256_verify<B: HostBackend>(
     let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
     backend
         .check_deadline()
         .map_err(|_| HostError::DeadlineExceeded)?;
@@ -2433,9 +2470,9 @@ mod tests {
                 &[
                     0,
                     (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64,
-                    0,
+                    70_000,
                     FNDSA512_SIGNATURE_LEN as u64,
-                    0,
+                    71_000,
                     FNDSA512_PUBLIC_KEY_LEN as u64,
                 ],
                 &mut big_mem,
@@ -2444,6 +2481,46 @@ mod tests {
             ),
             Err(HostError::Crypto { .. })
         ));
+        // Overlapping spans trap before any length rule, for each pair of arguments.
+        for name in ["mldsa_verify", "fndsa_verify", "lms_verify"] {
+            let extra: &[u64] = if name == "mldsa_verify" {
+                &[90_000, 0]
+            } else {
+                &[]
+            };
+            for (msg, sig, pk) in [
+                (
+                    (0, (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64),
+                    (0, 64),
+                    (0, 32),
+                ),
+                ((0, 32), (16, 64), (1000, 32)),
+                ((0, 32), (1000, 64), (1063, 32)),
+                ((1031, 32), (2000, 64), (1000, 32)),
+            ] {
+                let mut args = vec![msg.0, msg.1];
+                args.extend_from_slice(extra);
+                args.extend_from_slice(&[sig.0, sig.1, pk.0, pk.1]);
+                assert!(
+                    matches!(
+                        try_dispatch_crypto(name, &args, &mut big_mem, big_view, &backend),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} {args:?}"
+                );
+            }
+            // Adjacent spans do not overlap.
+            let mut args = vec![0, 32];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&[32, 64, 96, 32]);
+            assert!(
+                !matches!(
+                    try_dispatch_crypto(name, &args, &mut big_mem, big_view, &backend),
+                    Err(HostError::Execution { .. })
+                ),
+                "{name} {args:?}"
+            );
+        }
     }
 
     #[test]

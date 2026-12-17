@@ -9,6 +9,10 @@ use thiserror::Error;
 
 use crate::features::{FeatureError, FeatureSet};
 
+/// Deterministic transaction failure code emitted when a profile module's receipt extension hook
+/// returns a payload exceeding [`antelope_primitives::MAX_RECEIPT_EXTENSION_BYTES`].
+pub const ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE: u64 = 3_050_011;
+
 /// Summary of the current head and irreversible watermark tracked by [`ChainController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeadState {
@@ -84,6 +88,45 @@ pub enum ChainError {
         /// Diagnostic failure description.
         reason: String,
     },
+    /// Deterministic pre-dispatch action admission refusal returned by the active profile module's
+    /// admission hook.
+    ///
+    /// Treated identically to [`Self::ValidationFailed`] as an ordinary deterministic transaction
+    /// failure: never skips an action and continues, rolls back implicit `onblock` without
+    /// stopping block production or validation, triggers `eosio::onerror`/`HardFail` on deferred
+    /// transactions, and is never treated as a local fault.
+    #[error("action admission refused at height {block_num} (code {code}): {reason}")]
+    ActionAdmissionRefused {
+        /// Failing block height.
+        block_num: u32,
+        /// Deterministic numeric refusal code returned by the profile admission hook.
+        code: u64,
+        /// Deterministic human-readable refusal reason.
+        reason: String,
+    },
+    /// Deterministic transaction failure emitted when a profile module's receipt extension hook
+    /// returns a payload exceeding [`antelope_primitives::MAX_RECEIPT_EXTENSION_BYTES`].
+    ///
+    /// Because payload size can depend on action data, this is strictly an ordinary deterministic
+    /// transaction failure with an explicit code ([`ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`]) —
+    /// NEVER a local fault that stops the node: it fails input transactions deterministically,
+    /// rolls back implicit `onblock` cleanly without halting block production or validation, and
+    /// records `code` in deferred `failed_extras.error_code`.
+    #[error(
+        "action receipt extension too large at height {block_num} (code {code}, profile '{profile_id}'): {actual_bytes} bytes exceeds maximum {max_bytes}"
+    )]
+    ActionReceiptExtensionTooLarge {
+        /// Failing block height.
+        block_num: u32,
+        /// Deterministic numeric error code ([`ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE`]).
+        code: u64,
+        /// Owning profile identifier.
+        profile_id: String,
+        /// Actual byte length returned by the receipt extension hook.
+        actual_bytes: usize,
+        /// Configured maximum byte length (`MAX_RECEIPT_EXTENSION_BYTES`).
+        max_bytes: usize,
+    },
     /// Local-policy actor/contract/action/key filter list rejection (`3130001..=3130006`).
     ///
     /// Only emitted during speculative transaction admission and local block production;
@@ -157,6 +200,18 @@ impl ChainError {
     #[must_use]
     pub const fn is_local_fault(&self) -> bool {
         matches!(self, Self::LocalFault { .. })
+    }
+
+    /// Returns `true` iff this error is an ordinary deterministic consensus transaction failure
+    /// (as opposed to a local fault, storage error, or local policy filter rejection).
+    #[must_use]
+    pub const fn is_deterministic_tx_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::ValidationFailed { .. }
+                | Self::ActionAdmissionRefused { .. }
+                | Self::ActionReceiptExtensionTooLarge { .. }
+        )
     }
 }
 

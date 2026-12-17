@@ -271,6 +271,10 @@ impl ProfileModule for CustomSnapshotModule {
     fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
         antelope_node::ProfileNativeActionOverrides::NONE
     }
+
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        antelope_node::ProfileActionHooks::NONE
+    }
 }
 
 fn noop_read(

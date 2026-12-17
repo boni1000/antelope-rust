@@ -15,7 +15,25 @@ use crate::codec::{
     CodecError, FcBytes, FcDecode, FcEncode, FcReader, FcSha256Writer, FcWriter, VarUint32,
     varuint32_encoded_len,
 };
+use crate::identity::SPRING_PROFILE_ID;
+use crate::spec::validate_profile_id;
 use crate::{BlockSlot, Checksum256, Name};
+
+/// Maximum byte length of a profile module's receipt extension payload (`1..=1024` bytes).
+pub const MAX_RECEIPT_EXTENSION_BYTES: usize = 1024;
+
+/// Domain separation prefix hashed with the receipt extension's `(domain, payload)` field.
+pub const RECEIPT_EXTENSION_FIELD_DOMAIN: &[u8] = b"antelope:receipt_ext:field:v1\0";
+
+/// Domain separation prefix for extended Savanna action-receipt leaf digests.
+///
+/// Combined with `core_leaf` (32 bytes), `ext_digest` (32 bytes), and `u32_le(payload.len())`
+/// (4 bytes), the outer SHA-256 input is 100 bytes — distinct from 64-byte Merkle interior nodes,
+/// 96-byte unextended Spring Savanna leaves, and 97-byte `sync_call` extended action digests.
+pub const RECEIPT_EXTENSION_SAVANNA_DOMAIN: &[u8] = b"antelope:receipt_ext:savanna:v1\0";
+
+/// Domain separation prefix for extended Legacy DPoS action-receipt leaf digests.
+pub const RECEIPT_EXTENSION_LEGACY_DOMAIN: &[u8] = b"antelope:receipt_ext:legacy:v1\0";
 
 /// Maximum decompressed byte length for zlib `packed_transaction` payloads
 /// (`libraries/chain/transaction.cpp:210`: 1 MiB zip-bomb guard).
@@ -152,6 +170,96 @@ impl FcDecode for Action {
     }
 }
 
+/// One length-bounded, domain-separated receipt extension field attached by a non-Spring
+/// profile module to an [`ActionReceipt`].
+///
+/// Core fields of [`ActionReceipt`] are never removed, reordered, or rewritten; this extension
+/// is strictly additive and completely absent (`None`) on built-in `"spring"` (and on any action
+/// where the active profile's receipt extension hook emits no bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct ActionReceiptExtension {
+    /// Owning profile identifier (`validate_profile_id`, never `"spring"`), stamped by core.
+    pub domain: String,
+    /// Bounded opaque extension payload (`1..=MAX_RECEIPT_EXTENSION_BYTES` bytes).
+    pub payload: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ActionReceiptExtension {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawActionReceiptExtension {
+            domain: String,
+            payload: Vec<u8>,
+        }
+
+        let raw = RawActionReceiptExtension::deserialize(deserializer)?;
+        Self::new(raw.domain, raw.payload).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ActionReceiptExtension {
+    /// Validates and constructs a domain-separated [`ActionReceiptExtension`].
+    pub fn new(domain: impl Into<String>, payload: Vec<u8>) -> Result<Self, CodecError> {
+        let ext = Self {
+            domain: domain.into(),
+            payload,
+        };
+        ext.validate()?;
+        Ok(ext)
+    }
+
+    /// Enforces domain and byte-length bounds (`domain != "spring"`, valid profile ID grammar,
+    /// `1 <= payload.len() <= MAX_RECEIPT_EXTENSION_BYTES`).
+    pub fn validate(&self) -> Result<(), CodecError> {
+        if self.domain == SPRING_PROFILE_ID || validate_profile_id(&self.domain).is_err() {
+            return Err(CodecError::InvalidExtension {
+                reason: "action receipt extension domain must be a valid non-spring profile_id",
+            });
+        }
+        if self.payload.is_empty() {
+            return Err(CodecError::InvalidExtension {
+                reason: "action receipt extension payload must not be empty",
+            });
+        }
+        if self.payload.len() > MAX_RECEIPT_EXTENSION_BYTES {
+            return Err(CodecError::InvalidExtension {
+                reason: "action receipt extension payload exceeds MAX_RECEIPT_EXTENSION_BYTES",
+            });
+        }
+        Ok(())
+    }
+
+    /// Computes the canonical domain-separated SHA-256 digest of this receipt extension field:
+    /// `SHA-256(RECEIPT_EXTENSION_FIELD_DOMAIN || fc_str(domain) || fc_bytes(payload))`.
+    pub fn digest(&self) -> Result<Checksum256, CodecError> {
+        self.validate()?;
+        let mut w = FcSha256Writer::new();
+        w.write_raw(RECEIPT_EXTENSION_FIELD_DOMAIN);
+        w.write_str(&self.domain)?;
+        w.write_bytes(&self.payload)?;
+        Ok(w.finalize())
+    }
+}
+
+impl FcEncode for ActionReceiptExtension {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.validate()?;
+        writer.write_str(&self.domain)?;
+        writer.write_bytes(&self.payload)
+    }
+}
+
+impl FcDecode for ActionReceiptExtension {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let domain = reader.read_string()?;
+        let payload = reader.read_bytes()?.to_vec();
+        Self::new(domain, payload)
+    }
+}
+
 /// Receipt emitted for every executed action/notification (`eosio::chain::action_receipt`,
 /// `action_receipt.hpp:11-23` and `trace.hpp:49-91`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -219,6 +327,137 @@ impl ActionReceipt {
         w.write_varuint32(self.code_sequence.0);
         w.write_varuint32(self.abi_sequence.0);
         Ok(w.finalize())
+    }
+
+    /// Single canonical Savanna action-receipt leaf digest with an optional length-bounded,
+    /// domain-separated [`ActionReceiptExtension`].
+    ///
+    /// - When `extension` is `None`: returns [`Self::digest_savanna`] byte-identically.
+    /// - When `extension` is `Some(ext)`: commits to `core_leaf` plus `ext.digest()` under
+    ///   [`RECEIPT_EXTENSION_SAVANNA_DOMAIN`] (`100`-byte outer hash input).
+    #[inline]
+    pub fn digest_savanna_with_extension(
+        &self,
+        act_account: Name,
+        act_name: Name,
+        extension: Option<&ActionReceiptExtension>,
+    ) -> Result<Checksum256, CodecError> {
+        let core_leaf = self.digest_savanna(act_account, act_name)?;
+        match extension {
+            None => Ok(core_leaf),
+            Some(ext) => Self::extend_savanna_leaf(core_leaf, ext),
+        }
+    }
+
+    #[inline(never)]
+    fn extend_savanna_leaf(
+        core_leaf: Checksum256,
+        ext: &ActionReceiptExtension,
+    ) -> Result<Checksum256, CodecError> {
+        let ext_digest = ext.digest()?;
+        let payload_len =
+            u32::try_from(ext.payload.len()).map_err(|_| CodecError::InvalidExtension {
+                reason: "action receipt extension payload exceeds MAX_RECEIPT_EXTENSION_BYTES",
+            })?;
+        let mut w = FcSha256Writer::new();
+        w.write_raw(RECEIPT_EXTENSION_SAVANNA_DOMAIN);
+        w.write_checksum(&core_leaf);
+        w.write_checksum(&ext_digest);
+        w.write_u32(payload_len);
+        Ok(w.finalize())
+    }
+
+    /// Single canonical Legacy DPoS action-receipt leaf digest with an optional length-bounded,
+    /// domain-separated [`ActionReceiptExtension`].
+    ///
+    /// - When `extension` is `None`: returns [`Self::digest_legacy`] byte-identically.
+    /// - When `extension` is `Some(ext)`: commits to `core_leaf` plus `ext.digest()` under
+    ///   [`RECEIPT_EXTENSION_LEGACY_DOMAIN`].
+    #[inline]
+    pub fn digest_legacy_with_extension(
+        &self,
+        extension: Option<&ActionReceiptExtension>,
+    ) -> Result<Checksum256, CodecError> {
+        let core_leaf = self.digest_legacy()?;
+        match extension {
+            None => Ok(core_leaf),
+            Some(ext) => Self::extend_legacy_leaf(core_leaf, ext),
+        }
+    }
+
+    #[inline(never)]
+    fn extend_legacy_leaf(
+        core_leaf: Checksum256,
+        ext: &ActionReceiptExtension,
+    ) -> Result<Checksum256, CodecError> {
+        let ext_digest = ext.digest()?;
+        let payload_len =
+            u32::try_from(ext.payload.len()).map_err(|_| CodecError::InvalidExtension {
+                reason: "action receipt extension payload exceeds MAX_RECEIPT_EXTENSION_BYTES",
+            })?;
+        let mut w = FcSha256Writer::new();
+        w.write_raw(RECEIPT_EXTENSION_LEGACY_DOMAIN);
+        w.write_checksum(&core_leaf);
+        w.write_checksum(&ext_digest);
+        w.write_u32(payload_len);
+        Ok(w.finalize())
+    }
+
+    /// Single canonical `fc::raw` encoding of an [`ActionReceipt`] with an optional
+    /// [`ActionReceiptExtension`]:
+    /// - `None`: exact Spring [`FcEncode`] bytes (zero extra bytes).
+    /// - `Some(ext)`: exact core [`FcEncode`] bytes followed immediately by `ext.fc_encode(writer)`.
+    pub fn encode_with_extension(
+        &self,
+        extension: Option<&ActionReceiptExtension>,
+        writer: &mut FcWriter,
+    ) -> Result<(), CodecError> {
+        self.fc_encode(writer)?;
+        if let Some(ext) = extension {
+            ext.fc_encode(writer)?;
+        }
+        Ok(())
+    }
+
+    /// Single canonical SHiP `action_receipt` variant encoding used by trace history and SHiP:
+    /// - `None`: variant tag `0` (`action_receipt_v0`) + exact core fields (byte-identical to Spring).
+    /// - `Some(ext)`: variant tag `1` (`action_receipt_v1`) + exact core fields + `ext`.
+    pub fn encode_ship_variant(
+        &self,
+        extension: Option<&ActionReceiptExtension>,
+        writer: &mut FcWriter,
+    ) -> Result<(), CodecError> {
+        match extension {
+            None => {
+                writer.write_varuint32(0);
+                self.fc_encode(writer)
+            }
+            Some(ext) => {
+                ext.validate()?;
+                writer.write_varuint32(1);
+                self.fc_encode(writer)?;
+                ext.fc_encode(writer)
+            }
+        }
+    }
+
+    /// Decodes a SHiP `action_receipt` variant (`0` = `action_receipt_v0`, `1` = `action_receipt_v1`)
+    /// written by [`Self::encode_ship_variant`].
+    pub fn decode_ship_variant(
+        reader: &mut FcReader<'_>,
+    ) -> Result<(Self, Option<ActionReceiptExtension>), CodecError> {
+        match reader.read_varuint32()? {
+            0 => Ok((Self::fc_decode(reader)?, None)),
+            1 => {
+                let receipt = Self::fc_decode(reader)?;
+                let ext = ActionReceiptExtension::fc_decode(reader)?;
+                Ok((receipt, Some(ext)))
+            }
+            tag => Err(CodecError::InvalidVariantTag {
+                kind: "action_receipt",
+                tag,
+            }),
+        }
     }
 }
 
@@ -2147,6 +2386,31 @@ mod tests {
             assert!(
                 truncated.unpack_context_free_data().is_err(),
                 "truncated zlib checksum ({bad_hex}) must return Err"
+            );
+        }
+    }
+
+    #[test]
+    fn action_receipt_extension_deserialize_enforces_domain_and_length_bounds() {
+        let valid_toml = "domain = \"test_v0\"\npayload = [1, 2, 3]\n";
+        let valid: ActionReceiptExtension =
+            toml::from_str(valid_toml).expect("valid extension deserializes");
+        assert_eq!(valid.domain, "test_v0");
+        assert_eq!(valid.payload, vec![1, 2, 3]);
+
+        // Empty domain, "spring" domain, invalid profile id, empty payload, and oversized payload
+        // must all fail at deserialize time.
+        let oversized = vec!["171"; MAX_RECEIPT_EXTENSION_BYTES + 1].join(", ");
+        for bad_toml in [
+            "domain = \"\"\npayload = [1]\n".to_owned(),
+            "domain = \"spring\"\npayload = [1]\n".to_owned(),
+            "domain = \"UPPER_BAD\"\npayload = [1]\n".to_owned(),
+            "domain = \"test_v0\"\npayload = []\n".to_owned(),
+            format!("domain = \"test_v0\"\npayload = [{oversized}]\n"),
+        ] {
+            assert!(
+                toml::from_str::<ActionReceiptExtension>(&bad_toml).is_err(),
+                "invalid ActionReceiptExtension must fail deserialization"
             );
         }
     }

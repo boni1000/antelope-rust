@@ -261,6 +261,33 @@ impl IdentitySpec {
     }
 }
 
+/// How `bls_g1_weighted_sum`, `bls_g2_weighted_sum` and `bls_pairing` compare their count
+/// argument `n` with the lengths of their input spans (`[extensions].bls_count_size_check`).
+///
+/// Nodes of a chain must agree on this: the two forms give different results for a count whose
+/// 32-bit product with the element size wraps. Spring multiplies in 32 bits
+/// (`crypto.cpp:288`, `:323`, `:358`); forks that carry the `uint64_t` cast multiply in 64.
+/// See SB-03 in `docs/SPRING-FORK-BACKPORTS.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlsCountSizeCheck {
+    /// `n * element_size` in 64 bits. A count the spans cannot hold returns `-1`.
+    #[default]
+    CheckedU64,
+    /// `n * element_size` in 32 bits, wrapping. A count that passes only because the product
+    /// wrapped is then read element by element from linear memory, as Spring does: `-1` at the
+    /// first invalid point, a memory access violation when a read leaves linear memory.
+    WrappingU32,
+}
+
+impl BlsCountSizeCheck {
+    /// `true` for the default, [`Self::CheckedU64`].
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Fork-specific protocol extensions (`[extensions]`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ForkExtensions {
@@ -276,6 +303,11 @@ pub struct ForkExtensions {
     /// Optional non-standard protocol features (e.g. `priority_actions`, `em_ed_keys`).
     #[serde(default)]
     pub custom_features: Vec<String>,
+    /// Size check the three BLS functions that take a count apply to it. Defaults to
+    /// [`BlsCountSizeCheck::CheckedU64`]; set `"wrapping_u32"` only for a chain whose nodes all
+    /// run the 32-bit form.
+    #[serde(default, skip_serializing_if = "BlsCountSizeCheck::is_default")]
+    pub bls_count_size_check: BlsCountSizeCheck,
     /// Additional profile-specific extension keys captured under `[extensions]`.
     ///
     /// Built-in `"spring"` refuses any extra key. Non-Spring profile modules must explicitly claim
@@ -359,6 +391,8 @@ struct RawForkExtensions {
     custom_intrinsics: Vec<String>,
     #[serde(default)]
     custom_features: Vec<String>,
+    #[serde(default)]
+    bls_count_size_check: BlsCountSizeCheck,
     #[serde(flatten)]
     profile_extensions: BTreeMap<String, toml::Value>,
 }
@@ -380,6 +414,7 @@ impl ChainSpec {
                 key_types: raw.extensions.key_types,
                 custom_intrinsics: raw.extensions.custom_intrinsics,
                 custom_features: raw.extensions.custom_features,
+                bls_count_size_check: raw.extensions.bls_count_size_check,
                 profile_extensions: raw.extensions.profile_extensions,
             },
         };
@@ -493,6 +528,93 @@ mod tests {
         assert_eq!(spec.timing.blocks_per_round, 30);
         assert_eq!(spec.identity.system_account.to_string(), "eosio");
         assert_eq!(spec.extensions.key_types.len(), 5);
+    }
+
+    fn spec_with_extensions(extensions: &str) -> Result<ChainSpec, SpecError> {
+        ChainSpec::from_toml_str(&format!(
+            r#"
+            [network]
+            name = "t"
+            chain_id = "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb"
+
+            [timing]
+            block_interval_ms = 500
+            epoch_ms = 946684800000
+            blocks_per_round = 12
+
+            [identity]
+            system_account = "eosio"
+            system_account_prefix = "eosio."
+            default_key_prefix = "EOS"
+
+            [extensions]
+            {extensions}
+            "#
+        ))
+    }
+
+    #[test]
+    fn bls_count_size_check_defaults_to_checked_u64() {
+        let spec = spec_with_extensions("").expect("valid spec");
+        assert_eq!(
+            spec.extensions.bls_count_size_check,
+            BlsCountSizeCheck::CheckedU64
+        );
+        assert_eq!(
+            ForkExtensions::default().bls_count_size_check,
+            BlsCountSizeCheck::CheckedU64
+        );
+    }
+
+    #[test]
+    fn bls_count_size_check_is_read_from_the_spec() {
+        let wrapping =
+            spec_with_extensions(r#"bls_count_size_check = "wrapping_u32""#).expect("valid spec");
+        assert_eq!(
+            wrapping.extensions.bls_count_size_check,
+            BlsCountSizeCheck::WrappingU32
+        );
+        // A typed key, not a profile extension: the Spring profile refuses those.
+        assert!(wrapping.extensions.profile_extensions.is_empty());
+
+        let checked =
+            spec_with_extensions(r#"bls_count_size_check = "checked_u64""#).expect("valid spec");
+        assert_eq!(
+            checked.extensions.bls_count_size_check,
+            BlsCountSizeCheck::CheckedU64
+        );
+    }
+
+    #[test]
+    fn bls_count_size_check_refuses_an_unknown_value() {
+        for bad in [
+            r#"bls_count_size_check = "wrapping""#,
+            r#"bls_count_size_check = "WRAPPING_U32""#,
+            r#"bls_count_size_check = """#,
+            "bls_count_size_check = 32",
+            "bls_count_size_check = true",
+        ] {
+            assert!(spec_with_extensions(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn bls_count_size_check_is_written_only_when_it_is_not_the_default() {
+        let checked = spec_with_extensions("").expect("valid spec");
+        let text = toml::to_string(&checked).expect("serialize");
+        assert!(!text.contains("bls_count_size_check"), "{text}");
+
+        let wrapping =
+            spec_with_extensions(r#"bls_count_size_check = "wrapping_u32""#).expect("valid spec");
+        let text = toml::to_string(&wrapping).expect("serialize");
+        assert!(
+            text.contains(r#"bls_count_size_check = "wrapping_u32""#),
+            "{text}"
+        );
+        assert_eq!(
+            ChainSpec::from_toml_str(&text).expect("round trip"),
+            wrapping
+        );
     }
 
     #[test]

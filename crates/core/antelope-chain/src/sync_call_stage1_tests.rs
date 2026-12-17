@@ -445,6 +445,7 @@ fn run_root_with_nested_host(
         &features,
         features.rule_flags(),
         crate::native::NativeActionRegistry::spring_ref(),
+        crate::action_admission::ActionAdmissionRegistry::spring_ref(),
         &[],
         &[],
         1,

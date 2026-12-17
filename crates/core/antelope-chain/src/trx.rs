@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use antelope_crypto::{LegacyMerkle, MerkleTree, SavannaMerkle};
 use antelope_finality::{FinalityCore, FinalizerPolicy};
 use antelope_primitives::{
-    Action, ActionReceipt, BlockHeader, BlockSigningAuthority, BlockSlot, Checksum256, CodecError,
-    FcDecode, FcEncode, FcReader, Name, PackedTransaction, PermissionLevel,
-    ProducerAuthoritySchedule, ProposerPolicy, SavannaValidState, SignedBlock, SignedBlockHeader,
-    Transaction, TransactionHeader, TransactionReceiptHeader, VarUint32, WireSignature,
+    Action, ActionReceipt, ActionReceiptExtension, BlockHeader, BlockSigningAuthority, BlockSlot,
+    Checksum256, CodecError, FcDecode, FcEncode, FcReader, Name, PackedTransaction,
+    PermissionLevel, ProducerAuthoritySchedule, ProposerPolicy, SavannaValidState, SignedBlock,
+    SignedBlockHeader, Transaction, TransactionHeader, TransactionReceiptHeader, VarUint32,
+    WireSignature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,10 @@ pub struct ActionTrace {
     pub closest_unnotified_ancestor_action_ordinal: u32,
     /// Consensus action receipt populated once execution succeeds.
     pub receipt: Option<ActionReceipt>,
+    /// Optional length-bounded, domain-separated receipt extension emitted by a non-Spring
+    /// profile module (`None` on built-in `"spring"` and whenever no extension is emitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_extension: Option<ActionReceiptExtension>,
     /// Receiver account whose contract executed.
     pub receiver: Name,
     /// Executed action payload.
@@ -57,7 +62,9 @@ pub struct ActionTrace {
 }
 
 impl ActionTrace {
-    /// Computes the Savanna action-receipt leaf digest (`action_trace::digest_savanna`).
+    /// Computes the Savanna action-receipt leaf digest (`action_trace::digest_savanna`),
+    /// folding in [`Self::receipt_extension`] via the single canonical implementation in
+    /// [`ActionReceipt::digest_savanna_with_extension`].
     pub fn digest_savanna(&self) -> Result<Checksum256, ChainError> {
         let receipt = self
             .receipt
@@ -67,14 +74,20 @@ impl ActionTrace {
                 reason: "cannot compute digest_savanna without populated receipt".into(),
             })?;
         receipt
-            .digest_savanna(self.act.account, self.act.name)
+            .digest_savanna_with_extension(
+                self.act.account,
+                self.act.name,
+                self.receipt_extension.as_ref(),
+            )
             .map_err(|e| ChainError::ValidationFailed {
                 block_num: self.block_num,
                 reason: format!("action_receipt Savanna digest failed: {e}"),
             })
     }
 
-    /// Computes the Legacy DPoS action-receipt leaf digest (`action_trace::digest_legacy`).
+    /// Computes the Legacy DPoS action-receipt leaf digest (`action_trace::digest_legacy`),
+    /// folding in [`Self::receipt_extension`] via the single canonical implementation in
+    /// [`ActionReceipt::digest_legacy_with_extension`].
     pub fn digest_legacy(&self) -> Result<Checksum256, ChainError> {
         let receipt = self
             .receipt
@@ -84,7 +97,7 @@ impl ActionTrace {
                 reason: "cannot compute digest_legacy without populated receipt".into(),
             })?;
         receipt
-            .digest_legacy()
+            .digest_legacy_with_extension(self.receipt_extension.as_ref())
             .map_err(|e| ChainError::ValidationFailed {
                 block_num: self.block_num,
                 reason: format!("action_receipt legacy digest failed: {e}"),
