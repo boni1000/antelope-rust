@@ -1,0 +1,2779 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "ed25519_weighted_sum",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "MODERN_CRYPTO_V2",
+  "feature_digest": "612e2fcaefed30d702e8404a052ae2c11c373fecc9ac65384fdfa23f0d67ad8a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "scalars",
+   "kind": "span",
+   "note": "N scalars back to back, each 32 bytes little-endian, reduced modulo the subgroup order L before use"
+  },
+  {
+   "name": "points",
+   "kind": "span",
+   "note": "N points back to back, each a 32-byte canonical compressed Edwards point (RFC 8032 section 5.1.2)"
+  },
+  {
+   "name": "result",
+   "kind": "out_span",
+   "note": "32-byte canonical compressed Edwards point (RFC 8032 section 5.1.2)"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "one": "0100000000000000000000000000000000000000000000000000000000000000",
+  "base": "5866666666666666666666666666666666666666666666666666666666666666"
+ },
+ "sources": {
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_curve_ops.mjs: affine BigInt group laws for Ed25519 (RFC 8032 section 5.1) and secp256k1 (SEC 2), checked against the generating runtime's built-in Ed25519 public-key derivation and the secp256k1 key pairs of BIP-340 test vectors 0 to 3"
+  },
+  "host-rule": {
+   "kind": "rule",
+   "ref": "env.ed25519_weighted_sum (ModernCryptoV2, docs/modern-crypto-v2.md \"Contract ABI\"): scalars holds N 32-byte scalars and points N 32-byte points, 1 <= N <= 128, and result is 32 bytes. Any other length, a point that is not on the curve or an encoding that is not canonical returns -1 and leaves result unchanged. Every scalar is reduced modulo L before it multiplies its point, including a point of small order."
+  },
+  "observed": {
+   "kind": "observed",
+   "ref": "antelope-rust ModernCryptoV2 host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+  },
+  "spring-precondition": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, inputs and outputs alike, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node."
+  }
+ },
+ "cases": [
+  {
+   "id": "single/one-times-base",
+   "description": "1 * B = B",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a799999999999999999999999999999999999999999999999999999999999999"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "5866666666666666666666666666666666666666666666666666666666666666"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/zero-times-base",
+   "description": "0 * B = identity",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/two-times-base",
+   "description": "2 * B",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "365c079551b9a0f1a9aec79baef0c668a9e05d3617a15de23dd6dcf60c329fdd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/order-minus-one",
+   "description": "(L - 1) * B = -B",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a799999999999999999999999999999999999999999999999999999999999919"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "58666666666666666666666666666666666666666666666666666666666666e6"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/order",
+   "description": "L * B = identity: the scalar reduces to 0",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/order-plus-one",
+   "description": "(L + 1) * B = B: the scalar reduces to 1",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a799999999999999999999999999999999999999999999999999999999999999"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "5866666666666666666666666666666666666666666666666666666666666666"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/all-ff-scalar",
+   "description": "a scalar of 32 ff bytes is reduced modulo L",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "24d801b485b41473e473c75de16bc57adcfb3644cfca5a0c99d94aee9d597063"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "db27fe4b7a4beb8c1b8c38a21e943a852304c9bb3035a5f36626b51162a68f9c"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/derived-scalar",
+   "description": "a full-width scalar times 5B",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "4123cd3056b649a07155d5e4d1d9ac2d5856c060a496b6a8f64ea51f8fdbe819"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "edc876d6831fd2105d0b4389ca2e283166469289146e2ce06faefe98b22548df"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "72c7a7ec7b1eddbe73871ed32e9199f8884bea6379d7ffe973f7bb34b61374e8"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "8d38581384e122418c78e12cd16e660777b4159c862800168c0844cb49ec8b17"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/identity-point",
+   "description": "a scalar times the identity is the identity",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "bc04f6827fa45c369872437056a0b6317dec88533b3ac411aac11a56c73d92b9"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "torsion/one-times-order-8",
+   "description": "1 * T for T of order 8",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "38e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "torsion/eight-times-order-8",
+   "description": "8 * T = identity",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0800000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "torsion/order-times-order-8",
+   "description": "L * T = identity: L reduces to 0 before it multiplies, although L is not a multiple of 8",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "torsion/order-plus-one-times-order-8",
+   "description": "(L + 1) * T = T, for the same reason",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "38e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/two-terms",
+   "description": "2 * B + 3 * 5B = 17B",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "02000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666edc876d6831fd2105d0b4389ca2e283166469289146e2ce06faefe98b22548df"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fb41681364019332fe06cbc48d774ee848606e33ba3db50d06c1ff9f35d49290"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "04be97ec9bfe6ccd01f9343b7288b117b79f91cc45c24af2f93e0060ca2b6d6f"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/cancel",
+   "description": "1 * B + (L - 1) * B = identity",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "58666666666666666666666666666666666666666666666666666666666666665866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/three-derived",
+   "description": "three full-width scalars over B, 5B and 7B",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "fb6c6b19cc4b971b6fc46abae16002a7099b8c15da9c7244560add038dea6443c850fad9e34679db1319642957f6ebba5fdbc78a3d114a8520e76645a5470b184d6ba5e9f4b76c3e9efe59a3f7810960fd2258f03e3a9901c41f9ecfe2c7a447"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666edc876d6831fd2105d0b4389ca2e283166469289146e2ce06faefe98b22548dfb862409fb5c4c4123df2abf7462b88f041ad36dd6864ce872fd5472be363c5b1"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "46872b49fd684b0c78a2f3c3b53c144b0e924924854ce0aaacf6f99841c49ede"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "b978d4b60297b4f3875d0c3c4ac3ebb4f16db6db7ab31f5553090667be3b6121"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/with-torsion-term",
+   "description": "a prime-order term plus a term of order 8",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "a1401cfbe8d9cc7bb3c5f8b0c2e922dfd953705281967e975c6e1777ce4be0b00300000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "b862409fb5c4c4123df2abf7462b88f041ad36dd6864ce872fd5472be363c5b1c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "517ad183528e803e55d11299c8651e2583df31b11d89912469e307c5ffcab1cd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "ae852e7cad717fc1aa2eed66379ae1da7c20ce4ee2766edb961cf83a00354e32"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "count/128-terms",
+   "description": "128 terms of 1 * B = 128B, the largest count",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "concat": [
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       }
+      ]
+     }
+    },
+    "points": {
+     "data": {
+      "concat": [
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       }
+      ]
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "0379b4f711185f02debaf6cb3e9ecddc0364aab7ac66089c2f6631fe1f601457"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "fc864b08eee7a0fd21450934c1613223fc9b55485399f763d099ce01e09feba8"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "count/129-terms",
+   "description": "129 terms is one over the limit",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "concat": [
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       }
+      ]
+     }
+    },
+    "points": {
+     "data": {
+      "concat": [
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       },
+       {
+        "blob": "base"
+       }
+      ]
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "count/zero-terms",
+   "description": "both arrays empty",
+   "inputs": {
+    "scalars": {
+     "ptr": 0,
+     "len": 0
+    },
+    "points": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/second-not-on-curve",
+   "description": "the second of two points is not on the curve",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "58666666666666666666666666666666666666666666666666666666666666660200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/y-equals-p",
+   "description": "the point encodes y = p",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/identity-with-sign-bit",
+   "description": "the identity with the sign bit set",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000080"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/zero-scalar-does-not-excuse-bad-point",
+   "description": "0 * (a point that is not on the curve) is still refused",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/scalars-31-bytes",
+   "description": "scalars is one byte short of one scalar",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/scalars-33-bytes",
+   "description": "scalars is one byte over one scalar",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "010000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/two-scalars-one-point",
+   "description": "two scalars and one point",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "01000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/one-scalar-two-points",
+   "description": "one scalar and two points",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "58666666666666666666666666666666666666666666666666666666666666665866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/points-33-bytes",
+   "description": "points is one byte over one point",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "586666666666666666666666666666666666666666666666666666666666666600"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-31-bytes",
+   "description": "result is one byte short; nothing is written",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-33-bytes",
+   "description": "result is one byte long; nothing is written",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "description": "the three spans are back to back with no gap and end at the last byte of memory; spans that only touch do not overlap",
+   "inputs": {
+    "scalars": {
+     "ptr": 65440,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 65472,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "ptr": 65504,
+     "data": {
+      "hex": "365c079551b9a0f1a9aec79baef0c668a9e05d3617a15de23dd6dcf60c329fdd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+    }
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/inputs-alias",
+   "description": "scalars and points start at the same address",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 128,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/inputs-overlap-by-one-byte",
+   "description": "the last byte of scalars is the first byte of points",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 159,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/in-place",
+   "description": "result starts at the address of scalars",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/result-tail-overlaps-input",
+   "description": "the last byte of result is the first byte of points",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "ptr": 4065,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/overlap-precedes-size-rule",
+   "description": "a scalars one byte short would return -1 on its own; it overlaps points, so the call traps first",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "len": 31
+    },
+    "points": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/empty-input-inside-other",
+   "description": "an empty scalars whose address lies inside points overlaps nothing, so the call reaches the length rule and returns -1",
+   "inputs": {
+    "scalars": {
+     "ptr": 4100,
+     "len": 0
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/scalars-oob",
+   "description": "scalars reaches one byte past the end of memory",
+   "inputs": {
+    "scalars": {
+     "ptr": 65505,
+     "len": 32
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/points-oob",
+   "description": "points reaches one byte past the end of memory",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 65505,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/result-oob",
+   "description": "result reaches one byte past the end of memory",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "ptr": 65505,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/no-memory",
+   "description": "module without memory, every span (0, 0)",
+   "memory": "none",
+   "inputs": {
+    "scalars": {
+     "ptr": 0,
+     "len": 0
+    },
+    "points": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  }
+ ]
+}

@@ -100,29 +100,66 @@ const ED25519_VERIFY: Vendored = Vendored {
 const FNDSA_VERIFY: Vendored = Vendored {
     name: "fndsa_verify.json",
     text: include_str!("fixtures/host-vectors/fndsa_verify.json"),
-    sha256_lf: "d750ab185b181ab6df5facdeeeb3ed893bf85090e1b362f760c0b0c913ac5dcc",
+    sha256_lf: "4f3f9167c18c28bdf26be46dc453fc028488cd4701298dcaaabf66212bac381b",
 };
 
 /// Written by `tools/host-vectors/gen_lms.mjs`; regenerating it must give the same bytes.
 const LMS_VERIFY: Vendored = Vendored {
     name: "lms_verify.json",
     text: include_str!("fixtures/host-vectors/lms_verify.json"),
-    sha256_lf: "3fb02cf1f5c460ca4f4432a39c34560969c1bf55b585d65e415f98e130c7bf3e",
+    sha256_lf: "0964060a59c3b76609311e1bbfee55bd571c4918ff073c027f022c3c733a3fbe",
 };
 
 /// Written by `tools/host-vectors/gen_bip340.mjs`; regenerating it must give the same bytes.
 const BIP340_VERIFY: Vendored = Vendored {
     name: "bip340_verify.json",
     text: include_str!("fixtures/host-vectors/bip340_verify.json"),
-    sha256_lf: "e7caf2c098e2a2e7960d32ddbf28c126d5fe0ef61781fdcecf8165cc3792e05c",
+    sha256_lf: "fc85156e7f4d5d5460bac852d2886ab1001d758d35335217cc0ce693a6da2385",
 };
 
 /// Written by `tools/host-vectors/gen_ed25519_batch.mjs`; regenerating it must give the same bytes.
 const ED25519_VERIFY_BATCH: Vendored = Vendored {
     name: "ed25519_verify_batch.json",
     text: include_str!("fixtures/host-vectors/ed25519_verify_batch.json"),
-    sha256_lf: "52d7e456fbb9b260b63fad4262548aacfb86ce4f885bbc9012a13ebd6480d7b9",
+    sha256_lf: "b8138fa72f3cbef86a2eb8e1d1c1624fe8dcc6c5c8ad601705f9d5c3f0b63f8e",
 };
+
+/// The ModernCryptoV2 point functions, each with its case count. Written by
+/// `tools/host-vectors/gen_curve_ops.mjs`; regenerating them must give the same bytes.
+const CURVE_OPS: [(Vendored, usize); 4] = [
+    (
+        Vendored {
+            name: "ed25519_point_add.json",
+            text: include_str!("fixtures/host-vectors/ed25519_point_add.json"),
+            sha256_lf: "5d4980f8759e86fc11f9c1e64a9cbe4dd8dc4abd795e90669a9abc9872152c23",
+        },
+        36,
+    ),
+    (
+        Vendored {
+            name: "ed25519_weighted_sum.json",
+            text: include_str!("fixtures/host-vectors/ed25519_weighted_sum.json"),
+            sha256_lf: "f4242224483cfc93f578fb04debcc6e4a1a1d5c5ad9b8e0fa744b73fe0d64267",
+        },
+        42,
+    ),
+    (
+        Vendored {
+            name: "secp256k1_point_add.json",
+            text: include_str!("fixtures/host-vectors/secp256k1_point_add.json"),
+            sha256_lf: "7aae1a1dc9adef84d4da1aaeea3987d5f53ed8837cac2cb991a7e51649088bc3",
+        },
+        35,
+    ),
+    (
+        Vendored {
+            name: "secp256k1_weighted_sum.json",
+            text: include_str!("fixtures/host-vectors/secp256k1_weighted_sum.json"),
+            sha256_lf: "6e739e29b4b30a06b98c967db4a916206efd65d28a95ef926177a6c2bf7722e1",
+        },
+        37,
+    ),
+];
 
 // Same genesis imports as the legacy files, but the key variant requires WEBAUTHN_KEY.
 const RECOVER_KEY_WEBAUTHN: (Vendored, usize) = (
@@ -1937,7 +1974,14 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
                 spec: VectorChainSpec::PqDevnet,
                 features: ActiveFeatures::None,
             }),
-        ("env", "bip340_verify") => Some(KnownFunction {
+        (
+            "env",
+            "bip340_verify"
+            | "ed25519_point_add"
+            | "ed25519_weighted_sum"
+            | "secp256k1_point_add"
+            | "secp256k1_weighted_sum",
+        ) => Some(KnownFunction {
             params: vec![TY_I32; 6],
             result: Some(TY_I32),
             activation: Activation::ProtocolFeature {
@@ -2306,7 +2350,8 @@ fn vendored_vector_files_match_their_pinned_hashes() {
         &RECOVER_KEY_WEBAUTHN.0,
         &ASSERT_RECOVER_KEY_WEBAUTHN.0,
     ];
-    for vendored in files.iter().chain(CORE_CRYPTO) {
+    let curve_ops: Vec<&Vendored> = CURVE_OPS.iter().map(|(vendored, _)| vendored).collect();
+    for vendored in files.iter().chain(CORE_CRYPTO).chain(&curve_ops) {
         let lf_text = vendored.text.replace("\r\n", "\n");
         assert_eq!(
             hex::encode(sha256(lf_text.as_bytes()).0),
@@ -2383,19 +2428,19 @@ fn ed25519_verify_vectors_hold_on_every_execution_tier() {
 
 #[test]
 fn fndsa_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&FNDSA_VERIFY, 46);
+    let file = assert_vectors_hold_on_every_tier(&FNDSA_VERIFY, 51);
     assert_eq!(file.activation, Activation::Genesis);
 }
 
 #[test]
 fn lms_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 55);
+    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 60);
     assert_eq!(file.activation, Activation::Genesis);
 }
 
 #[test]
 fn bip340_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&BIP340_VERIFY, 54);
+    let file = assert_vectors_hold_on_every_tier(&BIP340_VERIFY, 58);
     assert_eq!(
         file.activation,
         Activation::ProtocolFeature {
@@ -2406,13 +2451,29 @@ fn bip340_verify_vectors_hold_on_every_execution_tier() {
 
 #[test]
 fn ed25519_verify_batch_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 48);
+    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 54);
     assert_eq!(
         file.activation,
         Activation::ProtocolFeature {
             digest: ProtocolFeature::ModernCryptoV2.default_digest(),
         }
     );
+}
+
+/// The four point functions: every case on every tier, behind `MODERN_CRYPTO_V2`.
+#[test]
+fn curve_ops_vectors_hold_on_every_execution_tier() {
+    for (vendored, cases) in &CURVE_OPS {
+        let file = assert_vectors_hold_on_every_tier(vendored, *cases);
+        assert_eq!(
+            file.activation,
+            Activation::ProtocolFeature {
+                digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+            },
+            "{}",
+            vendored.name
+        );
+    }
 }
 
 /// Consensus invariant: for every well-framed, within-limits non-trap batch case,
@@ -2603,12 +2664,16 @@ fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
     }
 }
 
-/// `MODERN_CRYPTO_V2` intrinsics (`bip340_verify`, `ed25519_verify_batch`) must reject `setcode`
+/// `MODERN_CRYPTO_V2` intrinsics (the two verifiers and the four point functions) must reject `setcode`
 /// before activation (even when the chain spec registers `"modern_crypto_v2"`) and deploy cleanly
 /// once the protocol feature is active.
 #[test]
 fn modern_crypto_v2_contracts_cannot_be_deployed_before_activation() {
-    for vendored in [&BIP340_VERIFY, &ED25519_VERIFY_BATCH] {
+    let curve_ops = CURVE_OPS.iter().map(|(vendored, _)| vendored);
+    for vendored in [&BIP340_VERIFY, &ED25519_VERIFY_BATCH]
+        .into_iter()
+        .chain(curve_ops)
+    {
         let file = load_vendored(vendored);
         assert_eq!(
             file.activation,

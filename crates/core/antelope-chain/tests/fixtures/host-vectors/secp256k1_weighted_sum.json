@@ -1,0 +1,2639 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "secp256k1_weighted_sum",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "MODERN_CRYPTO_V2",
+  "feature_digest": "612e2fcaefed30d702e8404a052ae2c11c373fecc9ac65384fdfa23f0d67ad8a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "scalars",
+   "kind": "span",
+   "note": "N scalars back to back, each 32 bytes big-endian, reduced modulo the curve order n before use"
+  },
+  {
+   "name": "points",
+   "kind": "span",
+   "note": "N points back to back, each a 33-byte compressed SEC1 secp256k1 point (prefix 02 or 03)"
+  },
+  {
+   "name": "result",
+   "kind": "out_span",
+   "note": "33-byte compressed SEC1 secp256k1 point (prefix 02 or 03)"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "blobs": {
+  "one": "0000000000000000000000000000000000000000000000000000000000000001",
+  "generator": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+ },
+ "sources": {
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_curve_ops.mjs: affine BigInt group laws for Ed25519 (RFC 8032 section 5.1) and secp256k1 (SEC 2), checked against the generating runtime's built-in Ed25519 public-key derivation and the secp256k1 key pairs of BIP-340 test vectors 0 to 3"
+  },
+  "host-rule": {
+   "kind": "rule",
+   "ref": "env.secp256k1_weighted_sum (ModernCryptoV2, docs/modern-crypto-v2.md \"Contract ABI\"): scalars holds N 32-byte scalars and points N 33-byte points, 1 <= N <= 128, and result is 33 bytes. Any other length, a point the single-point rules refuse, or a sum at infinity returns -1 and leaves result unchanged. Every scalar is reduced modulo n before it multiplies its point."
+  },
+  "observed": {
+   "kind": "observed",
+   "ref": "antelope-rust ModernCryptoV2 host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+  },
+  "spring-precondition": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, inputs and outputs alike, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node."
+  }
+ },
+ "cases": [
+  {
+   "id": "single/one-times-generator",
+   "description": "1 * G = G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fd8641998106234453aa5f9d6a3178f4f8fd640324d231d726a60d7ea4e907e867"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/two-times-generator",
+   "description": "2 * G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fd39fb806bbe128292cfbabf916a3f8327a38871b47310c3585453f646a38f611a"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/order-minus-one",
+   "description": "(n - 1) * G = -G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fc8641998106234453aa5f9d6a3178f4f8fd640324d231d726a60d7ea4e907e867"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/order-plus-one",
+   "description": "(n + 1) * G = G: the scalar reduces to 1",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364142"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fd8641998106234453aa5f9d6a3178f4f8fd640324d231d726a60d7ea4e907e867"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/all-ff-scalar",
+   "description": "a scalar of 32 ff bytes is reduced modulo n",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fc6e993d764606fa1aa061c206096280ca94b5ddf6a076b0b8ea8eb55b4a99f950"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "039166c289b9f905e55f9e3df9f69d7f356b4a22095f894f4715714aa4b56606af"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/derived-scalar",
+   "description": "a full-width scalar times 5G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "53f237942356cdc354ad71cf8bdc8c0533202532d2e904ebee52e1ed48928469"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fcdea4339f874f1206bcf9c2c21c75bf3e1bdb38595d56470e1b7aefe2a65b742e"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "03215bcc6078b0edf943063d3de38a40c1e424c7a6a2a9b8f1e485101d59a48bd1"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "single/zero-times-generator",
+   "description": "0 * G is the point at infinity",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "single/order-times-generator",
+   "description": "n * G is the point at infinity: the scalar reduces to 0",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "multi/two-terms",
+   "description": "2 * G + 3 * 5G = 17G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000003"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fc210215b3249888af5bdf0117f81530de1467675186468978991b055fb5d2b5cb"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "03defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/three-derived",
+   "description": "three full-width scalars over G, 5G and 7G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "99c3ba152746b3f163c2f7635a47062e7ce8a30543ca0bea8bc0940c9bcf675dbd5366695bbe805678eefd4e40c8866ff03bbf0bb80d06f9ffe87cc2e592ac22a563b52a80668b3dbfab14210066556d378c08743aec83739730c6bac6d0f17c"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fd0ea41a51d7dc98e37b23b632557a427b171255174759b8bcb59cf2cabe0c555e"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "02f15be5ae2823671c84dc49cdaa85bd84e8edaae8b8a647434a630d3541f3aaa1"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/zero-term-ignored",
+   "description": "0 * 5G + 1 * G = G",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe40279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fd8641998106234453aa5f9d6a3178f4f8fd640324d231d726a60d7ea4e907e867"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "multi/cancel",
+   "description": "1 * G + 1 * (-G) is the point at infinity",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817980379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "count/128-terms",
+   "description": "128 terms of 1 * G = 128G, the largest count",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "concat": [
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       }
+      ]
+     }
+    },
+    "points": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       }
+      ]
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "fdcb00c41bfcc085f99693c2f6082e98e3430aa328ffaca9aa9b8f88ba98965db1"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0234ff3be4033f7a06696c3d09f7d1671cbcf55cd700535655647077456769a24e"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "count/129-terms",
+   "description": "129 terms is one over the limit",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "concat": [
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       },
+       {
+        "blob": "one"
+       }
+      ]
+     }
+    },
+    "points": {
+     "data": {
+      "concat": [
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       },
+       {
+        "blob": "generator"
+       }
+      ]
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "count/zero-terms",
+   "description": "both arrays empty",
+   "inputs": {
+    "scalars": {
+     "ptr": 0,
+     "len": 0
+    },
+    "points": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/second-has-no-point",
+   "description": "the second of two points has x = 0",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798020000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/x-equals-p",
+   "description": "the point encodes x = p",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/prefix-04",
+   "description": "the point has prefix 04 on 33 bytes",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/zero-scalar-does-not-excuse-bad-point",
+   "description": "0 * (an encoding with no point) plus 1 * G is still refused",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/scalars-31-bytes",
+   "description": "scalars is one byte short of one scalar",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/scalars-33-bytes",
+   "description": "scalars is one byte over one scalar",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "000000000000000000000000000000000000000000000000000000000000000100"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/two-scalars-one-point",
+   "description": "two scalars and one point",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/one-scalar-two-points",
+   "description": "one scalar and two points",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817980279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/points-32-bytes",
+   "description": "points is one byte short of one point",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-32-bytes",
+   "description": "result is one byte short; nothing is written",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-34-bytes",
+   "description": "result is one byte long; nothing is written",
+   "inputs": {
+    "scalars": {
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000001"
+     }
+    },
+    "points": {
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "description": "the three spans are back to back with no gap and end at the last byte of memory; spans that only touch do not overlap",
+   "inputs": {
+    "scalars": {
+     "ptr": 65438,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 65470,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "ptr": 65503,
+     "data": {
+      "hex": "fd39fb806bbe128292cfbabf916a3f8327a38871b47310c3585453f646a38f611a"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+    }
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/inputs-alias",
+   "description": "scalars and points start at the same address",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 128,
+     "len": 33
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 33
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/inputs-overlap-by-one-byte",
+   "description": "the last byte of scalars is the first byte of points",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 159,
+     "len": 33
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 33
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/in-place",
+   "description": "result starts at the address of scalars",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 33
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/result-tail-overlaps-input",
+   "description": "the last byte of result is the first byte of points",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "ptr": 4064,
+     "len": 33
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/overlap-precedes-size-rule",
+   "description": "a scalars one byte short would return -1 on its own; it overlaps points, so the call traps first",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "len": 31
+    },
+    "points": {
+     "ptr": 128,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 33
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/empty-input-inside-other",
+   "description": "an empty scalars whose address lies inside points overlaps nothing, so the call reaches the length rule and returns -1",
+   "inputs": {
+    "scalars": {
+     "ptr": 4100,
+     "len": 0
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/scalars-oob",
+   "description": "scalars reaches one byte past the end of memory",
+   "inputs": {
+    "scalars": {
+     "ptr": 65505,
+     "len": 32
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 33
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/points-oob",
+   "description": "points reaches one byte past the end of memory",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 65504,
+     "len": 33
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 33
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/result-oob",
+   "description": "result reaches one byte past the end of memory",
+   "inputs": {
+    "scalars": {
+     "ptr": 128,
+     "data": {
+      "hex": "0000000000000000000000000000000000000000000000000000000000000002"
+     }
+    },
+    "points": {
+     "ptr": 4096,
+     "data": {
+      "hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+     }
+    },
+    "result": {
+     "ptr": 65504,
+     "len": 33
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/no-memory",
+   "description": "module without memory, every span (0, 0)",
+   "memory": "none",
+   "inputs": {
+    "scalars": {
+     "ptr": 0,
+     "len": 0
+    },
+    "points": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  }
+ ]
+}
