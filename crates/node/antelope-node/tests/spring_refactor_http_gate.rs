@@ -1183,6 +1183,7 @@ impl ChainApiService for GateChainService {
                     code_sequence: VarUint32(1),
                     abi_sequence: VarUint32(1),
                 }),
+                receipt_extension: None,
                 receiver: act.account,
                 act,
                 context_free: false,

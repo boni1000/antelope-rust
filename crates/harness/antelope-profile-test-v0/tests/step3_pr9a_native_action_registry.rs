@@ -500,6 +500,10 @@ impl ProfileModule for OverrideProbeModule {
     fn native_action_overrides(&self) -> ProfileNativeActionOverrides {
         self.overrides
     }
+
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        antelope_node::ProfileActionHooks::NONE
+    }
 }
 
 fn delegate_handler(
@@ -769,6 +773,15 @@ fn test_v0_override_runs_across_all_paths_and_spring_runs_core_with_test_v0_comp
     let tv0_native = profile_registry
         .native_action_registry(tv0_resolved)
         .unwrap();
+    let tv0_admission = Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    );
     assert!(tv0_native.has_overrides());
 
     let sample_digest = test_v0_sample_feature_digest();
@@ -782,6 +795,8 @@ fn test_v0_override_runs_across_all_paths_and_spring_runs_core_with_test_v0_comp
     )
     .unwrap()
     .with_native_action_registry(Arc::clone(&tv0_native))
+    .unwrap()
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
     .unwrap();
     tv0_ctrl.set_emit_ship_deltas(false);
 
@@ -930,6 +945,8 @@ fn test_v0_override_runs_across_all_paths_and_spring_runs_core_with_test_v0_comp
     )
     .unwrap()
     .with_native_action_registry(Arc::clone(&tv0_native))
+    .unwrap()
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
     .unwrap();
     tv0_follower.set_emit_ship_deltas(false);
     let f2 = tv0_follower
@@ -961,6 +978,8 @@ fn test_v0_override_runs_across_all_paths_and_spring_runs_core_with_test_v0_comp
     )
     .unwrap()
     .with_native_action_registry(Arc::clone(&tv0_native))
+    .unwrap()
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
     .unwrap();
     act_ctrl.set_emit_ship_deltas(false);
 
@@ -1020,6 +1039,8 @@ fn test_v0_override_runs_across_all_paths_and_spring_runs_core_with_test_v0_comp
     )
     .unwrap()
     .with_native_action_registry(tv0_native)
+    .unwrap()
+    .with_action_admission_registry(tv0_admission)
     .unwrap();
     act_follower.set_emit_ship_deltas(false);
     let f_act = act_follower
@@ -1092,6 +1113,16 @@ async fn node_runtime_stops_node_as_local_fault_when_native_override_panics() {
     )
     .unwrap()
     .with_native_action_registry(clean_registry)
+    .unwrap()
+    .with_action_admission_registry(Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "panic_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    ))
     .unwrap();
     clean_ctrl.set_emit_ship_deltas(false);
     let setabi_tx = make_setabi_tx(

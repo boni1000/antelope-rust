@@ -985,6 +985,24 @@ impl SpringRpcError {
                 crate::http_routes::classify_assertion_code_with_active_profile(reason)
                     .unwrap_or_else(|| classify_chain_validation_error(reason))
             }
+            ChainError::ActionAdmissionRefused { code, reason, .. } => {
+                let detail = format!("action admission refused (code {code}): {reason}");
+                crate::http_routes::classify_assertion_code_with_active_profile(&detail)
+                    .unwrap_or(Self::ActionValidateException(detail))
+            }
+            ChainError::ActionReceiptExtensionTooLarge {
+                code,
+                profile_id,
+                actual_bytes,
+                max_bytes,
+                ..
+            } => {
+                let detail = format!(
+                    "action receipt extension too large (code {code}, profile '{profile_id}'): {actual_bytes} bytes exceeds maximum {max_bytes}"
+                );
+                crate::http_routes::classify_assertion_code_with_active_profile(&detail)
+                    .unwrap_or(Self::ActionValidateException(detail))
+            }
             ChainError::FilterListRejected { kind, detail, .. } => match kind {
                 FilterListViolation::ActorWhitelist => {
                     Self::ActorWhitelistException(detail.clone())
@@ -8363,6 +8381,7 @@ mod tests {
                         code_sequence: VarUint32(1),
                         abi_sequence: VarUint32(1),
                     }),
+                    receipt_extension: None,
                     receiver: act.account,
                     act,
                     context_free: false,

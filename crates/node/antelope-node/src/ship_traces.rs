@@ -262,19 +262,10 @@ fn encode_ship_transaction_trace(
             None => false.fc_encode(w)?,
             Some(r) => {
                 true.fc_encode(w)?;
-                // `action_receipt` variant tag `0` = `action_receipt_v0`.
-                w.write_varuint32(0);
-                r.receiver.fc_encode(w)?;
-                r.act_digest.fc_encode(w)?;
-                r.global_sequence.fc_encode(w)?;
-                r.recv_sequence.fc_encode(w)?;
-                w.write_varuint32(array_len(r.auth_sequence.len())?);
-                for (acct, seq) in &r.auth_sequence {
-                    acct.fc_encode(w)?;
-                    seq.fc_encode(w)?;
-                }
-                w.write_varuint32(r.code_sequence.0);
-                w.write_varuint32(r.abi_sequence.0);
+                // Single canonical SHiP `action_receipt` variant encoder in `antelope-primitives`:
+                // tag `0` (`action_receipt_v0`) when `receipt_extension` is `None` (byte-identical
+                // to Spring), tag `1` (`action_receipt_v1`) when a profile extension is present.
+                r.encode_ship_variant(act.receipt_extension.as_ref(), w)?;
             }
         }
         act.receiver.fc_encode(w)?;
@@ -666,6 +657,7 @@ mod tests {
             creator_action_ordinal: 0,
             closest_unnotified_ancestor_action_ordinal: 0,
             receipt: None,
+            receipt_extension: None,
             receiver: name("eosio"),
             act: Action {
                 account: name("eosio"),
