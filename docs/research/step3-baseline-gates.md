@@ -202,10 +202,44 @@ When an untouched hot path regresses purely due to binary link layout or 64-byte
 4. **Complete transparency in the PR comment:** **Every run executed (failing runs included)** is posted in the PR comment, including all participating binary SHA-256 digests (`pr_bin_sha256`, `base_bin_sha256`, `cumulative_base_bin_sha256`).
 5. **Explicit `exception` verdict:** The PR verdict line MUST explicitly state **`exception`** (never `PASS`).
 
-### 2.6 Gate Platform & Pre-Release Linux Cumulative Check
+### 2.6 Gate Platform, Linux `x86_64` Calibration & Pre-Release Cumulative Check
 
-- **Current per-PR gate platform:** Per-PR Step 3 benchmark gates currently measure **Windows `x86_64` MSVC** release builds using single-core-pinned interleaved A/B execution (`--warmup 5 --trials 30 --interleave-base <BASE_BINARY> --cumulative-base <PR0_BINARY>`).
-- **Production release target & required pre-release Linux check:** Production node releases target **Linux**, where ELF/LLVM code layout, symbol alignment, and heap allocation behavior differ from Windows MSVC. Therefore, **at least one full single-core-pinned cumulative check against PR 0 (`3b8de6d6172dc5516b4e18a0f3b32470b2439ed6`) on a Linux release build (`taskset -c 0 ... --cumulative-base <LINUX_PR0_BINARY>`) is required before the next release**.
+- **Per-PR gate platform transition (effective PR #171 onward):**
+  - **PR #171 onward:** Per-PR Step 3 benchmark gates measure **Linux `x86_64`** default-release builds using single-core-pinned interleaved A/B execution (`taskset -c 0 ... --warmup 5 --trials 30 --worker-respawn-every 3 --interleave-base <BASE_BINARY> --cumulative-base <LINUX_PR0_BINARY>`).
+  - **Historical Windows records preserved:** All Windows `x86_64` MSVC gate records through **PR #169** (including the Windows PR 0 reference binary SHA-256 `81e62555e5167be91cdf6861cac387af95fe234262a130116d7cc364f181387a`) stand as measured and are not rewritten.
+  - **Single-host & host-replacement invariant:** For every gated PR record from PR #171 onward, the `base`, `PR`, and pinned `PR 0` binaries MUST all be built and timed on the same Linux `x86_64` host with the same toolchain; Windows and Linux numbers are never mixed inside one record, and all remaining PRs in the active release queue (PRs #171 through #175) are measured on this single host. Whenever the gate host is replaced, a fresh five-run single-core-pinned A/A calibration and the new environment MUST be recorded in Section 2.6 before the next gated record is used, and no record may mix hosts.
+  - **Linux `x86_64` reference environment & PR 0 binary provenance:**
+    - **OS / arch:** `os=linux, arch=x86_64` (`Linux 6.6.159+ x86_64`).
+    - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+    - **CPU class & count:** `Intel(R) Xeon(R) CPU @ 2.00GHz` (`nproc = 8`).
+    - **Frequency governor / turbo controls:** `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` and turbo sysfs (`intel_pstate/no_turbo`, `cpufreq/boost`) are unavailable (virtualized host).
+    - **Pinned Linux PR 0 reference release binary (`3b8de6d6172dc5516b4e18a0f3b32470b2439ed6`) SHA-256:** `d4708040586982ee83f3b971f9f4eb9620e44ed93c22303848c9e4ecc86d227b`.
+- **Linux `x86_64` 5-Run Pinned A/A Calibration (`56d54767` vs self, `taskset -c 0`, `--warmup 5 --trials 30 --worker-respawn-every 3`):**
+  - Calibration binary SHA-256 (`56d54767a455fb794d5627a19443e249be1aa7ad`): `94262d39f48977bc21d6005ce2a668b2803a34e093149d9a8de80148b931ebd7`.
+  - Pre-window 10-second host CPU load: `0.83%`; `/proc/stat` CPU steal ticks: `0 -> 0` (`delta = 0`) across all 5 runs (`5/5 PASS`, `11/11` gated rows passed in every run).
+
+| Benchmark | Gate | Half-Gate | Cal Base Median (ns) | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Worst `\|delta\|` | 5-Run Median | Under Half-Gate? |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `host_call_current_time` | `0.20 ns` | `0.10 ns` | `5.47` | `-0.76% (-0.04ns)` | `+0.23% (+0.01ns)` | `+0.09% (+0.01ns)` | `-0.37% (-0.02ns)` | `+1.08% (+0.06ns)` | `0.060 ns` | `+0.09%` | `YES` |
+| `host_call_db_find_i64` | `3.00%` | `1.50%` | `52.02` | `+0.78%` | `+0.14%` | `-0.45%` | `+0.03%` | `+1.18%` | `1.18%` | `+0.14%` | `YES` |
+| `host_call_sha256_64b` | `3.00%` | `1.50%` | `711.17` | `-0.43%` | `-0.06%` | `+0.18%` | `+0.23%` | `+0.25%` | `0.43%` | `+0.18%` | `YES` |
+| `host_call_is_feature_activated_known` | `3.00%` | `1.50%` | `14.36` | `-1.09%` | `+0.39%` | `+1.38%` | `-0.52%` | `+1.35%` | `1.38%` | `+0.39%` | `YES` |
+| `host_call_is_feature_activated_unknown` | `3.00%` | `1.50%` | `12.54` | `+1.10%` | `+0.32%` | `+0.46%` | `+0.40%` | `-1.19%` | `1.19%` | `+0.40%` | `YES` |
+| `extension_intrinsic_dispatch` | `3.00%` | `1.50%` | `35.79` | `-0.17%` | `+0.28%` | `+0.04%` | `-0.34%` | `+1.23%` | `1.23%` | `+0.04%` | `YES` |
+| `extension_intrinsic_call` | `5.00%` | `2.50%` | `56,449.77` | `-6.21%` | `+2.03%` | `-2.48%` | `+0.31%` | `+0.56%` | `6.21%` | `+0.31%` | `NO (Run 1)` |
+| `per_tx_apply` | `3.00%` | `1.50%` | `89,493.77` | `-0.78%` | `-0.08%` | `-0.41%` | `-0.19%` | `-0.08%` | `0.78%` | `-0.19%` | `YES` |
+| `state_point_lookup` | `5.00%` | `2.50%` | `190.22` | `+0.30%` | `+0.50%` | `-0.51%` | `+0.08%` | `-0.49%` | `0.51%` | `+0.08%` | `YES` |
+| `ship_delta_build` | `5.00%` | `2.50%` | `32,294.69` | `+0.51%` | `+0.29%` | `-0.02%` | `+0.03%` | `-0.02%` | `0.51%` | `+0.03%` | `YES` |
+| `snapshot_export` | `5.00%` | `2.50%` | `13,668,451.78` | `+0.11%` | `-0.00%` | `+0.04%` | `-0.46%` | `+0.59%` | `0.59%` | `+0.04%` | `YES` |
+| `host_call_db_get_i64` (`REPORT_ONLY`) | — | — | `52.48` | `-0.78%` | `+0.30%` | `+0.16%` | `-0.75%` | `+0.11%` | `0.78%` | `+0.11%` | `N/A` |
+| `host_call_db_get_i64_zero_copy` (`REPORT_ONLY`) | — | — | `23.87` | `+0.06%` | `-0.05%` | `+0.60%` | `+0.09%` | `+0.26%` | `0.60%` | `+0.09%` | `N/A` |
+
+- **VM Telemetry & Host-Wide Shift Invalidation Rule (No Gate Loosening):**
+  - Ten of eleven gated rows stayed well inside half their gate across all 5 A/A runs (including `per_tx_apply` worst `0.78%`, `ship_delta_build` worst `0.51%`, `state_point_lookup` worst `0.51%`, and `snapshot_export` worst `0.59%`). Run 1's same-binary difference on `extension_intrinsic_call` (`6.21%`) is larger than the row's `5.00%` gate (paired `-5.41%`, `steal_delta = 0`; Runs 2–5 were `-2.48%..+2.03%`, 5-run median `+0.31%`). A single run of this row on this host can therefore pass or fail by noise alone, in either direction; only the three-run median carries the verdict for it. **All gate percentages and the `0.20 ns` sub-10 ns floor are unchanged** — every gated PR record continues to use the **3-run median** (all 3 runs posted).
+  - **Pre-decided host-wide shift rule:** One wobbled run in three cannot move a 3-run median, whereas two can. A run is **shifted** when, on **at least 9 of the 13 rows**, both binaries' absolute medians are more than **`3.0%` above that row's lowest median among the three runs of the same record** (evaluated strictly on both binaries' absolute times before examining `delta(%)`, so the criterion never goes stale as `main` evolves). If **2 or more runs** in a 3-run record are shifted, the record is marked **unusable due to host-wide shift**: post it transparently, state why, and take 3 fresh consecutive runs. One shifted run changes nothing.
+  - **Required per-run VM telemetry:** Because CPU governor and turbo sysfs controls are unavailable on the virtualized Linux host, every gated Linux benchmark record MUST report `nproc`, the `/proc/stat` CPU `steal` tick delta before and after each run, and the 10-second pre-window total host CPU load (refusing to start a timing window above `25%`).
+  - **Section 2.5 unchanged:** Code-layout exceptions on Linux follow the exact five-element procedure in Section 2.5 (independent default-release rebuild, verified ELF `IDENTICAL` path via `tools/compare_bench_disasm.py`, all runs and digests posted, explicit `exception` verdict).
+- **Pre-release Linux cumulative check:** Production node releases target **Linux**, where ELF/LLVM code layout, symbol alignment, and heap allocation behavior differ from Windows MSVC. Running the full single-core-pinned cumulative check against the Linux PR 0 binary (`d4708040586982ee83f3b971f9f4eb9620e44ed93c22303848c9e4ecc86d227b`) on this Linux host also satisfies the required pre-release Linux cumulative check; state this explicitly in the release-candidate record.
 
 ### 2.7 Known Variance: `host_call_db_get_i64` & `host_call_db_get_i64_zero_copy` (`REPORT_ONLY`)
 
