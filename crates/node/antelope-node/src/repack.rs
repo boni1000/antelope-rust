@@ -7549,6 +7549,7 @@ mod tests {
                 1,
                 None,
                 0,
+                2,
                 true,
                 1,
                 6,
@@ -7574,6 +7575,9 @@ mod tests {
                 },
                 |_| Ok(()),
                 // Deliberately tiny: one record fits, later records cannot all fit.
+                // Two 1 MiB records fit one frame_blocks=2 chunk (the budget must hold at
+                // least one pending chunk); a head delay still exercises ordered admission.
+                Some(2 * 1024 * 1024),
                 Duration::from_secs(5),
             )
             .map_err(|err| err.to_string());
