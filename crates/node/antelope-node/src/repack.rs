@@ -42,6 +42,7 @@ use crate::disk_guard::{
     DiskGuardConfig, DiskGuardRole, DiskGuardStartError, DiskGuardTrip, DiskSpaceProber,
     OsDiskSpaceProber, PeriodicDiskGuard, collect_output_targets,
 };
+use crate::progress::{ProgressBytes, ProgressKind, ProgressReporter};
 use crate::segment_catalog::read_exact_at;
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store::{
@@ -386,26 +387,66 @@ pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
     repack_blocks_with_prober(opts, Arc::new(OsDiskSpaceProber))
 }
 
+/// Same as [`repack_blocks`], emitting periodic progress lines through `progress`.
+pub fn repack_blocks_with_progress(
+    opts: &RepackBlocksOptions,
+    progress: ProgressReporter,
+) -> Result<RepackReport> {
+    repack_blocks_with_prober_and_progress(opts, Arc::new(OsDiskSpaceProber), progress)
+}
+
 /// Same as [`repack_blocks`] with an injectable [`DiskSpaceProber`] for deterministic testing.
 pub fn repack_blocks_with_prober(
     opts: &RepackBlocksOptions,
     prober: Arc<dyn DiskSpaceProber>,
 ) -> Result<RepackReport> {
-    repack_blocks_inner(
+    repack_blocks_with_prober_and_progress(opts, prober, ProgressReporter::disabled())
+}
+
+/// Same as [`repack_blocks_with_progress`] with an injectable [`DiskSpaceProber`].
+fn repack_blocks_with_prober_and_progress(
+    opts: &RepackBlocksOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    progress: ProgressReporter,
+) -> Result<RepackReport> {
+    repack_blocks_inner_with_progress(
         opts,
         prober,
         opts.disk_guard.check_interval(),
         opts.disk_guard.probe_timeout(),
         |_| {},
+        progress,
     )
 }
 
+#[cfg(test)]
 fn repack_blocks_inner<F>(
     opts: &RepackBlocksOptions,
     prober: Arc<dyn DiskSpaceProber>,
     check_interval: Duration,
     probe_timeout: Duration,
+    after_block: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
+    repack_blocks_inner_with_progress(
+        opts,
+        prober,
+        check_interval,
+        probe_timeout,
+        after_block,
+        ProgressReporter::disabled(),
+    )
+}
+
+fn repack_blocks_inner_with_progress<F>(
+    opts: &RepackBlocksOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
     mut after_block: F,
+    mut progress: ProgressReporter,
 ) -> Result<RepackReport>
 where
     F: FnMut(&PeriodicDiskGuard),
@@ -472,6 +513,9 @@ where
 
     // Measure source storage bytes before mutating the destination filesystem.
     let src_bytes = measure_storage_bytes(&opts.src_dir)?;
+    // A source/destination ratio is only meaningful when converting the whole source archive.
+    let progress_src_bytes =
+        (range_first == src_first && range_last == src_last).then_some(src_bytes);
 
     // Validate Spring v3 chain_id / genesis_state compatibility BEFORE creating `dst_dir`.
     let spring_dst_cfg = if opts.dst_format == RepackFormat::Spring {
@@ -542,6 +586,21 @@ where
             dst.append_block(block_num, computed_id, &raw)?;
             blocks_processed += 1;
             after_block(&disk_guard);
+            progress.record(
+                ProgressKind::BlocksRepack,
+                block_num,
+                (range_first, range_last),
+                started.elapsed(),
+                || {
+                    dst_progress_bytes(
+                        opts.dst_dir.as_path(),
+                        opts.archive_dir.as_deref(),
+                        progress_src_bytes.map(|total| {
+                            completed_src_bytes(total, block_num, range_first, range_last)
+                        }),
+                    )
+                },
+            );
         }
         disk_guard.check().map_err(|trip| {
             mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
@@ -565,7 +624,17 @@ where
                 });
             }
         }
-        verify_repacked_blocks(&src, opts, range_first, range_last)?
+        verify_repacked_blocks_with_progress(
+            &src,
+            opts,
+            range_first,
+            range_last,
+            &mut VerifyProgress {
+                reporter: &mut progress,
+                dst_ratio_denominator: progress_src_bytes,
+                archive_dir: opts.archive_dir.as_deref(),
+            },
+        )?
     } else {
         0
     };
@@ -597,26 +666,66 @@ pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
     repack_ship_with_prober(opts, Arc::new(OsDiskSpaceProber))
 }
 
+/// Same as [`repack_ship`], emitting periodic progress lines through `progress`.
+pub fn repack_ship_with_progress(
+    opts: &RepackShipOptions,
+    progress: ProgressReporter,
+) -> Result<RepackReport> {
+    repack_ship_with_prober_and_progress(opts, Arc::new(OsDiskSpaceProber), progress)
+}
+
 /// Same as [`repack_ship`] with an injectable [`DiskSpaceProber`] for deterministic testing.
 pub fn repack_ship_with_prober(
     opts: &RepackShipOptions,
     prober: Arc<dyn DiskSpaceProber>,
 ) -> Result<RepackReport> {
-    repack_ship_inner(
+    repack_ship_with_prober_and_progress(opts, prober, ProgressReporter::disabled())
+}
+
+/// Same as [`repack_ship_with_progress`] with an injectable [`DiskSpaceProber`].
+fn repack_ship_with_prober_and_progress(
+    opts: &RepackShipOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    progress: ProgressReporter,
+) -> Result<RepackReport> {
+    repack_ship_inner_with_progress(
         opts,
         prober,
         opts.disk_guard.check_interval(),
         opts.disk_guard.probe_timeout(),
         |_| {},
+        progress,
     )
 }
 
+#[cfg(test)]
 fn repack_ship_inner<F>(
     opts: &RepackShipOptions,
     prober: Arc<dyn DiskSpaceProber>,
     check_interval: Duration,
     probe_timeout: Duration,
+    after_block: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&PeriodicDiskGuard),
+{
+    repack_ship_inner_with_progress(
+        opts,
+        prober,
+        check_interval,
+        probe_timeout,
+        after_block,
+        ProgressReporter::disabled(),
+    )
+}
+
+fn repack_ship_inner_with_progress<F>(
+    opts: &RepackShipOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    check_interval: Duration,
+    probe_timeout: Duration,
     mut after_block: F,
+    mut progress: ProgressReporter,
 ) -> Result<RepackReport>
 where
     F: FnMut(&PeriodicDiskGuard),
@@ -668,6 +777,9 @@ where
         compute_slice_range(src_first, src_last, opts.from_block, opts.to_block)?;
 
     let src_bytes = measure_storage_bytes(&opts.src_dir)?;
+    // A source/destination ratio is only meaningful when converting the whole source archive.
+    let progress_src_bytes =
+        (range_first == src_first && range_last == src_last).then_some(src_bytes);
     let include_raw_in_dst = opts.include_raw_block && opts.dst_format != RepackFormat::Spring;
 
     disk_guard
@@ -751,6 +863,21 @@ where
             dst.append_record(&record, lib)?;
             blocks_processed += 1;
             after_block(&disk_guard);
+            progress.record(
+                ProgressKind::ShipRepack,
+                block_num,
+                (range_first, range_last),
+                started.elapsed(),
+                || {
+                    dst_progress_bytes(
+                        opts.dst_dir.as_path(),
+                        opts.archive_dir.as_deref(),
+                        progress_src_bytes.map(|total| {
+                            completed_src_bytes(total, block_num, range_first, range_last)
+                        }),
+                    )
+                },
+            );
         }
         disk_guard.check().map_err(|trip| {
             mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
@@ -763,7 +890,18 @@ where
     }
 
     let verified_blocks = if opts.verify_after {
-        verify_repacked_ship(&src, opts, range_first, range_last, include_raw_in_dst)?
+        verify_repacked_ship_with_progress(
+            &src,
+            opts,
+            range_first,
+            range_last,
+            include_raw_in_dst,
+            &mut VerifyProgress {
+                reporter: &mut progress,
+                dst_ratio_denominator: progress_src_bytes,
+                archive_dir: opts.archive_dir.as_deref(),
+            },
+        )?
     } else {
         0
     };
@@ -1208,6 +1346,44 @@ fn compute_slice_range(
         });
     }
     Ok((start, end))
+}
+
+fn completed_src_bytes(src_bytes: u64, block_num: u32, range_first: u32, range_last: u32) -> u64 {
+    let total = u64::from(range_last.saturating_sub(range_first)) + 1;
+    let completed = u64::from(block_num.saturating_sub(range_first))
+        .saturating_add(1)
+        .min(total);
+    (src_bytes as f64 * completed as f64 / total as f64) as u64
+}
+
+fn dst_progress_bytes(
+    dst_dir: &Path,
+    archive_dir: Option<&Path>,
+    src_done: Option<u64>,
+) -> Option<ProgressBytes> {
+    let written = measure_dst_and_archive_bytes(dst_dir, archive_dir).ok()?;
+    let ratio = src_done
+        .filter(|_| written > 0)
+        .map(|src_done| compute_ratio(src_done, written));
+    Some(ProgressBytes { written, ratio })
+}
+
+fn final_dst_progress_bytes(
+    dst_dir: &Path,
+    archive_dir: Option<&Path>,
+    ratio_denominator: Option<u64>,
+) -> Option<ProgressBytes> {
+    let written = measure_dst_and_archive_bytes(dst_dir, archive_dir).ok()?;
+    let ratio = ratio_denominator
+        .filter(|_| written > 0)
+        .map(|src_done| compute_ratio(src_done, written));
+    Some(ProgressBytes { written, ratio })
+}
+
+struct VerifyProgress<'a> {
+    reporter: &'a mut ProgressReporter,
+    dst_ratio_denominator: Option<u64>,
+    archive_dir: Option<&'a Path>,
 }
 
 fn compute_ratio(src_bytes: u64, dst_bytes: u64) -> f64 {
@@ -2188,11 +2364,32 @@ fn default_synthetic_spring_genesis() -> SpringGenesisState {
     }
 }
 
+#[cfg(test)]
 fn verify_repacked_blocks(
     src: &BlocksSource,
     opts: &RepackBlocksOptions,
     range_first: u32,
     range_last: u32,
+) -> Result<u64> {
+    verify_repacked_blocks_with_progress(
+        src,
+        opts,
+        range_first,
+        range_last,
+        &mut VerifyProgress {
+            reporter: &mut ProgressReporter::disabled(),
+            dst_ratio_denominator: None,
+            archive_dir: opts.archive_dir.as_deref(),
+        },
+    )
+}
+
+fn verify_repacked_blocks_with_progress(
+    src: &BlocksSource,
+    opts: &RepackBlocksOptions,
+    range_first: u32,
+    range_last: u32,
+    progress: &mut VerifyProgress<'_>,
 ) -> Result<u64> {
     let dst = BlocksSource::open_ro(&opts.dst_dir, opts.dst_format)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
@@ -2239,6 +2436,7 @@ fn verify_repacked_blocks(
         });
     }
 
+    let verify_started = Instant::now();
     let mut verified = 0u64;
     for block_num in actual_first..=actual_last {
         let src_id = src
@@ -2296,6 +2494,15 @@ fn verify_repacked_blocks(
             });
         }
         verified += 1;
+        let archive_dir = progress.archive_dir;
+        let ratio_denominator = progress.dst_ratio_denominator;
+        progress.reporter.record(
+            ProgressKind::BlocksVerify,
+            block_num,
+            (actual_first, actual_last),
+            verify_started.elapsed(),
+            || final_dst_progress_bytes(opts.dst_dir.as_path(), archive_dir, ratio_denominator),
+        );
     }
 
     Ok(verified)
@@ -2652,12 +2859,35 @@ impl ShipSink {
     }
 }
 
+#[cfg(test)]
 fn verify_repacked_ship(
     src: &ShipSource,
     opts: &RepackShipOptions,
     range_first: u32,
     range_last: u32,
     include_raw_in_dst: bool,
+) -> Result<u64> {
+    verify_repacked_ship_with_progress(
+        src,
+        opts,
+        range_first,
+        range_last,
+        include_raw_in_dst,
+        &mut VerifyProgress {
+            reporter: &mut ProgressReporter::disabled(),
+            dst_ratio_denominator: None,
+            archive_dir: opts.archive_dir.as_deref(),
+        },
+    )
+}
+
+fn verify_repacked_ship_with_progress(
+    src: &ShipSource,
+    opts: &RepackShipOptions,
+    range_first: u32,
+    range_last: u32,
+    include_raw_in_dst: bool,
+    progress: &mut VerifyProgress<'_>,
 ) -> Result<u64> {
     let dst = ShipSource::open_ro(&opts.dst_dir, opts.dst_format)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
@@ -2702,6 +2932,7 @@ fn verify_repacked_ship(
         });
     }
 
+    let verify_started = Instant::now();
     let mut verified = 0u64;
     for block_num in actual_first..=actual_last {
         let src_rec = src
@@ -2743,6 +2974,15 @@ fn verify_repacked_ship(
             });
         }
         verified += 1;
+        let archive_dir = progress.archive_dir;
+        let ratio_denominator = progress.dst_ratio_denominator;
+        progress.reporter.record(
+            ProgressKind::ShipVerify,
+            block_num,
+            (actual_first, actual_last),
+            verify_started.elapsed(),
+            || final_dst_progress_bytes(opts.dst_dir.as_path(), archive_dir, ratio_denominator),
+        );
     }
 
     Ok(verified)
@@ -2755,6 +2995,7 @@ fn verify_repacked_ship(
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
     use antelope_primitives::{
         BlockSlot, CompressionType, Name, PackedTransaction, SignedBlock, SignedBlockHeader,
@@ -4058,6 +4299,125 @@ mod tests {
         assert_eq!(RepackFormat::NativeV2.to_string(), "native-v2");
         assert_eq!(RepackFormat::Spring.to_string(), "spring");
         assert!(RepackFormat::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn progress_reporter_records_repack_and_verify_passes() {
+        let collect = || {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&lines);
+            let reporter = ProgressReporter::with_sink(Duration::ZERO, move |line| {
+                sink.lock().expect("lock").push(line.to_owned());
+            });
+            (reporter, lines)
+        };
+
+        let src_dir = TempDir::new().unwrap();
+        let dst_v2_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(101, 32, 0x31);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let opts = RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst_v2_dir.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
+        };
+        let (reporter, lines) = collect();
+        let report = repack_blocks_with_progress(&opts, reporter).unwrap();
+        assert_eq!(report.blocks_processed, 32);
+        assert_eq!(report.verified_blocks, 32);
+
+        let lines = lines.lock().unwrap();
+        let repack_lines: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("blocks repack:"))
+            .collect();
+        let verify_lines: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("blocks verify:"))
+            .collect();
+        assert!(repack_lines.len() >= 2, "{lines:#?}");
+        assert!(verify_lines.len() >= 2, "{lines:#?}");
+        assert!(repack_lines.iter().all(|line| line.contains("/32 blocks")));
+        assert!(verify_lines.iter().all(|line| line.contains("/32 blocks")));
+        assert!(repack_lines.iter().all(|line| line.contains("written ")));
+        assert!(verify_lines.iter().all(|line| line.contains("written ")));
+    }
+
+    #[test]
+    fn progress_reporter_records_ship_repack_and_verify_passes() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_v2_dir = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(10, 20, true, None);
+        {
+            let mut store = ShipDiskStore::open(src_dir.path()).unwrap();
+            for rec in &records {
+                let pos = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.replace_or_append_with_lib(rec, pos).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let opts = RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst_v2_dir.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
+        };
+        let report = repack_ship_with_progress(
+            &opts,
+            ProgressReporter::with_sink(Duration::ZERO, move |line| {
+                sink.lock().expect("lock").push(line.to_owned());
+            }),
+        )
+        .unwrap();
+        assert_eq!(report.blocks_processed, 20);
+        assert_eq!(report.verified_blocks, 20);
+
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ship repack:"))
+                .count()
+                >= 2,
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ship verify:"))
+                .count()
+                >= 2,
+            "{lines:#?}"
+        );
     }
 
     #[test]
