@@ -15,6 +15,19 @@ use serde_json::{Value, json};
 const TOKEN_SOURCE: &str = include_str!("../sdk/examples/token.rs");
 const LOCKBOX_SOURCE: &str = include_str!("../sdk/examples/lockbox.rs");
 
+/// Sandbox settings for tests that are not about the per-transaction time limit.
+///
+/// The default limit is 150 ms of wall-clock time, and it is also the chain's
+/// `max_transaction_cpu_usage`. A debug build on a busy CI runner can take longer than that to
+/// deploy or run a contract, which then fails with a deadline error or is refused when the block
+/// is validated (issue #164). These tests use the largest accepted limit instead.
+fn patient_config() -> SandboxConfig {
+    SandboxConfig {
+        max_transaction_time_ms: 30_000,
+        ..SandboxConfig::default()
+    }
+}
+
 fn rust_ready() -> bool {
     let ready = probe_capabilities().rust_frontend_ready;
     if !ready {
@@ -110,7 +123,7 @@ fn balance(sb: &PlaygroundSandbox, owner: &str) -> String {
 /// Boots a sandbox with the token deployed on `token`, the lockbox on `lockbox`, and 100 TOK each
 /// for alice and bob.
 fn boot() -> PlaygroundSandbox {
-    let mut sb = PlaygroundSandbox::new(SandboxConfig::default()).expect("boot sandbox");
+    let mut sb = PlaygroundSandbox::new(patient_config()).expect("boot sandbox");
     sb.create_account("token", -1).expect("create token");
     sb.create_account("lockbox", -1).expect("create lockbox");
     deploy(&mut sb, "token", &compile("token", TOKEN_SOURCE));
@@ -498,8 +511,7 @@ async fn mcp_tools_cover_the_whole_flow_of_a_contract_that_holds_funds() {
     if !rust_ready() {
         return;
     }
-    let hub = antelope_playground::server::PlaygroundHub::new(SandboxConfig::default())
-        .expect("boot hub");
+    let hub = antelope_playground::server::PlaygroundHub::new(patient_config()).expect("boot hub");
     let mcp = antelope_playground::mcp::McpServer::new(hub);
 
     for (account, source) in [("token", TOKEN_SOURCE), ("lockbox", LOCKBOX_SOURCE)] {
@@ -846,7 +858,7 @@ fn wide_integers_square_root_and_long_messages_match_a_reference() {
     if !rust_ready() {
         return;
     }
-    let mut sb = PlaygroundSandbox::new(SandboxConfig::default()).expect("boot sandbox");
+    let mut sb = PlaygroundSandbox::new(patient_config()).expect("boot sandbox");
     sb.create_account("math", -1).expect("create math");
     deploy(&mut sb, "math", &compile("math", MATH_SOURCE));
     let mut rng = TestRng(0x9E37_79B9_7F4A_7C15);
