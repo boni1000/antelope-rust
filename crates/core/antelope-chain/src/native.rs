@@ -408,6 +408,16 @@ pub trait NativeActionState {
     ) -> Result<Option<SlotScanEntry>, StateError>;
     /// Returns `true` iff `account` has `ACCOUNT_FLAG_PRIVILEGED` set.
     fn is_account_privileged(&self, account: Name) -> Result<bool, ChainError>;
+    /// Unit-test-only helper allowing in-crate intra-block / rollback tests to write a profile
+    /// module table row inside a transaction undo session without widening production
+    /// `NativeActionState`.
+    #[cfg(test)]
+    fn put_module_table_row_for_test(
+        &mut self,
+        table: &str,
+        key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(), StateError>;
 }
 
 impl<B: FinalizedBackend> NativeActionState for ChainState<B> {
@@ -529,6 +539,16 @@ impl<B: FinalizedBackend> NativeActionState for ChainState<B> {
 
     fn is_account_privileged(&self, account: Name) -> Result<bool, ChainError> {
         is_account_privileged(self, account)
+    }
+
+    #[cfg(test)]
+    fn put_module_table_row_for_test(
+        &mut self,
+        table: &str,
+        key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(), StateError> {
+        ChainState::put_module_table_row(self, table, key, value)
     }
 }
 

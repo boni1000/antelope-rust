@@ -6121,6 +6121,7 @@ mod tests {
                     code_sequence: VarUint32(1),
                     abi_sequence: VarUint32(2),
                 }),
+                receipt_extension: None,
                 receiver: Name::from_str("eosio.token").unwrap(),
                 act: Action {
                     account: Name::from_str("eosio.token").unwrap(),
