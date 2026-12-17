@@ -19,10 +19,12 @@ activation, and `chain_settings` on a case. Only the files that use either are
 |---|---|---|---:|---|
 | `mldsa_verify.json` | `env.mldsa_verify` | `protocol_feature` (`MLDSA_VERIFY`) | 71 | `0` valid, `-1` invalid |
 | `ed25519_verify.json` | `env.ed25519_verify` | `genesis` (`alcor-testnet.toml`) | 58 | `0` valid, `-1` invalid |
-| `fndsa_verify.json` | `env.fndsa_verify` | `genesis` (`pq-devnet.toml`) | 46 | `1` valid, `0` invalid; `msg > 64 KiB` traps `other` |
-| `lms_verify.json` | `env.lms_verify` | `genesis` (`pq-devnet.toml`) | 55 | `1` valid, `0` invalid; msg/sig/pk caps trap `other` |
-| `bip340_verify.json` | `env.bip340_verify` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 54 | `0` valid, `-1` invalid |
-| `ed25519_verify_batch.json` | `env.ed25519_verify_batch` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 48 | `0` valid, `-1` invalid |
+| `fndsa_verify.json` | `env.fndsa_verify` | `genesis` (`pq-devnet.toml`) | 51 | `1` valid, `0` invalid; `msg > 64 KiB` traps `other` |
+| `lms_verify.json` | `env.lms_verify` | `genesis` (`pq-devnet.toml`) | 60 | `1` valid, `0` invalid; msg/sig/pk caps trap `other` |
+| `bip340_verify.json` | `env.bip340_verify` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 58 | `0` valid, `-1` invalid |
+| `ed25519_verify_batch.json` | `env.ed25519_verify_batch` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 54 | `0` valid, `-1` invalid |
+| `ed25519_point_add.json`, `secp256k1_point_add.json` | `env.<name>` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 36, 35 | `0` writes the point, `-1` invalid and output unchanged |
+| `ed25519_weighted_sum.json`, `secp256k1_weighted_sum.json` | `env.<name>` | `protocol_feature` (`MODERN_CRYPTO_V2`) | 42, 37 | as for the point additions |
 | `sha1`, `sha256`, `sha512`, `ripemd160` | `env.<name>` | `genesis` | 17 each | void, fixed digest output |
 | `assert_sha1`, `assert_sha256`, `assert_sha512`, `assert_ripemd160` | `env.<name>` | `genesis` | 19 each | void or mismatch trap |
 | `sha3.json` | `env.sha3` | `protocol_feature` (`CRYPTO_PRIMITIVES`) | 20 | void, SHA3-256 or Keccak-256 |
@@ -125,7 +127,11 @@ A case expects exactly one of:
   unchanged on `-1` and preserve oversized tails on success.
 - `{ "trap": kind }`: the call aborts the transaction.
   - `access_violation`: a span reaches outside linear memory, or the module has no memory.
-  - `aliasing`: two non-empty spans that the function forbids to overlap do overlap.
+  - `aliasing`: two non-empty spans of the call overlap. Spring applies this to every pair of
+    spans of a function registered through `REGISTER_HOST_FUNCTION`, read-only or not, before
+    the function body runs (`preconditions.hpp` `core_precondition`), so the trap comes before
+    any length rule and after the bounds check. An empty span overlaps nothing, and spans that
+    only touch do not overlap. The functions that are not in Spring follow the same rule.
   - `other`: any other abort. `note` is required and says which.
 
 A runner maps its own error types onto these kinds. A runner that cannot tell two
@@ -282,6 +288,7 @@ The following files are also written by deterministic, zero-dependency generator
     bun tools/host-vectors/gen_lms.mjs <output.json>
     bun tools/host-vectors/gen_bip340.mjs <output.json>
     bun tools/host-vectors/gen_ed25519_batch.mjs <output.json>
+    bun tools/host-vectors/gen_curve_ops.mjs <output-directory>
 
 - `gen_lms.mjs` embeds and verifies RFC 8554 Appendix F Test Case 1 (`H5_W8 x H5_W8`) and
   Test Case 2 (`H10_W4 x H5_W8`, plus its extracted top-level `LMS H10_W4` signature), and
@@ -301,6 +308,14 @@ The following files are also written by deterministic, zero-dependency generator
   and a single bad item buried in a 16-item batch). Consensus invariant: for every well-framed
   in-cap batch, **the batch result equals the logical AND of `env.ed25519_verify` on each item**
   (and rejects non-canonical point encodings).
+- `gen_curve_ops.mjs` writes the four point-function files. It implements the Ed25519 and
+  secp256k1 group laws in affine BigInt arithmetic and checks them against the runtime's
+  built-in Ed25519 public-key derivation and the secp256k1 key pairs of BIP-340 test vectors
+  0 to 3 before it writes anything. The cases pin the rules a second implementation is most likely to get
+  differently: scalars are reduced modulo the group order before they multiply, also for an
+  Edwards point of small order; the Edwards identity is a valid operand and result, while a
+  secp256k1 sum at infinity returns `-1`; only canonical encodings decode; the output must
+  be exactly one point wide and is untouched on `-1`.
 - `fndsa_verify.json` holds deterministic **Draft FIPS 206** (`FN-DSA-512` `logn = 9`, 897 B pk /
   666 B raw sig; `FN-DSA-1024` `logn = 10`, 1,793 B pk / 1,280 B raw sig) vectors generated via
   Thomas Pornin's `fn-dsa 0.4.0` crate in **pure raw mode with empty domain context**

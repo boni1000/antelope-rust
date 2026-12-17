@@ -73,7 +73,11 @@
   },
   "observed": {
    "kind": "observed",
-   "ref": "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, logical AND of strict single-item verification, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation"
+   "ref": "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, logical AND of strict single-item verification, OOB/no-memory traps access_violation); to be confirmed against a second node implementation"
+  },
+  "spring-precondition": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, read-only or not, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node."
   }
  },
  "cases": [
@@ -3296,10 +3300,9 @@
   },
   {
    "id": "memory/msgs-aliases-pubs-valid",
-   "description": "read-only msgs and pubs spans share the exact same 32-byte address; valid batch returns 0 (no aliasing trap)",
+   "description": "msgs and pubs are the same 32 bytes; the signature is valid for that message, and the overlap still traps. The id is kept from the revision that expected no trap.",
    "tags": [
-    "memory",
-    "accept"
+    "memory"
    ],
    "inputs": {
     "msgs": {
@@ -3326,9 +3329,215 @@
     }
    },
    "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/msgs-overlaps-lens-by-one-byte",
+   "description": "the last byte of msgs is the first byte of lens",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 511,
+     "len": 2
+    },
+    "lens": {
+     "ptr": 512,
+     "data": {
+      "hex": "02000000"
+     }
+    },
+    "sigs": {
+     "ptr": 640,
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 1024,
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/lens-overlaps-sigs-by-one-byte",
+   "description": "the last byte of lens is the first byte of sigs",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 637,
+     "len": 4
+    },
+    "sigs": {
+     "ptr": 640,
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 1024,
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/sigs-last-byte-overlaps-pubs",
+   "description": "the last byte of sigs is the first byte of pubs",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 512,
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "ptr": 640,
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 703,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/overlap-precedes-size-rule",
+   "description": "a 3-byte lens would return -1 on its own; it overlaps sigs, so the call traps first",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 640,
+     "len": 3
+    },
+    "sigs": {
+     "ptr": 640,
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 1024,
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/adjacent-spans-do-not-overlap",
+   "description": "lens, sigs and pubs are back to back with no gap and msgs is empty; the batch is valid, so the call returns 0",
+   "tags": [
+    "memory",
+    "accept"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 0,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 256,
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "ptr": 260,
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 324,
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
     "return": 0
    },
-   "source": "observed"
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/empty-msgs-inside-sigs",
+   "description": "an empty msgs whose address lies inside sigs overlaps nothing; the batch is valid, so the call returns 0",
+   "tags": [
+    "memory",
+    "accept"
+   ],
+   "inputs": {
+    "msgs": {
+     "ptr": 300,
+     "len": 0
+    },
+    "lens": {
+     "ptr": 256,
+     "data": {
+      "hex": "00000000"
+     }
+    },
+    "sigs": {
+     "ptr": 260,
+     "data": {
+      "blob": "rfc1_sig"
+     }
+    },
+    "pubs": {
+     "ptr": 324,
+     "data": {
+      "blob": "rfc1_pub"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "spring-precondition"
   }
  ]
 }
