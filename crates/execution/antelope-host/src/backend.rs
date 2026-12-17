@@ -771,7 +771,6 @@ pub struct InMemoryHostBackend {
     pub read_only: bool,
     pub context_free: bool,
     pub is_speculative_block: bool,
-    pub bls_count_size_check: BlsCountSizeCheck,
     pub modern_crypto_v1_active: bool,
     pub modern_crypto_v2_active: bool,
     pub rsa_sha256_verify_active: bool,
@@ -779,6 +778,9 @@ pub struct InMemoryHostBackend {
     pub capture_console: bool,
     pub console: String,
     pub deadline_exceeded: bool,
+    /// Declared after the other one-byte fields so that adding it moved none of them: the
+    /// dispatch code loads those flags by offset on every host call.
+    pub bls_count_size_check: BlsCountSizeCheck,
     pub accounts: BTreeSet<Name>,
     pub auths: BTreeSet<(Name, Option<Name>)>,
     pub recipients: Vec<Name>,
