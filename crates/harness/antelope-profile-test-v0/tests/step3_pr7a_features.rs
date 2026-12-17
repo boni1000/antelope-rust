@@ -406,6 +406,10 @@ impl ProfileModule for CoreHijackModule {
     fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
         antelope_node::ProfileNativeActionOverrides::NONE
     }
+
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        antelope_node::ProfileActionHooks::NONE
+    }
 }
 
 #[test]
@@ -539,6 +543,15 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
     // 1. Verify dependency & preactivation enforcement for `test_v0` non-Spring features:
     //    `gated_digest` depends on `sample_digest`; activating `gated_digest` before `sample_digest`
     //    must fail closed identically to Spring features.
+    let tv0_admission = std::sync::Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            TEST_V0_PROFILE_ID,
+            antelope_profile_test_v0::TEST_V0_MODULE_VERSION,
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    );
     let state_preact = build_test_v0_savanna_state(&spec, &[sample_digest]);
     let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
@@ -547,6 +560,8 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         None,
         feature_reg.clone(),
     )
+    .unwrap()
+    .with_action_admission_registry(std::sync::Arc::clone(&tv0_admission))
     .unwrap();
     ctrl.set_emit_ship_deltas(false);
     assert_eq!(
@@ -598,6 +613,8 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         None,
         feature_reg.clone(),
     )
+    .unwrap()
+    .with_action_admission_registry(std::sync::Arc::clone(&tv0_admission))
     .unwrap();
     ctrl_b.set_emit_ship_deltas(false);
     let slot_b2 = BlockSlot(TEST_V0_GENESIS_SLOT.as_u32() + 2);
@@ -613,6 +630,8 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         None,
         feature_reg.clone(),
     )
+    .unwrap()
+    .with_action_admission_registry(std::sync::Arc::clone(&tv0_admission))
     .unwrap();
     ctrl_c.set_emit_ship_deltas(false);
     let slot_c2 = BlockSlot(TEST_V0_GENESIS_SLOT.as_u32() + 3);
@@ -629,6 +648,8 @@ fn test_v0_non_spring_feature_activation_effect_and_competing_forks_rule_flags()
         None,
         feature_reg,
     )
+    .unwrap()
+    .with_action_admission_registry(tv0_admission)
     .unwrap();
     ctrl_switch.set_emit_ship_deltas(false);
 

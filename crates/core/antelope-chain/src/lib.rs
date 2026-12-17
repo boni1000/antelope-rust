@@ -5,6 +5,7 @@
 //! Layer 2 (`antelope-state`, `antelope-snapshot`), and Layer 4 peer (`antelope-finality`).
 
 pub mod access_log;
+pub mod action_admission;
 pub mod authority;
 pub mod controller;
 pub mod deep_hooks;
@@ -23,6 +24,12 @@ pub mod subjective_billing;
 pub mod trx;
 
 pub use access_log::{TxAccessCollector, TxAccessRecord, transaction_status_str};
+pub use action_admission::{
+    ActionAdmissionContext, ActionAdmissionError, ActionAdmissionHook, ActionAdmissionRefusal,
+    ActionAdmissionRegistry, ActionAdmissionRegistryError, ActionEntryKind,
+    ActionReceiptExtensionContext, ActionReceiptExtensionError, ActionReceiptExtensionHook,
+    ModuleTableReadView, ModuleTableRowVisitor, ProfileActionHooks, ScopedModuleTableView,
+};
 pub use antelope_wasm_wasmtime::{CodeCacheBinding, CodeCacheBindingError};
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
@@ -35,7 +42,10 @@ pub use authority::{
     pq_key_hint, recover_transaction_keys, recover_transaction_keys_for_spec,
     resolve_transaction_keys_for_spec, validate_authority_key_types_for_spec, well_known_name,
 };
-pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+pub use controller::{
+    ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE, BlockApplyOutcome, ChainController, ChainError,
+    HeadState,
+};
 pub use deep_hooks::{
     DeepActionEvent, DeepBlockEvent, DeepEventSink, action_trace_to_deep_event,
     extract_block_deep_actions, extract_deep_actions,

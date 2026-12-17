@@ -552,6 +552,17 @@ fn unbound_test_v0_controller_refuses_to_prepare_rather_than_writing_spring_aclr
     bound_ctrl
         .set_code_cache_binding(tv0_binding.clone())
         .expect("bind test_v0");
+    bound_ctrl
+        .set_action_admission_registry(std::sync::Arc::new(
+            antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+                TEST_V0_PROFILE_ID,
+                TEST_V0_MODULE_VERSION,
+                antelope_state::SlotMap::spring(),
+                antelope_chain::ProfileActionHooks::NONE,
+            )
+            .unwrap(),
+        ))
+        .expect("bind test_v0 action admission registry");
     bound_ctrl.set_emit_ship_deltas(false);
     let produced = bound_ctrl
         .produce_block(req, &signer, None)

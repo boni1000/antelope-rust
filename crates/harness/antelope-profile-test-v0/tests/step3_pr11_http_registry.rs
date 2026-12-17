@@ -880,6 +880,10 @@ impl ProfileModule for RouteProbeModule {
         antelope_node::ProfileNativeActionOverrides::NONE
     }
 
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        antelope_node::ProfileActionHooks::NONE
+    }
+
     fn http_routes(&self) -> ProfileHttpRoutes {
         self.routes
     }
