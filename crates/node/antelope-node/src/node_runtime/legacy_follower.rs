@@ -297,6 +297,7 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     ship: Option<LegacyShipRecorder>,
     ship_table_registry: Arc<ShipTableRegistry>,
     native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+    action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
 }
@@ -410,6 +411,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             feature_registry,
             ShipTableRegistry::spring_shared(),
             antelope_chain::NativeActionRegistry::spring_shared(),
+            antelope_chain::ActionAdmissionRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             tier,
             cache_dir,
@@ -427,6 +429,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
         native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+        action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
         code_binding: CodeCacheBinding,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
@@ -447,6 +450,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir.clone())?;
         executor.set_code_cache_binding(code_binding.clone())?;
         executor.set_native_action_registry(Arc::clone(&native_action_registry));
+        executor.set_action_admission_registry(Arc::clone(&action_admission_registry));
 
         let mut follower = Self {
             state,
@@ -462,6 +466,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             ship,
             ship_table_registry,
             native_action_registry,
+            action_admission_registry,
             gate: None,
             failed: false,
         };
@@ -678,6 +683,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         controller
             .set_native_action_registry(Arc::clone(&self.native_action_registry))
             .context("failed configuring native action registry after legacy handoff")?;
+        controller
+            .set_action_admission_registry(Arc::clone(&self.action_admission_registry))
+            .context("failed configuring action admission registry after legacy handoff")?;
         if let Some(dir) = self.cache_dir {
             controller.set_cranelift_cache_dir(dir)?;
         }
@@ -2017,6 +2025,9 @@ mod tests {
             fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
                 antelope_chain::ProfileNativeActionOverrides::NONE
             }
+            fn action_hooks(&self) -> antelope_chain::ProfileActionHooks {
+                antelope_chain::ProfileActionHooks::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -2033,6 +2044,7 @@ mod tests {
             Arc::clone(&feature_registry),
             ShipTableRegistry::spring_shared(),
             resolved_profile.native_action_registry(),
+            resolved_profile.action_admission_registry(),
             CodeCacheBinding::spring_builtin(),
             ExecutionTier::Cranelift,
             Some(unbound_cache_dir.path().to_path_buf()),
@@ -2066,6 +2078,7 @@ mod tests {
             feature_registry,
             ShipTableRegistry::spring_shared(),
             resolved_profile.native_action_registry(),
+            resolved_profile.action_admission_registry(),
             tv0_binding.clone(),
             ExecutionTier::Cranelift,
             Some(bound_cache_dir.path().to_path_buf()),
@@ -2137,6 +2150,9 @@ mod tests {
             fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
                 antelope_chain::ProfileNativeActionOverrides::NONE
             }
+            fn action_hooks(&self) -> antelope_chain::ProfileActionHooks {
+                antelope_chain::ProfileActionHooks::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -2152,6 +2168,7 @@ mod tests {
             feature_registry,
             ShipTableRegistry::spring_shared(),
             antelope_chain::NativeActionRegistry::spring_shared(),
+            resolved_profile.action_admission_registry(),
             tv0_binding,
             ExecutionTier::Wasmi,
             None,

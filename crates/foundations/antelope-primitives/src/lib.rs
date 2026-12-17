@@ -52,10 +52,11 @@ pub use spec::{
 };
 pub use time::{BlockSlot, TimeError, TimingSpec};
 pub use transaction::{
-    Action, ActionReceipt, CompressionType, FINALITY_LEAF_VERSION_MAJOR,
+    Action, ActionReceipt, ActionReceiptExtension, CompressionType, FINALITY_LEAF_VERSION_MAJOR,
     FINALITY_LEAF_VERSION_MINOR, FIXED_NET_OVERHEAD_OF_PACKED_TRX, FinalityLeafNode,
-    IncrementalMerkleTree, MAX_DECOMPRESSED_TRX_BYTES, PackedTransaction, PermissionLevel,
-    SavannaValidState, SignedBlock, SignedTransaction, Transaction, TransactionHeader,
-    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
-    savanna_merkle_root,
+    IncrementalMerkleTree, MAX_DECOMPRESSED_TRX_BYTES, MAX_RECEIPT_EXTENSION_BYTES,
+    PackedTransaction, PermissionLevel, RECEIPT_EXTENSION_FIELD_DOMAIN,
+    RECEIPT_EXTENSION_LEGACY_DOMAIN, RECEIPT_EXTENSION_SAVANNA_DOMAIN, SavannaValidState,
+    SignedBlock, SignedTransaction, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus, savanna_merkle_root,
 };

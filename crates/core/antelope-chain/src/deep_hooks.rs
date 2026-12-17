@@ -210,6 +210,7 @@ mod tests {
                 code_sequence: VarUint32(1),
                 abi_sequence: VarUint32(1),
             }),
+            receipt_extension: None,
             receiver: receiver_name,
             act,
             context_free: false,
