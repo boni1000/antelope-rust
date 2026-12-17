@@ -4301,6 +4301,161 @@ mod tests {
         assert!(RepackFormat::from_str("unknown").is_err());
     }
 
+    fn collect_tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(base: &Path, cur: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(cur).expect("read tree") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                let file_type = entry.file_type().expect("file type");
+                if file_type.is_dir() {
+                    walk(base, &path, out);
+                } else if file_type.is_file() {
+                    out.push((
+                        path.strip_prefix(base)
+                            .expect("relative path")
+                            .to_path_buf(),
+                        fs::read(&path).expect("read file"),
+                    ));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn progress_reporting_does_not_change_repack_blocks_output() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_disabled = TempDir::new().unwrap();
+        let dst_progress = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(101, 24, 0x51);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let options_for = |dst_dir: &Path| RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst_dir.to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
+        };
+        let quiet_report = repack_blocks_with_progress(
+            &options_for(dst_disabled.path()),
+            ProgressReporter::disabled(),
+        )
+        .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let chatty_report = repack_blocks_with_progress(
+            &options_for(dst_progress.path()),
+            ProgressReporter::with_sink(Duration::ZERO, move |line| {
+                sink.lock().expect("lock").push(line.to_owned());
+            }),
+        )
+        .unwrap();
+
+        assert!(!lines.lock().unwrap().is_empty());
+        assert_eq!(
+            chatty_report.blocks_processed,
+            quiet_report.blocks_processed
+        );
+        assert_eq!(chatty_report.first_block_num, quiet_report.first_block_num);
+        assert_eq!(chatty_report.last_block_num, quiet_report.last_block_num);
+        assert_eq!(chatty_report.src_bytes, quiet_report.src_bytes);
+        assert_eq!(chatty_report.dst_bytes, quiet_report.dst_bytes);
+        assert_eq!(
+            chatty_report.compression_ratio,
+            quiet_report.compression_ratio
+        );
+        assert_eq!(chatty_report.verified_blocks, quiet_report.verified_blocks);
+        assert_eq!(
+            collect_tree(dst_progress.path()),
+            collect_tree(dst_disabled.path()),
+            "progress reporting must not change destination files"
+        );
+    }
+
+    #[test]
+    fn progress_reporting_does_not_change_repack_ship_output() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_disabled = TempDir::new().unwrap();
+        let dst_progress = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(10, 16, true, None);
+        {
+            let mut store = ShipDiskStore::open(src_dir.path()).unwrap();
+            for rec in &records {
+                let pos = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.replace_or_append_with_lib(rec, pos).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let options_for = |dst_dir: &Path| RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst_dir.to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
+        };
+        let quiet_report = repack_ship_with_progress(
+            &options_for(dst_disabled.path()),
+            ProgressReporter::disabled(),
+        )
+        .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let chatty_report = repack_ship_with_progress(
+            &options_for(dst_progress.path()),
+            ProgressReporter::with_sink(Duration::ZERO, move |line| {
+                sink.lock().expect("lock").push(line.to_owned());
+            }),
+        )
+        .unwrap();
+
+        assert!(!lines.lock().unwrap().is_empty());
+        assert_eq!(
+            chatty_report.blocks_processed,
+            quiet_report.blocks_processed
+        );
+        assert_eq!(chatty_report.first_block_num, quiet_report.first_block_num);
+        assert_eq!(chatty_report.last_block_num, quiet_report.last_block_num);
+        assert_eq!(chatty_report.src_bytes, quiet_report.src_bytes);
+        assert_eq!(chatty_report.dst_bytes, quiet_report.dst_bytes);
+        assert_eq!(
+            chatty_report.compression_ratio,
+            quiet_report.compression_ratio
+        );
+        assert_eq!(chatty_report.verified_blocks, quiet_report.verified_blocks);
+        assert_eq!(
+            collect_tree(dst_progress.path()),
+            collect_tree(dst_disabled.path()),
+            "progress reporting must not change destination files"
+        );
+    }
+
     #[test]
     fn progress_reporter_records_repack_and_verify_passes() {
         let collect = || {

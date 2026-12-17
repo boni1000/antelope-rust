@@ -279,6 +279,8 @@ where
         })?;
         parent = id;
         after_block(&disk_guard);
+        // Backfill always replays from genesis block #1, so the range starts at 1 even though
+        // the timed loop starts at height 2.
         progress.record(
             ProgressKind::ShipBackfill,
             height,

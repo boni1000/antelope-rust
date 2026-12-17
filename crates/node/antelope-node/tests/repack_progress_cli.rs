@@ -1,11 +1,9 @@
 //! End-to-end CLI check that offline bulk commands report periodic progress on `stderr`
 //! while keeping `--json` `stdout` strictly machine-readable.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use antelope_node::block_log::BlockLog;
 use antelope_node::ship_server::{BlockPosition, ShipBlockRecord};
@@ -14,20 +12,6 @@ use antelope_primitives::{
     BlockHeader, BlockSlot, Checksum256, FcEncode, Name, SignedBlock, SignedBlockHeader,
     WireSignature,
 };
-
-fn temp_workspace(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "antelope_repack_progress_{prefix}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&dir).expect("create temp workspace");
-    dir
-}
 
 fn antelope_node() -> &'static str {
     env!("CARGO_BIN_EXE_antelope-node")
@@ -101,9 +85,9 @@ fn write_ship(src: &Path, count: u32) {
 
 #[test]
 fn blocks_and_ship_repack_cli_report_progress_on_stderr_and_keep_json_stdout_clean() {
-    let root = temp_workspace("cli");
-    let blocks_src = root.join("blocks-src");
-    let blocks_dst = root.join("blocks-dst");
+    let root = tempfile::tempdir().expect("create temp workspace");
+    let blocks_src = root.path().join("blocks-src");
+    let blocks_dst = root.path().join("blocks-dst");
     write_blocks(&blocks_src, 200);
 
     let output = Command::new(antelope_node())
@@ -141,8 +125,8 @@ fn blocks_and_ship_repack_cli_report_progress_on_stderr_and_keep_json_stdout_cle
     assert!(stderr.contains("blocks/s"), "stderr:\n{stderr}");
     assert!(stderr.contains("ETA"), "stderr:\n{stderr}");
 
-    let ship_src = root.join("ship-src");
-    let ship_dst = root.join("ship-dst");
+    let ship_src = root.path().join("ship-src");
+    let ship_dst = root.path().join("ship-dst");
     write_ship(&ship_src, 200);
     let output = Command::new(antelope_node())
         .args(["ship", "repack", "--src"])
@@ -182,6 +166,4 @@ fn blocks_and_ship_repack_cli_report_progress_on_stderr_and_keep_json_stdout_cle
     assert!(stderr.contains("ship verify:"), "stderr:\n{stderr}");
     assert!(stderr.contains("/200 blocks"), "stderr:\n{stderr}");
     assert!(stderr.contains("written "), "stderr:\n{stderr}");
-
-    let _ = fs::remove_dir_all(&root);
 }
