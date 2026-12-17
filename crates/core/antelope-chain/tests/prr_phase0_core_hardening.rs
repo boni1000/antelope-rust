@@ -2375,12 +2375,18 @@ fn prr012_produce_block_excludes_candidate_own_pending_subjective_bill() {
         ..SpeculativeTrxOptions::default()
     };
     for _ in 0..20 {
-        let probe = make_powerup(&env, iters, 999);
-        let trace = env
-            .ctrl
-            .push_transaction_speculative_with_options(&probe, None, &dry_opts)
-            .expect("dry_run powerup calibration succeeds");
-        let elapsed_us = u64::from(trace.receipt.expect("receipt").cpu_usage_us);
+        // Take the fastest of three probes. A busy machine only ever makes a probe slower, so
+        // one slow probe must not end the calibration with too few iterations (issue #164: the
+        // real run then took under the 5 ms the assertions below need).
+        let mut elapsed_us = u64::MAX;
+        for nonce in 997..=999 {
+            let probe = make_powerup(&env, iters, nonce);
+            let trace = env
+                .ctrl
+                .push_transaction_speculative_with_options(&probe, None, &dry_opts)
+                .expect("dry_run powerup calibration succeeds");
+            elapsed_us = elapsed_us.min(u64::from(trace.receipt.expect("receipt").cpu_usage_us));
+        }
         if elapsed_us >= 10_000 || iters >= 100_000_000 {
             break;
         }
