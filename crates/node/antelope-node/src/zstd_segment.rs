@@ -911,6 +911,35 @@ pub(crate) struct BulkChunkEntry {
     pub(crate) has_traces: bool,
     pub(crate) has_deltas: bool,
     pub(crate) has_finality_data: bool,
+    raw_len: usize,
+    traces_len: usize,
+    deltas_len: usize,
+    finality_len: usize,
+}
+
+fn entry_stream_lens(entry: &BulkChunkEntry) -> [usize; 4] {
+    [
+        if entry.has_raw_block {
+            entry.raw_len
+        } else {
+            0
+        },
+        if entry.has_traces {
+            entry.traces_len
+        } else {
+            0
+        },
+        if entry.has_deltas {
+            entry.deltas_len
+        } else {
+            0
+        },
+        if entry.has_finality_data {
+            entry.finality_len
+        } else {
+            0
+        },
+    ]
 }
 
 /// A fully encoded columnar chunk produced off the writer thread for direct bulk commit.
@@ -3161,6 +3190,10 @@ impl ZstdSegmentStore {
                     has_traces: rec.traces.is_some(),
                     has_deltas: rec.deltas.is_some(),
                     has_finality_data: rec.finality_data.is_some(),
+                    raw_len: rec.raw_block.as_ref().map_or(0, Vec::len),
+                    traces_len: rec.traces.as_ref().map_or(0, Vec::len),
+                    deltas_len: rec.deltas.as_ref().map_or(0, Vec::len),
+                    finality_len: rec.finality_data.as_ref().map_or(0, Vec::len),
                 })
                 .collect(),
             bytes,
@@ -3281,10 +3314,16 @@ impl ZstdSegmentStore {
         let expected = self
             .last_block_num()
             .map_or(chunk.first_bn, |last| last.saturating_add(1));
-        if chunk.first_bn != expected {
+        if self.last_block_num().is_some() && chunk.first_bn != expected {
             return Err(ZstdSegmentError::NonContiguous {
                 expected,
                 actual: chunk.first_bn,
+            });
+        }
+        if self.last_block_num().is_none() && self.active_chunk_count > 0 {
+            return Err(ZstdSegmentError::BulkChunkRejected {
+                block_num: chunk.first_bn,
+                detail: "store has active chunks but no last block".into(),
             });
         }
         if chunk.bytes.len() as u64 > MAX_CHUNK_COMPRESSED_BYTES {
@@ -3294,6 +3333,58 @@ impl ZstdSegmentStore {
                     "encoded chunk {} bytes exceeds ceiling {MAX_CHUNK_COMPRESSED_BYTES}",
                     chunk.bytes.len()
                 ),
+            });
+        }
+        if chunk.block_count == 0 || u32::from(chunk.block_count) > self.config.frame_blocks {
+            return Err(ZstdSegmentError::BulkChunkRejected {
+                block_num: chunk.first_bn,
+                detail: format!(
+                    "chunk block_count {} exceeds frame_blocks {}",
+                    chunk.block_count, self.config.frame_blocks
+                ),
+            });
+        }
+        if chunk.entries.len() != usize::from(chunk.block_count) {
+            return Err(ZstdSegmentError::BulkChunkRejected {
+                block_num: chunk.first_bn,
+                detail: format!(
+                    "chunk metadata lists {} entries but header declares {} blocks",
+                    chunk.entries.len(),
+                    chunk.block_count
+                ),
+            });
+        }
+        if self.effective_stride > 0 {
+            let rem_to_stride =
+                self.effective_stride - ((chunk.first_bn - 1) % self.effective_stride);
+            if u32::from(chunk.block_count) > rem_to_stride {
+                return Err(ZstdSegmentError::BulkChunkRejected {
+                    block_num: chunk.first_bn,
+                    detail: format!(
+                        "chunk of {} blocks crosses stride boundary with {rem_to_stride} blocks remaining",
+                        chunk.block_count
+                    ),
+                });
+            }
+        }
+        // Validate against the store's own reader limit, not only the per-kind ceiling, so a
+        // store opened with a smaller max_decompressed_stream_bytes cannot receive chunks its
+        // own reader would refuse.
+        let store_limit = self.config.max_decompressed_stream_bytes;
+        let mut sums = [0usize; 4];
+        let mut total = 0usize;
+        for entry in &chunk.entries {
+            let lens = entry_stream_lens(entry);
+            for (sum, len) in sums.iter_mut().zip(lens) {
+                *sum = sum.saturating_add(len);
+            }
+            total = total.saturating_add(lens.iter().sum::<usize>());
+        }
+        if sums.iter().any(|&sum| sum > store_limit) || total > MAX_CHUNK_TOTAL_PAYLOAD_BYTES {
+            return Err(ZstdSegmentError::BulkChunkRejected {
+                block_num: chunk.first_bn,
+                detail: "chunk metadata exceeds the store's configured stream or total limit"
+                    .into(),
             });
         }
         for entry in &chunk.entries {
@@ -9132,6 +9223,146 @@ mod tests {
         }
         assert!(store.verify_chunk_crc_at(1).unwrap());
         assert!(store.verify_chunk_crc_at(5).unwrap());
+    }
+
+    #[test]
+    fn bulk_store_rejects_non_contiguous_wal_nonempty_oversized_and_stride_crossing_chunks() {
+        let record = |bn: u32| ShipBlockRecord {
+            block_num: bn,
+            block_id: fake_block_id(bn, 0xB1),
+            prev_block_id: None,
+            raw_block: Some(make_block_payload(bn, 0xB1)),
+            traces: None,
+            deltas: None,
+            finality_data: None,
+        };
+        let chunk_of = |first: u32, count: u32| {
+            let records: Vec<_> = (first..first + count).map(record).collect();
+            ZstdSegmentStore::prepare_bulk_chunk(
+                SegmentKind::Blocks,
+                &records,
+                first + count - 1,
+                StreamMask::RAW_BLOCK,
+                3,
+                None,
+            )
+            .unwrap()
+        };
+
+        // 1. Non-contiguous chunk: store already holds blocks 1..=2, chunk starts at 4.
+        let tmp = TempDir::new().unwrap();
+        let mut store =
+            ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::blocks_default()).unwrap();
+        store.commit_bulk_chunk(&chunk_of(1, 2)).unwrap();
+        let gap = chunk_of(4, 2);
+        let err = store.commit_bulk_chunk(&gap).unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::NonContiguous { .. }),
+            "{err}"
+        );
+
+        // 2. Non-empty tip.wal: commit refuses while a live append left an entry in WAL.
+        let tmp = TempDir::new().unwrap();
+        let mut store =
+            ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::blocks_default()).unwrap();
+        store
+            .append_block(
+                1,
+                fake_block_id(1, 0xB1),
+                &make_block_payload(1, 0xB1),
+                false,
+            )
+            .unwrap();
+        let err = store.commit_bulk_chunk(&chunk_of(2, 1)).unwrap_err();
+        assert!(matches!(err, ZstdSegmentError::InvalidConfig(_)), "{err}");
+
+        // 3. frame_blocks cap and stride-boundary crossing.
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.stride = 8;
+        cfg.sync_on_append = false;
+        let tmp = TempDir::new().unwrap();
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        // frame_blocks=4: a 5-record chunk is rejected.
+        let oversized = ZstdSegmentStore::prepare_bulk_chunk(
+            SegmentKind::Blocks,
+            &(1..=5).map(record).collect::<Vec<_>>(),
+            5,
+            StreamMask::RAW_BLOCK,
+            3,
+            None,
+        )
+        .unwrap();
+        let err = store.commit_bulk_chunk(&oversized).unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::BulkChunkRejected { .. }),
+            "{err}"
+        );
+        // stride=8, frame_blocks=4: 5 blocks crossing the boundary if committed at block 6.
+        let first = chunk_of(1, 4);
+        store.commit_bulk_chunk(&first).unwrap();
+        // Now active segment has 1..4; a 4-block chunk 5..8 hits stride 8 exactly (valid),
+        // so craft a chunk crossing: first chunk 1..4 at stride 8; chunk 5..8 is fine. Use
+        // stride=6 so block 5..8 crosses the stride boundary at 6.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.stride = 6;
+        cfg.sync_on_append = false;
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        store.commit_bulk_chunk(&chunk_of(1, 4)).unwrap();
+        let crossing = chunk_of(5, 4);
+        let err = store.commit_bulk_chunk(&crossing).unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::BulkChunkRejected { .. }),
+            "{err}"
+        );
+
+        // 4. prepare_bulk_chunk refuses a record above irreversible_up_to.
+        let err = ZstdSegmentStore::prepare_bulk_chunk(
+            SegmentKind::Blocks,
+            &[record(5)],
+            4,
+            StreamMask::RAW_BLOCK,
+            3,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::BulkChunkRejected { .. }),
+            "{err}"
+        );
+
+        // 5. Store configured with a smaller max_decompressed_stream_bytes refuses chunks whose
+        // metadata exceeds that limit even though the per-kind ceiling is larger.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.max_decompressed_stream_bytes = 1024;
+        cfg.sync_on_append = false;
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        let big_chunk = chunk_of(1, 2);
+        let err = store.commit_bulk_chunk(&big_chunk).unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::BulkChunkRejected { .. }),
+            "{err}"
+        );
+
+        // 6. finish_bulk_commit leaves an empty header-only tip.wal so a destination reopens
+        // through the normal open with no recovery action.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 64;
+        cfg.sync_on_append = false;
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        store.commit_bulk_chunk(&chunk_of(1, 2)).unwrap();
+        store.finish_bulk_commit(true).unwrap();
+        store.sync_all().unwrap();
+        drop(store);
+        let wal = fs::read(tmp.path().join("blocks_tip.wal")).unwrap();
+        assert_eq!(wal.len(), TIP_WAL_HEADER_BYTES);
+        let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.last_block_num(), Some(2));
     }
 }
 

@@ -2558,7 +2558,13 @@ where
                     if block_num > last {
                         break;
                     }
-                    let result = check(block_num);
+                    let result = catch_unwind(AssertUnwindSafe(|| check(block_num)))
+                        .unwrap_or_else(|payload| {
+                            Err(RepackError::Io(io::Error::other(format!(
+                                "verify worker panicked at block {block_num}: {}",
+                                panic_message(payload)
+                            ))))
+                        });
                     if tx.send((block_num, result)).is_err() {
                         break;
                     }
