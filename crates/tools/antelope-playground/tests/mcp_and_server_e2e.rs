@@ -30,6 +30,19 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+/// Sandbox settings for tests that are not about the per-transaction time limit.
+///
+/// The default limit is 150 ms of wall-clock time, and it is also the chain's
+/// `max_transaction_cpu_usage`. A debug build on a busy CI runner can take longer than that to
+/// deploy or run a contract, which then fails with a deadline error or is refused when the block
+/// is validated (issue #164). These tests use the largest accepted limit instead.
+fn patient_config() -> SandboxConfig {
+    SandboxConfig {
+        max_transaction_time_ms: 30_000,
+        ..SandboxConfig::default()
+    }
+}
+
 fn parse_tool_json(resp: &Value) -> Value {
     assert!(
         resp.get("error").is_none(),
@@ -49,7 +62,7 @@ fn parse_tool_json(resp: &Value) -> Value {
 
 #[tokio::test]
 async fn mcp_json_rpc_session_full_lifecycle() {
-    let hub = PlaygroundHub::new(SandboxConfig::default()).expect("boot PlaygroundHub");
+    let hub = PlaygroundHub::new(patient_config()).expect("boot PlaygroundHub");
     let mcp = McpServer::new(hub);
 
     // 1. Verify newline-delimited reader/writer framing with notification silence!
@@ -602,7 +615,7 @@ async fn mcp_json_rpc_session_full_lifecycle() {
     );
     assert_eq!(reset["engine"], "wasmi");
     assert_eq!(reset["block_interval_ms"], 200);
-    assert_eq!(reset["max_transaction_time_ms"], 150);
+    assert_eq!(reset["max_transaction_time_ms"], 30_000);
 
     // 10. `sandbox_reset` changes the per-transaction time limit and keeps the other settings;
     //     an out-of-range limit is refused and leaves the sandbox as it was.
@@ -662,7 +675,7 @@ async fn mcp_json_rpc_session_full_lifecycle() {
 
 #[tokio::test]
 async fn http_server_and_sse_shared_state_e2e() {
-    let hub = PlaygroundHub::new(SandboxConfig::default()).expect("boot PlaygroundHub");
+    let hub = PlaygroundHub::new(patient_config()).expect("boot PlaygroundHub");
     let mcp = McpServer::new(hub.clone());
 
     let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1077,7 +1090,7 @@ async fn http_server_and_sse_shared_state_e2e() {
 
 #[tokio::test]
 async fn vault_audit_demo_catches_exploit_and_verifies_patch() {
-    let hub = PlaygroundHub::new(SandboxConfig::default()).expect("boot hub");
+    let hub = PlaygroundHub::new(patient_config()).expect("boot hub");
     let report = hub
         .run_vault_audit_demo("demo")
         .await
