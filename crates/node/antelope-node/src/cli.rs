@@ -48,7 +48,8 @@ use crate::profile_registry::{NodeProfileConfigView, ProfileModule, ProfileRegis
 use crate::progress::{DEFAULT_PROGRESS_INTERVAL, ProgressReporter};
 use crate::repack::{
     RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions,
-    repack_blocks_with_progress, repack_ship_with_progress,
+    repack_blocks_with_progress, repack_blocks_with_progress_and_jobs, repack_ship_with_progress,
+    repack_ship_with_progress_and_jobs,
 };
 use crate::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use crate::shadow::{self, ShadowConfig, ShadowTableCheck};
@@ -450,6 +451,13 @@ pub struct BlocksRepackArgs {
     #[arg(long, default_value_t = false)]
     pub verify: bool,
 
+    /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
+    /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
+    /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
+    /// the bulk write path and worker pipeline.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub jobs: u32,
+
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -747,6 +755,13 @@ pub struct ShipRepackArgs {
     /// Re-open destination read-only and verify every retained block's ID and per-stream SHA-256.
     #[arg(long, default_value_t = false)]
     pub verify: bool,
+
+    /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
+    /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
+    /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
+    /// the bulk write path and worker pipeline.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub jobs: u32,
 
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
@@ -3538,10 +3553,18 @@ async fn run_blocks_cmd(args: BlocksArgs, registry: &ProfileRegistry<'_>) -> Res
                 verify_after: repack_args.verify,
                 disk_guard,
             };
-            let report = repack_blocks_with_progress(
-                &opts,
-                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
-            )
+            let report = if repack_args.jobs == 1 {
+                repack_blocks_with_progress(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                )
+            } else {
+                repack_blocks_with_progress_and_jobs(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                    repack_args.jobs,
+                )
+            }
             .context("blocks repack failed")?;
             if repack_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3667,10 +3690,18 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 verify_after: repack_args.verify,
                 disk_guard,
             };
-            let report = repack_ship_with_progress(
-                &opts,
-                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
-            )
+            let report = if repack_args.jobs == 1 {
+                repack_ship_with_progress(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                )
+            } else {
+                repack_ship_with_progress_and_jobs(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                    repack_args.jobs,
+                )
+            }
             .context("ship repack failed")?;
             if repack_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -6209,5 +6240,72 @@ default_key_prefix = "EOS"
         )
         .expect("disabled disk guard must bypass full mock disk");
         assert!(default_manifest.is_file());
+    }
+
+    #[test]
+    fn repack_jobs_flag_defaults_and_parses() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = cli.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.jobs, 1);
+
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--jobs",
+            "0",
+        ])
+        .unwrap();
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Repack(args),
+        })) = cli.command
+        else {
+            panic!("expected ship repack");
+        };
+        assert_eq!(args.jobs, 0);
+
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = cli.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.jobs, 4);
     }
 }

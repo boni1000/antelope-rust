@@ -429,7 +429,8 @@ impl From<ZstdSegmentError> for ShipStoreError {
                 std::io::ErrorKind::PermissionDenied,
                 "SHiP Zstd segment store is read-only",
             )),
-            err @ ZstdSegmentError::RecordTooLarge { .. } => Self::Corrupt(err.to_string()),
+            err @ ZstdSegmentError::BulkChunkRejected { .. }
+            | err @ ZstdSegmentError::RecordTooLarge { .. } => Self::Corrupt(err.to_string()),
         }
     }
 }

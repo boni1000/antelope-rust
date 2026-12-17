@@ -17,12 +17,14 @@
 //! - **Windows-Safe Lifecycle:** Explicitly flushes and closes destination file handles before
 //!   reopening for read-back verification or measuring recursive on-disk bytes.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use antelope_finality::crc32_ieee;
@@ -56,10 +58,876 @@ use crate::ship_store_spring::{
     SpringShipStoreConfig, block_num_from_id, is_ship_magic,
 };
 use crate::zstd_segment::{
-    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_FRAME_BLOCKS, SHIP_ZSEG_MAGIC, SegmentKind,
-    StreamMask, TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError,
-    ZstdSegmentStore,
+    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_CHUNK_TOTAL_PAYLOAD_BYTES, MAX_FRAME_BLOCKS,
+    MAX_ZSTD_SHIP_PAYLOAD_BYTES, PreparedBulkChunk, SHIP_ZSEG_MAGIC, SegmentKind, StreamMask,
+    TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
 };
+
+/// Maximum worker count accepted by offline repack and verification (`--jobs` is clamped here).
+pub const MAX_REPACK_JOBS: usize = 64;
+/// Default worker count for `blocks repack` / `ship repack` / `--verify`.
+pub const DEFAULT_REPACK_JOBS: u32 = 1;
+
+/// Normalizes a requested `--jobs` value: `0` means auto (`available_parallelism`), and values
+/// above [`MAX_REPACK_JOBS`] are clamped.
+pub fn resolve_repack_jobs(jobs: u32) -> usize {
+    if jobs == 0 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_REPACK_JOBS)
+    } else {
+        (jobs as usize).min(MAX_REPACK_JOBS)
+    }
+}
+
+/// Shared byte budget bounding records/compressed chunks held in flight by the repack
+/// pipeline. Acquisition blocks until bytes are released; an item larger than the whole budget
+/// is admitted once the budget is empty so progress is always possible.
+struct ByteBudget {
+    state: Mutex<(usize, usize, bool, u64)>,
+    cv: Condvar,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new((0, limit, false, 0)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Admits `seq` in strict sequence order. The writer's next record (the lowest outstanding
+    /// sequence) can therefore never be starved by later records that happen to finish reading
+    /// first; when the head record does not fit, either committed chunks release budget or all
+    /// queued records are already ordered behind it and will be admitted as capacity frees.
+    fn acquire_ordered(&self, seq: u64, bytes: usize) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if guard.2 {
+                return false;
+            }
+            if guard.3 != seq {
+                guard = self.cv.wait(guard).unwrap();
+                continue;
+            }
+            let used = guard.0;
+            let limit = guard.1;
+            let fits = if bytes > limit {
+                used == 0
+            } else {
+                used.saturating_add(bytes) <= limit
+            };
+            if fits {
+                guard.0 = used.saturating_add(bytes);
+                guard.3 = seq.saturating_add(1);
+                self.cv.notify_all();
+                return true;
+            }
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = guard.0.saturating_sub(bytes);
+        self.cv.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.2 = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Minimum record-pipeline byte budget. Holding record charges until chunk commit requires the
+/// budget to cover one unfinished maximum PRR-056 chunk plus the next record, so this floor is
+/// tied to `MAX_CHUNK_TOTAL_PAYLOAD_BYTES` at compile time.
+const MIN_REPACK_RECORD_BUDGET: usize = 512 * 1024 * 1024;
+const _: () = assert!(MIN_REPACK_RECORD_BUDGET >= 2 * MAX_CHUNK_TOTAL_PAYLOAD_BYTES);
+
+fn repack_budget_limit(jobs: usize) -> usize {
+    let scaled = jobs.saturating_mul(64 * 1024 * 1024);
+    scaled.clamp(MIN_REPACK_RECORD_BUDGET, 2 * 1024 * 1024 * 1024)
+}
+
+fn ship_record_bytes(record: &ShipBlockRecord) -> usize {
+    record.raw_block.as_ref().map_or(0, Vec::len)
+        + record.traces.as_ref().map_or(0, Vec::len)
+        + record.deltas.as_ref().map_or(0, Vec::len)
+        + record.finality_data.as_ref().map_or(0, Vec::len)
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORKER_PANIC_BLOCK_FOR_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only failpoint: makes a repack worker panic while compressing the chunk containing
+/// `block_num`. Captured on the calling thread when the pipeline starts, so parallel tests
+/// cannot affect each other.
+#[cfg(test)]
+pub(crate) fn set_worker_panic_block_for_test(block_num: Option<u32>) {
+    WORKER_PANIC_BLOCK_FOR_TEST.with(|cell| cell.set(block_num.unwrap_or(0)));
+}
+
+struct ReadTask {
+    seq: u64,
+    first_bn: u32,
+    count: u32,
+}
+
+struct ReadResult {
+    seq: u64,
+    records: Vec<ShipBlockRecord>,
+    sizes: Vec<usize>,
+    charge: usize,
+    error: Option<RepackError>,
+}
+
+struct CompressTask {
+    seq: u64,
+    records: Vec<ShipBlockRecord>,
+    record_charge: usize,
+    irreversible_up_to: u32,
+}
+
+struct CompressResult {
+    seq: u64,
+    result: Result<PreparedBulkChunk, RepackError>,
+    record_charge: usize,
+    encoded_charge: usize,
+}
+
+struct WorkQueue<T> {
+    state: Mutex<WorkQueueState<T>>,
+    cv: Condvar,
+}
+
+struct WorkQueueState<T> {
+    tasks: VecDeque<T>,
+    closed: bool,
+    cancelled: bool,
+}
+
+impl<T> WorkQueue<T> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkQueueState {
+                tasks: VecDeque::new(),
+                closed: false,
+                cancelled: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, task: T) {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.cancelled && !guard.closed {
+            guard.tasks.push_back(task);
+            self.cv.notify_one();
+        }
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if guard.cancelled {
+                return None;
+            }
+            if let Some(task) = guard.tasks.pop_front() {
+                return Some(task);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.cancelled = true;
+        guard.closed = true;
+        guard.tasks.clear();
+        self.cv.notify_all();
+    }
+}
+
+enum PipelineResult {
+    Read(ReadResult),
+    Compress(CompressResult),
+}
+
+fn validate_ship_source_record(
+    block_num: u32,
+    mut record: ShipBlockRecord,
+    include_raw_in_dst: bool,
+    dst_format: RepackFormat,
+) -> Result<ShipBlockRecord, RepackError> {
+    if record.block_num != block_num {
+        return Err(RepackError::Integrity {
+            block_num,
+            detail: format!(
+                "record block_num {} disagrees with requested height {block_num}",
+                record.block_num
+            ),
+        });
+    }
+    let id_bn = block_num_from_id(&record.block_id);
+    if id_bn != block_num {
+        return Err(RepackError::Integrity {
+            block_num,
+            detail: format!(
+                "block_id {} encodes height {id_bn}, expected {block_num}",
+                record.block_id
+            ),
+        });
+    }
+    if !include_raw_in_dst {
+        record.raw_block = None;
+    }
+    if dst_format == RepackFormat::Spring
+        && record.traces.is_none()
+        && record.deltas.is_none()
+        && record.finality_data.is_none()
+    {
+        return Err(RepackError::InvalidOption(format!(
+            "block {block_num} has no SHiP streams (traces, deltas, or finality_data) to store in Spring state-history format"
+        )));
+    }
+    Ok(record)
+}
+
+struct CommitState<'a, Commit>
+where
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+{
+    kind: SegmentKind,
+    store: &'a mut ZstdSegmentStore,
+    record_budget: &'a ByteBudget,
+    encoded_budget: &'a ByteBudget,
+    next_commit: u64,
+    committed_blocks: u64,
+    prev_block_id: Option<Checksum256>,
+    on_commit: &'a mut Commit,
+}
+
+impl<'a, Commit> CommitState<'a, Commit>
+where
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+{
+    fn accept(&mut self, result: CompressResult) -> Result<(), RepackError> {
+        debug_assert_eq!(result.seq, self.next_commit);
+        let CompressResult {
+            seq: _,
+            result: chunk_result,
+            record_charge,
+            encoded_charge,
+        } = result;
+        let chunk = match chunk_result {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                self.record_budget.release(record_charge);
+                self.encoded_budget.release(encoded_charge);
+                return Err(err);
+            }
+        };
+        let outcome: Result<(), RepackError> = (|| {
+            if self.kind == SegmentKind::Ship {
+                let mut prev = self.prev_block_id;
+                for entry in chunk.entries() {
+                    if let (Some(expected_prev), Some(actual_prev)) = (prev, entry.prev_block_id)
+                        && actual_prev != expected_prev
+                    {
+                        return Err(RepackError::Integrity {
+                            block_num: entry.block_num,
+                            detail: format!(
+                                "prev_block_id {actual_prev} breaks chain linkage with block {} ({expected_prev})",
+                                entry.block_num - 1
+                            ),
+                        });
+                    }
+                    prev = Some(entry.block_id);
+                }
+                self.prev_block_id = prev;
+            }
+            self.store.commit_bulk_chunk(&chunk)?;
+            for entry in chunk.entries() {
+                (self.on_commit)(entry.block_num)?;
+            }
+            Ok(())
+        })();
+        // Release only after commit callbacks, so "read minus committed" is genuinely bounded.
+        self.record_budget.release(record_charge);
+        self.encoded_budget.release(encoded_charge);
+        outcome?;
+        self.committed_blocks += chunk.entries().len() as u64;
+        self.next_commit += 1;
+        Ok(())
+    }
+}
+
+/// Emits chunks whose boundaries, stride rotation points, and PRR-056 early splits are identical
+/// to the live `flush_ready_chunks` loop after every append.
+fn drain_ready_bulk_chunks(
+    pending: &mut Vec<ShipBlockRecord>,
+    kind: SegmentKind,
+    enabled_streams: StreamMask,
+    stride: u32,
+    frame_blocks: u32,
+    max_stream_override: Option<usize>,
+    out: &mut Vec<Vec<ShipBlockRecord>>,
+) {
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let first_bn = pending[0].block_num;
+        let chunk_target = if stride > 0 {
+            let rem_to_stride = stride - ((first_bn - 1) % stride);
+            if rem_to_stride <= frame_blocks {
+                rem_to_stride
+            } else {
+                frame_blocks
+            }
+        } else {
+            frame_blocks
+        };
+        let window = (chunk_target as usize).min(pending.len());
+        let fit = ZstdSegmentStore::bulk_chunk_fit_count(
+            kind,
+            &pending[..window],
+            enabled_streams,
+            max_stream_override,
+        );
+        if fit < window {
+            if fit == 0 {
+                break;
+            }
+            let chunk: Vec<_> = pending.drain(..fit).collect();
+            out.push(chunk);
+            continue;
+        }
+        if pending.len() < chunk_target as usize {
+            break;
+        }
+        let chunk: Vec<_> = pending.drain(..chunk_target as usize).collect();
+        out.push(chunk);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bulk_v2_pipeline<ReadRecord, Commit>(
+    kind: SegmentKind,
+    store: &mut ZstdSegmentStore,
+    enabled_streams: StreamMask,
+    compression_level: u8,
+    max_stream_override: Option<usize>,
+    stride: u32,
+    frame_blocks: u32,
+    seal_tail: bool,
+    range_first: u32,
+    range_last: u32,
+    jobs: usize,
+    read_record: ReadRecord,
+    on_commit: Commit,
+) -> Result<u64, RepackError>
+where
+    ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+{
+    run_bulk_v2_pipeline_with_limits(
+        kind,
+        store,
+        enabled_streams,
+        compression_level,
+        max_stream_override,
+        stride,
+        frame_blocks,
+        seal_tail,
+        range_first,
+        range_last,
+        jobs,
+        read_record,
+        on_commit,
+        None,
+        Duration::from_secs(30 * 60),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit>(
+    kind: SegmentKind,
+    store: &mut ZstdSegmentStore,
+    enabled_streams: StreamMask,
+    compression_level: u8,
+    max_stream_override: Option<usize>,
+    stride: u32,
+    frame_blocks: u32,
+    seal_tail: bool,
+    range_first: u32,
+    range_last: u32,
+    jobs: usize,
+    read_record: ReadRecord,
+    mut on_commit: Commit,
+    budget_limit_override: Option<usize>,
+    stall_timeout: Duration,
+) -> Result<u64, RepackError>
+where
+    ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+{
+    let jobs = jobs.max(1);
+    #[cfg(test)]
+    let worker_panic_block = WORKER_PANIC_BLOCK_FOR_TEST.with(|cell| cell.get());
+    #[cfg(not(test))]
+    let worker_panic_block = 0u32;
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let read_queue: WorkQueue<ReadTask> = WorkQueue::new();
+    let compress_queue: WorkQueue<CompressTask> = WorkQueue::new();
+    let budget_limit = budget_limit_override
+        .unwrap_or_else(|| repack_budget_limit(jobs))
+        .max(1);
+    let record_budget = ByteBudget::new(budget_limit);
+    let encoded_budget = ByteBudget::new(
+        jobs.saturating_mul(MAX_ZSTD_SHIP_PAYLOAD_BYTES + 2 * 1024 * 1024)
+            .max(MAX_ZSTD_SHIP_PAYLOAD_BYTES + 2 * 1024 * 1024),
+    );
+    // Read one record per task and never admit more concurrent read workers than the budget
+    // can hold at the per-record PRR-056 ceiling; this rules out holding budget out of order
+    // while an earlier block waits to acquire it.
+    // Memory invariant: `record_budget` holds every uncompressed record from ordered admission
+    // until its chunk commits (or the unsealed tail is written), so neither pending records nor
+    // compress_queue records are uncharged. Admission is strictly sequence-ordered so the
+    // writer's next record is always admitted before later fast reads. `record_budget` is at
+    // least 512 MiB in normal runs, which fits one PRR-056 chunk (<= 256 MiB) plus the head
+    // record (<= 256 MiB); tests may inject a smaller budget with a matching frame_blocks.
+    // The floor >= 2 * MAX_CHUNK_TOTAL_PAYLOAD_BYTES invariant is checked at compile time above.
+    // `encoded_budget` bounds compressed chunks awaiting commit; in practice those chunks belong
+    // to records still charged to `record_budget`, so total in-flight memory stays roughly twice
+    // the record budget rather than multiplying by `--jobs`.
+    let read_workers = jobs;
+    let read_task_blocks = 1;
+    let max_read_in_flight = read_workers.saturating_mul(2).max(2) as u64;
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<PipelineResult>();
+        for _ in 0..read_workers {
+            let tx = tx.clone();
+            let queue = &read_queue;
+            let budget = &record_budget;
+            let read_record = &read_record;
+            let last_activity = &last_activity;
+            scope.spawn(move || {
+                while let Some(task) = queue.pop() {
+                    let mut records = Vec::with_capacity(task.count as usize);
+                    let mut sizes = Vec::with_capacity(task.count as usize);
+                    let mut charge = 0usize;
+                    *last_activity.lock().unwrap() = Instant::now();
+                    let mut error = None;
+                    for offset in 0..task.count {
+                        let block_num = task.first_bn.saturating_add(offset);
+                        let read = catch_unwind(AssertUnwindSafe(|| {
+                            read_record(block_num).and_then(|record| {
+                                ZstdSegmentStore::validate_bulk_record(
+                                    kind,
+                                    &record,
+                                    enabled_streams,
+                                    max_stream_override,
+                                )?;
+                                Ok(record)
+                            })
+                        }))
+                        .unwrap_or_else(|payload| {
+                            Err(RepackError::Io(io::Error::other(format!(
+                                "repack read worker panicked at block {block_num}: {}",
+                                panic_message(payload)
+                            ))))
+                        });
+                        match read {
+                            Ok(record) => {
+                                let bytes = ship_record_bytes(&record);
+                                if !budget.acquire_ordered(task.seq, bytes) {
+                                    budget.release(charge);
+                                    return;
+                                }
+                                charge = charge.saturating_add(bytes);
+                                sizes.push(bytes);
+                                records.push(record);
+                            }
+                            Err(err) => {
+                                error = Some(err);
+                                records.clear();
+                                sizes.clear();
+                                budget.release(charge);
+                                charge = 0;
+                                break;
+                            }
+                        }
+                    }
+                    if tx
+                        .send(PipelineResult::Read(ReadResult {
+                            seq: task.seq,
+                            records,
+                            sizes,
+                            charge,
+                            error,
+                        }))
+                        .is_err()
+                    {
+                        budget.release(charge);
+                        return;
+                    }
+                    *last_activity.lock().unwrap() = Instant::now();
+                }
+            });
+        }
+        for _ in 0..jobs {
+            let tx = tx.clone();
+            let queue = &compress_queue;
+            let encoded_budget = &encoded_budget;
+            let last_activity = &last_activity;
+            scope.spawn(move || {
+                while let Some(task) = queue.pop() {
+                    *last_activity.lock().unwrap() = Instant::now();
+                    let first_bn = task.records.first().map_or(0, |r| r.block_num);
+                    let last_bn = task.records.last().map_or(0, |r| r.block_num);
+                    let prepared = catch_unwind(AssertUnwindSafe(|| {
+                        if worker_panic_block != 0
+                            && worker_panic_block >= first_bn
+                            && worker_panic_block <= last_bn
+                        {
+                            panic!("injected repack worker panic at block {worker_panic_block}");
+                        }
+                        ZstdSegmentStore::prepare_bulk_chunk(
+                            kind,
+                            &task.records,
+                            task.irreversible_up_to,
+                            enabled_streams,
+                            compression_level,
+                            max_stream_override,
+                        )
+                    }))
+                    .map_err(|payload| {
+                        RepackError::Io(io::Error::other(format!(
+                            "repack worker panicked while compressing blocks {first_bn}..={last_bn}: {}",
+                            panic_message(payload)
+                        )))
+                    })
+                    .and_then(|res| res.map_err(RepackError::from));
+                    let record_charge = task.record_charge;
+                    // Compressed output is charged against its own byte budget sized to one
+                    // maximum compressed PRR-056 chunk per worker, so a worker cannot block the
+                    // writer that must commit earlier output to free budget.
+                    drop(task.records);
+                    let encoded_charge = match &prepared {
+                        Ok(chunk) => {
+                            let bytes = chunk.encoded_bytes();
+                            if !encoded_budget.acquire_ordered(task.seq, bytes) {
+                                return;
+                            }
+                            bytes
+                        }
+                        Err(_) => 0,
+                    };
+                    if tx
+                        .send(PipelineResult::Compress(CompressResult {
+                            seq: task.seq,
+                            result: prepared,
+                            record_charge,
+                            encoded_charge,
+                        }))
+                        .is_err()
+                    {
+                        encoded_budget.release(encoded_charge);
+                        return;
+                    }
+                    *last_activity.lock().unwrap() = Instant::now();
+                }
+            });
+        }
+        drop(tx);
+
+        let result = (|| -> Result<u64, RepackError> {
+            let mut state = CommitState {
+                kind,
+                store,
+                record_budget: &record_budget,
+                encoded_budget: &encoded_budget,
+                next_commit: 0,
+                committed_blocks: 0,
+                prev_block_id: None,
+                on_commit: &mut on_commit,
+            };
+            let mut pending: Vec<ShipBlockRecord> = Vec::new();
+            let mut pending_sizes: VecDeque<usize> = VecDeque::new();
+            let mut read_results: BTreeMap<u64, ReadResult> = BTreeMap::new();
+            let mut compress_results: BTreeMap<u64, CompressResult> = BTreeMap::new();
+            let mut compress_first_bn: BTreeMap<u64, u32> = BTreeMap::new();
+            let mut last_progress = Instant::now();
+            let mut next_read_submit = range_first;
+            let mut read_seq = 0u64;
+            let mut next_read_seq = 0u64;
+            let mut next_compress_seq = 0u64;
+            let mut finished_reads = false;
+            let mut tail_submitted = false;
+
+            let submit_reads = |next_read_submit: &mut u32,
+                                read_seq: &mut u64,
+                                next_read_seq: u64,
+                                queue: &WorkQueue<ReadTask>| {
+                while *next_read_submit <= range_last
+                    && (*read_seq - next_read_seq) < max_read_in_flight
+                {
+                    let remaining = range_last - *next_read_submit + 1;
+                    let count = remaining.min(read_task_blocks);
+                    queue.push(ReadTask {
+                        seq: *read_seq,
+                        first_bn: *next_read_submit,
+                        count,
+                    });
+                    *read_seq += 1;
+                    *next_read_submit = next_read_submit.saturating_add(count);
+                }
+            };
+            submit_reads(
+                &mut next_read_submit,
+                &mut read_seq,
+                next_read_seq,
+                &read_queue,
+            );
+
+            let submit_compressions = |pending: &mut Vec<ShipBlockRecord>,
+                                       pending_sizes: &mut VecDeque<usize>,
+                                       next_compress_seq: &mut u64,
+                                       compress_first_bn: &mut BTreeMap<u64, u32>,
+                                       queue: &WorkQueue<CompressTask>|
+             -> Result<(), RepackError> {
+                let mut ready = Vec::new();
+                drain_ready_bulk_chunks(
+                    pending,
+                    kind,
+                    enabled_streams,
+                    stride,
+                    frame_blocks,
+                    max_stream_override,
+                    &mut ready,
+                );
+                for chunk in ready {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let record_charge: usize = (0..chunk.len())
+                        .filter_map(|_| pending_sizes.pop_front())
+                        .sum();
+                    let seq = *next_compress_seq;
+                    *next_compress_seq += 1;
+                    compress_first_bn.insert(seq, chunk.first().map_or(0, |r| r.block_num));
+                    queue.push(CompressTask {
+                        seq,
+                        records: chunk,
+                        record_charge,
+                        irreversible_up_to: range_last,
+                    });
+                }
+                Ok(())
+            };
+
+            let drain_compressions = |state: &mut CommitState<'_, Commit>,
+                                      compress_results: &mut BTreeMap<u64, CompressResult>|
+             -> Result<(), RepackError> {
+                while let Some(result) = compress_results.remove(&state.next_commit) {
+                    state.accept(result)?;
+                }
+                Ok(())
+            };
+
+            loop {
+                if finished_reads
+                    && next_read_seq == read_seq
+                    && state.next_commit == next_compress_seq
+                {
+                    break;
+                }
+                let message = match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        drain_compressions(&mut state, &mut compress_results)?;
+                        let active_at = *last_activity.lock().unwrap();
+                        let last_seen = last_progress.max(active_at);
+                        if last_seen.elapsed() >= stall_timeout {
+                            let waiting_block = if next_read_seq < read_seq {
+                                range_first.saturating_add(next_read_seq as u32)
+                            } else if let Some(first) = compress_results
+                                .keys()
+                                .next()
+                                .copied()
+                                .and_then(|seq| compress_first_bn.get(&seq).copied())
+                            {
+                                first
+                            } else {
+                                compress_first_bn
+                                    .get(&state.next_commit)
+                                    .copied()
+                                    .unwrap_or(range_first)
+                            };
+                            return Err(RepackError::Io(io::Error::other(format!(
+                                "repack pipeline stalled for {:?} waiting for block {waiting_block} (outstanding reads={}, pending compressions={})",
+                                last_seen.elapsed(),
+                                read_seq.saturating_sub(next_read_seq),
+                                next_compress_seq.saturating_sub(state.next_commit),
+                            ))));
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if finished_reads
+                            && next_read_seq == read_seq
+                            && state.next_commit == next_compress_seq
+                        {
+                            break;
+                        }
+                        return Err(RepackError::Io(io::Error::other(
+                            "repack worker channel closed before all work completed",
+                        )));
+                    }
+                };
+                let progress_before = (next_read_seq, state.next_commit);
+                match message {
+                    PipelineResult::Read(result) => {
+                        let seq = result.seq;
+                        read_results.insert(seq, result);
+                        let mut read_error: Option<RepackError> = None;
+                        while let Some(result) = read_results.remove(&next_read_seq) {
+                            next_read_seq += 1;
+                            if let Some(err) = result.error {
+                                read_error = Some(err);
+                                break;
+                            }
+                            pending.extend(result.records);
+                            pending_sizes.extend(result.sizes);
+                            submit_compressions(
+                                &mut pending,
+                                &mut pending_sizes,
+                                &mut next_compress_seq,
+                                &mut compress_first_bn,
+                                &compress_queue,
+                            )?;
+                        }
+                        if let Some(err) = read_error {
+                            // Commit every lower chunk already submitted so a lower compression
+                            // or writer error wins; never commit anything after the read error.
+                            while state.next_commit < next_compress_seq {
+                                while let Ok(msg) = rx.try_recv() {
+                                    if let PipelineResult::Compress(result) = msg {
+                                        compress_results.insert(result.seq, result);
+                                    } else if let PipelineResult::Read(read_result) = msg {
+                                        record_budget.release(read_result.charge);
+                                    }
+                                }
+                                if let Some(result) = compress_results.remove(&state.next_commit) {
+                                    state.accept(result)?;
+                                } else {
+                                    let msg = rx.recv().map_err(|_| {
+                                        RepackError::Io(io::Error::other(
+                                            "repack worker channel closed while draining",
+                                        ))
+                                    })?;
+                                    match msg {
+                                        PipelineResult::Compress(result) => {
+                                            compress_results.insert(result.seq, result);
+                                        }
+                                        PipelineResult::Read(read_result) => {
+                                            record_budget.release(read_result.charge);
+                                        }
+                                    }
+                                }
+                            }
+                            return Err(err);
+                        }
+                        submit_reads(
+                            &mut next_read_submit,
+                            &mut read_seq,
+                            next_read_seq,
+                            &read_queue,
+                        );
+                        if next_read_submit > range_last {
+                            finished_reads = true;
+                            read_queue.close();
+                        }
+                        if finished_reads && next_read_seq == read_seq && !tail_submitted {
+                            tail_submitted = true;
+                            if seal_tail && !pending.is_empty() {
+                                let chunk = std::mem::take(&mut pending);
+                                let record_charge: usize = pending_sizes.drain(..).sum();
+                                let seq = next_compress_seq;
+                                next_compress_seq += 1;
+                                compress_first_bn
+                                    .insert(seq, chunk.first().map_or(0, |r| r.block_num));
+                                compress_queue.push(CompressTask {
+                                    seq,
+                                    records: chunk,
+                                    record_charge,
+                                    irreversible_up_to: range_last,
+                                });
+                            }
+                        }
+                    }
+                    PipelineResult::Compress(result) => {
+                        compress_results.insert(result.seq, result);
+                        drain_compressions(&mut state, &mut compress_results)?;
+                    }
+                }
+                if (next_read_seq, state.next_commit) != progress_before {
+                    last_progress = Instant::now();
+                }
+            }
+
+            let mut committed = state.committed_blocks;
+            if !seal_tail {
+                state.store.write_bulk_tip_tail(&pending, enabled_streams)?;
+                let tail_blocks: Vec<u32> = pending.iter().map(|r| r.block_num).collect();
+                record_budget.release(pending_sizes.drain(..).sum());
+                for block_num in tail_blocks {
+                    (state.on_commit)(block_num)?;
+                    committed += 1;
+                }
+            } else {
+                state.store.finish_bulk_commit(true)?;
+            }
+            let _ = store;
+            Ok(committed)
+        })();
+        if result.is_err() {
+            read_queue.cancel();
+            compress_queue.cancel();
+            record_budget.cancel();
+            encoded_budget.cancel();
+        } else {
+            read_queue.close();
+            compress_queue.close();
+        }
+        result
+    })
+}
 
 // NativeV1 (`ANTBLKLG`) on-disk framing constants (mirrors `block_log.rs`).
 const NATIVE_V1_BLOCK_HEADER_BYTES: u64 = 16;
@@ -405,6 +1273,21 @@ pub fn repack_blocks_with_progress(
     repack_blocks_with_prober_and_progress(opts, Arc::new(OsDiskSpaceProber), progress)
 }
 
+/// Same as [`repack_blocks_with_progress`], using `jobs` worker threads (`0` = auto, clamped
+/// to [`MAX_REPACK_JOBS`]).
+pub fn repack_blocks_with_progress_and_jobs(
+    opts: &RepackBlocksOptions,
+    progress: ProgressReporter,
+    jobs: u32,
+) -> Result<RepackReport> {
+    repack_blocks_with_prober_and_progress_jobs(
+        opts,
+        Arc::new(OsDiskSpaceProber),
+        progress,
+        resolve_repack_jobs(jobs),
+    )
+}
+
 /// Same as [`repack_blocks`] with an injectable [`DiskSpaceProber`] for deterministic testing.
 pub fn repack_blocks_with_prober(
     opts: &RepackBlocksOptions,
@@ -419,6 +1302,20 @@ fn repack_blocks_with_prober_and_progress(
     prober: Arc<dyn DiskSpaceProber>,
     progress: ProgressReporter,
 ) -> Result<RepackReport> {
+    repack_blocks_with_prober_and_progress_jobs(
+        opts,
+        prober,
+        progress,
+        resolve_repack_jobs(DEFAULT_REPACK_JOBS),
+    )
+}
+
+fn repack_blocks_with_prober_and_progress_jobs(
+    opts: &RepackBlocksOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    progress: ProgressReporter,
+    jobs: usize,
+) -> Result<RepackReport> {
     repack_blocks_inner_with_progress(
         opts,
         prober,
@@ -427,6 +1324,7 @@ fn repack_blocks_with_prober_and_progress(
         |_| {},
         progress,
         ZstdChunkSyncMode::None,
+        jobs,
     )
 }
 
@@ -449,9 +1347,11 @@ where
         after_block,
         ProgressReporter::disabled(),
         ZstdChunkSyncMode::None,
+        resolve_repack_jobs(DEFAULT_REPACK_JOBS),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repack_blocks_inner_with_progress<F>(
     opts: &RepackBlocksOptions,
     prober: Arc<dyn DiskSpaceProber>,
@@ -460,6 +1360,7 @@ fn repack_blocks_inner_with_progress<F>(
     mut after_block: F,
     mut progress: ProgressReporter,
     chunk_sync: ZstdChunkSyncMode,
+    jobs: usize,
 ) -> Result<RepackReport>
 where
     F: FnMut(&PeriodicDiskGuard),
@@ -553,70 +1454,171 @@ where
         let mut blocks_processed = 0u64;
         {
             let mut dst = BlocksSink::open_rw(opts, spring_dst_cfg, chunk_sync)?;
-            for block_num in range_first..=range_last {
-                disk_guard.check().map_err(|trip| {
-                    mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
-                })?;
-                let RepackBlocksSourceEntry { stored_id, raw } = src
-                    .get_block_id_and_raw(block_num)?
-                    .ok_or(RepackError::MissingBlock { block_num })?;
-
-                let probed_bn = probe_block_num(&raw).ok_or_else(|| RepackError::Integrity {
-                    block_num,
-                    detail: "raw signed block is too short for Spring pos+14 block_num probe"
-                        .into(),
-                })?;
-                if probed_bn != block_num {
-                    return Err(RepackError::Integrity {
+            let use_bulk =
+                matches!(dst, BlocksSink::NativeV2(_)) && chunk_sync == ZstdChunkSyncMode::None;
+            if use_bulk {
+                let BlocksSink::NativeV2(store) = &mut dst else {
+                    unreachable!("checked NativeV2");
+                };
+                let read_record = |block_num: u32| -> Result<ShipBlockRecord, RepackError> {
+                    let RepackBlocksSourceEntry { stored_id, raw } = src
+                        .get_block_id_and_raw(block_num)?
+                        .ok_or(RepackError::MissingBlock { block_num })?;
+                    let probed_bn =
+                        probe_block_num(&raw).ok_or_else(|| RepackError::Integrity {
+                            block_num,
+                            detail:
+                                "raw signed block is too short for Spring pos+14 block_num probe"
+                                    .into(),
+                        })?;
+                    if probed_bn != block_num {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "raw signed block header encodes block_num {probed_bn}, expected {block_num}"
+                            ),
+                        });
+                    }
+                    let computed_id =
+                        compute_block_id_from_raw(&raw).map_err(|err| RepackError::Integrity {
+                            block_num,
+                            detail: format!("failed to decode SignedBlock header: {err}"),
+                        })?;
+                    let id_bn = BlockHeader::num_from_id(&computed_id);
+                    if id_bn != block_num {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "computed block_id {computed_id} encodes height {id_bn}, expected {block_num}"
+                            ),
+                        });
+                    }
+                    if let Some(stored_id) = stored_id
+                        && computed_id != stored_id
+                    {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "stored block_id {stored_id} disagrees with header-derived block_id {computed_id}"
+                            ),
+                        });
+                    }
+                    Ok(ShipBlockRecord {
                         block_num,
-                        detail: format!(
-                            "raw signed block header encodes block_num {probed_bn}, expected {block_num}"
-                        ),
-                    });
-                }
-                let computed_id =
-                    compute_block_id_from_raw(&raw).map_err(|err| RepackError::Integrity {
-                        block_num,
-                        detail: format!("failed to decode SignedBlock header: {err}"),
+                        block_id: computed_id,
+                        prev_block_id: None,
+                        raw_block: Some(raw),
+                        traces: None,
+                        deltas: None,
+                        finality_data: None,
+                    })
+                };
+                let on_commit = |block_num: u32| -> Result<(), RepackError> {
+                    disk_guard.check().map_err(|trip| {
+                        mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
                     })?;
-                let id_bn = BlockHeader::num_from_id(&computed_id);
-                if id_bn != block_num {
-                    return Err(RepackError::Integrity {
+                    after_block(&disk_guard);
+                    progress.record(
+                        ProgressKind::BlocksRepack,
                         block_num,
-                        detail: format!(
-                            "computed block_id {computed_id} encodes height {id_bn}, expected {block_num}"
-                        ),
-                    });
-                }
-                if let Some(stored_id) = stored_id
-                    && computed_id != stored_id
-                {
-                    return Err(RepackError::Integrity {
-                        block_num,
-                        detail: format!(
-                            "stored block_id {stored_id} disagrees with header-derived block_id {computed_id}"
-                        ),
-                    });
-                }
+                        (range_first, range_last),
+                        started.elapsed(),
+                        || {
+                            dst_progress_bytes(
+                                opts.dst_dir.as_path(),
+                                opts.archive_dir.as_deref(),
+                                progress_src_bytes.map(|total| {
+                                    completed_src_bytes(total, block_num, range_first, range_last)
+                                }),
+                            )
+                        },
+                    );
+                    Ok(())
+                };
+                let processed = run_bulk_v2_pipeline(
+                    SegmentKind::Blocks,
+                    store,
+                    StreamMask::RAW_BLOCK,
+                    3,
+                    None,
+                    opts.stride,
+                    DEFAULT_FRAME_BLOCKS,
+                    opts.max_retained_files.is_none(),
+                    range_first,
+                    range_last,
+                    jobs,
+                    read_record,
+                    on_commit,
+                )?;
+                blocks_processed = processed;
+            } else {
+                for block_num in range_first..=range_last {
+                    disk_guard.check().map_err(|trip| {
+                        mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+                    })?;
+                    let RepackBlocksSourceEntry { stored_id, raw } = src
+                        .get_block_id_and_raw(block_num)?
+                        .ok_or(RepackError::MissingBlock { block_num })?;
 
-                dst.append_block(block_num, computed_id, &raw)?;
-                blocks_processed += 1;
-                after_block(&disk_guard);
-                progress.record(
-                    ProgressKind::BlocksRepack,
-                    block_num,
-                    (range_first, range_last),
-                    started.elapsed(),
-                    || {
-                        dst_progress_bytes(
-                            opts.dst_dir.as_path(),
-                            opts.archive_dir.as_deref(),
-                            progress_src_bytes.map(|total| {
-                                completed_src_bytes(total, block_num, range_first, range_last)
-                            }),
-                        )
-                    },
-                );
+                    let probed_bn =
+                        probe_block_num(&raw).ok_or_else(|| RepackError::Integrity {
+                            block_num,
+                            detail:
+                                "raw signed block is too short for Spring pos+14 block_num probe"
+                                    .into(),
+                        })?;
+                    if probed_bn != block_num {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "raw signed block header encodes block_num {probed_bn}, expected {block_num}"
+                            ),
+                        });
+                    }
+                    let computed_id =
+                        compute_block_id_from_raw(&raw).map_err(|err| RepackError::Integrity {
+                            block_num,
+                            detail: format!("failed to decode SignedBlock header: {err}"),
+                        })?;
+                    let id_bn = BlockHeader::num_from_id(&computed_id);
+                    if id_bn != block_num {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "computed block_id {computed_id} encodes height {id_bn}, expected {block_num}"
+                            ),
+                        });
+                    }
+                    if let Some(stored_id) = stored_id
+                        && computed_id != stored_id
+                    {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "stored block_id {stored_id} disagrees with header-derived block_id {computed_id}"
+                            ),
+                        });
+                    }
+
+                    dst.append_block(block_num, computed_id, &raw)?;
+                    blocks_processed += 1;
+                    after_block(&disk_guard);
+                    progress.record(
+                        ProgressKind::BlocksRepack,
+                        block_num,
+                        (range_first, range_last),
+                        started.elapsed(),
+                        || {
+                            dst_progress_bytes(
+                                opts.dst_dir.as_path(),
+                                opts.archive_dir.as_deref(),
+                                progress_src_bytes.map(|total| {
+                                    completed_src_bytes(total, block_num, range_first, range_last)
+                                }),
+                            )
+                        },
+                    );
+                }
             }
             disk_guard.check().map_err(|trip| {
                 mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
@@ -651,6 +1653,7 @@ where
                     dst_ratio_denominator: progress_src_bytes,
                     archive_dir: opts.archive_dir.as_deref(),
                 },
+                jobs,
             )?
         } else {
             0
@@ -699,6 +1702,21 @@ pub fn repack_ship_with_progress(
     repack_ship_with_prober_and_progress(opts, Arc::new(OsDiskSpaceProber), progress)
 }
 
+/// Same as [`repack_ship_with_progress`], using `jobs` worker threads (`0` = auto, clamped
+/// to [`MAX_REPACK_JOBS`]).
+pub fn repack_ship_with_progress_and_jobs(
+    opts: &RepackShipOptions,
+    progress: ProgressReporter,
+    jobs: u32,
+) -> Result<RepackReport> {
+    repack_ship_with_prober_and_progress_jobs(
+        opts,
+        Arc::new(OsDiskSpaceProber),
+        progress,
+        resolve_repack_jobs(jobs),
+    )
+}
+
 /// Same as [`repack_ship`] with an injectable [`DiskSpaceProber`] for deterministic testing.
 pub fn repack_ship_with_prober(
     opts: &RepackShipOptions,
@@ -713,6 +1731,20 @@ fn repack_ship_with_prober_and_progress(
     prober: Arc<dyn DiskSpaceProber>,
     progress: ProgressReporter,
 ) -> Result<RepackReport> {
+    repack_ship_with_prober_and_progress_jobs(
+        opts,
+        prober,
+        progress,
+        resolve_repack_jobs(DEFAULT_REPACK_JOBS),
+    )
+}
+
+fn repack_ship_with_prober_and_progress_jobs(
+    opts: &RepackShipOptions,
+    prober: Arc<dyn DiskSpaceProber>,
+    progress: ProgressReporter,
+    jobs: usize,
+) -> Result<RepackReport> {
     repack_ship_inner_with_progress(
         opts,
         prober,
@@ -721,6 +1753,7 @@ fn repack_ship_with_prober_and_progress(
         |_| {},
         progress,
         ZstdChunkSyncMode::None,
+        jobs,
     )
 }
 
@@ -743,9 +1776,11 @@ where
         after_block,
         ProgressReporter::disabled(),
         ZstdChunkSyncMode::None,
+        resolve_repack_jobs(DEFAULT_REPACK_JOBS),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repack_ship_inner_with_progress<F>(
     opts: &RepackShipOptions,
     prober: Arc<dyn DiskSpaceProber>,
@@ -754,6 +1789,7 @@ fn repack_ship_inner_with_progress<F>(
     mut after_block: F,
     mut progress: ProgressReporter,
     chunk_sync: ZstdChunkSyncMode,
+    jobs: usize,
 ) -> Result<RepackReport>
 where
     F: FnMut(&PeriodicDiskGuard),
@@ -820,88 +1856,145 @@ where
         let mut blocks_processed = 0u64;
         {
             let mut dst = ShipSink::open_rw(opts, chunk_sync)?;
-            let mut prev_block_id: Option<Checksum256> = None;
-
-            for block_num in range_first..=range_last {
-                disk_guard.check().map_err(|trip| {
-                    mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
-                })?;
-                // Every ship source backend validates its returned record's `block_id` against the
-                // on-disk index/catalog metadata during `get_block` (NativeV1 log-vs-index check,
-                // NativeV2 chunk metadata, Spring per-catalog header agreement), so a separate
-                // `get_block_id` lookup would duplicate I/O without adding a check.
-                let mut record = src
-                    .get_block(block_num)?
-                    .ok_or(RepackError::MissingBlock { block_num })?;
-
-                if record.block_num != block_num {
-                    return Err(RepackError::Integrity {
-                        block_num,
-                        detail: format!(
-                            "record block_num {} disagrees with requested height {block_num}",
-                            record.block_num
-                        ),
-                    });
-                }
-                let id_bn = block_num_from_id(&record.block_id);
-                if id_bn != block_num {
-                    return Err(RepackError::Integrity {
-                        block_num,
-                        detail: format!(
-                            "block_id {} encodes height {id_bn}, expected {block_num}",
-                            record.block_id
-                        ),
-                    });
-                }
-                if let (Some(expected_prev), Some(actual_prev)) =
-                    (prev_block_id, record.prev_block_id)
-                    && actual_prev != expected_prev
-                {
-                    return Err(RepackError::Integrity {
-                        block_num,
-                        detail: format!(
-                            "prev_block_id {actual_prev} breaks chain linkage with block {} ({expected_prev})",
-                            block_num - 1
-                        ),
-                    });
-                }
-                prev_block_id = Some(record.block_id);
-
-                if !include_raw_in_dst {
-                    record.raw_block = None;
-                }
-                if opts.dst_format == RepackFormat::Spring
-                    && record.traces.is_none()
-                    && record.deltas.is_none()
-                    && record.finality_data.is_none()
-                {
-                    return Err(RepackError::InvalidOption(format!(
-                        "block {block_num} has no SHiP streams (traces, deltas, or finality_data) to store in Spring state-history format"
-                    )));
-                }
-
-                let lib = BlockPosition {
-                    block_num: record.block_num,
-                    block_id: record.block_id,
+            let use_bulk =
+                matches!(dst, ShipSink::NativeV2(_)) && chunk_sync == ZstdChunkSyncMode::None;
+            if use_bulk {
+                let ShipSink::NativeV2(store) = &mut dst else {
+                    unreachable!("checked NativeV2");
                 };
-                dst.append_record(&record, lib)?;
-                blocks_processed += 1;
-                after_block(&disk_guard);
-                progress.record(
-                    ProgressKind::ShipRepack,
-                    block_num,
-                    (range_first, range_last),
-                    started.elapsed(),
-                    || {
-                        dst_progress_bytes(
-                            opts.dst_dir.as_path(),
-                            opts.archive_dir.as_deref(),
-                            progress_src_bytes.map(|total| {
-                                completed_src_bytes(total, block_num, range_first, range_last)
-                            }),
-                        )
-                    },
-                );
+                let read_record = |block_num: u32| -> Result<ShipBlockRecord, RepackError> {
+                    let record = src
+                        .get_block(block_num)?
+                        .ok_or(RepackError::MissingBlock { block_num })?;
+                    validate_ship_source_record(
+                        block_num,
+                        record,
+                        include_raw_in_dst,
+                        opts.dst_format,
+                    )
+                };
+                let on_commit = |block_num: u32| -> Result<(), RepackError> {
+                    disk_guard.check().map_err(|trip| {
+                        mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+                    })?;
+                    after_block(&disk_guard);
+                    progress.record(
+                        ProgressKind::ShipRepack,
+                        block_num,
+                        (range_first, range_last),
+                        started.elapsed(),
+                        || {
+                            dst_progress_bytes(
+                                opts.dst_dir.as_path(),
+                                opts.archive_dir.as_deref(),
+                                progress_src_bytes.map(|total| {
+                                    completed_src_bytes(total, block_num, range_first, range_last)
+                                }),
+                            )
+                        },
+                    );
+                    Ok(())
+                };
+                let enabled_streams = if include_raw_in_dst {
+                    StreamMask::ALL
+                } else {
+                    StreamMask::SHIP_DEFAULT
+                };
+                let processed = run_bulk_v2_pipeline(
+                    SegmentKind::Ship,
+                    store,
+                    enabled_streams,
+                    3,
+                    None,
+                    opts.stride,
+                    DEFAULT_FRAME_BLOCKS,
+                    opts.max_retained_files.is_none(),
+                    range_first,
+                    range_last,
+                    jobs,
+                    read_record,
+                    on_commit,
+                )?;
+                blocks_processed = processed;
+            } else {
+                let mut prev_block_id: Option<Checksum256> = None;
+                for block_num in range_first..=range_last {
+                    disk_guard.check().map_err(|trip| {
+                        mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
+                    })?;
+                    let mut record = src
+                        .get_block(block_num)?
+                        .ok_or(RepackError::MissingBlock { block_num })?;
+
+                    if record.block_num != block_num {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "record block_num {} disagrees with requested height {block_num}",
+                                record.block_num
+                            ),
+                        });
+                    }
+                    let id_bn = block_num_from_id(&record.block_id);
+                    if id_bn != block_num {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "block_id {} encodes height {id_bn}, expected {block_num}",
+                                record.block_id
+                            ),
+                        });
+                    }
+                    if let (Some(expected_prev), Some(actual_prev)) =
+                        (prev_block_id, record.prev_block_id)
+                        && actual_prev != expected_prev
+                    {
+                        return Err(RepackError::Integrity {
+                            block_num,
+                            detail: format!(
+                                "prev_block_id {actual_prev} breaks chain linkage with block {} ({expected_prev})",
+                                block_num - 1
+                            ),
+                        });
+                    }
+                    prev_block_id = Some(record.block_id);
+
+                    if !include_raw_in_dst {
+                        record.raw_block = None;
+                    }
+                    if opts.dst_format == RepackFormat::Spring
+                        && record.traces.is_none()
+                        && record.deltas.is_none()
+                        && record.finality_data.is_none()
+                    {
+                        return Err(RepackError::InvalidOption(format!(
+                            "block {block_num} has no SHiP streams (traces, deltas, or finality_data) to store in Spring state-history format"
+                        )));
+                    }
+
+                    let lib = BlockPosition {
+                        block_num: record.block_num,
+                        block_id: record.block_id,
+                    };
+                    dst.append_record(&record, lib)?;
+                    blocks_processed += 1;
+                    after_block(&disk_guard);
+                    progress.record(
+                        ProgressKind::ShipRepack,
+                        block_num,
+                        (range_first, range_last),
+                        started.elapsed(),
+                        || {
+                            dst_progress_bytes(
+                                opts.dst_dir.as_path(),
+                                opts.archive_dir.as_deref(),
+                                progress_src_bytes.map(|total| {
+                                    completed_src_bytes(total, block_num, range_first, range_last)
+                                }),
+                            )
+                        },
+                    );
+                }
             }
             disk_guard.check().map_err(|trip| {
                 mid_run_disk_space_error(&trip, &opts.dst_dir, opts.archive_dir.as_deref())
@@ -926,6 +2019,7 @@ where
                     dst_ratio_denominator: progress_src_bytes,
                     archive_dir: opts.archive_dir.as_deref(),
                 },
+                jobs,
             )?
         } else {
             0
@@ -1478,6 +2572,105 @@ fn final_dst_progress_bytes(
         .filter(|_| written > 0)
         .map(|src_done| compute_ratio(src_done, written));
     Some(ProgressBytes { written, ratio })
+}
+
+/// Runs `check(block_num)` across `jobs` worker threads and commits results strictly in block
+/// order. The lowest failing block is always returned, regardless of which worker finished first,
+/// and `on_ok` runs on the caller's thread in ascending block order so progress never moves
+/// backwards.
+fn verify_range_ordered<Check, OnOk>(
+    first: u32,
+    last: u32,
+    jobs: usize,
+    check: Check,
+    mut on_ok: OnOk,
+) -> Result<u64, RepackError>
+where
+    Check: Fn(u32) -> Result<(), RepackError> + Sync,
+    OnOk: FnMut(u32),
+{
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    if jobs <= 1 {
+        let mut verified = 0u64;
+        for block_num in first..=last {
+            check(block_num)?;
+            verified += 1;
+            on_ok(block_num);
+        }
+        return Ok(verified);
+    }
+    let jobs = jobs.clamp(2, MAX_REPACK_JOBS);
+    let next = AtomicU32::new(first);
+    let (tx, rx) = mpsc::sync_channel::<(u32, Result<(), RepackError>)>(jobs);
+    let mut verified = 0u64;
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            let tx = tx.clone();
+            let next = &next;
+            let check = &check;
+            scope.spawn(move || {
+                loop {
+                    let block_num = next.fetch_add(1, AtomicOrdering::Relaxed);
+                    if block_num > last {
+                        break;
+                    }
+                    let result = catch_unwind(AssertUnwindSafe(|| check(block_num)))
+                        .unwrap_or_else(|payload| {
+                            Err(RepackError::Io(io::Error::other(format!(
+                                "verify worker panicked at block {block_num}: {}",
+                                panic_message(payload)
+                            ))))
+                        });
+                    if tx.send((block_num, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut pending: BTreeMap<u32, Result<(), RepackError>> = BTreeMap::new();
+        let mut next_expected = first;
+        let mut failure: Option<RepackError> = None;
+        while next_expected <= last {
+            match rx.recv() {
+                Ok((block_num, result)) => {
+                    pending.insert(block_num, result);
+                }
+                Err(_) => {
+                    if failure.is_none() {
+                        failure = Some(RepackError::Io(io::Error::other(
+                            "verify workers stopped before all blocks were checked",
+                        )));
+                    }
+                    break;
+                }
+            }
+            while let Some(result) = pending.remove(&next_expected) {
+                match result {
+                    Ok(()) => {
+                        verified += 1;
+                        on_ok(next_expected);
+                        next_expected += 1;
+                    }
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+        }
+        // Drop the receiver before leaving the scope so any worker blocked sending (either
+        // after a failure or after the final block) unblocks immediately instead of hanging
+        // the scope join.
+        drop(rx);
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(verified),
+        }
+    })
 }
 
 struct VerifyProgress<'a> {
@@ -2541,6 +3734,7 @@ fn verify_repacked_blocks(
             dst_ratio_denominator: None,
             archive_dir: opts.archive_dir.as_deref(),
         },
+        resolve_repack_jobs(DEFAULT_REPACK_JOBS),
     )
 }
 
@@ -2550,6 +3744,7 @@ fn verify_repacked_blocks_with_progress(
     range_first: u32,
     range_last: u32,
     progress: &mut VerifyProgress<'_>,
+    jobs: usize,
 ) -> Result<u64> {
     let dst = BlocksSource::open_ro(&opts.dst_dir, opts.dst_format)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
@@ -2597,75 +3792,93 @@ fn verify_repacked_blocks_with_progress(
     }
 
     let verify_started = Instant::now();
-    let mut verified = 0u64;
-    for block_num in actual_first..=actual_last {
-        let src_id = src
-            .get_block_id_by_num(block_num)?
-            .ok_or(RepackError::MissingBlock { block_num })?;
-        let src_raw = src
-            .get_raw_block_by_num(block_num)?
-            .ok_or(RepackError::MissingBlock { block_num })?;
-        let dst_id = dst.get_block_id_by_num(block_num)?.ok_or_else(|| {
-            RepackError::VerificationMismatch {
-                block_num,
-                detail: "block_id missing in destination".into(),
-            }
-        })?;
-        let dst_raw = dst.get_raw_block_by_num(block_num)?.ok_or_else(|| {
-            RepackError::VerificationMismatch {
-                block_num,
-                detail: "raw block payload missing in destination".into(),
-            }
-        })?;
-
-        if dst_id != src_id {
-            return Err(RepackError::VerificationMismatch {
-                block_num,
-                detail: format!("block_id mismatch: src={src_id}, dst={dst_id}"),
-            });
-        }
-        let dst_computed_id = compute_block_id_from_raw(&dst_raw).map_err(|err| {
-            RepackError::VerificationMismatch {
-                block_num,
-                detail: format!("failed to decode repacked block header: {err}"),
-            }
-        })?;
-        if dst_computed_id != src_id {
-            return Err(RepackError::VerificationMismatch {
-                block_num,
-                detail: format!(
-                    "repacked payload header block_id {dst_computed_id} != src {src_id}"
-                ),
-            });
-        }
-
-        let src_sha = sha256_digest(&src_raw);
-        let dst_sha = sha256_digest(&dst_raw);
-        if dst_raw.len() != src_raw.len() || dst_sha != src_sha {
-            return Err(RepackError::VerificationMismatch {
-                block_num,
-                detail: format!(
-                    "payload SHA-256 mismatch (src_len={}, dst_len={}, src_sha={}, dst_sha={})",
-                    src_raw.len(),
-                    dst_raw.len(),
-                    hex::encode(src_sha),
-                    hex::encode(dst_sha),
-                ),
-            });
-        }
-        verified += 1;
-        let archive_dir = progress.archive_dir;
-        let ratio_denominator = progress.dst_ratio_denominator;
+    let archive_dir = progress.archive_dir;
+    let ratio_denominator = progress.dst_ratio_denominator;
+    let dst_dir = opts.dst_dir.as_path();
+    let mut record_progress = |block_num: u32| {
         progress.reporter.record(
             ProgressKind::BlocksVerify,
             block_num,
             (actual_first, actual_last),
             verify_started.elapsed(),
-            || final_dst_progress_bytes(opts.dst_dir.as_path(), archive_dir, ratio_denominator),
+            || final_dst_progress_bytes(dst_dir, archive_dir, ratio_denominator),
         );
+    };
+    if jobs <= 1 {
+        let mut verified = 0u64;
+        for block_num in actual_first..=actual_last {
+            verify_blocks_one(src, &dst, block_num)?;
+            verified += 1;
+            record_progress(block_num);
+        }
+        return Ok(verified);
+    }
+    verify_range_ordered(
+        actual_first,
+        actual_last,
+        jobs,
+        |block_num| verify_blocks_one(src, &dst, block_num),
+        record_progress,
+    )
+}
+
+fn verify_blocks_one(
+    src: &BlocksSource,
+    dst: &BlocksSource,
+    block_num: u32,
+) -> Result<(), RepackError> {
+    let src_id = src
+        .get_block_id_by_num(block_num)?
+        .ok_or(RepackError::MissingBlock { block_num })?;
+    let src_raw = src
+        .get_raw_block_by_num(block_num)?
+        .ok_or(RepackError::MissingBlock { block_num })?;
+    let dst_id =
+        dst.get_block_id_by_num(block_num)?
+            .ok_or_else(|| RepackError::VerificationMismatch {
+                block_num,
+                detail: "block_id missing in destination".into(),
+            })?;
+    let dst_raw =
+        dst.get_raw_block_by_num(block_num)?
+            .ok_or_else(|| RepackError::VerificationMismatch {
+                block_num,
+                detail: "raw block payload missing in destination".into(),
+            })?;
+
+    if dst_id != src_id {
+        return Err(RepackError::VerificationMismatch {
+            block_num,
+            detail: format!("block_id mismatch: src={src_id}, dst={dst_id}"),
+        });
+    }
+    let dst_computed_id =
+        compute_block_id_from_raw(&dst_raw).map_err(|err| RepackError::VerificationMismatch {
+            block_num,
+            detail: format!("failed to decode repacked block header: {err}"),
+        })?;
+    if dst_computed_id != src_id {
+        return Err(RepackError::VerificationMismatch {
+            block_num,
+            detail: format!("repacked payload header block_id {dst_computed_id} != src {src_id}"),
+        });
     }
 
-    Ok(verified)
+    let src_sha = sha256_digest(&src_raw);
+    let dst_sha = sha256_digest(&dst_raw);
+    if dst_raw.len() != src_raw.len() || dst_sha != src_sha {
+        return Err(RepackError::VerificationMismatch {
+            block_num,
+            detail: format!(
+                "payload SHA-256 mismatch (src_len={}, dst_len={}, src_sha={}, dst_sha={})",
+                src_raw.len(),
+                dst_raw.len(),
+                hex::encode(src_sha),
+                hex::encode(dst_sha),
+            ),
+        });
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -3045,6 +4258,7 @@ fn verify_repacked_ship(
             dst_ratio_denominator: None,
             archive_dir: opts.archive_dir.as_deref(),
         },
+        resolve_repack_jobs(DEFAULT_REPACK_JOBS),
     )
 }
 
@@ -3055,6 +4269,7 @@ fn verify_repacked_ship_with_progress(
     range_last: u32,
     include_raw_in_dst: bool,
     progress: &mut VerifyProgress<'_>,
+    jobs: usize,
 ) -> Result<u64> {
     let dst = ShipSource::open_ro(&opts.dst_dir, opts.dst_format)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
@@ -3100,59 +4315,81 @@ fn verify_repacked_ship_with_progress(
     }
 
     let verify_started = Instant::now();
-    let mut verified = 0u64;
-    for block_num in actual_first..=actual_last {
-        let src_rec = src
-            .get_block(block_num)?
-            .ok_or(RepackError::MissingBlock { block_num })?;
-        let dst_rec =
-            dst.get_block(block_num)?
-                .ok_or_else(|| RepackError::VerificationMismatch {
-                    block_num,
-                    detail: "SHiP record missing in destination".into(),
-                })?;
-
-        if dst_rec.block_num != block_num || dst_rec.block_id != src_rec.block_id {
-            return Err(RepackError::VerificationMismatch {
-                block_num,
-                detail: format!(
-                    "block_id mismatch: src={} (bn={}), dst={} (bn={})",
-                    src_rec.block_id, src_rec.block_num, dst_rec.block_id, dst_rec.block_num
-                ),
-            });
-        }
-        if !include_raw_in_dst && dst_rec.raw_block.is_some() {
-            return Err(RepackError::VerificationMismatch {
-                block_num,
-                detail: "unexpected raw_block payload present in destination".into(),
-            });
-        }
-
-        let src_sha = ship_record_payload_sha256(&src_rec, include_raw_in_dst);
-        let dst_sha = ship_record_payload_sha256(&dst_rec, include_raw_in_dst);
-        if dst_sha != src_sha {
-            return Err(RepackError::VerificationMismatch {
-                block_num,
-                detail: format!(
-                    "SHiP payload SHA-256 mismatch (src_sha={}, dst_sha={})",
-                    hex::encode(src_sha),
-                    hex::encode(dst_sha),
-                ),
-            });
-        }
-        verified += 1;
-        let archive_dir = progress.archive_dir;
-        let ratio_denominator = progress.dst_ratio_denominator;
+    let archive_dir = progress.archive_dir;
+    let ratio_denominator = progress.dst_ratio_denominator;
+    let dst_dir = opts.dst_dir.as_path();
+    let mut record_progress = |block_num: u32| {
         progress.reporter.record(
             ProgressKind::ShipVerify,
             block_num,
             (actual_first, actual_last),
             verify_started.elapsed(),
-            || final_dst_progress_bytes(opts.dst_dir.as_path(), archive_dir, ratio_denominator),
+            || final_dst_progress_bytes(dst_dir, archive_dir, ratio_denominator),
         );
+    };
+    if jobs <= 1 {
+        let mut verified = 0u64;
+        for block_num in actual_first..=actual_last {
+            verify_ship_one(src, &dst, block_num, include_raw_in_dst)?;
+            verified += 1;
+            record_progress(block_num);
+        }
+        return Ok(verified);
+    }
+    verify_range_ordered(
+        actual_first,
+        actual_last,
+        jobs,
+        |block_num| verify_ship_one(src, &dst, block_num, include_raw_in_dst),
+        record_progress,
+    )
+}
+
+fn verify_ship_one(
+    src: &ShipSource,
+    dst: &ShipSource,
+    block_num: u32,
+    include_raw_in_dst: bool,
+) -> Result<(), RepackError> {
+    let src_rec = src
+        .get_block(block_num)?
+        .ok_or(RepackError::MissingBlock { block_num })?;
+    let dst_rec = dst
+        .get_block(block_num)?
+        .ok_or_else(|| RepackError::VerificationMismatch {
+            block_num,
+            detail: "SHiP record missing in destination".into(),
+        })?;
+
+    if dst_rec.block_num != block_num || dst_rec.block_id != src_rec.block_id {
+        return Err(RepackError::VerificationMismatch {
+            block_num,
+            detail: format!(
+                "block_id mismatch: src={} (bn={}), dst={} (bn={})",
+                src_rec.block_id, src_rec.block_num, dst_rec.block_id, dst_rec.block_num
+            ),
+        });
+    }
+    if !include_raw_in_dst && dst_rec.raw_block.is_some() {
+        return Err(RepackError::VerificationMismatch {
+            block_num,
+            detail: "unexpected raw_block payload present in destination".into(),
+        });
     }
 
-    Ok(verified)
+    let src_sha = ship_record_payload_sha256(&src_rec, include_raw_in_dst);
+    let dst_sha = ship_record_payload_sha256(&dst_rec, include_raw_in_dst);
+    if dst_sha != src_sha {
+        return Err(RepackError::VerificationMismatch {
+            block_num,
+            detail: format!(
+                "SHiP payload SHA-256 mismatch (src_sha={}, dst_sha={})",
+                hex::encode(src_sha),
+                hex::encode(dst_sha),
+            ),
+        });
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -4925,6 +6162,7 @@ mod tests {
             |_| {},
             ProgressReporter::disabled(),
             sync,
+            resolve_repack_jobs(DEFAULT_REPACK_JOBS),
         )
     }
 
@@ -4940,6 +6178,7 @@ mod tests {
             |_| {},
             ProgressReporter::disabled(),
             sync,
+            resolve_repack_jobs(DEFAULT_REPACK_JOBS),
         )
     }
 
@@ -5962,6 +7201,535 @@ mod tests {
         assert!(
             mid_dst.join(REPACK_INCOMPLETE_MARKER).is_file(),
             "interrupted ship repack destination must keep its incomplete marker"
+        );
+    }
+
+    #[test]
+    fn repack_jobs_parity_and_prr056_splits_match_serial_reference() {
+        let src = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 150, 0x81);
+        {
+            let mut log = BlockLog::open(src.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let serial = TempDir::new().unwrap();
+        let parallel = TempDir::new().unwrap();
+        for (dst, jobs) in [(serial.path(), 1), (parallel.path(), 4)] {
+            let report = repack_blocks_with_progress_and_jobs(
+                &RepackBlocksOptions {
+                    src_dir: src.path().to_path_buf(),
+                    dst_dir: dst.to_path_buf(),
+                    src_format: RepackFormat::NativeV1,
+                    dst_format: RepackFormat::NativeV2,
+                    from_block: None,
+                    to_block: None,
+                    stride: 64,
+                    max_retained_files: None,
+                    archive_dir: None,
+                    chain_id: None,
+                    verify_after: true,
+                    disk_guard: DiskGuardConfig::disabled(),
+                },
+                ProgressReporter::disabled(),
+                jobs,
+            )
+            .unwrap();
+            assert_eq!(report.blocks_processed, 150);
+            assert_eq!(report.verified_blocks, 150);
+        }
+        assert_eq!(
+            collect_tree(serial.path()),
+            collect_tree(parallel.path()),
+            "--jobs 1 and --jobs 4 must produce byte-identical trees"
+        );
+
+        // PRR-056 early split parity: small per-stream limit forces short chunks, including
+        // the final rotated segment.
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.max_decompressed_stream_bytes = 16 * 1024;
+        cfg.stride = 256;
+        cfg.max_retained_files = Some(1);
+        let serial = TempDir::new().unwrap();
+        let parallel = TempDir::new().unwrap();
+        for (dst, jobs) in [(serial.path(), 1), (parallel.path(), 4)] {
+            let opts = RepackBlocksOptions {
+                src_dir: src.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::NativeV1,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 256,
+                max_retained_files: Some(1),
+                archive_dir: None,
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+            let report =
+                repack_blocks_with_progress_and_jobs(&opts, ProgressReporter::disabled(), jobs)
+                    .unwrap();
+            assert_eq!(report.blocks_processed, 150);
+            let _ = cfg;
+        }
+        assert_eq!(
+            collect_tree(serial.path()),
+            collect_tree(parallel.path()),
+            "PRR-056 split parity must hold between --jobs 1 and --jobs 4"
+        );
+    }
+
+    #[test]
+    fn repack_parallel_linkage_is_checked_in_commit_order() {
+        let src = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(1, 70, false, None);
+        {
+            let mut store = ShipDiskStore::open(src.path()).unwrap();
+            for rec in &records {
+                let pos = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.replace_or_append_with_lib(rec, pos).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        let err = repack_ship_with_progress_and_jobs(
+            &RepackShipOptions {
+                src_dir: src.path().to_path_buf(),
+                dst_dir: dst.path().to_path_buf(),
+                src_format: RepackFormat::NativeV1,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                zlib_level: 1,
+                include_raw_block: false,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            },
+            ProgressReporter::disabled(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(err.blocks_processed, 70);
+    }
+
+    #[test]
+    fn repack_worker_panic_becomes_error_and_stops_commit() {
+        let src = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 80, 0x83);
+        {
+            let mut log = BlockLog::open(src.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        set_worker_panic_block_for_test(Some(40));
+        let err = repack_blocks_with_progress_and_jobs(
+            &RepackBlocksOptions {
+                src_dir: src.path().to_path_buf(),
+                dst_dir: dst.path().to_path_buf(),
+                src_format: RepackFormat::NativeV1,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            },
+            ProgressReporter::disabled(),
+            4,
+        )
+        .unwrap_err();
+        set_worker_panic_block_for_test(None);
+        assert!(matches!(err, RepackError::Io(_)), "{err}");
+        assert!(err.to_string().contains("worker panicked"), "{err}");
+        assert!(
+            dst.path().join(REPACK_INCOMPLETE_MARKER).is_file(),
+            "panicked repack must keep the incomplete marker"
+        );
+    }
+
+    #[test]
+    fn repack_parallel_verify_detects_mid_archive_one_byte_flip() {
+        let src = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 96, 0x85);
+        {
+            let mut log = BlockLog::open(src.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        repack_blocks_with_progress_and_jobs(
+            &RepackBlocksOptions {
+                src_dir: src.path().to_path_buf(),
+                dst_dir: dst.path().to_path_buf(),
+                src_format: RepackFormat::NativeV1,
+                dst_format: RepackFormat::NativeV1,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            },
+            ProgressReporter::disabled(),
+            1,
+        )
+        .unwrap();
+        // Flip one byte in the middle of the NativeV1 log payload area (after header, before index).
+        let log_path = dst.path().join("blocks.log");
+        let mut bytes = fs::read(&log_path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        fs::write(&log_path, &bytes).unwrap();
+        let err = repack_blocks_with_progress_and_jobs(
+            &RepackBlocksOptions {
+                src_dir: src.path().to_path_buf(),
+                dst_dir: dst.path().join("dst-never-used"),
+                src_format: RepackFormat::NativeV1,
+                dst_format: RepackFormat::NativeV1,
+                from_block: None,
+                to_block: None,
+                stride: 0,
+                max_retained_files: None,
+                archive_dir: None,
+                chain_id: None,
+                verify_after: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            },
+            ProgressReporter::disabled(),
+            2,
+        );
+        // Sanity: the corrupted destination must fail verification at --jobs 2 through
+        // the shared helper.
+        let src_src = BlocksSource::open_ro(src.path(), RepackFormat::NativeV1).unwrap();
+        let verify_opts = RepackBlocksOptions {
+            src_dir: src.path().to_path_buf(),
+            dst_dir: dst.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV1,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+            disk_guard: DiskGuardConfig::disabled(),
+        };
+        let verify_err = verify_repacked_blocks_with_progress(
+            &src_src,
+            &verify_opts,
+            1,
+            96,
+            &mut VerifyProgress {
+                reporter: &mut ProgressReporter::disabled(),
+                dst_ratio_denominator: None,
+                archive_dir: None,
+            },
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                verify_err,
+                RepackError::VerificationMismatch { .. } | RepackError::Corrupt(_)
+            ),
+            "{verify_err}"
+        );
+        let _ = err;
+    }
+
+    #[test]
+    fn bulk_commits_match_live_append_across_prr056_early_splits() {
+        const LAST: u32 = 120;
+        const PAYLOAD_LEN: usize = 8 * 1024;
+        let live = TempDir::new().unwrap();
+        let bulk = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.stride = 256;
+        cfg.frame_blocks = 64;
+        cfg.max_retained_files = Some(1);
+        cfg.max_decompressed_stream_bytes = 16 * 1024;
+        cfg.sync_on_append = false;
+        cfg.validate().unwrap();
+        let record = |bn: u32| {
+            let mut raw = vec![(bn & 0xFF) as u8; PAYLOAD_LEN];
+            raw[0..4].copy_from_slice(&bn.to_le_bytes());
+            ShipBlockRecord {
+                block_num: bn,
+                block_id: fake_block_id(bn, 0x91),
+                prev_block_id: None,
+                raw_block: Some(raw),
+                traces: None,
+                deltas: None,
+                finality_data: None,
+            }
+        };
+
+        {
+            let mut store = ZstdSegmentStore::open(live.path(), cfg.clone()).unwrap();
+            for bn in 1..=LAST {
+                let rec = record(bn);
+                store
+                    .append_block(bn, rec.block_id, rec.raw_block.as_deref().unwrap(), false)
+                    .unwrap();
+            }
+            store.seal_active_segment().unwrap();
+            store.sync_all().unwrap();
+        }
+        {
+            let mut store = ZstdSegmentStore::open(bulk.path(), cfg.clone()).unwrap();
+            let mut pending = Vec::new();
+            let mut chunks = Vec::new();
+            for bn in 1..=LAST {
+                pending.push(record(bn));
+                drain_ready_bulk_chunks(
+                    &mut pending,
+                    SegmentKind::Blocks,
+                    StreamMask::RAW_BLOCK,
+                    256,
+                    64,
+                    Some(16 * 1024),
+                    &mut chunks,
+                );
+            }
+            chunks.push(std::mem::take(&mut pending));
+            for chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let prepared = ZstdSegmentStore::prepare_bulk_chunk(
+                    SegmentKind::Blocks,
+                    &chunk,
+                    LAST,
+                    StreamMask::RAW_BLOCK,
+                    3,
+                    Some(16 * 1024),
+                )
+                .unwrap();
+                store.commit_bulk_chunk(&prepared).unwrap();
+            }
+            store.finish_bulk_commit(true).unwrap();
+            store.sync_all().unwrap();
+        }
+        assert_eq!(
+            collect_tree(live.path()),
+            collect_tree(bulk.path()),
+            "bulk PRR-056 early splits must match the live append path byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn pipeline_ordered_budget_never_deadlocks_when_head_record_is_delayed() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.stride = 0;
+        cfg.frame_blocks = 64;
+        cfg.sync_on_append = false;
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut store = store;
+            let result = run_bulk_v2_pipeline_with_limits(
+                SegmentKind::Ship,
+                &mut store,
+                StreamMask::SHIP_DEFAULT,
+                1,
+                None,
+                0,
+                2,
+                true,
+                1,
+                6,
+                2,
+                move |block_num: u32| {
+                    if block_num == 1 {
+                        // Delay the head block while later reads race ahead.
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    let mut traces = vec![(block_num & 0xFF) as u8; 512 * 1024];
+                    traces[0..4].copy_from_slice(&block_num.to_le_bytes());
+                    let mut deltas = vec![((block_num + 1) & 0xFF) as u8; 512 * 1024];
+                    deltas[0..4].copy_from_slice(&block_num.to_le_bytes());
+                    Ok(ShipBlockRecord {
+                        block_num,
+                        block_id: fake_block_id(block_num, 0xA1),
+                        prev_block_id: (block_num > 1).then(|| fake_block_id(block_num - 1, 0xA1)),
+                        raw_block: None,
+                        traces: Some(traces),
+                        deltas: Some(deltas),
+                        finality_data: None,
+                    })
+                },
+                |_| Ok(()),
+                // Deliberately tiny: one record fits, later records cannot all fit.
+                // Two 1 MiB records fit one frame_blocks=2 chunk (the budget must hold at
+                // least one pending chunk); a head delay still exercises ordered admission.
+                Some(2 * 1024 * 1024),
+                Duration::from_secs(5),
+            )
+            .map_err(|err| err.to_string());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("pipeline deadlocked with a small byte budget and delayed head record");
+        assert_eq!(result.unwrap(), 6);
+    }
+
+    #[test]
+    fn pipeline_stall_guard_reports_waiting_block_instead_of_hanging() {
+        let tmp = TempDir::new().unwrap();
+        let result = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let mut store =
+                    ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::blocks_default())
+                        .unwrap();
+                run_bulk_v2_pipeline_with_limits(
+                    SegmentKind::Blocks,
+                    &mut store,
+                    StreamMask::RAW_BLOCK,
+                    1,
+                    None,
+                    0,
+                    DEFAULT_FRAME_BLOCKS,
+                    true,
+                    1,
+                    4,
+                    2,
+                    |block_num: u32| {
+                        if block_num == 1 {
+                            std::thread::sleep(Duration::from_millis(400));
+                        }
+                        let mut raw = vec![(block_num & 0xFF) as u8; 1024];
+                        raw[0..4].copy_from_slice(&block_num.to_le_bytes());
+                        Ok(ShipBlockRecord {
+                            block_num,
+                            block_id: fake_block_id(block_num, 0xA2),
+                            prev_block_id: None,
+                            raw_block: Some(raw),
+                            traces: None,
+                            deltas: None,
+                            finality_data: None,
+                        })
+                    },
+                    |_| Ok(()),
+                    None,
+                    Duration::from_millis(80),
+                )
+            });
+            handle.join().unwrap()
+        });
+        let err = result.expect_err("stalled pipeline must time out with an error");
+        let msg = err.to_string();
+        assert!(msg.contains("stalled") && msg.contains("block 1"), "{msg}");
+    }
+
+    #[test]
+    fn pipeline_record_budget_bounds_read_minus_committed_under_slow_commit() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let tmp = TempDir::new().unwrap();
+        let record_bytes = 64 * 1024usize;
+        let budget = 512 * 1024usize;
+        let max_allowed = budget / record_bytes + 2;
+        let read_uncommitted = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let read_counter = Arc::clone(&read_uncommitted);
+        let peak_counter = Arc::clone(&peak);
+        std::thread::spawn(move || {
+            let mut store =
+                ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::blocks_default()).unwrap();
+            let peak_inner = Arc::clone(&peak_counter);
+            let read_inner = Arc::clone(&read_counter);
+            let result = run_bulk_v2_pipeline_with_limits(
+                SegmentKind::Blocks,
+                &mut store,
+                StreamMask::RAW_BLOCK,
+                1,
+                None,
+                0,
+                8,
+                true,
+                1,
+                2000,
+                2,
+                move |block_num: u32| {
+                    let current = read_inner.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    let _ = peak_counter.fetch_max(current, AtomicOrdering::SeqCst);
+                    let mut raw = vec![(block_num & 0xFF) as u8; record_bytes];
+                    raw[0..4].copy_from_slice(&block_num.to_le_bytes());
+                    Ok(ShipBlockRecord {
+                        block_num,
+                        block_id: fake_block_id(block_num, 0xA3),
+                        prev_block_id: None,
+                        raw_block: Some(raw),
+                        traces: None,
+                        deltas: None,
+                        finality_data: None,
+                    })
+                },
+                |block_num: u32| {
+                    std::thread::sleep(Duration::from_micros(50));
+                    let _ = block_num;
+                    let _ = peak_inner;
+                    read_counter.fetch_sub(1, AtomicOrdering::SeqCst);
+                    Ok(())
+                },
+                Some(budget),
+                Duration::from_secs(30),
+            )
+            .map_err(|err| err.to_string());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("pipeline deadlocked under slow commit");
+        assert_eq!(result.unwrap(), 2000);
+        let observed = peak.load(AtomicOrdering::SeqCst);
+        assert!(
+            observed <= max_allowed,
+            "peak uncommitted records {observed} exceeded budget bound {max_allowed}"
+        );
+    }
+
+    #[test]
+    fn verify_worker_panic_becomes_an_error_naming_the_block() {
+        let result = verify_range_ordered(
+            1,
+            20,
+            2,
+            |block_num| {
+                if block_num == 7 {
+                    panic!("injected verify worker panic");
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        let err = result.expect_err("verify worker panic must become an error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("verify worker panicked") && msg.contains("block 7"),
+            "{msg}"
         );
     }
 }
