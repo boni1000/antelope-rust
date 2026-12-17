@@ -81,6 +81,12 @@ class DisasmFunction:
         return self.start_addr % line_bytes
 
 
+@dataclass
+class NormCounts:
+    got_refs: int = 0
+    anon_refs: int = 0
+
+
 @dataclass(frozen=True)
 class CompareResult:
     query: str
@@ -93,6 +99,10 @@ class CompareResult:
     identical: bool
     diff_lines: Tuple[str, ...]
     line_bytes: int
+    base_got_refs: int = 0
+    pr_got_refs: int = 0
+    base_anon_refs: int = 0
+    pr_anon_refs: int = 0
 
     @property
     def base_mod(self) -> int:
@@ -200,6 +210,7 @@ def _replace_addr_symbol_annotations(
     func: DisasmFunction,
     func_base: str,
     addr_to_sym: Optional[Dict[int, str]],
+    counts: Optional[NormCounts] = None,
 ) -> str:
     """Replace `0xADDR <sym>` spans using balanced `<...>` matching for nested Rust trait paths."""
     out: List[str] = []
@@ -218,7 +229,9 @@ def _replace_addr_symbol_annotations(
         out.append(text[pos : m.start()])
         target_addr = int(m.group(1), 16)
         raw_sym = text[open_idx + 1 : close_idx]
-        sym = _normalize_target_symbol(raw_sym, target_addr, func, func_base, addr_to_sym)
+        sym = _normalize_target_symbol(
+            raw_sym, target_addr, func, func_base, addr_to_sym, counts=counts
+        )
         out.append(f"<ADDR> {sym}")
         pos = close_idx + 1
     return "".join(out)
@@ -229,6 +242,7 @@ def _replace_trailing_hex_comment(
     func: DisasmFunction,
     func_base: str,
     addr_to_sym: Optional[Dict[int, str]],
+    counts: Optional[NormCounts] = None,
 ) -> str:
     """Strip bare trailing `# 0x<hex>` address comments while keeping normalized `# <sym>` notes."""
     m = TRAILING_HEX_COMMENT_PREFIX_RE.search(text)
@@ -242,7 +256,9 @@ def _replace_trailing_hex_comment(
         close_idx = _find_balanced_angle_end(tail_stripped, 0)
         if close_idx is not None and close_idx == len(tail_stripped) - 1:
             raw_sym = tail_stripped[1:close_idx]
-            clean = _normalize_target_symbol(raw_sym, -1, func, func_base, addr_to_sym)
+            clean = _normalize_target_symbol(
+                raw_sym, -1, func, func_base, addr_to_sym, counts=counts
+            )
             return f"{text[: m.start()].rstrip()} # {clean}"
     return text
 
@@ -257,6 +273,7 @@ def _normalize_target_symbol(
     func: DisasmFunction,
     func_base: str,
     addr_to_sym: Optional[Dict[int, str]] = None,
+    counts: Optional[NormCounts] = None,
 ) -> str:
     """Normalize `<sym+0xOFF>` annotations while preserving callee identity & local offsets."""
     # Intra-function branch targets (covers both `<func+0x20>` and COFF `<.text+0xd4b6>`).
@@ -280,29 +297,36 @@ def _normalize_target_symbol(
     # pool entries (`anon.<32-hex-hash>.<n>+0x...`) shift whenever unrelated symbols or strings
     # are added to the binary; normalize only those two shapes while keeping named targets exact.
     if off_part and sym_clean == "_DYNAMIC":
+        if counts is not None:
+            counts.got_refs += 1
         return "<_DYNAMIC+REL>"
     if off_part and RUSTC_ANON_SYM_RE.fullmatch(sym_clean):
+        if counts is not None:
+            counts.anon_refs += 1
         return "<anon+REL>"
     return f"<{sym_clean}{off_part}>"
 
 
-def normalize_function(
+def normalize_function_with_counts(
     func: DisasmFunction,
     *,
     keep_nops: bool = False,
     addr_to_sym: Optional[Dict[int, str]] = None,
-) -> List[str]:
-    """Normalize a disassembled function's instruction sequence for layout-independent diffing."""
+) -> Tuple[List[str], NormCounts]:
+    """Normalize a function's instructions and return `(insns, normalized_ref_counts)`."""
     func_base = _strip_llvm_local_suffix(_strip_rust_hash_suffix(func.name))
     start = func.start_addr
     end = func.end_addr
 
-    normalized: List[str] = []
+    normalized_pairs: List[Tuple[str, NormCounts]] = []
     for insn in func.insns:
+        insn_counts = NormCounts()
         text = re.sub(r"\s+", " ", insn.raw_text.strip())
 
         # 1. Normalize `0xADDR <symbol>` call/jump targets (preserving callee name or SELF+offset).
-        text = _replace_addr_symbol_annotations(text, func, func_base, addr_to_sym)
+        text = _replace_addr_symbol_annotations(
+            text, func, func_base, addr_to_sym, counts=insn_counts
+        )
 
         # 2. Normalize RIP-relative data displacements (AT&T and Intel syntax).
         text = ATT_RIP_REL_RE.sub("<RIP_REL>(%rip)", text)
@@ -319,13 +343,32 @@ def normalize_function(
                 text = f"{bm.group(1)}<SELF+0x{target_addr - start:x}>"
 
         # 5. Strip bare trailing `# 0x<hex>` address comments (keeping any `# <sym>` note).
-        text = _replace_trailing_hex_comment(text, func, func_base, addr_to_sym).strip()
-        normalized.append(text)
+        text = _replace_trailing_hex_comment(
+            text, func, func_base, addr_to_sym, counts=insn_counts
+        ).strip()
+        normalized_pairs.append((text, insn_counts))
 
     if not keep_nops:
-        while normalized and TRAILING_PADDING_RE.match(normalized[-1]):
-            normalized.pop()
+        while normalized_pairs and TRAILING_PADDING_RE.match(normalized_pairs[-1][0]):
+            normalized_pairs.pop()
 
+    total_counts = NormCounts(
+        got_refs=sum(c.got_refs for _, c in normalized_pairs),
+        anon_refs=sum(c.anon_refs for _, c in normalized_pairs),
+    )
+    return [t for t, _ in normalized_pairs], total_counts
+
+
+def normalize_function(
+    func: DisasmFunction,
+    *,
+    keep_nops: bool = False,
+    addr_to_sym: Optional[Dict[int, str]] = None,
+) -> List[str]:
+    """Normalize a disassembled function's instruction sequence for layout-independent diffing."""
+    normalized, _ = normalize_function_with_counts(
+        func, keep_nops=keep_nops, addr_to_sym=addr_to_sym
+    )
     return normalized
 
 
@@ -340,10 +383,10 @@ def compare_functions(
     pr_addr_to_sym: Optional[Dict[int, str]] = None,
 ) -> CompareResult:
     """Compare two disassembled functions after normalization."""
-    base_norm = normalize_function(
+    base_norm, base_counts = normalize_function_with_counts(
         base_func, keep_nops=keep_nops, addr_to_sym=base_addr_to_sym
     )
-    pr_norm = normalize_function(
+    pr_norm, pr_counts = normalize_function_with_counts(
         pr_func, keep_nops=keep_nops, addr_to_sym=pr_addr_to_sym
     )
     identical = base_norm == pr_norm
@@ -369,6 +412,10 @@ def compare_functions(
         identical=identical,
         diff_lines=diff_lines,
         line_bytes=line_bytes,
+        base_got_refs=base_counts.got_refs,
+        pr_got_refs=pr_counts.got_refs,
+        base_anon_refs=base_counts.anon_refs,
+        pr_anon_refs=pr_counts.anon_refs,
     )
 
 
@@ -929,6 +976,17 @@ def format_report(results: Sequence[CompareResult], *, max_diff_lines: int = 80)
             f"align_mod_{res.line_bytes}=0x{res.pr_mod:02x}) <{res.pr_name}>"
         )
         out.append(f"  alignment: {align_note}")
+        if res.base_got_refs == res.pr_got_refs and res.base_anon_refs == res.pr_anon_refs:
+            out.append(
+                f"  normalized refs: {res.base_got_refs} _DYNAMIC (GOT), "
+                f"{res.base_anon_refs} anon (not compared)"
+            )
+        else:
+            out.append(
+                f"  normalized refs: _DYNAMIC (GOT) base={res.base_got_refs} "
+                f"pr={res.pr_got_refs}, anon base={res.base_anon_refs} "
+                f"pr={res.pr_anon_refs} (not compared)"
+            )
         if not res.identical:
             shown = res.diff_lines[:max_diff_lines]
             out.append(f"  diff ({len(res.diff_lines)} lines):")
@@ -937,6 +995,34 @@ def format_report(results: Sequence[CompareResult], *, max_diff_lines: int = 80)
             if len(res.diff_lines) > max_diff_lines:
                 out.append(
                     f"    ... ({len(res.diff_lines) - max_diff_lines} more diff lines truncated)"
+                )
+    if results:
+        total_count = len(results)
+        ident_count = sum(1 for r in results if r.identical)
+        if ident_count == total_count:
+            total_got = sum(r.base_got_refs for r in results)
+            total_anon = sum(r.base_anon_refs for r in results)
+            out.append(
+                f"Summary: {ident_count}/{total_count} identical instructions and named targets; "
+                f"{total_got} GOT and {total_anon} anonymous-data references not compared"
+            )
+        else:
+            base_got = sum(r.base_got_refs for r in results)
+            pr_got = sum(r.pr_got_refs for r in results)
+            base_anon = sum(r.base_anon_refs for r in results)
+            pr_anon = sum(r.pr_anon_refs for r in results)
+            if base_got == pr_got and base_anon == pr_anon:
+                out.append(
+                    f"Summary: {ident_count}/{total_count} identical instructions and named targets "
+                    f"({total_count - ident_count} diff); {base_got} GOT and {base_anon} "
+                    "anonymous-data references not compared"
+                )
+            else:
+                out.append(
+                    f"Summary: {ident_count}/{total_count} identical instructions and named targets "
+                    f"({total_count - ident_count} diff); GOT references not compared "
+                    f"(base={base_got}, pr={pr_got}), anonymous-data references not compared "
+                    f"(base={base_anon}, pr={pr_anon})"
                 )
     return "\n".join(out)
 
@@ -1174,6 +1260,20 @@ def run_self_test() -> None:
     assert elf_same_res.identical, f"expected ELF IDENTICAL, got {elf_same_res.diff_lines}"
     assert elf_same_res.alignment_shifted
     assert elf_same_res.base_mod == 0x20 and elf_same_res.pr_mod == 0x30
+    assert elf_same_res.base_got_refs == 1 and elf_same_res.pr_got_refs == 1
+    assert elf_same_res.base_anon_refs == 1 and elf_same_res.pr_anon_refs == 1
+    elf_report = format_report([elf_same_res])
+    assert "normalized refs: 1 _DYNAMIC (GOT), 1 anon (not compared)" in elf_report, elf_report
+    assert (
+        "Summary: 1/1 identical instructions and named targets; "
+        "1 GOT and 1 anonymous-data references not compared" in elf_report
+    ), elf_report
+    # Multi-function report sums GOT and anonymous-data counts across all compared functions.
+    elf_multi_report = format_report([elf_same_res, res_same])
+    assert (
+        "Summary: 2/2 identical instructions and named targets; "
+        "1 GOT and 1 anonymous-data references not compared" in elf_multi_report
+    ), elf_multi_report
 
     # 7a. Negative ELF test: one changed instruction must report DIFF.
     elf_diff_insn_fn = _select_matching_function(
@@ -1215,9 +1315,14 @@ def run_self_test() -> None:
         "HostCurrentTimeWorkload",
         "elf_diff_dyn_vs_named",
     )
-    assert not compare_functions(
+    elf_diff_dyn_res = compare_functions(
         "HostCurrentTimeWorkload", elf_base_fn, elf_diff_dyn_vs_named_fn
-    ).identical
+    )
+    assert not elf_diff_dyn_res.identical
+    assert elf_diff_dyn_res.base_got_refs == 1 and elf_diff_dyn_res.pr_got_refs == 0
+    elf_diff_dyn_report = format_report([elf_diff_dyn_res])
+    assert "_DYNAMIC (GOT) base=1 pr=0" in elf_diff_dyn_report, elf_diff_dyn_report
+    assert "GOT references not compared (base=1, pr=0)" in elf_diff_dyn_report, elf_diff_dyn_report
 
     # 7e. Negative ELF test: non-32-hex `anon.*` label must NOT be collapsed into `<anon+REL>`.
     elf_diff_fake_anon_fn = _select_matching_function(
