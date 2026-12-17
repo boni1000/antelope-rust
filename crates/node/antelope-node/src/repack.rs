@@ -58,9 +58,9 @@ use crate::ship_store_spring::{
     SpringShipStoreConfig, block_num_from_id, is_ship_magic,
 };
 use crate::zstd_segment::{
-    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_FRAME_BLOCKS, MAX_ZSTD_SHIP_PAYLOAD_BYTES,
-    PreparedBulkChunk, SHIP_ZSEG_MAGIC, SegmentKind, StreamMask, TIP_WAL_MAGIC,
-    ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
+    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_CHUNK_TOTAL_PAYLOAD_BYTES, MAX_FRAME_BLOCKS,
+    MAX_ZSTD_SHIP_PAYLOAD_BYTES, PreparedBulkChunk, SHIP_ZSEG_MAGIC, SegmentKind, StreamMask,
+    TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
 };
 
 /// Maximum worker count accepted by offline repack and verification (`--jobs` is clamped here).
@@ -140,11 +140,15 @@ impl ByteBudget {
     }
 }
 
+/// Minimum record-pipeline byte budget. Holding record charges until chunk commit requires the
+/// budget to cover one unfinished maximum PRR-056 chunk plus the next record, so this floor is
+/// tied to `MAX_CHUNK_TOTAL_PAYLOAD_BYTES` at compile time.
+const MIN_REPACK_RECORD_BUDGET: usize = 512 * 1024 * 1024;
+const _: () = assert!(MIN_REPACK_RECORD_BUDGET >= 2 * MAX_CHUNK_TOTAL_PAYLOAD_BYTES);
+
 fn repack_budget_limit(jobs: usize) -> usize {
-    // Enough for at least one full 256 MiB PRR-056 SHiP chunk plus in-flight records; scaled by
-    // worker count but capped so memory stays bounded.
     let scaled = jobs.saturating_mul(64 * 1024 * 1024);
-    scaled.clamp(512 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
+    scaled.clamp(MIN_REPACK_RECORD_BUDGET, 2 * 1024 * 1024 * 1024)
 }
 
 fn ship_record_bytes(record: &ShipBlockRecord) -> usize {
@@ -516,8 +520,10 @@ where
     // writer's next record is always admitted before later fast reads. `record_budget` is at
     // least 512 MiB in normal runs, which fits one PRR-056 chunk (<= 256 MiB) plus the head
     // record (<= 256 MiB); tests may inject a smaller budget with a matching frame_blocks.
-    // `encoded_budget` separately bounds compressed chunks awaiting commit to one maximum
-    // compressed PRR-056 chunk per worker.
+    // The floor >= 2 * MAX_CHUNK_TOTAL_PAYLOAD_BYTES invariant is checked at compile time above.
+    // `encoded_budget` bounds compressed chunks awaiting commit; in practice those chunks belong
+    // to records still charged to `record_budget`, so total in-flight memory stays roughly twice
+    // the record budget rather than multiplying by `--jobs`.
     let read_workers = jobs;
     let read_task_blocks = 1;
     let max_read_in_flight = read_workers.saturating_mul(2).max(2) as u64;
@@ -7702,6 +7708,28 @@ mod tests {
         assert!(
             observed <= max_allowed,
             "peak uncommitted records {observed} exceeded budget bound {max_allowed}"
+        );
+    }
+
+    #[test]
+    fn verify_worker_panic_becomes_an_error_naming_the_block() {
+        let result = verify_range_ordered(
+            1,
+            20,
+            2,
+            |block_num| {
+                if block_num == 7 {
+                    panic!("injected verify worker panic");
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        let err = result.expect_err("verify worker panic must become an error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("verify worker panicked") && msg.contains("block 7"),
+            "{msg}"
         );
     }
 }

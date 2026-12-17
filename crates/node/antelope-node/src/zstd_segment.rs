@@ -190,7 +190,7 @@ const MAX_CHUNK_COMPRESSED_BYTES: u64 = (MAX_ZSTD_SHIP_PAYLOAD_BYTES as u64) + 1
 /// headroom up to [`MAX_CHUNK_COMPRESSED_BYTES`] covers chunk header/trailer, the metadata frame
 /// (at most ~120 KiB at `MAX_FRAME_BLOCKS`) and Zstd framing (3 bytes per 128 KiB block plus
 /// frame header and checksum; the encoder stores incompressible blocks raw).
-const MAX_CHUNK_TOTAL_PAYLOAD_BYTES: usize = MAX_ZSTD_SHIP_PAYLOAD_BYTES;
+pub(crate) const MAX_CHUNK_TOTAL_PAYLOAD_BYTES: usize = MAX_ZSTD_SHIP_PAYLOAD_BYTES;
 const MAX_ZSTD_DECODER_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_ZSTD_DECODER_WINDOW_BYTES: u64 = 128 * 1024;
 
@@ -3222,9 +3222,6 @@ impl ZstdSegmentStore {
             false
         };
         if seal_tail {
-            // The live seal path leaves an empty header-only `tip.wal`; create the same file
-            // so offline bulk output is byte-identical to a live append + seal.
-            self.rewrite_tip_wal(&[], 0, 0)?;
             self.recompute_stream_ranges()?;
         }
         Ok(rotated)

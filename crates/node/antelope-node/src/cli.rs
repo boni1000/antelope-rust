@@ -453,8 +453,8 @@ pub struct BlocksRepackArgs {
 
     /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
     /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
-    /// (up to one maximum PRR-056 chunk per worker). NativeV2 destinations always use the bulk
-    /// write path and worker pipeline.
+    /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
+    /// the bulk write path and worker pipeline.
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub jobs: u32,
 
@@ -758,8 +758,8 @@ pub struct ShipRepackArgs {
 
     /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
     /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
-    /// (up to one maximum PRR-056 chunk per worker). NativeV2 destinations always use the bulk
-    /// write path and worker pipeline.
+    /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
+    /// the bulk write path and worker pipeline.
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub jobs: u32,
 
