@@ -68,9 +68,9 @@ use antelope_chain::{
     ActionReceiptExtensionContext, ActionReceiptExtensionError, ApplyActionParams,
     ApplyHostBackend, Authority, ChainPermissionRow, CodeCacheBinding, EOSIO_ACCOUNT,
     ExecutionTier, FeatureSet, NativeActionRegistry, ProduceBlockRequest, ProfileActionHooks,
-    ProfileNativeActionOverrides, ProtocolFeature, ProtocolFeatureRegistry, RuleFlags,
-    SHIP_TABLE_ORDER, SavannaChainController, build_ship_block_deltas_ordered, eos_percent,
-    put_chain_permission, well_known_name as n,
+    ProfileNativeActionOverrides, ProfileShipTables, ProtocolFeature, ProtocolFeatureRegistry,
+    RuleFlags, SHIP_TABLE_ORDER, SavannaChainController, ShipTableRegistry,
+    build_ship_block_deltas_ordered, eos_percent, put_chain_permission, well_known_name as n,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
@@ -2319,6 +2319,7 @@ struct PerTxApplyHookConfig {
     feature_registry: Arc<ProtocolFeatureRegistry>,
     native_action_registry: Arc<NativeActionRegistry>,
     action_admission_registry: Arc<ActionAdmissionRegistry>,
+    ship_table_registry: Arc<ShipTableRegistry>,
     code_cache_binding: CodeCacheBinding,
 }
 
@@ -2365,6 +2366,10 @@ impl PerTxApplyWorkload {
                 )
                 .expect("test_v0 action admission registry"),
             );
+            let ship_table_registry = Arc::new(
+                ShipTableRegistry::build(&SlotMap::spring(), ProfileShipTables::NONE)
+                    .expect("test_v0 ship table registry"),
+            );
             let code_cache_binding = CodeCacheBinding::new(
                 "test_v0",
                 "antelope-profile-test-v0",
@@ -2376,6 +2381,7 @@ impl PerTxApplyWorkload {
                 feature_registry,
                 native_action_registry,
                 action_admission_registry,
+                ship_table_registry,
                 code_cache_binding,
             })
         } else {
@@ -2394,6 +2400,8 @@ impl PerTxApplyWorkload {
                 ctrl.set_native_action_registry(Arc::clone(&cfg.native_action_registry))
                     .unwrap();
                 ctrl.set_action_admission_registry(Arc::clone(&cfg.action_admission_registry))
+                    .unwrap();
+                ctrl.set_ship_table_registry(Arc::clone(&cfg.ship_table_registry))
                     .unwrap();
                 ctrl.set_code_cache_binding(cfg.code_cache_binding.clone())
                     .unwrap();
@@ -2557,6 +2565,8 @@ impl BenchWorkload for PerTxApplyWorkload {
             c.set_native_action_registry(Arc::clone(&cfg.native_action_registry))
                 .unwrap();
             c.set_action_admission_registry(Arc::clone(&cfg.action_admission_registry))
+                .unwrap();
+            c.set_ship_table_registry(Arc::clone(&cfg.ship_table_registry))
                 .unwrap();
             c.set_code_cache_binding(cfg.code_cache_binding.clone())
                 .unwrap();
