@@ -36,15 +36,15 @@ FUNC_HEADER_RE = re.compile(r"^\s*([0-9a-fA-F]+)\s+<(.+)>:\s*$")
 INSN_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s*(.*)$")
 RAW_HEX_PREFIX_RE = re.compile(r"^(?:[0-9a-fA-F]{2}\s+)+(?=\S)")
 
-# Annotated address + `<symbol>` target (calls/jumps/PC-relative loads).
-ADDR_SYMBOL_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]+)\s+<([^>]+)>")
+# Prefix of an annotated address + `<symbol>` target (matched with balanced `<...>`).
+ADDR_ANGLE_PREFIX_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]+)\s+(?=<)")
 
 # AT&T RIP-relative operand: `0x1234(%rip)` or `-0x42(%rip)`.
 ATT_RIP_REL_RE = re.compile(r"(?:-?0x[0-9a-fA-F]+|-?\d+)\(%rip\)")
 # Intel RIP-relative operand: `[rip + 0x1234]` or `[rip - 0x42]`.
 INTEL_RIP_REL_RE = re.compile(r"\[rip\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+)\]")
-# Trailing `# 0x<hex>` address comment (optional symbol annotation preserved separately).
-TRAILING_HEX_COMMENT_RE = re.compile(r"\s*#\s*(?:0x)?[0-9a-fA-F]+\b(?:\s*(<[^>]+>))?\s*$")
+# Trailing `# 0x<hex>` address comment prefix (optional balanced `<...>` handled in code).
+TRAILING_HEX_COMMENT_PREFIX_RE = re.compile(r"\s*#\s*(?:0x)?[0-9a-fA-F]+\b")
 # Bare branch/jump instruction with a single raw hex address operand.
 BRANCH_BARE_HEX_RE = re.compile(
     r"^((?:j[a-z]+|b(?:\.[a-z]+)?|cbn?z|tbn?z|loop[a-z]*)\s+)(?:0x)?([0-9a-fA-F]+)$"
@@ -174,6 +174,79 @@ def _strip_rust_hash_suffix(symbol: str) -> str:
     return re.sub(r"::h[0-9a-fA-F]{16}\b", "", symbol)
 
 
+def _strip_llvm_local_suffix(symbol: str) -> str:
+    """Strip only a trailing LLVM ThinLTO/CGU `.llvm.<digits>` suffix from a symbol label."""
+    return re.sub(r"\.llvm\.\d+$", "", symbol)
+
+
+def _find_balanced_angle_end(text: str, open_idx: int) -> Optional[int]:
+    """Return the index of the `>` matching `<` at `open_idx`, supporting nested `<...>`."""
+    if open_idx >= len(text) or text[open_idx] != "<":
+        return None
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _replace_addr_symbol_annotations(
+    text: str,
+    func: DisasmFunction,
+    func_base: str,
+    addr_to_sym: Optional[Dict[int, str]],
+) -> str:
+    """Replace `0xADDR <sym>` spans using balanced `<...>` matching for nested Rust trait paths."""
+    out: List[str] = []
+    pos = 0
+    while pos < len(text):
+        m = ADDR_ANGLE_PREFIX_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        open_idx = m.end()
+        close_idx = _find_balanced_angle_end(text, open_idx)
+        if close_idx is None:
+            out.append(text[pos : open_idx + 1])
+            pos = open_idx + 1
+            continue
+        out.append(text[pos : m.start()])
+        target_addr = int(m.group(1), 16)
+        raw_sym = text[open_idx + 1 : close_idx]
+        sym = _normalize_target_symbol(raw_sym, target_addr, func, func_base, addr_to_sym)
+        out.append(f"<ADDR> {sym}")
+        pos = close_idx + 1
+    return "".join(out)
+
+
+def _replace_trailing_hex_comment(
+    text: str,
+    func: DisasmFunction,
+    func_base: str,
+    addr_to_sym: Optional[Dict[int, str]],
+) -> str:
+    """Strip bare trailing `# 0x<hex>` address comments while keeping normalized `# <sym>` notes."""
+    m = TRAILING_HEX_COMMENT_PREFIX_RE.search(text)
+    if not m:
+        return text
+    tail = text[m.end() :]
+    tail_stripped = tail.strip()
+    if not tail_stripped:
+        return text[: m.start()].rstrip()
+    if tail_stripped.startswith("<"):
+        close_idx = _find_balanced_angle_end(tail_stripped, 0)
+        if close_idx is not None and close_idx == len(tail_stripped) - 1:
+            raw_sym = tail_stripped[1:close_idx]
+            clean = _normalize_target_symbol(raw_sym, -1, func, func_base, addr_to_sym)
+            return f"{text[: m.start()].rstrip()} # {clean}"
+    return text
+
+
 def _normalize_target_symbol(
     raw_sym: str,
     target_addr: int,
@@ -188,12 +261,13 @@ def _normalize_target_symbol(
 
     # Resolve COFF `<.text+0x...>` external call targets through PDB symbol map when available.
     if addr_to_sym and target_addr in addr_to_sym:
-        return f"<{_strip_rust_hash_suffix(addr_to_sym[target_addr])}>"
+        clean_resolved = _strip_llvm_local_suffix(_strip_rust_hash_suffix(addr_to_sym[target_addr]))
+        return f"<{clean_resolved}>"
 
     m = re.match(r"^(.+?)([+-]0x[0-9a-fA-F]+)$", raw_sym)
     sym_part = m.group(1) if m else raw_sym
     off_part = m.group(2) if m else ""
-    sym_clean = _strip_rust_hash_suffix(sym_part)
+    sym_clean = _strip_llvm_local_suffix(_strip_rust_hash_suffix(sym_part))
     if sym_part == func.name or sym_clean == func_base:
         return f"<SELF{off_part}>"
     if sym_part.startswith("."):
@@ -208,7 +282,7 @@ def normalize_function(
     addr_to_sym: Optional[Dict[int, str]] = None,
 ) -> List[str]:
     """Normalize a disassembled function's instruction sequence for layout-independent diffing."""
-    func_base = _strip_rust_hash_suffix(func.name)
+    func_base = _strip_llvm_local_suffix(_strip_rust_hash_suffix(func.name))
     start = func.start_addr
     end = func.end_addr
 
@@ -217,14 +291,7 @@ def normalize_function(
         text = re.sub(r"\s+", " ", insn.raw_text.strip())
 
         # 1. Normalize `0xADDR <symbol>` call/jump targets (preserving callee name or SELF+offset).
-        def replace_addr_sym(match: re.Match[str]) -> str:
-            target_addr = int(match.group(1), 16)
-            sym = _normalize_target_symbol(
-                match.group(2), target_addr, func, func_base, addr_to_sym
-            )
-            return f"<ADDR> {sym}"
-
-        text = ADDR_SYMBOL_RE.sub(replace_addr_sym, text)
+        text = _replace_addr_symbol_annotations(text, func, func_base, addr_to_sym)
 
         # 2. Normalize RIP-relative data displacements (AT&T and Intel syntax).
         text = ATT_RIP_REL_RE.sub("<RIP_REL>(%rip)", text)
@@ -241,14 +308,7 @@ def normalize_function(
                 text = f"{bm.group(1)}<SELF+0x{target_addr - start:x}>"
 
         # 5. Strip bare trailing `# 0x<hex>` address comments (keeping any `# <sym>` note).
-        def replace_comment(match: re.Match[str]) -> str:
-            sym_note = match.group(1)
-            if sym_note:
-                clean = _normalize_target_symbol(sym_note[1:-1], -1, func, func_base, addr_to_sym)
-                return f" # {clean}"
-            return ""
-
-        text = TRAILING_HEX_COMMENT_RE.sub(replace_comment, text).strip()
+        text = _replace_trailing_hex_comment(text, func, func_base, addr_to_sym).strip()
         normalized.append(text)
 
     if not keep_nops:
@@ -1052,6 +1112,93 @@ def run_self_test() -> None:
     assert pdb_addr_to_sym[0x140001000 + 4272] == "bench_step3_hotpaths::static_neighbor_helper"
     assert pdb_addr_to_sym[0x140001000 + 24576] == "antelope_host::backend::local_helper_id"
     assert pdb_addr_to_sym[0x140001000 + 25000] == "memcpy"
+
+    # 7. GNU objdump ELF normalization: trailing `.llvm.<digits>` suffixes on `anon.<hash>.<idx>`
+    #    labels and balanced nested `<...>` Rust trait/generic paths, plus negative DIFF checks.
+    elf_base_disasm = """
+0000000000733b60 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns>:
+  733b60:	push   %rbp
+  733b61:	lea    0x1a010(%rip),%rdi        # 74db78 <anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.16888788522136170486+0x19e2>
+  733b68:	test   %rdi,%rdi
+  733b6b:	je     733b78 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x18>
+  733b6d:	call   1410000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
+  733b78:	pop    %rbp
+  733b79:	ret
+  733b7a:	nopl   0x0(%rax)
+"""
+    elf_pr_same_disasm = """
+0000000000733cb0 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns>:
+  733cb0:	push   %rbp
+  733cb1:	lea    0x2b120(%rip),%rdi        # 75edd8 <anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.9858047787445617060+0x19e2>
+  733cb8:	test   %rdi,%rdi
+  733cbb:	je     733cc8 <<bench_step3_hotpaths::HostCurrentTimeWorkload as bench_step3_hotpaths::BenchWorkload>::run_trial_ns+0x18>
+  733cbd:	call   1420000 <<antelope_host::dispatch::HostRuntime<antelope_host::backend::InMemoryHostBackend>>::dispatch_id>
+  733cc8:	pop    %rbp
+  733cc9:	ret
+  733cca:	xchg   %ax,%ax
+"""
+    elf_base_fn = _select_matching_function(
+        parse_objdump_functions(elf_base_disasm), "HostCurrentTimeWorkload", "elf_base"
+    )
+    elf_same_fn = _select_matching_function(
+        parse_objdump_functions(elf_pr_same_disasm), "HostCurrentTimeWorkload", "elf_same"
+    )
+    elf_same_norm = normalize_function(elf_base_fn)
+    assert "je <ADDR> <SELF+0x18>" in elf_same_norm, f"nested SELF branch malformed: {elf_same_norm}"
+    assert any(
+        "<anon.f9135d1f20fda632d1cc286862a5b1a7.92+0x19e2>" in line for line in elf_same_norm
+    ), f"anon label not normalized cleanly: {elf_same_norm}"
+    elf_same_res = compare_functions("HostCurrentTimeWorkload", elf_base_fn, elf_same_fn)
+    assert elf_same_res.identical, f"expected ELF IDENTICAL, got {elf_same_res.diff_lines}"
+    assert elf_same_res.alignment_shifted
+    assert elf_same_res.base_mod == 0x20 and elf_same_res.pr_mod == 0x30
+
+    # 7a. Negative ELF test: one changed instruction must report DIFF.
+    elf_diff_insn_fn = _select_matching_function(
+        parse_objdump_functions(elf_pr_same_disasm.replace("test   %rdi,%rdi", "test   %rsi,%rsi")),
+        "HostCurrentTimeWorkload",
+        "elf_diff_insn",
+    )
+    assert not compare_functions("HostCurrentTimeWorkload", elf_base_fn, elf_diff_insn_fn).identical
+
+    # 7b. Negative ELF test: same instruction pointing at a different `anon` index must report DIFF.
+    elf_diff_anon_idx_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace(
+                "anon.f9135d1f20fda632d1cc286862a5b1a7.92.llvm.",
+                "anon.f9135d1f20fda632d1cc286862a5b1a7.93.llvm.",
+            )
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_anon_idx",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_anon_idx_fn
+    ).identical
+
+    # 7c. Negative ELF test: same `anon` label with a different offset must report DIFF.
+    elf_diff_offset_fn = _select_matching_function(
+        parse_objdump_functions(elf_pr_same_disasm.replace("+0x19e2>", "+0x19e4>")),
+        "HostCurrentTimeWorkload",
+        "elf_diff_offset",
+    )
+    assert not compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_offset_fn
+    ).identical
+
+    # 7d. Negative ELF test: call to a different function whose names differ only inside `<...>` must report DIFF.
+    elf_diff_nested_callee_fn = _select_matching_function(
+        parse_objdump_functions(
+            elf_pr_same_disasm.replace("InMemoryHostBackend", "AltHostBackend")
+        ),
+        "HostCurrentTimeWorkload",
+        "elf_diff_nested_callee",
+    )
+    elf_diff_nested_res = compare_functions(
+        "HostCurrentTimeWorkload", elf_base_fn, elf_diff_nested_callee_fn
+    )
+    assert not elf_diff_nested_res.identical
+    assert any("AltHostBackend" in line for line in elf_diff_nested_res.diff_lines)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
