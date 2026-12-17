@@ -5900,6 +5900,13 @@ mod tests {
 
         let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
         cfg.max_peers = 2;
+        // This test asserts on exact frame sequences and on windows in which a peer must
+        // receive nothing. The server's keepalive ping (10 s after a peer's handshake by
+        // default) and its heartbeat timeout (20 s) are unrelated to what is tested here, and on
+        // a slow machine they can fall inside those windows. Both are covered by their own
+        // tests, so here they are moved out of reach.
+        cfg.keepalive_interval = Duration::from_secs(3600);
+        cfg.idle_timeout = Duration::from_secs(3600);
         let server_node_id = cfg.node_id;
         let (handle, mut events) = P2pServer::bind(cfg, provider).await.expect("bind");
         let addr = handle.local_addr();
@@ -6090,12 +6097,13 @@ mod tests {
             ev,
             InboundP2pEvent::SignedBlock { block, .. } if block.block_num() == bn201
         ));
+        // No frame of any kind may reach c1 here; what did arrive is printed, so a relayed
+        // block or a notice about it is seen for what it is.
+        let quiet = c1.recv_message(Duration::from_millis(120)).await;
         assert!(
-            matches!(
-                c1.recv_message(Duration::from_millis(120)).await,
-                Err(P2pError::Timeout(_))
-            ),
-            "unvalidated inbound block must NOT be blindly amplified to other peers"
+            matches!(quiet, Err(P2pError::Timeout(_))),
+            "unvalidated inbound block must NOT be blindly amplified to other peers; \
+             c1 received {quiet:?}"
         );
 
         // Verify Spring-exact TimeMessage handling: org==0 ping gets 1 pong, org!=0 pong never bounces.
