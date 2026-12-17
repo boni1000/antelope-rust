@@ -177,7 +177,7 @@ From a read of the execution path on current `main`. None of these is a design c
 ## 8. Tests the feature must pass before activation
 
 - Differential: every engine tier and lockstep give identical results, traces and RAM deltas for the same call tree, at every depth up to the limit.
-- RAM: stored, updated and removed rows in a callee are billed and refunded exactly; a foreign payer traps; the transaction-end check still fails an over-quota account.
+- RAM: stored, updated and removed rows in a callee are billed and refunded exactly, also when the store and the remove are in different transactions and only one of them is in a call; a foreign payer traps; the transaction-end check still fails an over-quota account.
 - RAM allowance: charged to the caller up to the cap and not one byte over; zero by default; not usable by a nested callee; restored on rollback.
 - Entry point: the export must have exactly the type `(i64, i64, i32) -> i64`; a missing export and an export of any other type both return `-2`, and deploying such code is accepted.
 - Queued inline actions: order across frames matches call order; dropped on rollback; refused in a read-only frame; authorised against the callee, not the caller; `get_sender` in the queued action is the callee.

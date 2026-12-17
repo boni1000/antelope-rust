@@ -21,6 +21,9 @@ const TEST_NESTED_CALL_MAGIC: u32 = 0x5A1E_0000;
 const TEST_FLAG_READ_ONLY: u32 = 1 << 0;
 const TEST_FLAG_EXPECT_ROLLBACK: u32 = 1 << 1;
 const TEST_MAX_DEPTH: u16 = 16;
+/// Time limit of a test transaction that is expected to finish. All its frames share it, so it
+/// is long enough for a debug build on a loaded CI runner.
+const TEST_DEADLINE_US: u64 = 30_000_000;
 
 type NestedCallRecord = (u16, Name, Name, bool);
 
@@ -35,7 +38,8 @@ struct TestNestedHostContext<'a, B: FinalizedBackend> {
     wasm_cache: &'a mut PreparedCache,
     env: &'a BlockExecEnv<'a>,
     wasm_cfg: WasmConfig,
-    deadline_us: u64,
+    /// The one deadline shared by all frames of the transaction (B3).
+    deadline: Instant,
     nested_calls: &'a mut Vec<NestedCallRecord>,
     check_block_pending_mut_during_run: bool,
 }
@@ -151,7 +155,11 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
             action: Name::from_raw(u64::from(next_depth)),
             max_pages: self.wasm_cfg.max_pages,
             max_call_depth: self.wasm_cfg.max_call_depth,
-            deadline_us: self.deadline_us,
+            // A frame gets the time that remains when it starts (A.8).
+            deadline_us: self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_micros() as u64,
         };
 
         let child_backend = ApplyHostBackend::for_nested_frame(
@@ -170,7 +178,7 @@ impl<'a, B: FinalizedBackend> TestNestedHostContext<'a, B> {
             wasm_cache: self.wasm_cache,
             env: self.env,
             wasm_cfg: self.wasm_cfg,
-            deadline_us: self.deadline_us,
+            deadline: self.deadline,
             nested_calls: self.nested_calls,
             check_block_pending_mut_during_run: self.check_block_pending_mut_during_run,
         };
@@ -425,6 +433,33 @@ fn run_root_with_nested_host(
     crate::host_adapter::ApplyHostOutputs,
     Vec<NestedCallRecord>,
 ) {
+    run_root_with_nested_host_until(
+        state,
+        wasm_cache,
+        wasm_cfg,
+        root_account,
+        root_privileged,
+        tx_pending_limits,
+        check_block_pending_mut_during_run,
+        TEST_DEADLINE_US,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_root_with_nested_host_until(
+    state: &mut ChainState<MemBackend>,
+    wasm_cache: &mut PreparedCache,
+    wasm_cfg: &WasmConfig,
+    root_account: Name,
+    root_privileged: bool,
+    tx_pending_limits: &mut BTreeMap<u64, ResourceLimitsRow>,
+    check_block_pending_mut_during_run: bool,
+    deadline_us: u64,
+) -> (
+    ExecutionOutcome,
+    crate::host_adapter::ApplyHostOutputs,
+    Vec<NestedCallRecord>,
+) {
     let spec = ChainSpec {
         network: antelope_primitives::NetworkSpec {
             name: "sync-call-stage1".to_owned(),
@@ -549,7 +584,7 @@ fn run_root_with_nested_host(
         wasm_cache,
         env: &env,
         wasm_cfg: *wasm_cfg,
-        deadline_us: 5_000_000,
+        deadline: Instant::now() + Duration::from_micros(deadline_us),
         nested_calls: &mut nested_calls,
         check_block_pending_mut_during_run,
     };
@@ -559,7 +594,7 @@ fn run_root_with_nested_host(
         action: Name::from_raw(0), // depth 0
         max_pages: wasm_cfg.max_pages,
         max_call_depth: wasm_cfg.max_call_depth,
-        deadline_us: 5_000_000,
+        deadline_us,
     };
     let outcome = pinned
         .execute(
@@ -1118,6 +1153,11 @@ fn run_iterator_case(
         &mut BTreeMap::new(),
         false,
     );
+    assert_native_cranelift(tier, &cache);
+    result
+}
+
+fn assert_native_cranelift(tier: ExecutionTier, cache: &PreparedCache) {
     if matches!(tier, ExecutionTier::Cranelift) {
         assert_eq!(
             cache.cached_winch_fallback_count(),
@@ -1125,7 +1165,6 @@ fn run_iterator_case(
             "expected native Cranelift"
         );
     }
-    result
 }
 
 #[test]
@@ -1243,6 +1282,216 @@ fn stage1_rollback_restores_secondary_row_and_end_after_table_recreation() {
                 assert_eq!(outcome, ExecutionOutcome::Completed, "{family} on {tier}");
                 assert_eq!(calls, [(1, alice, alice, false)], "{family} on {tier}");
             }
+        }
+    });
+}
+
+/// A callee that runs out of time fails its own transaction and nothing else (B3, F1).
+///
+/// The next transaction that runs the calling contract must complete, and every frame must
+/// start with clean memory and globals.
+#[test]
+fn stage1_timeout_in_nested_frame_leaves_the_caller_usable() {
+    run_on_exec_thread("stage1-nested-timeout", || {
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let spinning_wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "apply") (param i64 i64 i64) (loop $spin (br $spin)))
+            )
+        "#;
+        let returning_wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "apply") (param i64 i64 i64))
+            )
+        "#;
+
+        for tier in ITERATOR_TIERS {
+            for callee_depth in [1, TEST_MAX_DEPTH] {
+                // `alice` nests into itself until `bob` is at `callee_depth`. Every frame checks
+                // that it starts with clean memory and globals, then makes them dirty.
+                let alice_wat = format!(
+                    r#"
+                    (module
+                      (import "env" "get_code_hash" (func $nested_call (param i64 i32 i32 i32) (result i32)))
+                      (memory (export "memory") 1)
+                      (global $entered (mut i32) (i32.const 0))
+                      (func (export "apply") (param $r i64) (param $c i64) (param $depth i64)
+                        (if (i32.or (global.get $entered) (i64.ne (i64.load (i32.const 0)) (i64.const 0)))
+                          (then (unreachable))
+                        )
+                        (global.set $entered (i32.const 1))
+                        (i64.store (i32.const 0) (i64.const -1))
+                        (if (i32.ne
+                              (call $nested_call
+                                (select
+                                  (i64.const {alice_raw})
+                                  (i64.const {bob_raw})
+                                  (i64.lt_u (local.get $depth) (i64.const {last_alice_depth})))
+                                (i32.const {magic_ro}) (i32.const 0) (i32.const 0))
+                              (i32.const 0))
+                          (then (unreachable))
+                        )
+                      )
+                    )
+                    "#,
+                    alice_raw = alice.as_u64() as i64,
+                    bob_raw = bob.as_u64() as i64,
+                    last_alice_depth = callee_depth - 1,
+                    magic_ro = (TEST_NESTED_CALL_MAGIC | TEST_FLAG_READ_ONLY) as i32,
+                );
+
+                let (mut state, wasm_cfg) = setup_test_state();
+                deploy_contract(&mut state, alice, false, &alice_wat);
+                deploy_contract(&mut state, bob, false, spinning_wat);
+                let mut wasm_cache = PreparedCache::new(tier, &wasm_cfg, None).expect("cache");
+                let mut run = |state: &mut ChainState<MemBackend>, root: Name, deadline_us: u64| {
+                    let (outcome, _, nested_calls) = run_root_with_nested_host_until(
+                        state,
+                        &mut wasm_cache,
+                        &wasm_cfg,
+                        root,
+                        false,
+                        &mut BTreeMap::new(),
+                        false,
+                        deadline_us,
+                    );
+                    (outcome, nested_calls)
+                };
+                let timed_out = ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded);
+
+                // An ordinary timeout first. It also compiles `bob` outside the limit below.
+                let (outcome, _) = run(&mut state, bob, 1_000);
+                assert_eq!(outcome, timed_out, "ordinary timeout on tier {tier}");
+
+                // The time must run out in `bob`. On a slow machine it can run out on the way
+                // there. That says nothing about this test, so try again with more time.
+                let mut deadline_us = 50_000;
+                let outcome = loop {
+                    let (outcome, calls) = run(&mut state, alice, deadline_us);
+                    if calls.last() == Some(&(callee_depth, alice, bob, true)) {
+                        break outcome;
+                    }
+                    deadline_us *= 2;
+                    assert!(
+                        deadline_us <= TEST_DEADLINE_US,
+                        "bob was not reached at depth {callee_depth} on tier {tier}: {outcome:?}"
+                    );
+                };
+                assert_eq!(
+                    outcome, timed_out,
+                    "timeout at depth {callee_depth} must fail the transaction on tier {tier}"
+                );
+
+                deploy_contract(&mut state, bob, false, returning_wat);
+                let (outcome, calls) = run(&mut state, alice, TEST_DEADLINE_US);
+                assert_eq!(
+                    outcome,
+                    ExecutionOutcome::Completed,
+                    "caller must run normally after a timeout at depth {callee_depth} on tier {tier}"
+                );
+                assert_eq!(calls.len(), usize::from(callee_depth), "tier {tier}");
+                assert_native_cranelift(tier, &wasm_cache);
+            }
+        }
+    });
+}
+
+/// RAM of a row stored in a call and erased in an ordinary action, and the other way round (A7).
+///
+/// The row is billed the same either way, the erase brings usage back to zero, and the caller
+/// pays nothing.
+#[test]
+fn stage1_ram_is_billed_the_same_in_calls_and_actions() {
+    run_on_exec_thread("stage1-ram-call-action", || {
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let table = well_known_name("items").as_u64();
+
+        // `bob` stores a 1,000-byte row if it is missing and erases it if it is there.
+        let bob_wat = format!(
+            r#"
+            (module
+              (import "env" "db_store_i64" (func $db_store (param i64 i64 i64 i64 i32 i32) (result i32)))
+              (import "env" "db_find_i64" (func $db_find (param i64 i64 i64 i64) (result i32)))
+              (import "env" "db_remove_i64" (func $db_remove (param i32)))
+              (memory (export "memory") 1)
+              (func (export "apply") (param $r i64) (param $c i64) (param $a i64)
+                (local $itr i32)
+                (local.set $itr (call $db_find (local.get $r) (local.get $r) (i64.const {table}) (i64.const 1)))
+                (if (i32.lt_s (local.get $itr) (i32.const 0))
+                  (then
+                    (drop (call $db_store (local.get $r) (i64.const {table}) (local.get $r) (i64.const 1) (i32.const 0) (i32.const 1000)))
+                  )
+                  (else (call $db_remove (local.get $itr)))
+                )
+              )
+            )
+            "#
+        );
+        let alice_wat = format!(
+            r#"
+            (module
+              (import "env" "get_code_hash" (func $nested_call (param i64 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "apply") (param i64 i64 i64)
+                (if (i32.ne (call $nested_call (i64.const {bob_raw}) (i32.const {magic}) (i32.const 0) (i32.const 0)) (i32.const 0))
+                  (then (unreachable))
+                )
+              )
+            )
+            "#,
+            bob_raw = bob.as_u64() as i64,
+            magic = TEST_NESTED_CALL_MAGIC as i32,
+        );
+
+        for tier in ITERATOR_TIERS {
+            // With `alice` as the root, `bob` runs in a call. With `bob` as the root, in an action.
+            let [billed_in_call, billed_in_action] =
+                [(alice, bob), (bob, alice)].map(|(store_root, erase_root)| {
+                    let (mut state, wasm_cfg) = setup_test_state();
+                    deploy_contract(&mut state, alice, false, &alice_wat);
+                    deploy_contract(&mut state, bob, false, &bob_wat);
+                    let mut wasm_cache = PreparedCache::new(tier, &wasm_cfg, None).expect("cache");
+                    let mut run = |root: Name| {
+                        let (outcome, _, _) = run_root_with_nested_host(
+                            &mut state,
+                            &mut wasm_cache,
+                            &wasm_cfg,
+                            root,
+                            false,
+                            &mut BTreeMap::new(),
+                            false,
+                        );
+                        assert_eq!(outcome, ExecutionOutcome::Completed, "tier {tier}");
+                        let row_exists = state
+                            .kv_exists(bob.as_u64(), bob.as_u64(), table, 1)
+                            .expect("look up bob's row");
+                        let [alice_ram, bob_ram] = [alice, bob].map(|account| {
+                            state
+                                .get_resource_usage(account.as_u64())
+                                .expect("get resource usage")
+                                .expect("resource usage exists")
+                                .ram_usage
+                        });
+                        assert_eq!(alice_ram, 0, "the caller pays nothing on tier {tier}");
+                        (row_exists, bob_ram)
+                    };
+
+                    let (stored, billed) = run(store_root);
+                    assert!(stored, "row must be stored on tier {tier}");
+                    assert_eq!(
+                        run(erase_root),
+                        (false, 0),
+                        "erasing must return the RAM usage to its start on tier {tier}"
+                    );
+                    assert_native_cranelift(tier, &wasm_cache);
+                    billed
+                });
+            assert!(billed_in_call > 1_000, "tier {tier}: {billed_in_call}");
+            assert_eq!(billed_in_call, billed_in_action, "tier {tier}");
         }
     });
 }
