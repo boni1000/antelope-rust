@@ -98,6 +98,17 @@ impl ProgressReporter {
         }
     }
 
+    /// Emit an immediate status line through the same sink (for example before a long final sync).
+    /// Does nothing when progress is disabled.
+    pub fn note(&mut self, line: &str) {
+        if self.disabled {
+            return;
+        }
+        if let Some(sink) = self.sink.as_mut() {
+            sink(line);
+        }
+    }
+
     /// Record progress after completing `block_num` in `range.0..=range.1`.
     ///
     /// `bytes` runs only when a line is actually due, so callers can measure destination
