@@ -1199,6 +1199,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repack_blocks_inner_with_progress<F>(
     opts: &RepackBlocksOptions,
     prober: Arc<dyn DiskSpaceProber>,
@@ -1627,6 +1628,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repack_ship_inner_with_progress<F>(
     opts: &RepackShipOptions,
     prober: Arc<dyn DiskSpaceProber>,
@@ -2445,11 +2447,11 @@ where
         }
         return Ok(verified);
     }
-    let jobs = jobs.min(MAX_REPACK_JOBS).max(2);
+    let jobs = jobs.clamp(2, MAX_REPACK_JOBS);
     let next = AtomicU32::new(first);
     let (tx, rx) = mpsc::sync_channel::<(u32, Result<(), RepackError>)>(jobs);
     let mut verified = 0u64;
-    let outcome = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         for _ in 0..jobs {
             let tx = tx.clone();
             let next = &next;
@@ -2510,8 +2512,7 @@ where
             Some(err) => Err(err),
             None => Ok(verified),
         }
-    });
-    outcome
+    })
 }
 
 struct VerifyProgress<'a> {
