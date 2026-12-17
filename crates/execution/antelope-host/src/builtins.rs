@@ -36,8 +36,8 @@ use sha2::{Digest as Sha2Digest, Sha256, Sha512};
 
 use crate::backend::{HostBackend, HostError};
 use crate::bls12_381_ops::{
-    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum, bls_g2_add,
-    bls_g2_map, bls_g2_weighted_sum, bls_pairing,
+    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum_in_memory,
+    bls_g2_add, bls_g2_map, bls_g2_weighted_sum_in_memory, bls_pairing_in_memory,
 };
 use crate::bn254_ops::{alt_bn128_add, alt_bn128_mul, alt_bn128_pair};
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
@@ -86,6 +86,11 @@ pub(crate) fn check_no_aliasing(ranges: &[&Range<usize>]) -> Result<(), HostErro
         }
     }
     Ok(())
+}
+
+/// The part of `mem` a contract can address: `view.byte_len` bytes, never more than `mem` holds.
+fn accessible(mem: &[u8], view: LinearMemoryView) -> &[u8] {
+    &mem[..mem.len().min(view.byte_len as usize)]
 }
 
 /// Chunk size used by Spring's `hash_with_checktime` (`config::hashing_checktime_block_size`).
@@ -835,11 +840,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 96 {
                 -1
             } else {
-                bls_g1_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_g1_weighted_sum_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    pts_r,
+                    scs_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -856,11 +869,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 192 {
                 -1
             } else {
-                bls_g2_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_g2_weighted_sum_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    pts_r,
+                    scs_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -877,11 +898,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 576 {
                 -1
             } else {
-                bls_pairing(&mem[g1_r], &mem[g2_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_pairing_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    g1_r,
+                    g2_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);

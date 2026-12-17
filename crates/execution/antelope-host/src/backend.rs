@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use antelope_primitives::{Checksum256, Name};
+use antelope_primitives::{BlsCountSizeCheck, Checksum256, Name};
 use antelope_softfloat::{F64Bits, F128Bits};
 use antelope_wasm_engine::TrapKind;
 use thiserror::Error;
@@ -224,6 +224,13 @@ pub trait HostBackend {
     /// Defaults to `false` so non-speculative block validation/replay is unaffected.
     fn is_speculative_block(&self) -> bool {
         false
+    }
+
+    /// Size check `bls_g1_weighted_sum`, `bls_g2_weighted_sum` and `bls_pairing` apply to their
+    /// count argument (`[extensions].bls_count_size_check` of the chain spec). Defaults to the
+    /// chain spec's default, [`BlsCountSizeCheck::CheckedU64`].
+    fn bls_count_size_check(&self) -> BlsCountSizeCheck {
+        BlsCountSizeCheck::CheckedU64
     }
 
     /// Returns `true` if `self.receiver()` is a privileged account (`privileged_check`).
@@ -771,6 +778,9 @@ pub struct InMemoryHostBackend {
     pub capture_console: bool,
     pub console: String,
     pub deadline_exceeded: bool,
+    /// Declared after the other one-byte fields so that adding it moved none of them: the
+    /// dispatch code loads those flags by offset on every host call.
+    pub bls_count_size_check: BlsCountSizeCheck,
     pub accounts: BTreeSet<Name>,
     pub auths: BTreeSet<(Name, Option<Name>)>,
     pub recipients: Vec<Name>,
@@ -808,6 +818,7 @@ impl InMemoryHostBackend {
             read_only: false,
             context_free: false,
             is_speculative_block: false,
+            bls_count_size_check: BlsCountSizeCheck::CheckedU64,
             modern_crypto_v1_active: false,
             modern_crypto_v2_active: false,
             rsa_sha256_verify_active: false,
@@ -886,6 +897,10 @@ impl HostBackend for InMemoryHostBackend {
 
     fn is_speculative_block(&self) -> bool {
         self.is_speculative_block
+    }
+
+    fn bls_count_size_check(&self) -> BlsCountSizeCheck {
+        self.bls_count_size_check
     }
 
     fn is_modern_crypto_v1_active(&self) -> bool {
