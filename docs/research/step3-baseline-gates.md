@@ -214,28 +214,28 @@ When an untouched hot path regresses purely due to binary link layout or 64-byte
     - **CPU class & count:** `Intel(R) Xeon(R) CPU @ 2.00GHz` (`nproc = 8`).
     - **Frequency governor / turbo controls:** `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` and turbo sysfs (`intel_pstate/no_turbo`, `cpufreq/boost`) are unavailable (virtualized host).
     - **Pinned Linux PR 0 reference release binary (`3b8de6d6172dc5516b4e18a0f3b32470b2439ed6`) SHA-256:** `d4708040586982ee83f3b971f9f4eb9620e44ed93c22303848c9e4ecc86d227b`.
-- **Linux `x86_64` 5-Run Pinned A/A Calibration (`6569c098` vs self, `taskset -c 0`, `--warmup 5 --trials 30 --worker-respawn-every 3`):**
-  - Calibration binary SHA-256 (`6569c098c47e86ceaa1b116a06291e9de7f5edff`): `94262d39f48977bc21d6005ce2a668b2803a34e093149d9a8de80148b931ebd7`.
-  - Pre-window 10-second host CPU load: `1.44%`; `/proc/stat` CPU steal ticks: `0 -> 0` (`delta = 0`) across all 5 runs (`5/5 PASS`, `11/11` gated rows passed in every run).
+- **Linux `x86_64` 5-Run Pinned A/A Calibration (`56d54767` vs self, `taskset -c 0`, `--warmup 5 --trials 30 --worker-respawn-every 3`):**
+  - Calibration binary SHA-256 (`56d54767a455fb794d5627a19443e249be1aa7ad`): `94262d39f48977bc21d6005ce2a668b2803a34e093149d9a8de80148b931ebd7`.
+  - Pre-window 10-second host CPU load: `0.83%`; `/proc/stat` CPU steal ticks: `0 -> 0` (`delta = 0`) across all 5 runs (`5/5 PASS`, `11/11` gated rows passed in every run).
 
 | Benchmark | Gate | Half-Gate | Cal Base Median (ns) | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Worst `\|delta\|` | 5-Run Median | Under Half-Gate? |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `host_call_current_time` | `0.20 ns` | `0.10 ns` | `6.34` | `+0.06% (0.00ns)` | `-0.07% (0.00ns)` | `+0.00% (0.00ns)` | `-0.74% (-0.05ns)` | `+0.09% (+0.01ns)` | `0.047 ns` | `+0.00%` | `YES` |
-| `host_call_db_find_i64` | `3.00%` | `1.50%` | `60.13` | `-0.04%` | `+0.19%` | `-0.09%` | `+0.76%` | `+0.07%` | `0.76%` | `+0.07%` | `YES` |
-| `host_call_sha256_64b` | `3.00%` | `1.50%` | `822.84` | `+0.03%` | `-0.18%` | `-0.03%` | `+0.15%` | `+0.15%` | `0.18%` | `+0.03%` | `YES` |
-| `host_call_is_feature_activated_known` | `3.00%` | `1.50%` | `16.65` | `-0.19%` | `-0.30%` | `+0.21%` | `-0.42%` | `-0.36%` | `0.42%` | `-0.30%` | `YES` |
-| `host_call_is_feature_activated_unknown` | `3.00%` | `1.50%` | `14.51` | `-0.15%` | `+0.30%` | `-0.07%` | `+0.07%` | `+0.43%` | `0.43%` | `+0.07%` | `YES` |
-| `extension_intrinsic_dispatch` | `3.00%` | `1.50%` | `41.29` | `+0.06%` | `-0.25%` | `-0.17%` | `-0.95%` | `-0.24%` | `0.95%` | `-0.24%` | `YES` |
-| `extension_intrinsic_call` | `5.00%` | `2.50%` | `66,504.07` | `+1.55%` | `+0.49%` | `-1.38%` | `+3.07%` | `+0.32%` | `3.07%` | `+0.49%` | `NO (Run 4)` |
-| `per_tx_apply` | `3.00%` | `1.50%` | `103,398.72` | `+0.22%` | `-0.42%` | `+0.26%` | `-0.15%` | `-0.17%` | `0.42%` | `-0.15%` | `YES` |
-| `state_point_lookup` | `5.00%` | `2.50%` | `220.89` | `-0.02%` | `-1.30%` | `-0.71%` | `+0.03%` | `-0.64%` | `1.30%` | `-0.64%` | `YES` |
-| `ship_delta_build` | `5.00%` | `2.50%` | `37,407.22` | `+0.10%` | `+0.09%` | `-0.07%` | `-0.02%` | `+0.50%` | `0.50%` | `+0.09%` | `YES` |
-| `snapshot_export` | `5.00%` | `2.50%` | `15,758,905.12` | `-0.21%` | `+0.25%` | `-0.22%` | `-0.13%` | `+0.17%` | `0.25%` | `-0.13%` | `YES` |
-| `host_call_db_get_i64` (`REPORT_ONLY`) | — | — | `60.04` | `-0.65%` | `+0.02%` | `-0.77%` | `-0.42%` | `+0.71%` | `0.77%` | `-0.42%` | `N/A` |
-| `host_call_db_get_i64_zero_copy` (`REPORT_ONLY`) | — | — | `27.68` | `-0.15%` | `+1.17%` | `-0.06%` | `+0.09%` | `-0.19%` | `1.17%` | `-0.06%` | `N/A` |
+| `host_call_current_time` | `0.20 ns` | `0.10 ns` | `5.47` | `-0.76% (-0.04ns)` | `+0.23% (+0.01ns)` | `+0.09% (+0.01ns)` | `-0.37% (-0.02ns)` | `+1.08% (+0.06ns)` | `0.060 ns` | `+0.09%` | `YES` |
+| `host_call_db_find_i64` | `3.00%` | `1.50%` | `52.02` | `+0.78%` | `+0.14%` | `-0.45%` | `+0.03%` | `+1.18%` | `1.18%` | `+0.14%` | `YES` |
+| `host_call_sha256_64b` | `3.00%` | `1.50%` | `711.17` | `-0.43%` | `-0.06%` | `+0.18%` | `+0.23%` | `+0.25%` | `0.43%` | `+0.18%` | `YES` |
+| `host_call_is_feature_activated_known` | `3.00%` | `1.50%` | `14.36` | `-1.09%` | `+0.39%` | `+1.38%` | `-0.52%` | `+1.35%` | `1.38%` | `+0.39%` | `YES` |
+| `host_call_is_feature_activated_unknown` | `3.00%` | `1.50%` | `12.54` | `+1.10%` | `+0.32%` | `+0.46%` | `+0.40%` | `-1.19%` | `1.19%` | `+0.40%` | `YES` |
+| `extension_intrinsic_dispatch` | `3.00%` | `1.50%` | `35.79` | `-0.17%` | `+0.28%` | `+0.04%` | `-0.34%` | `+1.23%` | `1.23%` | `+0.04%` | `YES` |
+| `extension_intrinsic_call` | `5.00%` | `2.50%` | `56,449.77` | `-6.21%` | `+2.03%` | `-2.48%` | `+0.31%` | `+0.56%` | `6.21%` | `+0.31%` | `NO (Run 1)` |
+| `per_tx_apply` | `3.00%` | `1.50%` | `89,493.77` | `-0.78%` | `-0.08%` | `-0.41%` | `-0.19%` | `-0.08%` | `0.78%` | `-0.19%` | `YES` |
+| `state_point_lookup` | `5.00%` | `2.50%` | `190.22` | `+0.30%` | `+0.50%` | `-0.51%` | `+0.08%` | `-0.49%` | `0.51%` | `+0.08%` | `YES` |
+| `ship_delta_build` | `5.00%` | `2.50%` | `32,294.69` | `+0.51%` | `+0.29%` | `-0.02%` | `+0.03%` | `-0.02%` | `0.51%` | `+0.03%` | `YES` |
+| `snapshot_export` | `5.00%` | `2.50%` | `13,668,451.78` | `+0.11%` | `-0.00%` | `+0.04%` | `-0.46%` | `+0.59%` | `0.59%` | `+0.04%` | `YES` |
+| `host_call_db_get_i64` (`REPORT_ONLY`) | — | — | `52.48` | `-0.78%` | `+0.30%` | `+0.16%` | `-0.75%` | `+0.11%` | `0.78%` | `+0.11%` | `N/A` |
+| `host_call_db_get_i64_zero_copy` (`REPORT_ONLY`) | — | — | `23.87` | `+0.06%` | `-0.05%` | `+0.60%` | `+0.09%` | `+0.26%` | `0.60%` | `+0.09%` | `N/A` |
 
 - **VM Telemetry & Host-Wide Shift Invalidation Rule (No Gate Loosening):**
-  - Ten of eleven gated rows stayed well inside half their gate across all 5 A/A runs (including `per_tx_apply` worst `0.42%`, `ship_delta_build` worst `0.50%`, and `snapshot_export` worst `0.25%`). On `extension_intrinsic_call` (`5.00%` gate), Runs 1/2/3/5 were within `-1.38%..+1.55%` (5-run median `+0.49%`), while Run 4 hit `+3.07%` (paired `+0.70%`, `steal_delta = 0`, all 5 runs `PASS`). **All gate percentages and the `0.20 ns` sub-10 ns floor are unchanged** — every gated PR record continues to use the **3-run median** (all 3 runs posted).
+  - Ten of eleven gated rows stayed well inside half their gate across all 5 A/A runs (including `per_tx_apply` worst `0.78%`, `ship_delta_build` worst `0.51%`, `state_point_lookup` worst `0.51%`, and `snapshot_export` worst `0.59%`). On `extension_intrinsic_call` (`5.00%` gate), Run 1 hit `-6.21%` (`FASTER`, paired `-5.41%`, `steal_delta = 0`), while Runs 2–5 were all within `-2.48%..+2.03%` (under half-gate; 5-run median `+0.31%`, 5/5 `PASS`). **All gate percentages and the `0.20 ns` sub-10 ns floor are unchanged** — every gated PR record continues to use the **3-run median** (all 3 runs posted).
   - **Pre-decided host-wide shift rule:** One wobbled run in three cannot move a 3-run median, whereas two can. A run is **shifted** when, on **at least 9 of the 13 rows**, both binaries' absolute medians are more than **`3.0%` above that row's lowest median among the three runs of the same record** (evaluated strictly on both binaries' absolute times before examining `delta(%)`, so the criterion never goes stale as `main` evolves). If **2 or more runs** in a 3-run record are shifted, the record is marked **unusable due to host-wide shift**: post it transparently, state why, and take 3 fresh consecutive runs. One shifted run changes nothing.
   - **Required per-run VM telemetry:** Because CPU governor and turbo sysfs controls are unavailable on the virtualized Linux host, every gated Linux benchmark record MUST report `nproc`, the `/proc/stat` CPU `steal` tick delta before and after each run, and the 10-second pre-window total host CPU load (refusing to start a timing window above `25%`).
   - **Section 2.5 unchanged:** Code-layout exceptions on Linux follow the exact five-element procedure in Section 2.5 (independent default-release rebuild, verified ELF `IDENTICAL` path via `tools/compare_bench_disasm.py`, all runs and digests posted, explicit `exception` verdict).
