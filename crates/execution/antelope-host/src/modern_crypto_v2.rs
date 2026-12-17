@@ -44,27 +44,30 @@ pub(crate) fn dispatch_id(
     let checktime = || check_deadline();
     let a = span(0)?;
     let b = span(2)?;
-    // Verification has read-only inputs. The existing V1 Schnorr intrinsic
-    // retains its own return convention and over-cap behavior.
+    // Spring `core_precondition` (`preconditions.hpp:131-143`) applies to every span of a
+    // host function, read-only or not: no two non-empty spans may overlap. The check runs
+    // after every span is validated and before any length rule. The existing V1 Schnorr
+    // intrinsic retains its own return convention and over-cap behavior.
     if ext_id == BuiltinExtensionId::Ed25519VerifyBatch {
         let sigs = span(4)?;
         let pubs = span(6)?;
+        check_no_aliasing(&[&a, &b, &sigs, &pubs])?;
         let ok = verify_ed25519_batch(&mem[a], &mem[b], &mem[sigs], &mem[pubs], checktime)?;
         checktime()?;
         return Ok(if ok { 0 } else { INVALID });
     }
     if ext_id == BuiltinExtensionId::Bip340Verify {
         let pk = span(4)?;
+        check_no_aliasing(&[&a, &b, &pk])?;
         let ok = a.len() <= MAX_MODERN_CRYPTO_MESSAGE_LEN
             && verify_schnorr_bip340(&mem[pk], &mem[a], &mem[b]).unwrap_or(false);
         checktime()?;
         return Ok(if ok { 0 } else { INVALID });
     }
-    // Two inputs may refer to the same point (e.g. doubling). Only the
-    // writable output must be disjoint from all nonempty inputs.
+    // The two inputs may not overlap each other either: to double a point, a contract
+    // passes two copies. This matches the BLS and alt_bn128 point functions.
     let (second, out) = if arity == 4 { (0..0, b) } else { (b, span(4)?) };
-    check_no_aliasing(&[&out, &a])?;
-    check_no_aliasing(&[&out, &second])?;
+    check_no_aliasing(&[&a, &second, &out])?;
     let width = if matches!(
         ext_id,
         BuiltinExtensionId::Secp256k1PointAdd | BuiltinExtensionId::Secp256k1WeightedSum
@@ -198,10 +201,11 @@ mod tests {
                 Some(INVALID)
             );
         }
+        // Two malformed points in separate spans: a result code, not a trap.
         assert_eq!(
             rt.dispatch(
                 "secp256k1_point_add",
-                &[0, 33, 0, 33, 64, 33],
+                &[0, 33, 100, 33, 64, 33],
                 Some(&mut mem)
             )
             .unwrap(),
@@ -214,10 +218,40 @@ mod tests {
         );
         assert_eq!(mem, original);
         rt.backend_mut().deadline_exceeded = false;
-        // Input aliasing is valid (identity doubled).
+        // Two inputs may not overlap either, wholly or by one byte, and nothing is written.
+        for name in [
+            "ed25519_point_add",
+            "ed25519_weighted_sum",
+            "secp256k1_point_add",
+            "secp256k1_weighted_sum",
+        ] {
+            for second in [0, 31] {
+                assert!(
+                    matches!(
+                        rt.dispatch(name, &[0, 32, second, 32, 64, 32], Some(&mut mem)),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} second={second}"
+                );
+            }
+        }
+        assert_eq!(mem, original);
+        // Empty spans never overlap anything.
         assert_eq!(
-            rt.dispatch("ed25519_point_add", &[0, 32, 0, 32, 64, 32], Some(&mut mem))
+            rt.dispatch("ed25519_point_add", &[0, 32, 0, 0, 64, 32], Some(&mut mem))
                 .unwrap(),
+            Some(INVALID)
+        );
+        assert_eq!(mem, original);
+        // Doubling takes two copies of the point (here the identity).
+        mem[32] = 1;
+        assert_eq!(
+            rt.dispatch(
+                "ed25519_point_add",
+                &[0, 32, 32, 32, 64, 32],
+                Some(&mut mem)
+            )
+            .unwrap(),
             Some(0)
         );
         assert_eq!(&mem[64..96], &mem[..32]);
