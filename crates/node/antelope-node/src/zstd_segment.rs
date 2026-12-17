@@ -974,6 +974,10 @@ impl PreparedBulkChunk {
     pub(crate) fn entries(&self) -> &[BulkChunkEntry] {
         &self.entries
     }
+
+    pub(crate) fn encoded_bytes(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 fn bulk_max_stream_for_kind(kind: SegmentKind) -> usize {

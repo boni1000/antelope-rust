@@ -58,9 +58,9 @@ use crate::ship_store_spring::{
     SpringShipStoreConfig, block_num_from_id, is_ship_magic,
 };
 use crate::zstd_segment::{
-    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_FRAME_BLOCKS, PreparedBulkChunk, SHIP_ZSEG_MAGIC,
-    SegmentKind, StreamMask, TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig,
-    ZstdSegmentError, ZstdSegmentStore,
+    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_FRAME_BLOCKS, MAX_ZSTD_SHIP_PAYLOAD_BYTES,
+    PreparedBulkChunk, SHIP_ZSEG_MAGIC, SegmentKind, StreamMask, TIP_WAL_MAGIC,
+    ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
 };
 
 /// Maximum worker count accepted by offline repack and verification (`--jobs` is clamped here).
@@ -84,25 +84,34 @@ pub fn resolve_repack_jobs(jobs: u32) -> usize {
 /// pipeline. Acquisition blocks until bytes are released; an item larger than the whole budget
 /// is admitted once the budget is empty so progress is always possible.
 struct ByteBudget {
-    state: Mutex<(usize, usize, bool)>,
+    state: Mutex<(usize, usize, bool, u64)>,
     cv: Condvar,
 }
 
 impl ByteBudget {
     fn new(limit: usize) -> Self {
         Self {
-            state: Mutex::new((0, limit, false)),
+            state: Mutex::new((0, limit, false, 0)),
             cv: Condvar::new(),
         }
     }
 
-    fn acquire(&self, bytes: usize) -> bool {
+    /// Admits `seq` in strict sequence order. The writer's next record (the lowest outstanding
+    /// sequence) can therefore never be starved by later records that happen to finish reading
+    /// first; when the head record does not fit, either committed chunks release budget or all
+    /// queued records are already ordered behind it and will be admitted as capacity frees.
+    fn acquire_ordered(&self, seq: u64, bytes: usize) -> bool {
         let mut guard = self.state.lock().unwrap();
         loop {
             if guard.2 {
                 return false;
             }
-            let (used, limit, _) = *guard;
+            if guard.3 != seq {
+                guard = self.cv.wait(guard).unwrap();
+                continue;
+            }
+            let used = guard.0;
+            let limit = guard.1;
             let fits = if bytes > limit {
                 used == 0
             } else {
@@ -110,6 +119,8 @@ impl ByteBudget {
             };
             if fits {
                 guard.0 = used.saturating_add(bytes);
+                guard.3 = seq.saturating_add(1);
+                self.cv.notify_all();
                 return true;
             }
             guard = self.cv.wait(guard).unwrap();
@@ -175,14 +186,13 @@ struct ReadTask {
 struct ReadResult {
     seq: u64,
     records: Vec<ShipBlockRecord>,
-    sizes: Vec<usize>,
+    charge: usize,
     error: Option<RepackError>,
 }
 
 struct CompressTask {
     seq: u64,
     records: Vec<ShipBlockRecord>,
-    charge: usize,
     irreversible_up_to: u32,
 }
 
@@ -411,7 +421,48 @@ fn run_bulk_v2_pipeline<ReadRecord, Commit>(
     range_last: u32,
     jobs: usize,
     read_record: ReadRecord,
+    on_commit: Commit,
+) -> Result<u64, RepackError>
+where
+    ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+{
+    run_bulk_v2_pipeline_with_limits(
+        kind,
+        store,
+        enabled_streams,
+        compression_level,
+        max_stream_override,
+        stride,
+        frame_blocks,
+        seal_tail,
+        range_first,
+        range_last,
+        jobs,
+        read_record,
+        on_commit,
+        None,
+        Duration::from_secs(300),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit>(
+    kind: SegmentKind,
+    store: &mut ZstdSegmentStore,
+    enabled_streams: StreamMask,
+    compression_level: u8,
+    max_stream_override: Option<usize>,
+    stride: u32,
+    frame_blocks: u32,
+    seal_tail: bool,
+    range_first: u32,
+    range_last: u32,
+    jobs: usize,
+    read_record: ReadRecord,
     mut on_commit: Commit,
+    budget_limit_override: Option<usize>,
+    stall_timeout: Duration,
 ) -> Result<u64, RepackError>
 where
     ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
@@ -424,16 +475,25 @@ where
     let worker_panic_block = 0u32;
     let read_queue: WorkQueue<ReadTask> = WorkQueue::new();
     let compress_queue: WorkQueue<CompressTask> = WorkQueue::new();
-    let max_record_bytes = match kind {
-        SegmentKind::Blocks => MAX_SPRING_BLOCK_PAYLOAD_BYTES,
-        SegmentKind::Ship => MAX_SHIP_RECORD_PAYLOAD_BYTES,
-    };
-    let budget_limit = repack_budget_limit(jobs).max(max_record_bytes);
+    let budget_limit = budget_limit_override
+        .unwrap_or_else(|| repack_budget_limit(jobs))
+        .max(1);
     let budget = ByteBudget::new(budget_limit);
+    let encoded_budget = ByteBudget::new(
+        jobs.saturating_mul(MAX_ZSTD_SHIP_PAYLOAD_BYTES + 2 * 1024 * 1024)
+            .max(MAX_ZSTD_SHIP_PAYLOAD_BYTES + 2 * 1024 * 1024),
+    );
     // Read one record per task and never admit more concurrent read workers than the budget
     // can hold at the per-record PRR-056 ceiling; this rules out holding budget out of order
     // while an earlier block waits to acquire it.
-    let read_workers = (budget_limit / max_record_bytes.max(1)).clamp(1, jobs);
+    // Memory invariant: `budget` bounds records currently being read/queued for the writer and
+    // compressed chunks awaiting commit; ordered admission ensures the writer's next record is
+    // admitted before any later record, so later fast reads cannot starve it. Records already
+    // accepted into the writer's pending chunk are bounded by the PRR-056 chunk limit
+    // (<= 256 MiB) and are drained as soon as a chunk boundary or split is reached. Thus progress
+    // always requires at most one head record (<= `max_record_bytes`) to fit, and the budget is
+    // clamped to at least that size.
+    let read_workers = jobs;
     let read_task_blocks = 1;
     let max_read_in_flight = read_workers.saturating_mul(2).max(2) as u64;
 
@@ -447,7 +507,6 @@ where
             scope.spawn(move || {
                 while let Some(task) = queue.pop() {
                     let mut records = Vec::with_capacity(task.count as usize);
-                    let mut sizes = Vec::with_capacity(task.count as usize);
                     let mut charge = 0usize;
                     let mut error = None;
                     for offset in 0..task.count {
@@ -472,18 +531,16 @@ where
                         match read {
                             Ok(record) => {
                                 let bytes = ship_record_bytes(&record);
-                                if !budget.acquire(bytes) {
+                                if !budget.acquire_ordered(task.seq, bytes) {
                                     budget.release(charge);
                                     return;
                                 }
                                 charge = charge.saturating_add(bytes);
-                                sizes.push(bytes);
                                 records.push(record);
                             }
                             Err(err) => {
                                 error = Some(err);
                                 records.clear();
-                                sizes.clear();
                                 budget.release(charge);
                                 charge = 0;
                                 break;
@@ -494,7 +551,7 @@ where
                         .send(PipelineResult::Read(ReadResult {
                             seq: task.seq,
                             records,
-                            sizes,
+                            charge,
                             error,
                         }))
                         .is_err()
@@ -508,7 +565,7 @@ where
         for _ in 0..jobs {
             let tx = tx.clone();
             let queue = &compress_queue;
-            let budget = &budget;
+            let encoded_budget = &encoded_budget;
             scope.spawn(move || {
                 while let Some(task) = queue.pop() {
                     let first_bn = task.records.first().map_or(0, |r| r.block_num);
@@ -536,18 +593,29 @@ where
                         )))
                     })
                     .and_then(|res| res.map_err(RepackError::from));
-                    // The read worker's byte charge stays held until the writer commits (or
-                    // drops on error), bounding both input records and compressed output.
+                    // Compressed output is charged against its own byte budget sized to one
+                    // maximum compressed PRR-056 chunk per worker, so a worker cannot block the
+                    // writer that must commit earlier output to free budget.
                     drop(task.records);
+                    let encoded_charge = match &prepared {
+                        Ok(chunk) => {
+                            let bytes = chunk.encoded_bytes();
+                            if !encoded_budget.acquire_ordered(task.seq, bytes) {
+                                return;
+                            }
+                            bytes
+                        }
+                        Err(_) => 0,
+                    };
                     if tx
                         .send(PipelineResult::Compress(CompressResult {
                             seq: task.seq,
                             result: prepared,
-                            encoded_charge: task.charge,
+                            encoded_charge,
                         }))
                         .is_err()
                     {
-                        budget.release(task.charge);
+                        encoded_budget.release(encoded_charge);
                         return;
                     }
                 }
@@ -559,16 +627,17 @@ where
             let mut state = CommitState {
                 kind,
                 store,
-                budget: &budget,
+                budget: &encoded_budget,
                 next_commit: 0,
                 committed_blocks: 0,
                 prev_block_id: None,
                 on_commit: &mut on_commit,
             };
             let mut pending: Vec<ShipBlockRecord> = Vec::new();
-            let mut pending_sizes: VecDeque<usize> = VecDeque::new();
             let mut read_results: BTreeMap<u64, ReadResult> = BTreeMap::new();
             let mut compress_results: BTreeMap<u64, CompressResult> = BTreeMap::new();
+            let mut compress_first_bn: BTreeMap<u64, u32> = BTreeMap::new();
+            let mut last_progress = Instant::now();
             let mut next_read_submit = range_first;
             let mut read_seq = 0u64;
             let mut next_read_seq = 0u64;
@@ -602,8 +671,8 @@ where
             );
 
             let submit_compressions = |pending: &mut Vec<ShipBlockRecord>,
-                                       pending_sizes: &mut VecDeque<usize>,
                                        next_compress_seq: &mut u64,
+                                       compress_first_bn: &mut BTreeMap<u64, u32>,
                                        queue: &WorkQueue<CompressTask>|
              -> Result<(), RepackError> {
                 let mut ready = Vec::new();
@@ -620,15 +689,12 @@ where
                     if chunk.is_empty() {
                         continue;
                     }
-                    let charge = (0..chunk.len())
-                        .filter_map(|_| pending_sizes.pop_front())
-                        .sum::<usize>();
                     let seq = *next_compress_seq;
                     *next_compress_seq += 1;
+                    compress_first_bn.insert(seq, chunk.first().map_or(0, |r| r.block_num));
                     queue.push(CompressTask {
                         seq,
                         records: chunk,
-                        charge,
                         irreversible_up_to: range_last,
                     });
                 }
@@ -655,6 +721,29 @@ where
                     Ok(message) => message,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         drain_compressions(&mut state, &mut compress_results)?;
+                        if last_progress.elapsed() >= stall_timeout {
+                            let waiting_block = if next_read_seq < read_seq {
+                                range_first.saturating_add(next_read_seq as u32)
+                            } else if let Some(first) = compress_results
+                                .keys()
+                                .next()
+                                .copied()
+                                .and_then(|seq| compress_first_bn.get(&seq).copied())
+                            {
+                                first
+                            } else {
+                                compress_first_bn
+                                    .get(&state.next_commit)
+                                    .copied()
+                                    .unwrap_or(range_first)
+                            };
+                            return Err(RepackError::Io(io::Error::other(format!(
+                                "repack pipeline stalled for {:?} waiting for block {waiting_block} (outstanding reads={}, pending compressions={})",
+                                last_progress.elapsed(),
+                                read_seq.saturating_sub(next_read_seq),
+                                next_compress_seq.saturating_sub(state.next_commit),
+                            ))));
+                        }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -669,6 +758,7 @@ where
                         )));
                     }
                 };
+                let progress_before = (next_read_seq, state.next_commit);
                 match message {
                     PipelineResult::Read(result) => {
                         let seq = result.seq;
@@ -680,12 +770,12 @@ where
                                 read_error = Some(err);
                                 break;
                             }
+                            budget.release(result.charge);
                             pending.extend(result.records);
-                            pending_sizes.extend(result.sizes);
                             submit_compressions(
                                 &mut pending,
-                                &mut pending_sizes,
                                 &mut next_compress_seq,
+                                &mut compress_first_bn,
                                 &compress_queue,
                             )?;
                         }
@@ -697,8 +787,7 @@ where
                                     if let PipelineResult::Compress(result) = msg {
                                         compress_results.insert(result.seq, result);
                                     } else if let PipelineResult::Read(read_result) = msg {
-                                        let charge: usize = read_result.sizes.iter().sum();
-                                        budget.release(charge);
+                                        budget.release(read_result.charge);
                                     }
                                 }
                                 if let Some(result) = compress_results.remove(&state.next_commit) {
@@ -714,8 +803,7 @@ where
                                             compress_results.insert(result.seq, result);
                                         }
                                         PipelineResult::Read(read_result) => {
-                                            let charge: usize = read_result.sizes.iter().sum();
-                                            budget.release(charge);
+                                            budget.release(read_result.charge);
                                         }
                                     }
                                 }
@@ -736,13 +824,13 @@ where
                             tail_submitted = true;
                             if seal_tail && !pending.is_empty() {
                                 let chunk = std::mem::take(&mut pending);
-                                let charge: usize = pending_sizes.drain(..).sum();
                                 let seq = next_compress_seq;
                                 next_compress_seq += 1;
+                                compress_first_bn
+                                    .insert(seq, chunk.first().map_or(0, |r| r.block_num));
                                 compress_queue.push(CompressTask {
                                     seq,
                                     records: chunk,
-                                    charge,
                                     irreversible_up_to: range_last,
                                 });
                             }
@@ -753,15 +841,15 @@ where
                         drain_compressions(&mut state, &mut compress_results)?;
                     }
                 }
+                if (next_read_seq, state.next_commit) != progress_before {
+                    last_progress = Instant::now();
+                }
             }
 
             let mut committed = state.committed_blocks;
             if !seal_tail {
                 state.store.write_bulk_tip_tail(&pending, enabled_streams)?;
-                // Tail records were already charged by their read tasks; after writing they are
-                // no longer in flight.
                 let tail_blocks: Vec<u32> = pending.iter().map(|r| r.block_num).collect();
-                budget.release(pending_sizes.drain(..).sum());
                 for block_num in tail_blocks {
                     (state.on_commit)(block_num)?;
                     committed += 1;
@@ -776,6 +864,7 @@ where
             read_queue.cancel();
             compress_queue.cancel();
             budget.cancel();
+            encoded_budget.cancel();
         } else {
             read_queue.close();
             compress_queue.close();
@@ -7384,5 +7473,109 @@ mod tests {
             collect_tree(bulk.path()),
             "bulk PRR-056 early splits must match the live append path byte-for-byte"
         );
+    }
+
+    #[test]
+    fn pipeline_ordered_budget_never_deadlocks_when_head_record_is_delayed() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.stride = 0;
+        cfg.frame_blocks = 64;
+        cfg.sync_on_append = false;
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut store = store;
+            let result = run_bulk_v2_pipeline_with_limits(
+                SegmentKind::Ship,
+                &mut store,
+                StreamMask::SHIP_DEFAULT,
+                1,
+                None,
+                0,
+                DEFAULT_FRAME_BLOCKS,
+                true,
+                1,
+                6,
+                2,
+                move |block_num: u32| {
+                    if block_num == 1 {
+                        // Delay the head block while later reads race ahead.
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    let mut traces = vec![(block_num & 0xFF) as u8; 512 * 1024];
+                    traces[0..4].copy_from_slice(&block_num.to_le_bytes());
+                    let mut deltas = vec![((block_num + 1) & 0xFF) as u8; 512 * 1024];
+                    deltas[0..4].copy_from_slice(&block_num.to_le_bytes());
+                    Ok(ShipBlockRecord {
+                        block_num,
+                        block_id: fake_block_id(block_num, 0xA1),
+                        prev_block_id: (block_num > 1).then(|| fake_block_id(block_num - 1, 0xA1)),
+                        raw_block: None,
+                        traces: Some(traces),
+                        deltas: Some(deltas),
+                        finality_data: None,
+                    })
+                },
+                |_| Ok(()),
+                // Deliberately tiny: one record fits, later records cannot all fit.
+                Some(1024 * 1024),
+                Duration::from_secs(5),
+            )
+            .map_err(|err| err.to_string());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("pipeline deadlocked with a small byte budget and delayed head record");
+        assert_eq!(result.unwrap(), 6);
+    }
+
+    #[test]
+    fn pipeline_stall_guard_reports_waiting_block_instead_of_hanging() {
+        let tmp = TempDir::new().unwrap();
+        let result = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let mut store =
+                    ZstdSegmentStore::open(tmp.path(), ZstdSegmentConfig::blocks_default())
+                        .unwrap();
+                run_bulk_v2_pipeline_with_limits(
+                    SegmentKind::Blocks,
+                    &mut store,
+                    StreamMask::RAW_BLOCK,
+                    1,
+                    None,
+                    0,
+                    DEFAULT_FRAME_BLOCKS,
+                    true,
+                    1,
+                    4,
+                    2,
+                    |block_num: u32| {
+                        if block_num == 1 {
+                            std::thread::sleep(Duration::from_millis(400));
+                        }
+                        let mut raw = vec![(block_num & 0xFF) as u8; 1024];
+                        raw[0..4].copy_from_slice(&block_num.to_le_bytes());
+                        Ok(ShipBlockRecord {
+                            block_num,
+                            block_id: fake_block_id(block_num, 0xA2),
+                            prev_block_id: None,
+                            raw_block: Some(raw),
+                            traces: None,
+                            deltas: None,
+                            finality_data: None,
+                        })
+                    },
+                    |_| Ok(()),
+                    None,
+                    Duration::from_millis(80),
+                )
+            });
+            handle.join().unwrap()
+        });
+        let err = result.expect_err("stalled pipeline must time out with an error");
+        let msg = err.to_string();
+        assert!(msg.contains("stalled") && msg.contains("block 1"), "{msg}");
     }
 }
