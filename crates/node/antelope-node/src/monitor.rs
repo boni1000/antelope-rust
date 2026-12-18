@@ -3286,6 +3286,20 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP antelope_wasm_lockstep_unverified_total Cumulative lockstep block-validation actions accepted unverified after secondary engine timeout."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_wasm_lockstep_unverified_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_wasm_lockstep_unverified_total {}",
+        s.wasm_cache.lockstep_unverified_total
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP antelope_p2p_connected_peers Connected P2P peers by direction."
     );
     let _ = writeln!(out, "# TYPE antelope_p2p_connected_peers gauge");
@@ -5323,6 +5337,7 @@ mod tests {
                 exec_us_total: 8_000,
                 stack_fallbacks: 0,
                 pool_fallbacks: 0,
+                lockstep_unverified_total: 3,
             },
             live_overlay_bytes: 4096,
             peak_live_overlay_bytes: 8192,
@@ -5381,12 +5396,14 @@ mod tests {
         assert_eq!(parsed["latency"]["p50_us"], 1250);
         assert_eq!(parsed["top_actions"][0]["contract"], "eosio.token");
         assert_eq!(parsed["peers"][0]["state"], "connected");
+        assert_eq!(parsed["wasm_cache"]["lockstep_unverified_total"], 3);
 
         // 3. Prometheus metrics
         let prom_resp = http_raw(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(prom_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(prom_resp.contains("antelope_head_block_num 101"));
         assert!(prom_resp.contains("antelope_block_apply_microseconds{quantile=\"0.5\"} 1250"));
+        assert!(prom_resp.contains("antelope_wasm_lockstep_unverified_total 3"));
 
         // 4. SSE live stream emits valid snapshot frame and terminates cleanly on shutdown
         let mut sse = TcpStream::connect(addr).await.expect("connect sse");

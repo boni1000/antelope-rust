@@ -396,6 +396,10 @@ pub struct WasmCacheStats {
     /// Cumulative nested executions routed to `wasmi` fallback due to pooling allocator exhaustion.
     #[serde(default)]
     pub pool_fallbacks: u64,
+    /// Cumulative lockstep block-validation actions where the secondary engine timed out and
+    /// primary's deterministic outcome was accepted unverified.
+    #[serde(default)]
+    pub lockstep_unverified_total: u64,
 }
 
 /// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`]
@@ -587,10 +591,70 @@ enum PinnedModule {
         wasmi: Arc<WasmiPreparedModule>,
         winch: Arc<WasmtimePreparedModule>,
         tier_name: &'static str,
+        #[cfg(test)]
+        force_secondary_timeout: bool,
     },
 }
 
 impl PinnedModule {
+    fn execute_raw(
+        &self,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, (&'static str, antelope_wasm_engine::EngineError)> {
+        match self {
+            Self::Wasmi {
+                engine,
+                module,
+                tier_name,
+            } => engine
+                .execute(module, invocation, host)
+                .map_err(|e| (*tier_name, e)),
+            Self::Wasmtime {
+                engine,
+                module,
+                tier_name,
+            } => engine
+                .execute(module, invocation, host)
+                .map_err(|e| (*tier_name, e)),
+            Self::Lockstep {
+                engine,
+                wasmi,
+                winch,
+                tier_name,
+                #[cfg(test)]
+                force_secondary_timeout,
+            } => {
+                #[cfg(test)]
+                if *force_secondary_timeout {
+                    let primary_outcome = engine
+                        .wasmi()
+                        .execute(wasmi, invocation, host)
+                        .map_err(|e| (*tier_name, e))?;
+                    if !matches!(
+                        primary_outcome,
+                        ExecutionOutcome::Trapped(antelope_wasm_engine::TrapKind::DeadlineExceeded)
+                    ) {
+                        return Err((
+                            *tier_name,
+                            antelope_wasm_engine::EngineError::LockstepSecondaryTimeout {
+                                primary: engine.wasmi().engine_id().to_owned(),
+                                secondary: engine.winch().engine_id().to_owned(),
+                                detail: "test-injected secondary lockstep timeout".to_owned(),
+                                primary_outcome,
+                            },
+                        ));
+                    }
+                    return Ok(primary_outcome);
+                }
+                engine
+                    .compare_executions(wasmi, winch, invocation, host)
+                    .map_err(|e| (*tier_name, e))
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn execute(
         &self,
         invocation: &ApplyInvocation,
@@ -600,38 +664,14 @@ impl PinnedModule {
         act_account: Name,
         act_name: Name,
     ) -> Result<ExecutionOutcome, ChainError> {
-        let map_exec_err = |tier_name: &'static str| {
-            move |e: antelope_wasm_engine::EngineError| ChainError::ValidationFailed {
+        self.execute_raw(invocation, host).map_err(|(tier_name, e)| {
+            ChainError::ValidationFailed {
                 block_num,
                 reason: format!(
                     "WASM engine ({tier_name}) error on {cur_receiver} <= {act_account}::{act_name}: {e}",
                 ),
             }
-        };
-        match self {
-            Self::Wasmi {
-                engine,
-                module,
-                tier_name,
-            } => engine
-                .execute(module, invocation, host)
-                .map_err(map_exec_err(tier_name)),
-            Self::Wasmtime {
-                engine,
-                module,
-                tier_name,
-            } => engine
-                .execute(module, invocation, host)
-                .map_err(map_exec_err(tier_name)),
-            Self::Lockstep {
-                engine,
-                wasmi,
-                winch,
-                tier_name,
-            } => engine
-                .compare_executions(wasmi, winch, invocation, host)
-                .map_err(map_exec_err(tier_name)),
-        }
+        })
     }
 }
 
@@ -802,6 +842,13 @@ struct PreparedCache {
     winch_fallbacks: u64,
     /// Why the most recent such module fell back.
     last_winch_fallback: Option<String>,
+    /// Cumulative lockstep block-validation actions where secondary replay timed out and
+    /// primary's deterministic outcome was accepted unverified.
+    lockstep_unverified_total: u64,
+    /// Test-only counter: remaining lockstep executions that simulate a secondary-only timeout
+    /// after running primary live against the host.
+    #[cfg(test)]
+    force_lockstep_secondary_timeouts: usize,
 }
 
 impl PreparedCache {
@@ -853,6 +900,9 @@ impl PreparedCache {
             exec_us_total: 0,
             winch_fallbacks: 0,
             last_winch_fallback: None,
+            lockstep_unverified_total: 0,
+            #[cfg(test)]
+            force_lockstep_secondary_timeouts: 0,
         })
     }
 
@@ -1058,6 +1108,7 @@ impl PreparedCache {
             exec_us_total: self.exec_us_total,
             stack_fallbacks,
             pool_fallbacks,
+            lockstep_unverified_total: self.lockstep_unverified_total,
         }
     }
 
@@ -1480,11 +1531,20 @@ impl PreparedCache {
                             reason: format!("missing cached lockstep module {code_hash}"),
                         }
                     })?;
+                #[cfg(test)]
+                let force_secondary_timeout = if self.force_lockstep_secondary_timeouts > 0 {
+                    self.force_lockstep_secondary_timeouts -= 1;
+                    true
+                } else {
+                    false
+                };
                 Ok(PinnedModule::Lockstep {
                     engine: Arc::clone(engine),
                     wasmi: Arc::clone(wasmi_mod),
                     winch: Arc::clone(winch_mod),
                     tier_name,
+                    #[cfg(test)]
+                    force_secondary_timeout,
                 })
             }
         }
@@ -1494,6 +1554,11 @@ impl PreparedCache {
     fn record_exec_stats(&mut self, elapsed_us: u64) {
         self.exec_calls = self.exec_calls.saturating_add(1);
         self.exec_us_total = self.exec_us_total.saturating_add(elapsed_us);
+    }
+
+    #[inline]
+    fn record_lockstep_unverified(&mut self) {
+        self.lockstep_unverified_total = self.lockstep_unverified_total.saturating_add(1);
     }
 
     #[cfg(test)]
@@ -1735,6 +1800,17 @@ impl LegacyBlockExecutor {
         self.wasm_cache.cranelift_cache_dir.as_deref()
     }
 
+    /// Returns cumulative WASM prepared-module cache statistics for monitoring/profiling.
+    #[must_use]
+    pub fn wasm_cache_stats(&self) -> WasmCacheStats {
+        self.wasm_cache.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_lockstep_secondary_timeouts(&mut self, count: usize) {
+        self.wasm_cache.force_lockstep_secondary_timeouts = count;
+    }
+
     /// Execute in an open block session without committing it. The caller must pass the
     /// authenticated parent's feature set and the active schedule selected for this block.
     #[allow(clippy::too_many_arguments)]
@@ -1804,9 +1880,9 @@ impl LegacyBlockExecutor {
             block_num,
             pending_slot,
             pending_block_time_us,
-            false,
-            DEFAULT_VALIDATION_DEADLINE_US,
             self.contracts_console,
+            DEFAULT_VALIDATION_DEADLINE_US,
+            false,
         );
         exec_env.legacy_producer_proposals = Some(std::cell::Cell::new(transition));
         let ValidatedBlockBody {
@@ -4362,6 +4438,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub fn wasm_cache_stats(&self) -> WasmCacheStats {
         self.wasm_cache.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_lockstep_secondary_timeouts(&mut self, count: usize) {
+        self.wasm_cache.force_lockstep_secondary_timeouts = count;
     }
 
     /// Returns how many contract modules were prepared on the Winch baseline because the
@@ -8985,16 +9066,18 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     invocation: &ApplyInvocation,
     was_hit: bool,
     access_log: Option<&mut TxAccessCollector>,
-) -> Result<(ExecutionOutcome, crate::host_adapter::ApplyHostOutputs), ChainError> {
-    let pinned = wasm_cache.pin_cached_slot(
-        slot_idx,
-        code_hash,
-        vm_type,
-        vm_version,
-        allow_modern_profile,
-        env.block_num,
-        was_hit,
-    )?;
+) -> Result<(ExecutionOutcome, crate::host_adapter::ApplyHostOutputs), TxExecError> {
+    let pinned = wasm_cache
+        .pin_cached_slot(
+            slot_idx,
+            code_hash,
+            vm_type,
+            vm_version,
+            allow_modern_profile,
+            env.block_num,
+            was_hit,
+        )
+        .map_err(TxExecError::NonDeterministic)?;
     let backend = ApplyHostBackend::with_caches(
         state,
         iterator_caches,
@@ -9056,18 +9139,63 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
         None => HostRuntime::new(backend),
     };
     let e_t0 = Instant::now();
-    let res = pinned.execute(
-        invocation,
-        &mut runtime,
-        env.block_num,
-        cur_receiver,
-        act.account,
-        act.name,
-    );
+    let res = pinned.execute_raw(invocation, &mut runtime);
     wasm_cache.record_exec_stats(e_t0.elapsed().as_micros() as u64);
-    let res = res?;
+    let outcome = match res {
+        Ok(outcome) => outcome,
+        Err((
+            tier_name,
+            antelope_wasm_engine::EngineError::LockstepSecondaryTimeout {
+                primary,
+                secondary,
+                detail,
+                primary_outcome,
+            },
+        )) => {
+            if !env.is_speculative_block {
+                // Applying someone else's block: never reject a valid block because the secondary
+                // lockstep engine missed its local wall-clock deadline. Accept primary's
+                // deterministic outcome, record the unverified counter, and emit a loud warning.
+                wasm_cache.record_lockstep_unverified();
+                tracing::warn!(
+                    block_num = env.block_num,
+                    tx_id = %packed_trx_id.unwrap_or(Checksum256::ZERO),
+                    receiver = %cur_receiver,
+                    account = %act.account,
+                    action = %act.name,
+                    tier = tier_name,
+                    primary = %primary,
+                    secondary = %secondary,
+                    detail = %detail,
+                    "lockstep secondary engine timed out during block validation; accepting primary outcome unverified"
+                );
+                primary_outcome
+            } else {
+                // Speculative push or block production: treat secondary-only timeout as a
+                // transient local refusal (unbilled, not counted toward failure limits, retryable).
+                return Err(TxExecError::TransientBudget(ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!(
+                        "WASM lockstep secondary timeout ({tier_name}, primary={primary}, secondary={secondary}) on {cur_receiver} <= {}::{}: {detail}",
+                        act.account, act.name
+                    ),
+                }));
+            }
+        }
+        Err((tier_name, err)) => {
+            return Err(TxExecError::NonDeterministic(
+                ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!(
+                        "WASM engine ({tier_name}) error on {cur_receiver} <= {}::{}: {err}",
+                        act.account, act.name
+                    ),
+                },
+            ));
+        }
+    };
     let out = runtime.into_backend().into_outputs();
-    Ok((res, out))
+    Ok((outcome, out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9617,7 +9745,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             );
                             env.invalidate_all_caches();
                         }
-                        return Err(TxExecError::NonDeterministic(e));
+                        return Err(e);
                     }
                 }
             };
@@ -9728,8 +9856,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     &retry_invocation,
                     true,
                     access_log.as_deref_mut(),
-                )
-                .map_err(TxExecError::NonDeterministic)?
+                )?
             } else {
                 savepoint.commit(state)?;
                 (exec_res, outputs)
@@ -13497,6 +13624,938 @@ custom_features = []
                 .payload,
             b"from_tx1"
         );
+    }
+
+    /// Issue #192: An infinite `current_time()` host-call loop under `ExecutionTier::Lockstep`
+    /// MUST report a normal `DeadlineExceeded` timeout (matching `Wasmi` and `Winch`), NEVER
+    /// `LockstepDivergence`, and MUST charge subjective billing and increment failure counts when
+    /// `disable_subjective_api_billing == false`.
+    #[test]
+    fn issue_192_lockstep_host_call_loop_deadline_matches_wasmi_and_winch_with_subjective_billing()
+    {
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType, FinalityExtension,
+            KeyWeight, SignedTransaction,
+        };
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, CodeRow,
+            DynamicGlobalPropertyRow, GlobalPropertyRow, KeyWeight as StateKeyWeight,
+            PermissionRow, ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
+        };
+        use antelope_state::{ChainState, ReversibleLimits};
+
+        let loop_wasm = wat::parse_str(
+            r#"(module
+                (import "env" "current_time" (func $current_time (result i64)))
+                (func (export "apply") (param i64 i64 i64)
+                    (loop $l
+                        (drop (call $current_time))
+                        (br $l))))"#,
+        )
+        .expect("parse loop wat");
+        let loop_hash = antelope_crypto::sha256(&loop_wasm);
+
+        let prod_a = well_known_name("proda");
+        let alice = well_known_name("alice");
+        let looper = well_known_name("looper");
+        let sk_a = PrivateKey::from_k1_bytes([0x41u8; 32]).unwrap();
+        let sk_alice = PrivateKey::from_k1_bytes([0x42u8; 32]).unwrap();
+        let fin_sk = BlsSecretKey::from_seed(&[0x43u8; 32]).unwrap();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-0".to_owned(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256([0x92u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-192-unit".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_ctrl = |tier: ExecutionTier| {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: default_chain_config(),
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            let rl_cfg = ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            };
+            blk.put_resource_limits_config(&rl_cfg).unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+
+            for (acct, key_opt, code_opt) in [
+                (EOSIO_ACCOUNT, None, None),
+                (well_known_name("eosio.prods"), None, None),
+                (prod_a, Some(sk_a.public_key()), None),
+                (alice, Some(sk_alice.public_key()), None),
+                (looper, None, Some((loop_wasm.as_slice(), loop_hash))),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                let (code_hash, code_seq) = match code_opt {
+                    Some((bytes, hash)) => {
+                        blk.put_code(&CodeRow {
+                            code_hash: *hash.as_bytes(),
+                            vm_type: 0,
+                            vm_version: 0,
+                            code: bytes.to_vec(),
+                            code_ref_count: 1,
+                            first_block_used: 100,
+                        })
+                        .unwrap();
+                        (*hash.as_bytes(), 1u64)
+                    }
+                    None => ([0u8; 32], 0u64),
+                };
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: code_seq,
+                    abi_sequence: 0,
+                    code_hash,
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: wire_pubkey_to_state(&pk),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                antelope_state::StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+
+            let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+                spec.clone(),
+                state,
+                tier,
+                None,
+            )
+            .unwrap();
+            ctrl.set_max_transaction_time_us(20_000);
+            ctrl.set_subjective_billing_config(SubjectiveBillingConfig {
+                disable_subjective_billing: false,
+                disable_subjective_api_billing: false,
+                disable_subjective_p2p_billing: false,
+                subjective_account_max_failures_window_size: 10,
+                ..SubjectiveBillingConfig::default()
+            })
+            .unwrap();
+            ctrl
+        };
+
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: exp_sec,
+                ref_block_num: 100,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: looper,
+                name: well_known_name("spin"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: well_known_name("active"),
+                }],
+                data: Vec::new(),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = sk_alice.sign_digest(&digest).unwrap();
+        let packed = PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap();
+
+        for (label, tier) in [
+            ("Wasmi", ExecutionTier::Wasmi),
+            ("Winch", ExecutionTier::Winch),
+            ("Lockstep", ExecutionTier::Lockstep),
+        ] {
+            let mut ctrl = build_ctrl(tier);
+            let err = ctrl
+                .push_transaction_speculative(&packed, false)
+                .expect_err("infinite current_time() loop must time out");
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("lockstep divergence") && !msg.contains("LockstepDivergence"),
+                "{label}: timeout must NEVER be reported as lockstep divergence: {msg}"
+            );
+            assert!(
+                msg.contains("DeadlineExceeded") || msg.contains("deadline"),
+                "{label}: expected deadline error, got: {msg}"
+            );
+            let snap = ctrl.subjective_billing_snapshot(Some(alice));
+            let acct = snap
+                .account
+                .expect("alice must be tracked in subjective billing after deadline failure");
+            assert!(
+                acct.decayed_failure_cpu_us > 0,
+                "{label}: alice must be billed failure CPU on deadline timeout, got {acct:?}"
+            );
+            assert_eq!(
+                acct.failures_in_window, 1,
+                "{label}: alice failure counter must increment on deadline timeout"
+            );
+        }
+
+        // Also verify block production on Lockstep classifies the looping tx as a permanent
+        // deadline failure (billed, counted, never LockstepDivergence).
+        let mut prod = build_ctrl(ExecutionTier::Lockstep);
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(sk_a);
+        let produced = prod
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(101),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![packed],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: Some(20_000),
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce_block must succeed while rejecting looping tx");
+        assert!(produced.included_trx_ids.is_empty());
+        assert_eq!(produced.rejected_transactions.len(), 1);
+        assert!(
+            produced.rejected_transactions[0].permanent,
+            "deadline-exceeded looping tx must be permanently rejected from mempool"
+        );
+        assert!(
+            !produced.rejected_transactions[0]
+                .reason
+                .contains("lockstep divergence"),
+            "rejection reason must not claim lockstep divergence: {}",
+            produced.rejected_transactions[0].reason
+        );
+        let acct = prod
+            .subjective_billing_snapshot(Some(alice))
+            .account
+            .expect("alice failure must be recorded during block production");
+        assert!(acct.decayed_failure_cpu_us > 0);
+        assert_eq!(acct.failures_in_window, 1);
+    }
+
+    /// Issue #192: When the lockstep primary finishes deterministically and ONLY the secondary
+    /// times out (`EngineError::LockstepSecondaryTimeout`):
+    /// 1. Speculative push refuses transiently (unbilled, failure count unchanged, retryable).
+    /// 2. Block production defers transiently (`permanent == false`, unbilled, state undone).
+    /// 3. Block validation (`apply_block_detailed` AND `LegacyBlockExecutor`) NEVER rejects the
+    ///    block — accepts primary's outcome, increments `lockstep_unverified_total`, and preserves
+    ///    exact `action_mroot` / console capture (also regressing the swapped `contracts_console`
+    ///    and `is_speculative_block` arguments in `LegacyBlockExecutor::execute`).
+    #[test]
+    fn issue_192_lockstep_secondary_timeout_speculative_produce_and_block_apply() {
+        use crate::state_adapter::wire_pubkey_to_state;
+        use antelope_crypto::{LocalKeyStore, PrivateKey};
+        use antelope_finality::{BlsSecretKey, FinalizerAuthority};
+        use antelope_primitives::{
+            BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType, FinalityExtension,
+            KeyWeight, SignedTransaction,
+        };
+        use antelope_state::types::{
+            AccountMetadataRow, AccountRow, Authority as StateAuth, CodeRow,
+            DynamicGlobalPropertyRow, GlobalPropertyRow, KeyWeight as StateKeyWeight,
+            PermissionRow, ProtocolStateRow, ResourceLimitsConfigRow, ResourceLimitsRow,
+            ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
+        };
+        use antelope_state::{ChainState, ReversibleLimits};
+
+        // Contract: writes one DB row (`table=memo, scope=alice, pk=1, val=b"hi"`) and prints "ok".
+        let contract_wasm = wat::parse_str(
+            r#"(module
+                (import "env" "db_store_i64" (func $db_store (param i64 i64 i64 i64 i32 i32) (result i32)))
+                (import "env" "prints" (func $prints (param i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "ok\00hi")
+                (func (export "apply") (param $recv i64) (param $code i64) (param $act i64)
+                    (call $prints (i32.const 0))
+                    (drop (call $db_store
+                        (local.get $recv)
+                        (local.get $act)
+                        (local.get $recv)
+                        (i64.const 1)
+                        (i32.const 3)
+                        (i32.const 2)))))"#,
+        )
+        .expect("parse writer wat");
+        let contract_hash = antelope_crypto::sha256(&contract_wasm);
+
+        let prod_a = well_known_name("proda");
+        let alice = well_known_name("alice");
+        let sk_a = PrivateKey::from_k1_bytes([0x51u8; 32]).unwrap();
+        let sk_alice = PrivateKey::from_k1_bytes([0x52u8; 32]).unwrap();
+        let fin_sk = BlsSecretKey::from_seed(&[0x53u8; 32]).unwrap();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-0".to_owned(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_a,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: sk_a.public_key(),
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let gen_hs = SavannaBlockHeaderState::from_savanna_genesis(
+            gen_header.clone(),
+            BTreeSet::new(),
+            schedule.clone(),
+        )
+        .unwrap();
+        let gen_leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: gen_hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut val_tree = antelope_primitives::IncrementalMerkleTree::default();
+        val_tree.append(gen_leaf.digest().unwrap());
+        let gen_valid = SavannaValidState {
+            validation_mroots: vec![val_tree.root()],
+            validation_tree: val_tree,
+        };
+        let chain_id = Checksum256([0x93u8; 32]);
+        let spec = ChainSpec {
+            network: antelope_primitives::NetworkSpec {
+                name: "issue-192-secondary-timeout".to_owned(),
+                chain_id,
+            },
+            timing: antelope_primitives::TimingSpec::ANTELOPE_500MS,
+            identity: antelope_primitives::IdentitySpec {
+                system_account: EOSIO_ACCOUNT,
+                system_account_prefix: "eosio.".to_owned(),
+                default_key_prefix: "EOS".to_owned(),
+            },
+            extensions: antelope_primitives::ForkExtensions::default(),
+        };
+        let bs_bytes = encode_v8_block_state_for(&gen_hs, &gen_valid).unwrap();
+
+        let build_state = || {
+            let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+            let mut blk = state.open_block_session().unwrap();
+            let wdef = WasmConfig::SPRING_DEFAULT;
+            let gp = GlobalPropertyRow {
+                chain_id: *chain_id.as_bytes(),
+                configuration: default_chain_config(),
+                wasm_configuration: antelope_state::types::WasmConfig {
+                    max_mutable_global_bytes: wdef.max_mutable_global_bytes,
+                    max_table_elements: wdef.max_table_elements,
+                    max_section_elements: wdef.max_section_elements,
+                    max_linear_memory_init: wdef.max_linear_memory_init,
+                    max_func_local_bytes: wdef.max_func_local_bytes,
+                    max_nested_structures: wdef.max_nested_structures,
+                    max_symbol_bytes: wdef.max_symbol_bytes,
+                    max_module_bytes: wdef.max_module_bytes,
+                    max_code_bytes: wdef.max_code_bytes,
+                    max_pages: wdef.max_pages,
+                    max_call_depth: wdef.max_call_depth,
+                },
+                ..GlobalPropertyRow::default()
+            };
+            blk.put_global_property(&gp).unwrap();
+            blk.put_dynamic_global_property(&DynamicGlobalPropertyRow::default())
+                .unwrap();
+            blk.put_protocol_state(&ProtocolStateRow::default())
+                .unwrap();
+            let rl_cfg = ResourceLimitsConfigRow {
+                cpu_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: antelope_state::types::ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1_000,
+                    contract_rate: antelope_state::types::Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: antelope_state::types::Ratio {
+                        numerator: 1_000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            };
+            blk.put_resource_limits_config(&rl_cfg).unwrap();
+            blk.put_resource_limits_state(&ResourceLimitsStateRow {
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..ResourceLimitsStateRow::default()
+            })
+            .unwrap();
+            blk.record_block_summary(100, *gen_hs.block_id().as_bytes())
+                .unwrap();
+
+            for (acct, key_opt, code_opt) in [
+                (EOSIO_ACCOUNT, None, None),
+                (well_known_name("eosio.prods"), None, None),
+                (prod_a, Some(sk_a.public_key()), None),
+                (
+                    alice,
+                    Some(sk_alice.public_key()),
+                    Some((contract_wasm.as_slice(), contract_hash)),
+                ),
+            ] {
+                blk.put_account(&AccountRow {
+                    name: acct.as_u64(),
+                    creation_date: 0,
+                    abi: Vec::new(),
+                })
+                .unwrap();
+                let (code_hash, code_seq) = match code_opt {
+                    Some((bytes, hash)) => {
+                        blk.put_code(&CodeRow {
+                            code_hash: *hash.as_bytes(),
+                            vm_type: 0,
+                            vm_version: 0,
+                            code: bytes.to_vec(),
+                            code_ref_count: 1,
+                            first_block_used: 100,
+                        })
+                        .unwrap();
+                        (*hash.as_bytes(), 1u64)
+                    }
+                    None => ([0u8; 32], 0u64),
+                };
+                blk.put_account_metadata(&AccountMetadataRow {
+                    name: acct.as_u64(),
+                    recv_sequence: 0,
+                    auth_sequence: 0,
+                    code_sequence: code_seq,
+                    abi_sequence: 0,
+                    code_hash,
+                    last_code_update: 0,
+                    flags: if acct == EOSIO_ACCOUNT {
+                        ACCOUNT_FLAG_PRIVILEGED
+                    } else {
+                        0
+                    },
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+                blk.put_resource_limits(&ResourceLimitsRow {
+                    owner: acct.as_u64(),
+                    net_weight: -1,
+                    cpu_weight: -1,
+                    ram_bytes: -1,
+                })
+                .unwrap();
+                blk.put_resource_usage(&ResourceUsageRow {
+                    owner: acct.as_u64(),
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 0,
+                })
+                .unwrap();
+                if let Some(pk) = key_opt {
+                    let auth = StateAuth {
+                        threshold: 1,
+                        keys: vec![StateKeyWeight {
+                            key: wire_pubkey_to_state(&pk),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    };
+                    for perm in [well_known_name("owner"), well_known_name("active")] {
+                        blk.put_permission(&PermissionRow {
+                            parent: if perm == well_known_name("owner") {
+                                0
+                            } else {
+                                well_known_name("owner").as_u64()
+                            },
+                            owner: acct.as_u64(),
+                            name: perm.as_u64(),
+                            last_updated: 0,
+                            last_used: 0,
+                            auth: auth.clone(),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            blk.put_slot(
+                antelope_state::StorageSlot::BlockState,
+                antelope_state::SINGLETON_KEY.to_vec(),
+                bs_bytes.clone(),
+            )
+            .unwrap();
+            blk.commit_block(100, gen_hs.block_id()).unwrap();
+            state.commit_irreversible(100).unwrap();
+            state
+        };
+
+        let build_ctrl = || {
+            let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
+                spec.clone(),
+                build_state(),
+                ExecutionTier::Lockstep,
+                None,
+            )
+            .unwrap();
+            ctrl.set_contracts_console(true);
+            ctrl.set_subjective_billing_config(SubjectiveBillingConfig {
+                disable_subjective_billing: false,
+                disable_subjective_api_billing: false,
+                disable_subjective_p2p_billing: false,
+                subjective_account_max_failures_window_size: 10,
+                ..SubjectiveBillingConfig::default()
+            })
+            .unwrap();
+            ctrl
+        };
+
+        let ref_prefix =
+            u32::from_le_bytes(gen_hs.block_id().as_bytes()[8..12].try_into().unwrap());
+        let exp_sec =
+            (spec.timing.slot_to_timestamp_us(BlockSlot(101)).unwrap() / 1_000_000 + 60) as u32;
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: exp_sec,
+                ref_block_num: 100,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: alice,
+                name: well_known_name("write"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: well_known_name("active"),
+                }],
+                data: Vec::new(),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = sk_alice.sign_digest(&digest).unwrap();
+        let packed = PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap();
+
+        // 1. Speculative push: secondary-only timeout is a transient refusal (NOT billed,
+        //    NOT counted toward failures, NOT reported as divergence, retryable).
+        {
+            let mut ctrl = build_ctrl();
+            ctrl.inject_lockstep_secondary_timeouts(1);
+            let err = ctrl
+                .push_transaction_speculative(&packed, false)
+                .expect_err("speculative push must refuse on secondary-only timeout");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("lockstep secondary timeout"),
+                "expected secondary timeout reason, got: {msg}"
+            );
+            assert!(!msg.contains("lockstep divergence"), "{msg}");
+            assert_eq!(ctrl.wasm_cache_stats().lockstep_unverified_total, 0);
+            let snap = ctrl.subjective_billing_snapshot(Some(alice));
+            if let Some(acct) = snap.account {
+                assert_eq!(
+                    acct.subjective_cpu_bill_us, 0,
+                    "secondary-only timeout must not charge subjective CPU"
+                );
+                assert_eq!(
+                    acct.failures_in_window, 0,
+                    "secondary-only timeout must not increment failure counter"
+                );
+            }
+            // Retry succeeds once the transient secondary timeout clears.
+            let trace = ctrl
+                .push_transaction_speculative(&packed, false)
+                .expect("retry after secondary timeout must succeed");
+            assert_eq!(trace.action_traces[0].console, "ok");
+        }
+
+        // 2. Block production: secondary-only timeout defers transiently (`permanent == false`,
+        //    unbilled, state rolled back), then next block includes and commits cleanly.
+        let mut signer = LocalKeyStore::new();
+        signer.insert_block_key(sk_a.clone());
+        let mut producer = build_ctrl();
+        producer.inject_lockstep_secondary_timeouts(1);
+        let blk101 = producer
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(101),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![packed.clone()],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce_block must defer tx cleanly on secondary timeout");
+        assert!(blk101.included_trx_ids.is_empty());
+        assert_eq!(blk101.rejected_transactions.len(), 1);
+        assert!(
+            !blk101.rejected_transactions[0].permanent,
+            "secondary-only timeout during block production must be transient (retryable)"
+        );
+        assert!(
+            blk101.rejected_transactions[0]
+                .reason
+                .contains("lockstep secondary timeout"),
+            "{}",
+            blk101.rejected_transactions[0].reason
+        );
+        assert_eq!(producer.wasm_cache_stats().lockstep_unverified_total, 0);
+        if let Some(acct) = producer.subjective_billing_snapshot(Some(alice)).account {
+            assert_eq!(acct.decayed_failure_cpu_us, 0);
+            assert_eq!(acct.failures_in_window, 0);
+        }
+
+        let blk102 = producer
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot(102),
+                    expected_producer: Some(prod_a),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![packed],
+                    additional_protocol_feature_activations: Vec::new(),
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("retry in next block must include and commit tx");
+        assert_eq!(blk102.included_trx_ids.len(), 1);
+        assert_eq!(
+            blk102.detailed.transaction_traces[0].action_traces[0].console,
+            "ok"
+        );
+
+        // 3. Savanna block validation (`apply_block_detailed`): secondary-only timeout MUST NOT
+        //    reject the peer's block — accepts primary's outcome, matches `action_mroot`, and
+        //    increments `lockstep_unverified_total`.
+        let mut validator = build_ctrl();
+        validator
+            .apply_block_detailed(&blk101.raw_signed_block)
+            .expect("apply empty block 101");
+        validator.inject_lockstep_secondary_timeouts(1);
+        let validated = validator
+            .apply_block_detailed(&blk102.raw_signed_block)
+            .expect("block validation must accept primary outcome when secondary times out");
+        assert_eq!(
+            validated.outcome.action_mroot,
+            blk102.detailed.outcome.action_mroot
+        );
+        assert_eq!(validated.outcome.block_id, blk102.detailed.outcome.block_id);
+        assert_eq!(
+            validated.transaction_traces[0].action_traces[0].console,
+            "ok"
+        );
+        assert_eq!(validator.wasm_cache_stats().lockstep_unverified_total, 1);
+
+        // 4. Legacy DPoS validation (`LegacyBlockExecutor`) with `contracts_console = true`:
+        //    must both capture console output AND treat validation as non-speculative (accepting
+        //    primary on secondary-only timeout and incrementing `lockstep_unverified_total`).
+        let mut legacy_state = build_state();
+        let mut legacy_exec =
+            LegacyBlockExecutor::new(ExecutionTier::Lockstep, &WasmConfig::SPRING_DEFAULT, None)
+                .unwrap();
+        legacy_exec.set_contracts_console(true);
+        legacy_exec.inject_lockstep_secondary_timeouts(1);
+        let mut legacy_block = blk102.signed_block.clone();
+        legacy_block.signed_header.header.timestamp = BlockSlot(101);
+        legacy_block.signed_header.header.previous = gen_hs.block_id();
+        legacy_block.signed_header.header.header_extensions.clear();
+        let mut blk = legacy_state.open_block_session().unwrap();
+        let legacy_out = legacy_exec
+            .execute(
+                &mut blk,
+                &spec,
+                &FeatureSet::default(),
+                &legacy_block,
+                &gen_header,
+                &schedule,
+                &schedule,
+                false,
+            )
+            .expect("legacy block validation with contracts_console=true must accept primary on secondary timeout");
+        assert_eq!(
+            legacy_out.traces.transaction_traces[0].action_traces[0].console, "ok",
+            "contracts_console=true must capture prints during legacy block execution"
+        );
+        assert_eq!(legacy_exec.wasm_cache_stats().lockstep_unverified_total, 1);
     }
 }
 

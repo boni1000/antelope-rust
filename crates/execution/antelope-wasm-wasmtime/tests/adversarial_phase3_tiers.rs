@@ -2722,3 +2722,527 @@ fn prr075_undersized_os_thread_stack_never_crashes_and_strict_mode_rejects() {
         .join()
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
 }
+
+// =============================================================================
+// Issue #192: Lockstep deadline handling, prefix divergence, & secondary timeout
+// =============================================================================
+
+fn build_current_time_loop_wasm() -> Vec<u8> {
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([], [ValType::I64]);
+    types
+        .ty()
+        .function([ValType::I64, ValType::I64, ValType::I64], []);
+    module.section(&types);
+
+    let mut imports = ImportSection::new();
+    imports.import("env", "current_time", EntityType::Function(0));
+    module.section(&imports);
+
+    let mut funcs = FunctionSection::new();
+    funcs.function(1);
+    module.section(&funcs);
+
+    let mut mems = MemorySection::new();
+    mems.memory(MemoryType {
+        minimum: 1,
+        maximum: Some(2),
+        memory64: false,
+        shared: false,
+        page_size_log2: None,
+    });
+    module.section(&mems);
+
+    let mut exports = ExportSection::new();
+    exports.export("apply", ExportKind::Func, 1);
+    exports.export("memory", ExportKind::Memory, 0);
+    module.section(&exports);
+
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::Call(0));
+    f.instruction(&Instruction::Drop);
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    let mut code = CodeSection::new();
+    code.function(&f);
+    module.section(&code);
+
+    module.finish()
+}
+
+struct DeadlineHost {
+    deadline: Option<Instant>,
+    initial_trap: Option<TrapKind>,
+    trap_on_call_idx: Option<usize>,
+    calls: usize,
+}
+
+impl DeadlineHost {
+    fn with_budget(budget: Duration) -> Self {
+        Self {
+            deadline: Some(Instant::now() + budget),
+            initial_trap: None,
+            trap_on_call_idx: None,
+            calls: 0,
+        }
+    }
+
+    fn no_deadline() -> Self {
+        Self {
+            deadline: None,
+            initial_trap: None,
+            trap_on_call_idx: None,
+            calls: 0,
+        }
+    }
+}
+
+impl HostContext for DeadlineHost {
+    fn receiver(&self) -> Name {
+        Name::from_raw(1)
+    }
+
+    fn host_registry(&self) -> Option<&antelope_wasm_engine::HostFunctionRegistry> {
+        None
+    }
+
+    fn check_deadline(&self) -> Result<(), TrapKind> {
+        if let Some(trap) = &self.initial_trap {
+            return Err(trap.clone());
+        }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            return Err(TrapKind::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    fn call_host(
+        &mut self,
+        symbol: &str,
+        _args: &[u64],
+        _linear_memory: &mut [u8],
+    ) -> Result<Option<u64>, TrapKind> {
+        let idx = self.calls;
+        self.calls += 1;
+        if self.trap_on_call_idx == Some(idx) {
+            return Err(TrapKind::DeadlineExceeded);
+        }
+        self.check_deadline()?;
+        match symbol {
+            "current_time" => Ok(Some(1_700_000_000_000_000)),
+            "printi" => Ok(None),
+            other => Err(TrapKind::HostAbort {
+                message: format!("unexpected host call: {other}"),
+            }),
+        }
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScriptedEngine {
+    id: &'static str,
+    calls: Vec<(&'static str, Vec<u64>)>,
+    ignore_host_err: bool,
+    outcome: ExecutionOutcome,
+    observed_deadline_us: Option<Arc<AtomicU64>>,
+}
+
+impl WasmEngine for ScriptedEngine {
+    type Module = MockPrepared;
+
+    fn engine_id(&self) -> &'static str {
+        self.id
+    }
+
+    fn kind(&self) -> EngineKind {
+        EngineKind::Interpreter
+    }
+
+    fn memory_shrink_strategy(&self) -> MemoryShrinkStrategy {
+        MemoryShrinkStrategy::InterpreterFallback
+    }
+
+    fn prepare(&self, module: &RewrittenModule) -> Result<Self::Module, EngineError> {
+        Ok(MockPrepared {
+            hash: module.code_hash,
+            profile: module.profile,
+        })
+    }
+
+    fn execute(
+        &self,
+        _module: &Self::Module,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, EngineError> {
+        if let Some(slot) = &self.observed_deadline_us {
+            slot.store(invocation.deadline_us, Ordering::Relaxed);
+        }
+        let mut mem = vec![0u8; 65_536];
+        for (sym, args) in &self.calls {
+            if let Err(trap) = host.call_host(sym, args, &mut mem)
+                && !self.ignore_host_err
+            {
+                return Ok(ExecutionOutcome::Trapped(trap));
+            }
+        }
+        Ok(self.outcome.clone())
+    }
+}
+
+#[test]
+fn tiers_lockstep_deadline_handling_and_prefix_divergence() {
+    let cfg = WasmConfig::default();
+
+    // 1. Real wasmi + Winch AND triple-tier wasmi + Winch + OOP Cranelift on an infinite
+    //    `current_time()` host-call loop (Issue #192 exact repro): MUST agree on
+    //    `Trapped(DeadlineExceeded)` and NEVER return `LockstepDivergence`.
+    let loop_mod = rewrite_approach_b(&build_current_time_loop_wasm(), &cfg);
+    run_on_native_stack(&cfg, move || {
+        let dual = LockstepEngine::new_wasmi_winch(&cfg).expect("dual lockstep");
+        let dual_prep = dual.prepare(&loop_mod).expect("prepare dual");
+        let mut host_dual = DeadlineHost::with_budget(Duration::from_millis(20));
+        let dual_out = dual
+            .execute(
+                &dual_prep,
+                &make_invocation(0, &cfg, 20_000),
+                &mut host_dual,
+            )
+            .expect("dual lockstep must report DeadlineExceeded, not LockstepDivergence");
+        assert_eq!(
+            dual_out,
+            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
+        );
+        assert!(
+            host_dual.calls > 0,
+            "contract loop must have executed at least one host call before timing out"
+        );
+
+        let triple = LockstepEngine::with_cranelift(
+            make_wasmi_engine(&cfg),
+            WasmtimeEngine::winch(&cfg).expect("winch"),
+            make_cranelift_engine(&cfg, 30_000),
+        );
+        let triple_prep = triple.prepare(&loop_mod).expect("prepare triple");
+        let mut host_triple = DeadlineHost::with_budget(Duration::from_millis(20));
+        let triple_out = triple
+            .execute(
+                &triple_prep,
+                &make_invocation(0, &cfg, 20_000),
+                &mut host_triple,
+            )
+            .expect("triple lockstep (wasmi+winch+cranelift) must report DeadlineExceeded");
+        assert_eq!(
+            triple_out,
+            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
+        );
+        assert!(host_triple.calls > 0);
+    });
+
+    // Helper rewritten module for scripted lockstep pair cases.
+    let dummy_mod = rewrite_approach_b(&build_simple_host_call_wasm(false), &cfg);
+    let primary_timeout_after_3 = ScriptedEngine {
+        id: "primary-mock",
+        calls: vec![
+            ("printi", vec![1]),
+            ("printi", vec![2]),
+            ("printi", vec![3]),
+        ],
+        ignore_host_err: false,
+        outcome: ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+        observed_deadline_us: None,
+    };
+
+    // 2a. Primary timeout + shared-prefix arg divergence MUST STILL return LockstepDivergence.
+    {
+        let secondary = ScriptedEngine {
+            id: "secondary-bad-arg",
+            calls: vec![("printi", vec![1]), ("printi", vec![999])],
+            ignore_host_err: true,
+            outcome: ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+            observed_deadline_us: None,
+        };
+        let pair = LockstepPair::new(primary_timeout_after_3.clone(), secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost::no_deadline();
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::LockstepDivergence { .. }),
+            "prefix divergence before timeout must stay LockstepDivergence, got {err:?}"
+        );
+    }
+
+    // 2b & 2c. Primary timeout after N=3 calls + secondary finishes deterministically at M < N
+    //          (either Completed or non-deadline trap) MUST return LockstepDivergence.
+    for early_outcome in [
+        ExecutionOutcome::Completed,
+        ExecutionOutcome::Trapped(TrapKind::Unreachable),
+    ] {
+        let secondary = ScriptedEngine {
+            id: "secondary-short-prefix",
+            calls: vec![("printi", vec![1]), ("printi", vec![2])],
+            ignore_host_err: false,
+            outcome: early_outcome.clone(),
+            observed_deadline_us: None,
+        };
+        let pair = LockstepPair::new(primary_timeout_after_3.clone(), secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost::no_deadline();
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::LockstepDivergence { .. }),
+            "early deterministic termination ({early_outcome:?}) at M<N must be LockstepDivergence, got {err:?}"
+        );
+    }
+
+    // 2d. Secondary reaches call N (receives host-injected DeadlineExceeded at prefix end)
+    //     but ignores it and returns Completed -> MUST return LockstepDivergence.
+    {
+        let secondary = ScriptedEngine {
+            id: "secondary-ignores-prefix-stop",
+            calls: vec![
+                ("printi", vec![1]),
+                ("printi", vec![2]),
+                ("printi", vec![3]),
+                ("printi", vec![4]),
+            ],
+            ignore_host_err: true,
+            outcome: ExecutionOutcome::Completed,
+            observed_deadline_us: None,
+        };
+        let pair = LockstepPair::new(primary_timeout_after_3.clone(), secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost::no_deadline();
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::LockstepDivergence { .. }),
+            "ignoring prefix-end DeadlineExceeded must be LockstepDivergence, got {err:?}"
+        );
+    }
+
+    // 2e. Primary timed out via initial_deadline_trap before entry, secondary ignores it and
+    //     returns Completed -> MUST return LockstepDivergence.
+    {
+        let primary = ScriptedEngine {
+            id: "primary-initial-timeout",
+            calls: vec![],
+            ignore_host_err: false,
+            outcome: ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+            observed_deadline_us: None,
+        };
+        let secondary = ScriptedEngine {
+            id: "secondary-ignores-initial",
+            calls: vec![],
+            ignore_host_err: false,
+            outcome: ExecutionOutcome::Completed,
+            observed_deadline_us: None,
+        };
+        let pair = LockstepPair::new(primary, secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost {
+            deadline: None,
+            initial_trap: Some(TrapKind::DeadlineExceeded),
+            trap_on_call_idx: None,
+            calls: 0,
+        };
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::LockstepDivergence { .. }),
+            "ignoring initial_deadline_trap must be LockstepDivergence, got {err:?}"
+        );
+    }
+
+    // 2f. Primary timed out INSIDE host call #2, secondary ignores Err(DeadlineExceeded) on
+    //     call #2 and returns Completed -> MUST return LockstepDivergence.
+    {
+        let secondary = ScriptedEngine {
+            id: "secondary-ignores-host-deadline",
+            calls: vec![
+                ("printi", vec![1]),
+                ("printi", vec![2]),
+                ("printi", vec![3]),
+            ],
+            ignore_host_err: true,
+            outcome: ExecutionOutcome::Completed,
+            observed_deadline_us: None,
+        };
+        let pair = LockstepPair::new(primary_timeout_after_3.clone(), secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost {
+            deadline: None,
+            initial_trap: None,
+            trap_on_call_idx: Some(2),
+            calls: 0,
+        };
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::LockstepDivergence { .. }),
+            "ignoring host-call DeadlineExceeded must be LockstepDivergence, got {err:?}"
+        );
+    }
+
+    // 3. Primary timed out in WASM after N=3 calls; all valid secondary outcomes agree on
+    //    Ok(Trapped(DeadlineExceeded)) and keep original deadline_us (no 4x inflation):
+    //    (3a) secondary tries call #3 -> prefix-end DeadlineExceeded,
+    //    (3b) secondary times out early at M=2 < N,
+    //    (3c) faster secondary finishes Completed at M=N without a 4th call,
+    //    (3d) faster secondary traps Unreachable at M=N without a 4th call.
+    type AgreeCase = (
+        &'static str,
+        Vec<(&'static str, Vec<u64>)>,
+        ExecutionOutcome,
+    );
+    let cases_agree: Vec<AgreeCase> = vec![
+        (
+            "prefix_stop_call_4",
+            vec![
+                ("printi", vec![1]),
+                ("printi", vec![2]),
+                ("printi", vec![3]),
+                ("printi", vec![4]),
+            ],
+            ExecutionOutcome::Completed,
+        ),
+        (
+            "early_deadline_m_lt_n",
+            vec![("printi", vec![1]), ("printi", vec![2])],
+            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+        ),
+        (
+            "faster_completed_at_n",
+            vec![
+                ("printi", vec![1]),
+                ("printi", vec![2]),
+                ("printi", vec![3]),
+            ],
+            ExecutionOutcome::Completed,
+        ),
+        (
+            "faster_wasm_trap_at_n",
+            vec![
+                ("printi", vec![1]),
+                ("printi", vec![2]),
+                ("printi", vec![3]),
+            ],
+            ExecutionOutcome::Trapped(TrapKind::Unreachable),
+        ),
+    ];
+    for (label, calls, outcome) in cases_agree {
+        let observed = Arc::new(AtomicU64::new(0));
+        let secondary = ScriptedEngine {
+            id: "secondary-agree",
+            calls,
+            ignore_host_err: false,
+            outcome,
+            observed_deadline_us: Some(Arc::clone(&observed)),
+        };
+        let pair = LockstepPair::new(primary_timeout_after_3.clone(), secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost::no_deadline();
+        let out = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_or_else(|e| panic!("case {label} should agree on DeadlineExceeded, got {e:?}"));
+        assert_eq!(out, ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+        assert_eq!(
+            observed.load(Ordering::Relaxed),
+            25_000,
+            "case {label}: primary timeout must not multiply secondary deadline"
+        );
+    }
+
+    // 4a. Secondary-only timeout when primary completed deterministically: MUST receive 4x
+    //     deadline headroom and return EngineError::LockstepSecondaryTimeout carrying
+    //     primary_outcome (NOT LockstepDivergence, NOT Ok).
+    {
+        let primary = ScriptedEngine {
+            id: "primary-completed",
+            calls: vec![("printi", vec![1]), ("printi", vec![2])],
+            ignore_host_err: false,
+            outcome: ExecutionOutcome::Completed,
+            observed_deadline_us: None,
+        };
+        let observed = Arc::new(AtomicU64::new(0));
+        let secondary = ScriptedEngine {
+            id: "secondary-timed-out",
+            calls: vec![("printi", vec![1])],
+            ignore_host_err: false,
+            outcome: ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+            observed_deadline_us: Some(Arc::clone(&observed)),
+        };
+        let pair = LockstepPair::new(primary, secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost::no_deadline();
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert_eq!(
+            observed.load(Ordering::Relaxed),
+            100_000,
+            "deterministic primary must grant 4x deadline headroom to secondary replay"
+        );
+        assert!(
+            matches!(
+                err,
+                EngineError::LockstepSecondaryTimeout {
+                    primary_outcome: ExecutionOutcome::Completed,
+                    ..
+                }
+            ),
+            "secondary-only timeout must return LockstepSecondaryTimeout, got {err:?}"
+        );
+    }
+
+    // 4b. Buggy primary ignores initial_deadline_trap (returns Completed) while secondary honors
+    //     it (returns DeadlineExceeded) -> MUST be LockstepDivergence, NOT LockstepSecondaryTimeout.
+    {
+        let primary = ScriptedEngine {
+            id: "primary-ignores-initial",
+            calls: vec![],
+            ignore_host_err: false,
+            outcome: ExecutionOutcome::Completed,
+            observed_deadline_us: None,
+        };
+        let secondary = ScriptedEngine {
+            id: "secondary-honors-initial",
+            calls: vec![],
+            ignore_host_err: false,
+            outcome: ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+            observed_deadline_us: None,
+        };
+        let pair = LockstepPair::new(primary, secondary);
+        let prep = pair.prepare(&dummy_mod).unwrap();
+        let mut host = DeadlineHost {
+            deadline: None,
+            initial_trap: Some(TrapKind::DeadlineExceeded),
+            trap_on_call_idx: None,
+            calls: 0,
+        };
+        let err = pair
+            .execute(&prep, &make_invocation(0, &cfg, 25_000), &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::LockstepDivergence { .. }),
+            "primary ignoring initial_deadline_trap must be LockstepDivergence, got {err:?}"
+        );
+    }
+}
