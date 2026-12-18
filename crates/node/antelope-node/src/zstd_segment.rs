@@ -75,15 +75,17 @@
 //! - Strict decompression-bomb defense via `Read::take(limit + 1)`, bounded Zstd window size,
 //!   exact length checks, trailing-byte rejection, and xxHash64 Zstd content-checksum verification.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::Checksum256;
+#[cfg(any(test, not(feature = "libzstd")))]
 use ruzstd::decoding::StreamingDecoder;
 use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 use thiserror::Error;
@@ -193,6 +195,13 @@ const MAX_CHUNK_COMPRESSED_BYTES: u64 = (MAX_ZSTD_SHIP_PAYLOAD_BYTES as u64) + 1
 pub(crate) const MAX_CHUNK_TOTAL_PAYLOAD_BYTES: usize = MAX_ZSTD_SHIP_PAYLOAD_BYTES;
 const MAX_ZSTD_DECODER_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_ZSTD_DECODER_WINDOW_BYTES: u64 = 128 * 1024;
+/// Standard RFC 8878 Zstandard frame magic (`0xFD2FB528` little-endian).
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+/// Bulk repack write buffer flush thresholds for `active.zseg` / `active.zidx`.
+const BULK_DATA_BUF_FLUSH_BYTES: usize = 4 * 1024 * 1024;
+const BULK_ZIDX_BUF_FLUSH_BYTES: usize = 256 * 1024;
+/// Maximum retained thread-local scratch capacity per stream buffer before shrinking.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -730,43 +739,139 @@ impl AtomicReadMetrics {
 // Low-level RFC 8878 Zstandard compression & bomb-guarded decompression
 // ---------------------------------------------------------------------------
 
-/// Compresses `input` into a single standard RFC 8878 Zstandard frame using pure-Rust `ruzstd`.
-///
-/// Level `0` emits a valid uncompressed RFC 8878 frame (`CompressionLevel::Uncompressed`);
-/// levels `1..=19` use `CompressionLevel::Fastest` (MIT pure-Rust, zero `unsafe`).
-/// With `ruzstd`'s default `hash` feature enabled, every frame carries an xxHash64 content
-/// checksum verified on decode.
-#[must_use]
-pub fn zstd_compress_frame(input: &[u8], level: u8) -> Vec<u8> {
+/// Pure-Rust `ruzstd` RFC 8878 frame encoder (used for `level == 0` uncompressed frames,
+/// `--no-default-features` fallback builds, and cross-codec parity testing).
+pub(crate) fn zstd_compress_frame_ruzstd_into(input: &[u8], level: u8, output: &mut Vec<u8>) {
+    output.clear();
     let zstd_level = if level == 0 {
         CompressionLevel::Uncompressed
     } else {
         CompressionLevel::Fastest
     };
-    let mut output = Vec::with_capacity((input.len() / 2).max(64));
+    let needed = if level == 0 {
+        input.len().saturating_add(64)
+    } else {
+        (input.len() / 2).max(64)
+    };
+    if output.capacity() < needed {
+        output.reserve(needed - output.capacity());
+    }
     let mut compressor = FrameCompressor::new(zstd_level);
     compressor.set_source(input);
-    compressor.set_drain(&mut output);
+    compressor.set_drain(output);
     compressor.compress();
+}
+
+#[cfg(feature = "libzstd")]
+struct LibzstdCctxPool {
+    cctx: zstd_safe::CCtx<'static>,
+    cached_level: i32,
+}
+
+#[cfg(feature = "libzstd")]
+struct LibzstdDctxPool {
+    dctx: zstd_safe::DCtx<'static>,
+    scratch: Vec<u8>,
+}
+
+#[cfg(feature = "libzstd")]
+thread_local! {
+    static LIBZSTD_CCTX: RefCell<LibzstdCctxPool> = RefCell::new({
+        let mut cctx = zstd_safe::CCtx::create();
+        cctx.set_parameter(zstd_safe::CParameter::ChecksumFlag(true))
+            .expect("enable libzstd xxHash64 content checksum");
+        cctx.set_parameter(zstd_safe::CParameter::CompressionLevel(3))
+            .expect("set initial libzstd compression level");
+        LibzstdCctxPool {
+            cctx,
+            cached_level: 3,
+        }
+    });
+
+    static LIBZSTD_DCTX: RefCell<LibzstdDctxPool> = RefCell::new(LibzstdDctxPool {
+        dctx: zstd_safe::DCtx::create(),
+        scratch: vec![0u8; 64 * 1024],
+    });
+}
+
+/// Bundled `libzstd` (`zstd-sys =2.2.0+zstd.1.6.0`) RFC 8878 frame encoder with pooled `CCtx`
+/// and xxHash64 content checksums. Level `0` emits a valid uncompressed RFC 8878 frame with
+/// content checksum; levels `1..=19` use real `libzstd` compression levels.
+#[cfg(feature = "libzstd")]
+pub(crate) fn zstd_compress_frame_libzstd_into(input: &[u8], level: u8, output: &mut Vec<u8>) {
+    if level == 0 {
+        zstd_compress_frame_ruzstd_into(input, 0, output);
+        return;
+    }
+    let clamped = i32::from(level.min(19));
+    output.clear();
+    let bound = zstd_safe::compress_bound(input.len());
+    output.reserve(bound);
+    LIBZSTD_CCTX.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        pool.cctx
+            .reset(zstd_safe::ResetDirective::SessionOnly)
+            .expect("reset libzstd CCtx session");
+        if pool.cached_level != clamped {
+            pool.cctx
+                .set_parameter(zstd_safe::CParameter::CompressionLevel(clamped))
+                .expect("set libzstd compression level");
+            // Keep level 19 within `MAX_ZSTD_DECODER_WINDOW_BYTES` (64 MiB = 2^26) so every
+            // encoded frame is guaranteed decodable on both libzstd and ruzstd; lower levels use
+            // their fast native default (`WindowLog(0)` <= 32 MiB).
+            let max_wlog = if clamped >= 19 { 26 } else { 0 };
+            pool.cctx
+                .set_parameter(zstd_safe::CParameter::WindowLog(max_wlog))
+                .expect("set libzstd window log cap");
+            pool.cctx
+                .set_parameter(zstd_safe::CParameter::ChecksumFlag(true))
+                .expect("set libzstd checksum flag");
+            pool.cached_level = clamped;
+        }
+        pool.cctx
+            .compress2(output, input)
+            .expect("libzstd compress2 into compress_bound buffer");
+    });
+}
+
+/// Compresses `input` into `output` as a single standard RFC 8878 Zstandard frame with an
+/// xxHash64 content checksum.
+pub(crate) fn zstd_compress_frame_into(input: &[u8], level: u8, output: &mut Vec<u8>) {
+    #[cfg(feature = "libzstd")]
+    {
+        zstd_compress_frame_libzstd_into(input, level, output);
+    }
+    #[cfg(not(feature = "libzstd"))]
+    {
+        zstd_compress_frame_ruzstd_into(input, level, output);
+    }
+}
+
+/// Compresses `input` into a single standard RFC 8878 Zstandard frame with an xxHash64 content
+/// checksum verified on decode.
+///
+/// Level `0` emits a valid uncompressed RFC 8878 frame; levels `1..=19` compress using bundled
+/// `libzstd` when the default `libzstd` feature is enabled (or pure-Rust `ruzstd` under
+/// `--no-default-features`).
+#[must_use]
+pub fn zstd_compress_frame(input: &[u8], level: u8) -> Vec<u8> {
+    let mut output = Vec::new();
+    zstd_compress_frame_into(input, level, &mut output);
     output
 }
 
-/// Decompresses a single RFC 8878 Zstandard frame with strict decompression-bomb protection.
-///
-/// Enforces:
-/// - Non-empty input frame.
-/// - Bounded Zstd window allocation (`<= 64 MiB`).
-/// - Strict `Read::take(cap + 1)` bound so malicious bombs abort immediately without OOM.
-/// - Exact output length verification when `expected_len` is supplied.
-/// - Complete frame termination (`is_finished()`) and zero trailing garbage bytes.
-/// - Zstd content checksum verification whenever the frame carries a content checksum.
-pub fn zstd_decompress_frame_bounded(
+fn validate_zstd_frame_prefix(
     compressed: &[u8],
     max_bytes: usize,
     expected_len: Option<usize>,
-) -> Result<Vec<u8>, ZstdSegmentError> {
+) -> Result<(usize, u64), ZstdSegmentError> {
     if compressed.is_empty() {
         return Err(ZstdSegmentError::Corrupt("empty Zstd frame slice".into()));
+    }
+    if compressed.len() < 5 || compressed[0..4] != ZSTD_FRAME_MAGIC {
+        return Err(ZstdSegmentError::Corrupt(
+            "invalid Zstd frame magic header".into(),
+        ));
     }
     if let Some(exp) = expected_len
         && exp > max_bytes
@@ -778,6 +883,86 @@ pub fn zstd_decompress_frame_bounded(
     let cap = expected_len.map_or(max_bytes, |exp| exp.min(max_bytes));
     let max_window =
         (cap as u64).clamp(MIN_ZSTD_DECODER_WINDOW_BYTES, MAX_ZSTD_DECODER_WINDOW_BYTES);
+
+    // Enforce exact RFC 8878 window-size bound before allocating or entering either decoder backend.
+    let fhd = compressed[4];
+    let single_segment = (fhd & 0x20) != 0;
+    if !single_segment {
+        let Some(&wd) = compressed.get(5) else {
+            return Err(ZstdSegmentError::Corrupt(
+                "truncated Zstd frame window descriptor".into(),
+            ));
+        };
+        let exponent = u32::from(wd >> 3);
+        let mantissa = u64::from(wd & 7);
+        let window_base = 1u64
+            .checked_shl(10 + exponent)
+            .ok_or_else(|| ZstdSegmentError::Corrupt("Zstd frame window size overflow".into()))?;
+        let window_size = window_base.saturating_add((window_base / 8).saturating_mul(mantissa));
+        if window_size > max_window {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "Zstd decompression bomb rejected: frame window {window_size} exceeds limit of {max_window} bytes"
+            )));
+        }
+    } else {
+        // RFC 8878 §3.1.1.1.2: when Single_Segment_Flag == 1, Window_Size == Frame_Content_Size.
+        let did_len: usize = match fhd & 0x03 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let fcs_flag = fhd >> 6;
+        let fcs_len: usize = match fcs_flag {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        let fcs_off = 5 + did_len;
+        let Some(fcs_bytes) = compressed.get(fcs_off..fcs_off + fcs_len) else {
+            return Err(ZstdSegmentError::Corrupt(
+                "truncated Zstd frame content size header".into(),
+            ));
+        };
+        let fcs: u64 = match fcs_flag {
+            0 => u64::from(fcs_bytes[0]),
+            1 => u64::from(u16::from_le_bytes([fcs_bytes[0], fcs_bytes[1]])) + 256,
+            2 => u64::from(u32::from_le_bytes([
+                fcs_bytes[0],
+                fcs_bytes[1],
+                fcs_bytes[2],
+                fcs_bytes[3],
+            ])),
+            _ => u64::from_le_bytes([
+                fcs_bytes[0],
+                fcs_bytes[1],
+                fcs_bytes[2],
+                fcs_bytes[3],
+                fcs_bytes[4],
+                fcs_bytes[5],
+                fcs_bytes[6],
+                fcs_bytes[7],
+            ]),
+        };
+        if fcs > max_window {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "Zstd decompression bomb rejected: frame window {fcs} exceeds limit of {max_window} bytes"
+            )));
+        }
+    }
+
+    Ok((cap, max_window))
+}
+
+/// Pure-Rust `ruzstd` bomb-guarded RFC 8878 frame decoder.
+#[cfg(any(test, not(feature = "libzstd")))]
+pub(crate) fn zstd_decompress_frame_bounded_ruzstd(
+    compressed: &[u8],
+    max_bytes: usize,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, ZstdSegmentError> {
+    let (cap, max_window) = validate_zstd_frame_prefix(compressed, max_bytes, expected_len)?;
 
     let decoder = StreamingDecoder::new_with_max_window_size(compressed, max_window)
         .map_err(|err| ZstdSegmentError::Corrupt(format!("invalid Zstd frame header: {err}")))?;
@@ -814,6 +999,19 @@ pub fn zstd_decompress_frame_bounded(
             inner.get_ref().len()
         )));
     }
+    // RFC 8878 Section 3.1.1.1.1: Frame_Content_Size is present when Single_Segment_Flag == 1
+    // or Frame_Content_Size_Flag != 0. Reject frames whose declared size disagrees with decoded output.
+    let fhd = compressed[4];
+    let has_fcs = (fhd & 0x20) != 0 || (fhd >> 6) != 0;
+    if has_fcs {
+        let declared = inner.decoder.content_size();
+        if declared != out.len() as u64 {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "Zstd declared frame content size mismatch: declared {declared}, decoded {}",
+                out.len()
+            )));
+        }
+    }
     if let Some(stored_checksum) = inner.decoder.get_checksum_from_data() {
         let computed = inner.decoder.get_calculated_checksum().ok_or_else(|| {
             ZstdSegmentError::Corrupt("missing calculated Zstd content checksum".into())
@@ -826,6 +1024,124 @@ pub fn zstd_decompress_frame_bounded(
     }
 
     Ok(out)
+}
+
+/// Bundled `libzstd` bomb-guarded streaming RFC 8878 frame decoder.
+///
+/// Security invariant: NEVER sizes allocations from the frame header's declared
+/// `Frame_Content_Size`. Streams through a fixed 64 KiB thread-local buffer against the exact
+/// same hard byte cap, window bound, single-frame/zero-trailing-bytes check, and xxHash64
+/// content-checksum verification as the `ruzstd` backend.
+#[cfg(feature = "libzstd")]
+pub(crate) fn zstd_decompress_frame_bounded_libzstd(
+    compressed: &[u8],
+    max_bytes: usize,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, ZstdSegmentError> {
+    let (cap, max_window) = validate_zstd_frame_prefix(compressed, max_bytes, expected_len)?;
+    // `validate_zstd_frame_prefix` already enforced the exact RFC 8878 `window_size <= max_window`
+    // bound; set `WindowLogMax` to `ceil(log2(max_window))` so valid frames up to `max_window`
+    // are always accepted by libzstd.
+    let window_log = max_window
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(17, 26);
+
+    LIBZSTD_DCTX.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let LibzstdDctxPool { dctx, scratch } = &mut *pool;
+        dctx.reset(zstd_safe::ResetDirective::SessionAndParameters)
+            .map_err(|code| {
+                ZstdSegmentError::Corrupt(format!(
+                    "libzstd DCtx reset failed: {}",
+                    zstd_safe::get_error_name(code)
+                ))
+            })?;
+        dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(window_log))
+            .map_err(|code| {
+                ZstdSegmentError::Corrupt(format!(
+                    "libzstd WindowLogMax failed: {}",
+                    zstd_safe::get_error_name(code)
+                ))
+            })?;
+
+        let mut in_buf = zstd_safe::InBuffer::around(compressed);
+        let mut out = Vec::with_capacity(cap.min(64 * 1024));
+
+        loop {
+            let prev_in = in_buf.pos();
+            let mut out_buf = zstd_safe::OutBuffer::around(&mut scratch[..]);
+            let remaining = dctx
+                .decompress_stream(&mut out_buf, &mut in_buf)
+                .map_err(|code| {
+                    let name = zstd_safe::get_error_name(code);
+                    if name.contains("too much memory") {
+                        ZstdSegmentError::Corrupt(format!(
+                            "Zstd decompression bomb rejected: frame window exceeds limit of {max_window} bytes ({name})"
+                        ))
+                    } else {
+                        ZstdSegmentError::Corrupt(format!("Zstd frame decode failed: {name}"))
+                    }
+                })?;
+            let written = out_buf.as_slice();
+            if out.len().saturating_add(written.len()) > cap {
+                return Err(ZstdSegmentError::Corrupt(format!(
+                    "Zstd decompression bomb rejected: output exceeded limit of {cap} bytes"
+                )));
+            }
+            out.extend_from_slice(written);
+
+            if remaining == 0 {
+                if in_buf.pos() != compressed.len() {
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "trailing {} unconsumed byte(s) after Zstd frame",
+                        compressed.len() - in_buf.pos()
+                    )));
+                }
+                break;
+            }
+            if in_buf.pos() == prev_in && written.is_empty() {
+                return Err(ZstdSegmentError::Corrupt(
+                    "truncated Zstd frame (decoder did not reach end-of-frame)".into(),
+                ));
+            }
+        }
+
+        if let Some(exp) = expected_len
+            && out.len() != exp
+        {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "Zstd decompressed payload length mismatch: expected {exp}, got {}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    })
+}
+
+/// Decompresses a single RFC 8878 Zstandard frame with strict decompression-bomb protection.
+///
+/// Enforces:
+/// - Non-empty input frame with standard RFC 8878 Zstd magic.
+/// - Bounded Zstd window allocation (`<= 64 MiB`).
+/// - Streaming decode strictly capped at `cap` (never allocating from untrusted declared content size).
+/// - Exact output length verification when `expected_len` is supplied.
+/// - Declared `Frame_Content_Size` verification when present in the frame header.
+/// - Complete frame termination and zero trailing garbage bytes.
+/// - Zstd content checksum verification whenever the frame carries a content checksum.
+pub fn zstd_decompress_frame_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, ZstdSegmentError> {
+    #[cfg(feature = "libzstd")]
+    {
+        zstd_decompress_frame_bounded_libzstd(compressed, max_bytes, expected_len)
+    }
+    #[cfg(not(feature = "libzstd"))]
+    {
+        zstd_decompress_frame_bounded_ruzstd(compressed, max_bytes, expected_len)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1779,11 +2095,150 @@ pub(crate) fn sync_all_calls_for_test() -> u64 {
 #[inline]
 fn trace_durability(_event: &'static str) {}
 
+#[derive(Clone, Copy)]
+struct ChunkRecordView<'a> {
+    block_num: u32,
+    block_id: Checksum256,
+    prev_block_id: Option<Checksum256>,
+    last_irreversible: BlockPosition,
+    raw_block: Option<&'a [u8]>,
+    traces: Option<&'a [u8]>,
+    deltas: Option<&'a [u8]>,
+    finality_data: Option<&'a [u8]>,
+}
+
+impl<'a> ChunkRecordView<'a> {
+    fn from_stored(rec: &'a StoredRecord) -> Self {
+        Self {
+            block_num: rec.block_num,
+            block_id: rec.block_id,
+            prev_block_id: rec.prev_block_id,
+            last_irreversible: rec.last_irreversible,
+            raw_block: rec.raw_block.as_deref(),
+            traces: rec.traces.as_deref(),
+            deltas: rec.deltas.as_deref(),
+            finality_data: rec.finality_data.as_deref(),
+        }
+    }
+
+    fn from_ship(
+        rec: &'a ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        enabled_streams: StreamMask,
+    ) -> Self {
+        Self {
+            block_num: rec.block_num,
+            block_id: rec.block_id,
+            prev_block_id: rec.prev_block_id,
+            last_irreversible,
+            raw_block: if enabled_streams.contains(StreamMask::RAW_BLOCK) {
+                rec.raw_block.as_deref()
+            } else {
+                None
+            },
+            traces: if enabled_streams.contains(StreamMask::TRACES) {
+                rec.traces.as_deref()
+            } else {
+                None
+            },
+            deltas: if enabled_streams.contains(StreamMask::DELTAS) {
+                rec.deltas.as_deref()
+            } else {
+                None
+            },
+            finality_data: if enabled_streams.contains(StreamMask::FINALITY_DATA) {
+                rec.finality_data.as_deref()
+            } else {
+                None
+            },
+        }
+    }
+
+    fn record_flags(&self) -> u16 {
+        let mut flags = 0u16;
+        if self.prev_block_id.is_some() {
+            flags |= REC_FLAG_HAS_PREV_BLOCK_ID;
+        }
+        if self.raw_block.is_some() {
+            flags |= REC_FLAG_HAS_RAW_BLOCK;
+        }
+        if self.traces.is_some() {
+            flags |= REC_FLAG_HAS_TRACES;
+        }
+        if self.deltas.is_some() {
+            flags |= REC_FLAG_HAS_DELTAS;
+        }
+        if self.finality_data.is_some() {
+            flags |= REC_FLAG_HAS_FINALITY_DATA;
+        }
+        flags
+    }
+
+    fn stream_lens(&self) -> [usize; 4] {
+        [
+            self.raw_block.map_or(0, <[u8]>::len),
+            self.traces.map_or(0, <[u8]>::len),
+            self.deltas.map_or(0, <[u8]>::len),
+            self.finality_data.map_or(0, <[u8]>::len),
+        ]
+    }
+}
+
+#[derive(Default)]
+struct ChunkEncodeScratch {
+    meta_plain: Vec<u8>,
+    raw_buf: Vec<u8>,
+    trace_buf: Vec<u8>,
+    delta_buf: Vec<u8>,
+    finality_buf: Vec<u8>,
+    meta_zstd: Vec<u8>,
+    raw_zstd: Vec<u8>,
+    trace_zstd: Vec<u8>,
+    delta_zstd: Vec<u8>,
+    finality_zstd: Vec<u8>,
+}
+
+impl ChunkEncodeScratch {
+    fn reset_and_trim(&mut self) {
+        fn trim_buf(buf: &mut Vec<u8>) {
+            buf.clear();
+            if buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+                buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+            }
+        }
+        trim_buf(&mut self.meta_plain);
+        trim_buf(&mut self.raw_buf);
+        trim_buf(&mut self.trace_buf);
+        trim_buf(&mut self.delta_buf);
+        trim_buf(&mut self.finality_buf);
+        trim_buf(&mut self.meta_zstd);
+        trim_buf(&mut self.raw_zstd);
+        trim_buf(&mut self.trace_zstd);
+        trim_buf(&mut self.delta_zstd);
+        trim_buf(&mut self.finality_zstd);
+    }
+}
+
+thread_local! {
+    static CHUNK_ENCODE_SCRATCH: RefCell<ChunkEncodeScratch> =
+        RefCell::new(ChunkEncodeScratch::default());
+}
+
 /// Packs `records` (`1..=frame_blocks`) into a complete serialized columnar Zstd chunk
 /// (`[32B header][meta_zstd][raw_zstd][trace_zstd][delta_zstd][finality_zstd][8B trailer]`).
 fn encode_chunk_frame(
     kind: SegmentKind,
     records: &[StoredRecord],
+    compression_level: u8,
+) -> Result<(ChunkHeader, Vec<u8>), ZstdSegmentError> {
+    let views: Vec<ChunkRecordView<'_>> =
+        records.iter().map(ChunkRecordView::from_stored).collect();
+    encode_chunk_frame_views(kind, &views, compression_level)
+}
+
+fn encode_chunk_frame_views(
+    kind: SegmentKind,
+    records: &[ChunkRecordView<'_>],
     compression_level: u8,
 ) -> Result<(ChunkHeader, Vec<u8>), ZstdSegmentError> {
     if records.is_empty() || records.len() > MAX_FRAME_BLOCKS as usize {
@@ -1796,159 +2251,198 @@ fn encode_chunk_frame(
     let block_count = records.len() as u16;
     let mut stream_mask = StreamMask::NONE;
 
-    let mut raw_buf = Vec::new();
-    let mut trace_buf = Vec::new();
-    let mut delta_buf = Vec::new();
-    let mut finality_buf = Vec::new();
-
-    let mut meta_plain = Vec::with_capacity(expected_meta_uncompressed_len(kind, block_count));
-    meta_plain.extend_from_slice(&block_count.to_le_bytes());
-    match kind {
-        SegmentKind::Blocks => {
-            meta_plain.extend_from_slice(&BLOCK_META_KIND_TAG.to_le_bytes());
-            stream_mask = StreamMask::RAW_BLOCK;
-            for (idx, rec) in records.iter().enumerate() {
-                let expected_bn = first_bn.saturating_add(idx as u32);
-                if rec.block_num != expected_bn {
-                    return Err(ZstdSegmentError::NonContiguous {
-                        expected: expected_bn,
-                        actual: rec.block_num,
-                    });
-                }
-                let raw = rec.raw_block.as_deref().unwrap_or(&[]);
-                let raw_len = u32::try_from(raw.len()).map_err(|_| {
-                    ZstdSegmentError::Corrupt("raw_block length exceeds u32::MAX".into())
-                })?;
-                meta_plain.extend_from_slice(rec.block_id.as_bytes());
-                meta_plain.extend_from_slice(&raw_len.to_le_bytes());
-                raw_buf.extend_from_slice(raw);
-            }
+    // Pre-compute exact stream totals so concatenation never reallocates.
+    let mut raw_total = 0usize;
+    let mut trace_total = 0usize;
+    let mut delta_total = 0usize;
+    let mut finality_total = 0usize;
+    for rec in records {
+        if let Some(b) = rec.raw_block {
+            raw_total = raw_total.saturating_add(b.len());
         }
-        SegmentKind::Ship => {
-            meta_plain.extend_from_slice(&SHIP_META_KIND_TAG.to_le_bytes());
-            for (idx, rec) in records.iter().enumerate() {
-                let expected_bn = first_bn.saturating_add(idx as u32);
-                if rec.block_num != expected_bn {
-                    return Err(ZstdSegmentError::NonContiguous {
-                        expected: expected_bn,
-                        actual: rec.block_num,
-                    });
-                }
-                let rec_flags = rec.record_flags();
-                let raw_len = match &rec.raw_block {
-                    Some(b) => {
-                        stream_mask = stream_mask.union(StreamMask::RAW_BLOCK);
-                        raw_buf.extend_from_slice(b);
-                        u32::try_from(b.len()).map_err(|_| {
-                            ZstdSegmentError::Corrupt("raw_block length exceeds u32::MAX".into())
-                        })?
-                    }
-                    None => 0,
-                };
-                let traces_len = match &rec.traces {
-                    Some(b) => {
-                        stream_mask = stream_mask.union(StreamMask::TRACES);
-                        trace_buf.extend_from_slice(b);
-                        u32::try_from(b.len()).map_err(|_| {
-                            ZstdSegmentError::Corrupt("traces length exceeds u32::MAX".into())
-                        })?
-                    }
-                    None => 0,
-                };
-                let deltas_len = match &rec.deltas {
-                    Some(b) => {
-                        stream_mask = stream_mask.union(StreamMask::DELTAS);
-                        delta_buf.extend_from_slice(b);
-                        u32::try_from(b.len()).map_err(|_| {
-                            ZstdSegmentError::Corrupt("deltas length exceeds u32::MAX".into())
-                        })?
-                    }
-                    None => 0,
-                };
-                let finality_len = match &rec.finality_data {
-                    Some(b) => {
-                        stream_mask = stream_mask.union(StreamMask::FINALITY_DATA);
-                        finality_buf.extend_from_slice(b);
-                        u32::try_from(b.len()).map_err(|_| {
-                            ZstdSegmentError::Corrupt("finality length exceeds u32::MAX".into())
-                        })?
-                    }
-                    None => 0,
-                };
-
-                meta_plain.extend_from_slice(&rec_flags.to_le_bytes());
-                meta_plain.extend_from_slice(&0u16.to_le_bytes());
-                meta_plain.extend_from_slice(rec.block_id.as_bytes());
-                meta_plain
-                    .extend_from_slice(rec.prev_block_id.unwrap_or(Checksum256::ZERO).as_bytes());
-                meta_plain.extend_from_slice(&rec.last_irreversible.block_num.to_le_bytes());
-                meta_plain.extend_from_slice(rec.last_irreversible.block_id.as_bytes());
-                meta_plain.extend_from_slice(&raw_len.to_le_bytes());
-                meta_plain.extend_from_slice(&traces_len.to_le_bytes());
-                meta_plain.extend_from_slice(&deltas_len.to_le_bytes());
-                meta_plain.extend_from_slice(&finality_len.to_le_bytes());
+        if kind == SegmentKind::Ship {
+            if let Some(b) = rec.traces {
+                trace_total = trace_total.saturating_add(b.len());
+            }
+            if let Some(b) = rec.deltas {
+                delta_total = delta_total.saturating_add(b.len());
+            }
+            if let Some(b) = rec.finality_data {
+                finality_total = finality_total.saturating_add(b.len());
             }
         }
     }
 
-    let meta_zstd = zstd_compress_frame(&meta_plain, compression_level);
-    let raw_zstd = if stream_mask.contains(StreamMask::RAW_BLOCK) {
-        zstd_compress_frame(&raw_buf, compression_level)
-    } else {
-        Vec::new()
-    };
-    let trace_zstd = if stream_mask.contains(StreamMask::TRACES) {
-        zstd_compress_frame(&trace_buf, compression_level)
-    } else {
-        Vec::new()
-    };
-    let delta_zstd = if stream_mask.contains(StreamMask::DELTAS) {
-        zstd_compress_frame(&delta_buf, compression_level)
-    } else {
-        Vec::new()
-    };
-    let finality_zstd = if stream_mask.contains(StreamMask::FINALITY_DATA) {
-        zstd_compress_frame(&finality_buf, compression_level)
-    } else {
-        Vec::new()
-    };
+    CHUNK_ENCODE_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.reset_and_trim();
+        let meta_expected = expected_meta_uncompressed_len(kind, block_count);
+        s.meta_plain.reserve(meta_expected);
+        s.raw_buf.reserve(raw_total);
+        s.trace_buf.reserve(trace_total);
+        s.delta_buf.reserve(delta_total);
+        s.finality_buf.reserve(finality_total);
 
-    let header = ChunkHeader {
-        first_bn,
-        block_count,
-        stream_mask,
-        meta_comp_len: u32::try_from(meta_zstd.len()).map_err(|_| {
-            ZstdSegmentError::Corrupt("compressed meta frame exceeds u32::MAX".into())
-        })?,
-        raw_comp_len: u32::try_from(raw_zstd.len()).map_err(|_| {
-            ZstdSegmentError::Corrupt("compressed raw_block frame exceeds u32::MAX".into())
-        })?,
-        trace_comp_len: u32::try_from(trace_zstd.len()).map_err(|_| {
-            ZstdSegmentError::Corrupt("compressed traces frame exceeds u32::MAX".into())
-        })?,
-        delta_comp_len: u32::try_from(delta_zstd.len()).map_err(|_| {
-            ZstdSegmentError::Corrupt("compressed deltas frame exceeds u32::MAX".into())
-        })?,
-        finality_comp_len: u32::try_from(finality_zstd.len()).map_err(|_| {
-            ZstdSegmentError::Corrupt("compressed finality frame exceeds u32::MAX".into())
-        })?,
-    };
-    let total_bytes = header.total_bytes()?;
+        s.meta_plain.extend_from_slice(&block_count.to_le_bytes());
+        match kind {
+            SegmentKind::Blocks => {
+                s.meta_plain
+                    .extend_from_slice(&BLOCK_META_KIND_TAG.to_le_bytes());
+                stream_mask = StreamMask::RAW_BLOCK;
+                for (idx, rec) in records.iter().enumerate() {
+                    let expected_bn = first_bn.saturating_add(idx as u32);
+                    if rec.block_num != expected_bn {
+                        return Err(ZstdSegmentError::NonContiguous {
+                            expected: expected_bn,
+                            actual: rec.block_num,
+                        });
+                    }
+                    let raw = rec.raw_block.unwrap_or(&[]);
+                    let raw_len = u32::try_from(raw.len()).map_err(|_| {
+                        ZstdSegmentError::Corrupt("raw_block length exceeds u32::MAX".into())
+                    })?;
+                    s.meta_plain.extend_from_slice(rec.block_id.as_bytes());
+                    s.meta_plain.extend_from_slice(&raw_len.to_le_bytes());
+                    s.raw_buf.extend_from_slice(raw);
+                }
+            }
+            SegmentKind::Ship => {
+                s.meta_plain
+                    .extend_from_slice(&SHIP_META_KIND_TAG.to_le_bytes());
+                for (idx, rec) in records.iter().enumerate() {
+                    let expected_bn = first_bn.saturating_add(idx as u32);
+                    if rec.block_num != expected_bn {
+                        return Err(ZstdSegmentError::NonContiguous {
+                            expected: expected_bn,
+                            actual: rec.block_num,
+                        });
+                    }
+                    let rec_flags = rec.record_flags();
+                    let raw_len = match rec.raw_block {
+                        Some(b) => {
+                            stream_mask = stream_mask.union(StreamMask::RAW_BLOCK);
+                            s.raw_buf.extend_from_slice(b);
+                            u32::try_from(b.len()).map_err(|_| {
+                                ZstdSegmentError::Corrupt(
+                                    "raw_block length exceeds u32::MAX".into(),
+                                )
+                            })?
+                        }
+                        None => 0,
+                    };
+                    let traces_len = match rec.traces {
+                        Some(b) => {
+                            stream_mask = stream_mask.union(StreamMask::TRACES);
+                            s.trace_buf.extend_from_slice(b);
+                            u32::try_from(b.len()).map_err(|_| {
+                                ZstdSegmentError::Corrupt("traces length exceeds u32::MAX".into())
+                            })?
+                        }
+                        None => 0,
+                    };
+                    let deltas_len = match rec.deltas {
+                        Some(b) => {
+                            stream_mask = stream_mask.union(StreamMask::DELTAS);
+                            s.delta_buf.extend_from_slice(b);
+                            u32::try_from(b.len()).map_err(|_| {
+                                ZstdSegmentError::Corrupt("deltas length exceeds u32::MAX".into())
+                            })?
+                        }
+                        None => 0,
+                    };
+                    let finality_len = match rec.finality_data {
+                        Some(b) => {
+                            stream_mask = stream_mask.union(StreamMask::FINALITY_DATA);
+                            s.finality_buf.extend_from_slice(b);
+                            u32::try_from(b.len()).map_err(|_| {
+                                ZstdSegmentError::Corrupt("finality length exceeds u32::MAX".into())
+                            })?
+                        }
+                        None => 0,
+                    };
 
-    let mut frame = Vec::with_capacity(total_bytes as usize);
-    frame.extend_from_slice(&header.encode());
-    frame.extend_from_slice(&meta_zstd);
-    frame.extend_from_slice(&raw_zstd);
-    frame.extend_from_slice(&trace_zstd);
-    frame.extend_from_slice(&delta_zstd);
-    frame.extend_from_slice(&finality_zstd);
+                    s.meta_plain.extend_from_slice(&rec_flags.to_le_bytes());
+                    s.meta_plain.extend_from_slice(&0u16.to_le_bytes());
+                    s.meta_plain.extend_from_slice(rec.block_id.as_bytes());
+                    s.meta_plain.extend_from_slice(
+                        rec.prev_block_id.unwrap_or(Checksum256::ZERO).as_bytes(),
+                    );
+                    s.meta_plain
+                        .extend_from_slice(&rec.last_irreversible.block_num.to_le_bytes());
+                    s.meta_plain
+                        .extend_from_slice(rec.last_irreversible.block_id.as_bytes());
+                    s.meta_plain.extend_from_slice(&raw_len.to_le_bytes());
+                    s.meta_plain.extend_from_slice(&traces_len.to_le_bytes());
+                    s.meta_plain.extend_from_slice(&deltas_len.to_le_bytes());
+                    s.meta_plain.extend_from_slice(&finality_len.to_le_bytes());
+                }
+            }
+        }
 
-    let chunk_crc = crc32_ieee(&frame);
-    frame.extend_from_slice(&chunk_crc.to_le_bytes());
-    frame.extend_from_slice(&total_bytes.to_le_bytes());
-    debug_assert_eq!(frame.len(), total_bytes as usize);
+        let ChunkEncodeScratch {
+            meta_plain,
+            raw_buf,
+            trace_buf,
+            delta_buf,
+            finality_buf,
+            meta_zstd,
+            raw_zstd,
+            trace_zstd,
+            delta_zstd,
+            finality_zstd,
+        } = &mut *s;
 
-    Ok((header, frame))
+        zstd_compress_frame_into(meta_plain, compression_level, meta_zstd);
+        if stream_mask.contains(StreamMask::RAW_BLOCK) {
+            zstd_compress_frame_into(raw_buf, compression_level, raw_zstd);
+        }
+        if stream_mask.contains(StreamMask::TRACES) {
+            zstd_compress_frame_into(trace_buf, compression_level, trace_zstd);
+        }
+        if stream_mask.contains(StreamMask::DELTAS) {
+            zstd_compress_frame_into(delta_buf, compression_level, delta_zstd);
+        }
+        if stream_mask.contains(StreamMask::FINALITY_DATA) {
+            zstd_compress_frame_into(finality_buf, compression_level, finality_zstd);
+        }
+
+        let header = ChunkHeader {
+            first_bn,
+            block_count,
+            stream_mask,
+            meta_comp_len: u32::try_from(meta_zstd.len()).map_err(|_| {
+                ZstdSegmentError::Corrupt("compressed meta frame exceeds u32::MAX".into())
+            })?,
+            raw_comp_len: u32::try_from(raw_zstd.len()).map_err(|_| {
+                ZstdSegmentError::Corrupt("compressed raw_block frame exceeds u32::MAX".into())
+            })?,
+            trace_comp_len: u32::try_from(trace_zstd.len()).map_err(|_| {
+                ZstdSegmentError::Corrupt("compressed traces frame exceeds u32::MAX".into())
+            })?,
+            delta_comp_len: u32::try_from(delta_zstd.len()).map_err(|_| {
+                ZstdSegmentError::Corrupt("compressed deltas frame exceeds u32::MAX".into())
+            })?,
+            finality_comp_len: u32::try_from(finality_zstd.len()).map_err(|_| {
+                ZstdSegmentError::Corrupt("compressed finality frame exceeds u32::MAX".into())
+            })?,
+        };
+        let total_bytes = header.total_bytes()?;
+
+        let mut frame = Vec::with_capacity(total_bytes as usize);
+        frame.extend_from_slice(&header.encode());
+        frame.extend_from_slice(meta_zstd);
+        frame.extend_from_slice(raw_zstd);
+        frame.extend_from_slice(trace_zstd);
+        frame.extend_from_slice(delta_zstd);
+        frame.extend_from_slice(finality_zstd);
+
+        let chunk_crc = crc32_ieee(&frame);
+        frame.extend_from_slice(&chunk_crc.to_le_bytes());
+        frame.extend_from_slice(&total_bytes.to_le_bytes());
+        debug_assert_eq!(frame.len(), total_bytes as usize);
+
+        Ok((header, frame))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2512,6 +3006,14 @@ fn read_wal_record(
 /// Multi-segment columnar Zstd storage engine supporting both `ANTBLKZ2` block logs and
 /// `ANTSHPZ2` multi-stream SHiP archives with crash-safe `tip.wal`, `O(1)` sealed-segment
 /// validation, fork-safe `truncate_from`, bounded LRU caches, and strict bomb defense.
+#[derive(Debug, Default)]
+struct BulkWriteState {
+    data_start_offset: u64,
+    data_buf: Vec<u8>,
+    zidx_start_offset: u64,
+    zidx_buf: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct ZstdSegmentStore {
     dir: PathBuf,
@@ -2529,6 +3031,9 @@ pub struct ZstdSegmentStore {
     active_data_file: Option<File>,
     active_zidx_file: Option<File>,
     tip_wal_file: Option<File>,
+
+    bulk_write_buf: Mutex<BulkWriteState>,
+    has_buffered_bulk_writes: AtomicBool,
 
     active_first_block_num: u32,
     active_last_block_num: u32,
@@ -2564,11 +3069,11 @@ pub struct ZstdSegmentStore {
 
 impl Drop for ZstdSegmentStore {
     fn drop(&mut self) {
-        if !self.config.read_only
-            && !self.sync_poisoned
-            && self.config.chunk_sync != ZstdChunkSyncMode::Strict
-        {
-            let _ = self.sync_all();
+        if !self.config.read_only && !self.sync_poisoned {
+            let _ = self.flush_bulk_write_buffers();
+            if self.config.chunk_sync != ZstdChunkSyncMode::Strict {
+                let _ = self.sync_all();
+            }
         }
     }
 }
@@ -2675,6 +3180,8 @@ impl ZstdSegmentStore {
             active_data_file: active_state.data_file.take(),
             active_zidx_file: active_state.zidx_file.take(),
             tip_wal_file: tip_state.file.take(),
+            bulk_write_buf: Mutex::new(BulkWriteState::default()),
+            has_buffered_bulk_writes: AtomicBool::new(false),
             active_first_block_num: active_state.first_block_num,
             active_last_block_num: active_state.last_block_num,
             active_chunk_count: active_state.chunk_count,
@@ -3245,7 +3752,7 @@ impl ZstdSegmentStore {
         compression_level: u8,
         max_stream_override: Option<usize>,
     ) -> Result<PreparedBulkChunk, ZstdSegmentError> {
-        let mut stored = Vec::with_capacity(records.len());
+        let mut views = Vec::with_capacity(records.len());
         for record in records {
             if record.block_num > irreversible_up_to {
                 return Err(ZstdSegmentError::BulkChunkRejected {
@@ -3260,9 +3767,9 @@ impl ZstdSegmentStore {
                 block_num: record.block_num,
                 block_id: record.block_id,
             };
-            stored.push(StoredRecord::from_ship(record, lib, enabled_streams));
+            views.push(ChunkRecordView::from_ship(record, lib, enabled_streams));
         }
-        Self::prepare_bulk_chunk_from_records(kind, &stored, compression_level, max_stream_override)
+        Self::prepare_bulk_chunk_from_views(kind, &views, compression_level, max_stream_override)
     }
 
     /// Number of leading records that fit one readable columnar chunk for `kind` (PRR-056),
@@ -3304,9 +3811,9 @@ impl ZstdSegmentStore {
         )
     }
 
-    fn prepare_bulk_chunk_from_records(
+    fn prepare_bulk_chunk_from_views(
         kind: SegmentKind,
-        records: &[StoredRecord],
+        records: &[ChunkRecordView<'_>],
         compression_level: u8,
         max_stream_override: Option<usize>,
     ) -> Result<PreparedBulkChunk, ZstdSegmentError> {
@@ -3327,9 +3834,9 @@ impl ZstdSegmentStore {
                     ),
                 });
             }
-            check_record_fits_chunk(rec.block_num, stored_record_stream_lens(rec), max_stream)?;
+            check_record_fits_chunk(rec.block_num, rec.stream_lens(), max_stream)?;
         }
-        let fit = chunk_fit_count(records.iter().map(stored_record_stream_lens), max_stream);
+        let fit = chunk_fit_count(records.iter().map(ChunkRecordView::stream_lens), max_stream);
         if fit != records.len() {
             return Err(ZstdSegmentError::BulkChunkRejected {
                 block_num: records[fit].block_num,
@@ -3339,7 +3846,7 @@ impl ZstdSegmentStore {
                 ),
             });
         }
-        let (header, bytes) = encode_chunk_frame(kind, records, compression_level)?;
+        let (header, bytes) = encode_chunk_frame_views(kind, records, compression_level)?;
         Ok(PreparedBulkChunk {
             kind,
             first_bn: header.first_bn,
@@ -3357,14 +3864,48 @@ impl ZstdSegmentStore {
                     has_traces: rec.traces.is_some(),
                     has_deltas: rec.deltas.is_some(),
                     has_finality_data: rec.finality_data.is_some(),
-                    raw_len: rec.raw_block.as_ref().map_or(0, Vec::len),
-                    traces_len: rec.traces.as_ref().map_or(0, Vec::len),
-                    deltas_len: rec.deltas.as_ref().map_or(0, Vec::len),
-                    finality_len: rec.finality_data.as_ref().map_or(0, Vec::len),
+                    raw_len: rec.raw_block.map_or(0, <[u8]>::len),
+                    traces_len: rec.traces.map_or(0, <[u8]>::len),
+                    deltas_len: rec.deltas.map_or(0, <[u8]>::len),
+                    finality_len: rec.finality_data.map_or(0, <[u8]>::len),
                 })
                 .collect(),
             bytes,
         })
+    }
+
+    /// Flushes any buffered offline bulk writes for `active.zseg` and `active.zidx` to the OS.
+    ///
+    /// Fast-paths via an atomic flag when empty so live single-block paths pay zero lock overhead.
+    /// Always called before `sync_all()`, `rotate_active_segment()`, `finish_bulk_commit()`,
+    /// `write_bulk_tip_tail()`, `truncate_from()`, active reads, and `Drop`.
+    fn flush_bulk_write_buffers(&self) -> Result<(), ZstdSegmentError> {
+        if !self.has_buffered_bulk_writes.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut state = self
+            .bulk_write_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.data_buf.is_empty() {
+            let mut data_file = self.active_data_file.as_ref().ok_or_else(|| {
+                ZstdSegmentError::Corrupt("active data segment handle is not open".into())
+            })?;
+            data_file.seek(SeekFrom::Start(state.data_start_offset))?;
+            data_file.write_all(&state.data_buf)?;
+            state.data_buf.clear();
+        }
+        if !state.zidx_buf.is_empty() {
+            let mut zidx_file = self.active_zidx_file.as_ref().ok_or_else(|| {
+                ZstdSegmentError::Corrupt("active .zidx handle is not open".into())
+            })?;
+            zidx_file.seek(SeekFrom::Start(state.zidx_start_offset))?;
+            zidx_file.write_all(&state.zidx_buf)?;
+            state.zidx_buf.clear();
+        }
+        self.has_buffered_bulk_writes
+            .store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Seals the final active segment after an offline bulk commit run.
@@ -3376,6 +3917,7 @@ impl ZstdSegmentStore {
             return Err(ZstdSegmentError::ReadOnly);
         }
         self.ensure_not_sync_poisoned()?;
+        self.flush_bulk_write_buffers()?;
         if !self.tip_entries.is_empty() {
             return Err(ZstdSegmentError::InvalidConfig(
                 "bulk finish requires an empty tip.wal (offline destination only)".into(),
@@ -3407,6 +3949,7 @@ impl ZstdSegmentStore {
             return Err(ZstdSegmentError::ReadOnly);
         }
         self.ensure_not_sync_poisoned()?;
+        self.flush_bulk_write_buffers()?;
         if !self.tip_entries.is_empty() {
             return Err(ZstdSegmentError::InvalidConfig(
                 "bulk tip tail requires an empty tip.wal".into(),
@@ -3582,16 +4125,10 @@ impl ZstdSegmentStore {
             frame_blocks: self.config.frame_blocks,
             codec: ZSEG_CODEC_ZSTD,
         };
+        // Buffer active.zseg / active.zidx appends in large sequential bursts (flushed before any
+        // header rewrite, rotation, sync_all checkpoint, truncation, or active read) so bulk repack
+        // collapses thousands of small writes into multi-megabyte sequential I/O.
         let chunk_offset = self.active_zseg_bytes;
-        {
-            let data_file = self.ensure_active_data_open()?;
-            if update_file_header {
-                data_file.seek(SeekFrom::Start(0))?;
-                data_file.write_all(&file_hdr.encode())?;
-            }
-            data_file.seek(SeekFrom::Start(chunk_offset))?;
-            data_file.write_all(&chunk.bytes)?;
-        }
         let zidx_entry = ZidxEntry {
             chunk_offset,
             chunk_total_bytes,
@@ -3599,10 +4136,50 @@ impl ZstdSegmentStore {
             stream_mask: chunk.stream_mask,
         };
         let zidx_offset = self.active_chunk_count * (ZIDX_ENTRY_BYTES as u64);
-        {
-            let zidx_file = self.ensure_active_zidx_open()?;
-            zidx_file.seek(SeekFrom::Start(zidx_offset))?;
-            zidx_file.write_all(&zidx_entry.encode())?;
+        let _ = self.ensure_active_data_open()?;
+        let _ = self.ensure_active_zidx_open()?;
+        if update_file_header {
+            self.flush_bulk_write_buffers()?;
+            let data_file = self.ensure_active_data_open()?;
+            data_file.seek(SeekFrom::Start(0))?;
+            data_file.write_all(&file_hdr.encode())?;
+        }
+        let should_flush = {
+            let mut state = self
+                .bulk_write_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.data_buf.is_empty() {
+                state.data_start_offset = chunk_offset;
+                if state.data_buf.capacity() < BULK_DATA_BUF_FLUSH_BYTES {
+                    state.data_buf.reserve(BULK_DATA_BUF_FLUSH_BYTES);
+                }
+            } else {
+                debug_assert_eq!(
+                    state.data_start_offset + (state.data_buf.len() as u64),
+                    chunk_offset
+                );
+            }
+            state.data_buf.extend_from_slice(&chunk.bytes);
+
+            if state.zidx_buf.is_empty() {
+                state.zidx_start_offset = zidx_offset;
+                if state.zidx_buf.capacity() < BULK_ZIDX_BUF_FLUSH_BYTES {
+                    state.zidx_buf.reserve(BULK_ZIDX_BUF_FLUSH_BYTES);
+                }
+            } else {
+                debug_assert_eq!(
+                    state.zidx_start_offset + (state.zidx_buf.len() as u64),
+                    zidx_offset
+                );
+            }
+            state.zidx_buf.extend_from_slice(&zidx_entry.encode());
+            self.has_buffered_bulk_writes.store(true, Ordering::Release);
+            state.data_buf.len() >= BULK_DATA_BUF_FLUSH_BYTES
+                || state.zidx_buf.len() >= BULK_ZIDX_BUF_FLUSH_BYTES
+        };
+        if should_flush {
+            self.flush_bulk_write_buffers()?;
         }
         self.active_first_block_num = new_first_bn;
         self.active_last_block_num = chunk.last_bn;
@@ -3724,6 +4301,7 @@ impl ZstdSegmentStore {
             return Err(ZstdSegmentError::ReadOnly);
         }
         self.ensure_not_sync_poisoned()?;
+        self.flush_bulk_write_buffers()?;
         let Some(last) = self.last_block_num() else {
             return Ok(0);
         };
@@ -3833,6 +4411,7 @@ impl ZstdSegmentStore {
         #[cfg(test)]
         SYNC_ALL_CALLS.set(SYNC_ALL_CALLS.get().saturating_add(1));
         self.ensure_not_sync_poisoned()?;
+        self.flush_bulk_write_buffers()?;
         if let Some(f) = &self.active_data_file {
             f.sync_all()?;
             self.record_fsync();
@@ -4432,6 +5011,7 @@ impl ZstdSegmentStore {
         records: &[StoredRecord],
         sync: bool,
     ) -> Result<(), ZstdSegmentError> {
+        self.flush_bulk_write_buffers()?;
         // Refuse to write a chunk the reader would reject as a decompression bomb (PRR-056).
         let max_stream = self.config.max_decompressed_stream_bytes;
         if chunk_fit_count(records.iter().map(stored_record_stream_lens), max_stream)
@@ -4514,6 +5094,7 @@ impl ZstdSegmentStore {
         if self.active_chunk_count == 0 {
             return Ok(());
         }
+        self.flush_bulk_write_buffers()?;
         let first_bn = self.active_first_block_num;
         let last_bn = self.active_last_block_num;
         let total_chunks = self.active_chunk_count;
@@ -4599,6 +5180,7 @@ impl ZstdSegmentStore {
         &mut self,
         seg: SealedSegmentMeta,
     ) -> Result<(), ZstdSegmentError> {
+        self.flush_bulk_write_buffers()?;
         self.active_data_file = None;
         self.active_zidx_file = None;
         self.clear_all_caches();
@@ -4651,6 +5233,7 @@ impl ZstdSegmentStore {
     }
 
     fn reset_active_segment_empty(&mut self) -> Result<(), ZstdSegmentError> {
+        self.flush_bulk_write_buffers()?;
         self.active_data_file = None;
         self.active_zidx_file = None;
 
@@ -5333,6 +5916,7 @@ impl ZstdSegmentStore {
     ) -> Result<(SegmentFileRef<'_>, SegmentFileRef<'_>), ZstdSegmentError> {
         match loc {
             SegmentLocation::Active(_) => {
+                self.flush_bulk_write_buffers()?;
                 let data = self.active_data_file.as_ref().ok_or_else(|| {
                     ZstdSegmentError::Corrupt("active data segment handle is not open".into())
                 })?;
@@ -5378,6 +5962,7 @@ impl ZstdSegmentStore {
     }
 
     fn read_active_zidx_entry(&self, chunk_idx: u64) -> Result<ZidxEntry, ZstdSegmentError> {
+        self.flush_bulk_write_buffers()?;
         let zidx = self
             .active_zidx_file
             .as_ref()
@@ -9659,5 +10244,351 @@ mod prr057_tests {
             store.get_raw_block_by_num(last).unwrap(),
             Some(payload(last))
         );
+    }
+
+    /// Crafts a valid RFC 8878 raw-block Zstd frame with explicit Frame_Header_Descriptor,
+    /// optional Window_Descriptor, and optional Frame_Content_Size (which may intentionally lie).
+    fn craft_raw_zstd_frame(
+        payload: &[u8],
+        single_segment: bool,
+        window_descriptor: Option<u8>,
+        declared_fcs: Option<(u8, u64)>,
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&ZSTD_FRAME_MAGIC);
+        let fcs_flag = declared_fcs.map_or(0u8, |(flag, _)| flag);
+        let fhd = (fcs_flag << 6) | (u8::from(single_segment) << 5);
+        frame.push(fhd);
+        if !single_segment {
+            frame.push(
+                window_descriptor.expect("window descriptor required when single_segment=false"),
+            );
+        }
+        if let Some((flag, fcs)) = declared_fcs {
+            match flag {
+                0 => {
+                    assert!(single_segment);
+                    frame.push(fcs as u8);
+                }
+                1 => frame.extend_from_slice(&((fcs - 256) as u16).to_le_bytes()),
+                2 => frame.extend_from_slice(&(fcs as u32).to_le_bytes()),
+                3 => frame.extend_from_slice(&fcs.to_le_bytes()),
+                _ => unreachable!(),
+            }
+        }
+        // Single raw last block: Last_Block=1 (bit 0), Block_Type=0 (Raw, bits 1..2), Block_Size=(len << 3)
+        let block_hdr: u32 = 1 | ((payload.len() as u32) << 3);
+        frame.extend_from_slice(&block_hdr.to_le_bytes()[0..3]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn zstd_backends_agree_on_valid_and_adversarial_corpus() {
+        let decode_both = |frame: &[u8],
+                           max_bytes: usize,
+                           expected_len: Option<usize>|
+         -> Vec<Result<Vec<u8>, String>> {
+            let ruzstd_res = zstd_decompress_frame_bounded_ruzstd(frame, max_bytes, expected_len)
+                .map_err(|e| e.to_string());
+            #[cfg(feature = "libzstd")]
+            {
+                let libzstd_res =
+                    zstd_decompress_frame_bounded_libzstd(frame, max_bytes, expected_len)
+                        .map_err(|e| e.to_string());
+                vec![ruzstd_res, libzstd_res]
+            }
+            #[cfg(not(feature = "libzstd"))]
+            {
+                vec![ruzstd_res]
+            }
+        };
+
+        // 1. Valid corpus across edge sizes, entropy classes, and compression levels 0..=19.
+        let random_64k: Vec<u8> = (0u32..65_536)
+            .map(|i| ((i.wrapping_mul(2_654_435_761).wrapping_add(17)) >> 24) as u8)
+            .collect();
+        let structured_180k: Vec<u8> = (0u32..180_000)
+            .map(|i| {
+                if i % 37 == 0 {
+                    (i & 0xFF) as u8
+                } else {
+                    b"antelope-ship-delta-"[(i % 20) as usize]
+                }
+            })
+            .collect();
+        let valid_inputs: Vec<&[u8]> = vec![
+            b"",
+            b"x",
+            b"antelope-rust-zstd",
+            &[0xABu8; 4096],
+            &random_64k,
+            &structured_180k,
+        ];
+
+        for input in &valid_inputs {
+            for &level in &[0u8, 1, 3, 6, 9, 15, 19] {
+                let mut ruzstd_frame = Vec::new();
+                zstd_compress_frame_ruzstd_into(input, level, &mut ruzstd_frame);
+                for res in decode_both(&ruzstd_frame, 512 * 1024, Some(input.len())) {
+                    assert_eq!(res.expect("valid ruzstd frame must decode"), *input);
+                }
+                for res in decode_both(&ruzstd_frame, 512 * 1024, None) {
+                    assert_eq!(
+                        res.expect("valid ruzstd frame (no expected_len) must decode"),
+                        *input
+                    );
+                }
+
+                #[cfg(feature = "libzstd")]
+                {
+                    let mut libzstd_frame = Vec::new();
+                    zstd_compress_frame_libzstd_into(input, level, &mut libzstd_frame);
+                    for res in decode_both(&libzstd_frame, 512 * 1024, Some(input.len())) {
+                        assert_eq!(
+                            res.expect("valid libzstd frame must decode on both backends"),
+                            *input
+                        );
+                    }
+                    for res in decode_both(&libzstd_frame, 512 * 1024, None) {
+                        assert_eq!(
+                            res.expect("valid libzstd frame (no expected_len) must decode"),
+                            *input
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Shared adversarial corpus — EVERY backend MUST reject EVERY case without OOM.
+        let sample = b"antelope-adversarial-parity-sample-payload-0123456789";
+        let valid_frame = zstd_compress_frame(sample, 3);
+
+        // 2a. Empty, short, bad magic, and Zstd skippable frame.
+        let skippable_frame = [0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 1, 2, 3, 4];
+        for bad in [
+            &[][..],
+            &[0x28, 0xB5, 0x2F][..],
+            &[0, 0, 0, 0, 0, 0][..],
+            &skippable_frame[..],
+        ] {
+            for res in decode_both(bad, 4096, None) {
+                assert!(
+                    res.is_err(),
+                    "expected rejection for malformed prefix len={}",
+                    bad.len()
+                );
+            }
+        }
+
+        // 2b. Every truncation prefix 0..valid_frame.len().
+        for cut in 0..valid_frame.len() {
+            for res in decode_both(&valid_frame[..cut], 4096, None) {
+                assert!(
+                    res.is_err(),
+                    "expected rejection for truncated frame cut={cut}"
+                );
+            }
+        }
+
+        // 2c. Trailing garbage byte and concatenated second valid frame.
+        let mut trailing = valid_frame.clone();
+        trailing.push(0x00);
+        let mut concat = valid_frame.clone();
+        concat.extend_from_slice(&valid_frame);
+        for bad in [&trailing[..], &concat[..]] {
+            for res in decode_both(bad, 4096, None) {
+                assert!(
+                    res.is_err(),
+                    "expected rejection for trailing/concatenated frame"
+                );
+            }
+        }
+
+        // 2d. Corrupted trailing xxHash64 content checksum and corrupted compressed body.
+        let mut bad_cksum = valid_frame.clone();
+        *bad_cksum.last_mut().unwrap() ^= 0x01;
+        for res in decode_both(&bad_cksum, 4096, None) {
+            assert!(res.is_err(), "expected rejection for bad xxHash64 checksum");
+        }
+        let mut bad_body = valid_frame.clone();
+        let mid = valid_frame.len() / 2;
+        bad_body[mid] ^= 0x80;
+        for res in decode_both(&bad_body, 4096, None) {
+            assert!(res.is_err(), "expected rejection for corrupted frame body");
+        }
+
+        // 2e. Wrong expected_len (too small, too large, and exceeding max_bytes).
+        for exp in [Some(sample.len() - 1), Some(sample.len() + 1), Some(5000)] {
+            for res in decode_both(&valid_frame, 4096, exp) {
+                assert!(res.is_err(), "expected rejection for expected_len={exp:?}");
+            }
+        }
+
+        // 2f. Oversized decompression bombs under 4 KiB cap (exercises BOTH window-limit guard AND
+        //     streaming `out.len() > cap` guard on both backends):
+        //   - 2 MiB zeros encoded by default backend (single-segment window > 128 KiB under libzstd)
+        //   - 2 MiB zeros encoded by ruzstd (multi-segment 128 KiB window -> hits streaming byte cap)
+        //   - 64 KiB zeros encoded by default backend (64 KiB window <= 128 KiB -> hits streaming byte cap)
+        let bomb_2m_default = zstd_compress_frame(&vec![0u8; 2 * 1024 * 1024], 3);
+        let mut bomb_2m_ruzstd = Vec::new();
+        zstd_compress_frame_ruzstd_into(&vec![0u8; 2 * 1024 * 1024], 3, &mut bomb_2m_ruzstd);
+        let bomb_64k_streaming = zstd_compress_frame(&vec![0u8; 64 * 1024], 3);
+        for (label, bomb) in [
+            ("2m_default", &bomb_2m_default),
+            ("2m_ruzstd", &bomb_2m_ruzstd),
+            ("64k_streaming", &bomb_64k_streaming),
+        ] {
+            for res in decode_both(bomb, 4096, None) {
+                let err = res.expect_err(&format!("bomb {label} must be rejected under 4 KiB cap"));
+                assert!(
+                    err.contains("bomb"),
+                    "bomb {label} should report bomb rejection, got: {err}"
+                );
+            }
+        }
+
+        // 2g. Lying declared Frame_Content_Size (NEVER allocate from declared size!):
+        //   - Multi-segment with 128 KiB window (wd = 7 << 3 = 0x38), 8-byte FCS = 100 GiB, actual 16 B.
+        //   - Multi-segment with 128 KiB window, 4-byte FCS = 17 (actual 16 B).
+        //   - Multi-segment with 128 KiB window, 4-byte FCS = 15 (actual 16 B).
+        //   - Single-segment with 8-byte FCS = 100 GiB, actual 16 B.
+        let tiny_payload = b"sixteen-bytes!!!";
+        let lying_100gib_multi = craft_raw_zstd_frame(
+            tiny_payload,
+            false,
+            Some(7 << 3),
+            Some((3, 100u64 * 1024 * 1024 * 1024)),
+        );
+        let lying_plus1 = craft_raw_zstd_frame(tiny_payload, false, Some(7 << 3), Some((2, 17)));
+        let lying_minus1 = craft_raw_zstd_frame(tiny_payload, false, Some(7 << 3), Some((2, 15)));
+        let lying_100gib_single = craft_raw_zstd_frame(
+            tiny_payload,
+            true,
+            None,
+            Some((3, 100u64 * 1024 * 1024 * 1024)),
+        );
+        for (label, frame) in [
+            ("lying_100gib_multi", &lying_100gib_multi),
+            ("lying_plus1", &lying_plus1),
+            ("lying_minus1", &lying_minus1),
+            ("lying_100gib_single", &lying_100gib_single),
+        ] {
+            for res in decode_both(frame, 4096, None) {
+                assert!(
+                    res.is_err(),
+                    "lying Frame_Content_Size ({label}) must fail closed"
+                );
+            }
+        }
+
+        // 2h. Oversized Window_Descriptor (1 MiB window = exponent 10 -> wd = 10 << 3) under 4 KiB cap (max_window = 128 KiB).
+        let huge_window_frame = craft_raw_zstd_frame(tiny_payload, false, Some(10 << 3), None);
+        for res in decode_both(&huge_window_frame, 4096, None) {
+            assert!(res.is_err(), "oversized Window_Descriptor must fail closed");
+        }
+    }
+
+    #[test]
+    fn buffered_bulk_writes_flush_on_sync_rotation_read_and_reopen() {
+        let make_id = |bn: u32, salt: u8| {
+            let mut b = [salt; 32];
+            b[0..4].copy_from_slice(&bn.to_be_bytes());
+            Checksum256::from_bytes(b)
+        };
+        let make_rec = |bn: u32, salt: u8| ShipBlockRecord {
+            block_num: bn,
+            block_id: make_id(bn, salt),
+            prev_block_id: (bn > 1).then(|| make_id(bn - 1, salt)),
+            raw_block: None,
+            traces: Some(vec![bn as u8; 256]),
+            deltas: Some(vec![salt; 512]),
+            finality_data: Some(vec![0xF0; 64]),
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::SHIP_DEFAULT;
+        cfg.frame_blocks = 8;
+        cfg.stride = 24;
+        cfg.sync_on_append = false;
+        cfg.chunk_sync = ZstdChunkSyncMode::None;
+
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        // Commit 1 small chunk (< 4 MiB buffer threshold): stays buffered until sync/read/rotate.
+        let recs1: Vec<_> = (1u32..=8).map(|bn| make_rec(bn, 0x51)).collect();
+        let chunk1 = ZstdSegmentStore::prepare_bulk_chunk(
+            SegmentKind::Ship,
+            &recs1,
+            8,
+            StreamMask::SHIP_DEFAULT,
+            3,
+            None,
+        )
+        .unwrap();
+        assert!(!store.commit_bulk_chunk(&chunk1).unwrap());
+        assert!(
+            store.has_buffered_bulk_writes.load(Ordering::Acquire),
+            "small chunk should be buffered before flush"
+        );
+
+        // sync_all MUST flush buffers to disk BEFORE fsync so on-disk sizes match watermark exactly.
+        store.sync_all().unwrap();
+        assert!(!store.has_buffered_bulk_writes.load(Ordering::Acquire));
+        let wm = store.watermark_snapshot();
+        assert_eq!(
+            fs::metadata(&store.active_data_path).unwrap().len(),
+            wm.active_zseg_bytes
+        );
+        assert_eq!(
+            fs::metadata(&store.active_zidx_path).unwrap().len(),
+            wm.active_zidx_bytes
+        );
+
+        // Commit chunk 2 (buffered) and read immediately from the active segment: read MUST flush first!
+        let recs2: Vec<_> = (9u32..=16).map(|bn| make_rec(bn, 0x51)).collect();
+        let chunk2 = ZstdSegmentStore::prepare_bulk_chunk(
+            SegmentKind::Ship,
+            &recs2,
+            16,
+            StreamMask::SHIP_DEFAULT,
+            3,
+            None,
+        )
+        .unwrap();
+        assert!(!store.commit_bulk_chunk(&chunk2).unwrap());
+        assert!(store.has_buffered_bulk_writes.load(Ordering::Acquire));
+        assert_eq!(
+            store.get_ship_block(12).unwrap().unwrap().block_id,
+            make_id(12, 0x51)
+        );
+        assert!(!store.has_buffered_bulk_writes.load(Ordering::Acquire));
+
+        // Commit chunk 3 hitting stride boundary 24: rotation MUST flush before sealing & renaming!
+        let recs3: Vec<_> = (17u32..=24).map(|bn| make_rec(bn, 0x51)).collect();
+        let chunk3 = ZstdSegmentStore::prepare_bulk_chunk(
+            SegmentKind::Ship,
+            &recs3,
+            24,
+            StreamMask::SHIP_DEFAULT,
+            3,
+            None,
+        )
+        .unwrap();
+        assert!(store.commit_bulk_chunk(&chunk3).unwrap());
+        assert!(!store.has_buffered_bulk_writes.load(Ordering::Acquire));
+        store.finish_bulk_commit(true).unwrap();
+        store.sync_all().unwrap();
+        drop(store);
+
+        let reopened = ZstdSegmentStore::open_read_only(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.first_block_num(), Some(1));
+        assert_eq!(reopened.last_block_num(), Some(24));
+        for bn in 1u32..=24 {
+            assert_eq!(
+                reopened.get_ship_block(bn).unwrap().unwrap().block_id,
+                make_id(bn, 0x51)
+            );
+        }
     }
 }

@@ -161,6 +161,7 @@ version = "0.2.0-beta.3"
 dependencies = [
  "antelope-crypto",
  "antelope-primitives",
+ "crc32fast",
  "hex",
  "serde",
  "serde_json",
@@ -267,6 +268,9 @@ dependencies = [
  "wtransport",
  "x25519-dalek",
  "zeroize",
+ "zlib-rs",
+ "zstd-safe",
+ "zstd-sys",
 ]
 
 [[package]]

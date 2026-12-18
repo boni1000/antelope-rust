@@ -1232,6 +1232,158 @@ impl SpringBlockLog {
         self.read_record(block_num, read_and_verify_record)
     }
 
+    /// Reads up to `count` contiguous raw `SignedBlock` payloads starting at `first_bn` using
+    /// batched index + contiguous log slab `pread`s (1 index read + 1 log read per segment run
+    /// when entries are laid out sequentially within 16 MiB), preserving identical trailing-offset
+    /// and header `block_num` checks as [`Self::get_raw_block_by_num`].
+    pub fn read_raw_blocks_batch(
+        &self,
+        first_bn: u32,
+        count: u32,
+    ) -> Result<Vec<Option<Vec<u8>>>, BlockLogError> {
+        const MAX_SLAB_BYTES: u64 = 16 * 1024 * 1024;
+        let mut results = Vec::with_capacity(count as usize);
+        if count == 0 {
+            return Ok(results);
+        }
+        let mut cur = first_bn;
+        let mut remaining = count;
+        while remaining > 0 {
+            let Some(record) = self.locate(cur) else {
+                results.push(None);
+                cur = cur.saturating_add(1);
+                remaining -= 1;
+                continue;
+            };
+            let run_len = remaining.min(record.bounds.last.saturating_sub(cur).saturating_add(1));
+            let log_handle;
+            let index_handle;
+            let (log, index) = match record.location {
+                SpringLocation::Active(active) => (&active.log_file, active.index_file.as_ref()),
+                SpringLocation::Sealed(seg) => {
+                    log_handle = self
+                        .catalog
+                        .open_segment_log(seg)
+                        .map_err(map_catalog_error)?;
+                    index_handle = if record.offsets.is_some() {
+                        None
+                    } else {
+                        self.catalog
+                            .open_segment_index(seg)
+                            .map_err(map_catalog_error)?
+                    };
+                    (log_handle.as_ref(), index_handle.as_deref())
+                }
+            };
+
+            let has_next_in_seg = cur.saturating_add(run_len) <= record.bounds.last;
+            let need_offsets = (run_len as usize) + usize::from(has_next_in_seg);
+            let offsets_opt: Option<Vec<u64>> = if let Some(mem) = record.offsets {
+                let rel0 = (cur - record.bounds.index_base) as usize;
+                mem.get(rel0..rel0 + need_offsets).map(|s| s.to_vec())
+            } else if let Some(idx_file) = index {
+                let rel0 = u64::from(cur - record.bounds.index_base);
+                let mut idx_bytes = vec![0u8; need_offsets * SPRING_INDEX_ENTRY_BYTES];
+                if read_exact_at(
+                    idx_file,
+                    rel0 * (SPRING_INDEX_ENTRY_BYTES as u64),
+                    &mut idx_bytes,
+                )
+                .is_ok()
+                {
+                    Some(
+                        idx_bytes
+                            .as_chunks::<SPRING_INDEX_ENTRY_BYTES>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(offsets) = offsets_opt {
+                let mut spans = Vec::with_capacity(run_len as usize);
+                let mut contiguous = true;
+                for i in 0..run_len as usize {
+                    let bn = cur.saturating_add(i as u32);
+                    let pos = offsets[i];
+                    let next_pos = if i + 1 < run_len as usize || has_next_in_seg {
+                        offsets[i + 1]
+                    } else {
+                        record.bounds.end
+                    };
+                    let (valid_pos, raw_len) = validate_record_span(
+                        pos,
+                        next_pos,
+                        record.bounds.header_end,
+                        record.bounds.end,
+                        bn,
+                    )?;
+                    if i > 0 {
+                        let (prev_pos, prev_raw_len): (u64, u64) = spans[i - 1];
+                        if prev_pos + prev_raw_len + (SPRING_INDEX_ENTRY_BYTES as u64) != valid_pos
+                        {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                    spans.push((valid_pos, raw_len));
+                }
+                if contiguous && !spans.is_empty() {
+                    let base = spans[0].0;
+                    let (last_pos, last_len) = spans[spans.len() - 1];
+                    let slab_end = last_pos + last_len + (SPRING_INDEX_ENTRY_BYTES as u64);
+                    if slab_end > base && slab_end - base <= MAX_SLAB_BYTES {
+                        let mut slab = vec![0u8; (slab_end - base) as usize];
+                        read_exact_at(log, base, &mut slab)?;
+                        for (i, &(pos, raw_len)) in spans.iter().enumerate() {
+                            let expected_bn = cur.saturating_add(i as u32);
+                            let rel = (pos - base) as usize;
+                            let rlen = raw_len as usize;
+                            let stored_pos = u64::from_le_bytes(
+                                slab[rel + rlen..rel + rlen + SPRING_INDEX_ENTRY_BYTES]
+                                    .try_into()
+                                    .expect("8 bytes"),
+                            );
+                            if stored_pos != pos {
+                                return Err(BlockLogError::Corrupt(format!(
+                                    "Spring trailing offset mismatch reading block {expected_bn}: expected {pos}, got {stored_pos}"
+                                )));
+                            }
+                            let raw = &slab[rel..rel + rlen];
+                            let probed = probe_block_num(raw).ok_or_else(|| {
+                                BlockLogError::Corrupt(format!(
+                                    "truncated block {expected_bn} at offset {pos}"
+                                ))
+                            })?;
+                            if probed != expected_bn {
+                                return Err(BlockLogError::Corrupt(format!(
+                                    "Spring block_num mismatch at offset {pos}: expected {expected_bn}, probed {probed}"
+                                )));
+                            }
+                            results.push(Some(raw.to_vec()));
+                        }
+                        cur = cur.saturating_add(run_len);
+                        remaining -= run_len;
+                        continue;
+                    }
+                }
+            }
+
+            for offset in 0..run_len {
+                results.push(self.get_raw_block_by_num(cur.saturating_add(offset))?);
+            }
+            cur = cur.saturating_add(run_len);
+            remaining -= run_len;
+        }
+        Ok(results)
+    }
+
     /// Computes the canonical `block_id` for `block_num` in `O(1)` I/O by reading only the
     /// `BlockHeader` prefix (never decoding transactions).
     pub fn get_block_id_by_num(
@@ -3948,5 +4100,36 @@ mod prr057_tests {
             .expect("backup written")
             .path();
         assert_eq!(fs::read(backup).unwrap(), torn);
+    }
+
+    #[test]
+    fn read_raw_blocks_batch_matches_single_reads_across_segments_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_id = Checksum256([0x33; 32]);
+        let mut cfg = SpringBlockLogConfig::new(tmp.path()).with_chain_id(chain_id);
+        cfg.stride = 10;
+        {
+            let mut log = SpringBlockLog::open_rw(cfg.clone()).unwrap();
+            let mut prev = Checksum256([0x01; 32]);
+            prev.0[0..4].copy_from_slice(&1u32.to_be_bytes());
+            for bn in 2u32..=25 {
+                let (bid, raw) = big_block(bn, prev);
+                log.append_raw(bn, bid, &raw).unwrap();
+                prev = bid;
+            }
+            log.sync_all().unwrap();
+        }
+        let ro = SpringBlockLog::open_ro(cfg).unwrap();
+        // Covers missing #1, rotated [2..=10], rotated [11..=20], active [21..=25], missing [26..=28].
+        let batch = ro.read_raw_blocks_batch(1, 28).unwrap();
+        assert_eq!(batch.len(), 28);
+        for (idx, item) in batch.into_iter().enumerate() {
+            let bn = (idx as u32) + 1;
+            assert_eq!(
+                item,
+                ro.get_raw_block_by_num(bn).unwrap(),
+                "mismatch at block {bn}"
+            );
+        }
     }
 }

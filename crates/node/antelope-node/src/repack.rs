@@ -24,12 +24,12 @@ use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::{BlockHeader, Checksum256, FcEncode, WirePublicKey};
-use flate2::bufread::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -64,7 +64,8 @@ use crate::ship_store::{
 use crate::ship_store_spring::{
     DEFAULT_MAX_OPEN_SEGMENT_HANDLES, DEFAULT_SPRING_RETAINED_DIR, MAX_SHIP_RECORD_PAYLOAD_BYTES,
     MAX_SPRING_ZLIB_LEVEL, SpringShipCatalogConfig, SpringShipCatalogWatermarkSnapshot,
-    SpringShipError, SpringShipStore, SpringShipStoreConfig, block_num_from_id, is_ship_magic,
+    SpringShipError, SpringShipStore, SpringShipStoreConfig, SpringStreamMask, block_num_from_id,
+    is_ship_magic, zlib_inflate_bounded,
 };
 use crate::zstd_segment::{
     BLOCK_ZSEG_MAGIC, DEFAULT_CHUNK_CACHE_BYTES, DEFAULT_CHUNK_CACHE_ENTRIES, DEFAULT_FRAME_BLOCKS,
@@ -78,6 +79,10 @@ use crate::zstd_segment::{
 pub const MAX_REPACK_JOBS: usize = 64;
 /// Default worker count for `blocks repack` / `ship repack` / `--verify`.
 pub const DEFAULT_REPACK_JOBS: u32 = 1;
+/// Default Zstd compression level for `NativeV2` repack output (`3`).
+pub const DEFAULT_REPACK_ZSTD_LEVEL: u8 = 3;
+/// Maximum Zstd compression level accepted by `NativeV2` repack (`19`).
+pub const MAX_REPACK_ZSTD_LEVEL: u8 = 19;
 
 /// Normalizes a requested `--jobs` value: `0` means auto (`available_parallelism`), and values
 /// above [`MAX_REPACK_JOBS`] are clamped.
@@ -202,6 +207,7 @@ struct ReadResult {
     seq: u64,
     records: Vec<ShipBlockRecord>,
     sizes: Vec<usize>,
+    digests: Vec<[u8; 32]>,
     charge: usize,
     error: Option<RepackError>,
 }
@@ -452,53 +458,7 @@ fn drain_ready_bulk_chunks(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_bulk_v2_pipeline<ReadRecord, Commit, OnOrdered, OnChunk>(
-    kind: SegmentKind,
-    store: &mut ZstdSegmentStore,
-    enabled_streams: StreamMask,
-    compression_level: u8,
-    max_stream_override: Option<usize>,
-    stride: u32,
-    frame_blocks: u32,
-    seal_tail: bool,
-    range_first: u32,
-    range_last: u32,
-    initial_prev_block_id: Option<Checksum256>,
-    jobs: usize,
-    read_record: ReadRecord,
-    on_commit: Commit,
-    on_ordered: OnOrdered,
-    on_chunk_committed: OnChunk,
-) -> Result<u64, RepackError>
-where
-    ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
-    Commit: FnMut(u32) -> Result<(), RepackError>,
-    OnOrdered: FnMut(&[ShipBlockRecord]) -> Result<(), RepackError>,
-    OnChunk: FnMut(&mut ZstdSegmentStore, u32, Checksum256, bool) -> Result<(), RepackError>,
-{
-    run_bulk_v2_pipeline_with_limits(
-        kind,
-        store,
-        enabled_streams,
-        compression_level,
-        max_stream_override,
-        stride,
-        frame_blocks,
-        seal_tail,
-        range_first,
-        range_last,
-        initial_prev_block_id,
-        jobs,
-        read_record,
-        on_commit,
-        on_ordered,
-        on_chunk_committed,
-        None,
-        Duration::from_secs(30 * 60),
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit, OnOrdered, OnChunk>(
     kind: SegmentKind,
@@ -514,9 +474,9 @@ fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit, OnOrdered, OnChunk>(
     initial_prev_block_id: Option<Checksum256>,
     jobs: usize,
     read_record: ReadRecord,
-    mut on_commit: Commit,
+    on_commit: Commit,
     mut on_ordered: OnOrdered,
-    mut on_chunk_committed: OnChunk,
+    on_chunk_committed: OnChunk,
     budget_limit_override: Option<usize>,
     stall_timeout: Duration,
 ) -> Result<u64, RepackError>
@@ -526,12 +486,123 @@ where
     OnOrdered: FnMut(&[ShipBlockRecord]) -> Result<(), RepackError>,
     OnChunk: FnMut(&mut ZstdSegmentStore, u32, Checksum256, bool) -> Result<(), RepackError>,
 {
+    run_bulk_v2_pipeline_batch_with_limits(
+        kind,
+        store,
+        enabled_streams,
+        compression_level,
+        max_stream_override,
+        stride,
+        frame_blocks,
+        seal_tail,
+        range_first,
+        range_last,
+        initial_prev_block_id,
+        jobs,
+        None,
+        |first_bn, count| {
+            let mut batch = Vec::with_capacity(count as usize);
+            for offset in 0..count {
+                batch.push(read_record(first_bn.saturating_add(offset))?);
+            }
+            Ok(batch)
+        },
+        on_commit,
+        |records, _digests| on_ordered(records),
+        on_chunk_committed,
+        budget_limit_override,
+        stall_timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bulk_v2_pipeline_batch<ReadBatch, Commit, OnOrdered, OnChunk>(
+    kind: SegmentKind,
+    store: &mut ZstdSegmentStore,
+    enabled_streams: StreamMask,
+    compression_level: u8,
+    max_stream_override: Option<usize>,
+    stride: u32,
+    frame_blocks: u32,
+    seal_tail: bool,
+    range_first: u32,
+    range_last: u32,
+    initial_prev_block_id: Option<Checksum256>,
+    jobs: usize,
+    digest_kind: Option<DigestKind>,
+    read_batch: ReadBatch,
+    on_commit: Commit,
+    on_ordered: OnOrdered,
+    on_chunk_committed: OnChunk,
+) -> Result<u64, RepackError>
+where
+    ReadBatch: Fn(u32, u32) -> Result<Vec<ShipBlockRecord>, RepackError> + Sync,
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+    OnOrdered: FnMut(&[ShipBlockRecord], &[[u8; 32]]) -> Result<(), RepackError>,
+    OnChunk: FnMut(&mut ZstdSegmentStore, u32, Checksum256, bool) -> Result<(), RepackError>,
+{
+    run_bulk_v2_pipeline_batch_with_limits(
+        kind,
+        store,
+        enabled_streams,
+        compression_level,
+        max_stream_override,
+        stride,
+        frame_blocks,
+        seal_tail,
+        range_first,
+        range_last,
+        initial_prev_block_id,
+        jobs,
+        digest_kind,
+        read_batch,
+        on_commit,
+        on_ordered,
+        on_chunk_committed,
+        None,
+        Duration::from_secs(30 * 60),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bulk_v2_pipeline_batch_with_limits<ReadBatch, Commit, OnOrdered, OnChunk>(
+    kind: SegmentKind,
+    store: &mut ZstdSegmentStore,
+    enabled_streams: StreamMask,
+    compression_level: u8,
+    max_stream_override: Option<usize>,
+    stride: u32,
+    frame_blocks: u32,
+    seal_tail: bool,
+    range_first: u32,
+    range_last: u32,
+    initial_prev_block_id: Option<Checksum256>,
+    jobs: usize,
+    digest_kind: Option<DigestKind>,
+    read_batch: ReadBatch,
+    mut on_commit: Commit,
+    mut on_ordered: OnOrdered,
+    mut on_chunk_committed: OnChunk,
+    budget_limit_override: Option<usize>,
+    stall_timeout: Duration,
+) -> Result<u64, RepackError>
+where
+    ReadBatch: Fn(u32, u32) -> Result<Vec<ShipBlockRecord>, RepackError> + Sync,
+    Commit: FnMut(u32) -> Result<(), RepackError>,
+    OnOrdered: FnMut(&[ShipBlockRecord], &[[u8; 32]]) -> Result<(), RepackError>,
+    OnChunk: FnMut(&mut ZstdSegmentStore, u32, Checksum256, bool) -> Result<(), RepackError>,
+{
     let jobs = jobs.max(1);
     #[cfg(test)]
     let worker_panic_block = WORKER_PANIC_BLOCK_FOR_TEST.with(|cell| cell.get());
     #[cfg(not(test))]
     let worker_panic_block = 0u32;
-    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let pipeline_start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let touch_activity = |flag: &AtomicU64| {
+        let elapsed = pipeline_start.elapsed().as_millis() as u64;
+        flag.fetch_max(elapsed, AtomicOrdering::Relaxed);
+    };
     let read_queue: WorkQueue<ReadTask> = WorkQueue::new();
     let compress_queue: WorkQueue<CompressTask> = WorkQueue::new();
     let budget_limit = budget_limit_override
@@ -542,21 +613,16 @@ where
         jobs.saturating_mul(MAX_ZSTD_SHIP_PAYLOAD_BYTES + 2 * 1024 * 1024)
             .max(MAX_ZSTD_SHIP_PAYLOAD_BYTES + 2 * 1024 * 1024),
     );
-    // Read one record per task and never admit more concurrent read workers than the budget
-    // can hold at the per-record PRR-056 ceiling; this rules out holding budget out of order
-    // while an earlier block waits to acquire it.
-    // Memory invariant: `record_budget` holds every uncompressed record from ordered admission
-    // until its chunk commits (or the unsealed tail is written), so neither pending records nor
-    // compress_queue records are uncharged. Admission is strictly sequence-ordered so the
-    // writer's next record is always admitted before later fast reads. `record_budget` is at
-    // least 512 MiB in normal runs, which fits one PRR-056 chunk (<= 256 MiB) plus the head
-    // record (<= 256 MiB); tests may inject a smaller budget with a matching frame_blocks.
-    // The floor >= 2 * MAX_CHUNK_TOTAL_PAYLOAD_BYTES invariant is checked at compile time above.
-    // `encoded_budget` bounds compressed chunks awaiting commit; in practice those chunks belong
-    // to records still charged to `record_budget`, so total in-flight memory stays roughly twice
-    // the record budget rather than multiplying by `--jobs`.
+    // Batch reads to `frame_blocks` (aligned to chunk & stride boundaries) in production so each
+    // task performs one slab read and one ordered budget acquisition per chunk (~64x less queue,
+    // budget, and channel contention). Small injected test budgets keep single-record tasks so
+    // tight synthetic memory ceilings cannot over-batch.
     let read_workers = jobs;
-    let read_task_blocks = 1;
+    let read_task_blocks = if budget_limit_override.is_some() {
+        1
+    } else {
+        frame_blocks.max(1)
+    };
     let max_read_in_flight = read_workers.saturating_mul(2).max(2) as u64;
 
     std::thread::scope(|scope| {
@@ -565,60 +631,70 @@ where
             let tx = tx.clone();
             let queue = &read_queue;
             let budget = &record_budget;
-            let read_record = &read_record;
-            let last_activity = &last_activity;
+            let read_batch = &read_batch;
+            let last_activity_ms = &last_activity_ms;
             scope.spawn(move || {
                 while let Some(task) = queue.pop() {
-                    let mut records = Vec::with_capacity(task.count as usize);
-                    let mut sizes = Vec::with_capacity(task.count as usize);
-                    let mut charge = 0usize;
-                    *last_activity.lock().unwrap() = Instant::now();
-                    let mut error = None;
-                    for offset in 0..task.count {
-                        let block_num = task.first_bn.saturating_add(offset);
-                        let read = catch_unwind(AssertUnwindSafe(|| {
-                            read_record(block_num).and_then(|record| {
-                                ZstdSegmentStore::validate_bulk_record(
-                                    kind,
-                                    &record,
-                                    enabled_streams,
-                                    max_stream_override,
-                                )?;
-                                Ok(record)
-                            })
-                        }))
-                        .unwrap_or_else(|payload| {
-                            Err(RepackError::Io(io::Error::other(format!(
-                                "repack read worker panicked at block {block_num}: {}",
-                                panic_message(payload)
-                            ))))
-                        });
-                        match read {
-                            Ok(record) => {
-                                let bytes = ship_record_bytes(&record);
-                                if !budget.acquire_ordered(task.seq, bytes) {
-                                    budget.release(charge);
-                                    return;
-                                }
-                                charge = charge.saturating_add(bytes);
-                                sizes.push(bytes);
-                                records.push(record);
-                            }
-                            Err(err) => {
-                                error = Some(err);
-                                records.clear();
-                                sizes.clear();
-                                budget.release(charge);
-                                charge = 0;
-                                break;
+                    touch_activity(last_activity_ms);
+                    let batch_res = catch_unwind(AssertUnwindSafe(|| {
+                        let records = read_batch(task.first_bn, task.count)?;
+                        if records.len() != task.count as usize {
+                            return Err(RepackError::Integrity {
+                                block_num: task.first_bn,
+                                detail: format!(
+                                    "batch read returned {} records for {} requested blocks",
+                                    records.len(),
+                                    task.count
+                                ),
+                            });
+                        }
+                        let mut sizes = Vec::with_capacity(records.len());
+                        let mut digests = if digest_kind.is_some() {
+                            Vec::with_capacity(records.len())
+                        } else {
+                            Vec::new()
+                        };
+                        let mut total_bytes = 0usize;
+                        for rec in &records {
+                            ZstdSegmentStore::validate_bulk_record(
+                                kind,
+                                rec,
+                                enabled_streams,
+                                max_stream_override,
+                            )?;
+                            let bytes = ship_record_bytes(rec);
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            sizes.push(bytes);
+                            if let Some(dk) = digest_kind {
+                                digests.push(compute_record_digest(dk, rec)?);
                             }
                         }
-                    }
+                        Ok((records, sizes, digests, total_bytes))
+                    }))
+                    .unwrap_or_else(|payload| {
+                        Err(RepackError::Io(io::Error::other(format!(
+                            "repack read worker panicked at block {}: {}",
+                            task.first_bn,
+                            panic_message(payload)
+                        ))))
+                    });
+
+                    let (records, sizes, digests, charge, error) = match batch_res {
+                        Ok((records, sizes, digests, total_bytes)) => {
+                            if !budget.acquire_ordered(task.seq, total_bytes) {
+                                return;
+                            }
+                            (records, sizes, digests, total_bytes, None)
+                        }
+                        Err(err) => (Vec::new(), Vec::new(), Vec::new(), 0, Some(err)),
+                    };
+
                     if tx
                         .send(PipelineResult::Read(ReadResult {
                             seq: task.seq,
                             records,
                             sizes,
+                            digests,
                             charge,
                             error,
                         }))
@@ -627,7 +703,7 @@ where
                         budget.release(charge);
                         return;
                     }
-                    *last_activity.lock().unwrap() = Instant::now();
+                    touch_activity(last_activity_ms);
                 }
             });
         }
@@ -635,10 +711,10 @@ where
             let tx = tx.clone();
             let queue = &compress_queue;
             let encoded_budget = &encoded_budget;
-            let last_activity = &last_activity;
+            let last_activity_ms = &last_activity_ms;
             scope.spawn(move || {
                 while let Some(task) = queue.pop() {
-                    *last_activity.lock().unwrap() = Instant::now();
+                    touch_activity(last_activity_ms);
                     let first_bn = task.records.first().map_or(0, |r| r.block_num);
                     let last_bn = task.records.last().map_or(0, |r| r.block_num);
                     let prepared = catch_unwind(AssertUnwindSafe(|| {
@@ -691,7 +767,7 @@ where
                         encoded_budget.release(encoded_charge);
                         return;
                     }
-                    *last_activity.lock().unwrap() = Instant::now();
+                    touch_activity(last_activity_ms);
                 }
             });
         }
@@ -712,9 +788,10 @@ where
             let mut pending: Vec<ShipBlockRecord> = Vec::new();
             let mut pending_sizes: VecDeque<usize> = VecDeque::new();
             let mut read_results: BTreeMap<u64, ReadResult> = BTreeMap::new();
+            let mut read_first_bn: BTreeMap<u64, u32> = BTreeMap::new();
             let mut compress_results: BTreeMap<u64, CompressResult> = BTreeMap::new();
             let mut compress_first_bn: BTreeMap<u64, u32> = BTreeMap::new();
-            let mut last_progress = Instant::now();
+            let mut last_progress_ms = 0u64;
             let mut next_read_submit = range_first;
             let mut read_seq = 0u64;
             let mut next_read_seq = 0u64;
@@ -725,14 +802,22 @@ where
             let submit_reads = |next_read_submit: &mut u32,
                                 read_seq: &mut u64,
                                 next_read_seq: u64,
+                                read_first_bn: &mut BTreeMap<u64, u32>,
                                 queue: &WorkQueue<ReadTask>| {
                 while *next_read_submit <= range_last
                     && (*read_seq - next_read_seq) < max_read_in_flight
                 {
                     let remaining = range_last - *next_read_submit + 1;
-                    let count = remaining.min(read_task_blocks);
+                    let stride_cap = if stride > 0 {
+                        stride - ((*next_read_submit - 1) % stride)
+                    } else {
+                        read_task_blocks
+                    };
+                    let count = remaining.min(read_task_blocks).min(stride_cap);
+                    let seq = *read_seq;
+                    read_first_bn.insert(seq, *next_read_submit);
                     queue.push(ReadTask {
-                        seq: *read_seq,
+                        seq,
                         first_bn: *next_read_submit,
                         count,
                     });
@@ -744,6 +829,7 @@ where
                 &mut next_read_submit,
                 &mut read_seq,
                 next_read_seq,
+                &mut read_first_bn,
                 &read_queue,
             );
 
@@ -803,11 +889,16 @@ where
                     Ok(message) => message,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         drain_compressions(&mut state, &mut compress_results)?;
-                        let active_at = *last_activity.lock().unwrap();
-                        let last_seen = last_progress.max(active_at);
-                        if last_seen.elapsed() >= stall_timeout {
+                        let now_ms = pipeline_start.elapsed().as_millis() as u64;
+                        let active_ms = last_activity_ms.load(AtomicOrdering::Relaxed);
+                        let last_seen_ms = last_progress_ms.max(active_ms);
+                        let idle = Duration::from_millis(now_ms.saturating_sub(last_seen_ms));
+                        if idle >= stall_timeout {
                             let waiting_block = if next_read_seq < read_seq {
-                                range_first.saturating_add(next_read_seq as u32)
+                                read_first_bn
+                                    .get(&next_read_seq)
+                                    .copied()
+                                    .unwrap_or(range_first)
                             } else if let Some(first) = compress_results
                                 .keys()
                                 .next()
@@ -822,8 +913,7 @@ where
                                     .unwrap_or(range_first)
                             };
                             return Err(RepackError::Io(io::Error::other(format!(
-                                "repack pipeline stalled for {:?} waiting for block {waiting_block} (outstanding reads={}, pending compressions={})",
-                                last_seen.elapsed(),
+                                "repack pipeline stalled for {idle:?} waiting for block {waiting_block} (outstanding reads={}, pending compressions={})",
                                 read_seq.saturating_sub(next_read_seq),
                                 next_compress_seq.saturating_sub(state.next_commit),
                             ))));
@@ -849,12 +939,13 @@ where
                         read_results.insert(seq, result);
                         let mut read_error: Option<RepackError> = None;
                         while let Some(result) = read_results.remove(&next_read_seq) {
+                            read_first_bn.remove(&next_read_seq);
                             next_read_seq += 1;
                             if let Some(err) = result.error {
                                 read_error = Some(err);
                                 break;
                             }
-                            on_ordered(&result.records)?;
+                            on_ordered(&result.records, &result.digests)?;
                             #[cfg(test)]
                             let records = apply_owned_after_feed(result.records);
                             #[cfg(not(test))]
@@ -904,6 +995,7 @@ where
                             &mut next_read_submit,
                             &mut read_seq,
                             next_read_seq,
+                            &mut read_first_bn,
                             &read_queue,
                         );
                         if next_read_submit > range_last {
@@ -934,7 +1026,7 @@ where
                     }
                 }
                 if (next_read_seq, state.next_commit) != progress_before {
-                    last_progress = Instant::now();
+                    last_progress_ms = pipeline_start.elapsed().as_millis() as u64;
                 }
             }
 
@@ -1074,6 +1166,13 @@ pub struct RepackBlocksOptions {
     pub archive_dir: Option<PathBuf>,
     /// Optional canonical chain ID (used/verified for Spring v3 `blocks.log` preambles).
     pub chain_id: Option<Checksum256>,
+    /// Zstd compression level (`0..=19`, default: `3`) for `NativeV2` destination output.
+    /// Level `0` emits valid uncompressed RFC 8878 frames; levels `1..=19` compress using `libzstd`
+    /// (or pure-Rust `ruzstd` under `--no-default-features`).
+    pub zstd_level: u8,
+    /// Blocks grouped per columnar Zstd chunk (`1..=1024`, power of 2; default: `64`) for
+    /// `NativeV2` destination output.
+    pub frame_blocks: u32,
     /// Post-repack check. `Digest` hashes bytes read during conversion and phase 2 reads only
     /// `dst_dir` (when combined with `resume`, kept pre-crash blocks are still verified against
     /// `src_dir`). `Full` re-reads `src_dir` and `dst_dir` independently. `Off` skips verification.
@@ -1114,6 +1213,13 @@ pub struct RepackShipOptions {
     /// Whether to preserve `raw_block` bytes inside `NativeV1` / `NativeV2` SHiP output
     /// (ignored for `Spring` output, which never stores `signed_block` in `state-history/`).
     pub include_raw_block: bool,
+    /// Zstd compression level (`0..=19`, default: `3`) for `NativeV2` destination output.
+    /// Level `0` emits valid uncompressed RFC 8878 frames; levels `1..=19` compress using `libzstd`
+    /// (or pure-Rust `ruzstd` under `--no-default-features`).
+    pub zstd_level: u8,
+    /// Blocks grouped per columnar Zstd chunk (`1..=1024`, power of 2; default: `64`) for
+    /// `NativeV2` destination output.
+    pub frame_blocks: u32,
     /// Post-repack check. `Digest` hashes bytes read during conversion and phase 2 reads only
     /// `dst_dir` (when combined with `resume`, kept pre-crash blocks are still verified against
     /// `src_dir`). `Full` re-reads `src_dir` and `dst_dir` independently. `Off` skips verification.
@@ -1430,6 +1536,7 @@ where
         opts.archive_dir.as_deref(),
         opts.resume,
     )?;
+    validate_zstd_repack_options(opts.zstd_level, opts.frame_blocks)?;
 
     let mut target_entries: Vec<(DiskGuardRole, &Path)> =
         vec![(DiskGuardRole::Blocks, opts.dst_dir.as_path())];
@@ -1567,7 +1674,11 @@ where
                 resume_start,
                 range_last,
                 opts.stride,
-                DEFAULT_FRAME_BLOCKS,
+                if opts.dst_format == RepackFormat::NativeV2 {
+                    opts.frame_blocks
+                } else {
+                    DEFAULT_FRAME_BLOCKS
+                },
             ))
         } else {
             None
@@ -1599,18 +1710,28 @@ where
                         let BlocksSink::NativeV2(store) = &mut dst else {
                             unreachable!("checked NativeV2");
                         };
-                        let read_record = |block_num: u32| -> Result<ShipBlockRecord, RepackError> {
-                            let (computed_id, raw) = read_validated_blocks_entry(&src, block_num)?;
-                            Ok(ShipBlockRecord {
-                                block_num,
-                                block_id: computed_id,
-                                prev_block_id: None,
-                                raw_block: Some(raw),
-                                traces: None,
-                                deltas: None,
-                                finality_data: None,
-                            })
-                        };
+                        let read_batch =
+                            |first_bn: u32, count: u32| -> Result<Vec<ShipBlockRecord>, RepackError> {
+                                let entries = src.get_blocks_batch(first_bn, count)?;
+                                let mut out = Vec::with_capacity(entries.len());
+                                for (idx, entry_opt) in entries.into_iter().enumerate() {
+                                    let block_num = first_bn.saturating_add(idx as u32);
+                                    let entry =
+                                        entry_opt.ok_or(RepackError::MissingBlock { block_num })?;
+                                    let (computed_id, raw) =
+                                        validate_blocks_source_entry(block_num, entry)?;
+                                    out.push(ShipBlockRecord {
+                                        block_num,
+                                        block_id: computed_id,
+                                        prev_block_id: None,
+                                        raw_block: Some(raw),
+                                        traces: None,
+                                        deltas: None,
+                                        finality_data: None,
+                                    });
+                                }
+                                Ok(out)
+                            };
                         let on_commit = |block_num: u32| -> Result<(), RepackError> {
                             disk_guard.check().map_err(|trip| {
                                 mid_run_disk_space_error(
@@ -1671,24 +1792,26 @@ where
                                 }
                                 Ok(())
                             };
-                        let _ = run_bulk_v2_pipeline(
+                        let digest_kind = digest.as_ref().map(|d| d.kind);
+                        let _ = run_bulk_v2_pipeline_batch(
                             SegmentKind::Blocks,
                             store,
                             StreamMask::RAW_BLOCK,
-                            3,
+                            opts.zstd_level,
                             None,
                             opts.stride,
-                            DEFAULT_FRAME_BLOCKS,
+                            opts.frame_blocks,
                             seal_tail,
                             resume_start,
                             range_last,
                             None,
                             jobs,
-                            read_record,
+                            digest_kind,
+                            read_batch,
                             on_commit,
-                            |records| {
+                            |records, digests| {
                                 if let Some(table) = digest.as_mut() {
-                                    table.feed_records(records)?;
+                                    table.feed_precomputed_digests(records, digests)?;
                                 }
                                 Ok(())
                             },
@@ -2000,12 +2123,14 @@ where
         opts.archive_dir.as_deref(),
         opts.resume,
     )?;
+    validate_zstd_repack_options(opts.zstd_level, opts.frame_blocks)?;
     if opts.zlib_level > u32::from(MAX_SPRING_ZLIB_LEVEL) {
         return Err(RepackError::InvalidOption(format!(
             "zlib_level {} exceeds maximum {MAX_SPRING_ZLIB_LEVEL}",
             opts.zlib_level
         )));
     }
+    validate_zstd_repack_options(opts.zstd_level, opts.frame_blocks)?;
 
     let mut target_entries: Vec<(DiskGuardRole, &Path)> =
         vec![(DiskGuardRole::Ship, opts.dst_dir.as_path())];
@@ -2116,7 +2241,11 @@ where
                 resume_start,
                 range_last,
                 opts.stride,
-                DEFAULT_FRAME_BLOCKS,
+                if opts.dst_format == RepackFormat::NativeV2 {
+                    opts.frame_blocks
+                } else {
+                    DEFAULT_FRAME_BLOCKS
+                },
             ))
         } else {
             None
@@ -2147,17 +2276,23 @@ where
                         let ShipSink::NativeV2(store) = &mut dst else {
                             unreachable!("checked NativeV2");
                         };
-                        let read_record = |block_num: u32| -> Result<ShipBlockRecord, RepackError> {
-                            let record = src
-                                .get_block(block_num)?
-                                .ok_or(RepackError::MissingBlock { block_num })?;
-                            validate_ship_source_record(
-                                block_num,
-                                record,
-                                include_raw_in_dst,
-                                opts.dst_format,
-                            )
-                        };
+                        let read_batch =
+                            |first_bn: u32, count: u32| -> Result<Vec<ShipBlockRecord>, RepackError> {
+                                let records = src.get_blocks_batch(first_bn, count, true)?;
+                                let mut out = Vec::with_capacity(records.len());
+                                for (idx, rec_opt) in records.into_iter().enumerate() {
+                                    let block_num = first_bn.saturating_add(idx as u32);
+                                    let record =
+                                        rec_opt.ok_or(RepackError::MissingBlock { block_num })?;
+                                    out.push(validate_ship_source_record(
+                                        block_num,
+                                        record,
+                                        include_raw_in_dst,
+                                        opts.dst_format,
+                                    )?);
+                                }
+                                Ok(out)
+                            };
                         let on_commit = |block_num: u32| -> Result<(), RepackError> {
                             disk_guard.check().map_err(|trip| {
                                 mid_run_disk_space_error(
@@ -2223,24 +2358,26 @@ where
                         } else {
                             StreamMask::SHIP_DEFAULT
                         };
-                        let _ = run_bulk_v2_pipeline(
+                        let digest_kind = digest.as_ref().map(|d| d.kind);
+                        let _ = run_bulk_v2_pipeline_batch(
                             SegmentKind::Ship,
                             store,
                             enabled_streams,
-                            3,
+                            opts.zstd_level,
                             None,
                             opts.stride,
-                            DEFAULT_FRAME_BLOCKS,
+                            opts.frame_blocks,
                             seal_tail,
                             resume_start,
                             range_last,
                             durable_last_id,
                             jobs,
-                            read_record,
+                            digest_kind,
+                            read_batch,
                             on_commit,
-                            |records| {
+                            |records, digests| {
                                 if let Some(table) = digest.as_mut() {
-                                    table.feed_records(records)?;
+                                    table.feed_precomputed_digests(records, digests)?;
                                 }
                                 Ok(())
                             },
@@ -2994,9 +3131,17 @@ fn read_validated_blocks_entry(
     src: &BlocksSource,
     block_num: u32,
 ) -> Result<(Checksum256, Vec<u8>)> {
-    let RepackBlocksSourceEntry { stored_id, raw } = src
+    let entry = src
         .get_block_id_and_raw(block_num)?
         .ok_or(RepackError::MissingBlock { block_num })?;
+    validate_blocks_source_entry(block_num, entry)
+}
+
+fn validate_blocks_source_entry(
+    block_num: u32,
+    entry: RepackBlocksSourceEntry,
+) -> Result<(Checksum256, Vec<u8>)> {
+    let RepackBlocksSourceEntry { stored_id, raw } = entry;
     let probed_bn = probe_block_num(&raw).ok_or_else(|| RepackError::Integrity {
         block_num,
         detail: "raw signed block is too short for Spring pos+14 block_num probe".into(),
@@ -3085,8 +3230,8 @@ fn build_blocks_promise(
         stride: opts.stride,
         max_retained_files: opts.max_retained_files,
         archive_dir,
-        frame_blocks: (opts.dst_format == RepackFormat::NativeV2).then_some(DEFAULT_FRAME_BLOCKS),
-        zstd_level: (opts.dst_format == RepackFormat::NativeV2).then_some(3),
+        frame_blocks: (opts.dst_format == RepackFormat::NativeV2).then_some(opts.frame_blocks),
+        zstd_level: (opts.dst_format == RepackFormat::NativeV2).then_some(opts.zstd_level),
         zlib_level: None,
         include_raw_block: None,
     };
@@ -3143,8 +3288,8 @@ fn build_ship_promise(
         stride: opts.stride,
         max_retained_files: opts.max_retained_files,
         archive_dir,
-        frame_blocks: (opts.dst_format == RepackFormat::NativeV2).then_some(DEFAULT_FRAME_BLOCKS),
-        zstd_level: (opts.dst_format == RepackFormat::NativeV2).then_some(3),
+        frame_blocks: (opts.dst_format == RepackFormat::NativeV2).then_some(opts.frame_blocks),
+        zstd_level: (opts.dst_format == RepackFormat::NativeV2).then_some(opts.zstd_level),
         zlib_level: (opts.dst_format == RepackFormat::Spring).then_some(opts.zlib_level),
         include_raw_block: Some(include_raw_in_dst),
     };
@@ -4267,27 +4412,27 @@ fn zlib_decompress_exact_bounded(
             "zlib expected length {expected_len} exceeds ceiling at block {block_num}"
         )));
     }
-    let decoder = ZlibDecoder::new(compressed);
-    let mut limited = decoder.take((expected_len as u64).saturating_add(1));
-    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
-    limited.read_to_end(&mut out).map_err(|err| {
-        RepackError::Corrupt(format!(
-            "NativeV1 SHiP zlib decode failed at block {block_num}: {err}"
-        ))
-    })?;
-    if out.len() != expected_len {
-        return Err(RepackError::Corrupt(format!(
-            "NativeV1 SHiP zlib length mismatch at block {block_num}: expected {expected_len}, got {}",
-            out.len()
+    zlib_inflate_bounded(
+        compressed,
+        Some(expected_len),
+        MAX_SHIP_RECORD_PAYLOAD_BYTES,
+        block_num,
+    )
+    .map_err(|err| RepackError::Corrupt(format!("NativeV1 SHiP zlib decode failed: {err}")))
+}
+
+fn validate_zstd_repack_options(zstd_level: u8, frame_blocks: u32) -> Result<()> {
+    if zstd_level > MAX_REPACK_ZSTD_LEVEL {
+        return Err(RepackError::InvalidOption(format!(
+            "zstd_level {zstd_level} exceeds maximum {MAX_REPACK_ZSTD_LEVEL}"
         )));
     }
-    let inner = limited.into_inner();
-    if inner.total_in() != compressed.len() as u64 {
-        return Err(RepackError::Corrupt(format!(
-            "NativeV1 SHiP trailing bytes after zlib stream at block {block_num}"
+    if frame_blocks == 0 || frame_blocks > MAX_FRAME_BLOCKS || !frame_blocks.is_power_of_two() {
+        return Err(RepackError::InvalidOption(format!(
+            "frame_blocks {frame_blocks} must be a power of 2 in 1..={MAX_FRAME_BLOCKS}"
         )));
     }
-    Ok(out)
+    Ok(())
 }
 
 // ============================================================================
@@ -4403,6 +4548,32 @@ impl BlocksSource {
         }
     }
 
+    fn get_blocks_batch(
+        &self,
+        first_bn: u32,
+        count: u32,
+    ) -> Result<Vec<Option<RepackBlocksSourceEntry>>> {
+        match self {
+            Self::Spring(s) => Ok(s
+                .read_raw_blocks_batch(first_bn, count)?
+                .into_iter()
+                .map(|raw_opt| {
+                    raw_opt.map(|raw| RepackBlocksSourceEntry {
+                        stored_id: None,
+                        raw,
+                    })
+                })
+                .collect()),
+            Self::NativeV1(_) | Self::NativeV2(_) => {
+                let mut out = Vec::with_capacity(count as usize);
+                for offset in 0..count {
+                    out.push(self.get_block_id_and_raw(first_bn.saturating_add(offset))?);
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn chain_id(&self) -> Option<Checksum256> {
         match self {
             Self::Spring(s) => s.chain_id(),
@@ -4437,8 +4608,8 @@ impl BlocksSink {
                 cfg.stride = opts.stride;
                 cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
                 cfg.archive_dir = opts.archive_dir.clone();
-                cfg.frame_blocks = DEFAULT_FRAME_BLOCKS;
-                cfg.compression_level = 3;
+                cfg.frame_blocks = opts.frame_blocks;
+                cfg.compression_level = opts.zstd_level;
                 cfg.sync_on_append = false;
                 cfg.chunk_sync = chunk_sync;
                 Ok(Self::NativeV2(Box::new(ZstdSegmentStore::open(
@@ -4794,29 +4965,34 @@ impl WindowDigestTable {
         block_id: Checksum256,
         raw: &[u8],
     ) -> Result<(), RepackError> {
-        self.begin_block(block_num)?;
-        feed_blocks_frame(&mut self.hasher, block_num, &block_id, raw);
-        self.end_block(block_num)
+        let digest = block_record_digest(block_num, &block_id, raw);
+        self.feed_block_digest(block_num, digest)
     }
 
     fn feed_record(&mut self, record: &ShipBlockRecord) -> Result<(), RepackError> {
-        match self.kind {
-            DigestKind::Blocks => {
-                let raw = record
-                    .raw_block
-                    .as_deref()
-                    .ok_or_else(|| RepackError::Integrity {
-                        block_num: record.block_num,
-                        detail: "digest capture missing raw block payload".into(),
-                    })?;
-                self.feed_blocks(record.block_num, record.block_id, raw)
+        let digest = compute_record_digest(self.kind, record)?;
+        self.feed_block_digest(record.block_num, digest)
+    }
+
+    fn feed_precomputed_digests(
+        &mut self,
+        records: &[ShipBlockRecord],
+        digests: &[[u8; 32]],
+    ) -> Result<(), RepackError> {
+        if records.len() == digests.len() {
+            for (record, digest) in records.iter().zip(digests.iter()) {
+                self.feed_block_digest(record.block_num, *digest)?;
             }
-            DigestKind::Ship { include_raw } => {
-                self.begin_block(record.block_num)?;
-                feed_ship_frame(&mut self.hasher, record, include_raw);
-                self.end_block(record.block_num)
-            }
+            Ok(())
+        } else {
+            self.feed_records(records)
         }
+    }
+
+    fn feed_block_digest(&mut self, block_num: u32, digest: [u8; 32]) -> Result<(), RepackError> {
+        self.begin_block(block_num)?;
+        self.hasher.update(digest);
+        self.end_block(block_num)
     }
 
     fn begin_block(&mut self, block_num: u32) -> Result<(), RepackError> {
@@ -4858,6 +5034,37 @@ impl WindowDigestTable {
         }
         Ok(())
     }
+}
+
+fn compute_record_digest(
+    kind: DigestKind,
+    record: &ShipBlockRecord,
+) -> Result<[u8; 32], RepackError> {
+    match kind {
+        DigestKind::Blocks => {
+            let raw = record
+                .raw_block
+                .as_deref()
+                .ok_or_else(|| RepackError::Integrity {
+                    block_num: record.block_num,
+                    detail: "digest capture missing raw block payload".into(),
+                })?;
+            Ok(block_record_digest(record.block_num, &record.block_id, raw))
+        }
+        DigestKind::Ship { include_raw } => Ok(ship_record_digest(record, include_raw)),
+    }
+}
+
+fn block_record_digest(block_num: u32, block_id: &Checksum256, raw: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    feed_blocks_frame(&mut hasher, block_num, block_id, raw);
+    finalize_sha(hasher)
+}
+
+fn ship_record_digest(record: &ShipBlockRecord, include_raw: bool) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    feed_ship_frame(&mut hasher, record, include_raw);
+    finalize_sha(hasher)
 }
 
 fn feed_blocks_frame(hasher: &mut Sha256, block_num: u32, block_id: &Checksum256, raw: &[u8]) {
@@ -5259,7 +5466,7 @@ fn check_blocks_window(
                 ),
             });
         }
-        feed_blocks_frame(&mut hasher, block_num, &computed, &entry.raw);
+        hasher.update(block_record_digest(block_num, &computed, &entry.raw));
     }
     let got = finalize_sha(hasher);
     if got != expected {
@@ -5425,7 +5632,7 @@ fn check_ship_window(
                 detail: "unexpected raw_block payload present in destination".into(),
             });
         }
-        feed_ship_frame(&mut hasher, &record, include_raw);
+        hasher.update(ship_record_digest(&record, include_raw));
     }
     let got = finalize_sha(hasher);
     if got != expected {
@@ -5860,6 +6067,36 @@ impl ShipSource {
             Self::Spring(s) => Ok(s.get_block(block_num)?),
         }
     }
+
+    fn get_blocks_batch(
+        &self,
+        first_bn: u32,
+        count: u32,
+        resolve_first_prev_id: bool,
+    ) -> Result<Vec<Option<ShipBlockRecord>>> {
+        match self {
+            Self::Spring(s) => {
+                let framed_batch = s.read_block_streams_batch_framed(
+                    first_bn,
+                    count,
+                    SpringStreamMask::ALL,
+                    resolve_first_prev_id,
+                )?;
+                let mut out = Vec::with_capacity(framed_batch.len());
+                for framed_opt in framed_batch {
+                    out.push(framed_opt.map(|f| f.decode()).transpose()?);
+                }
+                Ok(out)
+            }
+            Self::NativeV1(_) | Self::NativeV2(_) => {
+                let mut out = Vec::with_capacity(count as usize);
+                for offset in 0..count {
+                    out.push(self.get_block(first_bn.saturating_add(offset))?);
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 /// Strictly read-only probe comparing an overlapping block height's `block_id` between a
@@ -6048,8 +6285,8 @@ impl ShipSink {
                 cfg.stride = opts.stride;
                 cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
                 cfg.archive_dir = opts.archive_dir.clone();
-                cfg.frame_blocks = DEFAULT_FRAME_BLOCKS;
-                cfg.compression_level = 3;
+                cfg.frame_blocks = opts.frame_blocks;
+                cfg.compression_level = opts.zstd_level;
                 cfg.enabled_streams = if opts.include_raw_block {
                     StreamMask::ALL
                 } else {
@@ -6626,6 +6863,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: Some(chain_id),
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6662,6 +6901,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: Some(chain_id),
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6726,6 +6967,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6746,6 +6989,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6802,6 +7047,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6822,6 +7069,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6858,6 +7107,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: Some(expected_cid),
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6906,6 +7157,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6946,6 +7199,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -6965,6 +7220,8 @@ mod tests {
             max_retained_files: Some(1),
             archive_dir: Some(arch_cold.path().to_path_buf()),
             chain_id: Some(chain_id),
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7001,6 +7258,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7020,6 +7279,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7045,6 +7306,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7066,6 +7329,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7085,6 +7350,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7111,6 +7378,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7151,6 +7420,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7211,6 +7482,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7247,6 +7520,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7326,6 +7601,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: true,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7347,6 +7624,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: true,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7377,6 +7656,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7451,6 +7732,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7472,6 +7755,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7492,6 +7777,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7556,6 +7843,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7603,6 +7892,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7642,6 +7933,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7667,6 +7960,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7688,6 +7983,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 10,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7708,6 +8005,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7728,6 +8027,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7813,6 +8114,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7882,6 +8185,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -7954,6 +8259,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8010,6 +8317,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8071,6 +8380,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8137,6 +8448,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8278,6 +8591,8 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(strict_arch.path().to_path_buf()),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -8297,6 +8612,8 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(none_arch.path().to_path_buf()),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -8340,6 +8657,8 @@ mod tests {
                     max_retained_files: None,
                     archive_dir: None,
                     chain_id: None,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: RepackVerifyMode::Full,
                     resume: false,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -8409,6 +8728,8 @@ mod tests {
                         archive_dir: Some(arch.to_path_buf()),
                         zlib_level: 1,
                         include_raw_block: include_raw,
+                        zstd_level: 3,
+                        frame_blocks: 64,
                         verify: RepackVerifyMode::Full,
                         resume: false,
                         disk_guard: DiskGuardConfig::disabled(),
@@ -8453,6 +8774,8 @@ mod tests {
                     archive_dir: None,
                     zlib_level: 1,
                     include_raw_block: true,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: RepackVerifyMode::Full,
                     resume: false,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -8496,6 +8819,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8580,6 +8905,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8625,6 +8952,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8667,6 +8996,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8705,6 +9036,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8741,6 +9074,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8766,6 +9101,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8790,6 +9127,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -8828,6 +9167,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Off,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -8945,6 +9286,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::default(),
@@ -8985,6 +9328,8 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(archive_parent.join("cold-blocks")),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::default(),
@@ -9040,6 +9385,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::default(),
@@ -9161,6 +9508,8 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::default(),
@@ -9201,6 +9550,8 @@ mod tests {
                 archive_dir: Some(archive_parent.join("cold-ship")),
                 zlib_level: 1,
                 include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::default(),
@@ -9254,6 +9605,8 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::default(),
@@ -9316,6 +9669,8 @@ mod tests {
                     max_retained_files: None,
                     archive_dir: None,
                     chain_id: None,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: RepackVerifyMode::Full,
                     resume: false,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -9353,6 +9708,8 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -9399,6 +9756,8 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -9435,6 +9794,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -9476,6 +9837,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -9502,6 +9865,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Off,
                 resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -9523,6 +9888,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -9862,6 +10229,8 @@ mod tests {
                     max_retained_files: Some(1),
                     archive_dir: None,
                     chain_id: None,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: mode,
                     resume: false,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -9907,6 +10276,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Digest,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -9949,6 +10320,8 @@ mod tests {
                     archive_dir: None,
                     zlib_level: 1,
                     include_raw_block: false,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: mode,
                     resume: false,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -9982,6 +10355,8 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Digest,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -10018,6 +10393,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Digest,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),
@@ -10135,6 +10512,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume,
             disk_guard: DiskGuardConfig::disabled(),
@@ -10199,6 +10578,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10327,6 +10708,8 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10424,6 +10807,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10467,6 +10852,8 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10545,6 +10932,8 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10595,6 +10984,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume,
             disk_guard: DiskGuardConfig::disabled(),
@@ -10725,6 +11116,8 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(arch.to_path_buf()),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10770,6 +11163,8 @@ mod tests {
                 max_retained_files: Some(0),
                 archive_dir: Some(arch.to_path_buf()),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10808,6 +11203,8 @@ mod tests {
                 max_retained_files: Some(retain),
                 archive_dir: Some(arch.to_path_buf()),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10863,6 +11260,8 @@ mod tests {
                     archive_dir: Some(arch.to_path_buf()),
                     zlib_level: 1,
                     include_raw_block: false,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: RepackVerifyMode::Full,
                     resume,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -10899,6 +11298,8 @@ mod tests {
                 max_retained_files: Some(2),
                 archive_dir: Some(arch.to_path_buf()),
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -10950,6 +11351,8 @@ mod tests {
                 max_retained_files: Some(2),
                 archive_dir: None,
                 chain_id: None,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -11000,6 +11403,8 @@ mod tests {
                     max_retained_files: Some(2),
                     archive_dir: Some(arch.to_path_buf()),
                     chain_id: None,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify: RepackVerifyMode::Full,
                     resume,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -11109,6 +11514,8 @@ mod tests {
                     archive_dir: None,
                     zlib_level: 1,
                     include_raw_block: false,
+                    zstd_level: 3,
+                    frame_blocks: 64,
                     verify,
                     resume,
                     disk_guard: DiskGuardConfig::disabled(),
@@ -11188,6 +11595,8 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Digest,
             resume,
             disk_guard: DiskGuardConfig::disabled(),
@@ -11286,6 +11695,8 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
+                zstd_level: 3,
+                frame_blocks: 64,
                 verify: RepackVerifyMode::Digest,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
@@ -11332,5 +11743,137 @@ mod tests {
             );
             assert!(dst.path().join(REPACK_INCOMPLETE_MARKER).is_file());
         }
+    }
+
+    #[test]
+    fn repack_zstd_level_frame_blocks_and_resume_promise_enforcement() {
+        let src_ship = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(1, 140, false, None);
+        {
+            let mut store = SpringShipStore::open_rw(
+                src_ship.path(),
+                SpringShipStoreConfig {
+                    catalog: SpringShipCatalogConfig {
+                        stride: 64,
+                        compression_level: 1,
+                        ..SpringShipCatalogConfig::default()
+                    },
+                    store_traces: true,
+                    store_deltas: true,
+                    store_finality_data: true,
+                },
+            )
+            .unwrap();
+            for rec in &records {
+                let pos = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, pos, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // 1. Invalid zstd_level and non-power-of-two / out-of-range frame_blocks fail closed.
+        for (bad_level, bad_fb) in [(20u8, 64u32), (3, 0), (3, 100), (3, 2048)] {
+            let dst = TempDir::new().unwrap();
+            let err = repack_ship(&RepackShipOptions {
+                src_dir: src_ship.path().to_path_buf(),
+                dst_dir: dst.path().to_path_buf(),
+                src_format: RepackFormat::Spring,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 64,
+                max_retained_files: None,
+                archive_dir: None,
+                zlib_level: 1,
+                include_raw_block: false,
+                zstd_level: bad_level,
+                frame_blocks: bad_fb,
+                verify: RepackVerifyMode::Off,
+                resume: false,
+                disk_guard: DiskGuardConfig::disabled(),
+            })
+            .unwrap_err();
+            assert!(matches!(err, RepackError::InvalidOption(_)), "{err}");
+        }
+
+        // 2. Valid zstd_level & frame_blocks combinations pass both Digest and Full verification.
+        let mut uncompressed_bytes = 0u64;
+        let mut level6_bytes = 0u64;
+        for &(level, fb, verify) in &[
+            (0u8, 16u32, RepackVerifyMode::Digest),
+            (1, 64, RepackVerifyMode::Digest),
+            (6, 128, RepackVerifyMode::Full),
+        ] {
+            let dst = TempDir::new().unwrap();
+            let rep = repack_ship_with_progress_and_jobs(
+                &RepackShipOptions {
+                    src_dir: src_ship.path().to_path_buf(),
+                    dst_dir: dst.path().to_path_buf(),
+                    src_format: RepackFormat::Spring,
+                    dst_format: RepackFormat::NativeV2,
+                    from_block: None,
+                    to_block: None,
+                    stride: 64,
+                    max_retained_files: None,
+                    archive_dir: None,
+                    zlib_level: 1,
+                    include_raw_block: false,
+                    zstd_level: level,
+                    frame_blocks: fb,
+                    verify,
+                    resume: false,
+                    disk_guard: DiskGuardConfig::disabled(),
+                },
+                ProgressReporter::disabled(),
+                4,
+            )
+            .unwrap();
+            assert_eq!(rep.blocks_processed, 140);
+            assert_eq!(rep.verified_blocks, 140);
+            if level == 0 {
+                uncompressed_bytes = rep.dst_bytes;
+            }
+            if level == 6 {
+                level6_bytes = rep.dst_bytes;
+            }
+        }
+        assert!(
+            level6_bytes < uncompressed_bytes,
+            "compressed level 6 ({level6_bytes} B) must be smaller than level 0 ({uncompressed_bytes} B)"
+        );
+
+        // 3. Changing zstd_level or frame_blocks across `--resume` MUST fail closed on RepackPromise.
+        let dst = TempDir::new().unwrap();
+        let make_opts = |level: u8, fb: u32, resume: bool| RepackShipOptions {
+            src_dir: src_ship.path().to_path_buf(),
+            dst_dir: dst.path().to_path_buf(),
+            src_format: RepackFormat::Spring,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 64,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            zstd_level: level,
+            frame_blocks: fb,
+            verify: RepackVerifyMode::Digest,
+            resume,
+            disk_guard: DiskGuardConfig::disabled(),
+        };
+        set_checkpoint_every_blocks_for_test(Some(64));
+        set_abort_after_block_for_test(Some(70));
+        let _ = repack_ship(&make_opts(6, 32, false)).unwrap_err();
+        set_checkpoint_every_blocks_for_test(None);
+
+        assert!(repack_ship(&make_opts(3, 32, true)).is_err());
+        assert!(repack_ship(&make_opts(6, 64, true)).is_err());
+        let resumed = repack_ship(&make_opts(6, 32, true)).unwrap();
+        assert_eq!(resumed.blocks_processed, 140);
+        assert_eq!(resumed.verified_blocks, 140);
     }
 }

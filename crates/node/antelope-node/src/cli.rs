@@ -47,9 +47,9 @@ use crate::producer::{
 use crate::profile_registry::{NodeProfileConfigView, ProfileModule, ProfileRegistry};
 use crate::progress::{DEFAULT_PROGRESS_INTERVAL, ProgressReporter};
 use crate::repack::{
-    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions, RepackVerifyMode,
-    repack_blocks_with_progress, repack_blocks_with_progress_and_jobs, repack_ship_with_progress,
-    repack_ship_with_progress_and_jobs,
+    DEFAULT_REPACK_ZSTD_LEVEL, RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions,
+    RepackVerifyMode, repack_blocks_with_progress, repack_blocks_with_progress_and_jobs,
+    repack_ship_with_progress, repack_ship_with_progress_and_jobs,
 };
 use crate::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use crate::shadow::{self, ShadowConfig, ShadowTableCheck};
@@ -59,6 +59,7 @@ use crate::ship_diff::{
     run_ship_diff,
 };
 use crate::ship_store::{ShipRepairOptions, ShipStorageFormat, ShipStreamMask, repair_ship_store};
+use crate::zstd_segment::DEFAULT_FRAME_BLOCKS;
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_crypto::{
     FnDsa512SecretKey, FnDsa1024SecretKey, LmotsParam, LmsParamSet, LmsSecretState, LmsTreeParam,
@@ -447,6 +448,17 @@ pub struct BlocksRepackArgs {
     #[arg(long, value_name = "HEX")]
     pub chain_id: Option<String>,
 
+    /// Zstd compression level (`0..=19`, default: `3`) for `native-v2` output (`0` = uncompressed
+    /// RFC 8878 frame, `1` = fastest, `3` = balanced default, `6..=9` = higher compression).
+    #[arg(long, value_name = "0..19", default_value_t = DEFAULT_REPACK_ZSTD_LEVEL)]
+    pub zstd_level: u8,
+
+    /// Blocks grouped per columnar Zstd chunk (`1..=1024`, power of 2, default: `64`) for
+    /// `native-v2` output. Larger values (e.g. `256` or `512`) improve compression ratio with
+    /// slightly coarser random-access granularity.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAME_BLOCKS)]
+    pub frame_blocks: u32,
+
     /// Post-repack check.
     ///
     /// Bare `--verify` (or `--verify=digest`) hashes the bytes read during conversion into
@@ -769,6 +781,17 @@ pub struct ShipRepackArgs {
     /// Omit duplicate `raw_block` bytes from `native-v1`/`native-v2` SHiP output.
     #[arg(long, default_value_t = false)]
     pub no_raw_block: bool,
+
+    /// Zstd compression level (`0..=19`, default: `3`) for `native-v2` output (`0` = uncompressed
+    /// RFC 8878 frame, `1` = fastest, `3` = balanced default, `6..=9` = higher compression).
+    #[arg(long, value_name = "0..19", default_value_t = DEFAULT_REPACK_ZSTD_LEVEL)]
+    pub zstd_level: u8,
+
+    /// Blocks grouped per columnar Zstd chunk (`1..=1024`, power of 2, default: `64`) for
+    /// `native-v2` output. Larger values (e.g. `256` or `512`) improve compression ratio with
+    /// slightly coarser random-access granularity.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAME_BLOCKS)]
+    pub frame_blocks: u32,
 
     /// Post-repack check.
     ///
@@ -3604,6 +3627,8 @@ async fn run_blocks_cmd(args: BlocksArgs, registry: &ProfileRegistry<'_>) -> Res
                 max_retained_files: repack_args.max_retained_files,
                 archive_dir: repack_args.archive_dir,
                 chain_id,
+                zstd_level: repack_args.zstd_level,
+                frame_blocks: repack_args.frame_blocks,
                 verify: repack_verify_mode(repack_args.verify),
                 resume: repack_args.resume,
                 disk_guard,
@@ -3742,6 +3767,8 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 archive_dir: repack_args.archive_dir,
                 zlib_level: repack_args.zlib_level,
                 include_raw_block: !repack_args.no_raw_block,
+                zstd_level: repack_args.zstd_level,
+                frame_blocks: repack_args.frame_blocks,
                 verify: repack_verify_mode(repack_args.verify),
                 resume: repack_args.resume,
                 disk_guard,
