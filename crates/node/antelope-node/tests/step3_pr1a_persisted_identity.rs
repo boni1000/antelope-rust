@@ -881,7 +881,7 @@ async fn independent_store_migration_after_crash_between_state_and_ship_stamps()
         let ship_dir = data_dir.join("ship");
         fs::create_dir_all(&data_dir).unwrap();
 
-        {
+        let head_block_id = {
             let mut st = ChainState::open_redb(
                 data_dir.join("state.redb"),
                 DurabilityMode::Durable,
@@ -894,7 +894,15 @@ async fn independent_store_migration_after_crash_between_state_and_ship_stamps()
                 st.verify_or_stamp_identity(&expected_a).unwrap(),
                 IdentityVerificationOutcome::MigratedUnstampedSpring
             );
-        }
+            Checksum256::from_bytes(
+                st.get_block_state()
+                    .unwrap()
+                    .expect("block_state")
+                    .savanna
+                    .expect("savanna block_state")
+                    .block_id,
+            )
+        };
         {
             let opts = ShipDiskStoreOptions {
                 format: ShipStorageFormat::NativeV2,
@@ -902,7 +910,9 @@ async fn independent_store_migration_after_crash_between_state_and_ship_stamps()
                 ..ShipDiskStoreOptions::default()
             };
             let mut store = ShipDiskStore::open_with_options(&ship_dir, opts).unwrap();
-            store.append(&sample_ship_record(1, 0x09)).unwrap();
+            let mut rec = sample_ship_record(1, 0x09);
+            rec.block_id = head_block_id;
+            store.append(&rec).unwrap();
             store.sync_all().unwrap();
         }
         assert!(!ship_dir.join(SHIP_IDENTITY_FILENAME).exists());
