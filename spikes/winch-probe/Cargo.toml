@@ -16,7 +16,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wasm-encoder = "0.263.0"
-wasmtime = { version = "51.0.0", default-features = false, features = [
+wasmtime = { version = "51.0.2", default-features = false, features = [
     "std",
     "runtime",
     "cranelift",
