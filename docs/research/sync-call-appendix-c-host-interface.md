@@ -19,7 +19,7 @@ All six imports are rejected by `setcode` before activation and whitelisted by i
 
 - `get_call_ram_allowance` in an action (frame 0) returns `0` and does not trap; in a context-free action it still traps, like the other five. An action has no caller it could charge, and a helper that reads the allowance can then run in both an action and a call. Amended on 2026-12-17; it trapped before.
 - `get_call_return_value` traps in a context-free action, as `call` does (A6). A context-free action cannot call, so there is nothing to read. Spring registers it with the same `context_aware_check` as `call`; section 1 is corrected to match.
-- In a frame above 0, these functions trap: `read_action_data`, `action_data_size`, `set_action_return_value`, `send_deferred`, `require_recipient` and `send_context_free_inline`. What they read or write belongs to the action, which a call frame cannot reach (appendix A.3; A1, A5). `require_auth`, `require_auth2` and `has_auth` trap there too (section 2). A callee reads its input with `get_call_data` and returns a value with `set_call_return_value`.
+- In a frame above 0, these functions trap: `read_action_data`, `action_data_size`, `set_action_return_value`, `send_deferred`, `cancel_deferred`, `require_recipient` and `send_context_free_inline`. What they read or write belongs to the action, which a call frame cannot reach (appendix A.3; A1, A5). `require_auth`, `require_auth2` and `has_auth` trap there too (section 2). A callee reads its input with `get_call_data` and returns a value with `set_call_return_value`.
 
 CDT emits the original four. A contract that uses the allowance declares the two new imports itself until a CDT release carries them.
 
