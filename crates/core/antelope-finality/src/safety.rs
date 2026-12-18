@@ -1119,17 +1119,12 @@ fn sync_parent_dir(_dir: &Path, allow_missing_dir_sync: bool) -> Result<(), Safe
 
 /// Computes standard IEEE 802.3 CRC-32 (polynomial `0xEDB8_8320`), matching Boost `crc_32_type`
 /// used by Spring `fc::datastream_crc` (`libraries/libfc/include/fc/io/datastream_crc.hpp`).
+///
+/// Uses hardware-accelerated SIMD (`crc32fast`: PCLMULQDQ on x86_64, CRC32 on aarch64,
+/// slice-by-8 fallback on wasm32/generic targets).
 #[must_use]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 fn encode_opt_block_ref_v0(
@@ -1424,9 +1419,27 @@ mod tests {
 
     #[test]
     fn crc32_ieee_matches_standard_check_vector() {
+        fn ref_crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
         // Standard IEEE 802.3 CRC-32 check value for ASCII "123456789".
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        let buf: Vec<u8> = (0u32..65_536)
+            .map(|i| ((i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)) >> 24) as u8)
+            .collect();
+        for len in 0..=513 {
+            assert_eq!(crc32_ieee(&buf[..len]), ref_crc32(&buf[..len]), "len={len}");
+        }
+        assert_eq!(crc32_ieee(&buf), ref_crc32(&buf));
     }
 
     fn sample_bls_key(seed: u8) -> BlsPublicKey {

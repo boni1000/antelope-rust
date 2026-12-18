@@ -342,6 +342,8 @@ fn make_repack_blocks_opts(
         max_retained_files: None,
         archive_dir: None,
         chain_id: None,
+        zstd_level: 3,
+        frame_blocks: 64,
         verify: RepackVerifyMode::Off,
         resume: false,
         disk_guard: DiskGuardConfig::disabled(),

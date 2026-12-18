@@ -2786,6 +2786,8 @@ mod prr082_node_startup {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: true,
+            zstd_level: 3,
+            frame_blocks: 64,
             verify: RepackVerifyMode::Full,
             resume: false,
             disk_guard: DiskGuardConfig::disabled(),

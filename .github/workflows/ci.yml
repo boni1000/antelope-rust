@@ -54,6 +54,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo test --workspace
+      - name: Pure-Rust ruzstd fallback codec parity (--no-default-features)
+        run: |
+          cargo test --locked -p antelope-node --no-default-features --lib -- zstd_segment:: ship_store_spring::prr061_reader_tests::zlib_rs_and_flate2_agree_on_valid_and_adversarial_corpus repack::tests::repack_zstd_level_frame_blocks_and_resume_promise_enforcement
       - name: Step 3 Spring refactor gates and hot-path benchmark check
         shell: bash
         run: |

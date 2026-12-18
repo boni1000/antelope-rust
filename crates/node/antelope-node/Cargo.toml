@@ -10,6 +10,10 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
+default = ["libzstd"]
+# Use bundled libzstd (pinned zstd-sys 2.2.0+zstd.1.6.0) for ZSEG columnar Zstd frames.
+# Disable via `--no-default-features` to fall back to 100% pure-Rust `ruzstd`.
+libzstd = ["dep:zstd-safe", "dep:zstd-sys"]
 native-blst = ["antelope-finality/native-blst"]
 
 [[bin]]
@@ -51,6 +55,10 @@ tracing-subscriber.workspace = true
 wtransport = { version = "0.7.2", default-features = false, features = ["ring", "self-signed"] }
 zeroize = "1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
+zlib-rs = "0.6.9"
+zstd-safe = { version = "7.4.2", default-features = false, features = ["std"], optional = true }
+# Pinned bundled C source (no pkg-config); Cargo.lock pins exact bundled zstd release `2.2.0+zstd.1.6.0`.
+zstd-sys = { version = "=2.2.0", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "fs"] }
