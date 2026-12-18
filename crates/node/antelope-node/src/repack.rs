@@ -829,7 +829,11 @@ where
                                 break;
                             }
                             on_ordered(&result.records)?;
-                            pending.extend(result.records);
+                            #[cfg(test)]
+                            let records = apply_owned_after_feed(result.records);
+                            #[cfg(not(test))]
+                            let records = result.records;
+                            pending.extend(records);
                             pending_sizes.extend(result.sizes);
                             submit_compressions(
                                 &mut pending,
@@ -1626,6 +1630,8 @@ where
                     if let Some(table) = digest.as_mut() {
                         table.feed_blocks(block_num, computed_id, &raw)?;
                     }
+                    #[cfg(test)]
+                    let raw = apply_blocks_after_feed(raw);
                     dst.append_block(block_num, computed_id, &raw)?;
                     blocks_processed += 1;
                     after_block(&disk_guard);
@@ -2044,6 +2050,8 @@ where
                     if let Some(table) = digest.as_mut() {
                         table.feed_record(&record)?;
                     }
+                    #[cfg(test)]
+                    apply_after_feed_mutation(std::slice::from_mut(&mut record));
                     dst.append_record(&record, lib)?;
                     blocks_processed += 1;
                     after_block(&disk_guard);
@@ -4463,8 +4471,74 @@ fn check_ship_window(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterFeedMutation {
+    None,
+    /// Flip one payload byte past the signed-block header. The block id still matches.
+    BlocksPastHeader,
+    /// Flip one byte of `traces` after the digest has been captured.
+    ShipTraces,
+}
+
+#[cfg(test)]
 thread_local! {
+    static AFTER_FEED_MUTATION: std::cell::Cell<AfterFeedMutation> =
+        const { std::cell::Cell::new(AfterFeedMutation::None) };
     static FLIP_DST_BEFORE_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn arm_after_feed_mutation_for_test(kind: AfterFeedMutation) {
+    AFTER_FEED_MUTATION.with(|cell| cell.set(kind));
+}
+
+#[cfg(test)]
+fn take_after_feed_mutation() -> AfterFeedMutation {
+    AFTER_FEED_MUTATION.with(|cell| cell.replace(AfterFeedMutation::None))
+}
+
+#[cfg(test)]
+fn apply_after_feed_mutation(records: &mut [ShipBlockRecord]) {
+    match take_after_feed_mutation() {
+        AfterFeedMutation::None => {}
+        AfterFeedMutation::BlocksPastHeader => {
+            if let Some(raw) = records.first_mut().and_then(|rec| rec.raw_block.as_mut()) {
+                flip_past_block_header(raw);
+            }
+        }
+        AfterFeedMutation::ShipTraces => {
+            if let Some(byte) = records
+                .first_mut()
+                .and_then(|rec| rec.traces.as_mut())
+                .and_then(|traces| traces.last_mut())
+            {
+                *byte ^= 0xff;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn apply_blocks_after_feed(mut raw: Vec<u8>) -> Vec<u8> {
+    if take_after_feed_mutation() == AfterFeedMutation::BlocksPastHeader {
+        flip_past_block_header(&mut raw);
+    }
+    raw
+}
+
+#[cfg(test)]
+fn apply_owned_after_feed(mut records: Vec<ShipBlockRecord>) -> Vec<ShipBlockRecord> {
+    apply_after_feed_mutation(&mut records);
+    records
+}
+
+#[cfg(test)]
+fn flip_past_block_header(raw: &mut [u8]) {
+    // Signed-block header is well under 80 bytes. Flipping the tail keeps `block_id` stable.
+    if raw.len() > 80 {
+        let index = raw.len() - 1;
+        raw[index] ^= 0xff;
+    }
 }
 
 #[cfg(test)]
@@ -4477,140 +4551,46 @@ fn maybe_flip_dst_before_verify(dir: &Path) {
     if !FLIP_DST_BEFORE_VERIFY.with(|cell| cell.replace(false)) {
         return;
     }
-    reseal_native_v1_payload_flip(dir).expect("reseal a valid payload byte");
+    corrupt_container_tail(dir).expect("flip a container trailer byte");
 }
 
 #[cfg(test)]
-fn reseal_native_v1_payload_flip(dir: &Path) -> io::Result<()> {
-    let blocks_log = dir.join("blocks.log");
-    if blocks_log.is_file() {
-        return reseal_blocks_payload(&blocks_log);
+fn corrupt_container_tail(dir: &Path) -> io::Result<()> {
+    fn consider(best: &mut Option<(PathBuf, u64)>, path: PathBuf, len: u64) {
+        if is_storage_data_file(&path) && best.as_ref().is_none_or(|(_, n)| len > *n) {
+            *best = Some((path, len));
+        }
     }
-    if dir.join(SHIP_LOG_FILENAME).is_file() {
-        return reseal_ship_payload(dir);
+    let mut best = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(children) = fs::read_dir(&path) {
+                for child in children.flatten() {
+                    let len = child.metadata().map(|m| m.len()).unwrap_or(0);
+                    consider(&mut best, child.path(), len);
+                }
+            }
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        consider(&mut best, path, len);
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no native-v1 blocks.log or ship log to reseal",
-    ))
-}
-
-#[cfg(test)]
-fn reseal_blocks_payload(log_path: &Path) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom};
-    let mut index = OpenOptions::new()
-        .read(true)
-        .open(log_path.with_file_name("blocks.index"))?;
-    let mut entry = [0u8; NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES];
-    index.read_exact(&mut entry)?;
-    let log_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
-    let payload_len = u32::from_le_bytes(entry[8..12].try_into().expect("4 bytes")) as usize;
-    if payload_len < 8 {
+    let Some((path, len)) = best.filter(|(_, n)| *n > 64) else {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "block payload too small to flip",
+            io::ErrorKind::NotFound,
+            "no destination data file to corrupt",
         ));
-    }
-    let total = NATIVE_V1_BLOCK_REC_HEADER_BYTES + payload_len + NATIVE_V1_BLOCK_REC_TRAILER_BYTES;
-    let mut log = OpenOptions::new().read(true).write(true).open(log_path)?;
-    log.seek(SeekFrom::Start(log_offset))?;
-    let mut buf = vec![0u8; total];
-    log.read_exact(&mut buf)?;
-    let body_end = NATIVE_V1_BLOCK_REC_HEADER_BYTES + payload_len;
-    // Last payload byte is past the signed-block header, so the stored block_id still matches.
-    buf[body_end - 1] ^= 0xff;
-    let crc = crc32_ieee(&buf[..body_end]).to_le_bytes();
-    buf[body_end..].copy_from_slice(&crc);
-    log.seek(SeekFrom::Start(log_offset))?;
-    log.write_all(&buf)?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn reseal_ship_payload(dir: &Path) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom};
-    let mut index = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.join(SHIP_INDEX_FILENAME))?;
-    let idx_len = index.metadata()?.len();
-    if idx_len < NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty ship index",
-        ));
-    }
-    let last = idx_len / NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64 - 1;
-    let mut entry = [0u8; NATIVE_V1_SHIP_INDEX_ENTRY_BYTES];
-    index.seek(SeekFrom::Start(
-        last * NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64,
-    ))?;
-    index.read_exact(&mut entry)?;
-    let log_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
-    let record_len = u32::from_le_bytes(entry[8..12].try_into().expect("4 bytes")) as usize;
-    let log_path = dir.join(SHIP_LOG_FILENAME);
-    let mut log = OpenOptions::new().read(true).write(true).open(&log_path)?;
-    log.seek(SeekFrom::Start(log_offset))?;
-    let mut buf = vec![0u8; record_len];
-    log.read_exact(&mut buf)?;
-    if record_len < NATIVE_V1_SHIP_REC_HEADER_BYTES + NATIVE_V1_SHIP_REC_TRAILER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ship record too small",
-        ));
-    }
-    let body_end = record_len - NATIVE_V1_SHIP_REC_TRAILER_BYTES;
-    let flags = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
-    let raw_len = u32::from_le_bytes(buf[108..112].try_into().expect("4 bytes"));
-    let traces_len = u32::from_le_bytes(buf[112..116].try_into().expect("4 bytes"));
-    let deltas_len = u32::from_le_bytes(buf[116..120].try_into().expect("4 bytes"));
-    let finality_len = u32::from_le_bytes(buf[120..124].try_into().expect("4 bytes"));
-    let uncompressed = (u64::from(raw_len)
-        + u64::from(traces_len)
-        + u64::from(deltas_len)
-        + u64::from(finality_len)) as usize;
-    let payload = &buf[NATIVE_V1_SHIP_REC_HEADER_BYTES..body_end];
-    let mut logical = if flags & V1_SHIP_FLAG_COMPRESSED_ZLIB != 0 {
-        zlib_decompress_exact_bounded(payload, uncompressed, 0)
-            .map_err(|err| io::Error::other(err.to_string()))?
-    } else {
-        payload.to_vec()
     };
-    if logical.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty ship payload",
-        ));
-    }
-    let flip_at = logical.len() - 1;
-    logical[flip_at] ^= 0xff;
-    let (on_disk, comp_len) = if flags & V1_SHIP_FLAG_COMPRESSED_ZLIB != 0 {
-        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        enc.write_all(&logical)?;
-        let compressed = enc.finish()?;
-        let comp_len = u32::try_from(compressed.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "recompressed ship payload too large",
-            )
-        })?;
-        (compressed, comp_len)
-    } else {
-        (logical, 0)
-    };
-    let mut rec = buf[..NATIVE_V1_SHIP_REC_HEADER_BYTES].to_vec();
-    rec[124..128].copy_from_slice(&comp_len.to_le_bytes());
-    rec.extend_from_slice(&on_disk);
-    let crc = crc32_ieee(&rec).to_le_bytes();
-    rec.extend_from_slice(&crc);
-    log.seek(SeekFrom::Start(log_offset))?;
-    log.write_all(&rec)?;
-    log.set_len(log_offset + rec.len() as u64)?;
-    entry[8..12].copy_from_slice(&(rec.len() as u32).to_le_bytes());
-    index.seek(SeekFrom::Start(
-        last * NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64,
-    ))?;
-    index.write_all(&entry)?;
+    use std::io::{Seek, SeekFrom};
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte)?;
+    byte[0] ^= 0xff;
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.write_all(&byte)?;
     Ok(())
 }
 
@@ -8686,7 +8666,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_verify_rejects_a_flipped_destination_byte() {
+    fn digest_verify_rejects_a_payload_byte_changed_after_hash() {
         let src_dir = TempDir::new().unwrap();
         let blocks = make_linked_signed_blocks(1, 8, 0x45);
         {
@@ -8697,12 +8677,12 @@ mod tests {
             log.sync_all().unwrap();
         }
         let dst = TempDir::new().unwrap();
-        arm_flip_dst_before_verify_for_test();
+        arm_after_feed_mutation_for_test(AfterFeedMutation::BlocksPastHeader);
         let err = repack_blocks(&RepackBlocksOptions {
             src_dir: src_dir.path().to_path_buf(),
             dst_dir: dst.path().to_path_buf(),
             src_format: RepackFormat::Auto,
-            dst_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV2,
             from_block: None,
             to_block: None,
             stride: 0,
@@ -8721,7 +8701,7 @@ mod tests {
     }
 
     #[test]
-    fn ship_digest_matches_full_and_rejects_resealed_payload() {
+    fn ship_digest_matches_full_and_rejects_traces_changed_after_hash() {
         let src_dir = TempDir::new().unwrap();
         let records = make_realistic_ship_records(1, 16, false, None);
         {
@@ -8769,12 +8749,12 @@ mod tests {
         assert_eq!(digest_tree, full_tree);
 
         let mismatch = TempDir::new().unwrap();
-        arm_flip_dst_before_verify_for_test();
+        arm_after_feed_mutation_for_test(AfterFeedMutation::ShipTraces);
         let err = repack_ship(&RepackShipOptions {
             src_dir: src_dir.path().to_path_buf(),
             dst_dir: mismatch.path().to_path_buf(),
             src_format: RepackFormat::Auto,
-            dst_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV2,
             from_block: None,
             to_block: None,
             stride: 0,
@@ -8790,6 +8770,41 @@ mod tests {
         assert!(
             msg.contains("digest mismatch"),
             "expected a SHiP window digest mismatch, got {msg}"
+        );
+    }
+
+    #[test]
+    fn container_tail_corruption_is_not_a_digest_mismatch() {
+        let src_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 8, 0x46);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        arm_flip_dst_before_verify_for_test();
+        let err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify: RepackVerifyMode::Digest,
+            disk_guard: DiskGuardConfig::disabled(),
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("digest mismatch"),
+            "footer corruption must fail closed before the digest comparison, got {msg}"
         );
     }
 
