@@ -930,33 +930,104 @@ fn fix_linkauth_restriction_before_and_after_activation_block() {
     assert!(rejection(&prod, &system).is_some());
 }
 
-/// `ONLY_LINK_TO_EXISTING_PERMISSION` has no predicate call site: native `linkauth` always uses
-/// the post-activation owner-scoped lookup. These assertions pin the CURRENT behaviour on both
-/// sides of the activation block. Spring's pre-activation by-name lookup (which would accept a
-/// requirement that exists only on another account) is a known divergence tracked separately.
+/// `ONLY_LINK_TO_EXISTING_PERMISSION` in `native.rs` (`apply_linkauth`):
+/// `ctx.rule_flags.only_link_to_existing_permission_enabled()`.
+///
+/// Matches Spring `eosio_contract.cpp:382-394`:
+/// - Before activation (`N - 1`): falls back to a chain-wide `by_name` lookup, so a requirement
+///   owned only by another account (`bobperm` on `bob`) is accepted, while a permission absent
+///   across all accounts (`ghostperm`) is still rejected.
+/// - At activation (`N`): enforces owner-scoped `by_owner` lookup, rejecting `bobperm` on `alice`.
+/// - `eosio.any` and `alice`'s own `active` permission are accepted on both sides.
 #[test]
-fn only_link_to_existing_permission_pinned_on_both_sides_of_activation_block() {
+fn only_link_to_existing_permission_before_and_after_activation_block() {
     let mut h = Harness::new(ProtocolFeature::OnlyLinkToExistingPermission);
     let (alice, bob) = (n("alice"), n("bob"));
+    let eosio_any = n("eosio.any");
 
-    for (is_activation_block, foreign, own) in [(false, "typea", "typeb"), (true, "typec", "typed")]
-    {
-        let foreign_tx = h.tx(
-            vec![linkauth_action(alice, bob, n(foreign), n("bobperm"))],
-            0,
-        );
-        let own_tx = h.tx(vec![linkauth_action(alice, bob, n(own), n("active"))], 0);
-        let probes = vec![foreign_tx.clone(), own_tx.clone()];
-        let prod = if is_activation_block {
-            h.produce_activation_block(probes)
-        } else {
-            h.produce_preactivation_block(probes)
-        };
-        let reason =
-            rejection(&prod, &foreign_tx).expect("requirement owned by another account rejected");
-        assert!(reason.contains("missing"), "{reason}");
-        assert!(included(&prod, &own_tx), "{:?}", prod.rejected_transactions);
-    }
+    // N - 1 (pre-activation): foreign `bobperm` succeeds via by_name lookup; non-existent
+    // `ghostperm` still fails; own `active` and `eosio.any` succeed.
+    let pre_foreign = h.tx(
+        vec![linkauth_action(alice, bob, n("typea"), n("bobperm"))],
+        0,
+    );
+    let pre_missing = h.tx(
+        vec![linkauth_action(alice, bob, n("typemiss"), n("ghostperm"))],
+        0,
+    );
+    let pre_own = h.tx(
+        vec![linkauth_action(alice, bob, n("typeb"), n("active"))],
+        0,
+    );
+    let pre_any = h.tx(
+        vec![linkauth_action(alice, bob, n("typeany"), eosio_any)],
+        0,
+    );
+    let prod = h.produce_preactivation_block(vec![
+        pre_foreign.clone(),
+        pre_missing.clone(),
+        pre_own.clone(),
+        pre_any.clone(),
+    ]);
+    assert!(
+        included(&prod, &pre_foreign),
+        "pre-activation must accept permission existing on another account: {:?}",
+        prod.rejected_transactions
+    );
+    let reason = rejection(&prod, &pre_missing)
+        .expect("pre-activation must still reject permission absent on every account");
+    assert!(reason.contains("missing"), "{reason}");
+    assert!(
+        included(&prod, &pre_own),
+        "{:?}",
+        prod.rejected_transactions
+    );
+    assert!(
+        included(&prod, &pre_any),
+        "{:?}",
+        prod.rejected_transactions
+    );
+
+    // N (activation block): owner-scoped lookup now rejects `bobperm` on `alice`, while still
+    // rejecting `ghostperm` and accepting `active` and `eosio.any`.
+    let post_foreign = h.tx(
+        vec![linkauth_action(alice, bob, n("typec"), n("bobperm"))],
+        0,
+    );
+    let post_missing = h.tx(
+        vec![linkauth_action(alice, bob, n("typemiss2"), n("ghostperm"))],
+        0,
+    );
+    let post_own = h.tx(
+        vec![linkauth_action(alice, bob, n("typed"), n("active"))],
+        0,
+    );
+    let post_any = h.tx(
+        vec![linkauth_action(alice, bob, n("typeany2"), eosio_any)],
+        0,
+    );
+    let prod = h.produce_activation_block(vec![
+        post_foreign.clone(),
+        post_missing.clone(),
+        post_own.clone(),
+        post_any.clone(),
+    ]);
+    let reason = rejection(&prod, &post_foreign)
+        .expect("post-activation must reject requirement owned only by another account");
+    assert!(reason.contains("missing"), "{reason}");
+    let reason = rejection(&prod, &post_missing)
+        .expect("post-activation must reject permission absent on every account");
+    assert!(reason.contains("missing"), "{reason}");
+    assert!(
+        included(&prod, &post_own),
+        "{:?}",
+        prod.rejected_transactions
+    );
+    assert!(
+        included(&prod, &post_any),
+        "{:?}",
+        prod.rejected_transactions
+    );
 }
 
 /// `deferred_host.rs` replacement: `self.tx.rule_flags.replace_deferred_enabled()` (production
