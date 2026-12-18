@@ -50,9 +50,10 @@ use crate::progress::{ProgressBytes, ProgressKind, ProgressReporter};
 use crate::repack_resume::{
     DEFAULT_REPACK_CHECKPOINT_INTERVAL, DurableWatermark, PreparedResumeState,
     RepackDurableProgress, RepackKind, RepackMarkerV2, RepackPromise, SealedSegmentWatermark,
-    SpringShipCatalogWatermark, normalize_archive_dir_for_promise, prepare_resumed_destination,
-    read_and_verify_marker_v2, resolve_archive_dir_path, sync_dst_dirs, update_marker_v2_atomic,
-    validate_marker_promise, write_initial_marker_v2,
+    SpringShipCatalogWatermark, ensure_incomplete_marker_present,
+    normalize_archive_dir_for_promise, prepare_resumed_destination, read_and_verify_marker_v2,
+    resolve_archive_dir_path, sync_dst_dirs, update_marker_v2_atomic, validate_marker_promise,
+    write_initial_marker_v2,
 };
 use crate::segment_catalog::{DirLock, SegmentCatalogError, read_exact_at};
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
@@ -1511,12 +1512,16 @@ where
 
     let archive_dir_resolved = resolve_archive_dir_path(&opts.dst_dir, opts.archive_dir.as_deref());
     let (mut marker, prepared_resume, mut held_lock) = if opts.resume {
-        let marker = read_and_verify_marker_v2(&opts.dst_dir)?;
-        validate_marker_promise(&marker, &expected_promise)?;
+        // Verify marker presence BEFORE acquiring `DirLock` so `--resume` on a completed or
+        // unrelated directory never drops a stray `.antelope.lock` file, then read & validate the
+        // marker strictly UNDER the held lock to close the TOCTOU race with a finishing run.
+        ensure_incomplete_marker_present(&opts.dst_dir)?;
         let lock = DirLock::acquire(&opts.dst_dir).map_err(map_dir_lock_error)?;
+        let mut marker = read_and_verify_marker_v2(&opts.dst_dir)?;
+        validate_marker_promise(&marker, &expected_promise)?;
         let prepared = prepare_resumed_destination(
             &opts.dst_dir,
-            &marker,
+            &mut marker,
             archive_dir_resolved.as_deref(),
             |bn| src.get_block_id_by_num(bn),
         )?;
@@ -1576,6 +1581,7 @@ where
                 ));
                 progress.set_resumed_baseline(ProgressKind::BlocksRepack, resumed_blocks);
             }
+            // Release pre-open lock so the destination backend acquires `.antelope.lock`.
             // Release pre-open lock so the destination backend acquires `.antelope.lock`.
             drop(held_lock.take());
 
@@ -1644,6 +1650,8 @@ where
                              last_id: Checksum256,
                              rotated: bool|
                              -> Result<(), RepackError> {
+                                #[cfg(test)]
+                                check_abort_before_rotation_checkpoint_for_test(last_bn, rotated)?;
                                 if checkpoint_state.should_checkpoint(last_bn, rotated) {
                                     store.sync_all()?;
                                     sync_dst_dirs(
@@ -1709,6 +1717,8 @@ where
                             let rotated = opts.stride > 0
                                 && opts.dst_format != RepackFormat::NativeV1
                                 && block_num.is_multiple_of(opts.stride);
+                            #[cfg(test)]
+                            check_abort_before_rotation_checkpoint_for_test(block_num, rotated)?;
                             if dst.can_checkpoint_phase1()
                                 && checkpoint_state.should_checkpoint(block_num, rotated)
                             {
@@ -1752,10 +1762,11 @@ where
                 progress.note("syncing blocks repack destination to disk");
                 dst.finish(range_last, seal_tail)?;
                 dst.sync_and_watermark()?
-            }; // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
-
-            // Re-acquire `.antelope.lock` across identity stamping, phase1-complete checkpoint,
-            // verification, and final marker removal.
+            }; // Drop destination writer so all OS handles and its `.antelope.lock` close cleanly
+            // (required on Windows before re-locking or reopening for verify). There is a brief
+            // unlocked handoff window between `dst` drop and `DirLock::acquire` below; offline
+            // repack assumes single-operator control of `dst_dir`, and re-acquiring here guards
+            // identity stamping, `phase1_complete` checkpointing, verification, and marker removal.
             held_lock = Some(DirLock::acquire(&opts.dst_dir).map_err(map_dir_lock_error)?);
             if let Some(ref identity) = src_identity {
                 BlockLog::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
@@ -2045,12 +2056,16 @@ where
 
     let archive_dir_resolved = resolve_archive_dir_path(&opts.dst_dir, opts.archive_dir.as_deref());
     let (mut marker, prepared_resume, mut held_lock) = if opts.resume {
-        let marker = read_and_verify_marker_v2(&opts.dst_dir)?;
-        validate_marker_promise(&marker, &expected_promise)?;
+        // Verify marker presence BEFORE acquiring `DirLock` so `--resume` on a completed or
+        // unrelated directory never drops a stray `.antelope.lock` file, then read & validate the
+        // marker strictly UNDER the held lock to close the TOCTOU race with a finishing run.
+        ensure_incomplete_marker_present(&opts.dst_dir)?;
         let lock = DirLock::acquire(&opts.dst_dir).map_err(map_dir_lock_error)?;
+        let mut marker = read_and_verify_marker_v2(&opts.dst_dir)?;
+        validate_marker_promise(&marker, &expected_promise)?;
         let prepared = prepare_resumed_destination(
             &opts.dst_dir,
-            &marker,
+            &mut marker,
             archive_dir_resolved.as_deref(),
             |bn| src.get_block_id(bn),
         )?;
@@ -2115,6 +2130,7 @@ where
                 ));
                 progress.set_resumed_baseline(ProgressKind::ShipRepack, resumed_blocks);
             }
+            // Release pre-open lock so the destination backend acquires `.antelope.lock`.
             drop(held_lock.take());
 
             let mut checkpoint_state = RepackCheckpointTracker::new(durable_last);
@@ -2181,6 +2197,8 @@ where
                              last_id: Checksum256,
                              rotated: bool|
                              -> Result<(), RepackError> {
+                                #[cfg(test)]
+                                check_abort_before_rotation_checkpoint_for_test(last_bn, rotated)?;
                                 if checkpoint_state.should_checkpoint(last_bn, rotated) {
                                     store.sync_all()?;
                                     sync_dst_dirs(
@@ -2278,6 +2296,8 @@ where
                             let rotated = opts.stride > 0
                                 && opts.dst_format != RepackFormat::NativeV1
                                 && block_num.is_multiple_of(opts.stride);
+                            #[cfg(test)]
+                            check_abort_before_rotation_checkpoint_for_test(block_num, rotated)?;
                             if dst.can_checkpoint_phase1()
                                 && checkpoint_state.should_checkpoint(block_num, rotated)
                             {
@@ -2321,8 +2341,11 @@ where
                 progress.note("syncing ship repack destination to disk");
                 dst.finish(range_last, seal_tail)?;
                 dst.sync_and_watermark()?
-            }; // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
-
+            }; // Drop destination writer so all OS handles and its `.antelope.lock` close cleanly
+            // (required on Windows before re-locking or reopening for verify). There is a brief
+            // unlocked handoff window between `dst` drop and `DirLock::acquire` below; offline
+            // repack assumes single-operator control of `dst_dir`, and re-acquiring here guards
+            // identity stamping, `phase1_complete` checkpointing, verification, and marker removal.
             held_lock = Some(DirLock::acquire(&opts.dst_dir).map_err(map_dir_lock_error)?);
             if let Some(ref identity) = src_identity {
                 ShipDiskStore::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
@@ -2719,6 +2742,11 @@ thread_local! {
     static REPACK_CHECKPOINT_EVERY_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Optional failpoint injecting a crash right after writing `block_num` (before checkpointing it).
     static REPACK_ABORT_AFTER_BLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Optional failpoint injecting a crash right AFTER a rotation (and any retention eviction)
+    /// finished on disk at `block_num` and strictly BEFORE `write_progress_checkpoint` updates
+    /// `.antelope.repack.incomplete`.
+    static REPACK_ABORT_BEFORE_ROTATION_CHECKPOINT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
     /// Optional failpoint injecting a crash after `dst.finish()` + identity sidecar before
     /// updating `.antelope.repack.incomplete` to `phase1_complete = true`.
     static REPACK_ABORT_BEFORE_PHASE1_MARKER: std::cell::Cell<bool> =
@@ -2756,6 +2784,23 @@ fn check_abort_after_block_for_test(block_num: u32) -> Result<()> {
         REPACK_ABORT_AFTER_BLOCK.with(|c| c.set(0));
         return Err(RepackError::Io(io::Error::other(format!(
             "injected repack crash after block {block_num}"
+        ))));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn set_abort_before_rotation_checkpoint_for_test(block_num: Option<u32>) {
+    REPACK_ABORT_BEFORE_ROTATION_CHECKPOINT.with(|c| c.set(block_num.unwrap_or(0)));
+}
+
+#[cfg(test)]
+fn check_abort_before_rotation_checkpoint_for_test(block_num: u32, rotated: bool) -> Result<()> {
+    let target = REPACK_ABORT_BEFORE_ROTATION_CHECKPOINT.with(|c| c.get());
+    if rotated && target != 0 && block_num == target {
+        REPACK_ABORT_BEFORE_ROTATION_CHECKPOINT.with(|c| c.set(0));
+        return Err(RepackError::Io(io::Error::other(format!(
+            "injected repack crash after rotation/eviction at block {block_num} before checkpoint"
         ))));
     }
     Ok(())
@@ -10030,6 +10075,7 @@ mod tests {
         fn drop(&mut self) {
             set_checkpoint_every_blocks_for_test(None);
             set_abort_after_block_for_test(None);
+            set_abort_before_rotation_checkpoint_for_test(None);
             set_abort_before_phase1_complete_marker_for_test(false);
             set_abort_before_verify_for_test(false);
         }
@@ -10657,7 +10703,7 @@ mod tests {
     }
 
     #[test]
-    fn repack_resume_retention_archive_continuity_and_post_eviction_refusal() {
+    fn repack_resume_retention_archive_continuity_and_post_eviction_recovery() {
         let _guards = ResumeTestGuards;
         let src_dir = TempDir::new().unwrap();
         let genesis = sample_genesis();
@@ -10665,10 +10711,6 @@ mod tests {
         write_spring_blocks_source(src_dir.path(), &blocks, 64, &genesis);
 
         // --- Part 1: `max_retained_files = Some(1)` + `archive_dir` continuity across NativeV2 & Spring ---
-        // Use stride = 128 (2 NativeV2 chunks per segment) so crashing mid-segment at block 280
-        // commits chunk 257..=320? No, wait: chunk 1 of segment 257..=384 is 257..=320 (does NOT
-        // rotate or evict `129..=256`!), while `1..=128` was already rotated & archived at block
-        // 256 and checkpointed!
         for dst_format in [RepackFormat::NativeV2, RepackFormat::Spring] {
             let ref_dst = TempDir::new().unwrap();
             let ref_arch = TempDir::new().unwrap();
@@ -10736,9 +10778,6 @@ mod tests {
 
             let dst = TempDir::new().unwrap();
             let arch = TempDir::new().unwrap();
-            // Block 128 rotates & archives `1-128` (dst now has 0 retained segments), checkpoint
-            // fires at 128, then crash at 150 inside chunk `129..=192` so resume starts from
-            // durable=128 with `expect_empty_dst == true`!
             set_checkpoint_every_blocks_for_test(None);
             set_abort_after_block_for_test(Some(150));
             let _ = repack_blocks(&make_opts(dst.path(), arch.path(), false)).unwrap_err();
@@ -10749,50 +10788,383 @@ mod tests {
             assert_eq!(collect_tree(arch.path()), collect_tree(ref_arch.path()));
         }
 
-        // --- Part 3: Post-eviction crash refusal names missing segment + archive_dir status ---
-        {
+        // --- Part 3: Post-eviction-before-checkpoint crash recovery across NativeV2 & Spring blocks ---
+        for (dst_format, retain, verify) in [
+            (RepackFormat::NativeV2, 2u32, RepackVerifyMode::Full),
+            (RepackFormat::NativeV2, 2u32, RepackVerifyMode::Digest),
+            (RepackFormat::NativeV2, 1u32, RepackVerifyMode::Full),
+            (RepackFormat::Spring, 2u32, RepackVerifyMode::Full),
+        ] {
+            let ref_dst = TempDir::new().unwrap();
+            let ref_arch = TempDir::new().unwrap();
+            let make_opts = |dst: &Path, arch: &Path, resume: bool| RepackBlocksOptions {
+                src_dir: src_dir.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::Auto,
+                dst_format,
+                from_block: None,
+                to_block: None,
+                stride: 64,
+                max_retained_files: Some(retain),
+                archive_dir: Some(arch.to_path_buf()),
+                chain_id: None,
+                verify,
+                resume,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+            repack_blocks(&make_opts(ref_dst.path(), ref_arch.path(), false)).unwrap();
+
             let dst = TempDir::new().unwrap();
             let arch = TempDir::new().unwrap();
-            let make_opts = |resume: bool| RepackBlocksOptions {
+            // Rotation at #192 rotates `129-192` and evicts `1-64` (retain=2) or `65-128`
+            // (retain=1) into `archive_dir`, then aborts BEFORE `write_progress_checkpoint(192)`.
+            set_abort_before_rotation_checkpoint_for_test(Some(192));
+            let _ = repack_blocks(&make_opts(dst.path(), arch.path(), false)).unwrap_err();
+            let m = read_and_verify_marker_v2(dst.path()).unwrap();
+            assert_eq!(
+                m.progress.durable_last_block, 128,
+                "{dst_format} retain={retain}"
+            );
+
+            let report = repack_blocks(&make_opts(dst.path(), arch.path(), true)).unwrap();
+            assert_eq!(report.blocks_processed, 340, "{dst_format} retain={retain}");
+            assert!(!dst.path().join(REPACK_INCOMPLETE_MARKER).exists());
+            assert_eq!(
+                collect_tree(dst.path()),
+                collect_tree(ref_dst.path()),
+                "post-eviction resumed {dst_format} (retain={retain}, verify={verify:?}) dst_dir mismatch"
+            );
+            assert_eq!(
+                collect_tree(arch.path()),
+                collect_tree(ref_arch.path()),
+                "post-eviction resumed {dst_format} (retain={retain}, verify={verify:?}) archive_dir mismatch"
+            );
+        }
+
+        // --- Part 4: Post-eviction-before-checkpoint crash recovery for NativeV2 & Spring SHiP ---
+        {
+            let ship_src = TempDir::new().unwrap();
+            let chain_id = Checksum256::from_bytes([0x6D; 32]);
+            let records = make_realistic_ship_records(1, 280, false, Some(100));
+            write_ship_v1_source(ship_src.path(), &records, chain_id);
+
+            for dst_format in [RepackFormat::NativeV2, RepackFormat::Spring] {
+                let ref_dst = TempDir::new().unwrap();
+                let ref_arch = TempDir::new().unwrap();
+                let make_opts = |dst: &Path, arch: &Path, resume: bool| RepackShipOptions {
+                    src_dir: ship_src.path().to_path_buf(),
+                    dst_dir: dst.to_path_buf(),
+                    src_format: RepackFormat::Auto,
+                    dst_format,
+                    from_block: None,
+                    to_block: None,
+                    stride: 64,
+                    max_retained_files: Some(2),
+                    archive_dir: Some(arch.to_path_buf()),
+                    zlib_level: 1,
+                    include_raw_block: false,
+                    verify: RepackVerifyMode::Full,
+                    resume,
+                    disk_guard: DiskGuardConfig::disabled(),
+                };
+                repack_ship(&make_opts(ref_dst.path(), ref_arch.path(), false)).unwrap();
+
+                let dst = TempDir::new().unwrap();
+                let arch = TempDir::new().unwrap();
+                set_abort_before_rotation_checkpoint_for_test(Some(192));
+                let _ = repack_ship(&make_opts(dst.path(), arch.path(), false)).unwrap_err();
+                let m = read_and_verify_marker_v2(dst.path()).unwrap();
+                assert_eq!(m.progress.durable_last_block, 128, "SHiP {dst_format}");
+
+                let report = repack_ship(&make_opts(dst.path(), arch.path(), true)).unwrap();
+                assert_eq!(report.blocks_processed, 280, "SHiP {dst_format}");
+                assert_eq!(collect_tree(dst.path()), collect_tree(ref_dst.path()));
+                assert_eq!(collect_tree(arch.path()), collect_tree(ref_arch.path()));
+            }
+        }
+
+        // --- Part 5: Interrupted copy-then-delete (both dst & partial archive copy exist) +
+        //             half-moved eviction (data in archive_dir, index still in dst_dir) ---
+        {
+            let ref_dst = TempDir::new().unwrap();
+            let ref_arch = TempDir::new().unwrap();
+            let make_opts = |dst: &Path, arch: &Path, resume: bool| RepackBlocksOptions {
                 src_dir: src_dir.path().to_path_buf(),
-                dst_dir: dst.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
                 src_format: RepackFormat::Auto,
                 dst_format: RepackFormat::NativeV2,
                 from_block: None,
                 to_block: None,
                 stride: 64,
-                max_retained_files: Some(1),
-                archive_dir: Some(arch.path().to_path_buf()),
+                max_retained_files: Some(2),
+                archive_dir: Some(arch.to_path_buf()),
                 chain_id: None,
                 verify: RepackVerifyMode::Full,
                 resume,
                 disk_guard: DiskGuardConfig::disabled(),
             };
-            // With stride == frame_blocks == 64, crashing inside chunk 129..=192 aborts AFTER
-            // `commit_bulk_chunk` already evicted `blocks-65-128` into `archive_dir` and BEFORE
-            // `on_chunk_committed(192)` updates the marker (real post-eviction crash window!).
-            set_checkpoint_every_blocks_for_test(None);
-            set_abort_after_block_for_test(Some(150));
-            let _ = repack_blocks(&make_opts(false)).unwrap_err();
+            repack_blocks(&make_opts(ref_dst.path(), ref_arch.path(), false)).unwrap();
 
-            let err = repack_blocks(&make_opts(true)).unwrap_err();
-            let msg = err.to_string();
+            // 5a: Interrupted copy-then-delete leaves a partial copy of `blocks-65-128.zblk` in
+            // `archive_dir` while the authoritative `dst_dir` pair is intact.
+            let dst_a = TempDir::new().unwrap();
+            let arch_a = TempDir::new().unwrap();
+            set_abort_before_rotation_checkpoint_for_test(Some(192));
+            let _ = repack_blocks(&make_opts(dst_a.path(), arch_a.path(), false)).unwrap_err();
+            assert!(dst_a.path().join("blocks-65-128.zblk").is_file());
+            fs::write(arch_a.path().join("blocks-65-128.zblk"), b"partial copy").unwrap();
+            let report_a = repack_blocks(&make_opts(dst_a.path(), arch_a.path(), true)).unwrap();
+            assert_eq!(report_a.blocks_processed, 340);
+            assert_eq!(collect_tree(dst_a.path()), collect_tree(ref_dst.path()));
+            assert_eq!(collect_tree(arch_a.path()), collect_tree(ref_arch.path()));
+
+            // 5b: Half-moved eviction: `blocks-1-64.zblk` already moved to `archive_dir` while
+            // `blocks-1-64.zidx` stayed behind in `dst_dir` -> resume finishes moving the index.
+            let dst_b = TempDir::new().unwrap();
+            let arch_b = TempDir::new().unwrap();
+            set_abort_before_rotation_checkpoint_for_test(Some(192));
+            let _ = repack_blocks(&make_opts(dst_b.path(), arch_b.path(), false)).unwrap_err();
+            fs::rename(
+                arch_b.path().join("blocks-1-64.zidx"),
+                dst_b.path().join("blocks-1-64.zidx"),
+            )
+            .unwrap();
+            let report_b = repack_blocks(&make_opts(dst_b.path(), arch_b.path(), true)).unwrap();
+            assert_eq!(report_b.blocks_processed, 340);
+            assert_eq!(collect_tree(dst_b.path()), collect_tree(ref_dst.path()));
+            assert_eq!(collect_tree(arch_b.path()), collect_tree(ref_arch.path()));
+        }
+
+        // --- Part 6: Unlink-only eviction (`archive_dir = None`) survives crash + double crash,
+        //             while manual deletion with no post-checkpoint rotation still fails closed ---
+        {
+            let ref_dst = TempDir::new().unwrap();
+            let make_opts = |dst: &Path, resume: bool| RepackBlocksOptions {
+                src_dir: src_dir.path().to_path_buf(),
+                dst_dir: dst.to_path_buf(),
+                src_format: RepackFormat::Auto,
+                dst_format: RepackFormat::NativeV2,
+                from_block: None,
+                to_block: None,
+                stride: 64,
+                max_retained_files: Some(2),
+                archive_dir: None,
+                chain_id: None,
+                verify: RepackVerifyMode::Full,
+                resume,
+                disk_guard: DiskGuardConfig::disabled(),
+            };
+            repack_blocks(&make_opts(ref_dst.path(), false)).unwrap();
+
+            // 6a: Crash right after rotation #192 unlinked `1-64`, then crash AGAIN at #150 during
+            // resume #1 (after `129-192` was deleted), then resume #2 completes cleanly!
+            let dst = TempDir::new().unwrap();
+            set_abort_before_rotation_checkpoint_for_test(Some(192));
+            let _ = repack_blocks(&make_opts(dst.path(), false)).unwrap_err();
+            assert!(!dst.path().join("blocks-1-64.zblk").exists());
+            set_abort_after_block_for_test(Some(150));
+            let _ = repack_blocks(&make_opts(dst.path(), true)).unwrap_err();
+            let report = repack_blocks(&make_opts(dst.path(), true)).unwrap();
+            assert_eq!(report.blocks_processed, 340);
+            assert_eq!(collect_tree(dst.path()), collect_tree(ref_dst.path()));
+
+            // 6b: Manual deletion of `blocks-1-128.zblk` at durable=256 with NO post-checkpoint
+            // rotation (stride=128, abort at 280 inside chunk 257..=320) must still fail closed.
+            let dst_del = TempDir::new().unwrap();
+            let make_128 = |resume: bool| RepackBlocksOptions {
+                stride: 128,
+                ..make_opts(dst_del.path(), resume)
+            };
+            set_abort_after_block_for_test(Some(280));
+            let _ = repack_blocks(&make_128(false)).unwrap_err();
+            fs::remove_file(dst_del.path().join("blocks-1-128.zblk")).unwrap();
+            fs::remove_file(dst_del.path().join("blocks-1-128.zidx")).unwrap();
+            let err = repack_blocks(&make_128(true)).unwrap_err();
             assert!(
-                matches!(err, RepackError::ResumeRejected(_))
-                    && msg.contains("blocks-65-128.zblk")
-                    && msg.contains("exists in archive_dir"),
-                "expected archive_dir hit note, got: {msg}"
+                matches!(err, RepackError::ResumeRejected(ref m) if m.contains("blocks-1-128.zblk")),
+                "manual deletion without post-checkpoint rotation must fail closed, got: {err}"
+            );
+        }
+
+        // --- Part 7: Negative fail-closed checks on archive_dir mismatches & non-prefix gaps ---
+        {
+            let make_opts =
+                |dst: &Path, arch: &Path, stride: u32, resume: bool| RepackBlocksOptions {
+                    src_dir: src_dir.path().to_path_buf(),
+                    dst_dir: dst.to_path_buf(),
+                    src_format: RepackFormat::Auto,
+                    dst_format: RepackFormat::NativeV2,
+                    from_block: None,
+                    to_block: None,
+                    stride,
+                    max_retained_files: Some(2),
+                    archive_dir: Some(arch.to_path_buf()),
+                    chain_id: None,
+                    verify: RepackVerifyMode::Full,
+                    resume,
+                    disk_guard: DiskGuardConfig::disabled(),
+                };
+
+            // 7a: Wrong-sized archive copy and missing archive copy both fail closed with clear diagnostics.
+            let dst = TempDir::new().unwrap();
+            let arch = TempDir::new().unwrap();
+            set_abort_before_rotation_checkpoint_for_test(Some(192));
+            let _ = repack_blocks(&make_opts(dst.path(), arch.path(), 64, false)).unwrap_err();
+            fs::write(arch.path().join("blocks-1-64.zblk"), b"wrong-size").unwrap();
+            let err_sz = repack_blocks(&make_opts(dst.path(), arch.path(), 64, true)).unwrap_err();
+            let msg_sz = err_sz.to_string();
+            assert!(
+                matches!(err_sz, RepackError::ResumeRejected(_))
+                    && msg_sz.contains("blocks-1-64.zblk")
+                    && msg_sz.contains("expected exact watermark"),
+                "expected wrong-size archive refusal, got: {msg_sz}"
             );
 
-            // Removing the file from `archive_dir` too reports it was not found in `archive_dir`.
-            fs::remove_file(arch.path().join("blocks-65-128.zblk")).unwrap();
-            let err2 = repack_blocks(&make_opts(true)).unwrap_err();
-            let msg2 = err2.to_string();
+            fs::remove_file(arch.path().join("blocks-1-64.zblk")).unwrap();
+            let err_miss =
+                repack_blocks(&make_opts(dst.path(), arch.path(), 64, true)).unwrap_err();
+            let msg_miss = err_miss.to_string();
             assert!(
-                matches!(err2, RepackError::ResumeRejected(_))
-                    && msg2.contains("blocks-65-128.zblk")
-                    && msg2.contains("no matching file was found in archive_dir"),
-                "expected archive_dir miss note, got: {msg2}"
+                matches!(err_miss, RepackError::ResumeRejected(_))
+                    && msg_miss.contains("blocks-1-64.zblk")
+                    && msg_miss.contains("no matching file was found in archive_dir"),
+                "expected missing archive refusal, got: {msg_miss}"
+            );
+
+            // 7b: Non-prefix segment missing (newer `129-256` moved to archive_dir while older
+            // `1-128` is still in `dst_dir`) must fail closed.
+            let dst_np = TempDir::new().unwrap();
+            let arch_np = TempDir::new().unwrap();
+            set_abort_after_block_for_test(Some(280));
+            let _ =
+                repack_blocks(&make_opts(dst_np.path(), arch_np.path(), 128, false)).unwrap_err();
+            fs::create_dir_all(arch_np.path()).unwrap();
+            fs::rename(
+                dst_np.path().join("blocks-129-256.zblk"),
+                arch_np.path().join("blocks-129-256.zblk"),
+            )
+            .unwrap();
+            fs::rename(
+                dst_np.path().join("blocks-129-256.zidx"),
+                arch_np.path().join("blocks-129-256.zidx"),
+            )
+            .unwrap();
+            let err_np =
+                repack_blocks(&make_opts(dst_np.path(), arch_np.path(), 128, true)).unwrap_err();
+            let msg_np = err_np.to_string();
+            assert!(
+                matches!(err_np, RepackError::ResumeRejected(_))
+                    && msg_np.contains("blocks-129-256.zblk")
+                    && msg_np.contains("non-prefix"),
+                "expected non-prefix refusal, got: {msg_np}"
+            );
+
+            // 7c: Index-only missing while data remains in `dst_dir` must fail closed.
+            let dst_idx = TempDir::new().unwrap();
+            let arch_idx = TempDir::new().unwrap();
+            set_abort_after_block_for_test(Some(280));
+            let _ =
+                repack_blocks(&make_opts(dst_idx.path(), arch_idx.path(), 128, false)).unwrap_err();
+            fs::create_dir_all(arch_idx.path()).unwrap();
+            fs::rename(
+                dst_idx.path().join("blocks-1-128.zidx"),
+                arch_idx.path().join("blocks-1-128.zidx"),
+            )
+            .unwrap();
+            let err_idx =
+                repack_blocks(&make_opts(dst_idx.path(), arch_idx.path(), 128, true)).unwrap_err();
+            let msg_idx = err_idx.to_string();
+            assert!(
+                matches!(err_idx, RepackError::ResumeRejected(_))
+                    && msg_idx.contains("blocks-1-128.zidx")
+                    && msg_idx.contains("data file is still present"),
+                "expected data-present index-missing refusal, got: {msg_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn repack_resume_spring_ship_stride_boundary_preserves_empty_active_files() {
+        let _guards = ResumeTestGuards;
+        for finality_start in [Some(100), None] {
+            let ship_src = TempDir::new().unwrap();
+            let chain_id = Checksum256::from_bytes([0x6E; 32]);
+            // Exact stride boundary: 256 blocks with stride = 64 -> 4 rotated segments + 6 empty
+            // 0-byte active files (`trace_history`, `chain_state_history`, `finality_data_history`
+            // `.log` and `.index`).
+            let records = make_realistic_ship_records(1, 256, false, finality_start);
+            write_ship_v1_source(ship_src.path(), &records, chain_id);
+
+            let ref_dir = TempDir::new().unwrap();
+            let make_opts =
+                |dst: &Path, verify: RepackVerifyMode, resume: bool| RepackShipOptions {
+                    src_dir: ship_src.path().to_path_buf(),
+                    dst_dir: dst.to_path_buf(),
+                    src_format: RepackFormat::Auto,
+                    dst_format: RepackFormat::Spring,
+                    from_block: None,
+                    to_block: None,
+                    stride: 64,
+                    max_retained_files: None,
+                    archive_dir: None,
+                    zlib_level: 1,
+                    include_raw_block: false,
+                    verify,
+                    resume,
+                    disk_guard: DiskGuardConfig::disabled(),
+                };
+            repack_ship(&make_opts(ref_dir.path(), RepackVerifyMode::Full, false)).unwrap();
+
+            for verify in [RepackVerifyMode::Full, RepackVerifyMode::Off] {
+                let dst = TempDir::new().unwrap();
+                set_abort_before_verify_for_test(true);
+                let _ = repack_ship(&make_opts(dst.path(), verify, false)).unwrap_err();
+                let marker = read_and_verify_marker_v2(dst.path()).unwrap();
+                assert!(marker.progress.phase1_complete);
+
+                let report = repack_ship(&make_opts(dst.path(), verify, true)).unwrap();
+                assert_eq!(report.blocks_processed, 256);
+                for name in [
+                    "trace_history.log",
+                    "trace_history.index",
+                    "chain_state_history.log",
+                    "chain_state_history.index",
+                    "finality_data_history.log",
+                    "finality_data_history.index",
+                ] {
+                    let p = dst.path().join(name);
+                    assert!(p.is_file(), "missing empty post-seal active file {name}");
+                    assert_eq!(
+                        fs::metadata(&p).unwrap().len(),
+                        0,
+                        "post-seal active file {name} must be 0 bytes"
+                    );
+                }
+                assert_eq!(
+                    collect_tree(dst.path()),
+                    collect_tree(ref_dir.path()),
+                    "Spring SHiP stride-boundary Phase-2 resume (finality={finality_start:?}, verify={verify:?}) must be byte-identical"
+                );
+            }
+
+            // Lock hardening check: `--resume` on a completed directory (marker already removed)
+            // must fail closed BEFORE creating `.antelope.lock`.
+            let clean_completed = TempDir::new().unwrap();
+            let lock_path = clean_completed.path().join(".antelope.lock");
+            assert!(!lock_path.exists());
+            let err = repack_ship(&make_opts(
+                clean_completed.path(),
+                RepackVerifyMode::Off,
+                true,
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, RepackError::ResumeRejected(ref m) if m.contains("no incomplete repack marker")),
+                "{err}"
+            );
+            assert!(
+                !lock_path.exists(),
+                "--resume on a directory without an incomplete marker must not create .antelope.lock"
             );
         }
     }

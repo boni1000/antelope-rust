@@ -15,8 +15,9 @@
 //! 3. **Non-Recursive, Non-Symlink-Following Cleanup:** Before deleting or truncating anything,
 //!    `dst_dir` (and non-symlink `dst_dir/retained` for segmented SHiP formats) is validated
 //!    directly with `symlink_metadata`. Foreign files, unexpected subdirectories, and symlinks
-//!    fail closed untouched. `archive_dir` is never mutated or deleted from (read-only metadata
-//!    checks only for post-eviction diagnostics).
+//!    fail closed untouched. `archive_dir` is never deleted from: resume verifies archived
+//!    leading retained segments by exact watermark size (and finishes an interrupted
+//!    data-then-index move only when both halves match exact watermark sizes).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -34,7 +35,7 @@ use crate::repack::{
     REPACK_INCOMPLETE_MARKER, RepackError, RepackFormat, Result, normalize_path_for_comparison,
     parse_rotated_segment_name,
 };
-use crate::segment_catalog::{ANTELOPE_LOCK_FILE_NAME, sync_dir};
+use crate::segment_catalog::{ANTELOPE_LOCK_FILE_NAME, move_file_atomic_or_cross_fs, sync_dir};
 use crate::ship_store::{SHIP_IDENTITY_FILENAME, SHIP_INDEX_FILENAME, SHIP_LOG_FILENAME};
 use crate::ship_store_spring::{DEFAULT_SPRING_RETAINED_DIR, block_num_from_id};
 use crate::zstd_segment::{SegmentKind, ZstdSegmentStore};
@@ -347,6 +348,39 @@ pub(crate) fn update_marker_v2_atomic(dst_dir: &Path, marker: &RepackMarkerV2) -
     write_res
 }
 
+/// Cheap pre-lock check that `.antelope.repack.incomplete` exists as a regular non-symlink file.
+///
+/// Call this BEFORE `DirLock::acquire` on `--resume` so pointing `--resume` at a completed or
+/// unrelated directory fails closed without dropping a stray `.antelope.lock` file into it, then
+/// call [`read_and_verify_marker_v2`] + [`validate_marker_promise`] UNDER the held `DirLock`.
+pub(crate) fn ensure_incomplete_marker_present(dst_dir: &Path) -> Result<()> {
+    let marker_path = dst_dir.join(REPACK_INCOMPLETE_MARKER);
+    let meta = match fs::symlink_metadata(&marker_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(RepackError::ResumeRejected(format!(
+                "no incomplete repack marker ({REPACK_INCOMPLETE_MARKER}) found in {}: \
+                 --resume can only continue an interrupted repack",
+                dst_dir.display()
+            )));
+        }
+        Err(err) => return Err(RepackError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(RepackError::ResumeRejected(format!(
+            "incomplete repack marker {} is a symlink",
+            marker_path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(RepackError::ResumeRejected(format!(
+            "incomplete repack marker {} is not a regular file",
+            marker_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Reads, parses, and checksum-verifies `.antelope.repack.incomplete` for `--resume`.
 ///
 /// Refuses missing markers, symlinked markers, legacy v1 plain-text markers, unknown TOML
@@ -507,22 +541,26 @@ pub(crate) struct PreparedResumeState {
 /// Caller MUST hold `DirLock` on `dst_dir` for the duration of this call.
 pub(crate) fn prepare_resumed_destination<LookupId>(
     dst_dir: &Path,
-    marker: &RepackMarkerV2,
+    marker: &mut RepackMarkerV2,
     archive_dir: Option<&Path>,
     lookup_src_block_id: LookupId,
 ) -> Result<PreparedResumeState>
 where
     LookupId: FnOnce(u32) -> Result<Option<Checksum256>>,
 {
-    let promise = &marker.promise;
-    let progress = &marker.progress;
-
     // 1. Validate marker progress internal invariants BEFORE touching disk.
-    let durable_last_block = progress.durable_last_block;
+    let durable_last_block = marker.progress.durable_last_block;
+    let phase1_complete = marker.progress.phase1_complete;
+    let kind = marker.promise.kind;
+    let dst_format = marker.promise.dst_format;
+    let range_first = marker.promise.range_first;
+    let max_retained_files = marker.promise.max_retained_files;
+    let frame_blocks_opt = marker.promise.frame_blocks;
+
     let durable_last_block_id = if durable_last_block == 0 {
-        if progress.phase1_complete
-            || progress.durable_last_block_id.is_some()
-            || !matches!(progress.watermark, DurableWatermark::Empty)
+        if phase1_complete
+            || marker.progress.durable_last_block_id.is_some()
+            || !matches!(marker.progress.watermark, DurableWatermark::Empty)
         {
             return Err(RepackError::ResumeRejected(
                 "inconsistent marker progress: durable_last_block == 0 must have empty watermark and phase1_complete == false".into(),
@@ -530,23 +568,27 @@ where
         }
         None
     } else {
-        if durable_last_block < promise.range_first || durable_last_block > promise.range_last {
+        if durable_last_block < range_first || durable_last_block > marker.promise.range_last {
             return Err(RepackError::ResumeRejected(format!(
-                "marker durable_last_block {durable_last_block} falls outside [{}..={}]",
-                promise.range_first, promise.range_last
+                "marker durable_last_block {durable_last_block} falls outside [{range_first}..={}]",
+                marker.promise.range_last
             )));
         }
-        if progress.phase1_complete && durable_last_block != promise.range_last {
+        if phase1_complete && durable_last_block != marker.promise.range_last {
             return Err(RepackError::ResumeRejected(format!(
                 "marker has phase1_complete = true but durable_last_block {durable_last_block} != range_last {}",
-                promise.range_last
+                marker.promise.range_last
             )));
         }
-        let id_hex = progress.durable_last_block_id.as_deref().ok_or_else(|| {
-            RepackError::ResumeRejected(
-                "marker missing durable_last_block_id for durable_last_block > 0".into(),
-            )
-        })?;
+        let id_hex = marker
+            .progress
+            .durable_last_block_id
+            .as_deref()
+            .ok_or_else(|| {
+                RepackError::ResumeRejected(
+                    "marker missing durable_last_block_id for durable_last_block > 0".into(),
+                )
+            })?;
         let parsed_id = parse_hex_checksum256(id_hex, "durable_last_block_id")?;
         if block_num_from_id(&parsed_id) != durable_last_block {
             return Err(RepackError::ResumeRejected(format!(
@@ -562,13 +604,13 @@ where
                 "source block {durable_last_block} id {src_id} disagrees with marker durable_last_block_id {parsed_id}"
             )));
         }
-        validate_watermark_variant(promise, progress)?;
+        validate_watermark_variant(&marker.promise, &marker.progress)?;
         Some(parsed_id)
     };
 
     // 2. Enforce strict non-recursive, non-symlink-following directory hygiene BEFORE removing or
     //    truncating a single byte.
-    validate_destination_hygiene(dst_dir, promise.kind, promise.dst_format)?;
+    validate_destination_hygiene(dst_dir, kind, dst_format)?;
 
     // Clean up any stale marker temp files directly inside `dst_dir`.
     cleanup_stale_marker_tmp_files(dst_dir)?;
@@ -576,8 +618,8 @@ where
     // If Phase 1 is not yet complete, remove any partial persisted identity sidecar written right
     // before a crash prior to the `phase1_complete = true` marker update so it gets cleanly
     // re-written after `dst.finish()`.
-    if !progress.phase1_complete {
-        let sidecar = identity_sidecar_filename(promise.kind);
+    if !phase1_complete {
+        let sidecar = identity_sidecar_filename(kind);
         let sidecar_path = dst_dir.join(sidecar);
         if path_is_regular_file_no_follow(&sidecar_path)? {
             remove_recognized_file(&sidecar_path)?;
@@ -586,8 +628,8 @@ where
 
     // 3. Truncate strictly back to the durable watermark.
     if durable_last_block == 0 {
-        wipe_recognized_files_at_zero_watermark(dst_dir, promise.kind, promise.dst_format)?;
-        sync_dst_dirs(dst_dir, promise.kind, promise.dst_format)?;
+        wipe_recognized_files_at_zero_watermark(dst_dir, kind, dst_format)?;
+        sync_dst_dirs(dst_dir, kind, dst_format)?;
         return Ok(PreparedResumeState {
             durable_last_block: 0,
             durable_last_block_id: None,
@@ -598,21 +640,22 @@ where
         });
     }
 
-    let (tail_check_range, expected_dst_first, expect_empty_dst) = match &progress.watermark {
+    let (tail_check_range, expected_dst_first, expect_empty_dst) = match &marker.progress.watermark
+    {
         DurableWatermark::Empty => unreachable!("checked above"),
         DurableWatermark::NativeV1 {
             log_bytes,
             index_bytes,
         } => {
-            let (log_name, idx_name) = match promise.kind {
+            let (log_name, idx_name) = match kind {
                 RepackKind::Blocks => ("blocks.log", "blocks.index"),
                 RepackKind::Ship => (SHIP_LOG_FILENAME, SHIP_INDEX_FILENAME),
             };
             truncate_file_to_exact_watermark(&dst_dir.join(log_name), *log_bytes, true)?;
             truncate_file_to_exact_watermark(&dst_dir.join(idx_name), *index_bytes, true)?;
             (
-                Some((promise.range_first, durable_last_block)),
-                Some(promise.range_first),
+                Some((range_first, durable_last_block)),
+                Some(range_first),
                 false,
             )
         }
@@ -626,56 +669,92 @@ where
             tip_wal_bytes,
             retained_segments,
         } => {
-            let kind = match promise.kind {
+            let active_first_block = *active_first_block;
+            let active_chunk_count = *active_chunk_count;
+            let active_stream_mask = *active_stream_mask;
+            let active_zseg_bytes = *active_zseg_bytes;
+            let active_zidx_bytes = *active_zidx_bytes;
+            let tip_wal_bytes = *tip_wal_bytes;
+            let last_recorded_retained_end = retained_segments.last().map(|s| s.last_block);
+            let _ = active_last_block;
+
+            let seg_kind = match kind {
                 RepackKind::Blocks => SegmentKind::Blocks,
                 RepackKind::Ship => SegmentKind::Ship,
             };
-            let retained_dir = native_v2_retained_dir(dst_dir, promise.kind);
-            let active_data_path = dst_dir.join(kind.active_data_filename());
-            let active_zidx_path = dst_dir.join(kind.active_index_filename());
-            let tip_wal_path = dst_dir.join(kind.tip_wal_filename());
-            let tip_wal_prev_path = dst_dir.join(format!("{}.previous", kind.tip_wal_filename()));
+            let retained_dir = native_v2_retained_dir(dst_dir, kind);
+            let active_data_path = dst_dir.join(seg_kind.active_data_filename());
+            let active_zidx_path = dst_dir.join(seg_kind.active_index_filename());
+            let tip_wal_path = dst_dir.join(seg_kind.tip_wal_filename());
+            let tip_wal_prev_path =
+                dst_dir.join(format!("{}.previous", seg_kind.tip_wal_filename()));
 
-            let keep_empty_post_seal_active = progress.phase1_complete && *active_first_block == 0;
-            reconcile_segmented_backend(
-                &retained_dir,
-                kind.prefix(),
-                kind.data_ext(),
-                "zidx",
-                &active_data_path,
-                &active_zidx_path,
+            let empty_active_policy = if phase1_complete && active_first_block == 0 {
+                EmptyActivePolicy::KeepExactSizes {
+                    data_bytes: crate::zstd_segment::ZSEG_FILE_HEADER_BYTES as u64,
+                    idx_bytes: 0,
+                }
+            } else {
+                EmptyActivePolicy::Remove
+            };
+            let plan = plan_segmented_reconcile(SegmentedReconcileSpec {
+                retained_dir: &retained_dir,
+                prefix: seg_kind.prefix(),
+                data_ext: seg_kind.data_ext(),
+                idx_ext: "zidx",
+                active_data_path: active_data_path.clone(),
+                active_idx_path: active_zidx_path,
                 durable_last_block,
-                *active_first_block,
-                *active_zseg_bytes,
-                *active_zidx_bytes,
+                active_first_block,
+                active_data_bytes: active_zseg_bytes,
+                active_idx_bytes: active_zidx_bytes,
                 retained_segments,
+                max_retained_files,
                 archive_dir,
-                keep_empty_post_seal_active,
-            )?;
+                phase1_complete,
+                empty_active_policy,
+            })?;
+            let present_retained = plan.present_retained.clone();
 
-            if *active_chunk_count > 0 {
-                let frame_blocks = promise.frame_blocks.ok_or_else(|| {
+            // In unlink-eviction mode (`archive_dir = None`), persist the pruned `retained_segments`
+            // BEFORE deleting the uncommitted post-checkpoint rotation so a second crash stays
+            // idempotent.
+            if plan.dropped_unlinked_leading > 0 {
+                if let DurableWatermark::NativeV2 {
+                    retained_segments, ..
+                } = &mut marker.progress.watermark
+                {
+                    *retained_segments = present_retained.clone();
+                }
+                marker.recompute_checksum()?;
+                update_marker_v2_atomic(dst_dir, marker)?;
+            }
+
+            apply_segmented_reconcile(plan)?;
+
+            if active_chunk_count > 0 {
+                let frame_blocks = frame_blocks_opt.ok_or_else(|| {
                     RepackError::ResumeRejected(
                         "NativeV2 marker missing frame_blocks setting".into(),
                     )
                 })?;
                 ZstdSegmentStore::sanitize_active_header_for_resume(
                     &active_data_path,
-                    kind,
-                    *active_first_block,
+                    seg_kind,
+                    active_first_block,
                     frame_blocks,
-                    *active_stream_mask,
+                    active_stream_mask,
                 )?;
             }
 
             if path_is_regular_file_no_follow(&tip_wal_prev_path)? {
                 remove_recognized_file(&tip_wal_prev_path)?;
             }
-            if !progress.phase1_complete {
+            if !phase1_complete {
                 if path_is_regular_file_no_follow(&tip_wal_path)? {
                     remove_recognized_file(&tip_wal_path)?;
                 }
-            } else if *tip_wal_bytes == 0 {
+            } else if tip_wal_bytes == 0 {
                 // After `dst.finish()` seals the tail, `ZstdSegmentStore` leaves an empty
                 // 32-byte WAL header (`tip_wal_bytes == 0` in the watermark). Keep it intact so
                 // resumed Phase-2 output stays byte-identical to an uninterrupted run, and fail
@@ -687,35 +766,34 @@ where
                     )?;
                 }
             } else {
-                verify_file_exact_size(&tip_wal_path, *tip_wal_bytes)?;
+                verify_file_exact_size(&tip_wal_path, tip_wal_bytes)?;
             }
 
-            let expected_first = retained_segments
+            let expected_first = present_retained
                 .first()
                 .map(|s| s.first_block)
-                .or_else(|| (*active_chunk_count > 0).then_some(*active_first_block))
+                .or_else(|| (active_chunk_count > 0).then_some(active_first_block))
                 .or_else(|| {
-                    (*tip_wal_bytes > 0).then_some(
-                        retained_segments
-                            .last()
-                            .map_or(promise.range_first, |s| s.last_block.saturating_add(1)),
+                    (tip_wal_bytes > 0).then_some(
+                        last_recorded_retained_end.map_or(range_first, |end| end.saturating_add(1)),
                     )
                 });
             let expect_empty = expected_first.is_none();
-            let tail_range = if *active_chunk_count > 0 {
-                Some((*active_first_block, durable_last_block))
-            } else if *tip_wal_bytes > 0 {
-                let start = retained_segments
+            let tail_range = if active_chunk_count > 0 {
+                Some((active_first_block, durable_last_block))
+            } else if tip_wal_bytes > 0 {
+                let start = present_retained
                     .last()
                     .map(|s| s.first_block)
-                    .unwrap_or(promise.range_first);
+                    .unwrap_or_else(|| {
+                        last_recorded_retained_end.map_or(range_first, |end| end.saturating_add(1))
+                    });
                 Some((start, durable_last_block))
             } else {
-                retained_segments
+                present_retained
                     .last()
                     .map(|last_seg| (last_seg.first_block, last_seg.last_block))
             };
-            let _ = active_last_block;
             (tail_range, expected_first, expect_empty)
         }
         DurableWatermark::SpringBlocks {
@@ -725,32 +803,60 @@ where
             active_index_bytes,
             retained_segments,
         } => {
+            let active_first_block = *active_first_block;
+            let active_log_bytes = *active_log_bytes;
+            let active_index_bytes = *active_index_bytes;
             let active_log_path = dst_dir.join("blocks.log");
             let active_idx_path = dst_dir.join("blocks.index");
-            reconcile_segmented_backend(
-                dst_dir,
-                "blocks",
-                "log",
-                "index",
-                &active_log_path,
-                &active_idx_path,
+            let empty_active_policy = if phase1_complete && active_first_block == 0 {
+                EmptyActivePolicy::KeepExactSizes {
+                    data_bytes: 0,
+                    idx_bytes: 0,
+                }
+            } else {
+                EmptyActivePolicy::Remove
+            };
+            let plan = plan_segmented_reconcile(SegmentedReconcileSpec {
+                retained_dir: dst_dir,
+                prefix: "blocks",
+                data_ext: "log",
+                idx_ext: "index",
+                active_data_path: active_log_path,
+                active_idx_path,
                 durable_last_block,
-                *active_first_block,
-                *active_log_bytes,
-                *active_index_bytes,
+                active_first_block,
+                active_data_bytes: active_log_bytes,
+                active_idx_bytes: active_index_bytes,
                 retained_segments,
+                max_retained_files,
                 archive_dir,
-                false,
-            )?;
-            let expected_first = retained_segments
+                phase1_complete,
+                empty_active_policy,
+            })?;
+            let present_retained = plan.present_retained.clone();
+
+            if plan.dropped_unlinked_leading > 0 {
+                if let DurableWatermark::SpringBlocks {
+                    retained_segments, ..
+                } = &mut marker.progress.watermark
+                {
+                    *retained_segments = present_retained.clone();
+                }
+                marker.recompute_checksum()?;
+                update_marker_v2_atomic(dst_dir, marker)?;
+            }
+
+            apply_segmented_reconcile(plan)?;
+
+            let expected_first = present_retained
                 .first()
                 .map(|s| s.first_block)
-                .or_else(|| (*active_first_block > 0).then_some(*active_first_block));
+                .or_else(|| (active_first_block > 0).then_some(active_first_block));
             let expect_empty = expected_first.is_none();
-            let tail_range = if *active_first_block > 0 {
-                Some((*active_first_block, durable_last_block))
+            let tail_range = if active_first_block > 0 {
+                Some((active_first_block, durable_last_block))
             } else {
-                retained_segments
+                present_retained
                     .last()
                     .map(|s| (s.first_block, s.last_block))
             };
@@ -762,63 +868,117 @@ where
             finality,
         } => {
             let retained_dir = dst_dir.join(DEFAULT_SPRING_RETAINED_DIR);
-            let catalogs = [
+            let cat_specs = [
                 ("trace_history", traces),
                 ("chain_state_history", deltas),
                 ("finality_data_history", finality),
             ];
-            let mut min_first: Option<u32> = None;
-            let mut min_tail_start: Option<u32> = None;
-            for (prefix, cat) in catalogs {
+            let mut plans = Vec::with_capacity(3);
+            let mut had_durable_data = [false; 3];
+            let mut active_firsts = [0u32; 3];
+            for (idx, (prefix, cat)) in cat_specs.into_iter().enumerate() {
+                had_durable_data[idx] =
+                    !cat.retained_segments.is_empty() || cat.active_first_block > 0;
+                active_firsts[idx] = cat.active_first_block;
                 let active_log_path = dst_dir.join(format!("{prefix}.log"));
                 let active_idx_path = dst_dir.join(format!("{prefix}.index"));
-                reconcile_segmented_backend(
-                    &retained_dir,
+                let empty_active_policy = if phase1_complete && cat.active_first_block == 0 {
+                    // `SpringShipCatalog::rotate_active_segment` (and empty unused catalogs such
+                    // as pre-Savanna `finality_data_history`) leave 0-byte active `.log`/`.index`
+                    // files after Phase 1 completes. Verify they are 0 bytes and keep them intact
+                    // so Phase-2-only resume produces a byte-identical directory tree.
+                    EmptyActivePolicy::KeepExactSizes {
+                        data_bytes: 0,
+                        idx_bytes: 0,
+                    }
+                } else {
+                    EmptyActivePolicy::Remove
+                };
+                plans.push(plan_segmented_reconcile(SegmentedReconcileSpec {
+                    retained_dir: &retained_dir,
                     prefix,
-                    "log",
-                    "index",
-                    &active_log_path,
-                    &active_idx_path,
+                    data_ext: "log",
+                    idx_ext: "index",
+                    active_data_path: active_log_path,
+                    active_idx_path,
                     durable_last_block,
-                    cat.active_first_block,
-                    cat.active_log_bytes,
-                    cat.active_index_bytes,
-                    &cat.retained_segments,
+                    active_first_block: cat.active_first_block,
+                    active_data_bytes: cat.active_log_bytes,
+                    active_idx_bytes: cat.active_index_bytes,
+                    retained_segments: &cat.retained_segments,
+                    max_retained_files,
                     archive_dir,
-                    false,
-                )?;
-                let cat_first = cat
-                    .retained_segments
+                    phase1_complete,
+                    empty_active_policy,
+                })?);
+            }
+
+            let any_dropped_unlinked = plans.iter().any(|p| p.dropped_unlinked_leading > 0);
+            if any_dropped_unlinked {
+                if let DurableWatermark::SpringShip {
+                    traces,
+                    deltas,
+                    finality,
+                } = &mut marker.progress.watermark
+                {
+                    traces.retained_segments = plans[0].present_retained.clone();
+                    deltas.retained_segments = plans[1].present_retained.clone();
+                    finality.retained_segments = plans[2].present_retained.clone();
+                }
+                marker.recompute_checksum()?;
+                update_marker_v2_atomic(dst_dir, marker)?;
+            }
+
+            let mut min_first: Option<u32> = None;
+            let mut common_durable_first: Option<u32> = None;
+            let mut any_durable_catalog_emptied = false;
+            let mut min_tail_start: Option<u32> = None;
+            for (idx, plan) in plans.into_iter().enumerate() {
+                let present_retained = plan.present_retained.clone();
+                let active_first = active_firsts[idx];
+                apply_segmented_reconcile(plan)?;
+
+                let cat_first = present_retained
                     .first()
                     .map(|s| s.first_block)
-                    .or_else(|| (cat.active_first_block > 0).then_some(cat.active_first_block));
+                    .or_else(|| (active_first > 0).then_some(active_first));
                 if let Some(f) = cat_first {
                     min_first = Some(min_first.map_or(f, |cur| cur.min(f)));
+                    if had_durable_data[idx] {
+                        common_durable_first =
+                            Some(common_durable_first.map_or(f, |cur| cur.max(f)));
+                    }
+                } else if had_durable_data[idx] {
+                    any_durable_catalog_emptied = true;
                 }
-                let cat_tail_start = if cat.active_first_block > 0 {
-                    Some(cat.active_first_block)
+                let cat_tail_start = if active_first > 0 {
+                    Some(active_first)
                 } else {
-                    cat.retained_segments.last().map(|s| s.first_block)
+                    present_retained.last().map(|s| s.first_block)
                 };
                 if let Some(t) = cat_tail_start {
                     min_tail_start = Some(min_tail_start.map_or(t, |cur| cur.min(t)));
                 }
             }
             let expect_empty = min_first.is_none();
-            let tail_range = min_tail_start.map(|start| {
-                let clamped = min_first.map_or(start, |f| start.max(f));
-                (clamped, durable_last_block)
-            });
+            let tail_range = if any_durable_catalog_emptied {
+                None
+            } else {
+                min_tail_start.and_then(|start| {
+                    let clamped = common_durable_first.map_or(start, |f| start.max(f));
+                    (clamped <= durable_last_block).then_some((clamped, durable_last_block))
+                })
+            };
             (tail_range, min_first, expect_empty)
         }
     };
 
-    sync_dst_dirs(dst_dir, promise.kind, promise.dst_format)?;
+    sync_dst_dirs(dst_dir, kind, dst_format)?;
 
     Ok(PreparedResumeState {
         durable_last_block,
         durable_last_block_id,
-        phase1_complete: progress.phase1_complete,
+        phase1_complete,
         tail_check_range,
         expected_dst_first,
         expect_empty_dst,
@@ -1559,29 +1719,86 @@ fn truncate_file_to_exact_watermark(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyActivePolicy {
+    /// Remove any uncommitted active files when `active_first_block == 0`.
+    Remove,
+    /// Keep existing empty post-seal active files iff they match these exact byte sizes
+    /// (`32 / 0` for `NativeV2`, `0 / 0` for `SpringBlocks` and `SpringShip`).
+    KeepExactSizes { data_bytes: u64, idx_bytes: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveFileState {
+    ExactMatch,
+    Missing,
+    WrongSize(u64),
+    NotRegularOrSymlink,
+}
+
+fn check_archive_file(path: &Path, expected_bytes: u64) -> Result<ArchiveFileState> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ArchiveFileState::Missing),
+        Err(err) => return Err(RepackError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(ArchiveFileState::NotRegularOrSymlink);
+    }
+    let actual = meta.len();
+    if actual == expected_bytes {
+        Ok(ArchiveFileState::ExactMatch)
+    } else {
+        Ok(ArchiveFileState::WrongSize(actual))
+    }
+}
+
+fn ensure_archive_dir_if_present(arch: &Path) -> Result<bool> {
+    match fs::symlink_metadata(arch) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(RepackError::ResumeRejected(format!(
+                    "archive directory '{}' is not a real directory",
+                    arch.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(RepackError::Io(err)),
+    }
+}
+
 fn missing_retained_segment_error(
     expected_path: &Path,
     filename: &str,
+    expected_bytes: u64,
     archive_dir: Option<&Path>,
+    reason_suffix: &str,
 ) -> RepackError {
     let archive_note = match archive_dir {
         Some(arch) => {
             let candidate = arch.join(filename);
-            match fs::symlink_metadata(&candidate) {
-                Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
-                    format!(
-                        "; a matching file '{}' exists in archive_dir (segment eviction completed \
-                         before the checkpoint marker updated — delete dst_dir and retry)",
-                        candidate.display()
-                    )
-                }
-                _ => format!(
+            match check_archive_file(&candidate, expected_bytes) {
+                Ok(ArchiveFileState::ExactMatch) => format!(
+                    "; a matching file '{}' ({expected_bytes} bytes) exists in archive_dir{reason_suffix}",
+                    candidate.display()
+                ),
+                Ok(ArchiveFileState::WrongSize(actual)) => format!(
+                    "; file '{}' in archive_dir has size {actual} bytes, expected exact watermark {expected_bytes} bytes",
+                    candidate.display()
+                ),
+                Ok(ArchiveFileState::NotRegularOrSymlink) => format!(
+                    "; '{}' in archive_dir is not a regular file",
+                    candidate.display()
+                ),
+                Ok(ArchiveFileState::Missing) | Err(_) => format!(
                     "; no matching file was found in archive_dir '{}'",
                     arch.display()
                 ),
             }
         }
-        None => String::new(),
+        None => reason_suffix.to_string(),
     };
     RepackError::ResumeRejected(format!(
         "missing durable retained segment '{}' recorded in repack marker{archive_note}",
@@ -1589,24 +1806,202 @@ fn missing_retained_segment_error(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reconcile_segmented_backend(
-    retained_dir: &Path,
-    prefix: &str,
-    data_ext: &str,
-    idx_ext: &str,
-    active_data_path: &Path,
-    active_idx_path: &Path,
+fn validate_file_at_least(path: &Path, expected_bytes: u64) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(RepackError::ResumeRejected(format!(
+                "missing durable repack file '{}' (expected at least {expected_bytes} bytes)",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(RepackError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(RepackError::ResumeRejected(format!(
+            "durable repack path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let actual = meta.len();
+    if actual < expected_bytes {
+        return Err(RepackError::ResumeRejected(format!(
+            "durable repack file '{}' is shorter than watermark ({actual} < {expected_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn copy_exact_prefix_to_file(src: &Path, dst: &Path, exact_bytes: u64) -> Result<()> {
+    if path_is_regular_file_no_follow(dst)? {
+        remove_recognized_file(dst)?;
+    }
+    let src_file = fs::File::open(src)?;
+    let mut limited = src_file.take(exact_bytes);
+    let mut dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let copied = io::copy(&mut limited, &mut dst_file)?;
+    if copied != exact_bytes {
+        return Err(RepackError::ResumeRejected(format!(
+            "archived continuation '{}' yielded {copied} bytes, expected {exact_bytes} bytes",
+            src.display()
+        )));
+    }
+    dst_file.sync_all()?;
+    Ok(())
+}
+
+struct SegmentedReconcileSpec<'a> {
+    retained_dir: &'a Path,
+    prefix: &'a str,
+    data_ext: &'a str,
+    idx_ext: &'a str,
+    active_data_path: PathBuf,
+    active_idx_path: PathBuf,
     durable_last_block: u32,
     active_first_block: u32,
     active_data_bytes: u64,
     active_idx_bytes: u64,
-    retained_segments: &[SealedSegmentWatermark],
-    archive_dir: Option<&Path>,
-    keep_empty_post_seal_active: bool,
-) -> Result<()> {
-    // 1. Discover every direct rotated data/index file for `prefix` in `retained_dir` (no recursion,
-    //    no symlink following).
+    retained_segments: &'a [SealedSegmentWatermark],
+    max_retained_files: Option<u32>,
+    archive_dir: Option<&'a Path>,
+    phase1_complete: bool,
+    empty_active_policy: EmptyActivePolicy,
+}
+
+enum LeadingEvictionAction {
+    /// Complete an interrupted `move(data)` -> crash -> `move(idx)` eviction to `archive_dir`.
+    MoveIdxToArchive { src_idx: PathBuf, dst_idx: PathBuf },
+    /// Remove an orphaned `.index`/`.zidx` from `dst_dir` whose `.log`/`.zblk` was already moved
+    /// (with an exact-sized index copy already in `archive_dir`) or unlinked.
+    RemoveOrphanIdx { src_idx: PathBuf },
+}
+
+enum ActiveContinuation {
+    None,
+    /// Uncommitted rotation sitting in `dst_dir`/`retained_dir` (move back to active & truncate).
+    RotatedInDst {
+        data_path: PathBuf,
+        idx_path: Option<PathBuf>,
+    },
+    /// Uncommitted rotation that was immediately archived (e.g., `max_retained_files = 0`): copy
+    /// the exact durable prefix back to active without mutating `archive_dir`.
+    ArchivedPrefix {
+        data_path: PathBuf,
+        idx_path: PathBuf,
+    },
+}
+
+struct SegmentedReconcilePlan {
+    present_retained: Vec<SealedSegmentWatermark>,
+    dropped_unlinked_leading: usize,
+    eviction_actions: Vec<LeadingEvictionAction>,
+    delete_extra_files: Vec<PathBuf>,
+    active_continuation: ActiveContinuation,
+    active_data_path: PathBuf,
+    active_idx_path: PathBuf,
+    active_first_block: u32,
+    active_data_bytes: u64,
+    active_idx_bytes: u64,
+    empty_active_policy: EmptyActivePolicy,
+}
+
+fn find_archived_active_continuation(
+    archive_dir: &Path,
+    spec: &SegmentedReconcileSpec<'_>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let prefix = spec.prefix;
+    let data_ext = spec.data_ext;
+    let idx_ext = spec.idx_ext;
+    let active_first_block = spec.active_first_block;
+    let durable_last_block = spec.durable_last_block;
+    let active_data_bytes = spec.active_data_bytes;
+    let active_idx_bytes = spec.active_idx_bytes;
+    if !ensure_archive_dir_if_present(archive_dir)? {
+        return Ok(None);
+    }
+    let mut matches: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(archive_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some((first_bn, last_bn)) = parse_rotated_segment_name(name, prefix, data_ext)
+            && first_bn == active_first_block
+            && last_bn >= durable_last_block
+        {
+            matches.push((last_bn, path));
+        }
+    }
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() > 1 {
+        return Err(RepackError::ResumeRejected(format!(
+            "multiple archived continuations found in '{}' for {prefix}-{active_first_block}-*",
+            archive_dir.display()
+        )));
+    }
+    let (last_bn, data_path) = matches.pop().expect("len == 1");
+    let data_len = fs::symlink_metadata(&data_path)?.len();
+    if data_len < active_data_bytes {
+        return Err(RepackError::ResumeRejected(format!(
+            "archived continuation '{}' shorter than durable watermark ({data_len} < {active_data_bytes} bytes)",
+            data_path.display()
+        )));
+    }
+    let idx_path = archive_dir.join(format!("{prefix}-{active_first_block}-{last_bn}.{idx_ext}"));
+    let idx_meta = match fs::symlink_metadata(&idx_path) {
+        Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => m,
+        _ => {
+            return Err(RepackError::ResumeRejected(format!(
+                "archived continuation '{}' is missing matching index file '{}'",
+                data_path.display(),
+                idx_path.display()
+            )));
+        }
+    };
+    if idx_meta.len() < active_idx_bytes {
+        return Err(RepackError::ResumeRejected(format!(
+            "archived continuation index '{}' shorter than durable watermark ({} < {active_idx_bytes} bytes)",
+            idx_path.display(),
+            idx_meta.len()
+        )));
+    }
+    Ok(Some((data_path, idx_path)))
+}
+
+/// Strictly read-only planning pass for segmented backends (`NativeV2`, `SpringBlocks`,
+/// `SpringShip`). Validates every retained segment (including leading segments already evicted
+/// between rotation and checkpoint), every extra rotated file, and active-file watermarks BEFORE
+/// mutating a single byte on disk.
+fn plan_segmented_reconcile(spec: SegmentedReconcileSpec<'_>) -> Result<SegmentedReconcilePlan> {
+    let SegmentedReconcileSpec {
+        retained_dir,
+        prefix,
+        data_ext,
+        idx_ext,
+        ref active_data_path,
+        ref active_idx_path,
+        durable_last_block,
+        active_first_block,
+        active_data_bytes,
+        active_idx_bytes,
+        retained_segments,
+        max_retained_files,
+        archive_dir,
+        phase1_complete,
+        empty_active_policy,
+    } = spec;
+
+    // 1. Discover every direct rotated data/index file for `prefix` in `retained_dir` (no
+    //    recursion, no symlink following).
     let mut disk_data: BTreeMap<(u32, u32), PathBuf> = BTreeMap::new();
     let mut disk_idx: BTreeMap<(u32, u32), PathBuf> = BTreeMap::new();
     if retained_dir.exists() {
@@ -1635,38 +2030,17 @@ fn reconcile_segmented_backend(
         }
     }
 
-    // 2. Verify every durable retained segment exists with exact sizes (fail closed if missing or
-    //    resized, naming the file and reporting archive_dir status per Tweak #3).
-    let mut expected_ranges = std::collections::BTreeSet::new();
-    for seg in retained_segments {
-        let key = (seg.first_block, seg.last_block);
-        expected_ranges.insert(key);
-        let data_name = format!("{prefix}-{}-{}.{data_ext}", seg.first_block, seg.last_block);
-        let idx_name = format!("{prefix}-{}-{}.{idx_ext}", seg.first_block, seg.last_block);
-        let data_path = retained_dir.join(&data_name);
-        let idx_path = retained_dir.join(&idx_name);
-
-        if !disk_data.contains_key(&key) {
-            return Err(missing_retained_segment_error(
-                &data_path,
-                &data_name,
-                archive_dir,
-            ));
-        }
-        if !disk_idx.contains_key(&key) {
-            return Err(missing_retained_segment_error(
-                &idx_path,
-                &idx_name,
-                archive_dir,
-            ));
-        }
-        verify_file_exact_size(&data_path, seg.data_bytes)?;
-        verify_file_exact_size(&idx_path, seg.index_bytes)?;
-    }
-
-    // 3. Classify any extra rotated segments on disk not in `retained_segments`.
+    // 2. Classify every extra rotated segment on disk not in `retained_segments` FIRST so we know
+    //    how many post-checkpoint rotations occurred on disk (needed to bound unlink evictions).
+    let expected_ranges: std::collections::BTreeSet<(u32, u32)> = retained_segments
+        .iter()
+        .map(|s| (s.first_block, s.last_block))
+        .collect();
     type RotatedContinuation = ((u32, u32), Option<PathBuf>, Option<PathBuf>);
-    let mut post_cp_active_rotation: Option<RotatedContinuation> = None;
+    let mut post_cp_active_in_dst: Option<RotatedContinuation> = None;
+    let mut delete_extra_files: Vec<PathBuf> = Vec::new();
+    let mut post_cp_rotations = 0usize;
+
     let mut extra_keys: Vec<(u32, u32)> = disk_data
         .keys()
         .chain(disk_idx.keys())
@@ -1682,20 +2056,28 @@ fn reconcile_segmented_backend(
         if first_bn > durable_last_block {
             // Uncommitted segment rotated strictly past our durable watermark: safe to delete.
             if let Some(p) = disk_data.get(&key) {
-                remove_recognized_file(p)?;
+                if fs::symlink_metadata(p)?.len() > 0 {
+                    post_cp_rotations += 1;
+                }
+                delete_extra_files.push(p.clone());
             }
             if let Some(p) = disk_idx.get(&key) {
-                remove_recognized_file(p)?;
+                delete_extra_files.push(p.clone());
             }
         } else if active_first_block > 0
             && first_bn == active_first_block
             && last_bn >= durable_last_block
-            && post_cp_active_rotation.is_none()
+            && post_cp_active_in_dst.is_none()
         {
             // Our open active segment either continued past the checkpoint and rotated before the
             // crash (`last_bn > durable_last_block`), or was sealed at `durable_last_block ==
             // range_last` by `dst.finish()` right before crashing prior to `phase1_complete = true`.
-            post_cp_active_rotation = Some((
+            if let Some(p) = disk_data.get(&key)
+                && fs::symlink_metadata(p)?.len() > 0
+            {
+                post_cp_rotations += 1;
+            }
+            post_cp_active_in_dst = Some((
                 key,
                 disk_data.get(&key).cloned(),
                 disk_idx.get(&key).cloned(),
@@ -1707,42 +2089,206 @@ fn reconcile_segmented_backend(
         }
     }
 
-    // 4. Reconcile active segment files strictly to durable watermark.
-    if active_first_block == 0 {
-        if keep_empty_post_seal_active {
-            // `ZstdSegmentStore::seal_active_segment()` leaves an empty 32-byte header active
-            // file and 0-byte active index after Phase 1 completes. Verify they are empty rather
-            // than deleting them so Phase-2-only resume produces a byte-identical tree.
-            if path_is_regular_file_no_follow(active_data_path)? {
-                verify_file_exact_size(
-                    active_data_path,
-                    crate::zstd_segment::ZSEG_FILE_HEADER_BYTES as u64,
-                )?;
+    // 3. Verify every durable retained segment oldest-to-newest.
+    //    When retention is active during Phase 1 (`!phase1_complete && max_retained_files.is_some()`),
+    //    a crash can land AFTER a rotation evicted a leading prefix of `retained_segments` and
+    //    BEFORE `write_progress_checkpoint` updated the marker:
+    //    - With `archive_dir = Some(arch)`: accept a contiguous leading prefix whose files exist
+    //      in `archive_dir` with exact watermark sizes (or whose data file already moved with exact
+    //      size while its exact-sized index file is still in `dst_dir`). If both `dst_dir` and
+    //      `archive_dir` hold copies (interrupted cross-FS copy-then-delete), keep `dst_dir` and
+    //      treat the archive copy as uncommitted.
+    //    - With `archive_dir = None` (unlink eviction): accept at most
+    //      `(retained_segments.len() + post_cp_rotations).saturating_sub(max_retained)` contiguous
+    //      leading segments missing on disk, and persist the pruned watermark before deleting
+    //      `delete_extra_files`. Manual deletion with zero post-checkpoint rotations always fails
+    //      closed.
+    let allow_archive_evictions =
+        !phase1_complete && max_retained_files.is_some() && archive_dir.is_some();
+    let max_unlinked_evictions: usize = if !phase1_complete && archive_dir.is_none() {
+        match max_retained_files {
+            Some(max) => retained_segments
+                .len()
+                .saturating_add(post_cp_rotations)
+                .saturating_sub(max as usize),
+            None => 0,
+        }
+    } else {
+        0
+    };
+
+    let mut still_in_eviction_prefix = allow_archive_evictions || max_unlinked_evictions > 0;
+    let mut unlinked_used = 0usize;
+    let mut present_retained: Vec<SealedSegmentWatermark> =
+        Vec::with_capacity(retained_segments.len());
+    let mut eviction_actions: Vec<LeadingEvictionAction> = Vec::new();
+
+    for seg in retained_segments {
+        let key = (seg.first_block, seg.last_block);
+        let data_name = format!("{prefix}-{}-{}.{data_ext}", seg.first_block, seg.last_block);
+        let idx_name = format!("{prefix}-{}-{}.{idx_ext}", seg.first_block, seg.last_block);
+        let data_path = retained_dir.join(&data_name);
+        let idx_path = retained_dir.join(&idx_name);
+
+        let has_dst_data = disk_data.contains_key(&key);
+        let has_dst_idx = disk_idx.contains_key(&key);
+
+        if has_dst_data && has_dst_idx {
+            verify_file_exact_size(&data_path, seg.data_bytes)?;
+            verify_file_exact_size(&idx_path, seg.index_bytes)?;
+            still_in_eviction_prefix = false;
+            present_retained.push(seg.clone());
+            continue;
+        }
+
+        if has_dst_data && !has_dst_idx {
+            // Every backend moves/unlinks data BEFORE index; missing index with data present is
+            // never a legitimate eviction state and must always fail closed.
+            return Err(missing_retained_segment_error(
+                &idx_path,
+                &idx_name,
+                seg.index_bytes,
+                archive_dir,
+                " (data file is still present in destination, so index deletion is unexpected)",
+            ));
+        }
+
+        // `!has_dst_data` from here on.
+        if still_in_eviction_prefix && allow_archive_evictions {
+            let arch = archive_dir.expect("checked Some");
+            let _ = ensure_archive_dir_if_present(arch)?;
+            let arch_data = arch.join(&data_name);
+            let arch_idx = arch.join(&idx_name);
+            match check_archive_file(&arch_data, seg.data_bytes)? {
+                ArchiveFileState::ExactMatch => {}
+                ArchiveFileState::Missing
+                | ArchiveFileState::WrongSize(_)
+                | ArchiveFileState::NotRegularOrSymlink => {
+                    return Err(missing_retained_segment_error(
+                        &data_path,
+                        &data_name,
+                        seg.data_bytes,
+                        archive_dir,
+                        "",
+                    ));
+                }
             }
-            if path_is_regular_file_no_follow(active_idx_path)? {
-                verify_file_exact_size(active_idx_path, 0)?;
+            if !has_dst_idx {
+                match check_archive_file(&arch_idx, seg.index_bytes)? {
+                    ArchiveFileState::ExactMatch => {
+                        tracing::info!(
+                            segment = %format!("{prefix}-{}-{}", seg.first_block, seg.last_block),
+                            archive_dir = %arch.display(),
+                            "accepting leading retained segment already archived before checkpoint"
+                        );
+                        continue;
+                    }
+                    ArchiveFileState::Missing
+                    | ArchiveFileState::WrongSize(_)
+                    | ArchiveFileState::NotRegularOrSymlink => {
+                        return Err(missing_retained_segment_error(
+                            &idx_path,
+                            &idx_name,
+                            seg.index_bytes,
+                            archive_dir,
+                            "",
+                        ));
+                    }
+                }
+            } else {
+                // Crash landed right between moving data and moving index into `archive_dir`.
+                verify_file_exact_size(&idx_path, seg.index_bytes)?;
+                match check_archive_file(&arch_idx, seg.index_bytes)? {
+                    ArchiveFileState::ExactMatch => {
+                        tracing::info!(
+                            segment = %format!("{prefix}-{}-{}", seg.first_block, seg.last_block),
+                            archive_dir = %arch.display(),
+                            "removing duplicate index in dst_dir whose archive_dir copy already completed"
+                        );
+                        eviction_actions
+                            .push(LeadingEvictionAction::RemoveOrphanIdx { src_idx: idx_path });
+                        continue;
+                    }
+                    ArchiveFileState::Missing => {
+                        tracing::info!(
+                            segment = %format!("{prefix}-{}-{}", seg.first_block, seg.last_block),
+                            archive_dir = %arch.display(),
+                            "completing interrupted index archive move after data eviction"
+                        );
+                        eviction_actions.push(LeadingEvictionAction::MoveIdxToArchive {
+                            src_idx: idx_path,
+                            dst_idx: arch_idx,
+                        });
+                        continue;
+                    }
+                    ArchiveFileState::WrongSize(_) | ArchiveFileState::NotRegularOrSymlink => {
+                        return Err(missing_retained_segment_error(
+                            &idx_path,
+                            &idx_name,
+                            seg.index_bytes,
+                            archive_dir,
+                            "",
+                        ));
+                    }
+                }
             }
-            return Ok(());
         }
-        // Watermark sits cleanly at a rotation boundary (or empty catalog): remove any uncommitted
-        // active files written after the checkpoint.
-        if path_is_regular_file_no_follow(active_data_path)? {
-            remove_recognized_file(active_data_path)?;
+
+        if still_in_eviction_prefix
+            && archive_dir.is_none()
+            && unlinked_used < max_unlinked_evictions
+        {
+            if has_dst_idx {
+                verify_file_exact_size(&idx_path, seg.index_bytes)?;
+                eviction_actions.push(LeadingEvictionAction::RemoveOrphanIdx { src_idx: idx_path });
+            }
+            tracing::info!(
+                segment = %format!("{prefix}-{}-{}", seg.first_block, seg.last_block),
+                "accepting leading retained segment already unlinked by retention before checkpoint"
+            );
+            unlinked_used += 1;
+            continue;
         }
-        if path_is_regular_file_no_follow(active_idx_path)? {
-            remove_recognized_file(active_idx_path)?;
-        }
-        return Ok(());
+
+        let suffix = if !still_in_eviction_prefix && archive_dir.is_some() {
+            " (non-prefix segment missing while an older retained segment is still in dst_dir)"
+        } else if phase1_complete && archive_dir.is_some() {
+            " (retention eviction cannot occur after phase1_complete = true)"
+        } else if max_retained_files.is_none() && archive_dir.is_some() {
+            " (max_retained_files is not set, so eviction could not have moved this segment)"
+        } else {
+            ""
+        };
+        return Err(missing_retained_segment_error(
+            &data_path,
+            &data_name,
+            seg.data_bytes,
+            archive_dir,
+            suffix,
+        ));
     }
 
-    if let Some(((first_bn, last_bn), rot_data, rot_idx)) = post_cp_active_rotation {
+    // 4. Validate active segment files strictly BEFORE mutating anything.
+    let active_continuation = if active_first_block == 0 {
+        if let EmptyActivePolicy::KeepExactSizes {
+            data_bytes,
+            idx_bytes,
+        } = empty_active_policy
+        {
+            if path_is_regular_file_no_follow(active_data_path)? {
+                verify_file_exact_size(active_data_path, data_bytes)?;
+            }
+            if path_is_regular_file_no_follow(active_idx_path)? {
+                verify_file_exact_size(active_idx_path, idx_bytes)?;
+            }
+        }
+        ActiveContinuation::None
+    } else if let Some(((first_bn, last_bn), rot_data, rot_idx)) = post_cp_active_in_dst {
         let rot_data_path = rot_data.ok_or_else(|| {
             RepackError::ResumeRejected(format!(
                 "rotated continuation {prefix}-{first_bn}-{last_bn}.{data_ext} missing data file"
             ))
         })?;
-        // Verify rotated data file is at least as long as our durable watermark BEFORE touching
-        // any file.
         let rot_data_len = fs::symlink_metadata(&rot_data_path)?.len();
         if rot_data_len < active_data_bytes {
             return Err(RepackError::ResumeRejected(format!(
@@ -1776,23 +2322,113 @@ fn reconcile_segmented_backend(
                 )));
             }
         }
-
-        // Remove any newer active files started after the uncommitted rotation, then move the
-        // rotated continuation back to the active paths.
-        if path_is_regular_file_no_follow(active_data_path)? {
-            remove_recognized_file(active_data_path)?;
+        ActiveContinuation::RotatedInDst {
+            data_path: rot_data_path,
+            idx_path: rot_idx,
         }
-        fs::rename(&rot_data_path, active_data_path)?;
-        if let Some(rot_idx_path) = rot_idx {
-            if path_is_regular_file_no_follow(active_idx_path)? {
-                remove_recognized_file(active_idx_path)?;
+    } else if allow_archive_evictions
+        && let Some((arch_data, arch_idx)) =
+            find_archived_active_continuation(archive_dir.expect("checked Some"), &spec)?
+    {
+        tracing::info!(
+            active_first_block,
+            archived_data = %arch_data.display(),
+            "restoring durable active prefix from immediately-archived continuation"
+        );
+        ActiveContinuation::ArchivedPrefix {
+            data_path: arch_data,
+            idx_path: arch_idx,
+        }
+    } else {
+        validate_file_at_least(active_data_path, active_data_bytes)?;
+        validate_file_at_least(active_idx_path, active_idx_bytes)?;
+        ActiveContinuation::None
+    };
+
+    Ok(SegmentedReconcilePlan {
+        present_retained,
+        dropped_unlinked_leading: unlinked_used,
+        eviction_actions,
+        delete_extra_files,
+        active_continuation,
+        active_data_path: spec.active_data_path,
+        active_idx_path: spec.active_idx_path,
+        active_first_block,
+        active_data_bytes,
+        active_idx_bytes,
+        empty_active_policy,
+    })
+}
+
+fn apply_segmented_reconcile(plan: SegmentedReconcilePlan) -> Result<()> {
+    for action in plan.eviction_actions {
+        match action {
+            LeadingEvictionAction::MoveIdxToArchive { src_idx, dst_idx } => {
+                move_file_atomic_or_cross_fs(&src_idx, &dst_idx)
+                    .map_err(|err| RepackError::Io(io::Error::other(err.to_string())))?;
             }
-            fs::rename(&rot_idx_path, active_idx_path)?;
+            LeadingEvictionAction::RemoveOrphanIdx { src_idx } => {
+                if path_is_regular_file_no_follow(&src_idx)? {
+                    remove_recognized_file(&src_idx)?;
+                }
+            }
         }
     }
 
-    truncate_file_to_exact_watermark(active_data_path, active_data_bytes, true)?;
-    truncate_file_to_exact_watermark(active_idx_path, active_idx_bytes, true)?;
+    for extra in plan.delete_extra_files {
+        if path_is_regular_file_no_follow(&extra)? {
+            remove_recognized_file(&extra)?;
+        }
+    }
+
+    if plan.active_first_block == 0 {
+        match plan.empty_active_policy {
+            EmptyActivePolicy::KeepExactSizes { .. } => {
+                // Already verified exact empty header sizes in the planning pass; keep intact.
+                return Ok(());
+            }
+            EmptyActivePolicy::Remove => {
+                if path_is_regular_file_no_follow(&plan.active_data_path)? {
+                    remove_recognized_file(&plan.active_data_path)?;
+                }
+                if path_is_regular_file_no_follow(&plan.active_idx_path)? {
+                    remove_recognized_file(&plan.active_idx_path)?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    match plan.active_continuation {
+        ActiveContinuation::RotatedInDst {
+            data_path: rot_data_path,
+            idx_path: rot_idx,
+        } => {
+            if path_is_regular_file_no_follow(&plan.active_data_path)? {
+                remove_recognized_file(&plan.active_data_path)?;
+            }
+            fs::rename(&rot_data_path, &plan.active_data_path)?;
+            if let Some(rot_idx_path) = rot_idx {
+                if path_is_regular_file_no_follow(&plan.active_idx_path)? {
+                    remove_recognized_file(&plan.active_idx_path)?;
+                }
+                fs::rename(&rot_idx_path, &plan.active_idx_path)?;
+            }
+            truncate_file_to_exact_watermark(&plan.active_data_path, plan.active_data_bytes, true)?;
+            truncate_file_to_exact_watermark(&plan.active_idx_path, plan.active_idx_bytes, true)?;
+        }
+        ActiveContinuation::ArchivedPrefix {
+            data_path: arch_data,
+            idx_path: arch_idx,
+        } => {
+            copy_exact_prefix_to_file(&arch_data, &plan.active_data_path, plan.active_data_bytes)?;
+            copy_exact_prefix_to_file(&arch_idx, &plan.active_idx_path, plan.active_idx_bytes)?;
+        }
+        ActiveContinuation::None => {
+            truncate_file_to_exact_watermark(&plan.active_data_path, plan.active_data_bytes, true)?;
+            truncate_file_to_exact_watermark(&plan.active_idx_path, plan.active_idx_bytes, true)?;
+        }
+    }
     Ok(())
 }
 
@@ -2106,14 +2742,16 @@ mod tests {
 
         // 1. Foreign file in dst root.
         {
-            let (dst, marker) = setup_dst();
+            let (dst, mut marker) = setup_dst();
             let foreign = dst.path().join("notes.txt");
             fs::write(&foreign, b"operator notes").unwrap();
-            let err =
-                prepare_resumed_destination(dst.path(), &marker, Some(archive_dir.path()), |_| {
-                    Ok(None)
-                })
-                .unwrap_err();
+            let err = prepare_resumed_destination(
+                dst.path(),
+                &mut marker,
+                Some(archive_dir.path()),
+                |_| Ok(None),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, RepackError::ResumeRejected(ref m) if m.contains("foreign file")),
                 "{err}"
@@ -2124,16 +2762,18 @@ mod tests {
 
         // 2. Unexpected subdirectory in dst root.
         {
-            let (dst, marker) = setup_dst();
+            let (dst, mut marker) = setup_dst();
             let extra_sub = dst.path().join("extra");
             fs::create_dir_all(&extra_sub).unwrap();
             let nested = extra_sub.join("keep.dat");
             fs::write(&nested, b"keep").unwrap();
-            let err =
-                prepare_resumed_destination(dst.path(), &marker, Some(archive_dir.path()), |_| {
-                    Ok(None)
-                })
-                .unwrap_err();
+            let err = prepare_resumed_destination(
+                dst.path(),
+                &mut marker,
+                Some(archive_dir.path()),
+                |_| Ok(None),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, RepackError::ResumeRejected(ref m) if m.contains("subdirectory")),
                 "{err}"
@@ -2143,14 +2783,16 @@ mod tests {
 
         // 3. Foreign file inside `dst/retained`.
         {
-            let (dst, marker) = setup_dst();
+            let (dst, mut marker) = setup_dst();
             let foreign = dst.path().join("retained").join("readme.md");
             fs::write(&foreign, b"do not touch").unwrap();
-            let err =
-                prepare_resumed_destination(dst.path(), &marker, Some(archive_dir.path()), |_| {
-                    Ok(None)
-                })
-                .unwrap_err();
+            let err = prepare_resumed_destination(
+                dst.path(),
+                &mut marker,
+                Some(archive_dir.path()),
+                |_| Ok(None),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, RepackError::ResumeRejected(ref m) if m.contains("foreign file")),
                 "{err}"
@@ -2160,12 +2802,12 @@ mod tests {
 
         // 4. Symlink in dst root and symlinked `dst/retained` must be refused without touching targets.
         {
-            let (dst, marker) = setup_dst();
+            let (dst, mut marker) = setup_dst();
             let link = dst.path().join("ship_active.zidx");
             if create_file_symlink_for_test(&outside_file, &link) {
                 let err = prepare_resumed_destination(
                     dst.path(),
-                    &marker,
+                    &mut marker,
                     Some(archive_dir.path()),
                     |_| Ok(None),
                 )
@@ -2179,13 +2821,13 @@ mod tests {
             }
         }
         {
-            let (dst, marker) = setup_dst();
+            let (dst, mut marker) = setup_dst();
             let ret = dst.path().join("retained");
             fs::remove_dir(&ret).unwrap();
             if create_dir_symlink_for_test(&outside_dir, &ret) {
                 let err = prepare_resumed_destination(
                     dst.path(),
-                    &marker,
+                    &mut marker,
                     Some(archive_dir.path()),
                     |_| Ok(None),
                 )
@@ -2200,17 +2842,19 @@ mod tests {
 
         // 5. Clean zero-watermark wipe removes only recognized files and never touches `archive_dir`.
         {
-            let (dst, marker) = setup_dst();
+            let (dst, mut marker) = setup_dst();
             fs::write(
                 dst.path().join("retained").join("ship-1-64.zseg"),
                 b"uncommitted",
             )
             .unwrap();
-            let prepared =
-                prepare_resumed_destination(dst.path(), &marker, Some(archive_dir.path()), |_| {
-                    Ok(None)
-                })
-                .unwrap();
+            let prepared = prepare_resumed_destination(
+                dst.path(),
+                &mut marker,
+                Some(archive_dir.path()),
+                |_| Ok(None),
+            )
+            .unwrap();
             assert!(prepared.expect_empty_dst);
             assert!(!dst.path().join("ship_active.zseg").exists());
             assert!(!dst.path().join("retained").join("ship-1-64.zseg").exists());
