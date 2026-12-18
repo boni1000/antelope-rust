@@ -1980,8 +1980,8 @@ impl NativeV1ShipStore {
 
     /// Durably flushes both `ship_history.log` and `ship_history.index` to disk.
     pub fn sync_all(&self) -> Result<(), ShipStoreError> {
-        self.log_file_ref()?.sync_data()?;
-        self.index_file_ref()?.sync_data()?;
+        self.log_file_ref()?.sync_all()?;
+        self.index_file_ref()?.sync_all()?;
         Ok(())
     }
 

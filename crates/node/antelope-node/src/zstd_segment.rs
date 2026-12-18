@@ -309,17 +309,17 @@ impl SegmentKind {
     }
 
     #[must_use]
-    fn active_data_filename(self) -> String {
+    pub(crate) fn active_data_filename(self) -> String {
         format!("{}_active.{}", self.prefix(), self.data_ext())
     }
 
     #[must_use]
-    fn active_index_filename(self) -> String {
+    pub(crate) fn active_index_filename(self) -> String {
         format!("{}_active.zidx", self.prefix())
     }
 
     #[must_use]
-    fn tip_wal_filename(self) -> String {
+    pub(crate) fn tip_wal_filename(self) -> String {
         format!("{}_tip.wal", self.prefix())
     }
 
@@ -600,6 +600,19 @@ impl ZstdSegmentConfig {
             SegmentKind::Ship => self.enabled_streams,
         }
     }
+}
+
+/// Exact durable on-disk layout snapshot for offline repack `--resume` checkpointing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZstdWatermarkSnapshot {
+    pub(crate) active_first_block: u32,
+    pub(crate) active_last_block: u32,
+    pub(crate) active_chunk_count: u64,
+    pub(crate) active_stream_mask: u16,
+    pub(crate) active_zseg_bytes: u64,
+    pub(crate) active_zidx_bytes: u64,
+    pub(crate) tip_wal_bytes: u64,
+    pub(crate) retained_segments: Vec<(u32, u32, u64, u64)>,
 }
 
 /// Summary metrics reported by [`ZstdSegmentStore::stats`].
@@ -2930,6 +2943,138 @@ impl ZstdSegmentStore {
         self.stream_ranges
             .finality
             .map_or((0, 0), |(first, last)| (first, last.saturating_add(1)))
+    }
+
+    /// Returns exact durable on-disk file sizes and segment layout for offline repack `--resume`.
+    #[must_use]
+    pub(crate) fn watermark_snapshot(&self) -> ZstdWatermarkSnapshot {
+        let (
+            active_first_block,
+            active_last_block,
+            active_chunk_count,
+            active_stream_mask,
+            active_zseg_bytes,
+            active_zidx_bytes,
+        ) = if self.active_chunk_count > 0 {
+            (
+                self.active_first_block_num,
+                self.active_last_block_num,
+                self.active_chunk_count,
+                self.active_stream_mask.bits(),
+                self.active_zseg_bytes,
+                self.active_zidx_bytes,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
+        let tip_wal_bytes = if self.tip_entries.is_empty() {
+            0
+        } else {
+            self.tip_wal_bytes
+        };
+        let retained_segments = self
+            .sealed_segments
+            .iter()
+            .map(|s| {
+                (
+                    s.first_block_num,
+                    s.last_block_num,
+                    s.data_bytes,
+                    s.zidx_bytes,
+                )
+            })
+            .collect();
+        ZstdWatermarkSnapshot {
+            active_first_block,
+            active_last_block,
+            active_chunk_count,
+            active_stream_mask,
+            active_zseg_bytes,
+            active_zidx_bytes,
+            tip_wal_bytes,
+            retained_segments,
+        }
+    }
+
+    /// Validates immutable `FileHeader` fields of an active `.zblk`/`.zseg` file being truncated
+    /// back to a durable repack checkpoint and restores `flags` to `durable_stream_mask` (clearing
+    /// any post-checkpoint stream bits or `ZSEG_FLAG_SEALED` set before a crash).
+    pub(crate) fn sanitize_active_header_for_resume(
+        path: &Path,
+        kind: SegmentKind,
+        expected_first_block: u32,
+        expected_frame_blocks: u32,
+        durable_stream_mask: u16,
+    ) -> Result<(), ZstdSegmentError> {
+        let Some(durable_mask) = StreamMask::from_bits(durable_stream_mask) else {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "invalid durable stream_mask 0x{durable_stream_mask:04x}"
+            )));
+        };
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len();
+        if len < ZSEG_FILE_HEADER_BYTES as u64 {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment {} shorter than header ({len} bytes)",
+                path.display()
+            )));
+        }
+        let mut hdr_buf = [0u8; ZSEG_FILE_HEADER_BYTES];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut hdr_buf)?;
+        let hdr = FileHeader::decode(&hdr_buf)?;
+        if hdr.kind != kind {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment {} kind mismatch: expected {:?}, got {:?}",
+                path.display(),
+                kind,
+                hdr.kind
+            )));
+        }
+        if hdr.first_block_num != expected_first_block {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment {} first_block_num {} != durable watermark {}",
+                path.display(),
+                hdr.first_block_num,
+                expected_first_block
+            )));
+        }
+        if hdr.frame_blocks != expected_frame_blocks {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment {} frame_blocks {} != durable watermark {}",
+                path.display(),
+                hdr.frame_blocks,
+                expected_frame_blocks
+            )));
+        }
+        if hdr.codec != ZSEG_CODEC_ZSTD {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment {} unsupported codec {}",
+                path.display(),
+                hdr.codec
+            )));
+        }
+        let on_disk_stream_bits = (hdr.flags & !ZSEG_FLAG_SEALED) as u16;
+        if (on_disk_stream_bits & durable_stream_mask) != durable_stream_mask {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "active segment {} header stream mask 0x{on_disk_stream_bits:04x} lost durable bits 0x{durable_stream_mask:04x}",
+                path.display()
+            )));
+        }
+        let expected_flags = u32::from(durable_mask.bits());
+        if hdr.flags != expected_flags {
+            let restored = FileHeader {
+                kind,
+                flags: expected_flags,
+                first_block_num: expected_first_block,
+                frame_blocks: expected_frame_blocks,
+                codec: ZSEG_CODEC_ZSTD,
+            };
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&restored.encode())?;
+            file.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Returns a snapshot of storage statistics across all segments and `tip.wal`.

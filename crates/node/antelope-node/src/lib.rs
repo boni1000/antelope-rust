@@ -45,6 +45,7 @@ pub mod profile_registry;
 pub mod progress;
 pub mod read_view;
 pub mod repack;
+mod repack_resume;
 pub mod replay;
 pub mod reversible_wal;
 pub mod rpc;

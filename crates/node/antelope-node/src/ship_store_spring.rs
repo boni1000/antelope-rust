@@ -600,6 +600,29 @@ impl Default for SpringShipStoreConfig {
     }
 }
 
+/// Exact durable on-disk layout snapshot for one Spring SHiP catalog during offline repack
+/// `--resume` checkpointing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpringShipCatalogWatermarkSnapshot {
+    pub(crate) active_first_block: u32,
+    pub(crate) active_last_block: u32,
+    pub(crate) active_log_bytes: u64,
+    pub(crate) active_index_bytes: u64,
+    pub(crate) retained_segments: Vec<(u32, u32, u64, u64)>,
+}
+
+impl SpringShipCatalogWatermarkSnapshot {
+    pub(crate) fn empty() -> Self {
+        Self {
+            active_first_block: 0,
+            active_last_block: 0,
+            active_log_bytes: 0,
+            active_index_bytes: 0,
+            retained_segments: Vec::new(),
+        }
+    }
+}
+
 /// Metadata describing one sealed `<stream>-<start>-<end>.log/.index` segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedSegmentMeta {
@@ -2484,13 +2507,48 @@ impl SpringShipCatalog {
         Ok(removed)
     }
 
+    /// Returns exact durable on-disk file sizes for offline repack `--resume` checkpointing.
+    #[must_use]
+    pub(crate) fn watermark_snapshot(&self) -> SpringShipCatalogWatermarkSnapshot {
+        let (active_first_block, active_last_block, active_log_bytes, active_index_bytes) =
+            if self.active_begin > 0 && self.active_end > self.active_begin {
+                (
+                    self.active_begin,
+                    self.active_end - 1,
+                    self.active_log_bytes,
+                    self.active_index_bytes,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+        let retained_segments = self
+            .sealed
+            .iter()
+            .map(|seg| {
+                (
+                    seg.start_block,
+                    seg.end_block,
+                    seg.log_bytes,
+                    seg.index_bytes,
+                )
+            })
+            .collect();
+        SpringShipCatalogWatermarkSnapshot {
+            active_first_block,
+            active_last_block,
+            active_log_bytes,
+            active_index_bytes,
+            retained_segments,
+        }
+    }
+
     /// Durably flushes active `.log` and `.index` to disk.
     pub fn sync_all(&self) -> Result<(), SpringShipError> {
         if let Some(log) = self.active_log.as_ref() {
-            log.sync_data()?;
+            log.sync_all()?;
         }
         if let Some(idx) = self.active_index.as_ref() {
-            idx.sync_data()?;
+            idx.sync_all()?;
         }
         Ok(())
     }
@@ -5049,6 +5107,39 @@ impl SpringShipStore {
             cat.validate_truncate_from(from_block_num)?;
         }
         Ok(())
+    }
+
+    /// Returns exact durable on-disk file sizes across all three catalogs (`[traces, deltas,
+    /// finality]`) for offline repack `--resume` checkpointing.
+    #[must_use]
+    pub(crate) fn watermark_snapshot(&self) -> [SpringShipCatalogWatermarkSnapshot; 3] {
+        [
+            self.traces.as_ref().map_or_else(
+                SpringShipCatalogWatermarkSnapshot::empty,
+                SpringShipCatalog::watermark_snapshot,
+            ),
+            self.deltas.as_ref().map_or_else(
+                SpringShipCatalogWatermarkSnapshot::empty,
+                SpringShipCatalog::watermark_snapshot,
+            ),
+            self.finality.as_ref().map_or_else(
+                SpringShipCatalogWatermarkSnapshot::empty,
+                SpringShipCatalog::watermark_snapshot,
+            ),
+        ]
+    }
+
+    /// Returns `(total_truncated_tail_bytes, any_index_rebuilt)` observed when opening catalogs.
+    #[must_use]
+    pub(crate) fn recovery_counts(&self) -> (u64, bool) {
+        let mut truncated = 0u64;
+        let mut rebuilt = false;
+        for cat in self.all_catalogs() {
+            let st = cat.stats();
+            truncated = truncated.saturating_add(st.truncated_tail_bytes);
+            rebuilt |= st.index_rebuilt;
+        }
+        (truncated, rebuilt)
     }
 
     /// Durably flushes all open catalogs to disk.

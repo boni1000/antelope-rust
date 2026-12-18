@@ -463,6 +463,12 @@ pub struct BlocksRepackArgs {
     )]
     pub verify: Option<RepackVerifyArg>,
 
+    /// Resume an interrupted repack whose `.antelope.repack.incomplete` v2 marker matches this
+    /// source and configuration, truncating strictly to the last durable watermark and verifying
+    /// the tail segment before appending.
+    #[arg(long, default_value_t = false)]
+    pub resume: bool,
+
     /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
     /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
     /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
@@ -780,6 +786,12 @@ pub struct ShipRepackArgs {
         require_equals = true
     )]
     pub verify: Option<RepackVerifyArg>,
+
+    /// Resume an interrupted repack whose `.antelope.repack.incomplete` v2 marker matches this
+    /// source and configuration, truncating strictly to the last durable watermark and verifying
+    /// the tail segment before appending.
+    #[arg(long, default_value_t = false)]
+    pub resume: bool,
 
     /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
     /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
@@ -3593,6 +3605,7 @@ async fn run_blocks_cmd(args: BlocksArgs, registry: &ProfileRegistry<'_>) -> Res
                 archive_dir: repack_args.archive_dir,
                 chain_id,
                 verify: repack_verify_mode(repack_args.verify),
+                resume: repack_args.resume,
                 disk_guard,
             };
             let report = if repack_args.jobs == 1 {
@@ -3730,6 +3743,7 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 zlib_level: repack_args.zlib_level,
                 include_raw_block: !repack_args.no_raw_block,
                 verify: repack_verify_mode(repack_args.verify),
+                resume: repack_args.resume,
                 disk_guard,
             };
             let report = if repack_args.jobs == 1 {
@@ -6478,5 +6492,299 @@ default_key_prefix = "EOS"
             panic!("expected blocks repack");
         };
         assert_eq!(args.jobs, 4);
+    }
+
+    #[test]
+    fn repack_resume_flag_parses_for_blocks_and_ship() {
+        let blk_default = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = blk_default.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert!(!args.resume);
+
+        let blk_resume = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--resume",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = blk_resume.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert!(args.resume);
+        assert_eq!(args.jobs, 4);
+
+        let ship_resume = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--resume",
+        ])
+        .unwrap();
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Repack(args),
+        })) = ship_resume.command
+        else {
+            panic!("expected ship repack");
+        };
+        assert!(args.resume);
+    }
+
+    #[tokio::test]
+    async fn repack_resume_cli_recovers_interrupted_blocks_and_ship_repack() {
+        use std::str::FromStr;
+
+        use antelope_primitives::{
+            BlockHeader, BlockSlot, FcEncode, Name, SignedBlock, SignedBlockHeader, WireSignature,
+        };
+
+        use crate::block_log::BlockLog;
+        use crate::ship_server::{BlockPosition, ShipBlockRecord};
+        use crate::ship_store::ShipDiskStore;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocks_src = tmp.path().join("blocks-src");
+        let blocks_dst = tmp.path().join("blocks-dst");
+        {
+            let mut log = BlockLog::open(&blocks_src).expect("open v1 blocks");
+            let mut prev = Checksum256::ZERO;
+            for bn in 1u32..=20 {
+                let sb = SignedBlock {
+                    signed_header: SignedBlockHeader {
+                        header: BlockHeader {
+                            timestamp: BlockSlot::new(1000 + bn),
+                            producer: Name::from_str("proda").unwrap(),
+                            confirmed: 0,
+                            previous: prev,
+                            transaction_mroot: Checksum256::ZERO,
+                            action_mroot: Checksum256::ZERO,
+                            schedule_version: 1,
+                            new_producers: None,
+                            header_extensions: Vec::new(),
+                        },
+                        producer_signature: WireSignature::K1([0u8; 65]),
+                    },
+                    transactions: Vec::new(),
+                    block_extensions: Vec::new(),
+                };
+                let raw = sb.to_fc_bytes().unwrap();
+                let id = sb.block_id().unwrap();
+                log.append_raw(bn, id, &raw).unwrap();
+                prev = id;
+            }
+            log.sync_all().unwrap();
+        }
+
+        // First run aborts mid-way via test failpoint, leaving `.antelope.repack.incomplete`.
+        crate::repack::set_abort_after_block_for_test(Some(10));
+        let first_cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blocks_src.to_str().unwrap(),
+            "--dst",
+            blocks_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+        ])
+        .unwrap();
+        let err = match first_cli.command {
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .unwrap_err()
+            }
+            _ => panic!("expected blocks"),
+        };
+        crate::repack::set_abort_after_block_for_test(None);
+        assert!(
+            format!("{err:#}").contains("injected repack crash"),
+            "{err:#}"
+        );
+        assert!(
+            blocks_dst.join(".antelope.repack.incomplete").is_file(),
+            "interrupted CLI blocks repack must leave marker"
+        );
+
+        // Second run with `--resume` recovers cleanly, verifies, and removes the marker.
+        let resume_cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blocks_src.to_str().unwrap(),
+            "--dst",
+            blocks_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+            "--resume",
+        ])
+        .unwrap();
+        match resume_cli.command {
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .expect("resumed CLI blocks repack must succeed");
+            }
+            _ => panic!("expected blocks"),
+        }
+        assert!(!blocks_dst.join(".antelope.repack.incomplete").exists());
+
+        // Re-running `--resume` on a completed destination (no marker) must fail closed.
+        let again_cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blocks_src.to_str().unwrap(),
+            "--dst",
+            blocks_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--resume",
+        ])
+        .unwrap();
+        let err = match again_cli.command {
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .unwrap_err()
+            }
+            _ => panic!("expected blocks"),
+        };
+        assert!(
+            format!("{err:#}").contains("no incomplete repack marker"),
+            "{err:#}"
+        );
+
+        // Also exercise `ship repack --resume` end-to-end.
+        let ship_src = tmp.path().join("ship-src");
+        let ship_dst = tmp.path().join("ship-dst");
+        {
+            let mut store = ShipDiskStore::open(&ship_src).unwrap();
+            for bn in 10u32..=25 {
+                let mut id_bytes = [0x44u8; 32];
+                id_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let mut prev_bytes = [0x44u8; 32];
+                prev_bytes[0..4].copy_from_slice(&(bn - 1).to_be_bytes());
+                let id = Checksum256::from_bytes(id_bytes);
+                let rec = ShipBlockRecord {
+                    block_num: bn,
+                    block_id: id,
+                    prev_block_id: Some(Checksum256::from_bytes(prev_bytes)),
+                    raw_block: Some(vec![0x11; 64]),
+                    traces: Some(vec![0x22; 128]),
+                    deltas: Some(vec![0x33; 128]),
+                    finality_data: Some(vec![0x44; 48]),
+                };
+                store
+                    .replace_or_append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn,
+                            block_id: id,
+                        },
+                    )
+                    .unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        crate::repack::set_abort_after_block_for_test(Some(18));
+        let ship_first = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            ship_src.to_str().unwrap(),
+            "--dst",
+            ship_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+        ])
+        .unwrap();
+        let err = match ship_first.command {
+            Some(Commands::Ship(args)) => {
+                run_ship_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .unwrap_err()
+            }
+            _ => panic!("expected ship"),
+        };
+        crate::repack::set_abort_after_block_for_test(None);
+        assert!(
+            format!("{err:#}").contains("injected repack crash"),
+            "{err:#}"
+        );
+        assert!(ship_dst.join(".antelope.repack.incomplete").is_file());
+
+        let ship_resume = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            ship_src.to_str().unwrap(),
+            "--dst",
+            ship_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+            "--resume",
+        ])
+        .unwrap();
+        match ship_resume.command {
+            Some(Commands::Ship(args)) => {
+                run_ship_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .expect("resumed CLI ship repack must succeed");
+            }
+            _ => panic!("expected ship"),
+        }
+        assert!(!ship_dst.join(".antelope.repack.incomplete").exists());
     }
 }
