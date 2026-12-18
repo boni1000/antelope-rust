@@ -13,7 +13,7 @@
 //! - **No In-Place Overwrite:** Refuses `src_dir == dst_dir` (canonicalized), overlapping
 //!   nested directories, and any non-empty `dst_dir` before creating or mutating any file.
 //! - **Per-Block Integrity:** Enforces strict contiguous height, `block_id` header/digest
-//!   agreement, and optional full post-repack read-back SHA-256 verification (`verify_after`).
+//!   agreement, and optional post-repack SHA-256 verification (`verify`: digest or full).
 //! - **Windows-Safe Lifecycle:** Explicitly flushes and closes destination file handles before
 //!   reopening for read-back verification or measuring recursive on-disk bytes.
 
@@ -58,7 +58,8 @@ use crate::ship_store_spring::{
     SpringShipStoreConfig, block_num_from_id, is_ship_magic,
 };
 use crate::zstd_segment::{
-    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_CHUNK_TOTAL_PAYLOAD_BYTES, MAX_FRAME_BLOCKS,
+    BLOCK_ZSEG_MAGIC, DEFAULT_CHUNK_CACHE_BYTES, DEFAULT_CHUNK_CACHE_ENTRIES, DEFAULT_FRAME_BLOCKS,
+    DEFAULT_MAX_OPEN_SEGMENTS, MAX_CHUNK_TOTAL_PAYLOAD_BYTES, MAX_FRAME_BLOCKS,
     MAX_ZSTD_SHIP_PAYLOAD_BYTES, PreparedBulkChunk, SHIP_ZSEG_MAGIC, SegmentKind, StreamMask,
     TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
 };
@@ -435,7 +436,7 @@ fn drain_ready_bulk_chunks(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bulk_v2_pipeline<ReadRecord, Commit>(
+fn run_bulk_v2_pipeline<ReadRecord, Commit, OnOrdered>(
     kind: SegmentKind,
     store: &mut ZstdSegmentStore,
     enabled_streams: StreamMask,
@@ -449,10 +450,12 @@ fn run_bulk_v2_pipeline<ReadRecord, Commit>(
     jobs: usize,
     read_record: ReadRecord,
     on_commit: Commit,
+    on_ordered: OnOrdered,
 ) -> Result<u64, RepackError>
 where
     ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
     Commit: FnMut(u32) -> Result<(), RepackError>,
+    OnOrdered: FnMut(&[ShipBlockRecord]) -> Result<(), RepackError>,
 {
     run_bulk_v2_pipeline_with_limits(
         kind,
@@ -468,13 +471,14 @@ where
         jobs,
         read_record,
         on_commit,
+        on_ordered,
         None,
         Duration::from_secs(30 * 60),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit>(
+fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit, OnOrdered>(
     kind: SegmentKind,
     store: &mut ZstdSegmentStore,
     enabled_streams: StreamMask,
@@ -488,12 +492,14 @@ fn run_bulk_v2_pipeline_with_limits<ReadRecord, Commit>(
     jobs: usize,
     read_record: ReadRecord,
     mut on_commit: Commit,
+    mut on_ordered: OnOrdered,
     budget_limit_override: Option<usize>,
     stall_timeout: Duration,
 ) -> Result<u64, RepackError>
 where
     ReadRecord: Fn(u32) -> Result<ShipBlockRecord, RepackError> + Sync,
     Commit: FnMut(u32) -> Result<(), RepackError>,
+    OnOrdered: FnMut(&[ShipBlockRecord]) -> Result<(), RepackError>,
 {
     let jobs = jobs.max(1);
     #[cfg(test)]
@@ -822,7 +828,12 @@ where
                                 read_error = Some(err);
                                 break;
                             }
-                            pending.extend(result.records);
+                            on_ordered(&result.records)?;
+                            #[cfg(test)]
+                            let records = apply_owned_after_feed(result.records);
+                            #[cfg(not(test))]
+                            let records = result.records;
+                            pending.extend(records);
                             pending_sizes.extend(result.sizes);
                             submit_compressions(
                                 &mut pending,
@@ -1037,9 +1048,9 @@ pub struct RepackBlocksOptions {
     pub archive_dir: Option<PathBuf>,
     /// Optional canonical chain ID (used/verified for Spring v3 `blocks.log` preambles).
     pub chain_id: Option<Checksum256>,
-    /// When `true`, re-opens `dst_dir` read-only after repacking and compares every retained
-    /// block's `block_id` and raw payload SHA-256 digest against `src_dir`.
-    pub verify_after: bool,
+    /// Post-repack check. `Digest` hashes bytes read during conversion and phase 2 reads only
+    /// `dst_dir`. `Full` re-reads `src_dir` and `dst_dir` independently. `Off` skips verification.
+    pub verify: RepackVerifyMode,
     /// Proactive disk free-space guard thresholds (disabled by default in programmatic callers
     /// and tests; `antelope-node blocks repack` CLI defaults to `98.0%` / `4.0 GiB` / `10s`).
     pub disk_guard: DiskGuardConfig,
@@ -1072,9 +1083,9 @@ pub struct RepackShipOptions {
     /// Whether to preserve `raw_block` bytes inside `NativeV1` / `NativeV2` SHiP output
     /// (ignored for `Spring` output, which never stores `signed_block` in `state-history/`).
     pub include_raw_block: bool,
-    /// When `true`, re-opens `dst_dir` read-only after repacking and compares every retained
-    /// block's `block_id` and canonical per-stream SHA-256 digest against `src_dir`.
-    pub verify_after: bool,
+    /// Post-repack check. `Digest` hashes bytes read during conversion and phase 2 reads only
+    /// `dst_dir`. `Full` re-reads `src_dir` and `dst_dir` independently. `Off` skips verification.
+    pub verify: RepackVerifyMode,
     /// Proactive disk free-space guard thresholds (disabled by default in programmatic callers
     /// and tests; `antelope-node ship repack` CLI defaults to `98.0%` / `4.0 GiB` / `10s`).
     pub disk_guard: DiskGuardConfig,
@@ -1097,8 +1108,8 @@ pub struct RepackReport {
     /// Shrinkage ratio `src_bytes / dst_bytes` (`> 1.0` means destination is smaller than source;
     /// `0.0` if `dst_bytes == 0`).
     pub compression_ratio: f64,
-    /// Number of blocks cryptographically verified via read-back when `verify_after` is `true`
-    /// (`0` when `verify_after` is `false`).
+    /// Number of blocks cryptographically verified via read-back when `verify` is enabled
+    /// (`0` when `verify` is `Off`).
     pub verified_blocks: u64,
     /// Total wall-clock duration of the repack (and optional verification) in milliseconds.
     pub elapsed_ms: u64,
@@ -1202,7 +1213,7 @@ pub enum RepackError {
         /// Detailed diagnostic message.
         detail: String,
     },
-    /// Post-repack read-back verification (`verify_after`) detected a mismatch.
+    /// Post-repack read-back verification (`verify`) detected a mismatch.
     #[error("post-repack verification failed at block {block_num}: {detail}")]
     VerificationMismatch {
         /// Block height where verification failed (or `0` for range-level mismatch).
@@ -1260,7 +1271,7 @@ fn mid_run_disk_space_error(
 ///
 /// Enforces all safety invariants (canonicalized `src_dir != dst_dir`, non-overlapping
 /// directories, empty/new `dst_dir`, strict per-block height + `block_id` validation, and
-/// optional full read-back SHA-256 verification when `opts.verify_after` is `true`).
+/// optional full read-back SHA-256 verification when `opts.verify` is enabled).
 pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
     repack_blocks_with_prober(opts, Arc::new(OsDiskSpaceProber))
 }
@@ -1452,6 +1463,16 @@ where
     write_incomplete_marker(&opts.dst_dir)?;
     let repack_result = (|| -> Result<RepackReport> {
         let mut blocks_processed = 0u64;
+        let mut digest = match opts.verify {
+            RepackVerifyMode::Digest => Some(WindowDigestTable::plan(
+                DigestKind::Blocks,
+                range_first,
+                range_last,
+                opts.stride,
+                DEFAULT_FRAME_BLOCKS,
+            )),
+            RepackVerifyMode::Off | RepackVerifyMode::Full => None,
+        };
         {
             let mut dst = BlocksSink::open_rw(opts, spring_dst_cfg, chunk_sync)?;
             let use_bulk =
@@ -1549,6 +1570,12 @@ where
                     jobs,
                     read_record,
                     on_commit,
+                    |records| {
+                        if let Some(table) = digest.as_mut() {
+                            table.feed_records(records)?;
+                        }
+                        Ok(())
+                    },
                 )?;
                 blocks_processed = processed;
             } else {
@@ -1600,6 +1627,11 @@ where
                         });
                     }
 
+                    if let Some(table) = digest.as_mut() {
+                        table.feed_blocks(block_num, computed_id, &raw)?;
+                    }
+                    #[cfg(test)]
+                    let raw = apply_blocks_after_feed(raw);
                     dst.append_block(block_num, computed_id, &raw)?;
                     blocks_processed += 1;
                     after_block(&disk_guard);
@@ -1631,7 +1663,9 @@ where
             BlockLog::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
         }
 
-        let verified_blocks = if opts.verify_after {
+        let verified_blocks = if opts.verify.is_enabled() {
+            #[cfg(test)]
+            maybe_flip_dst_before_verify(&opts.dst_dir);
             if let Some(ref expected_id) = src_identity {
                 let dst_id = BlockLog::read_persisted_identity(&opts.dst_dir)?;
                 if dst_id.as_ref() != Some(expected_id) {
@@ -1643,18 +1677,37 @@ where
                     });
                 }
             }
-            verify_repacked_blocks_with_progress(
-                &src,
-                opts,
-                range_first,
-                range_last,
-                &mut VerifyProgress {
-                    reporter: &mut progress,
-                    dst_ratio_denominator: progress_src_bytes,
-                    archive_dir: opts.archive_dir.as_deref(),
-                },
-                jobs,
-            )?
+            let mut verify_progress = VerifyProgress {
+                reporter: &mut progress,
+                dst_ratio_denominator: progress_src_bytes,
+                archive_dir: opts.archive_dir.as_deref(),
+            };
+            match opts.verify {
+                RepackVerifyMode::Off => 0,
+                RepackVerifyMode::Full => verify_repacked_blocks_with_progress(
+                    &src,
+                    opts,
+                    range_first,
+                    range_last,
+                    &mut verify_progress,
+                    jobs,
+                )?,
+                RepackVerifyMode::Digest => {
+                    let table = digest.take().ok_or_else(|| {
+                        RepackError::InvalidOption(
+                            "digest verification missing phase-1 table".into(),
+                        )
+                    })?;
+                    verify_blocks_digest(
+                        &table,
+                        opts,
+                        range_first,
+                        range_last,
+                        &mut verify_progress,
+                        jobs,
+                    )?
+                }
+            }
         } else {
             0
         };
@@ -1689,7 +1742,7 @@ where
 ///
 /// Enforces all safety invariants (canonicalized `src_dir != dst_dir`, non-overlapping
 /// directories, empty/new `dst_dir`, strict per-block height + `block_id` integrity checks,
-/// and optional full read-back SHA-256 stream verification when `opts.verify_after` is `true`).
+/// and optional full read-back SHA-256 stream verification when `opts.verify` is enabled).
 pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
     repack_ship_with_prober(opts, Arc::new(OsDiskSpaceProber))
 }
@@ -1854,6 +1907,18 @@ where
     write_incomplete_marker(&opts.dst_dir)?;
     let repack_result = (|| -> Result<RepackReport> {
         let mut blocks_processed = 0u64;
+        let mut digest = match opts.verify {
+            RepackVerifyMode::Digest => Some(WindowDigestTable::plan(
+                DigestKind::Ship {
+                    include_raw: include_raw_in_dst,
+                },
+                range_first,
+                range_last,
+                opts.stride,
+                DEFAULT_FRAME_BLOCKS,
+            )),
+            RepackVerifyMode::Off | RepackVerifyMode::Full => None,
+        };
         {
             let mut dst = ShipSink::open_rw(opts, chunk_sync)?;
             let use_bulk =
@@ -1914,6 +1979,12 @@ where
                     jobs,
                     read_record,
                     on_commit,
+                    |records| {
+                        if let Some(table) = digest.as_mut() {
+                            table.feed_records(records)?;
+                        }
+                        Ok(())
+                    },
                 )?;
                 blocks_processed = processed;
             } else {
@@ -1976,6 +2047,11 @@ where
                         block_num: record.block_num,
                         block_id: record.block_id,
                     };
+                    if let Some(table) = digest.as_mut() {
+                        table.feed_record(&record)?;
+                    }
+                    #[cfg(test)]
+                    apply_after_feed_mutation(std::slice::from_mut(&mut record));
                     dst.append_record(&record, lib)?;
                     blocks_processed += 1;
                     after_block(&disk_guard);
@@ -2007,20 +2083,53 @@ where
             ShipDiskStore::write_persisted_identity_atomic(&opts.dst_dir, identity)?;
         }
 
-        let verified_blocks = if opts.verify_after {
-            verify_repacked_ship_with_progress(
-                &src,
-                opts,
-                range_first,
-                range_last,
-                include_raw_in_dst,
-                &mut VerifyProgress {
-                    reporter: &mut progress,
-                    dst_ratio_denominator: progress_src_bytes,
-                    archive_dir: opts.archive_dir.as_deref(),
-                },
-                jobs,
-            )?
+        let verified_blocks = if opts.verify.is_enabled() {
+            #[cfg(test)]
+            maybe_flip_dst_before_verify(&opts.dst_dir);
+            if let Some(ref expected_id) = src_identity {
+                let dst_id = ShipDiskStore::read_persisted_identity(&opts.dst_dir)?;
+                if dst_id.as_ref() != Some(expected_id) {
+                    return Err(RepackError::VerificationMismatch {
+                        block_num: 0,
+                        detail: format!(
+                            "repacked destination ship_identity.bin mismatch (expected {expected_id}, found {dst_id:?})"
+                        ),
+                    });
+                }
+            }
+            let mut verify_progress = VerifyProgress {
+                reporter: &mut progress,
+                dst_ratio_denominator: progress_src_bytes,
+                archive_dir: opts.archive_dir.as_deref(),
+            };
+            match opts.verify {
+                RepackVerifyMode::Off => 0,
+                RepackVerifyMode::Full => verify_repacked_ship_with_progress(
+                    &src,
+                    opts,
+                    range_first,
+                    range_last,
+                    include_raw_in_dst,
+                    &mut verify_progress,
+                    jobs,
+                )?,
+                RepackVerifyMode::Digest => {
+                    let table = digest.take().ok_or_else(|| {
+                        RepackError::InvalidOption(
+                            "digest verification missing phase-1 table".into(),
+                        )
+                    })?;
+                    verify_ship_digest(
+                        &table,
+                        opts,
+                        range_first,
+                        range_last,
+                        include_raw_in_dst,
+                        &mut verify_progress,
+                        jobs,
+                    )?
+                }
+            }
         } else {
             0
         };
@@ -3454,6 +3563,10 @@ enum BlocksSource {
 
 impl BlocksSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        Self::open_ro_with_jobs(dir, format, 1)
+    }
+
+    fn open_ro_with_jobs(dir: &Path, format: RepackFormat, jobs: usize) -> Result<Self> {
         // Read-only open verifies `block_identity.bin` if present (fail closed on corruption)
         // and never stamps an unstamped directory.
         let _ = BlockLog::read_persisted_identity(dir)?;
@@ -3461,6 +3574,7 @@ impl BlocksSource {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1BlockReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {
                 let mut cfg = ZstdSegmentConfig::blocks_default();
+                scale_verify_read_cache(&mut cfg, jobs);
                 let retained_sub = dir.join("retained");
                 if !dir_has_rotated_segments(dir, &["blocks"], "zblk")?
                     && dir_has_rotated_segments(&retained_sub, &["blocks"], "zblk")?
@@ -3717,6 +3831,769 @@ fn default_synthetic_spring_genesis() -> SpringGenesisState {
     }
 }
 
+/// How a completed repack is checked.
+///
+/// `Digest` hashes the bytes read during conversion into stride-clipped windows and phase 2
+/// reads only the destination. `Full` re-reads source and destination independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepackVerifyMode {
+    /// Skip verification.
+    #[default]
+    Off,
+    /// Window digests of phase-1 bytes. Phase 2 does not read the source.
+    Digest,
+    /// Independent source and destination re-read.
+    Full,
+}
+
+impl RepackVerifyMode {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Blocks per digest window before stride clipping.
+///
+/// 443 million blocks is about 27k windows, ~865 KiB of SHA-256 digests.
+pub(crate) const VERIFY_DIGEST_WINDOW_BLOCKS: u32 = 16_384;
+
+/// Gives each parallel verify worker its own decoded chunk and segment handle.
+///
+/// The default cache is 8 entries. Above that, workers on disjoint windows evict each other
+/// and re-decompress the same NativeV2 chunk. Bytes scale with the entry count and stop at 256 MiB.
+fn scale_verify_read_cache(cfg: &mut ZstdSegmentConfig, jobs: usize) {
+    let jobs = jobs.clamp(1, MAX_REPACK_JOBS);
+    let entries = DEFAULT_CHUNK_CACHE_ENTRIES.max(jobs);
+    let per_entry = DEFAULT_CHUNK_CACHE_BYTES / DEFAULT_CHUNK_CACHE_ENTRIES.max(1);
+    cfg.chunk_cache_entries = entries;
+    cfg.max_open_segments = DEFAULT_MAX_OPEN_SEGMENTS.max(jobs);
+    cfg.chunk_cache_bytes = per_entry
+        .saturating_mul(entries)
+        .clamp(DEFAULT_CHUNK_CACHE_BYTES, 256 * 1024 * 1024);
+}
+
+/// Stride-clipped windows of at most [`VERIFY_DIGEST_WINDOW_BLOCKS`].
+///
+/// A window never crosses a stride boundary. Except at a stride clip or the range end, its
+/// length is a multiple of `frame_blocks` so a NativeV2 verify worker owns whole chunks.
+pub(crate) fn plan_verify_windows(
+    range_first: u32,
+    range_last: u32,
+    stride: u32,
+    frame_blocks: u32,
+) -> Vec<(u32, u32)> {
+    if range_first == 0 || range_last < range_first {
+        return Vec::new();
+    }
+    let frame = frame_blocks.max(1);
+    let cap = VERIFY_DIGEST_WINDOW_BLOCKS.max(frame);
+    let mut windows = Vec::new();
+    let mut start = range_first;
+    while start <= range_last {
+        let mut end = start.saturating_add(cap - 1).min(range_last);
+        if stride > 0 {
+            let boundary = start.div_ceil(stride).saturating_mul(stride);
+            if boundary >= start {
+                end = end.min(boundary);
+            }
+        }
+        let clipped = end == range_last || (stride > 0 && end.is_multiple_of(stride));
+        if !clipped && frame > 1 {
+            let len = end - start + 1;
+            let aligned = (len / frame) * frame;
+            if aligned >= frame && aligned < len {
+                end = start + aligned - 1;
+            }
+        }
+        if end < start {
+            end = start;
+        }
+        windows.push((start, end));
+        if end == range_last || end == u32::MAX {
+            break;
+        }
+        start = end + 1;
+    }
+    windows
+}
+
+#[derive(Clone, Copy)]
+enum DigestKind {
+    Blocks,
+    Ship { include_raw: bool },
+}
+
+struct StoredWindow {
+    first: u32,
+    last: u32,
+    sha: Option<[u8; 32]>,
+}
+
+/// Ordered phase-1 window digests, filled on the writer thread as records are accepted.
+struct WindowDigestTable {
+    kind: DigestKind,
+    windows: Vec<StoredWindow>,
+    cursor: usize,
+    hasher: Sha256,
+    next_bn: u32,
+}
+
+impl WindowDigestTable {
+    fn plan(
+        kind: DigestKind,
+        range_first: u32,
+        range_last: u32,
+        stride: u32,
+        frame_blocks: u32,
+    ) -> Self {
+        let windows = plan_verify_windows(range_first, range_last, stride, frame_blocks)
+            .into_iter()
+            .map(|(first, last)| StoredWindow {
+                first,
+                last,
+                sha: None,
+            })
+            .collect();
+        Self {
+            kind,
+            windows,
+            cursor: 0,
+            hasher: Sha256::new(),
+            next_bn: range_first,
+        }
+    }
+
+    fn feed_records(&mut self, records: &[ShipBlockRecord]) -> Result<(), RepackError> {
+        for record in records {
+            self.feed_record(record)?;
+        }
+        Ok(())
+    }
+
+    fn feed_blocks(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        raw: &[u8],
+    ) -> Result<(), RepackError> {
+        self.begin_block(block_num)?;
+        feed_blocks_frame(&mut self.hasher, block_num, &block_id, raw);
+        self.end_block(block_num)
+    }
+
+    fn feed_record(&mut self, record: &ShipBlockRecord) -> Result<(), RepackError> {
+        match self.kind {
+            DigestKind::Blocks => {
+                let raw = record
+                    .raw_block
+                    .as_deref()
+                    .ok_or_else(|| RepackError::Integrity {
+                        block_num: record.block_num,
+                        detail: "digest capture missing raw block payload".into(),
+                    })?;
+                self.feed_blocks(record.block_num, record.block_id, raw)
+            }
+            DigestKind::Ship { include_raw } => {
+                self.begin_block(record.block_num)?;
+                feed_ship_frame(&mut self.hasher, record, include_raw);
+                self.end_block(record.block_num)
+            }
+        }
+    }
+
+    fn begin_block(&mut self, block_num: u32) -> Result<(), RepackError> {
+        if self.cursor >= self.windows.len() || block_num != self.next_bn {
+            return Err(RepackError::Integrity {
+                block_num,
+                detail: format!(
+                    "digest capture expected block {}, window {} of {}",
+                    self.next_bn,
+                    self.cursor + 1,
+                    self.windows.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn end_block(&mut self, block_num: u32) -> Result<(), RepackError> {
+        let window_last = self.windows[self.cursor].last;
+        self.next_bn = block_num.saturating_add(1);
+        if block_num == window_last {
+            let hasher = std::mem::replace(&mut self.hasher, Sha256::new());
+            self.windows[self.cursor].sha = Some(finalize_sha(hasher));
+            self.cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), RepackError> {
+        if self.cursor != self.windows.len() || self.windows.iter().any(|w| w.sha.is_none()) {
+            return Err(RepackError::Integrity {
+                block_num: self.next_bn,
+                detail: format!(
+                    "digest capture finished {} of {} windows",
+                    self.cursor,
+                    self.windows.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn feed_blocks_frame(hasher: &mut Sha256, block_num: u32, block_id: &Checksum256, raw: &[u8]) {
+    hasher.update(block_num.to_le_bytes());
+    hasher.update(block_id.as_bytes());
+    hasher.update((raw.len() as u64).to_le_bytes());
+    hasher.update(raw);
+}
+
+fn feed_ship_frame(hasher: &mut Sha256, record: &ShipBlockRecord, include_raw: bool) {
+    hasher.update(record.block_num.to_le_bytes());
+    hasher.update(record.block_id.as_bytes());
+    let mut feed_opt = |opt: Option<&[u8]>| match opt {
+        Some(bytes) => {
+            hasher.update([1u8]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    };
+    if include_raw {
+        feed_opt(record.raw_block.as_deref());
+    }
+    feed_opt(record.traces.as_deref());
+    feed_opt(record.deltas.as_deref());
+    feed_opt(record.finality_data.as_deref());
+}
+
+fn finalize_sha(hasher: Sha256) -> [u8; 32] {
+    let digest = hasher.finalize();
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&digest);
+    sha
+}
+
+struct DestinationSpan {
+    first: Option<u32>,
+    last: Option<u32>,
+    max_retained_files: Option<u32>,
+    stride: u32,
+    range_first: u32,
+    range_last: u32,
+}
+
+fn destination_verify_span(
+    span: DestinationSpan,
+    dst_dir: &Path,
+    what: &str,
+) -> Result<Option<(u32, u32)>, RepackError> {
+    let DestinationSpan {
+        first: dst_first,
+        last: dst_last,
+        max_retained_files,
+        stride,
+        range_first,
+        range_last,
+    } = span;
+    if max_retained_files == Some(0)
+        && stride > 0
+        && range_last.is_multiple_of(stride)
+        && dst_first.is_none()
+        && dst_last.is_none()
+    {
+        return Ok(None);
+    }
+    let (Some(actual_first), Some(actual_last)) = (dst_first, dst_last) else {
+        return Err(RepackError::VerificationMismatch {
+            block_num: 0,
+            detail: format!(
+                "repacked {what} destination in {} is empty (expected blocks up to {range_last})",
+                dst_dir.display()
+            ),
+        });
+    };
+    if actual_last != range_last {
+        return Err(RepackError::VerificationMismatch {
+            block_num: range_last,
+            detail: format!("destination last_block_num {actual_last} != expected {range_last}"),
+        });
+    }
+    if max_retained_files.is_none() && actual_first != range_first {
+        return Err(RepackError::VerificationMismatch {
+            block_num: range_first,
+            detail: format!("destination first_block_num {actual_first} != expected {range_first}"),
+        });
+    }
+    if actual_first < range_first || actual_first > range_last {
+        return Err(RepackError::VerificationMismatch {
+            block_num: actual_first,
+            detail: format!(
+                "destination first_block_num {actual_first} falls outside repacked range [{range_first}..={range_last}]"
+            ),
+        });
+    }
+    Ok(Some((actual_first, actual_last)))
+}
+
+fn retained_windows(
+    table: &WindowDigestTable,
+    actual_first: u32,
+    actual_last: u32,
+) -> Result<Vec<(u32, u32, [u8; 32])>, RepackError> {
+    let mut out = Vec::new();
+    for window in &table.windows {
+        if window.last < actual_first || window.first > actual_last {
+            continue;
+        }
+        if window.first < actual_first || window.last > actual_last {
+            return Err(RepackError::VerificationMismatch {
+                block_num: window.first,
+                detail: format!(
+                    "digest window {}..={} overlaps retained range {actual_first}..={actual_last}",
+                    window.first, window.last
+                ),
+            });
+        }
+        let sha = window.sha.ok_or_else(|| RepackError::Integrity {
+            block_num: window.first,
+            detail: "digest window was not sealed".into(),
+        })?;
+        out.push((window.first, window.last, sha));
+    }
+    if out.is_empty() || out[0].0 != actual_first || out.last().map(|w| w.1) != Some(actual_last) {
+        return Err(RepackError::VerificationMismatch {
+            block_num: actual_first,
+            detail: format!(
+                "digest windows do not cover retained blocks {actual_first}..={actual_last}"
+            ),
+        });
+    }
+    for pair in out.windows(2) {
+        if pair[0].1.saturating_add(1) != pair[1].0 {
+            return Err(RepackError::VerificationMismatch {
+                block_num: pair[1].0,
+                detail: format!(
+                    "digest windows {}..={} and {}..={} are not contiguous",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                ),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn verify_digest_windows<Check>(
+    windows: &[(u32, u32, [u8; 32])],
+    jobs: usize,
+    check: Check,
+    mut on_block: impl FnMut(u32),
+) -> Result<u64, RepackError>
+where
+    Check: Fn(u32, u32, [u8; 32]) -> Result<(), RepackError> + Sync,
+{
+    if windows.is_empty() {
+        return Ok(0);
+    }
+    if jobs <= 1 || windows.len() == 1 {
+        let mut verified = 0u64;
+        for (first, last, sha) in windows {
+            check(*first, *last, *sha)?;
+            verified += u64::from(last - first).saturating_add(1);
+            // Report the window end. Reporting `first` would bill the whole window's elapsed
+            // time against one block and blow up the ETA.
+            on_block(*last);
+        }
+        return Ok(verified);
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::sync_channel::<(usize, Result<(), RepackError>)>(jobs);
+    let mut verified = 0u64;
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(windows.len()) {
+            let tx = tx.clone();
+            let next = &next;
+            let check = &check;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, AtomicOrdering::Relaxed);
+                    if index >= windows.len() {
+                        break;
+                    }
+                    let (first, last, sha) = windows[index];
+                    let result = catch_unwind(AssertUnwindSafe(|| check(first, last, sha)))
+                        .unwrap_or_else(|payload| {
+                            Err(RepackError::Io(io::Error::other(format!(
+                                "verify worker panicked at block {first}: {}",
+                                panic_message(payload)
+                            ))))
+                        });
+                    if tx.send((index, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut pending: BTreeMap<usize, Result<(), RepackError>> = BTreeMap::new();
+        let mut next_expected = 0usize;
+        let mut failure: Option<RepackError> = None;
+        while next_expected < windows.len() {
+            match rx.recv() {
+                Ok((index, result)) => {
+                    pending.insert(index, result);
+                }
+                Err(_) => {
+                    if failure.is_none() {
+                        failure = Some(RepackError::Io(io::Error::other(
+                            "verify workers stopped before all windows were checked",
+                        )));
+                    }
+                    break;
+                }
+            }
+            while let Some(result) = pending.remove(&next_expected) {
+                match result {
+                    Ok(()) => {
+                        let (first, last, _) = windows[next_expected];
+                        verified += u64::from(last - first).saturating_add(1);
+                        on_block(last);
+                        next_expected += 1;
+                    }
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+        }
+        drop(rx);
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(verified),
+        }
+    })
+}
+
+fn verify_blocks_digest(
+    table: &WindowDigestTable,
+    opts: &RepackBlocksOptions,
+    range_first: u32,
+    range_last: u32,
+    progress: &mut VerifyProgress<'_>,
+    jobs: usize,
+) -> Result<u64> {
+    table.finish()?;
+    let dst = BlocksSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
+    let Some((actual_first, actual_last)) = destination_verify_span(
+        DestinationSpan {
+            first: dst.first_block_num(),
+            last: dst.last_block_num(),
+            max_retained_files: opts.max_retained_files,
+            stride: opts.stride,
+            range_first,
+            range_last,
+        },
+        &opts.dst_dir,
+        "blocks",
+    )?
+    else {
+        return Ok(0);
+    };
+    let windows = retained_windows(table, actual_first, actual_last)?;
+    let verify_started = Instant::now();
+    let archive_dir = progress.archive_dir;
+    let ratio_denominator = progress.dst_ratio_denominator;
+    let dst_dir = opts.dst_dir.as_path();
+    verify_digest_windows(
+        &windows,
+        jobs,
+        |first, last, expected| check_blocks_window(&dst, first, last, expected),
+        |block_num| {
+            progress.reporter.record(
+                ProgressKind::BlocksVerify,
+                block_num,
+                (actual_first, actual_last),
+                verify_started.elapsed(),
+                || final_dst_progress_bytes(dst_dir, archive_dir, ratio_denominator),
+            );
+        },
+    )
+}
+
+fn check_blocks_window(
+    dst: &BlocksSource,
+    first: u32,
+    last: u32,
+    expected: [u8; 32],
+) -> Result<(), RepackError> {
+    let mut hasher = Sha256::new();
+    for block_num in first..=last {
+        let entry = dst.get_block_id_and_raw(block_num)?.ok_or_else(|| {
+            RepackError::VerificationMismatch {
+                block_num,
+                detail: "block missing in destination".into(),
+            }
+        })?;
+        let computed = compute_block_id_from_raw(&entry.raw).map_err(|err| {
+            RepackError::VerificationMismatch {
+                block_num,
+                detail: format!("failed to decode repacked block header: {err}"),
+            }
+        })?;
+        if let Some(stored) = entry.stored_id
+            && stored != computed
+        {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!("repacked payload header block_id {computed} != stored {stored}"),
+            });
+        }
+        let id_bn = BlockHeader::num_from_id(&computed);
+        if id_bn != block_num {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!(
+                    "repacked block_id {computed} encodes height {id_bn}, expected {block_num}"
+                ),
+            });
+        }
+        feed_blocks_frame(&mut hasher, block_num, &computed, &entry.raw);
+    }
+    let got = finalize_sha(hasher);
+    if got != expected {
+        return Err(RepackError::VerificationMismatch {
+            block_num: first,
+            detail: format!(
+                "digest mismatch for blocks {first}..={last} (destination does not match bytes read in phase 1)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_ship_digest(
+    table: &WindowDigestTable,
+    opts: &RepackShipOptions,
+    range_first: u32,
+    range_last: u32,
+    include_raw: bool,
+    progress: &mut VerifyProgress<'_>,
+    jobs: usize,
+) -> Result<u64> {
+    table.finish()?;
+    let dst = ShipSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
+    let Some((actual_first, actual_last)) = destination_verify_span(
+        DestinationSpan {
+            first: dst.first_block_num(),
+            last: dst.last_block_num(),
+            max_retained_files: opts.max_retained_files,
+            stride: opts.stride,
+            range_first,
+            range_last,
+        },
+        &opts.dst_dir,
+        "SHiP",
+    )?
+    else {
+        return Ok(0);
+    };
+    let windows = retained_windows(table, actual_first, actual_last)?;
+    let verify_started = Instant::now();
+    let archive_dir = progress.archive_dir;
+    let ratio_denominator = progress.dst_ratio_denominator;
+    let dst_dir = opts.dst_dir.as_path();
+    verify_digest_windows(
+        &windows,
+        jobs,
+        |first, last, expected| check_ship_window(&dst, first, last, include_raw, expected),
+        |block_num| {
+            progress.reporter.record(
+                ProgressKind::ShipVerify,
+                block_num,
+                (actual_first, actual_last),
+                verify_started.elapsed(),
+                || final_dst_progress_bytes(dst_dir, archive_dir, ratio_denominator),
+            );
+        },
+    )
+}
+
+fn check_ship_window(
+    dst: &ShipSource,
+    first: u32,
+    last: u32,
+    include_raw: bool,
+    expected: [u8; 32],
+) -> Result<(), RepackError> {
+    let mut hasher = Sha256::new();
+    for block_num in first..=last {
+        let record =
+            dst.get_block(block_num)?
+                .ok_or_else(|| RepackError::VerificationMismatch {
+                    block_num,
+                    detail: "SHiP record missing in destination".into(),
+                })?;
+        if record.block_num != block_num {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!(
+                    "destination block_num {} disagrees with requested height {block_num}",
+                    record.block_num
+                ),
+            });
+        }
+        if !include_raw && record.raw_block.is_some() {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: "unexpected raw_block payload present in destination".into(),
+            });
+        }
+        feed_ship_frame(&mut hasher, &record, include_raw);
+    }
+    let got = finalize_sha(hasher);
+    if got != expected {
+        return Err(RepackError::VerificationMismatch {
+            block_num: first,
+            detail: format!(
+                "digest mismatch for SHiP blocks {first}..={last} (destination does not match bytes read in phase 1)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterFeedMutation {
+    None,
+    /// Flip one payload byte past the signed-block header. The block id still matches.
+    BlocksPastHeader,
+    /// Flip one byte of `traces` after the digest has been captured.
+    ShipTraces,
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_FEED_MUTATION: std::cell::Cell<AfterFeedMutation> =
+        const { std::cell::Cell::new(AfterFeedMutation::None) };
+    static FLIP_DST_BEFORE_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn arm_after_feed_mutation_for_test(kind: AfterFeedMutation) {
+    AFTER_FEED_MUTATION.with(|cell| cell.set(kind));
+}
+
+#[cfg(test)]
+fn take_after_feed_mutation() -> AfterFeedMutation {
+    AFTER_FEED_MUTATION.with(|cell| cell.replace(AfterFeedMutation::None))
+}
+
+#[cfg(test)]
+fn apply_after_feed_mutation(records: &mut [ShipBlockRecord]) {
+    match take_after_feed_mutation() {
+        AfterFeedMutation::None => {}
+        AfterFeedMutation::BlocksPastHeader => {
+            if let Some(raw) = records.first_mut().and_then(|rec| rec.raw_block.as_mut()) {
+                flip_past_block_header(raw);
+            }
+        }
+        AfterFeedMutation::ShipTraces => {
+            if let Some(byte) = records
+                .first_mut()
+                .and_then(|rec| rec.traces.as_mut())
+                .and_then(|traces| traces.last_mut())
+            {
+                *byte ^= 0xff;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn apply_blocks_after_feed(mut raw: Vec<u8>) -> Vec<u8> {
+    if take_after_feed_mutation() == AfterFeedMutation::BlocksPastHeader {
+        flip_past_block_header(&mut raw);
+    }
+    raw
+}
+
+#[cfg(test)]
+fn apply_owned_after_feed(mut records: Vec<ShipBlockRecord>) -> Vec<ShipBlockRecord> {
+    apply_after_feed_mutation(&mut records);
+    records
+}
+
+#[cfg(test)]
+fn flip_past_block_header(raw: &mut [u8]) {
+    // Signed-block header is well under 80 bytes. Flipping the tail keeps `block_id` stable.
+    if raw.len() > 80 {
+        let index = raw.len() - 1;
+        raw[index] ^= 0xff;
+    }
+}
+
+#[cfg(test)]
+fn arm_flip_dst_before_verify_for_test() {
+    FLIP_DST_BEFORE_VERIFY.with(|cell| cell.set(true));
+}
+
+#[cfg(test)]
+fn maybe_flip_dst_before_verify(dir: &Path) {
+    if !FLIP_DST_BEFORE_VERIFY.with(|cell| cell.replace(false)) {
+        return;
+    }
+    corrupt_container_tail(dir).expect("flip a container trailer byte");
+}
+
+#[cfg(test)]
+fn corrupt_container_tail(dir: &Path) -> io::Result<()> {
+    fn consider(best: &mut Option<(PathBuf, u64)>, path: PathBuf, len: u64) {
+        if is_storage_data_file(&path) && best.as_ref().is_none_or(|(_, n)| len > *n) {
+            *best = Some((path, len));
+        }
+    }
+    let mut best = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(children) = fs::read_dir(&path) {
+                for child in children.flatten() {
+                    let len = child.metadata().map(|m| m.len()).unwrap_or(0);
+                    consider(&mut best, child.path(), len);
+                }
+            }
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        consider(&mut best, path, len);
+    }
+    let Some((path, len)) = best.filter(|(_, n)| *n > 64) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no destination data file to corrupt",
+        ));
+    };
+    use std::io::{Seek, SeekFrom};
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte)?;
+    byte[0] ^= 0xff;
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.write_all(&byte)?;
+    Ok(())
+}
+
 #[cfg(test)]
 fn verify_repacked_blocks(
     src: &BlocksSource,
@@ -3746,7 +4623,7 @@ fn verify_repacked_blocks_with_progress(
     progress: &mut VerifyProgress<'_>,
     jobs: usize,
 ) -> Result<u64> {
-    let dst = BlocksSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let dst = BlocksSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
 
     // When `max_retained_files == Some(0)` and the final block fell exactly on a stride
@@ -3893,6 +4770,10 @@ enum ShipSource {
 
 impl ShipSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        Self::open_ro_with_jobs(dir, format, 1)
+    }
+
+    fn open_ro_with_jobs(dir: &Path, format: RepackFormat, jobs: usize) -> Result<Self> {
         // Read-only open verifies `ship_identity.bin` if present (fail closed on corruption)
         // and never stamps an unstamped directory.
         let _ = ShipDiskStore::read_persisted_identity(dir)?;
@@ -3900,6 +4781,7 @@ impl ShipSource {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1ShipReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {
                 let mut cfg = ZstdSegmentConfig::ship_default();
+                scale_verify_read_cache(&mut cfg, jobs);
                 let retained_sub = dir.join("retained");
                 if !dir_has_rotated_segments(&retained_sub, &["ship"], "zseg")?
                     && dir_has_rotated_segments(dir, &["ship"], "zseg")?
@@ -4271,7 +5153,7 @@ fn verify_repacked_ship_with_progress(
     progress: &mut VerifyProgress<'_>,
     jobs: usize,
 ) -> Result<u64> {
-    let dst = ShipSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let dst = ShipSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
 
     if opts.max_retained_files == Some(0)
@@ -4598,7 +5480,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: Some(chain_id),
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4633,7 +5515,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: Some(chain_id),
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4696,7 +5578,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4715,7 +5597,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4770,7 +5652,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4789,7 +5671,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4824,7 +5706,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: Some(expected_cid),
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4871,7 +5753,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4910,7 +5792,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -4928,7 +5810,7 @@ mod tests {
             max_retained_files: Some(1),
             archive_dir: Some(arch_cold.path().to_path_buf()),
             chain_id: Some(chain_id),
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -4963,7 +5845,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -4981,7 +5863,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5005,7 +5887,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5025,7 +5907,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5043,7 +5925,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5068,7 +5950,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5107,7 +5989,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5166,7 +6048,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5201,7 +6083,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5279,7 +6161,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: true,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5299,7 +6181,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: true,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5328,7 +6210,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5401,7 +6283,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5421,7 +6303,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5440,7 +6322,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5503,7 +6385,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5549,7 +6431,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -5587,7 +6469,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5611,7 +6493,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5631,7 +6513,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 10,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5650,7 +6532,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5669,7 +6551,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -5753,7 +6635,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let quiet_report = repack_blocks_with_progress(
@@ -5821,7 +6703,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let quiet_report = repack_ship_with_progress(
@@ -5892,7 +6774,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let (reporter, lines) = collect();
@@ -5947,7 +6829,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let report = repack_ship_with_progress(
@@ -6007,7 +6889,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let report = repack_blocks(&opts).unwrap();
@@ -6072,7 +6954,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let report = repack_ship(&opts).unwrap();
@@ -6212,7 +7094,7 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(strict_arch.path().to_path_buf()),
                 chain_id: None,
-                verify_after: true,
+                verify: RepackVerifyMode::Full,
                 disk_guard: DiskGuardConfig::disabled(),
             },
             ZstdChunkSyncMode::Strict,
@@ -6230,7 +7112,7 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(none_arch.path().to_path_buf()),
                 chain_id: None,
-                verify_after: true,
+                verify: RepackVerifyMode::Full,
                 disk_guard: DiskGuardConfig::disabled(),
             },
             ZstdChunkSyncMode::None,
@@ -6272,7 +7154,7 @@ mod tests {
                     max_retained_files: None,
                     archive_dir: None,
                     chain_id: None,
-                    verify_after: true,
+                    verify: RepackVerifyMode::Full,
                     disk_guard: DiskGuardConfig::disabled(),
                 },
                 sync,
@@ -6340,7 +7222,7 @@ mod tests {
                         archive_dir: Some(arch.to_path_buf()),
                         zlib_level: 1,
                         include_raw_block: include_raw,
-                        verify_after: true,
+                        verify: RepackVerifyMode::Full,
                         disk_guard: DiskGuardConfig::disabled(),
                     },
                     sync,
@@ -6383,7 +7265,7 @@ mod tests {
                     archive_dir: None,
                     zlib_level: 1,
                     include_raw_block: true,
-                    verify_after: true,
+                    verify: RepackVerifyMode::Full,
                     disk_guard: DiskGuardConfig::disabled(),
                 },
                 sync,
@@ -6425,7 +7307,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let mut sink = ShipSink::open_rw(&opts, ZstdChunkSyncMode::None).unwrap();
@@ -6508,7 +7390,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -6552,7 +7434,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap();
@@ -6593,7 +7475,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -6630,7 +7512,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -6665,7 +7547,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -6689,7 +7571,7 @@ mod tests {
             archive_dir: None,
             zlib_level: 1,
             include_raw_block: false,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         })
         .unwrap_err();
@@ -6712,7 +7594,7 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             };
             let mut sink = BlocksSink::open_rw(&opts, None, ZstdChunkSyncMode::None).unwrap();
@@ -6749,7 +7631,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: false,
+            verify: RepackVerifyMode::Off,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let mut sink = BlocksSink::open_rw(&opts, None, ZstdChunkSyncMode::None).unwrap();
@@ -6865,7 +7747,7 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::default(),
             },
             Arc::new(FlipProber {
@@ -6904,7 +7786,7 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: Some(archive_parent.join("cold-blocks")),
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::default(),
             },
             Arc::new(ArchiveFullProber {
@@ -6958,7 +7840,7 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::default(),
             },
             Arc::new(ArmedProber { armed }),
@@ -7078,7 +7960,7 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::default(),
             },
             Arc::new(FlipProber {
@@ -7117,7 +7999,7 @@ mod tests {
                 archive_dir: Some(archive_parent.join("cold-ship")),
                 zlib_level: 1,
                 include_raw_block: false,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::default(),
             },
             Arc::new(ArchiveFullProber {
@@ -7169,7 +8051,7 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::default(),
             },
             Arc::new(ArmedProber { armed }),
@@ -7230,7 +8112,7 @@ mod tests {
                     max_retained_files: None,
                     archive_dir: None,
                     chain_id: None,
-                    verify_after: true,
+                    verify: RepackVerifyMode::Full,
                     disk_guard: DiskGuardConfig::disabled(),
                 },
                 ProgressReporter::disabled(),
@@ -7266,7 +8148,7 @@ mod tests {
                 max_retained_files: Some(1),
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             };
             let report =
@@ -7311,7 +8193,7 @@ mod tests {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: false,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             },
             ProgressReporter::disabled(),
@@ -7346,7 +8228,7 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             },
             ProgressReporter::disabled(),
@@ -7386,7 +8268,7 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             },
             ProgressReporter::disabled(),
@@ -7411,7 +8293,7 @@ mod tests {
                 max_retained_files: None,
                 archive_dir: None,
                 chain_id: None,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             },
             ProgressReporter::disabled(),
@@ -7431,7 +8313,7 @@ mod tests {
             max_retained_files: None,
             archive_dir: None,
             chain_id: None,
-            verify_after: true,
+            verify: RepackVerifyMode::Full,
             disk_guard: DiskGuardConfig::disabled(),
         };
         let verify_err = verify_repacked_blocks_with_progress(
@@ -7580,6 +8462,7 @@ mod tests {
                     })
                 },
                 |_| Ok(()),
+                |_records: &[ShipBlockRecord]| Ok(()),
                 // Deliberately tiny: one record fits, later records cannot all fit.
                 // Two 1 MiB records fit one frame_blocks=2 chunk (the budget must hold at
                 // least one pending chunk); a head delay still exercises ordered admission.
@@ -7632,6 +8515,7 @@ mod tests {
                         })
                     },
                     |_| Ok(()),
+                    |_records: &[ShipBlockRecord]| Ok(()),
                     None,
                     Duration::from_millis(80),
                 )
@@ -7694,6 +8578,7 @@ mod tests {
                     read_counter.fetch_sub(1, AtomicOrdering::SeqCst);
                     Ok(())
                 },
+                |_records: &[ShipBlockRecord]| Ok(()),
                 Some(budget),
                 Duration::from_secs(30),
             )
@@ -7709,6 +8594,231 @@ mod tests {
             observed <= max_allowed,
             "peak uncommitted records {observed} exceeded budget bound {max_allowed}"
         );
+    }
+
+    #[test]
+    fn plan_verify_windows_clips_stride_and_aligns_frames() {
+        // A range shorter than the window cap is one range-end clip, not a frame split.
+        let plain = plan_verify_windows(1, 100, 0, 64);
+        assert_eq!(plain, vec![(1, 100)]);
+        let stride = plan_verify_windows(1, 120, 50, 64);
+        assert_eq!(stride, vec![(1, 50), (51, 100), (101, 120)]);
+        // A cap that is not a multiple of frame_blocks shrinks to the frame boundary.
+        let aligned = plan_verify_windows(1, 20_000, 0, 100);
+        assert_eq!(aligned[0], (1, 16_300));
+        assert_eq!(aligned[1].0, 16_301);
+        for (first, last) in &stride {
+            assert!(*last - *first < 50 || *last == 120);
+            assert!(*first == 1 || (*first - 1).is_multiple_of(50));
+        }
+        let wide = plan_verify_windows(1, 20_000, 0, 64);
+        assert_eq!(wide[0], (1, VERIFY_DIGEST_WINDOW_BLOCKS));
+        assert_eq!(wide[1].0, VERIFY_DIGEST_WINDOW_BLOCKS + 1);
+        assert!(
+            wide.iter()
+                .all(|(a, b)| b - a < VERIFY_DIGEST_WINDOW_BLOCKS)
+        );
+    }
+
+    #[test]
+    fn digest_verify_matches_full_including_evicted_prefix_and_jobs() {
+        let src_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 80, 0x44);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let run = |mode: RepackVerifyMode, jobs: u32| {
+            let dst = TempDir::new().unwrap();
+            let report = repack_blocks_with_progress_and_jobs(
+                &RepackBlocksOptions {
+                    src_dir: src_dir.path().to_path_buf(),
+                    dst_dir: dst.path().to_path_buf(),
+                    src_format: RepackFormat::Auto,
+                    dst_format: RepackFormat::NativeV2,
+                    from_block: None,
+                    to_block: None,
+                    stride: 40,
+                    max_retained_files: Some(1),
+                    archive_dir: None,
+                    chain_id: None,
+                    verify: mode,
+                    disk_guard: DiskGuardConfig::disabled(),
+                },
+                ProgressReporter::disabled(),
+                jobs,
+            )
+            .unwrap();
+            // 1..=40 evicted; 41..=80 retained.
+            assert_eq!(report.blocks_processed, 80);
+            assert_eq!(report.verified_blocks, 40, "{mode:?} jobs={jobs}");
+            let tree = collect_tree(dst.path());
+            (dst, tree)
+        };
+        let (_full_dst, full_tree) = run(RepackVerifyMode::Full, 1);
+        let (_digest_dst, digest_tree) = run(RepackVerifyMode::Digest, 1);
+        let (_jobs_dst, jobs_tree) = run(RepackVerifyMode::Digest, 4);
+        assert_eq!(digest_tree, full_tree);
+        assert_eq!(jobs_tree, full_tree);
+    }
+
+    #[test]
+    fn digest_verify_rejects_a_payload_byte_changed_after_hash() {
+        let src_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 8, 0x45);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        arm_after_feed_mutation_for_test(AfterFeedMutation::BlocksPastHeader);
+        let err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify: RepackVerifyMode::Digest,
+            disk_guard: DiskGuardConfig::disabled(),
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("digest mismatch"),
+            "expected a window digest mismatch, got {msg}"
+        );
+    }
+
+    #[test]
+    fn ship_digest_matches_full_and_rejects_traces_changed_after_hash() {
+        let src_dir = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(1, 16, false, None);
+        {
+            let mut store = ShipDiskStore::open(src_dir.path()).unwrap();
+            for rec in &records {
+                let pos = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.replace_or_append_with_lib(rec, pos).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let run = |mode: RepackVerifyMode, jobs: u32, dst_format: RepackFormat| {
+            let dst = TempDir::new().unwrap();
+            let report = repack_ship_with_progress_and_jobs(
+                &RepackShipOptions {
+                    src_dir: src_dir.path().to_path_buf(),
+                    dst_dir: dst.path().to_path_buf(),
+                    src_format: RepackFormat::Auto,
+                    dst_format,
+                    from_block: None,
+                    to_block: None,
+                    stride: 8,
+                    max_retained_files: Some(1),
+                    archive_dir: None,
+                    zlib_level: 1,
+                    include_raw_block: false,
+                    verify: mode,
+                    disk_guard: DiskGuardConfig::disabled(),
+                },
+                ProgressReporter::disabled(),
+                jobs,
+            )
+            .unwrap();
+            assert_eq!(
+                report.verified_blocks, 8,
+                "{mode:?} {dst_format:?} jobs={jobs}"
+            );
+            let tree = collect_tree(dst.path());
+            (dst, tree)
+        };
+        let (_full, full_tree) = run(RepackVerifyMode::Full, 1, RepackFormat::NativeV2);
+        let (_digest, digest_tree) = run(RepackVerifyMode::Digest, 4, RepackFormat::NativeV2);
+        assert_eq!(digest_tree, full_tree);
+
+        let mismatch = TempDir::new().unwrap();
+        arm_after_feed_mutation_for_test(AfterFeedMutation::ShipTraces);
+        let err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: mismatch.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify: RepackVerifyMode::Digest,
+            disk_guard: DiskGuardConfig::disabled(),
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("digest mismatch"),
+            "expected a SHiP window digest mismatch, got {msg}"
+        );
+    }
+
+    #[test]
+    fn container_tail_corruption_is_not_a_digest_mismatch() {
+        let src_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 8, 0x46);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let dst = TempDir::new().unwrap();
+        arm_flip_dst_before_verify_for_test();
+        let err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify: RepackVerifyMode::Digest,
+            disk_guard: DiskGuardConfig::disabled(),
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("digest mismatch"),
+            "footer corruption must fail closed before the digest comparison, got {msg}"
+        );
+    }
+
+    #[test]
+    fn verify_read_cache_grows_with_parallel_jobs() {
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        scale_verify_read_cache(&mut cfg, 16);
+        assert_eq!(cfg.chunk_cache_entries, 16);
+        assert_eq!(cfg.max_open_segments, 16);
+        assert!(cfg.chunk_cache_bytes > DEFAULT_CHUNK_CACHE_BYTES);
+        assert!(cfg.chunk_cache_bytes <= 256 * 1024 * 1024);
+        scale_verify_read_cache(&mut cfg, 1);
+        assert_eq!(cfg.chunk_cache_entries, DEFAULT_CHUNK_CACHE_ENTRIES);
+        assert_eq!(cfg.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
     }
 
     #[test]

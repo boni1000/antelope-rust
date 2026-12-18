@@ -280,7 +280,7 @@ antelope-node blocks repack \
   [--from <auto|native-v1|native-v2|spring>] \
   [--from-block <N>] [--to-block <N>] \
   [--stride <N>] [--max-retained-files <N>] \
-  [--archive-dir <DIR>] [--chain-id <HEX>] [--verify]
+  [--archive-dir <DIR>] [--chain-id <HEX>] [--verify[=digest|full]]
 
 # Convert SHiP archives (Spring <-> native-v2 <-> native-v1)
 antelope-node ship repack \
@@ -290,7 +290,7 @@ antelope-node ship repack \
   [--from-block <N>] [--to-block <N>] \
   [--stride <N>] [--max-retained-files <N>] \
   [--archive-dir <DIR>] [--zlib-level <0..9>] \
-  [--no-raw-block] [--verify]
+  [--no-raw-block] [--verify[=digest|full]]
 ```
 
 ### Common Operator Recipes
@@ -336,7 +336,7 @@ antelope-node blocks repack \
 
 - **Strictly read-only source:** `--src` is opened read-only and never mutated or locked.
 - **No accidental overwrites:** Refuses `--src == --dst` (after canonicalization), overlapping nested directories (including `--archive-dir`), and any non-empty `--dst` directory.
-- **Cryptographic `--verify` read-back:** Flushes and closes destination handles (Windows-safe), reopens `--dst` strictly read-only, and compares every retained block's `block_id` and per-stream SHA-256 payload digest against `--src`.
+- **Cryptographic `--verify` read-back:** Flushes and closes destination handles (Windows-safe), then checks the destination. Bare `--verify` (and `--verify=digest`) hashes `(block_num, block_id, canonical payload)` during conversion into stride-clipped windows of at most 16,384 blocks and phase 2 reads only `--dst`, comparing those window digests plus per-block header/id and SHiP metadata checks. Digest checks the destination against what was read; it does not re-read `--src`, so a bad SHiP source read can be copied and then match. A digest mismatch names the lowest failing window; `--verify=full` names the exact block. `--verify=full` keeps today's independent `--src` + `--dst` re-read, including for archive copies where the source will be deleted. Both modes still compare `block_identity.bin` / `ship_identity.bin` when the source had one, and both skip blocks already evicted by `--max-retained-files`.
 - **Offline sync policy:** `native-v2` repack sinks skip per-chunk `fsync`s during conversion (`ZstdChunkSyncMode::None`), while segment-rotation syncs and the final `sync_all()` stay enabled; the command prints `syncing ... destination to disk` before that final barrier, which can take time on spinning disks. Until the final sync succeeds (and `--verify` passes, if requested), the destination carries a `.antelope.repack.incomplete` marker written before the first block; a completed destination has no marker, and a later repack refuses to write into a directory that still carries one.
 - **Structured summary output:** Prints `blocks_processed`, `src_bytes -> dst_bytes`, `compression_ratio`, `verified_blocks`, and `elapsed_ms`.
 - **Parallel offline repack (`--jobs N`):** `blocks repack` and `ship repack` accept `--jobs N` (default: `1`; `0` = auto `available_parallelism`, clamped to 64). NativeV2 destinations always use the bulk write path: a single writer thread commits chunks directly into the active segment (no `tip.wal` round-trip), while read/decompress/validate and Zstd compression run in worker threads within a byte-bounded pipeline (`512 MiB` to `2 GiB` of records charged until commit, plus compressed chunks bounded by roughly the same budget, not multiplied by `--jobs`). Output is byte-identical for every `--jobs` value, including PRR-056 early-split chunks. The disk free-space guard is checked after each committed chunk (once per record in that chunk) rather than before each read. `--verify` uses the same worker count, compares every block, reports the lowest failing block, and converts verify worker panics into errors naming the block.
