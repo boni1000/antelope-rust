@@ -147,6 +147,15 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             Arc::clone(&ship_table_registry),
             base.origin,
         );
+        if base.origin != StateOrigin::Resumed
+            && let Some((archive, _)) = &prepared_ship.archive
+        {
+            let base_pos = BlockPosition {
+                block_num: base.block_num,
+                block_id: base.block_id,
+            };
+            archive.set_initial_head(base_pos, base_pos);
+        }
         if base.origin == StateOrigin::Genesis
             && let Some(recorder) = &ship_recorder
         {
@@ -300,6 +309,19 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         ));
         provider.set_block_log_base(base.block_num);
         if let Some((archive, _)) = &prepared_ship.archive {
+            let head_pos = BlockPosition {
+                block_num: initial_head.block_num,
+                block_id: initial_head.block_id,
+            };
+            let lib_pos = BlockPosition {
+                block_num: lib_block_num,
+                block_id: lib_block_id,
+            };
+            if base.origin != StateOrigin::Resumed
+                || archive.status_v1().base.head.block_num < initial_head.block_num
+            {
+                archive.set_initial_head(head_pos, lib_pos);
+            }
             let reader = Arc::clone(&provider);
             archive.set_block_lookup(Some(Arc::new(move |height| {
                 reader.get_raw_block_by_num(height)

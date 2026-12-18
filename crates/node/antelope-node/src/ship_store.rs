@@ -157,6 +157,7 @@ thread_local! {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct StreamRanges {
+    raw_block: Option<(u32, u32)>,
     trace: Option<(u32, u32)>,
     delta: Option<(u32, u32)>,
     finality: Option<(u32, u32)>,
@@ -407,6 +408,28 @@ pub enum ShipStoreError {
         /// Inline limit in force.
         limit: u64,
     },
+    /// An existing stored block with the same ID is missing one or more required SHiP streams.
+    /// Existing history is never rewound or truncated on a missing stream; fails closed instead.
+    #[error("existing SHiP history at block #{block_num} is missing required streams: {missing}")]
+    MissingStreams {
+        /// Block number of the incomplete stored record.
+        block_num: u32,
+        /// Comma-separated names of the missing required streams.
+        missing: String,
+    },
+}
+
+/// Outcome of a disk write through [`ShipDiskStore::replace_or_append_with_lib_outcome`] or
+/// [`ShipDiskStore::commit_prepared_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShipDiskWriteOutcome {
+    /// Appended a new block past the previous tip.
+    Appended,
+    /// Truncated an existing suffix (fork switch or partial Spring tip) and wrote the block.
+    Rewound,
+    /// Existing stored block already held the exact block ID and all required streams;
+    /// no disk writes were performed.
+    AlreadyHeld,
 }
 
 impl From<ZstdSegmentError> for ShipStoreError {
@@ -776,6 +799,8 @@ struct NativeV1ShipStore {
     enabled_streams: ShipStreamMask,
     head: BlockPosition,
     last_irreversible: BlockPosition,
+    /// Inclusive `(first, last)` block numbers with inline raw blocks inside `[begin_block, end_block)`.
+    raw_block_range: Option<(u32, u32)>,
     /// Inclusive `(first, last)` block numbers with traces inside `[begin_block, end_block)`.
     trace_range: Option<(u32, u32)>,
     /// Inclusive `(first, last)` block numbers with deltas inside `[begin_block, end_block)`.
@@ -1212,6 +1237,7 @@ impl NativeV1ShipStore {
             enabled_streams,
             head,
             last_irreversible,
+            raw_block_range: ranges.raw_block,
             trace_range: ranges.trace,
             delta_range: ranges.delta,
             finality_range: ranges.finality,
@@ -1251,6 +1277,7 @@ impl NativeV1ShipStore {
             enabled_streams,
             head: BlockPosition::default(),
             last_irreversible: BlockPosition::default(),
+            raw_block_range: None,
             trace_range: None,
             delta_range: None,
             finality_range: None,
@@ -1398,6 +1425,7 @@ impl NativeV1ShipStore {
         self.first_block_num = begin;
         self.block_count = keep_count;
         self.log_bytes = new_log_bytes;
+        self.raw_block_range = new_ranges.raw_block;
         self.trace_range = new_ranges.trace;
         self.delta_range = new_ranges.delta;
         self.finality_range = new_ranges.finality;
@@ -1854,6 +1882,12 @@ impl NativeV1ShipStore {
         self.last_irreversible = prepared.last_irreversible;
 
         // Update per-stream ranges incrementally and advance past expired retention window.
+        if (flags & FLAG_HAS_RAW_BLOCK) != 0 {
+            self.raw_block_range = Some(match self.raw_block_range {
+                Some((begin, _)) => (begin, block_num),
+                None => (block_num, block_num),
+            });
+        }
         if (flags & FLAG_HAS_TRACES) != 0 {
             self.trace_range = Some(match self.trace_range {
                 Some((begin, _)) => (begin, block_num),
@@ -1917,6 +1951,7 @@ impl NativeV1ShipStore {
             self.log_bytes = SHIP_LOG_HEADER_BYTES;
             self.head = BlockPosition::default();
             self.last_irreversible = BlockPosition::default();
+            self.raw_block_range = None;
             self.trace_range = None;
             self.delta_range = None;
             self.finality_range = None;
@@ -2371,32 +2406,48 @@ impl NativeV1ShipStore {
         Ok(ShipIndexEntry::decode(&buf))
     }
 
-    /// `true` when the stored block `block_num` has id `block_id` and its index flags carry
-    /// every stream of `streams` that this store keeps (PRR-074 dedupe).
-    fn holds_block(
+    /// Checks whether the stored block at `block_num` has id `block_id` and returns the names
+    /// of any required streams in `streams` that this store keeps but are absent from the
+    /// stored index entry. Returns `Ok(None)` when `block_num` is absent or holds a different id.
+    fn missing_streams(
         &self,
         block_num: u32,
         block_id: Checksum256,
         streams: ShipStreamMask,
-    ) -> Result<bool, ShipStoreError> {
+    ) -> Result<Option<Vec<&'static str>>, ShipStoreError> {
         let Some(entry) = self.read_retained_index_entry(block_num)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let keeps =
-            |wanted: bool, enabled: bool, flag: u32| !(wanted && enabled) || entry.has_flag(flag);
-        Ok(entry.block_id == block_id
-            && keeps(
-                streams.raw_block,
-                self.enabled_streams.raw_block,
-                FLAG_HAS_RAW_BLOCK,
-            )
-            && keeps(streams.traces, self.enabled_streams.traces, FLAG_HAS_TRACES)
-            && keeps(streams.deltas, self.enabled_streams.deltas, FLAG_HAS_DELTAS)
-            && keeps(
-                streams.finality_data,
-                self.enabled_streams.finality_data,
-                FLAG_HAS_FINALITY_DATA,
-            ))
+        if entry.block_id != block_id {
+            return Ok(None);
+        }
+        let mut missing = Vec::new();
+        if streams.raw_block
+            && self.enabled_streams.raw_block
+            && !entry.has_flag(FLAG_HAS_RAW_BLOCK)
+        {
+            missing.push("raw_block");
+        }
+        if streams.traces && self.enabled_streams.traces && !entry.has_flag(FLAG_HAS_TRACES) {
+            missing.push("traces");
+        }
+        if streams.deltas && self.enabled_streams.deltas && !entry.has_flag(FLAG_HAS_DELTAS) {
+            missing.push("deltas");
+        }
+        if streams.finality_data
+            && self.enabled_streams.finality_data
+            && !entry.has_flag(FLAG_HAS_FINALITY_DATA)
+        {
+            missing.push("finality_data");
+        }
+        Ok(Some(missing))
+    }
+
+    fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        self.block_count > 0
+            && self
+                .raw_block_range
+                .is_none_or(|(first_raw, _)| block_num < first_raw)
     }
 
     fn read_retained_index_entry(
@@ -2420,11 +2471,14 @@ impl NativeV1ShipStore {
     fn advance_ranges_for_retention(&mut self) -> Result<(), ShipStoreError> {
         let begin = self.begin_block();
         if begin == 0 {
+            self.raw_block_range = None;
             self.trace_range = None;
             self.delta_range = None;
             self.finality_range = None;
             return Ok(());
         }
+        self.raw_block_range =
+            self.clamp_range_lower_bound(self.raw_block_range, begin, FLAG_HAS_RAW_BLOCK)?;
         self.trace_range =
             self.clamp_range_lower_bound(self.trace_range, begin, FLAG_HAS_TRACES)?;
         self.delta_range =
@@ -2461,6 +2515,7 @@ impl NativeV1ShipStore {
 
     fn recompute_all_ranges_from_index(&mut self) -> Result<(), ShipStoreError> {
         if self.block_count == 0 {
+            self.raw_block_range = None;
             self.trace_range = None;
             self.delta_range = None;
             self.finality_range = None;
@@ -2468,6 +2523,7 @@ impl NativeV1ShipStore {
         }
         let begin = self.begin_block();
         let last = self.last_block_num().expect("non-empty store");
+        self.raw_block_range = self.find_flag_range_in_index(begin, last, FLAG_HAS_RAW_BLOCK)?;
         self.trace_range = self.find_flag_range_in_index(begin, last, FLAG_HAS_TRACES)?;
         self.delta_range = self.find_flag_range_in_index(begin, last, FLAG_HAS_DELTAS)?;
         self.finality_range = self.find_flag_range_in_index(begin, last, FLAG_HAS_FINALITY_DATA)?;
@@ -2638,6 +2694,7 @@ impl V1CompactionWriter {
             .ok_or_else(|| ShipStoreError::Corrupt("compacted log offset overflow".into()))?;
 
         for (flag, range) in [
+            (FLAG_HAS_RAW_BLOCK, &mut self.ranges.raw_block),
             (FLAG_HAS_TRACES, &mut self.ranges.trace),
             (FLAG_HAS_DELTAS, &mut self.ranges.delta),
             (FLAG_HAS_FINALITY_DATA, &mut self.ranges.finality),
@@ -3025,43 +3082,67 @@ const fn record_stream_mask(record: &ShipBlockRecord) -> ShipStreamMask {
     }
 }
 
-/// Generic PRR-074 dedupe check: reads the stored block with `streams` and requires the same id
-/// and every requested stream (`NativeV2` and the `Hybrid` native side; both decode in memory).
-fn backend_holds_block(
+/// Generic PRR-074 dedupe check: reads the stored block with `streams` and returns `Ok(None)`
+/// if the block is absent or holds a different id, or `Ok(Some(missing))` naming every
+/// required stream absent from the stored block (`NativeV2` and the `Hybrid` native side).
+fn backend_missing_streams(
     backend: &dyn ShipHistoryBackend,
     block_num: u32,
     block_id: Checksum256,
     streams: ShipStreamMask,
-) -> Result<bool, ShipStoreError> {
+) -> Result<Option<Vec<&'static str>>, ShipStoreError> {
     if backend.get_block_id(block_num)? != Some(block_id) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(stored) = backend.get_block_filtered(block_num, streams)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(stored.block_id == block_id
-        && (!streams.raw_block || stored.raw_block.is_some())
-        && (!streams.traces || stored.traces.is_some())
-        && (!streams.deltas || stored.deltas.is_some())
-        && (!streams.finality_data || stored.finality_data.is_some()))
+    if stored.block_id != block_id {
+        return Ok(None);
+    }
+    let mut missing = Vec::new();
+    if streams.raw_block && stored.raw_block.is_none() {
+        missing.push("raw_block");
+    }
+    if streams.traces && stored.traces.is_none() {
+        missing.push("traces");
+    }
+    if streams.deltas && stored.deltas.is_none() {
+        missing.push("deltas");
+    }
+    if streams.finality_data && stored.finality_data.is_none() {
+        missing.push("finality_data");
+    }
+    Ok(Some(missing))
 }
 
-/// Spring PRR-074 dedupe check, per catalog: every open catalog of a requested stream must
-/// hold `block_num` with `block_id`. A block only some catalogs hold (an interrupted append)
-/// is not complete, so it is rewound and rewritten.
-fn spring_store_holds_block(
+/// Spring PRR-074 dedupe check, per catalog: returns `Ok(None)` if the store does not hold
+/// `block_num` with `block_id`, or `Ok(Some(missing))` naming every open required catalog
+/// lacking `block_num` with `block_id`.
+fn spring_store_missing_streams(
     store: &SpringShipStore,
     block_num: u32,
     block_id: Checksum256,
     streams: ShipStreamMask,
-) -> Result<bool, ShipStoreError> {
+) -> Result<Option<Vec<&'static str>>, ShipStoreError> {
+    if store.get_block_id(block_num)? != Some(block_id) {
+        return Ok(None);
+    }
     let wanted = [
-        (SpringShipStream::TraceHistory, streams.traces),
-        (SpringShipStream::ChainStateHistory, streams.deltas),
-        (SpringShipStream::FinalityDataHistory, streams.finality_data),
+        (SpringShipStream::TraceHistory, "traces", streams.traces),
+        (
+            SpringShipStream::ChainStateHistory,
+            "deltas",
+            streams.deltas,
+        ),
+        (
+            SpringShipStream::FinalityDataHistory,
+            "finality_data",
+            streams.finality_data,
+        ),
     ];
-    let mut checked = false;
-    for (stream, want) in wanted {
+    let mut missing = Vec::new();
+    for (stream, name, want) in wanted {
         if !want {
             continue;
         }
@@ -3069,15 +3150,10 @@ fn spring_store_holds_block(
             continue;
         };
         if cat.get_block_id(block_num)? != Some(block_id) {
-            return Ok(false);
+            missing.push(name);
         }
-        checked = true;
     }
-    if checked {
-        Ok(true)
-    } else {
-        Ok(store.get_block_id(block_num)? == Some(block_id))
-    }
+    Ok(Some(missing))
 }
 
 trait ShipHistoryBackend: Send + Sync + std::fmt::Debug {
@@ -3098,6 +3174,7 @@ trait ShipHistoryBackend: Send + Sync + std::fmt::Debug {
     fn trace_block_range(&self) -> (u32, u32);
     fn delta_block_range(&self) -> (u32, u32);
     fn finality_data_block_range(&self) -> (u32, u32);
+    fn archive_omits_raw_block_at(&self, block_num: u32) -> bool;
     fn stats(&self) -> ShipStoreStats;
     fn sync_on_append(&self) -> bool;
     fn append_with_sync(
@@ -3193,6 +3270,10 @@ impl ShipHistoryBackend for NativeV1ShipStore {
 
     fn finality_data_block_range(&self) -> (u32, u32) {
         Self::finality_data_block_range(self)
+    }
+
+    fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        Self::archive_omits_raw_block_at(self, block_num)
     }
 
     fn stats(&self) -> ShipStoreStats {
@@ -3455,6 +3536,10 @@ impl ShipHistoryBackend for NativeV2ShipStore {
 
     fn finality_data_block_range(&self) -> (u32, u32) {
         self.with_read(ZstdSegmentStore::finality_data_block_range)
+    }
+
+    fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        self.with_read(|z| z.archive_omits_raw_block_at(block_num))
     }
 
     fn stats(&self) -> ShipStoreStats {
@@ -3751,6 +3836,10 @@ impl ShipHistoryBackend for SpringShipBackend {
         self.inner
             .as_ref()
             .map_or((0, 0), SpringShipStore::finality_data_block_range)
+    }
+
+    fn archive_omits_raw_block_at(&self, _block_num: u32) -> bool {
+        true
     }
 
     fn stats(&self) -> ShipStoreStats {
@@ -4337,6 +4426,14 @@ impl ShipHistoryBackend for HybridShipStore {
             self.spring.finality_data_block_range(),
             self.native.finality_data_block_range(),
         )
+    }
+
+    fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        if block_num <= self.cutoff_block {
+            true
+        } else {
+            self.native.archive_omits_raw_block_at(block_num)
+        }
     }
 
     fn stats(&self) -> ShipStoreStats {
@@ -5056,6 +5153,14 @@ impl ShipDiskStore {
         self.backend().finality_data_block_range()
     }
 
+    /// Returns `true` when the on-disk archive was written without inline `raw_block` payloads
+    /// at `block_num` (Spring format, the Spring half of a Hybrid store, or a `NativeV2`/`NativeV1`
+    /// archive or pre-`raw_block` prefix created without raw blocks, such as from `ship repack`).
+    #[must_use]
+    pub fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        self.backend().archive_omits_raw_block_at(block_num)
+    }
+
     /// Returns summary metrics including block window, accurate multi-segment file sizes, and
     /// crash-recovery counters.
     #[must_use]
@@ -5088,30 +5193,52 @@ impl ShipDiskStore {
     /// if `record.block_num <= last_block_num` before appending `record` with `last_irreversible`.
     ///
     /// Returns `Ok(true)` if an existing suffix was truncated (fork rewind), or `Ok(false)` on a
-    /// normal forward append. In [`ShipStorageFormat::Hybrid`], returns
+    /// normal forward append (or identical replay no-op). In [`ShipStorageFormat::Hybrid`], returns
     /// [`ShipStoreError::RewindBelowCutoff`] without mutating either side if `record.block_num <= cutoff`.
+    /// Never rewinds existing same-ID history when a required stream is missing; returns
+    /// [`ShipStoreError::MissingStreams`] instead.
     pub fn replace_or_append_with_lib(
         &mut self,
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
     ) -> Result<bool, ShipStoreError> {
+        Ok(matches!(
+            self.replace_or_append_with_lib_outcome(record, last_irreversible)?,
+            ShipDiskWriteOutcome::Rewound
+        ))
+    }
+
+    /// Same as [`Self::replace_or_append_with_lib`], distinguishing an identical-replay no-op
+    /// ([`ShipDiskWriteOutcome::AlreadyHeld`]) from a forward append or fork rewind.
+    pub(crate) fn replace_or_append_with_lib_outcome(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<ShipDiskWriteOutcome, ShipStoreError> {
         Self::validate_record(record)?;
         if self.already_holds_or_check_link(record)? {
-            return Ok(false);
+            return Ok(ShipDiskWriteOutcome::AlreadyHeld);
         }
         let rewound = self
             .backend_mut()
-            .replace_or_append_with_lib(record, last_irreversible);
+            .replace_or_append_with_lib(record, last_irreversible)?;
         self.evict_initial_state_if_expired();
-        rewound
+        Ok(if rewound {
+            ShipDiskWriteOutcome::Rewound
+        } else {
+            ShipDiskWriteOutcome::Appended
+        })
     }
 
     /// Spring `pack_and_write_entry` append rules (PRR-074), run before a rewind or append:
     ///
     /// - Returns `Ok(true)` (skip the write) when the store already holds `record`'s block
-    ///   with the same id and every stream the record carries ("we don't want to re-write
-    ///   blocks that we already have"), so a replay after a restart keeps the stored suffix
-    ///   instead of truncating and rewriting it.
+    ///   with the same id and every stream required for what the archive was written with
+    ///   ("we don't want to re-write blocks that we already have"), so a replay after a
+    ///   restart keeps the stored suffix instead of truncating and rewriting it.
+    /// - Returns [`ShipStoreError::MissingStreams`] when the store holds `record`'s block
+    ///   with the same id (`block_num <= last`) but is missing one or more required streams —
+    ///   existing history is never rewound because a stream is missing.
     /// - Returns [`ShipStoreError::ForkMismatch`] when `record.prev_block_id` does not match
     ///   the stored id of `block_num - 1` ("missed a fork change").
     fn already_holds_or_check_link(
@@ -5126,8 +5253,28 @@ impl ShipDiskStore {
             return Ok(false);
         };
         let block_num = record.block_num;
-        if block_num <= last && self.holds_record(record)? {
-            return Ok(true);
+        if block_num <= last {
+            let streams = self.dedupe_streams(record, block_num);
+            if let Some(missing) = self.missing_streams_at(block_num, record.block_id, streams)? {
+                if block_num > 1
+                    && let Some(prev) = record.prev_block_id
+                    && let Some(stored_prev) = self.get_block_id(block_num - 1)?
+                    && stored_prev != prev
+                {
+                    return Err(ShipStoreError::ForkMismatch {
+                        block_num,
+                        expected: stored_prev,
+                        actual: prev,
+                    });
+                }
+                if missing.is_empty() {
+                    return Ok(true);
+                }
+                return Err(ShipStoreError::MissingStreams {
+                    block_num,
+                    missing: missing.join(", "),
+                });
+            }
         }
         // The facade lookup also resolves the initial-state block, so a rewind record right
         // above it is checked against the entry's id (PRR-061).
@@ -5146,28 +5293,33 @@ impl ShipDiskStore {
         Ok(false)
     }
 
-    /// Check an overlapping replay record's ID and required streams without changing the store.
-    pub(crate) fn holds_record(&self, record: &ShipBlockRecord) -> Result<bool, ShipStoreError> {
-        let block_num = record.block_num;
-        let streams = self.dedupe_streams(record, block_num);
+    fn missing_streams_at(
+        &self,
+        block_num: u32,
+        block_id: Checksum256,
+        streams: ShipStreamMask,
+    ) -> Result<Option<Vec<&'static str>>, ShipStoreError> {
         match &self.backend {
-            ShipBackend::NativeV1(v1) => v1.holds_block(block_num, record.block_id, streams),
+            ShipBackend::NativeV1(v1) => v1.missing_streams(block_num, block_id, streams),
             ShipBackend::NativeV2(v2) => {
-                backend_holds_block(v2.as_ref(), block_num, record.block_id, streams)
+                backend_missing_streams(v2.as_ref(), block_num, block_id, streams)
             }
             ShipBackend::Spring(b) => {
-                spring_store_holds_block(b.inner_ref()?, block_num, record.block_id, streams)
+                spring_store_missing_streams(b.inner_ref()?, block_num, block_id, streams)
             }
             ShipBackend::Hybrid(h) if block_num <= h.cutoff_block => {
-                spring_store_holds_block(&h.spring, block_num, record.block_id, streams)
+                spring_store_missing_streams(&h.spring, block_num, block_id, streams)
             }
             ShipBackend::Hybrid(h) => {
-                backend_holds_block(&h.native, block_num, record.block_id, streams)
+                backend_missing_streams(&h.native, block_num, block_id, streams)
             }
         }
     }
 
-    /// Streams the dedupe check requires: those `record` carries that this store keeps.
+    /// Streams the dedupe check requires: those `record` carries that this store keeps,
+    /// judged by what the archive was written with (e.g. a Spring-repacked `NativeV2` archive
+    /// with no `raw_block` does not require inline `raw_block`, while a native archive that
+    /// kept `raw_block` still does).
     fn dedupe_streams(&self, record: &ShipBlockRecord, block_num: u32) -> ShipStreamMask {
         let carried = record_stream_mask(record);
         let kept = match &self.backend {
@@ -5184,8 +5336,9 @@ impl ShipDiskStore {
             },
             ShipBackend::Hybrid(h) => h.native.options.streams,
         };
+        let omit_raw_block = self.archive_omits_raw_block_at(block_num);
         ShipStreamMask {
-            raw_block: carried.raw_block && kept.raw_block,
+            raw_block: carried.raw_block && kept.raw_block && !omit_raw_block,
             traces: carried.traces && kept.traces,
             deltas: carried.deltas && kept.deltas,
             finality_data: carried.finality_data && kept.finality_data,
@@ -5222,19 +5375,35 @@ impl ShipDiskStore {
         record: &ShipBlockRecord,
         prepared: &PreparedShipRecord,
     ) -> Result<bool, ShipStoreError> {
+        Ok(matches!(
+            self.commit_prepared_outcome(record, prepared)?,
+            ShipDiskWriteOutcome::Rewound
+        ))
+    }
+
+    /// Same as [`Self::commit_prepared`], returning the full [`ShipDiskWriteOutcome`].
+    pub(crate) fn commit_prepared_outcome(
+        &mut self,
+        record: &ShipBlockRecord,
+        prepared: &PreparedShipRecord,
+    ) -> Result<ShipDiskWriteOutcome, ShipStoreError> {
         Self::validate_record(record)?;
         if self.already_holds_or_check_link(record)? {
-            return Ok(false);
+            return Ok(ShipDiskWriteOutcome::AlreadyHeld);
         }
         let lib = prepared.last_irreversible;
         let rewound =
             if prepared.block_num != record.block_num || prepared.block_id != record.block_id {
-                self.backend_mut().replace_or_append_with_lib(record, lib)
+                self.backend_mut().replace_or_append_with_lib(record, lib)?
             } else {
-                self.commit_prepared_payload(record, prepared, lib)
+                self.commit_prepared_payload(record, prepared, lib)?
             };
         self.evict_initial_state_if_expired();
-        rewound
+        Ok(if rewound {
+            ShipDiskWriteOutcome::Rewound
+        } else {
+            ShipDiskWriteOutcome::Appended
+        })
     }
 
     fn commit_prepared_payload(
@@ -6823,6 +6992,7 @@ fn compute_ranges_from_entries(
     };
 
     StreamRanges {
+        raw_block: find(FLAG_HAS_RAW_BLOCK),
         trace: find(FLAG_HAS_TRACES),
         delta: find(FLAG_HAS_DELTAS),
         finality: find(FLAG_HAS_FINALITY_DATA),
@@ -9485,11 +9655,14 @@ mod tests {
         );
     }
 
-    /// PRR-074: a record whose stored copy lacks a stream the record carries (written before
-    /// PRR-062, or an interrupted append) is rewritten, never kept.
+    /// PRR-074 / Issue #199: an existing same-ID record (`block_num <= last`) missing a required
+    /// stream must fail closed without rewinding or truncating the stored suffix, whereas an
+    /// interrupted Spring tip append (`block_num == last + 1`, only some catalogs wrote it) still
+    /// rewinds the ahead catalog and writes the complete tip block.
     #[test]
-    fn prr074_missing_stream_at_existing_height_rewinds_and_rewrites() {
-        // NativeV1: the index flags of #10 lack the deltas stream.
+    fn prr074_missing_stream_at_existing_height_fails_closed_and_interrupted_spring_tip_rewinds() {
+        // NativeV1: block #10 (<= last 12) lacks the deltas stream — must fail closed and keep
+        // blocks #1..=#12 completely untouched on disk.
         let tmp = tempfile::tempdir().unwrap();
         let mut store = ShipDiskStore::open_with_options(
             tmp.path(),
@@ -9509,15 +9682,31 @@ mod tests {
                 .replace_or_append_with_lib(&rec, lib_for(bn, 0x41))
                 .unwrap();
         }
+        store.sync_all().unwrap();
+        let before = dir_bytes(tmp.path());
         let full = make_realistic_ship_record(10, 0x41);
+        let err = store
+            .replace_or_append_with_lib(&full, lib_for(10, 0x41))
+            .expect_err("an incomplete existing same-ID record must fail closed, never rewind");
         assert!(
-            store
-                .replace_or_append_with_lib(&full, lib_for(10, 0x41))
-                .unwrap(),
-            "an incomplete stored block must be rewound and rewritten"
+            matches!(
+                err,
+                ShipStoreError::MissingStreams { block_num: 10, ref missing }
+                    if missing.contains("deltas")
+            ),
+            "unexpected error: {err:?}"
         );
-        assert_eq!(store.last_block_num(), Some(10));
-        assert_eq!(store.get_block(10).unwrap(), Some(full));
+        store.sync_all().unwrap();
+        assert_eq!(
+            store.last_block_num(),
+            Some(12),
+            "suffix must not be truncated"
+        );
+        assert_eq!(
+            dir_bytes(tmp.path()),
+            before,
+            "failing closed must leave all on-disk files unchanged"
+        );
 
         // Spring: the trace catalog is ahead (an interrupted append left #13 only there).
         let tmp = tempfile::tempdir().unwrap();

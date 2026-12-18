@@ -11486,6 +11486,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 }
                 if let Some(st) = archive.disk_stats()
                     && st.total_block_count > 0
+                    && st.last_block_num >= base_head.block_num
+                    && let Some(stored) = archive.get_block_id(base_head.block_num)
+                    && stored != base_head.block_id
+                {
+                    bail!(
+                        "SHiP history at {} holds block #{} with id {stored}, but committed chain state #{} is {}: the SHiP history belongs to another fork or chain; pass --delete-state-history to delete it or point --ship-dir at a fresh directory",
+                        ship_dir.display(),
+                        base_head.block_num,
+                        base_head.block_num,
+                        base_head.block_id,
+                    );
+                }
+                if let Some(st) = archive.disk_stats()
+                    && st.total_block_count > 0
                     && st.last_block_num < base_head.block_num
                 {
                     bail!(
@@ -11516,9 +11530,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 archive.set_expected_next_block(base_head.block_num.saturating_add(1));
                 // The initial-state entry moves the head to `base_head` but carries no LIB, so
                 // a store whose head is exactly `base_head` still takes the controller LIB
-                // (Spring reports the controller LIB in get_status).
+                // (Spring reports the controller LIB in get_status). On non-resumed boots
+                // (snapshot / genesis), set the advertised head/LIB unconditionally to the
+                // node's validated base state while preserving existing disk records so SHiP
+                // sessions never stream unvalidated records above what this node has validated.
                 let st = archive.status_v1().base;
-                if st.head.block_num < base_head.block_num
+                if resumed_checkpoint.is_none()
+                    || st.head.block_num < base_head.block_num
                     || (st.head.block_num == base_head.block_num
                         && st.last_irreversible.block_num < base_lib_num)
                 {
@@ -11932,33 +11950,41 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 
         let initial_head = ctx.ctrl.head();
         if let Some(archive) = ctx.ship_archive.as_ref() {
-            // PRR-082: compare the highest catalog tip, so a Spring catalog that is ahead of
-            // the replayed head is trimmed even when the common tip is not. Never trim into a
-            // Hybrid read-only Spring prefix during deferred legacy-genesis archive catch-up.
-            let trim_floor = initial_head
-                .block_num
-                .max(ctx.ship_hybrid_cutoff.unwrap_or(0));
-            if archive
-                .disk_stats()
-                .is_some_and(|st| st.max_catalog_last_block_num > trim_floor)
-            {
-                archive
-                    .truncate_from(trim_floor.saturating_add(1))
-                    .with_context(|| {
-                        format!(
-                            "failed trimming the SHiP archive to the replayed head #{}",
-                            trim_floor
-                        )
-                    })?;
+            // PRR-082: on crash-recovery resume, trim uncommitted reversible SHiP records above
+            // the replayed head (comparing the highest Spring catalog tip). Never trim into a
+            // Hybrid read-only Spring prefix, never trim at or below the archive's stored LIB,
+            // and never truncate existing history ahead of a snapshot/genesis boot head (replay
+            // and sync skip matching stored records without rewriting).
+            if matches!(boot_mode, BootMode::Resumed { .. }) {
+                let stored_lib = archive.status_v1().base.last_irreversible.block_num;
+                let trim_floor = initial_head
+                    .block_num
+                    .max(ctx.ship_hybrid_cutoff.unwrap_or(0))
+                    .max(stored_lib);
+                if archive
+                    .disk_stats()
+                    .is_some_and(|st| st.max_catalog_last_block_num > trim_floor)
+                {
+                    archive
+                        .truncate_from(trim_floor.saturating_add(1))
+                        .with_context(|| {
+                            format!(
+                                "failed trimming the SHiP archive to the replayed head #{}",
+                                trim_floor
+                            )
+                        })?;
+                }
             }
-            if archive.status_v1().base.head.block_num < initial_head.block_num {
-                let init_lib_num = initial_head.last_irreversible_block_num;
-                let init_lib_id = ctx
-                    .ctrl
-                    .header_state()
-                    .core()
-                    .get_block_reference(init_lib_num)
-                    .map_or(initial_head.block_id, |r| r.block_id);
+            let init_lib_num = initial_head.last_irreversible_block_num;
+            let init_lib_id = ctx
+                .ctrl
+                .header_state()
+                .core()
+                .get_block_reference(init_lib_num)
+                .map_or(initial_head.block_id, |r| r.block_id);
+            if !matches!(boot_mode, BootMode::Resumed { .. })
+                || archive.status_v1().base.head.block_num < initial_head.block_num
+            {
                 archive.set_initial_head(
                     BlockPosition {
                         block_num: initial_head.block_num,

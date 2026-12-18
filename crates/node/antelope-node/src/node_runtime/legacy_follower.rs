@@ -173,6 +173,7 @@ impl LegacyShipRecorder {
                 stored,
                 head.block_id
             );
+            self.archive.advance_validated_head(head, lib);
             return Ok(());
         }
         if let Some(stats) = self.archive.disk_stats()
@@ -180,6 +181,7 @@ impl LegacyShipRecorder {
             && head.block_num <= stats.last_block_num
         {
             if self.cfg.allows_pruned_prefix && head.block_num < stats.begin_block_num {
+                self.archive.advance_validated_head(head, lib);
                 return Ok(());
             }
             let stored = self.archive.get_block_id(head.block_num);
@@ -190,6 +192,7 @@ impl LegacyShipRecorder {
                 && record.finality_data.is_none()
                 && head.block_num < stats.begin_block_num
             {
+                self.archive.advance_validated_head(head, lib);
                 return Ok(());
             }
             ensure!(
@@ -197,22 +200,33 @@ impl LegacyShipRecorder {
                 "existing SHiP history is missing block #{} or disagrees with legacy replay",
                 head.block_num
             );
-            if let Some(existing) = self.archive.get_block(head.block_num)
-                && (!self.cfg.emit_traces || existing.traces.is_some())
-                && (!self.cfg.emit_deltas || existing.deltas.is_some())
-                && (!self.cfg.store_raw_block || existing.raw_block.is_some())
-            {
-                return Ok(());
+            let require_raw_block = self.cfg.store_raw_block
+                && !self.archive.archive_omits_raw_block_at(head.block_num);
+            let mut missing = Vec::new();
+            match self.archive.get_block(head.block_num) {
+                Some(existing) => {
+                    if self.cfg.emit_traces && existing.traces.is_none() {
+                        missing.push("traces");
+                    }
+                    if self.cfg.emit_deltas && existing.deltas.is_none() {
+                        missing.push("deltas");
+                    }
+                    if require_raw_block && existing.raw_block.is_none() {
+                        missing.push("raw_block");
+                    }
+                }
+                None => {
+                    missing.push("record");
+                }
             }
             ensure!(
-                head.block_num == stats.last_block_num
-                    && self
-                        .cfg
-                        .hybrid_cutoff
-                        .is_none_or(|cutoff| head.block_num > cutoff),
-                "existing SHiP history has missing streams at block #{}",
+                missing.is_empty(),
+                "existing SHiP history has missing streams [{}] at block #{}",
+                missing.join(", "),
                 head.block_num
             );
+            self.archive.advance_validated_head(head, lib);
+            return Ok(());
         }
         self.archive
             .try_record_block(record, head, lib)
@@ -2206,6 +2220,460 @@ mod tests {
             "unexpected flush error: {flush_err:#}"
         );
         assert!(follower.failed());
+        Ok(())
+    }
+
+    fn dir_sizes_and_sha256(
+        dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<PathBuf, (u64, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+
+        fn walk(
+            root: &std::path::Path,
+            cur: &std::path::Path,
+            out: &mut std::collections::BTreeMap<PathBuf, (u64, [u8; 32])>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if p.is_file() {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                    if rel.to_string_lossy().contains(".lock") {
+                        continue;
+                    }
+                    let bytes = std::fs::read(&p).expect("read archive file");
+                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                    out.insert(rel, (bytes.len() as u64, digest));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn issue199_signed_chain(
+        count: u32,
+        salt: u8,
+    ) -> Vec<(u32, Checksum256, Option<Checksum256>, Vec<u8>)> {
+        use antelope_primitives::{BlockSlot, Name, SignedBlockHeader, WireSignature};
+
+        let mut out = Vec::with_capacity(count as usize);
+        let mut prev = Checksum256::ZERO;
+        for bn in 1..=count {
+            let header = BlockHeader {
+                timestamp: BlockSlot(1_000 + bn),
+                producer: Name::from_raw(1),
+                confirmed: 0,
+                previous: prev,
+                transaction_mroot: Checksum256::from_bytes([salt; 32]),
+                action_mroot: Checksum256::from_bytes([salt.wrapping_add(1); 32]),
+                schedule_version: 1,
+                new_producers: None,
+                header_extensions: Vec::new(),
+            };
+            let block = SignedBlock {
+                signed_header: SignedBlockHeader {
+                    header,
+                    producer_signature: WireSignature::K1([salt; 65]),
+                },
+                transactions: Vec::new(),
+                block_extensions: Vec::new(),
+            };
+            let id = block.block_id().expect("block_id");
+            let raw = block.to_fc_bytes().expect("encode block");
+            out.push((bn, id, (bn > 1).then_some(prev), raw));
+            prev = id;
+        }
+        out
+    }
+
+    fn issue199_ship_record(
+        bn: u32,
+        id: Checksum256,
+        prev: Option<Checksum256>,
+        raw: Option<Vec<u8>>,
+        with_traces: bool,
+        with_deltas: bool,
+    ) -> ShipBlockRecord {
+        ShipBlockRecord {
+            block_num: bn,
+            block_id: id,
+            prev_block_id: prev,
+            raw_block: raw,
+            traces: with_traces.then(|| vec![0xAA; 64]),
+            deltas: with_deltas.then(|| vec![0xBB; 128]),
+            finality_data: None,
+        }
+    }
+
+    /// Issue #199 (Legacy DPoS):
+    /// 1. Snapshot replay over a Spring-repacked `NativeV2` archive (no `raw_block`) skips the
+    ///    existing suffix cleanly without modifying any file sizes or SHA-256 hashes, then
+    ///    appends new live blocks past the tip and continues skipping across the boundary.
+    /// 2. A `NativeV2` archive that kept `raw_block` and lost one (middle OR tip) fails closed
+    ///    without rewinding or modifying any files.
+    /// 3. A Spring-repacked `NativeV2` archive missing `deltas` still fails closed without
+    ///    rewinding or modifying any files.
+    #[test]
+    fn issue199_legacy_snapshot_replay_spring_repacked_native_v2_and_missing_stream_guards()
+    -> Result<()> {
+        use crate::repack::{RepackFormat, RepackShipOptions, RepackVerifyMode, repack_ship};
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStreamMask};
+
+        let tmp = tempfile::tempdir()?;
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+        let chain_id = spec.network.chain_id;
+        let chain = issue199_signed_chain(12, 0x33);
+
+        // 1. Seed a real Spring `state-history/` for blocks 1..=10 (no raw_block) and repack to NativeV2.
+        let spring_dir = tmp.path().join("ship-spring");
+        {
+            let mut spring = ShipDiskStore::open_with_options(
+                &spring_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 8,
+                    zlib_level: 1,
+                    sync_on_append: false,
+                    streams: ShipStreamMask {
+                        raw_block: false,
+                        traces: true,
+                        deltas: true,
+                        finality_data: false,
+                    },
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, _) in &chain[..10] {
+                let rec = issue199_ship_record(bn, id, prev, None, true, true);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: id,
+                };
+                spring.append_with_sync(&rec, lib, false)?;
+            }
+            spring.sync_all()?;
+        }
+
+        let v2_dir = tmp.path().join("ship-repacked-v2");
+        repack_ship(&RepackShipOptions {
+            src_dir: spring_dir.clone(),
+            dst_dir: v2_dir.clone(),
+            src_format: RepackFormat::Spring,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 8,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: true,
+            verify: RepackVerifyMode::Full,
+            resume: false,
+            disk_guard: crate::disk_guard::DiskGuardConfig::disabled(),
+        })?;
+        let before_v2 = dir_sizes_and_sha256(&v2_dir);
+        assert!(!before_v2.is_empty());
+
+        // Replay overlapping suffix #6..=#10 in Legacy mode with `store_raw_block = true`.
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &v2_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(disk.archive_omits_raw_block_at(6));
+            assert!(disk.archive_omits_raw_block_at(10));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            // Non-resumed snapshot boot sets advertised head/LIB to snapshot #5 while keeping #6..=#10 on disk.
+            let snap5 = BlockPosition {
+                block_num: chain[4].0,
+                block_id: chain[4].1,
+            };
+            archive.set_initial_head(snap5, snap5);
+            let st_before = archive.status_v1().base;
+            assert_eq!(st_before.head.block_num, 5);
+            assert_eq!(st_before.last_irreversible.block_num, 5);
+            assert_eq!(st_before.trace_end_block, 6);
+            assert_eq!(st_before.chain_state_end_block, 6);
+
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            for &(bn, id, prev, ref raw) in &chain[5..10] {
+                let rec = issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: id,
+                };
+                recorder.record_block(rec, lib)?;
+                let st_step = archive.status_v1().base;
+                assert_eq!(st_step.head.block_num, bn);
+                assert_eq!(st_step.last_irreversible.block_num, bn);
+                assert_eq!(st_step.trace_end_block, bn + 1);
+            }
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&v2_dir),
+            before_v2,
+            "overlapping legacy replay over Spring-repacked NativeV2 must not rewrite any files"
+        );
+
+        // Append live block #11 WITH raw_block, then replay across the boundary (#9..=#11).
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &v2_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            let (bn11, id11, prev11, ref raw11) = chain[10];
+            recorder.record_block(
+                issue199_ship_record(bn11, id11, prev11, Some(raw11.clone()), true, true),
+                BlockPosition {
+                    block_num: bn11,
+                    block_id: id11,
+                },
+            )?;
+            archive.sync_disk()?;
+        }
+        let after_live11 = dir_sizes_and_sha256(&v2_dir);
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &v2_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(disk.archive_omits_raw_block_at(10));
+            assert!(!disk.archive_omits_raw_block_at(11));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            for &(bn, id, prev, ref raw) in &chain[8..11] {
+                recorder.record_block(
+                    issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                )?;
+            }
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&v2_dir),
+            after_live11,
+            "replaying across the Spring-repacked -> live raw_block boundary must not rewrite files"
+        );
+
+        // 2. NativeV2 archive that KEPT raw_block and lost it on block #8 (middle) and #10 (tip)
+        //    must fail closed on BOTH and leave every file unchanged (never rewind!).
+        let native_gap_dir = tmp.path().join("ship-native-raw-gap");
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &native_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::NativeV2,
+                    stride: 8,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, ref raw) in &chain[..10] {
+                let keep_raw = bn != 8 && bn != 10;
+                let rec =
+                    issue199_ship_record(bn, id, prev, keep_raw.then(|| raw.clone()), true, true);
+                store.append_with_sync(
+                    &rec,
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                    false,
+                )?;
+            }
+            store.sync_all()?;
+        }
+        let before_gap = dir_sizes_and_sha256(&native_gap_dir);
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &native_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(!disk.archive_omits_raw_block_at(8));
+            assert!(!disk.archive_omits_raw_block_at(10));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            for missing_idx in [7usize, 9usize] {
+                let (bn, id, prev, ref raw) = chain[missing_idx];
+                let err = recorder
+                    .record_block(
+                        issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true),
+                        BlockPosition {
+                            block_num: bn,
+                            block_id: id,
+                        },
+                    )
+                    .expect_err("missing raw_block in native archive must fail closed");
+                assert!(
+                    err.to_string().contains("raw_block"),
+                    "error must name missing stream raw_block: {err:#}"
+                );
+            }
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&native_gap_dir),
+            before_gap,
+            "refused missing raw_block must not modify or rewind archive files"
+        );
+
+        // 3. Spring-repacked NativeV2 archive missing `deltas` at #7 must still fail closed.
+        let delta_gap_dir = tmp.path().join("ship-delta-gap");
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &delta_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::NativeV2,
+                    stride: 8,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::SHIP_DEFAULT,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, _) in &chain[..10] {
+                let rec = issue199_ship_record(bn, id, prev, None, true, bn != 7);
+                store.append_with_sync(
+                    &rec,
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                    false,
+                )?;
+            }
+            store.sync_all()?;
+        }
+        let before_delta_gap = dir_sizes_and_sha256(&delta_gap_dir);
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &delta_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(disk.archive_omits_raw_block_at(7));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec,
+                ShipTableRegistry::spring_shared(),
+            );
+            let (bn, id, prev, ref raw) = chain[6];
+            let err = recorder
+                .record_block(
+                    issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                )
+                .expect_err("missing deltas in Spring-repacked archive must fail closed");
+            assert!(
+                err.to_string().contains("deltas"),
+                "error must name missing stream deltas: {err:#}"
+            );
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&delta_gap_dir),
+            before_delta_gap,
+            "refused missing deltas must not modify or rewind archive files"
+        );
         Ok(())
     }
 }

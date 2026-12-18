@@ -2129,7 +2129,7 @@ async fn spring_format_ws_streaming_cross_stride_fork_rewind_and_reopen() {
                 assert_eq!(b.base.this_block.unwrap().block_id, expected.block_id);
                 assert!(
                     b.base.block.is_none(),
-                    "Spring state-history never stores raw signed_block"
+                    "Spring state-history without blocks/ lookup leaves block empty"
                 );
                 assert_eq!(b.base.traces, expected.traces);
                 assert_eq!(b.base.deltas, expected.deltas);
@@ -2672,6 +2672,574 @@ mod prr082_node_startup {
         assert_eq!(
             spring_tips(&ahead_dir),
             [Some(BASE + 1), Some(BASE + 1), Some(BASE + 1)]
+        );
+    }
+
+    fn dir_sizes_and_sha256(dir: &Path) -> BTreeMap<PathBuf, (u64, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+
+        fn walk(root: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, (u64, [u8; 32])>) {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if p.is_file() {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                    if rel.to_string_lossy().contains(".lock") {
+                        continue;
+                    }
+                    let bytes = fs::read(&p).expect("read archive file");
+                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                    out.insert(rel, (bytes.len() as u64, digest));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    /// Issue #199 (Savanna end-to-end):
+    /// 1. Seed a real Spring `state-history/` + `blocks/` from the Telos testnet Savanna
+    ///    snapshot (#458,494,128) + real golden blocks #458,494,129 and #458,494,130.
+    /// 2. Repack `Spring -> NativeV2` (zero inline `raw_block`).
+    /// 3. Boot a fresh Savanna `NodeRuntime` from the older snapshot #458,494,128 over the
+    ///    repacked `NativeV2` archive and `blocks/`:
+    ///    - Replay skips the existing suffix without rewriting any files (exact file sizes
+    ///      and SHA-256 hashes unchanged);
+    ///    - Live WebSocket `get_blocks` with `fetch_block = true` serves the exact verified
+    ///      signed blocks from `blocks/`;
+    ///    - Missing or block-ID-mismatched `blocks/` lookup returns an error to the client,
+    ///      never an empty `block`.
+    /// 4. A Savanna `NativeV2` archive that kept `raw_block` and is missing one refuses with
+    ///    `ShipStoreError::MissingStreams` and leaves every file untouched (never rewinds).
+    #[tokio::test]
+    async fn issue199_savanna_snapshot_replay_spring_repacked_native_v2_and_verified_blocks_fallback()
+     {
+        use std::sync::Arc;
+
+        use antelope_node::disk_guard::DiskGuardConfig;
+        use antelope_node::repack::{
+            RepackFormat, RepackShipOptions, RepackVerifyMode, repack_ship,
+        };
+        use antelope_primitives::FcDecode;
+
+        let (spec, snapshot, raw_129) = fixture();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..");
+        let blocks_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                root.join("crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json"),
+            )
+            .expect("read golden blocks"),
+        )
+        .expect("parse golden blocks");
+        let raw_130 = hex::decode(blocks_json["block_458494130_hex"].as_str().expect("hex"))
+            .expect("decode block 458494130");
+        let block_129 = SignedBlock::from_fc_bytes(&raw_129).expect("decode 129");
+        let block_130 = SignedBlock::from_fc_bytes(&raw_130).expect("decode 130");
+        let id_129 = block_129.block_id().expect("id 129");
+        let id_130 = block_130.block_id().expect("id 130");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Produce a real Spring SHiP archive + `blocks/` covering 458,494,129..=458,494,130.
+        let seed_data = tmp.path().join("seed-node");
+        let spring_ship = tmp.path().join("ship-spring");
+        {
+            let node = NodeRuntime::start_with_storage_options(
+                node_config(&spec, &snapshot, seed_data.clone(), spring_ship.clone()),
+                NodeStorageConfig {
+                    ship_format: ShipStorageFormat::Spring,
+                    ship_initial_state: antelope_node::config::ShipInitialStateMode::None,
+                    ..NodeStorageConfig::default()
+                },
+            )
+            .await
+            .expect("start Spring seed node");
+            node.apply_raw_block(raw_129.clone())
+                .await
+                .expect("apply 129");
+            node.apply_raw_block(raw_130.clone())
+                .await
+                .expect("apply 130");
+            node.ship_archive().unwrap().sync_disk().expect("sync seed");
+            node.wait_stopped().await.expect("stop seed node");
+        }
+
+        // 2. Repack `Spring -> NativeV2` (zero `raw_block`, mirroring production `ship repack`).
+        let repacked_v2 = tmp.path().join("ship-repacked-v2");
+        repack_ship(&RepackShipOptions {
+            src_dir: spring_ship.clone(),
+            dst_dir: repacked_v2.clone(),
+            src_format: RepackFormat::Spring,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 16,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: true,
+            verify: RepackVerifyMode::Full,
+            resume: false,
+            disk_guard: DiskGuardConfig::disabled(),
+        })
+        .expect("repack Spring SHiP to NativeV2");
+        let before_repacked = dir_sizes_and_sha256(&repacked_v2);
+        assert!(!before_repacked.is_empty());
+
+        // 3a. Boot a fresh Savanna `NodeRuntime` from the older snapshot #458,494,128 with an
+        //     empty `blocks/` dir (simulating P2P sync over an existing repacked `NativeV2` SHiP
+        //     archive): startup must NOT truncate #458,494,129..=#458,494,130, and applying them
+        //     must skip rewriting every SHiP file.
+        {
+            let replay_data = tmp.path().join("replay-node-p2p");
+            let replay_node = NodeRuntime::start_with_storage_options(
+                node_config(&spec, &snapshot, replay_data.clone(), repacked_v2.clone()),
+                NodeStorageConfig {
+                    ship_format: ShipStorageFormat::Auto,
+                    ..NodeStorageConfig::default()
+                },
+            )
+            .await
+            .expect("Savanna snapshot boot over Spring-repacked NativeV2 must succeed");
+
+            assert_eq!(
+                dir_sizes_and_sha256(&repacked_v2),
+                before_repacked,
+                "Savanna snapshot boot must not truncate existing repacked NativeV2 suffix at startup"
+            );
+            // Advertised SHiP head/LIB on a non-resumed snapshot boot must match this node's
+            // validated head and LIB (not the unvalidated disk archive tip #BASE + 2).
+            let node_boot_head = replay_node.head_state().await.expect("boot head_state");
+            assert_eq!(node_boot_head.block_num, BASE);
+            let ship_archive = replay_node.ship_archive().expect("ship archive").clone();
+            let boot_status = ship_archive.status_v1().base;
+            assert_eq!(boot_status.head.block_num, node_boot_head.block_num);
+            assert_eq!(boot_status.head.block_id, node_boot_head.block_id);
+            assert_eq!(
+                boot_status.last_irreversible.block_num,
+                node_boot_head.last_irreversible_block_num
+            );
+            assert_eq!(boot_status.trace_end_block, 0);
+
+            // Live session asking for #BASE + 1..=#BASE + 2 must wait until this node validates them.
+            let (mut live_ws, _) = ShipWsClient::connect(
+                replay_node.ship_local_addr().expect("ship addr"),
+                Duration::from_secs(5),
+                8 * 1024 * 1024,
+            )
+            .await
+            .expect("connect live SHiP ws");
+            live_ws
+                .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                    base: GetBlocksRequestV0 {
+                        start_block_num: BASE + 1,
+                        end_block_num: BASE + 3,
+                        max_messages_in_flight: 4,
+                        have_positions: vec![],
+                        irreversible_only: false,
+                        fetch_block: true,
+                        fetch_traces: true,
+                        fetch_deltas: true,
+                    },
+                    fetch_finality_data: true,
+                }))
+                .await
+                .expect("send GetBlocksV1 before replay");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), live_ws.recv_result())
+                    .await
+                    .is_err(),
+                "SHiP session must not serve unvalidated disk blocks above the node's validated head"
+            );
+
+            replay_node
+                .apply_raw_block(raw_129.clone())
+                .await
+                .expect("replay 129");
+            match live_ws.recv_result().await.expect("stream validated 129") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 1);
+                    assert_eq!(r.base.this_block.unwrap().block_id, id_129);
+                    assert_eq!(r.base.block.as_deref(), Some(raw_129.as_slice()));
+                }
+                other => panic!("expected GetBlocksV1 129, got {other:?}"),
+            }
+            assert_eq!(ship_archive.status_v1().base.head.block_num, BASE + 1);
+
+            replay_node
+                .apply_raw_block(raw_130.clone())
+                .await
+                .expect("replay 130");
+            match live_ws.recv_result().await.expect("stream validated 130") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 2);
+                    assert_eq!(r.base.this_block.unwrap().block_id, id_130);
+                    assert_eq!(r.base.block.as_deref(), Some(raw_130.as_slice()));
+                }
+                other => panic!("expected GetBlocksV1 130, got {other:?}"),
+            }
+            assert_eq!(ship_archive.status_v1().base.head.block_num, BASE + 2);
+            live_ws.close().await.expect("close live ws");
+
+            ship_archive.sync_disk().expect("sync disk");
+
+            // Suffix must remain untouched: `raw_block` still `None`, disk files byte-identical.
+            assert_eq!(
+                ship_archive.get_block(BASE + 1).expect("129").raw_block,
+                None
+            );
+            assert_eq!(
+                ship_archive.get_block(BASE + 2).expect("130").raw_block,
+                None
+            );
+            assert_eq!(
+                dir_sizes_and_sha256(&repacked_v2),
+                before_repacked,
+                "Savanna snapshot replay over Spring-repacked NativeV2 must not rewrite any SHiP files"
+            );
+            drop(ship_archive);
+            replay_node
+                .wait_stopped()
+                .await
+                .expect("stop p2p replay node");
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&repacked_v2),
+            before_repacked,
+            "shutdown after skipped replay must leave repacked NativeV2 files byte-identical"
+        );
+
+        // 3b. Now pre-populate `blocks/` on disk with #458,494,129 and #458,494,130 (mirroring an
+        //     operator who repacked both `blocks/` and `ship/`) and boot a fresh Savanna node from
+        //     snapshot #458,494,128: startup replays `blocks/`, skips rewriting `ship/`, and live
+        //     WebSocket `fetch_block = true` serves the exact verified blocks directly from `blocks/`.
+        {
+            let blocks_replay_data = tmp.path().join("replay-node-blocks");
+            {
+                let mut log =
+                    antelope_node::block_log::BlockLog::open(blocks_replay_data.join("blocks"))
+                        .expect("open blocks log");
+                log.append_raw(BASE + 1, id_129, &raw_129)
+                    .expect("seed block 129 in blocks/");
+                log.append_raw(BASE + 2, id_130, &raw_130)
+                    .expect("seed block 130 in blocks/");
+                log.sync_all().expect("sync blocks/");
+            }
+            let replay_node = NodeRuntime::start_with_storage_options(
+                node_config(
+                    &spec,
+                    &snapshot,
+                    blocks_replay_data.clone(),
+                    repacked_v2.clone(),
+                ),
+                NodeStorageConfig {
+                    ship_format: ShipStorageFormat::Auto,
+                    ..NodeStorageConfig::default()
+                },
+            )
+            .await
+            .expect("Savanna snapshot boot with pre-populated blocks/ must succeed");
+            assert_eq!(replay_node.head_state().await.unwrap().block_num, BASE + 2);
+            let ship_archive = replay_node.ship_archive().expect("ship archive").clone();
+            ship_archive.sync_disk().expect("sync disk");
+            assert_eq!(
+                ship_archive.get_block(BASE + 1).expect("129").raw_block,
+                None
+            );
+            assert_eq!(
+                ship_archive.get_block(BASE + 2).expect("130").raw_block,
+                None
+            );
+            assert_eq!(
+                dir_sizes_and_sha256(&repacked_v2),
+                before_repacked,
+                "Savanna startup replay from blocks/ over Spring-repacked NativeV2 must not rewrite SHiP"
+            );
+
+            // Live WebSocket `get_blocks` with `fetch_block = true` returns verified blocks from `blocks/`.
+            let (mut ws, _) = ShipWsClient::connect(
+                replay_node.ship_local_addr().expect("ship addr"),
+                Duration::from_secs(5),
+                8 * 1024 * 1024,
+            )
+            .await
+            .expect("connect SHiP ws");
+            ws.send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: BASE + 1,
+                    end_block_num: BASE + 3,
+                    max_messages_in_flight: 4,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("send GetBlocksV1");
+            for (expected_bn, expected_id, expected_raw) in
+                [(BASE + 1, id_129, &raw_129), (BASE + 2, id_130, &raw_130)]
+            {
+                match ws.recv_result().await.expect("recv block from blocks/") {
+                    ShipResult::GetBlocksV1(r) => {
+                        assert_eq!(r.base.this_block.unwrap().block_num, expected_bn);
+                        assert_eq!(r.base.this_block.unwrap().block_id, expected_id);
+                        assert_eq!(
+                            r.base.block.as_deref(),
+                            Some(expected_raw.as_slice()),
+                            "fetch_block=true must return the verified signed block from blocks/"
+                        );
+                        assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                        assert!(r.base.deltas.as_ref().is_some_and(|v| !v.is_empty()));
+                        assert!(r.finality_data.as_ref().is_some_and(|v| !v.is_empty()));
+                    }
+                    other => panic!("expected GetBlocksV1, got {other:?}"),
+                }
+            }
+            ws.close().await.expect("close ws");
+            drop(ship_archive);
+            replay_node.wait_stopped().await.expect("stop replay node");
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&repacked_v2),
+            before_repacked,
+            "shutdown after skipped replay must leave repacked NativeV2 files byte-identical"
+        );
+
+        // 3c. Missing or mismatched `blocks/` entry on the repacked NativeV2 archive must return
+        //     `block: None` without closing the session (matching Spring `session.hpp:260`
+        //     fetch-by-id), and must never serve a block with a wrong ID.
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &repacked_v2,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("reopen repacked v2");
+            let archive =
+                ShipArchive::with_disk_store(spec.network.chain_id, 0, true, true, true, disk);
+            let server =
+                ShipServer::bind(ShipServerConfig::new(loopback_ephemeral()), archive.clone())
+                    .await
+                    .expect("bind");
+
+            // Missing in `blocks/` (e.g. pruned block log) -> `block: None`, session stays open.
+            let (mut ws, _) =
+                ShipWsClient::connect(server.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
+                    .await
+                    .expect("connect");
+            ws.send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: BASE + 1,
+                    end_block_num: BASE + 2,
+                    max_messages_in_flight: 1,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: false,
+                },
+                fetch_finality_data: false,
+            }))
+            .await
+            .expect("send missing");
+            match ws.recv_result().await.expect("recv missing blocks/ entry") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 1);
+                    assert_eq!(
+                        r.base.block, None,
+                        "missing blocks/ entry must return block: None without closing the session"
+                    );
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+
+            // Mismatched block ID returned from `blocks/` (serving #130 when #129 requested) ->
+            // `block: None` (never serve the wrong block), session stays open.
+            let wrong_raw = raw_130.clone();
+            archive.set_block_lookup(Some(Arc::new(move |_| Some(wrong_raw.clone()))));
+            ws.send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: BASE + 1,
+                    end_block_num: BASE + 2,
+                    max_messages_in_flight: 1,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: false,
+                },
+                fetch_finality_data: false,
+            }))
+            .await
+            .expect("send mismatch");
+            match ws
+                .recv_result()
+                .await
+                .expect("recv mismatched blocks/ entry")
+            {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 1);
+                    assert_eq!(
+                        r.base.block, None,
+                        "mismatched blocks/ ID must return block: None, never the wrong block"
+                    );
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+            ws.close().await.expect("close ws");
+            server.wait_stopped().await;
+        }
+
+        // 4. NativeV2 archive that KEPT `raw_block` and lost it on one block must still refuse
+        //    in Savanna mode (`MissingStreams`) without rewinding or modifying any files.
+        let kept_raw_dir = tmp.path().join("ship-native-kept-raw-gap");
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &kept_raw_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::NativeV2,
+                    stride: 16,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("open native v2");
+            for bn in 1u32..=10 {
+                let mut rec = make_realistic_record(bn, 0x91, true, true);
+                if bn == 7 {
+                    rec.raw_block = None;
+                }
+                let pos = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                store
+                    .replace_or_append_with_lib(&rec, pos)
+                    .expect("seed block");
+            }
+            store.sync_all().expect("sync");
+            let before_kept_gap = dir_sizes_and_sha256(&kept_raw_dir);
+            assert!(!store.archive_omits_raw_block_at(7));
+
+            let full_7 = make_realistic_record(7, 0x91, true, true);
+            let err = store
+                .replace_or_append_with_lib(
+                    &full_7,
+                    BlockPosition {
+                        block_num: 7,
+                        block_id: full_7.block_id,
+                    },
+                )
+                .expect_err("NativeV2 archive that kept raw_block must refuse missing raw_block");
+            assert!(
+                matches!(
+                    err,
+                    ShipStoreError::MissingStreams {
+                        block_num: 7,
+                        ref missing
+                    } if missing.contains("raw_block")
+                ),
+                "unexpected error: {err:?}"
+            );
+            store.sync_all().expect("sync");
+            assert_eq!(store.last_block_num(), Some(10), "must not rewind suffix");
+            assert_eq!(
+                dir_sizes_and_sha256(&kept_raw_dir),
+                before_kept_gap,
+                "refused missing raw_block must leave all files untouched"
+            );
+        }
+
+        // 5. Spring-repacked NativeV2 archive missing `deltas` at an existing height must fail
+        //    closed (`MissingStreams`) in Savanna mode without rewinding any files.
+        let repacked_delta_gap_dir = tmp.path().join("ship-repacked-delta-gap");
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &repacked_delta_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::NativeV2,
+                    stride: 16,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::SHIP_DEFAULT,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("open native v2");
+            for bn in 1u32..=10 {
+                let mut rec = make_realistic_record(bn, 0x92, true, true);
+                rec.raw_block = None;
+                if bn == 6 {
+                    rec.deltas = None;
+                }
+                let pos = BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                };
+                store
+                    .replace_or_append_with_lib(&rec, pos)
+                    .expect("seed block");
+            }
+            store.sync_all().expect("sync");
+        }
+        let before_repacked_delta_gap = dir_sizes_and_sha256(&repacked_delta_gap_dir);
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &repacked_delta_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("reopen with ALL streams");
+            assert!(store.archive_omits_raw_block_at(6));
+            let full_6 = make_realistic_record(6, 0x92, true, true);
+            let err = store
+                .replace_or_append_with_lib(
+                    &full_6,
+                    BlockPosition {
+                        block_num: 6,
+                        block_id: full_6.block_id,
+                    },
+                )
+                .expect_err("missing deltas must fail closed even when archive omits raw_block");
+            assert!(
+                matches!(
+                    err,
+                    ShipStoreError::MissingStreams {
+                        block_num: 6,
+                        ref missing
+                    } if missing.contains("deltas") && !missing.contains("raw_block")
+                ),
+                "unexpected error: {err:?}"
+            );
+            store.sync_all().expect("sync");
+            assert_eq!(store.last_block_num(), Some(10), "must not rewind suffix");
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&repacked_delta_gap_dir),
+            before_repacked_delta_gap,
+            "refused missing deltas must leave all files untouched"
         );
     }
 }
