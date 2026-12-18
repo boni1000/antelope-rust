@@ -2121,6 +2121,42 @@ fn apply_deleteauth(
     })
 }
 
+/// Pre-activation `ONLY_LINK_TO_EXISTING_PERMISSION` fallback matching Spring's
+/// `db.find<permission_object, by_name>(requirement)` (`eosio_contract.cpp:389`).
+///
+/// Scans `StorageSlot::Permission` (keyed by `(owner_be, name_be)`) through `NativeActionState`'s
+/// overlay-aware bounds, jumping at most twice per owner (`(owner, target)` then `(owner + 1, 0)`),
+/// so uncommitted `updateauth` inserts and `deleteauth` tombstones in the current block are
+/// respected without adding a persistent secondary index for a retired pre-activation code path.
+fn permission_exists_by_name(state: &dyn NativeActionState, name: u64) -> Result<bool, ChainError> {
+    let mut entry = state.lower_bound_slot(StorageSlot::Permission, &[])?;
+    while let Some((key, _)) = entry {
+        if key.len() != 16 {
+            entry = state.upper_bound_slot(StorageSlot::Permission, &key)?;
+            continue;
+        }
+        let row_owner = u64::from_be_bytes(key[0..8].try_into().expect("8 bytes"));
+        let row_name = u64::from_be_bytes(key[8..16].try_into().expect("8 bytes"));
+        if row_name == name {
+            return Ok(true);
+        }
+        entry = if row_name < name {
+            state.lower_bound_slot(
+                StorageSlot::Permission,
+                &encode_permission_key(row_owner, name),
+            )?
+        } else if let Some(next_owner) = row_owner.checked_add(1) {
+            state.lower_bound_slot(
+                StorageSlot::Permission,
+                &encode_permission_key(next_owner, 0),
+            )?
+        } else {
+            None
+        };
+    }
+    Ok(false)
+}
+
 fn apply_linkauth(
     ctx: &mut NativeActionContext<'_>,
     act: &Action,
@@ -2147,16 +2183,22 @@ fn apply_linkauth(
             reason: format!("linkauth references non-existent account ({account} or {code})"),
         });
     }
-    if requirement != ctx.sys.any_permission
-        && ctx
+    if requirement != ctx.sys.any_permission {
+        let has_own_permission = ctx
             .state
             .get_chain_permission(account.as_u64(), requirement.as_u64())?
-            .is_none()
-    {
-        return Err(ChainError::ValidationFailed {
-            block_num: ctx.block_num,
-            reason: format!("linkauth requirement permission {account}@{requirement} missing"),
-        });
+            .is_some();
+        let permission_exists = if ctx.rule_flags.only_link_to_existing_permission_enabled() {
+            has_own_permission
+        } else {
+            has_own_permission || permission_exists_by_name(ctx.state, requirement.as_u64())?
+        };
+        if !permission_exists {
+            return Err(ChainError::ValidationFailed {
+                block_num: ctx.block_num,
+                reason: format!("linkauth requirement permission {account}@{requirement} missing"),
+            });
+        }
     }
 
     if let Some(mut link) =
@@ -2674,5 +2716,164 @@ mod tests {
             .unwrap();
         dispatch_native_action(&mut ctx, eosio, &make_del(leaf)).unwrap();
         dispatch_native_action(&mut ctx, eosio, &make_del(mid)).unwrap();
+    }
+
+    #[test]
+    fn issue155_linkauth_by_name_fallback_respects_overlay_and_feature_gate() {
+        use antelope_state::StateStore;
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let eosio = well_known_name("eosio");
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let max_owner = Name::from_raw(u64::MAX);
+        let active = well_known_name("active");
+        let foreign_perm = well_known_name("bobperm");
+        let max_perm = well_known_name("zzzperm");
+        let ghost_perm = well_known_name("ghostperm");
+
+        let auth = Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: WirePublicKey::K1([0x02; 33]),
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        for acc in [alice, bob, max_owner] {
+            state
+                .put_account(&AccountRow {
+                    name: acc.as_u64(),
+                    creation_date: 0,
+                    abi: vec![],
+                })
+                .unwrap();
+            state
+                .put_permission(&PermissionRow {
+                    parent: 0,
+                    owner: acc.as_u64(),
+                    name: active.as_u64(),
+                    last_updated: 0,
+                    last_used: 0,
+                    auth: chain_authority_to_state(&auth),
+                })
+                .unwrap();
+        }
+        // Commit baseline accounts to finalized backend so subsequent writes live in the overlay.
+        state
+            .commit_reversible_block(1, Checksum256::from_bytes([1u8; 32]))
+            .unwrap();
+        state.commit_irreversible(1).unwrap();
+
+        let make_link = |msg_type: &str, requirement: Name| {
+            let mut w = FcWriter::new();
+            alice.fc_encode(&mut w).unwrap();
+            bob.fc_encode(&mut w).unwrap();
+            well_known_name(msg_type).fc_encode(&mut w).unwrap();
+            requirement.fc_encode(&mut w).unwrap();
+            Action {
+                account: eosio,
+                name: well_known_name("linkauth"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: active,
+                }],
+                data: w.into_bytes(),
+            }
+        };
+
+        let pre_features = FeatureSet::empty();
+        let post_features = FeatureSet::all_savanna_active(1);
+
+        // 1. Before activation: permission absent on all accounts is rejected even on u64::MAX owner.
+        {
+            let mut ctx = NativeActionCtx {
+                state: &mut state,
+                features: &pre_features,
+                rule_flags: pre_features.rule_flags(),
+                block_num: 2,
+                pending_block_time_us: 1_000_000,
+                pending_block_slot: 2,
+                wasm_validator: None,
+            };
+            assert!(dispatch_native_action(&mut ctx, eosio, &make_link("ta", ghost_perm)).is_err());
+            assert!(
+                dispatch_native_action(&mut ctx, eosio, &make_link("ta", foreign_perm)).is_err()
+            );
+        }
+
+        // 2. Insert `bobperm` on `bob` and `zzzperm` on `u64::MAX` in the live overlay (uncommitted).
+        for (owner, perm) in [(bob, foreign_perm), (max_owner, max_perm)] {
+            state
+                .put_permission(&PermissionRow {
+                    parent: active.as_u64(),
+                    owner: owner.as_u64(),
+                    name: perm.as_u64(),
+                    last_updated: 0,
+                    last_used: 0,
+                    auth: chain_authority_to_state(&auth),
+                })
+                .unwrap();
+        }
+
+        // Pre-activation accepts foreign permissions found via overlay scan (including owner=u64::MAX).
+        {
+            let mut ctx = NativeActionCtx {
+                state: &mut state,
+                features: &pre_features,
+                rule_flags: pre_features.rule_flags(),
+                block_num: 2,
+                pending_block_time_us: 1_000_000,
+                pending_block_slot: 2,
+                wasm_validator: None,
+            };
+            dispatch_native_action(&mut ctx, eosio, &make_link("tb", foreign_perm)).unwrap();
+            dispatch_native_action(&mut ctx, eosio, &make_link("tc", max_perm)).unwrap();
+            // Non-existent permission is still rejected.
+            assert!(dispatch_native_action(&mut ctx, eosio, &make_link("td", ghost_perm)).is_err());
+        }
+
+        // Post-activation rejects foreign permissions immediately.
+        {
+            let mut ctx = NativeActionCtx {
+                state: &mut state,
+                features: &post_features,
+                rule_flags: post_features.rule_flags(),
+                block_num: 2,
+                pending_block_time_us: 1_000_000,
+                pending_block_slot: 2,
+                wasm_validator: None,
+            };
+            assert!(
+                dispatch_native_action(&mut ctx, eosio, &make_link("te", foreign_perm)).is_err()
+            );
+            assert!(dispatch_native_action(&mut ctx, eosio, &make_link("tf", max_perm)).is_err());
+        }
+
+        // 3. Commit `bobperm`, then tombstone-delete it in the next block's overlay:
+        //    pre-activation MUST observe the tombstone and reject.
+        state
+            .commit_reversible_block(2, Checksum256::from_bytes([2u8; 32]))
+            .unwrap();
+        state.commit_irreversible(2).unwrap();
+        assert!(
+            state
+                .delete_permission(bob.as_u64(), foreign_perm.as_u64())
+                .unwrap()
+        );
+        {
+            let mut ctx = NativeActionCtx {
+                state: &mut state,
+                features: &pre_features,
+                rule_flags: pre_features.rule_flags(),
+                block_num: 3,
+                pending_block_time_us: 2_000_000,
+                pending_block_slot: 4,
+                wasm_validator: None,
+            };
+            assert!(
+                dispatch_native_action(&mut ctx, eosio, &make_link("tg", foreign_perm)).is_err()
+            );
+        }
     }
 }
