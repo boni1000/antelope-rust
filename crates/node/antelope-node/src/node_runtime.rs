@@ -11530,9 +11530,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 archive.set_expected_next_block(base_head.block_num.saturating_add(1));
                 // The initial-state entry moves the head to `base_head` but carries no LIB, so
                 // a store whose head is exactly `base_head` still takes the controller LIB
-                // (Spring reports the controller LIB in get_status).
+                // (Spring reports the controller LIB in get_status). On non-resumed boots
+                // (snapshot / genesis), set the advertised head/LIB unconditionally to the
+                // node's validated base state while preserving existing disk records so SHiP
+                // sessions never stream unvalidated records above what this node has validated.
                 let st = archive.status_v1().base;
-                if st.head.block_num < base_head.block_num
+                if resumed_checkpoint.is_none()
+                    || st.head.block_num < base_head.block_num
                     || (st.head.block_num == base_head.block_num
                         && st.last_irreversible.block_num < base_lib_num)
                 {
@@ -11971,14 +11975,16 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         })?;
                 }
             }
-            if archive.status_v1().base.head.block_num < initial_head.block_num {
-                let init_lib_num = initial_head.last_irreversible_block_num;
-                let init_lib_id = ctx
-                    .ctrl
-                    .header_state()
-                    .core()
-                    .get_block_reference(init_lib_num)
-                    .map_or(initial_head.block_id, |r| r.block_id);
+            let init_lib_num = initial_head.last_irreversible_block_num;
+            let init_lib_id = ctx
+                .ctrl
+                .header_state()
+                .core()
+                .get_block_reference(init_lib_num)
+                .map_or(initial_head.block_id, |r| r.block_id);
+            if !matches!(boot_mode, BootMode::Resumed { .. })
+                || archive.status_v1().base.head.block_num < initial_head.block_num
+            {
                 archive.set_initial_head(
                     BlockPosition {
                         block_num: initial_head.block_num,

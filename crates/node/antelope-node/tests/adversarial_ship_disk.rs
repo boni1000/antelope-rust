@@ -2111,7 +2111,7 @@ async fn spring_format_ws_streaming_cross_stride_fork_rewind_and_reopen() {
                 max_messages_in_flight: 32,
                 have_positions: vec![],
                 irreversible_only: false,
-                fetch_block: false,
+                fetch_block: true,
                 fetch_traces: true,
                 fetch_deltas: true,
             },
@@ -2127,7 +2127,10 @@ async fn spring_format_ws_streaming_cross_stride_fork_rewind_and_reopen() {
             ShipResult::GetBlocksV1(b) => {
                 assert_eq!(b.base.this_block.unwrap().block_num, bn);
                 assert_eq!(b.base.this_block.unwrap().block_id, expected.block_id);
-                assert!(b.base.block.is_none());
+                assert!(
+                    b.base.block.is_none(),
+                    "Spring state-history without blocks/ lookup leaves block empty"
+                );
                 assert_eq!(b.base.traces, expected.traces);
                 assert_eq!(b.base.deltas, expected.deltas);
                 assert_eq!(b.finality_data, expected.finality_data);
@@ -2136,27 +2139,7 @@ async fn spring_format_ws_streaming_cross_stride_fork_rewind_and_reopen() {
         }
     }
 
-    // Requesting `fetch_block = true` without an attached `blocks/` lookup must error, not return `block == None`.
-    client
-        .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
-            base: GetBlocksRequestV0 {
-                start_block_num: 1,
-                end_block_num: 2,
-                max_messages_in_flight: 1,
-                have_positions: vec![],
-                irreversible_only: false,
-                fetch_block: true,
-                fetch_traces: false,
-                fetch_deltas: false,
-            },
-            fetch_finality_data: false,
-        }))
-        .await
-        .unwrap();
-    assert!(
-        client.recv_result().await.is_err(),
-        "fetch_block=true on Spring archive without block lookup must error"
-    );
+    client.close().await.unwrap();
     handle.wait_stopped().await;
 }
 
@@ -2303,7 +2286,7 @@ async fn hybrid_spring_to_native_v2_seamless_ws_streaming_and_below_cutoff_rewin
                     max_messages_in_flight: 64,
                     have_positions: vec![],
                     irreversible_only: false,
-                    fetch_block: false,
+                    fetch_block: true,
                     fetch_traces: true,
                     fetch_deltas: true,
                 },
@@ -2322,7 +2305,11 @@ async fn hybrid_spring_to_native_v2_seamless_ws_streaming_and_below_cutoff_rewin
                 ShipResult::GetBlocksV1(b) => {
                     assert_eq!(b.base.this_block.unwrap().block_num, bn);
                     assert_eq!(b.base.this_block.unwrap().block_id, expected.block_id);
-                    assert!(b.base.block.is_none());
+                    if bn <= 24 {
+                        assert!(b.base.block.is_none());
+                    } else {
+                        assert_eq!(b.base.block, expected.raw_block);
+                    }
                     assert_eq!(b.base.traces, expected.traces);
                     assert_eq!(b.base.deltas, expected.deltas);
                     assert_eq!(b.finality_data, expected.finality_data);
@@ -2330,63 +2317,6 @@ async fn hybrid_spring_to_native_v2_seamless_ws_streaming_and_below_cutoff_rewin
                 other => panic!("expected GetBlocksV1 {bn}, got {other:?}"),
             }
         }
-
-        // Verify the NativeV2 tail serves inline `raw_block` when `fetch_block = true`, while
-        // the Spring prefix errors without an attached `blocks/` lookup.
-        let (mut tail_client, _) =
-            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
-                .await
-                .expect("connect tail client");
-        tail_client
-            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
-                base: GetBlocksRequestV0 {
-                    start_block_num: 25,
-                    end_block_num: 27,
-                    max_messages_in_flight: 4,
-                    have_positions: vec![],
-                    irreversible_only: false,
-                    fetch_block: true,
-                    fetch_traces: false,
-                    fetch_deltas: false,
-                },
-                fetch_finality_data: false,
-            }))
-            .await
-            .unwrap();
-        for bn in 25u32..=26 {
-            let expected = make_realistic_record(bn, 0x72, true, true);
-            match tail_client
-                .recv_result()
-                .await
-                .expect("recv NativeV2 tail block")
-            {
-                ShipResult::GetBlocksV1(b) => {
-                    assert_eq!(b.base.this_block.unwrap().block_num, bn);
-                    assert_eq!(b.base.block, expected.raw_block);
-                }
-                other => panic!("expected GetBlocksV1 {bn}, got {other:?}"),
-            }
-        }
-        tail_client
-            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
-                base: GetBlocksRequestV0 {
-                    start_block_num: 24,
-                    end_block_num: 25,
-                    max_messages_in_flight: 1,
-                    have_positions: vec![],
-                    irreversible_only: false,
-                    fetch_block: true,
-                    fetch_traces: false,
-                    fetch_deltas: false,
-                },
-                fetch_finality_data: false,
-            }))
-            .await
-            .unwrap();
-        assert!(
-            tail_client.recv_result().await.is_err(),
-            "fetch_block=true on Hybrid Spring side without block lookup must error"
-        );
 
         let b45 = make_realistic_record(45, 0x72, true, true);
         archive
@@ -2885,15 +2815,80 @@ mod prr082_node_startup {
                 before_repacked,
                 "Savanna snapshot boot must not truncate existing repacked NativeV2 suffix at startup"
             );
+            // Advertised SHiP head/LIB on a non-resumed snapshot boot must match this node's
+            // validated head and LIB (not the unvalidated disk archive tip #BASE + 2).
+            let node_boot_head = replay_node.head_state().await.expect("boot head_state");
+            assert_eq!(node_boot_head.block_num, BASE);
+            let ship_archive = replay_node.ship_archive().expect("ship archive").clone();
+            let boot_status = ship_archive.status_v1().base;
+            assert_eq!(boot_status.head.block_num, node_boot_head.block_num);
+            assert_eq!(boot_status.head.block_id, node_boot_head.block_id);
+            assert_eq!(
+                boot_status.last_irreversible.block_num,
+                node_boot_head.last_irreversible_block_num
+            );
+            assert_eq!(boot_status.trace_end_block, 0);
+
+            // Live session asking for #BASE + 1..=#BASE + 2 must wait until this node validates them.
+            let (mut live_ws, _) = ShipWsClient::connect(
+                replay_node.ship_local_addr().expect("ship addr"),
+                Duration::from_secs(5),
+                8 * 1024 * 1024,
+            )
+            .await
+            .expect("connect live SHiP ws");
+            live_ws
+                .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                    base: GetBlocksRequestV0 {
+                        start_block_num: BASE + 1,
+                        end_block_num: BASE + 3,
+                        max_messages_in_flight: 4,
+                        have_positions: vec![],
+                        irreversible_only: false,
+                        fetch_block: true,
+                        fetch_traces: true,
+                        fetch_deltas: true,
+                    },
+                    fetch_finality_data: true,
+                }))
+                .await
+                .expect("send GetBlocksV1 before replay");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), live_ws.recv_result())
+                    .await
+                    .is_err(),
+                "SHiP session must not serve unvalidated disk blocks above the node's validated head"
+            );
+
             replay_node
                 .apply_raw_block(raw_129.clone())
                 .await
                 .expect("replay 129");
+            match live_ws.recv_result().await.expect("stream validated 129") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 1);
+                    assert_eq!(r.base.this_block.unwrap().block_id, id_129);
+                    assert_eq!(r.base.block.as_deref(), Some(raw_129.as_slice()));
+                }
+                other => panic!("expected GetBlocksV1 129, got {other:?}"),
+            }
+            assert_eq!(ship_archive.status_v1().base.head.block_num, BASE + 1);
+
             replay_node
                 .apply_raw_block(raw_130.clone())
                 .await
                 .expect("replay 130");
-            let ship_archive = replay_node.ship_archive().expect("ship archive").clone();
+            match live_ws.recv_result().await.expect("stream validated 130") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 2);
+                    assert_eq!(r.base.this_block.unwrap().block_id, id_130);
+                    assert_eq!(r.base.block.as_deref(), Some(raw_130.as_slice()));
+                }
+                other => panic!("expected GetBlocksV1 130, got {other:?}"),
+            }
+            assert_eq!(ship_archive.status_v1().base.head.block_num, BASE + 2);
+            live_ws.close().await.expect("close live ws");
+
             ship_archive.sync_disk().expect("sync disk");
 
             // Suffix must remain untouched: `raw_block` still `None`, disk files byte-identical.
@@ -3022,7 +3017,8 @@ mod prr082_node_startup {
         );
 
         // 3c. Missing or mismatched `blocks/` entry on the repacked NativeV2 archive must return
-        //     a client error (not an empty `block` or a mismatched block).
+        //     `block: None` without closing the session (matching Spring `session.hpp:260`
+        //     fetch-by-id), and must never serve a block with a wrong ID.
         {
             let disk = ShipDiskStore::open_with_options(
                 &repacked_v2,
@@ -3040,59 +3036,73 @@ mod prr082_node_startup {
                     .await
                     .expect("bind");
 
-            // Missing in `blocks/` -> error.
-            let (mut ws_missing, _) =
+            // Missing in `blocks/` (e.g. pruned block log) -> `block: None`, session stays open.
+            let (mut ws, _) =
                 ShipWsClient::connect(server.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
                     .await
                     .expect("connect");
-            ws_missing
-                .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
-                    base: GetBlocksRequestV0 {
-                        start_block_num: BASE + 1,
-                        end_block_num: BASE + 2,
-                        max_messages_in_flight: 1,
-                        have_positions: vec![],
-                        irreversible_only: false,
-                        fetch_block: true,
-                        fetch_traces: false,
-                        fetch_deltas: false,
-                    },
-                    fetch_finality_data: false,
-                }))
-                .await
-                .expect("send");
-            assert!(
-                ws_missing.recv_result().await.is_err(),
-                "missing blocks/ entry on fetch_block=true must error"
-            );
+            ws.send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: BASE + 1,
+                    end_block_num: BASE + 2,
+                    max_messages_in_flight: 1,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: false,
+                },
+                fetch_finality_data: false,
+            }))
+            .await
+            .expect("send missing");
+            match ws.recv_result().await.expect("recv missing blocks/ entry") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 1);
+                    assert_eq!(
+                        r.base.block, None,
+                        "missing blocks/ entry must return block: None without closing the session"
+                    );
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
 
-            // Mismatched block ID returned from `blocks/` (serving #130 when #129 requested) -> error.
+            // Mismatched block ID returned from `blocks/` (serving #130 when #129 requested) ->
+            // `block: None` (never serve the wrong block), session stays open.
             let wrong_raw = raw_130.clone();
             archive.set_block_lookup(Some(Arc::new(move |_| Some(wrong_raw.clone()))));
-            let (mut ws_bad_id, _) =
-                ShipWsClient::connect(server.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
-                    .await
-                    .expect("connect");
-            ws_bad_id
-                .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
-                    base: GetBlocksRequestV0 {
-                        start_block_num: BASE + 1,
-                        end_block_num: BASE + 2,
-                        max_messages_in_flight: 1,
-                        have_positions: vec![],
-                        irreversible_only: false,
-                        fetch_block: true,
-                        fetch_traces: false,
-                        fetch_deltas: false,
-                    },
-                    fetch_finality_data: false,
-                }))
+            ws.send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: BASE + 1,
+                    end_block_num: BASE + 2,
+                    max_messages_in_flight: 1,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: false,
+                },
+                fetch_finality_data: false,
+            }))
+            .await
+            .expect("send mismatch");
+            match ws
+                .recv_result()
                 .await
-                .expect("send");
-            assert!(
-                ws_bad_id.recv_result().await.is_err(),
-                "block ID mismatch from blocks/ on fetch_block=true must error"
-            );
+                .expect("recv mismatched blocks/ entry")
+            {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, BASE + 1);
+                    assert_eq!(
+                        r.base.block, None,
+                        "mismatched blocks/ ID must return block: None, never the wrong block"
+                    );
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+            ws.close().await.expect("close ws");
             server.wait_stopped().await;
         }
 

@@ -2303,6 +2303,18 @@ fn compute_status(inner: &ShipArchiveInner) -> GetStatusResultV1 {
         }
     };
 
+    let clamp_to_head = |(begin, end): (u32, u32)| -> (u32, u32) {
+        if begin == 0 || end == 0 || inner.head.block_num == 0 {
+            return (begin, end);
+        }
+        let cap = inner.head.block_num.saturating_add(1);
+        if begin >= cap {
+            (0, 0)
+        } else {
+            (begin, end.min(cap))
+        }
+    };
+
     let (trace_begin_block, trace_end_block) = if !inner.enable_traces {
         (0, 0)
     } else {
@@ -2310,7 +2322,10 @@ fn compute_status(inner: &ShipArchiveInner) -> GetStatusResultV1 {
             .disk
             .as_ref()
             .map_or((0, 0), ShipDiskStore::trace_block_range);
-        merge_half_open_ranges(disk_r, mem_range(|r| r.traces.is_some()))
+        clamp_to_head(merge_half_open_ranges(
+            disk_r,
+            mem_range(|r| r.traces.is_some()),
+        ))
     };
     let (chain_state_begin_block, chain_state_end_block) = if !inner.enable_deltas {
         (0, 0)
@@ -2319,7 +2334,10 @@ fn compute_status(inner: &ShipArchiveInner) -> GetStatusResultV1 {
             .disk
             .as_ref()
             .map_or((0, 0), ShipDiskStore::delta_block_range);
-        merge_half_open_ranges(disk_r, mem_range(|r| r.deltas.is_some()))
+        clamp_to_head(merge_half_open_ranges(
+            disk_r,
+            mem_range(|r| r.deltas.is_some()),
+        ))
     };
     let (finality_data_begin_block, finality_data_end_block) = if !inner.enable_finality_data {
         (0, 0)
@@ -2328,7 +2346,10 @@ fn compute_status(inner: &ShipArchiveInner) -> GetStatusResultV1 {
             .disk
             .as_ref()
             .map_or((0, 0), ShipDiskStore::finality_data_block_range);
-        merge_half_open_ranges(disk_r, mem_range(|r| r.finality_data.is_some()))
+        clamp_to_head(merge_half_open_ranges(
+            disk_r,
+            mem_range(|r| r.finality_data.is_some()),
+        ))
     };
 
     GetStatusResultV1 {
@@ -2554,6 +2575,53 @@ impl ShipArchive {
                 .insert(last_irreversible.block_num, last_irreversible.block_id);
         }
         self.publish_status(&guard);
+    }
+
+    /// Advances the advertised validated `head` and `last_irreversible` monotonically after
+    /// replay re-validates a block that already exists on disk (no disk write, no rewind), and
+    /// wakes waiting SHiP sessions so they can stream up to the newly validated head.
+    pub(crate) fn advance_validated_head(
+        &self,
+        head: BlockPosition,
+        last_irreversible: BlockPosition,
+    ) {
+        let notify_block = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut notify = None;
+            if head.block_num > guard.head.block_num {
+                guard.head = head;
+                self.progress
+                    .head_block_num
+                    .store(head.block_num, Ordering::Release);
+                if head.block_num > 0 {
+                    guard.block_ids.insert(head.block_num, head.block_id);
+                }
+                notify = Some(head.block_num);
+            }
+            if last_irreversible.block_num > guard.last_irreversible.block_num {
+                guard.last_irreversible = last_irreversible;
+                if last_irreversible.block_num > 0 {
+                    guard
+                        .block_ids
+                        .insert(last_irreversible.block_num, last_irreversible.block_id);
+                }
+                notify.get_or_insert(last_irreversible.block_num);
+            }
+            if notify.is_some() {
+                self.publish_status(&guard);
+            }
+            notify
+        };
+        if let Some(bn) = notify_block {
+            let _ = self.block_tx.send(bn);
+            let _ = self.event_tx.send(ShipBlockEvent {
+                block_num: bn,
+                is_rewind: false,
+            });
+        }
     }
 
     /// Records a newly applied block, persists it to the backing [`ShipDiskStore`] when present,
@@ -2802,7 +2870,7 @@ impl ShipArchive {
         };
         #[cfg(test)]
         run_test_hook(&self.test_hooks.after_prepare, block_num);
-        let is_rewind = {
+        let (is_rewind, notify_block) = {
             let mut guard = self
                 .inner
                 .write()
@@ -2845,91 +2913,104 @@ impl ShipArchive {
             };
             guard.expected_first_block = None;
 
-            // Identical replay already held on disk: keep existing suffix, head, and LIB intact
-            // without rewriting RAM or emitting a spurious fork-rewind event.
+            // Identical replay already held on disk: keep existing suffix intact without
+            // rewriting RAM or emitting a spurious fork-rewind event, while advancing the
+            // advertised validated head/LIB monotonically and waking waiting sessions.
             if disk_outcome == Some(ShipDiskWriteOutcome::AlreadyHeld) {
-                let mut status_changed = false;
+                let mut notify = None;
                 if head.block_num > guard.head.block_num {
                     guard.head = head;
                     self.progress
                         .head_block_num
                         .store(head.block_num, Ordering::Release);
-                    status_changed = true;
+                    if head.block_num > 0 {
+                        guard.block_ids.insert(head.block_num, head.block_id);
+                    }
+                    notify = Some(head.block_num);
                 }
                 if last_irreversible.block_num > guard.last_irreversible.block_num {
                     guard.last_irreversible = last_irreversible;
-                    status_changed = true;
+                    if last_irreversible.block_num > 0 {
+                        guard
+                            .block_ids
+                            .insert(last_irreversible.block_num, last_irreversible.block_id);
+                    }
+                    notify.get_or_insert(last_irreversible.block_num);
                 }
-                if status_changed {
+                if notify.is_some() {
                     self.publish_status(&guard);
                 }
-                return Ok(());
-            }
-            let disk_rewind = disk_outcome == Some(ShipDiskWriteOutcome::Rewound);
+                (false, notify)
+            } else {
+                let disk_rewind = disk_outcome == Some(ShipDiskWriteOutcome::Rewound);
 
-            // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
-            if ram_rewind {
-                let _ = guard.blocks.split_off(&block_num);
-                let _ = guard.block_ids.split_off(&block_num);
-            }
-
-            guard.block_ids.insert(block_num, record.block_id);
-            if let Some(prev_id) = record.prev_block_id
-                && block_num > 0
-            {
-                guard.block_ids.entry(block_num - 1).or_insert(prev_id);
-            }
-            if guard.max_retained_blocks > 0 {
-                guard.blocks.insert(block_num, record);
-            }
-            guard.head = head;
-            guard.last_irreversible = last_irreversible;
-            self.progress
-                .head_block_num
-                .store(head.block_num, Ordering::Release);
-
-            // Enforce bounded retention on in-memory block cache and disk retention window.
-            while guard.blocks.len() > guard.max_retained_blocks {
-                if guard.blocks.pop_first().is_none() {
-                    break;
+                // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
+                if ram_rewind {
+                    let _ = guard.blocks.split_off(&block_num);
+                    let _ = guard.block_ids.split_off(&block_num);
                 }
-            }
-            if disk_begin > 0 {
-                guard.blocks.retain(|&k, _| k >= disk_begin);
-                let id_floor = disk_begin.saturating_sub(1);
-                let head_bn = guard.head.block_num;
-                let lib_bn = guard.last_irreversible.block_num;
-                guard
-                    .block_ids
-                    .retain(|&k, _| k >= id_floor || k == head_bn || k == lib_bn);
-            }
-            let max_ids = guard.max_retained_blocks.saturating_add(64);
-            while guard.block_ids.len() > max_ids {
-                let Some(oldest) = guard.block_ids.keys().next().copied() else {
-                    break;
-                };
-                if oldest == guard.last_irreversible.block_num || oldest == guard.head.block_num {
-                    break;
-                }
-                guard.block_ids.remove(&oldest);
-            }
 
-            if compaction_due && let Some(compactor) = guard.compactor.as_ref() {
+                guard.block_ids.insert(block_num, record.block_id);
+                if let Some(prev_id) = record.prev_block_id
+                    && block_num > 0
+                {
+                    guard.block_ids.entry(block_num - 1).or_insert(prev_id);
+                }
+                if guard.max_retained_blocks > 0 {
+                    guard.blocks.insert(block_num, record);
+                }
+                guard.head = head;
+                guard.last_irreversible = last_irreversible;
                 self.progress
-                    .compaction_pending
-                    .store(true, Ordering::Release);
-                compactor.trigger();
+                    .head_block_num
+                    .store(head.block_num, Ordering::Release);
+
+                // Enforce bounded retention on in-memory block cache and disk retention window.
+                while guard.blocks.len() > guard.max_retained_blocks {
+                    if guard.blocks.pop_first().is_none() {
+                        break;
+                    }
+                }
+                if disk_begin > 0 {
+                    guard.blocks.retain(|&k, _| k >= disk_begin);
+                    let id_floor = disk_begin.saturating_sub(1);
+                    let head_bn = guard.head.block_num;
+                    let lib_bn = guard.last_irreversible.block_num;
+                    guard
+                        .block_ids
+                        .retain(|&k, _| k >= id_floor || k == head_bn || k == lib_bn);
+                }
+                let max_ids = guard.max_retained_blocks.saturating_add(64);
+                while guard.block_ids.len() > max_ids {
+                    let Some(oldest) = guard.block_ids.keys().next().copied() else {
+                        break;
+                    };
+                    if oldest == guard.last_irreversible.block_num || oldest == guard.head.block_num
+                    {
+                        break;
+                    }
+                    guard.block_ids.remove(&oldest);
+                }
+
+                if compaction_due && let Some(compactor) = guard.compactor.as_ref() {
+                    self.progress
+                        .compaction_pending
+                        .store(true, Ordering::Release);
+                    compactor.trigger();
+                }
+                self.publish_status(&guard);
+                (disk_rewind || ram_rewind, Some(block_num))
             }
-            self.publish_status(&guard);
-            disk_rewind || ram_rewind
         };
 
         // Notify live subscribers (ignore error when zero active subscribers).
-        let _ = self.block_tx.send(block_num);
-        let _ = self.event_tx.send(ShipBlockEvent {
-            block_num,
-            is_rewind,
-        });
+        if let Some(bn) = notify_block {
+            let _ = self.block_tx.send(bn);
+            let _ = self.event_tx.send(ShipBlockEvent {
+                block_num: bn,
+                is_rewind,
+            });
+        }
         Ok(())
     }
 
@@ -5335,31 +5416,65 @@ fn reconcile_have_positions(
     }
 }
 
+const FALLBACK_MISMATCH_WARN_INTERVAL_SECS: u64 = 30;
+static LAST_FALLBACK_MISMATCH_WARN_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+static SUPPRESSED_FALLBACK_MISMATCH_WARNS: AtomicU64 = AtomicU64::new(0);
+
+fn warn_fallback_raw_block_mismatch(block_num: u32, expected_block_id: Checksum256, detail: &str) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let prev = LAST_FALLBACK_MISMATCH_WARN_EPOCH_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) >= FALLBACK_MISMATCH_WARN_INTERVAL_SECS
+        && LAST_FALLBACK_MISMATCH_WARN_EPOCH_SECS
+            .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let suppressed = SUPPRESSED_FALLBACK_MISMATCH_WARNS.swap(0, Ordering::AcqRel);
+        tracing::warn!(
+            block_num,
+            %expected_block_id,
+            detail,
+            suppressed,
+            "SHiP blocks/ raw_block fallback rejected; omitting block from get_blocks_result"
+        );
+    } else {
+        SUPPRESSED_FALLBACK_MISMATCH_WARNS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Resolves a missing inline `raw_block` from the attached block-log lookup (`blocks/`) and
-/// verifies its canonical block ID matches `expected_block_id`. Fails closed with a protocol
-/// error (closing the SHiP session with 1011) if `blocks/` lacks the block, returns invalid
-/// bytes, or returns a block whose ID disagrees with the SHiP record.
+/// verifies its canonical block ID matches `expected_block_id` (matching Spring `session.hpp:260`,
+/// which fetches by block ID and leaves `block` empty when missing or mismatched).
+///
+/// Never serves a block whose ID disagrees with the SHiP record: returns `None` when absent
+/// (e.g. pruned `blocks/`) and returns `None` with a rate-limited warning on decode failure or
+/// ID mismatch.
 fn resolve_fallback_raw_block(
     archive: &ShipArchive,
     block_num: u32,
     expected_block_id: Checksum256,
-) -> Result<Vec<u8>, ShipError> {
-    let raw = archive.lookup_raw_block(block_num).ok_or_else(|| {
-        ShipError::Protocol(format!(
-            "SHiP block #{block_num} has no inline raw_block and was not found in blocks/"
-        ))
-    })?;
-    let computed_id = crate::block_log_spring::compute_block_id_from_raw(&raw).map_err(|err| {
-        ShipError::Protocol(format!(
-            "SHiP block #{block_num} raw_block from blocks/ failed to decode: {err}"
-        ))
-    })?;
-    if computed_id != expected_block_id {
-        return Err(ShipError::Protocol(format!(
-            "SHiP block #{block_num} raw_block from blocks/ has id {computed_id}, expected {expected_block_id}"
-        )));
+) -> Option<Vec<u8>> {
+    let raw = archive.lookup_raw_block(block_num)?;
+    match crate::block_log_spring::compute_block_id_from_raw(&raw) {
+        Ok(computed_id) if computed_id == expected_block_id => Some(raw),
+        Ok(computed_id) => {
+            warn_fallback_raw_block_mismatch(
+                block_num,
+                expected_block_id,
+                &format!("block ID mismatch: blocks/ returned {computed_id}"),
+            );
+            None
+        }
+        Err(err) => {
+            warn_fallback_raw_block_mismatch(
+                block_num,
+                expected_block_id,
+                &format!("failed to decode block header: {err}"),
+            );
+            None
+        }
     }
-    Ok(raw)
 }
 
 /// Builds the `get_blocks_result` for `req.next_block_cursor`: an inline
@@ -5414,10 +5529,9 @@ fn build_blocks_result(
             }
         }
         if req.fetch_block {
-            base.block = Some(match rec.raw_block {
-                Some(raw) => raw,
-                None => resolve_fallback_raw_block(archive, block_num, rec.block_id)?,
-            });
+            base.block = rec
+                .raw_block
+                .or_else(|| resolve_fallback_raw_block(archive, block_num, rec.block_id));
         }
         if want_traces {
             traces = rec.traces;
@@ -5442,7 +5556,7 @@ fn build_blocks_result(
             });
         }
         if req.fetch_block {
-            base.block = Some(resolve_fallback_raw_block(archive, block_num, block_id)?);
+            base.block = resolve_fallback_raw_block(archive, block_num, block_id);
         }
     }
 
@@ -7024,7 +7138,8 @@ mod tests {
                 other => panic!("expected GetBlocksV1, got {other:?}"),
             }
         }
-        // Mismatched block ID from `blocks/` must fail the request with an error (not serve wrong block).
+        // Mismatched block ID from `blocks/` must omit `block` (`None`) without closing the
+        // session (matching Spring `session.hpp:260` fetch-by-id) — never serve the wrong block.
         let (wrong_raw, _) = make_valid_signed_block(1, Checksum256::ZERO, 0x99);
         spring_archive.set_block_lookup(Some(Arc::new(move |_| Some(wrong_raw.clone()))));
         ws.send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
@@ -7039,37 +7154,40 @@ mod tests {
         }))
         .await
         .expect("send GetBlocksV0 mismatch");
-        assert!(
-            ws.recv_result().await.is_err(),
-            "mismatched fallback block ID must return an error to the client"
-        );
+        match ws.recv_result().await.expect("recv after mismatch") {
+            ShipResult::GetBlocksV0(r) => {
+                assert_eq!(r.this_block.unwrap().block_num, 1);
+                assert_eq!(
+                    r.block, None,
+                    "mismatched fallback block ID must return block: None, never the wrong block"
+                );
+            }
+            other => panic!("expected GetBlocksV0, got {other:?}"),
+        }
 
-        // Missing block in `blocks/` (detached lookup) must also fail with an error, not `block == None`.
+        // Missing block in `blocks/` (detached lookup / pruned block log) also returns `block: None`
+        // cleanly without failing the session.
         spring_archive.set_block_lookup(None);
-        let (mut ws_missing, _) = ShipWsClient::connect(
-            spring_server.local_addr(),
-            Duration::from_secs(5),
-            1024 * 1024,
-        )
+        ws.send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+            start_block_num: 1,
+            end_block_num: 2,
+            max_messages_in_flight: 1,
+            have_positions: vec![],
+            irreversible_only: false,
+            fetch_block: true,
+            fetch_traces: false,
+            fetch_deltas: false,
+        }))
         .await
-        .expect("reconnect Spring ShipServer");
-        ws_missing
-            .send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
-                start_block_num: 1,
-                end_block_num: 2,
-                max_messages_in_flight: 1,
-                have_positions: vec![],
-                irreversible_only: false,
-                fetch_block: true,
-                fetch_traces: false,
-                fetch_deltas: false,
-            }))
-            .await
-            .expect("send GetBlocksV0 missing");
-        assert!(
-            ws_missing.recv_result().await.is_err(),
-            "missing fallback block in blocks/ must return an error to the client, not empty block"
-        );
+        .expect("send GetBlocksV0 missing");
+        match ws.recv_result().await.expect("recv after detach") {
+            ShipResult::GetBlocksV0(r) => {
+                assert_eq!(r.this_block.unwrap().block_num, 1);
+                assert_eq!(r.block, None);
+            }
+            other => panic!("expected GetBlocksV0, got {other:?}"),
+        }
+        ws.close().await.expect("close Spring ws");
         spring_server.wait_stopped().await;
 
         // 2. NativeV2 columnar Zstd selective reading via `ShipStreamMask`: trace-only consumer

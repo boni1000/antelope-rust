@@ -173,6 +173,7 @@ impl LegacyShipRecorder {
                 stored,
                 head.block_id
             );
+            self.archive.advance_validated_head(head, lib);
             return Ok(());
         }
         if let Some(stats) = self.archive.disk_stats()
@@ -180,6 +181,7 @@ impl LegacyShipRecorder {
             && head.block_num <= stats.last_block_num
         {
             if self.cfg.allows_pruned_prefix && head.block_num < stats.begin_block_num {
+                self.archive.advance_validated_head(head, lib);
                 return Ok(());
             }
             let stored = self.archive.get_block_id(head.block_num);
@@ -190,6 +192,7 @@ impl LegacyShipRecorder {
                 && record.finality_data.is_none()
                 && head.block_num < stats.begin_block_num
             {
+                self.archive.advance_validated_head(head, lib);
                 return Ok(());
             }
             ensure!(
@@ -222,6 +225,7 @@ impl LegacyShipRecorder {
                 missing.join(", "),
                 head.block_num
             );
+            self.archive.advance_validated_head(head, lib);
             return Ok(());
         }
         self.archive
@@ -2391,6 +2395,18 @@ mod tests {
             assert!(disk.archive_omits_raw_block_at(6));
             assert!(disk.archive_omits_raw_block_at(10));
             let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            // Non-resumed snapshot boot sets advertised head/LIB to snapshot #5 while keeping #6..=#10 on disk.
+            let snap5 = BlockPosition {
+                block_num: chain[4].0,
+                block_id: chain[4].1,
+            };
+            archive.set_initial_head(snap5, snap5);
+            let st_before = archive.status_v1().base;
+            assert_eq!(st_before.head.block_num, 5);
+            assert_eq!(st_before.last_irreversible.block_num, 5);
+            assert_eq!(st_before.trace_end_block, 6);
+            assert_eq!(st_before.chain_state_end_block, 6);
+
             let recorder = LegacyShipRecorder::new(
                 archive.clone(),
                 LegacyShipConfig {
@@ -2411,6 +2427,10 @@ mod tests {
                     block_id: id,
                 };
                 recorder.record_block(rec, lib)?;
+                let st_step = archive.status_v1().base;
+                assert_eq!(st_step.head.block_num, bn);
+                assert_eq!(st_step.last_irreversible.block_num, bn);
+                assert_eq!(st_step.trace_end_block, bn + 1);
             }
             archive.sync_disk()?;
         }
