@@ -29,8 +29,8 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::ship_store::{
-    ShipCompactionError, ShipCompactionOutcome, ShipDiskStore, ShipPrepareContext,
-    ShipStorageFormat, ShipStoreError, ShipStoreStats, ShipStreamMask,
+    ShipCompactionError, ShipCompactionOutcome, ShipDiskStore, ShipDiskWriteOutcome,
+    ShipPrepareContext, ShipStorageFormat, ShipStoreError, ShipStoreStats, ShipStreamMask,
 };
 pub use crate::ship_traces::{PartialTransactionV0, ShipTraceInput, pack_ship_traces};
 use crate::zstd_segment::ZstdReadMetrics;
@@ -2832,18 +2832,40 @@ impl ShipArchive {
                     actual: block_num,
                 });
             }
-            let disk_rewind = if let Some(disk) = guard.disk.as_mut() {
-                let rewound = match prepared.as_ref() {
-                    Some(prepared) => disk.commit_prepared(&record, prepared)?,
-                    None => disk.replace_or_append_with_lib(&record, last_irreversible)?,
+            let disk_outcome = if let Some(disk) = guard.disk.as_mut() {
+                let outcome = match prepared.as_ref() {
+                    Some(prepared) => disk.commit_prepared_outcome(&record, prepared)?,
+                    None => disk.replace_or_append_with_lib_outcome(&record, last_irreversible)?,
                 };
                 disk_begin = disk.begin_block();
                 compaction_due = disk.background_compaction_due();
-                rewound
+                Some(outcome)
             } else {
-                false
+                None
             };
             guard.expected_first_block = None;
+
+            // Identical replay already held on disk: keep existing suffix, head, and LIB intact
+            // without rewriting RAM or emitting a spurious fork-rewind event.
+            if disk_outcome == Some(ShipDiskWriteOutcome::AlreadyHeld) {
+                let mut status_changed = false;
+                if head.block_num > guard.head.block_num {
+                    guard.head = head;
+                    self.progress
+                        .head_block_num
+                        .store(head.block_num, Ordering::Release);
+                    status_changed = true;
+                }
+                if last_irreversible.block_num > guard.last_irreversible.block_num {
+                    guard.last_irreversible = last_irreversible;
+                    status_changed = true;
+                }
+                if status_changed {
+                    self.publish_status(&guard);
+                }
+                return Ok(());
+            }
+            let disk_rewind = disk_outcome == Some(ShipDiskWriteOutcome::Rewound);
 
             // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
             if ram_rewind {
@@ -3099,6 +3121,22 @@ impl ShipArchive {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.disk.as_ref().map(ShipDiskStore::format)
+    }
+
+    /// Returns `true` when the backing on-disk [`ShipDiskStore`] was written without inline
+    /// `raw_block` payloads at `block_num` (Spring format, the Spring half of a Hybrid store,
+    /// or a Spring-repacked / no-raw-block native archive or prefix). Returns `false` for
+    /// in-memory-only archives.
+    #[must_use]
+    pub(crate) fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.archive_omits_raw_block_at(block_num))
     }
 
     /// Returns Zstd selective-stream decompression & LRU cache metrics from the backing
@@ -5297,6 +5335,33 @@ fn reconcile_have_positions(
     }
 }
 
+/// Resolves a missing inline `raw_block` from the attached block-log lookup (`blocks/`) and
+/// verifies its canonical block ID matches `expected_block_id`. Fails closed with a protocol
+/// error (closing the SHiP session with 1011) if `blocks/` lacks the block, returns invalid
+/// bytes, or returns a block whose ID disagrees with the SHiP record.
+fn resolve_fallback_raw_block(
+    archive: &ShipArchive,
+    block_num: u32,
+    expected_block_id: Checksum256,
+) -> Result<Vec<u8>, ShipError> {
+    let raw = archive.lookup_raw_block(block_num).ok_or_else(|| {
+        ShipError::Protocol(format!(
+            "SHiP block #{block_num} has no inline raw_block and was not found in blocks/"
+        ))
+    })?;
+    let computed_id = crate::block_log_spring::compute_block_id_from_raw(&raw).map_err(|err| {
+        ShipError::Protocol(format!(
+            "SHiP block #{block_num} raw_block from blocks/ failed to decode: {err}"
+        ))
+    })?;
+    if computed_id != expected_block_id {
+        return Err(ShipError::Protocol(format!(
+            "SHiP block #{block_num} raw_block from blocks/ has id {computed_id}, expected {expected_block_id}"
+        )));
+    }
+    Ok(raw)
+}
+
 /// Builds the `get_blocks_result` for `req.next_block_cursor`: an inline
 /// [`WsOutboundFrame::Binary`], or a [`WsOutboundFrame::Streamed`] message when a stored
 /// payload exceeds the store's inline limit (PRR-061). Also returns `this_block`.
@@ -5349,9 +5414,10 @@ fn build_blocks_result(
             }
         }
         if req.fetch_block {
-            base.block = rec
-                .raw_block
-                .or_else(|| archive.lookup_raw_block(block_num));
+            base.block = Some(match rec.raw_block {
+                Some(raw) => raw,
+                None => resolve_fallback_raw_block(archive, block_num, rec.block_id)?,
+            });
         }
         if want_traces {
             traces = rec.traces;
@@ -5376,7 +5442,7 @@ fn build_blocks_result(
             });
         }
         if req.fetch_block {
-            base.block = archive.lookup_raw_block(block_num);
+            base.block = Some(resolve_fallback_raw_block(archive, block_num, block_id)?);
         }
     }
 
@@ -6789,11 +6855,68 @@ mod tests {
         writer_thread.join().expect("join writer");
     }
 
+    fn make_valid_signed_block(bn: u32, prev_id: Checksum256, salt: u8) -> (Vec<u8>, Checksum256) {
+        use antelope_primitives::{
+            BlockHeader, BlockSlot, Name, SignedBlock, SignedBlockHeader, WireSignature,
+        };
+        let mut prev = prev_id;
+        if bn > 1 {
+            let mut b = *prev.as_bytes();
+            b[0..4].copy_from_slice(&(bn - 1).to_be_bytes());
+            prev = Checksum256::from_bytes(b);
+        } else {
+            prev = Checksum256::ZERO;
+        }
+        let header = BlockHeader {
+            timestamp: BlockSlot(1_000 + bn),
+            producer: Name::from_raw(1),
+            confirmed: 0,
+            previous: prev,
+            transaction_mroot: Checksum256::from_bytes([salt; 32]),
+            action_mroot: Checksum256::from_bytes([salt.wrapping_add(1); 32]),
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: Vec::new(),
+        };
+        let block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header,
+                producer_signature: WireSignature::K1([salt; 65]),
+            },
+            transactions: Vec::new(),
+            block_extensions: Vec::new(),
+        };
+        let id = block.block_id().expect("block_id");
+        let raw = block.to_fc_bytes().expect("encode SignedBlock");
+        (raw, id)
+    }
+
     #[tokio::test]
     async fn ship_server_spring_block_lookup_fallback_and_zstd_selective_stream_mask() {
         use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
 
+        let mut valid_blocks: BTreeMap<u32, (Vec<u8>, Checksum256, Option<Checksum256>)> =
+            BTreeMap::new();
+        let mut prev_id = Checksum256::ZERO;
+        for bn in 1u32..=16 {
+            let (raw, id) = make_valid_signed_block(bn, prev_id, 0x42);
+            let prev = (bn > 1).then_some(prev_id);
+            valid_blocks.insert(bn, (raw, id, prev));
+            prev_id = id;
+        }
+
         let make_rec = |bn: u32, with_raw: bool| -> ShipBlockRecord {
+            if let Some((raw, id, prev)) = valid_blocks.get(&bn) {
+                return ShipBlockRecord {
+                    block_num: bn,
+                    block_id: *id,
+                    prev_block_id: *prev,
+                    raw_block: with_raw.then(|| raw.clone()),
+                    traces: Some(vec![0xAA; 128]),
+                    deltas: Some(vec![0xBB; 512]),
+                    finality_data: Some(vec![0xCC; 64]),
+                };
+            }
             let mut id_bytes = [0x42u8; 32];
             id_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
             let mut prev_bytes = [0x42u8; 32];
@@ -6810,7 +6933,8 @@ mod tests {
         };
 
         // 1. Spring `state-history/` mode omits `raw_block` on disk; verify live WebSocket
-        //    `fetch_block = true` falls back seamlessly to attached `ShipBlockLookup`.
+        //    `fetch_block = true` falls back seamlessly to attached `ShipBlockLookup` and
+        //    verifies block IDs against the SHiP records.
         let spring_tmp = tempfile::tempdir().expect("spring tempdir");
         let chain_id = test_id(0x88);
         let spring_disk = ShipDiskStore::open_with_options(
@@ -6823,8 +6947,9 @@ mod tests {
         )
         .expect("open Spring SHiP store");
         let fallback_blocks: Arc<BTreeMap<u32, Vec<u8>>> = Arc::new(
-            (1u32..=4)
-                .map(|bn| (bn, vec![0xD0u8.wrapping_add(bn as u8); 80]))
+            valid_blocks
+                .iter()
+                .map(|(&bn, (raw, _, _))| (bn, raw.clone()))
                 .collect(),
         );
         let lookup_map = Arc::clone(&fallback_blocks);
@@ -6899,8 +7024,9 @@ mod tests {
                 other => panic!("expected GetBlocksV1, got {other:?}"),
             }
         }
-        // Detaching lookup restores `block == None` cleanly.
-        spring_archive.set_block_lookup(None);
+        // Mismatched block ID from `blocks/` must fail the request with an error (not serve wrong block).
+        let (wrong_raw, _) = make_valid_signed_block(1, Checksum256::ZERO, 0x99);
+        spring_archive.set_block_lookup(Some(Arc::new(move |_| Some(wrong_raw.clone()))));
         ws.send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
             start_block_num: 1,
             end_block_num: 2,
@@ -6912,15 +7038,38 @@ mod tests {
             fetch_deltas: false,
         }))
         .await
-        .expect("send GetBlocksV0");
-        match ws.recv_result().await.expect("recv after detach") {
-            ShipResult::GetBlocksV0(r) => {
-                assert_eq!(r.this_block.unwrap().block_num, 1);
-                assert_eq!(r.block, None);
-            }
-            other => panic!("expected GetBlocksV0, got {other:?}"),
-        }
-        ws.close().await.expect("close Spring ws");
+        .expect("send GetBlocksV0 mismatch");
+        assert!(
+            ws.recv_result().await.is_err(),
+            "mismatched fallback block ID must return an error to the client"
+        );
+
+        // Missing block in `blocks/` (detached lookup) must also fail with an error, not `block == None`.
+        spring_archive.set_block_lookup(None);
+        let (mut ws_missing, _) = ShipWsClient::connect(
+            spring_server.local_addr(),
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .await
+        .expect("reconnect Spring ShipServer");
+        ws_missing
+            .send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+                start_block_num: 1,
+                end_block_num: 2,
+                max_messages_in_flight: 1,
+                have_positions: vec![],
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: false,
+                fetch_deltas: false,
+            }))
+            .await
+            .expect("send GetBlocksV0 missing");
+        assert!(
+            ws_missing.recv_result().await.is_err(),
+            "missing fallback block in blocks/ must return an error to the client, not empty block"
+        );
         spring_server.wait_stopped().await;
 
         // 2. NativeV2 columnar Zstd selective reading via `ShipStreamMask`: trace-only consumer
@@ -7586,9 +7735,16 @@ mod tests {
         }
     }
 
-    /// Memory archive holding `range` (ids salted by `salt`) with LIB `lib`. With
-    /// `with_raw_block = false` the records carry no block bytes, so `fetch_block` goes
-    /// through the archive's `ShipBlockLookup`.
+    /// Builds a valid signed block for `(bn, salt)` whose canonical `block_id` is deterministic.
+    fn prr081b_signed_block(bn: u32, salt: u8) -> (Vec<u8>, Checksum256) {
+        let mut prev = [salt; 32];
+        prev[0..4].copy_from_slice(&bn.saturating_sub(1).to_be_bytes());
+        make_valid_signed_block(bn, Checksum256::from_bytes(prev), salt)
+    }
+
+    /// Memory archive holding `range` (ids matching `prr081b_signed_block(bn, salt)`) with LIB
+    /// `lib`. With `with_raw_block = false` the records carry no block bytes, so `fetch_block`
+    /// goes through the archive's `ShipBlockLookup` and verifies the returned block's ID.
     fn prr081b_mem_archive(
         range: std::ops::RangeInclusive<u32>,
         salt: u8,
@@ -7596,15 +7752,22 @@ mod tests {
         with_raw_block: bool,
     ) -> ShipArchive {
         let archive = ShipArchive::new(test_id(0x82), 4_096, true, true, true);
+        let (_, lib_id_default) = prr081b_signed_block(lib.max(1), salt);
         for bn in range {
             let mut rec = prr081_record(bn, salt);
-            if !with_raw_block {
-                rec.raw_block = None;
-            }
+            let (raw, id) = prr081b_signed_block(bn, salt);
+            rec.block_id = id;
+            rec.prev_block_id = (bn > 1).then(|| prr081b_signed_block(bn - 1, salt).1);
+            rec.raw_block = with_raw_block.then_some(raw);
             let pos = prr081_pos(&rec);
+            let lib_bn = lib.min(bn);
             let lib_pos = BlockPosition {
-                block_num: lib.min(bn),
-                block_id: prr081_record(lib.min(bn), salt).block_id,
+                block_num: lib_bn,
+                block_id: if lib_bn == lib && lib >= 1 {
+                    lib_id_default
+                } else {
+                    prr081b_signed_block(lib_bn, salt).1
+                },
             };
             archive.record_block(rec, pos, lib_pos);
         }
@@ -7667,7 +7830,7 @@ mod tests {
         let lookup_gate = Arc::clone(&gate);
         archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
             lookup_gate.block();
-            Some(vec![0xB0, bn as u8])
+            Some(prr081b_signed_block(bn, 0x21).0)
         })));
         let (handle, mut client) = prr081b_server(&archive, |_| {}).await;
         client
@@ -7696,7 +7859,7 @@ mod tests {
         for expected in 1..=20u32 {
             let (bn, _, block) = prr081b_recv(&mut client).await.expect("block result");
             assert_eq!(bn, expected);
-            assert_eq!(block, Some(vec![0xB0, expected as u8]));
+            assert_eq!(block, Some(prr081b_signed_block(expected, 0x21).0));
         }
         let progress = archive.writer_progress();
         assert!(progress.read_batch_count >= 2, "{progress:?}");
@@ -7725,7 +7888,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             lookup_current.fetch_sub(1, Ordering::AcqRel);
-            Some(vec![0xB0, bn as u8])
+            Some(prr081b_signed_block(bn, 0x22).0)
         })));
         let mut cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         cfg.max_concurrent_reads = 2;
@@ -7749,7 +7912,7 @@ mod tests {
         for client in &mut clients {
             let (bn, _, block) = prr081b_recv(client).await.expect("block result");
             assert_eq!(bn, 1);
-            assert_eq!(block, Some(vec![0xB0, 1]));
+            assert_eq!(block, Some(prr081b_signed_block(1, 0x22).0));
         }
         let peak = peak.load(Ordering::Acquire);
         assert!(
@@ -7777,7 +7940,7 @@ mod tests {
         let lookup_gate = Arc::clone(&gate);
         archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
             lookup_gate.block();
-            Some(vec![0xB0, bn as u8])
+            Some(prr081b_signed_block(bn, 0x23).0)
         })));
         let (handle, mut client) = prr081b_server(&archive, |cfg| {
             cfg.send_queue_capacity = 4;
@@ -7802,7 +7965,7 @@ mod tests {
         while blocks.len() < 30 || statuses < 5 {
             match prr081b_recv(&mut client).await {
                 Some((bn, _, block)) => {
-                    assert_eq!(block, Some(vec![0xB0, bn as u8]));
+                    assert_eq!(block, Some(prr081b_signed_block(bn, 0x23).0));
                     blocks.push(bn);
                 }
                 None => statuses += 1,
@@ -7820,13 +7983,24 @@ mod tests {
     async fn ship_batch_discarded_after_fork_rewind() {
         // Blocks 10..=12 on fork A, LIB 9: 11 and 12 are reversible.
         let archive = prr081b_mem_archive(9..=12, 0xA0, 9, false);
+        let fork_a_10_id = prr081b_signed_block(10, 0xA0).1;
+        let (fork_b_11_raw, fork_b_11_id) = make_valid_signed_block(11, fork_a_10_id, 0xB0);
+        let fork_b_active = Arc::new(AtomicBool::new(false));
+        let fork_b_active_lookup = Arc::clone(&fork_b_active);
+        let fork_b_raw_lookup = fork_b_11_raw.clone();
         let gate = RuntimeGate::new(Duration::from_secs(20));
         let lookup_gate = Arc::clone(&gate);
         archive.set_block_lookup(Some(Arc::new(move |bn: u32| {
             if bn == 11 {
+                if fork_b_active_lookup.load(Ordering::Acquire) {
+                    return Some(fork_b_raw_lookup.clone());
+                }
                 lookup_gate.block();
+                if fork_b_active_lookup.load(Ordering::Acquire) {
+                    return Some(fork_b_raw_lookup.clone());
+                }
             }
-            Some(vec![0xB0, bn as u8])
+            Some(prr081b_signed_block(bn, 0xA0).0)
         })));
         let (handle, mut client) = prr081b_server(&archive, |_| {}).await;
         client
@@ -7837,24 +8011,25 @@ mod tests {
         gate.wait_entered().await;
 
         // Fork switch to B at 11 while the batch still holds fork A's block 11.
-        let fork_a_10 = prr081_record(10, 0xA0);
         let mut fork_b_11 = prr081_record(11, 0xB0);
-        fork_b_11.prev_block_id = Some(fork_a_10.block_id);
+        fork_b_11.block_id = fork_b_11_id;
+        fork_b_11.prev_block_id = Some(fork_a_10_id);
         fork_b_11.raw_block = None;
         let fork_b_id = fork_b_11.block_id;
         let pos = prr081_pos(&fork_b_11);
+        fork_b_active.store(true, Ordering::Release);
         archive.record_block(
             fork_b_11,
             pos,
             BlockPosition {
                 block_num: 9,
-                block_id: prr081_record(9, 0xA0).block_id,
+                block_id: prr081b_signed_block(9, 0xA0).1,
             },
         );
         gate.release();
 
         let (bn, id, _) = prr081b_recv(&mut client).await.expect("block 10");
-        assert_eq!((bn, id), (10, fork_a_10.block_id));
+        assert_eq!((bn, id), (10, fork_a_10_id));
         let (bn, id, _) = prr081b_recv(&mut client).await.expect("block 11");
         assert_eq!(bn, 11);
         assert_eq!(id, fork_b_id, "the stale fork A block 11 was sent");
@@ -7875,7 +8050,10 @@ mod tests {
             Some(Arc::new(move |_bn: u32| hook_gate.block()));
         let (handle, mut client) = prr081b_server(&archive, |_| {}).await;
 
-        let block_12 = prr081_pos(&prr081_record(12, 0x24));
+        let block_12 = BlockPosition {
+            block_num: 12,
+            block_id: prr081b_signed_block(12, 0x24).1,
+        };
         let mut have_positions = vec![block_12; MAX_HAVE_POSITIONS - 1];
         have_positions.push(BlockPosition {
             block_num: 11,

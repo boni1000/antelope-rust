@@ -2318,6 +2318,7 @@ struct SealedSegmentMeta {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct StreamRanges {
+    raw_block: Option<(u32, u32)>,
     trace: Option<(u32, u32)>,
     delta: Option<(u32, u32)>,
     finality: Option<(u32, u32)>,
@@ -2919,6 +2920,27 @@ impl ZstdSegmentStore {
             Some(last) => last.saturating_add(1),
             None => 0,
         }
+    }
+
+    /// Returns the half-open `(begin, end)` block range containing inline raw blocks (`(0, 0)` when none).
+    #[must_use]
+    pub fn raw_block_range(&self) -> (u32, u32) {
+        self.stream_ranges
+            .raw_block
+            .map_or((0, 0), |(first, last)| (first, last.saturating_add(1)))
+    }
+
+    /// Returns `true` when this SHiP store holds blocks and was written without inline
+    /// `raw_block` payloads at `block_num` (e.g. a Spring-repacked `NativeV2` archive, or the
+    /// pre-`raw_block` prefix of one before live blocks with `raw_block` were appended).
+    #[must_use]
+    pub fn archive_omits_raw_block_at(&self, block_num: u32) -> bool {
+        if self.config.kind == SegmentKind::Blocks || self.last_block_num().is_none() {
+            return false;
+        }
+        self.stream_ranges
+            .raw_block
+            .is_none_or(|(first_raw, _)| block_num < first_raw)
     }
 
     /// Returns the half-open `(begin, end)` block range containing traces (`(0, 0)` when none).
@@ -5425,6 +5447,9 @@ impl ZstdSegmentStore {
 
     fn extend_stream_ranges_for_entry(&mut self, entry: TipEntry) {
         let bn = entry.block_num;
+        if entry.has_flag(REC_FLAG_HAS_RAW_BLOCK) {
+            extend_range(&mut self.stream_ranges.raw_block, bn);
+        }
         if entry.has_flag(REC_FLAG_HAS_TRACES) {
             extend_range(&mut self.stream_ranges.trace, bn);
         }
@@ -5453,6 +5478,12 @@ impl ZstdSegmentStore {
             return Ok(());
         }
         self.stream_ranges = StreamRanges {
+            raw_block: self.find_stream_range(
+                StreamMask::RAW_BLOCK,
+                REC_FLAG_HAS_RAW_BLOCK,
+                begin,
+                last,
+            )?,
             trace: self.find_stream_range(StreamMask::TRACES, REC_FLAG_HAS_TRACES, begin, last)?,
             delta: self.find_stream_range(StreamMask::DELTAS, REC_FLAG_HAS_DELTAS, begin, last)?,
             finality: self.find_stream_range(
