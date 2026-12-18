@@ -66,6 +66,14 @@ impl Drop for LockstepScopeGuard {
 /// Stable engine identifier for [`LockstepEngine`].
 pub const LOCKSTEP_ENGINE_ID: &str = "lockstep-wasmi-wasmtime";
 
+/// Extra deadline multiplier granted to secondary lockstep replay when the primary engine already
+/// completed deterministically (did not trap `DeadlineExceeded`).
+///
+/// Primary has already bounded deterministic work; giving secondary replay wall-clock headroom
+/// avoids spurious [`EngineError::LockstepSecondaryTimeout`] under host jitter while still
+/// bounding secondary execution against secondary-only infinite-loop bugs.
+const SECONDARY_REPLAY_DEADLINE_MULTIPLIER: u64 = 4;
+
 const INLINE_ARGS_CAP: usize = 6;
 
 #[derive(Clone, Debug)]
@@ -382,6 +390,8 @@ struct ReplayHostProxy<'a> {
     cursor: usize,
     exit_code: Option<i32>,
     initial_deadline_trap: Option<TrapKind>,
+    stop_secondary_after_recorded_calls: bool,
+    stopped_at_prefix_end: bool,
     first_divergence: Option<String>,
 }
 
@@ -391,6 +401,7 @@ impl<'a> ReplayHostProxy<'a> {
         host_registry: Option<&'a HostFunctionRegistry>,
         calls: &'a [RecordedHostCall],
         initial_deadline_trap: Option<TrapKind>,
+        stop_secondary_after_recorded_calls: bool,
     ) -> Self {
         Self {
             receiver,
@@ -399,6 +410,8 @@ impl<'a> ReplayHostProxy<'a> {
             cursor: 0,
             exit_code: None,
             initial_deadline_trap,
+            stop_secondary_after_recorded_calls,
+            stopped_at_prefix_end: false,
             first_divergence: None,
         }
     }
@@ -454,6 +467,10 @@ impl HostContext for ReplayHostProxy<'_> {
     ) -> Result<Option<u64>, TrapKind> {
         let idx = self.cursor;
         let Some(expected) = self.calls.get(idx) else {
+            if self.stop_secondary_after_recorded_calls {
+                self.stopped_at_prefix_end = true;
+                return Err(TrapKind::DeadlineExceeded);
+            }
             return self.fail_divergence(format!(
                 "extra host call #{idx} `{symbol}`({args:?}); primary made only {} host call(s)",
                 self.calls.len()
@@ -575,19 +592,100 @@ fn replay_and_verify<S: WasmEngine>(
     invocation: &ApplyInvocation,
 ) -> Result<(), EngineError> {
     let _lockstep_guard = LockstepScopeGuard::enter();
+    let primary_timed_out = matches!(
+        primary_outcome,
+        ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
+    );
+    let primary_timed_out_before_entry =
+        matches!(initial_deadline_trap, Some(TrapKind::DeadlineExceeded));
+    let primary_timed_out_in_host_call = recorded_calls
+        .last()
+        .is_some_and(|call| matches!(call.result, Err(TrapKind::DeadlineExceeded)));
+    let proxy_injected_deadline = primary_timed_out_before_entry || primary_timed_out_in_host_call;
+    let stop_secondary_after_recorded_calls = primary_timed_out && !proxy_injected_deadline;
+
+    // When primary finished deterministically, grant secondary replay extra wall-clock headroom
+    // so ordinary jitter near the CPU budget does not trigger false timeouts. When primary timed
+    // out, keep the caller's deadline as-is so pure-WASM loops do not wait longer on replay.
+    let secondary_invocation = if primary_timed_out {
+        *invocation
+    } else {
+        ApplyInvocation {
+            deadline_us: invocation
+                .deadline_us
+                .saturating_mul(SECONDARY_REPLAY_DEADLINE_MULTIPLIER),
+            ..*invocation
+        }
+    };
+
     let mut replay = ReplayHostProxy::new(
         receiver,
         host_registry,
         recorded_calls,
         initial_deadline_trap,
+        stop_secondary_after_recorded_calls,
     );
-    let secondary_outcome = secondary.execute(secondary_mod, invocation, &mut replay)?;
+    let secondary_outcome = secondary.execute(secondary_mod, &secondary_invocation, &mut replay)?;
 
+    // A divergence inside the shared host-call prefix is always a real engine divergence,
+    // regardless of whether either engine subsequently hit a wall-clock deadline.
     if let Some(detail) = replay.first_divergence {
         return Err(EngineError::LockstepDivergence {
             primary: primary_id.to_owned(),
             secondary: secondary.engine_id().to_owned(),
             detail,
+        });
+    }
+
+    if primary_timed_out {
+        if matches!(
+            secondary_outcome,
+            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
+        ) {
+            return Ok(());
+        }
+        if replay.cursor < recorded_calls.len() {
+            return Err(EngineError::LockstepDivergence {
+                primary: primary_id.to_owned(),
+                secondary: secondary.engine_id().to_owned(),
+                detail: format!(
+                    "secondary terminated deterministically before matching primary host call prefix: primary made {} call(s) before DeadlineExceeded, secondary made {} call(s) (secondary_outcome={secondary_outcome:?})",
+                    recorded_calls.len(),
+                    replay.cursor
+                ),
+            });
+        }
+        if proxy_injected_deadline || replay.stopped_at_prefix_end {
+            return Err(EngineError::LockstepDivergence {
+                primary: primary_id.to_owned(),
+                secondary: secondary.engine_id().to_owned(),
+                detail: format!(
+                    "secondary ignored host-injected DeadlineExceeded trap: primary={primary_outcome:?}, secondary={secondary_outcome:?}"
+                ),
+            });
+        }
+        // Primary timed out inside WASM after all `recorded_calls.len()` host calls succeeded,
+        // while the faster secondary finished that remaining WASM work (`Completed`, `Exited`,
+        // or a WASM trap) without making another host call. The entire shared prefix matched and
+        // nothing beyond it can be compared.
+        return Ok(());
+    }
+
+    if matches!(
+        secondary_outcome,
+        ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
+    ) && !proxy_injected_deadline
+    {
+        return Err(EngineError::LockstepSecondaryTimeout {
+            primary: primary_id.to_owned(),
+            secondary: secondary.engine_id().to_owned(),
+            detail: format!(
+                "secondary hit deadline after matching {}/{} recorded host call(s) (primary_outcome={primary_outcome:?}, secondary_deadline_us={})",
+                replay.cursor,
+                recorded_calls.len(),
+                secondary_invocation.deadline_us,
+            ),
+            primary_outcome: primary_outcome.clone(),
         });
     }
 
@@ -947,7 +1045,9 @@ impl WasmEngine for LockstepEngine {
         let recorded_calls = recorder.calls;
         let host_registry = host.host_registry();
 
-        replay_and_verify(
+        let mut secondary_timeout: Option<EngineError> = None;
+
+        match replay_and_verify(
             self.wasmi.engine_id(),
             &primary_outcome,
             receiver,
@@ -957,10 +1057,16 @@ impl WasmEngine for LockstepEngine {
             &self.winch,
             &module.winch,
             invocation,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(err @ EngineError::LockstepSecondaryTimeout { .. }) => {
+                secondary_timeout = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
 
         if let (Some(cl_engine), Some(cl_mod)) = (&self.cranelift, &module.cranelift) {
-            replay_and_verify(
+            match replay_and_verify(
                 self.wasmi.engine_id(),
                 &primary_outcome,
                 receiver,
@@ -970,7 +1076,19 @@ impl WasmEngine for LockstepEngine {
                 cl_engine,
                 cl_mod,
                 invocation,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(err @ EngineError::LockstepSecondaryTimeout { .. }) => {
+                    if secondary_timeout.is_none() {
+                        secondary_timeout = Some(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if let Some(err) = secondary_timeout {
+            return Err(err);
         }
 
         Ok(primary_outcome)
