@@ -460,6 +460,11 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
     /// Durably flushes active log and index files to disk.
     fn sync_all(&self) -> Result<(), BlockLogError>;
 
+    /// Returns `true` if startup had to rebuild or heal an index file.
+    fn rebuilt_index(&self) -> bool {
+        false
+    }
+
     /// Flushes any batched ready chunks from `tip.wal` into committed columnar segments
     /// (`NativeV2`/`Hybrid` in [`ZstdChunkSyncMode::Batched`]; no-op on other formats).
     fn flush_pending_chunks(&mut self) -> Result<usize, BlockLogError> {
@@ -1224,9 +1229,13 @@ impl BlockLogBackend for NativeV1BlockLog {
         if self.read_only {
             return Ok(());
         }
-        self.log_file.sync_data()?;
-        self.index_file.sync_data()?;
+        self.log_file.sync_all()?;
+        self.index_file.sync_all()?;
         Ok(())
+    }
+
+    fn rebuilt_index(&self) -> bool {
+        self.rebuilt_index
     }
 
     fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>, BlockLogError> {
@@ -2866,6 +2875,12 @@ impl BlockLog {
     /// Durably flushes active log and index files to disk.
     pub fn sync_all(&self) -> Result<(), BlockLogError> {
         self.backend.sync_all()
+    }
+
+    /// Returns `true` if startup rebuilt or healed an index file.
+    #[must_use]
+    pub(crate) fn rebuilt_index(&self) -> bool {
+        self.backend.rebuilt_index()
     }
 
     /// Flushes any batched pending chunks from `tip.wal` into committed columnar chunks

@@ -343,6 +343,7 @@ fn make_repack_blocks_opts(
         archive_dir: None,
         chain_id: None,
         verify: RepackVerifyMode::Off,
+        resume: false,
         disk_guard: DiskGuardConfig::disabled(),
     }
 }

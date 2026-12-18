@@ -361,6 +361,16 @@ pub struct SpringBlockLogStats {
     pub active_is_pruned: bool,
 }
 
+/// Exact durable on-disk layout snapshot for offline repack `--resume` checkpointing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpringBlocksWatermarkSnapshot {
+    pub(crate) active_first_block: u32,
+    pub(crate) active_last_block: u32,
+    pub(crate) active_log_bytes: u64,
+    pub(crate) active_index_bytes: u64,
+    pub(crate) retained_segments: Vec<(u32, u32, u64, u64)>,
+}
+
 #[derive(Debug)]
 struct ActiveSpringSegment {
     log_file: File,
@@ -950,15 +960,50 @@ impl SpringBlockLog {
         Ok((block_num, block_id))
     }
 
+    /// Returns exact durable on-disk file sizes for offline repack `--resume` checkpointing.
+    #[must_use]
+    pub(crate) fn watermark_snapshot(&self) -> SpringBlocksWatermarkSnapshot {
+        let (active_first_block, active_last_block, active_log_bytes, active_index_bytes) =
+            match &self.active {
+                Some(active) if active.block_count > 0 => (
+                    active.first_block_num().unwrap_or(0),
+                    active.last_block_num().unwrap_or(0),
+                    active.log_bytes,
+                    active.index_bytes,
+                ),
+                _ => (0, 0, 0, 0),
+            };
+        let retained_segments = self
+            .catalog
+            .segments()
+            .iter()
+            .map(|seg| {
+                (
+                    seg.first_block_num,
+                    seg.last_block_num,
+                    seg.log_bytes,
+                    seg.index_bytes,
+                )
+            })
+            .collect();
+        SpringBlocksWatermarkSnapshot {
+            active_first_block,
+            active_last_block,
+            active_log_bytes,
+            active_index_bytes,
+            retained_segments,
+        }
+    }
+
     /// Durably flushes active `blocks.log` and `blocks.index` to disk.
     pub fn sync_all(&self) -> Result<(), BlockLogError> {
         if self.read_only {
             return Ok(());
         }
         if let Some(active) = &self.active {
-            active.log_file.sync_data()?;
+            active.log_file.sync_all()?;
             if let Some(idx) = &active.index_file {
-                idx.sync_data()?;
+                idx.sync_all()?;
             }
         }
         Ok(())

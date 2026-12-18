@@ -474,6 +474,7 @@ fn ship_store_corrupt_identity_fails_closed_for_all_openers_and_tools() {
                 zlib_level: 1,
                 include_raw_block: true,
                 verify: RepackVerifyMode::Off,
+                resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
             })
             .is_err(),
@@ -667,6 +668,7 @@ fn ship_store_read_only_tools_verify_but_never_stamp() {
         zlib_level: 1,
         include_raw_block: true,
         verify: RepackVerifyMode::Full,
+        resume: false,
         disk_guard: DiskGuardConfig::disabled(),
     })
     .unwrap();
@@ -693,6 +695,7 @@ fn ship_store_read_only_tools_verify_but_never_stamp() {
         zlib_level: 1,
         include_raw_block: true,
         verify: RepackVerifyMode::Full,
+        resume: false,
         disk_guard: DiskGuardConfig::disabled(),
     })
     .unwrap();

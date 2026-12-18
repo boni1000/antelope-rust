@@ -57,6 +57,7 @@ pub struct ProgressReporter {
     interval: Duration,
     kind: Option<ProgressKind>,
     next_emit: Duration,
+    resumed_blocks: u64,
     disabled: bool,
     sink: Option<ProgressSink>,
 }
@@ -68,6 +69,7 @@ impl ProgressReporter {
             interval: DEFAULT_PROGRESS_INTERVAL,
             kind: None,
             next_emit: Duration::ZERO,
+            resumed_blocks: 0,
             disabled: true,
             sink: None,
         }
@@ -93,9 +95,21 @@ impl ProgressReporter {
             interval,
             kind: None,
             next_emit: Duration::ZERO,
+            resumed_blocks: 0,
             disabled: false,
             sink: Some(Box::new(sink)),
         }
+    }
+
+    /// Sets the count of blocks already durably completed before this resumed pass started.
+    ///
+    /// Percentage and `completed/total` continue to reflect the full range, while throughput
+    /// (`blocks/s`) and `ETA` are computed from blocks processed since resuming. Automatically
+    /// resets to `0` when the reporter transitions to a new pass (`kind`).
+    pub fn set_resumed_baseline(&mut self, kind: ProgressKind, resumed_blocks: u64) {
+        self.kind = Some(kind);
+        self.next_emit = Duration::ZERO;
+        self.resumed_blocks = resumed_blocks;
     }
 
     /// Emit an immediate status line through the same sink (for example before a long final sync).
@@ -129,12 +143,20 @@ impl ProgressReporter {
         if self.kind != Some(kind) {
             self.kind = Some(kind);
             self.next_emit = Duration::ZERO;
+            self.resumed_blocks = 0;
         }
         if elapsed < self.next_emit {
             return;
         }
         let bytes = bytes();
-        let line = format_progress_line(kind, block_num, range, elapsed, bytes);
+        let line = format_progress_line_with_baseline(
+            kind,
+            block_num,
+            range,
+            elapsed,
+            bytes,
+            self.resumed_blocks,
+        );
         if let Some(sink) = self.sink.as_mut() {
             sink(&line);
         }
@@ -153,6 +175,17 @@ pub fn format_progress_line(
     elapsed: Duration,
     bytes: Option<ProgressBytes>,
 ) -> String {
+    format_progress_line_with_baseline(kind, block_num, range, elapsed, bytes, 0)
+}
+
+fn format_progress_line_with_baseline(
+    kind: ProgressKind,
+    block_num: u32,
+    range: (u32, u32),
+    elapsed: Duration,
+    bytes: Option<ProgressBytes>,
+    resumed_blocks: u64,
+) -> String {
     let (range_first, range_last) = range;
     let total = u64::from(range_last.saturating_sub(range_first)) + 1;
     let completed = u64::from(block_num.saturating_sub(range_first))
@@ -170,8 +203,9 @@ pub fn format_progress_line(
     );
 
     let elapsed_secs = elapsed.as_secs_f64();
-    if elapsed_secs > 0.0 {
-        let rate = completed as f64 / elapsed_secs;
+    let session_completed = completed.saturating_sub(resumed_blocks);
+    if elapsed_secs > 0.0 && session_completed > 0 {
+        let rate = session_completed as f64 / elapsed_secs;
         let remaining = total.saturating_sub(completed) as f64;
         let eta_secs = remaining / rate;
         line.push_str(&format!(
@@ -372,6 +406,51 @@ mod tests {
         assert!(line.contains("5.0 blocks/s | ETA 0s"), "{line}");
         assert!(!line.contains("written"), "{line}");
         assert!(!line.contains("ratio"), "{line}");
+    }
+
+    #[test]
+    fn resumed_baseline_computes_rate_and_eta_from_new_blocks_only() {
+        let (mut reporter, lines) = capture(Duration::from_secs(5));
+        reporter.set_resumed_baseline(ProgressKind::BlocksRepack, 80);
+        reporter.record(
+            ProgressKind::BlocksRepack,
+            90,
+            (1, 100),
+            Duration::from_secs(2),
+            || None,
+        );
+        // Transitioning to a new pass resets baseline back to 0.
+        reporter.record(
+            ProgressKind::BlocksVerify,
+            50,
+            (1, 100),
+            Duration::from_secs(5),
+            || None,
+        );
+        let emitted = lines.lock().expect("lock");
+        assert_eq!(emitted.len(), 2);
+        // 90/100 (90.0%) overall, but only 10 new blocks in 2s => 5.0 blocks/s, 10 remaining => 2s ETA.
+        assert!(
+            emitted[0].contains("90/100 blocks (90.0%)"),
+            "{}",
+            emitted[0]
+        );
+        assert!(
+            emitted[0].contains("5.0 blocks/s | ETA 2s"),
+            "{}",
+            emitted[0]
+        );
+        // Verify pass uses full 50 blocks / 5s => 10.0 blocks/s, 50 remaining => 5s ETA.
+        assert!(
+            emitted[1].contains("50/100 blocks (50.0%)"),
+            "{}",
+            emitted[1]
+        );
+        assert!(
+            emitted[1].contains("10.0 blocks/s | ETA 5s"),
+            "{}",
+            emitted[1]
+        );
     }
 
     #[test]
