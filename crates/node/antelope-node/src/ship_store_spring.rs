@@ -52,9 +52,11 @@ thread_local! {
     /// compress-outside-the-lock path ran instead of the inline fallback.
     pub(crate) static PREFRAMED_APPENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+#[cfg(test)]
 use flate2::Compression;
 #[cfg(test)]
 use flate2::bufread::ZlibDecoder;
+#[cfg(test)]
 use flate2::write::ZlibEncoder;
 use thiserror::Error;
 
@@ -1124,14 +1126,14 @@ pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, S
             .get_or_insert_with(|| zlib_rs::Deflate::new(i32::from(level), true, 15));
         deflater.reset();
         let mut in_pos = 0usize;
-        loop {
+        while in_pos < raw_payload.len() {
             let before_in = deflater.total_in();
             let before_out = deflater.total_out();
             let status = deflater
                 .compress(
                     &raw_payload[in_pos..],
                     scratch,
-                    zlib_rs::DeflateFlush::Finish,
+                    zlib_rs::DeflateFlush::NoFlush,
                 )
                 .map_err(|err| {
                     SpringShipError::Io(io::Error::other(format!(
@@ -1143,10 +1145,28 @@ pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, S
             let produced = (deflater.total_out() - before_out) as usize;
             in_pos += consumed;
             framed.extend_from_slice(&scratch[..produced]);
+            if consumed == 0 && produced == 0 && status != zlib_rs::Status::StreamEnd {
+                return Err(SpringShipError::Io(io::Error::other(
+                    "zlib-rs deflate stalled before input end",
+                )));
+            }
+        }
+        loop {
+            let before_out = deflater.total_out();
+            let status = deflater
+                .compress(&[], scratch, zlib_rs::DeflateFlush::Finish)
+                .map_err(|err| {
+                    SpringShipError::Io(io::Error::other(format!(
+                        "zlib-rs deflate finish failed: {}",
+                        err.as_str()
+                    )))
+                })?;
+            let produced = (deflater.total_out() - before_out) as usize;
+            framed.extend_from_slice(&scratch[..produced]);
             match status {
                 zlib_rs::Status::StreamEnd => break,
                 zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
-                    if consumed == 0 && produced == 0 {
+                    if produced == 0 {
                         return Err(SpringShipError::Io(io::Error::other(
                             "zlib-rs deflate stalled before stream end",
                         )));
@@ -1157,6 +1177,78 @@ pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, S
         Ok(())
     })?;
     Ok(framed)
+}
+
+/// Streaming `zlib-rs` RFC 1950 `Write` adapter used by [`SpringShipCatalog::append_streaming`]
+/// so streamed initial-state entries match [`encode_spring_payload`] byte-for-byte.
+struct ZlibRsStreamWriter<W: Write> {
+    inner: W,
+    deflater: zlib_rs::Deflate,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> ZlibRsStreamWriter<W> {
+    fn new(inner: W, level: u8) -> Self {
+        Self {
+            inner,
+            deflater: zlib_rs::Deflate::new(i32::from(level.min(9)), true, 15),
+            buf: vec![0u8; 64 * 1024],
+        }
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        loop {
+            let before_out = self.deflater.total_out();
+            let status = self
+                .deflater
+                .compress(&[], &mut self.buf, zlib_rs::DeflateFlush::Finish)
+                .map_err(|err| {
+                    io::Error::other(format!("zlib-rs deflate finish failed: {}", err.as_str()))
+                })?;
+            let produced = (self.deflater.total_out() - before_out) as usize;
+            if produced > 0 {
+                self.inner.write_all(&self.buf[..produced])?;
+            }
+            match status {
+                zlib_rs::Status::StreamEnd => return Ok(self.inner),
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
+                    if produced == 0 {
+                        return Err(io::Error::other("zlib-rs deflate stalled during finish"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<W: Write> Write for ZlibRsStreamWriter<W> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let total = buf.len();
+        while !buf.is_empty() {
+            let before_in = self.deflater.total_in();
+            let before_out = self.deflater.total_out();
+            let status = self
+                .deflater
+                .compress(buf, &mut self.buf, zlib_rs::DeflateFlush::NoFlush)
+                .map_err(|err| {
+                    io::Error::other(format!("zlib-rs deflate write failed: {}", err.as_str()))
+                })?;
+            let consumed = (self.deflater.total_in() - before_in) as usize;
+            let produced = (self.deflater.total_out() - before_out) as usize;
+            if produced > 0 {
+                self.inner.write_all(&self.buf[..produced])?;
+            }
+            buf = &buf[consumed..];
+            if consumed == 0 && produced == 0 && status != zlib_rs::Status::StreamEnd {
+                return Err(io::Error::other("zlib-rs deflate stalled during write"));
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// `Write` adapter counting the bytes accepted by `inner` (PRR-061 streaming appends).
@@ -2497,7 +2589,7 @@ impl SpringShipCatalog {
             sub_header[0..4].copy_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
             log_file.write_all(&sub_header)?;
             let compressed = CountingWriter::new(BufWriter::with_capacity(1 << 20, &mut *log_file));
-            let mut encoder = ZlibEncoder::new(compressed, Compression::new(u32::from(level)));
+            let mut encoder = ZlibRsStreamWriter::new(compressed, level);
             let uncompressed = {
                 let mut raw = CountingWriter::new(&mut encoder);
                 write_payload(&mut raw)?;
