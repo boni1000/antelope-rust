@@ -31,7 +31,7 @@ use antelope_node::disk_guard::DiskGuardConfig;
 use antelope_node::genesis::{parse_and_resolve_genesis_str, write_genesis_v8_snapshot_atomic};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
-use antelope_node::repack::{RepackFormat, RepackShipOptions, repack_ship};
+use antelope_node::repack::{RepackFormat, RepackShipOptions, RepackVerifyMode, repack_ship};
 use antelope_node::replay::ReplayBackendKind;
 use antelope_node::ship_server::ShipBlockRecord;
 use antelope_node::ship_store::{
@@ -473,7 +473,7 @@ fn ship_store_corrupt_identity_fails_closed_for_all_openers_and_tools() {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: true,
-                verify_after: false,
+                verify: RepackVerifyMode::Off,
                 disk_guard: DiskGuardConfig::disabled(),
             })
             .is_err(),
@@ -666,7 +666,7 @@ fn ship_store_read_only_tools_verify_but_never_stamp() {
         archive_dir: None,
         zlib_level: 1,
         include_raw_block: true,
-        verify_after: true,
+        verify: RepackVerifyMode::Full,
         disk_guard: DiskGuardConfig::disabled(),
     })
     .unwrap();
@@ -692,7 +692,7 @@ fn ship_store_read_only_tools_verify_but_never_stamp() {
         archive_dir: None,
         zlib_level: 1,
         include_raw_block: true,
-        verify_after: true,
+        verify: RepackVerifyMode::Full,
         disk_guard: DiskGuardConfig::disabled(),
     })
     .unwrap();

@@ -47,7 +47,7 @@ use crate::producer::{
 use crate::profile_registry::{NodeProfileConfigView, ProfileModule, ProfileRegistry};
 use crate::progress::{DEFAULT_PROGRESS_INTERVAL, ProgressReporter};
 use crate::repack::{
-    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions,
+    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions, RepackVerifyMode,
     repack_blocks_with_progress, repack_blocks_with_progress_and_jobs, repack_ship_with_progress,
     repack_ship_with_progress_and_jobs,
 };
@@ -447,9 +447,21 @@ pub struct BlocksRepackArgs {
     #[arg(long, value_name = "HEX")]
     pub chain_id: Option<String>,
 
-    /// Re-open destination read-only and verify every retained block's ID and SHA-256 digest.
-    #[arg(long, default_value_t = false)]
-    pub verify: bool,
+    /// Post-repack check.
+    ///
+    /// Bare `--verify` (or `--verify=digest`) hashes the bytes read during conversion into
+    /// stride-clipped windows and phase 2 reads only `--dst`. `--verify=full` re-reads `--src`
+    /// and `--dst` independently. Digest checks the destination against what was read; full also
+    /// re-checks the source.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "digest",
+        require_equals = true
+    )]
+    pub verify: Option<RepackVerifyArg>,
 
     /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
     /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
@@ -752,9 +764,22 @@ pub struct ShipRepackArgs {
     #[arg(long, default_value_t = false)]
     pub no_raw_block: bool,
 
-    /// Re-open destination read-only and verify every retained block's ID and per-stream SHA-256.
-    #[arg(long, default_value_t = false)]
-    pub verify: bool,
+    /// Post-repack check.
+    ///
+    /// Bare `--verify` (or `--verify=digest`) hashes the bytes read during conversion into
+    /// stride-clipped windows and phase 2 reads only `--dst`. `--verify=full` re-reads `--src`
+    /// and `--dst` independently. Digest checks the destination against what was read; full also
+    /// re-checks the source. SHiP records are not self-verifying, so a bad source read is only
+    /// caught by `--verify=full`.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "digest",
+        require_equals = true
+    )]
+    pub verify: Option<RepackVerifyArg>,
 
     /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
     /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
@@ -3467,6 +3492,23 @@ pub async fn run_with_registry(cli: Cli, registry: &ProfileRegistry<'_>) -> Resu
     }
 }
 
+/// `blocks repack` / `ship repack` verification mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RepackVerifyArg {
+    /// Hash source bytes during conversion; phase 2 reads only the destination.
+    Digest,
+    /// Re-read source and destination independently.
+    Full,
+}
+
+fn repack_verify_mode(flag: Option<RepackVerifyArg>) -> RepackVerifyMode {
+    match flag {
+        None => RepackVerifyMode::Off,
+        Some(RepackVerifyArg::Digest) => RepackVerifyMode::Digest,
+        Some(RepackVerifyArg::Full) => RepackVerifyMode::Full,
+    }
+}
+
 fn format_repack_summary(
     kind: &str,
     from: RepackFormat,
@@ -3550,7 +3592,7 @@ async fn run_blocks_cmd(args: BlocksArgs, registry: &ProfileRegistry<'_>) -> Res
                 max_retained_files: repack_args.max_retained_files,
                 archive_dir: repack_args.archive_dir,
                 chain_id,
-                verify_after: repack_args.verify,
+                verify: repack_verify_mode(repack_args.verify),
                 disk_guard,
             };
             let report = if repack_args.jobs == 1 {
@@ -3687,7 +3729,7 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 archive_dir: repack_args.archive_dir,
                 zlib_level: repack_args.zlib_level,
                 include_raw_block: !repack_args.no_raw_block,
-                verify_after: repack_args.verify,
+                verify: repack_verify_mode(repack_args.verify),
                 disk_guard,
             };
             let report = if repack_args.jobs == 1 {
@@ -6240,6 +6282,111 @@ default_key_prefix = "EOS"
         )
         .expect("disabled disk guard must bypass full mock disk");
         assert!(default_manifest.is_file());
+    }
+
+    #[test]
+    fn repack_verify_flag_defaults_digest_and_full() {
+        let absent = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = absent.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, None);
+        assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Off);
+
+        let bare = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--verify",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = bare.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Digest));
+
+        let digest = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--verify=digest",
+        ])
+        .unwrap();
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Repack(args),
+        })) = digest.command
+        else {
+            panic!("expected ship repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Digest));
+        assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Digest);
+
+        let full = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "spring",
+            "--verify=full",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = full.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Full));
+        assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Full);
+
+        assert!(
+            Cli::try_parse_from([
+                "antelope-node",
+                "blocks",
+                "repack",
+                "--src",
+                "src",
+                "--dst",
+                "dst",
+                "--to",
+                "native-v2",
+                "--verify=bogus",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

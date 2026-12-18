@@ -45,7 +45,7 @@ use antelope_node::disk_guard::DiskGuardConfig;
 use antelope_node::genesis::{parse_and_resolve_genesis_str, write_genesis_v8_snapshot_atomic};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
-use antelope_node::repack::{RepackBlocksOptions, RepackFormat, repack_blocks};
+use antelope_node::repack::{RepackBlocksOptions, RepackFormat, RepackVerifyMode, repack_blocks};
 use antelope_node::replay::{ReplayBackendKind, ReplayConfig, ReplaySource, run_replay};
 use antelope_node::ship_server::ShipBlockRecord;
 use antelope_node::ship_store::{
@@ -342,7 +342,7 @@ fn make_repack_blocks_opts(
         max_retained_files: None,
         archive_dir: None,
         chain_id: None,
-        verify_after: false,
+        verify: RepackVerifyMode::Off,
         disk_guard: DiskGuardConfig::disabled(),
     }
 }
@@ -1300,7 +1300,7 @@ fn repack_blocks_and_repair_block_log_identity_invariants() {
 
     let dst_v2 = tmp.path().join("repack_dst_v2");
     let mut opts = make_repack_blocks_opts(&src_v1, &dst_v2, RepackFormat::NativeV2);
-    opts.verify_after = true;
+    opts.verify = RepackVerifyMode::Full;
     let report = repack_blocks(&opts).expect("repack stamped NativeV1 -> NativeV2");
     assert_eq!(report.verified_blocks, 12);
     assert_eq!(
