@@ -180,7 +180,7 @@ From a read of the execution path on current `main`. None of these is a design c
 ## 8. Tests the feature must pass before activation
 
 - Differential: every engine tier and lockstep give identical results, traces and RAM deltas for the same call tree, at every depth up to the limit.
-- RAM: stored, updated and removed rows in a callee are billed and refunded exactly; a foreign payer traps; the transaction-end check still fails an over-quota account.
+- RAM: stored, updated and removed rows in a callee are billed and refunded exactly, also when the store and the remove are in different transactions and only one of them is in a call; a foreign payer traps; the transaction-end check still fails an over-quota account.
 - RAM allowance: charged to the caller up to the cap and not one byte over; zero by default; not usable by a nested callee; restored on rollback.
   - A grant of exactly the bytes an operation adds passes and one byte less traps, with row, table and secondary-index overhead counted (appendix C.4).
   - The getter returns `0` in an action. A read-only callee reads its caller's pending value and cannot spend it; frames above it read `0`.
