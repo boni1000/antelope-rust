@@ -1527,6 +1527,9 @@ fn seed_account<B: FinalizedBackend>(
         vm_type: 0,
         vm_version: 0,
     })?;
+    // Spring `create_native_account` charges the account and its two authorities.
+    let ram_usage =
+        antelope_chain::chain_newaccount_ram_delta(&owner_auth, &active_auth).unsigned_abs();
     let owner_perm = well_known_name("owner").as_u64();
     let active_perm = well_known_name("active").as_u64();
     for (perm, parent, auth) in [
@@ -1564,7 +1567,7 @@ fn seed_account<B: FinalizedBackend>(
             value_ex: 0,
             consumed: 0,
         },
-        ram_usage: 0,
+        ram_usage,
     })?;
     Ok(())
 }
@@ -1873,17 +1876,10 @@ pub fn seed_legacy_genesis_chain_state<B: FinalizedBackend>(
             active.authority.clone(),
             account.privileged,
         )?;
-        // Spring create_native_account charges the two authorities and the account
-        // overhead. The historical system ABI itself is installed free of RAM charges.
-        antelope_chain::add_pending_ram_usage(
-            state,
-            account.name,
-            antelope_chain::chain_newaccount_ram_delta(&owner.authority, &active.authority),
-            GENESIS_BLOCK_NUM,
-        )?;
         if account.name == sys.system_account {
             // libraries/chain/eosio_contract_abi_bin.cpp, the fixed genesis ABI
-            // retained by Spring for consensus with EOSIO 1.7 and 1.8.
+            // retained by Spring for consensus with EOSIO 1.7 and 1.8. It is
+            // installed free of RAM charges.
             state.put_account(&AccountRow {
                 name: account.name.as_u64(),
                 creation_date: slot,
@@ -2826,11 +2822,11 @@ mod tests {
             let out_path = tmp.path().join(fname);
             let report = write_genesis_v8_snapshot_atomic(&resolved, &out_path).unwrap();
             // Golden uncompressed v8 bytes (includes Spring reserved permission ID 0,
-            // `prod.major` / `prod.minor` and canonical sorted `whitelisted_intrinsics`;
-            // Issue #203).
+            // `prod.major` / `prod.minor`, RAM of the genesis accounts and canonical sorted
+            // `whitelisted_intrinsics`; Issue #203).
             assert_eq!(
                 report.uncompressed_sha256,
-                "4bfdb7702cb35349d23711e23d5e652810071f0fc95923aefe65844454db4679"
+                "8493f8872eb61ee7f954a46acf324513fddfefef970ab27da6c94dde41543611"
             );
             assert_eq!(report.genesis_block_num, 1);
             assert_eq!(report.chain_id, resolved.chain_id.to_string());
@@ -2980,6 +2976,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows(&state), seeded);
+    }
+
+    /// With no RAM in use, an account could not replace an authority by one that needs less.
+    #[test]
+    fn savanna_genesis_charges_ram_like_the_legacy_genesis() {
+        let (resolved, legacy) = savanna_and_legacy_genesis();
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_genesis_chain_state(&mut state, &resolved).unwrap();
+        let mut spec = resolved.spec.clone();
+        spec.network.chain_id = resolved.chain_id;
+        let mut legacy_state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_legacy_genesis_chain_state(&mut legacy_state, &spec, &legacy).unwrap();
+
+        let ram = |state: &ChainState<_>, name: &str| {
+            state
+                .get_resource_usage(well_known_name(name).as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage
+        };
+        // 2048 for the account, 288 for each permission and 50 for each K1 key.
+        assert_eq!(ram(&legacy_state, "eosio"), 2_724);
+        assert_eq!(ram(&state, "eosio"), 2_724);
+        assert_eq!(ram(&state, "producer1"), 2_724);
+        assert_eq!(ram(&legacy_state, "eosio.null"), 2_624);
+        assert_eq!(ram(&state, "eosio.null"), 2_624);
     }
 
     #[test]
