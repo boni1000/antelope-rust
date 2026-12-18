@@ -1747,9 +1747,32 @@ pub fn seed_genesis_chain_state<B: FinalizedBackend>(
             creation_slot,
             permission_times,
             unsatisfiable_authority(),
-            prods_active_auth,
+            prods_active_auth.clone(),
             false,
         )?;
+        // Spring updates these two on every block (`update_producers_authority`) and cannot
+        // apply a block without them.
+        let majority = well_known_name("prod.major");
+        let minority = well_known_name("prod.minor");
+        for (name, parent, threshold) in [
+            (majority, active_perm_name, n / 2 + 1),
+            (minority, majority, n / 3 + 1),
+        ] {
+            put_chain_permission(
+                state,
+                &ChainPermissionRow {
+                    owner: prods_name.as_u64(),
+                    name: name.as_u64(),
+                    parent: parent.as_u64(),
+                    last_updated: permission_times.0,
+                    last_used: permission_times.1,
+                    auth: Authority {
+                        threshold,
+                        ..prods_active_auth.clone()
+                    },
+                },
+            )?;
+        }
     }
 
     let null_name = sys.null_account;
@@ -2802,11 +2825,12 @@ mod tests {
         for fname in ["genesis.bin", "genesis.bin.gz"] {
             let out_path = tmp.path().join(fname);
             let report = write_genesis_v8_snapshot_atomic(&resolved, &out_path).unwrap();
-            // Golden uncompressed v8 bytes (includes Spring reserved permission ID 0 and
-            // canonical sorted `whitelisted_intrinsics`; Issue #203).
+            // Golden uncompressed v8 bytes (includes Spring reserved permission ID 0,
+            // `prod.major` / `prod.minor` and canonical sorted `whitelisted_intrinsics`;
+            // Issue #203).
             assert_eq!(
                 report.uncompressed_sha256,
-                "d8dfe877f3b7fcd4f9f1b278d557dbfe094b2905c28d33841631bad607ed3134"
+                "4bfdb7702cb35349d23711e23d5e652810071f0fc95923aefe65844454db4679"
             );
             assert_eq!(report.genesis_block_num, 1);
             assert_eq!(report.chain_id, resolved.chain_id.to_string());
@@ -2876,6 +2900,86 @@ mod tests {
             assert_eq!(ctrl.head().block_id, resolved.genesis_block_id());
             assert_eq!(ctrl.chain_id(), resolved.chain_id);
         }
+    }
+
+    /// A Savanna genesis with `producer1` to `producer4`, and the legacy genesis of the same file.
+    fn savanna_and_legacy_genesis() -> (ResolvedGenesis, LegacySpringGenesisState) {
+        let producers = (1..=4u8)
+            .map(|i| {
+                format!(
+                    r#"{{ "producer_name": "producer{i}", "block_signing_key": "{}" }}"#,
+                    det_k1(i).1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let json = format!(
+            r#"{{
+                "initial_timestamp": "2026-12-10T00:00:00.000",
+                "initial_key": "{}",
+                "savanna": {{
+                    "initial_finalizers": [
+                        {{ "description": "fin-0", "weight": 1, "public_key": "{}" }}
+                    ],
+                    "initial_producers": [{producers}]
+                }}
+            }}"#,
+            det_k1(0x77).1,
+            det_bls(0x88)
+        );
+        let resolved = parse_and_resolve_genesis_str(&json, &test_spec(), &[]).unwrap();
+        let legacy = build_legacy_spring_genesis_state(
+            resolved.spring_genesis.clone(),
+            resolved.chain_id,
+            resolved.genesis_slot,
+            &resolved.spec.identity,
+        )
+        .unwrap();
+        (resolved, legacy)
+    }
+
+    /// Spring's `update_producers_authority` looks up `active`, `prod.major` and `prod.minor` of
+    /// `eosio.prods` on every block and fails if one is missing.
+    #[test]
+    fn savanna_genesis_has_every_permission_of_the_legacy_genesis() {
+        let (resolved, legacy) = savanna_and_legacy_genesis();
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        seed_genesis_chain_state(&mut state, &resolved).unwrap();
+        for account in &legacy.accounts {
+            for permission in &account.permissions {
+                let row = antelope_chain::get_chain_permission(
+                    &state,
+                    account.name.as_u64(),
+                    permission.name.as_u64(),
+                )
+                .unwrap()
+                .unwrap_or_else(|| panic!("{}@{} is missing", account.name, permission.name));
+                assert_eq!(row.parent, permission.parent.map_or(0, Name::as_u64));
+            }
+        }
+
+        // The authorities are already those of the first block after genesis: thresholds 3, 3, 2.
+        let prods = well_known_name("eosio.prods");
+        let rows = |state: &ChainState<_>| {
+            ["active", "prod.major", "prod.minor"].map(|name| {
+                antelope_chain::get_chain_permission(
+                    state,
+                    prods.as_u64(),
+                    well_known_name(name).as_u64(),
+                )
+                .unwrap()
+                .unwrap()
+            })
+        };
+        let seeded = rows(&state);
+        assert_eq!(seeded.each_ref().map(|row| row.auth.threshold), [3, 3, 2]);
+        antelope_chain::update_producers_authority_for(
+            &mut state,
+            prods,
+            &resolved.initial_producers,
+        )
+        .unwrap();
+        assert_eq!(rows(&state), seeded);
     }
 
     #[test]
@@ -3409,8 +3513,13 @@ mod tests {
             assert!(saw_protocol_state, "{label}: missing protocol_state_object");
 
             // 1 reserved permission + 2 permissions (owner, active) for each of the 7 accounts
-            // (system_account, <prefix>prods, <prefix>null, proda..prodd).
-            assert_eq!(perm_rows.len(), 1 + 7 * 2, "{label}: permission row count");
+            // (system_account, <prefix>prods, <prefix>null, proda..prodd) + `prod.major` and
+            // `prod.minor` of <prefix>prods.
+            assert_eq!(
+                perm_rows.len(),
+                1 + 7 * 2 + 2,
+                "{label}: permission row count"
+            );
 
             // Spring `authorization_manager.cpp:66-75` reserved permission 0 invariants.
             let p0 = &perm_rows[0];
