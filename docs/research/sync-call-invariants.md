@@ -4,6 +4,8 @@ Status: locked on 2026-12-12 as the basis for implementation. Every question tha
 
 Amended on 2026-12-13: D7 (how state history carries calls) and A7 (privileged callees). Both amendments are listed at the end of section 10. Appendices B to E were adopted the same day (section 11).
 
+Amended on 2026-12-17: appendix C (its section C.8 lists the changes), the context-free cell of `get_call_return_value` in section 1, a note under R5 and four entries in section 8. Listed at the end of section 10.
+
 From here the invariants in sections 2 to 6 change only by a recorded amendment, reviewed like code. The items in section 11 are still to be specified, each as an appendix reviewed before the code that depends on it. Section 12 is the build order.
 
 This states what must always hold for synchronous contract-to-contract calls in antelope-rust, as a runtime-gated protocol feature. For each area it gives what Spring does, what is kept, what is changed and why. The questions that had to be answered before implementation are collected at the end with their answers; most of them cannot be changed after activation without a second protocol feature.
@@ -21,7 +23,7 @@ Interface, unchanged in this proposal:
 | Host function | Available in | Meaning |
 |---|---|---|
 | `call(receiver: i64, flags: i64, data_ptr, data_len) -> i64` | actions and calls, not context-free | `>= 0` return size; `-1` no account or no code; `-2` no valid entry point; `-3` invalid status from callee (any value that is neither `0` nor `<= -10000`, positive values included); `<= -10000` callee's own status |
-| `get_call_return_value(ptr, len) -> i32` | actions and calls | copies up to `len`, returns total size |
+| `get_call_return_value(ptr, len) -> i32` | actions and calls, not context-free | copies up to `len`, returns total size |
 | `get_call_data(ptr, len) -> i32` | calls only | same |
 | `set_call_return_value(ptr, len)` | calls only | later call overwrites |
 
@@ -137,6 +139,7 @@ Use cases that need R2: callbacks into the lender in a flash loan, and hooks tha
 
 **Iterators and caches**
 - R5. An iterator handle in any frame never yields a row that no longer exists and never yields a stale value. After a call returns, a read through a caller's handle sees current state; a handle to an erased row traps deterministically. The same holds for table handles and end iterators when the table itself was removed, and when it was removed and created again within the call.
+  - R5 covers the host's handles, not a contract's own memory. CDT's `multi_index` keeps rows it has loaded inside the contract, and a callee's writes do not update them; a caller that read a row before a read-write call must find it again after the call to see the callee's change.
 - R6. Every internal cache a frame holds about another contract's tables (payer, row counts, end iterators) is invalid after a read-write call returns. This is an implementation rule that follows from R5; our per-action table caches are not shared across frames today.
 
 ## 6. Determinism, traces and gating
@@ -179,6 +182,10 @@ From a read of the execution path on current `main`. None of these is a design c
 - Differential: every engine tier and lockstep give identical results, traces and RAM deltas for the same call tree, at every depth up to the limit.
 - RAM: stored, updated and removed rows in a callee are billed and refunded exactly; a foreign payer traps; the transaction-end check still fails an over-quota account.
 - RAM allowance: charged to the caller up to the cap and not one byte over; zero by default; not usable by a nested callee; restored on rollback.
+  - A grant of exactly the bytes an operation adds passes and one byte less traps, with row, table and secondary-index overhead counted (appendix C.4).
+  - The getter returns `0` in an action. A read-only callee reads its caller's pending value and cannot spend it; frames above it read `0`.
+- Payers of existing rows (stage 3): in a call, growing a row paid by a third party traps and shrinking it refunds that payer; growing a row paid by the caller counts against the allowance; growing one paid by the callee is allowed (appendix C.3).
+- Action-only functions: each function appendix C.1 lists traps in a frame above 0, and `get_call_return_value` traps in a context-free action.
 - Entry point: the export must have exactly the type `(i64, i64, i32) -> i64`; a missing export and an export of any other type both return `-2`, and deploying such code is accepted.
 - Queued inline actions: order across frames matches call order; dropped on rollback; refused in a read-only frame; authorised against the callee, not the caller; `get_sender` in the queued action is the callee.
 - Rollback: a callee that writes, calls a child that writes, and returns an error leaves nothing; the same with status 0 leaves everything.
@@ -186,6 +193,7 @@ From a read of the execution path on current `main`. None of these is a design c
 - Iterators: caller iterates, callee erases the row, caller's next use traps on every engine; callee modifies, caller reads the new value.
 - Limits: depth, data size, return size, calls per transaction and total bytes, each at the limit and one over.
 - Node resources: exhausted instance pool, low native stack and a cold compile inside a call all give the normal result.
+- Deadline (stage 2): a deadline hit at any depth ends the transaction with the deadline error on every engine tier, and the next transaction runs the same caller and callee normally.
 - Gating: imports rejected at `setcode` before activation; parameters unsettable before activation; replay across the activation block.
 - Restart: activation, restart, call. Spring crashed here twice.
 
@@ -221,6 +229,16 @@ Amendments, decided on 2026-12-13:
 |---|---|---|
 | D7 | calls are carried in a separate state-history stream, not in a new action-trace variant | the trace log stores one encoding per block; a new variant would need a second encoding, or re-encoding for every client that did not ask for calls |
 | A7 | a privileged callee has no exemption from the payer rule (A8) inside a call frame | a call frame carries no authorizations, so an exemption would let a privileged callee charge accounts that never consented; an action or a queued inline action remains available for that |
+
+Amendments, decided on 2026-12-17, after the contract-side review of appendix C:
+
+| Invariant | Amendment | Main reason |
+|---|---|---|
+| A8, appendix C | `get_call_ram_allowance` returns `0` in an action instead of trapping | an action has no caller to charge, and one helper can then serve actions and calls |
+| A6, section 1 | `get_call_return_value` traps in a context-free action | a context-free action cannot call; Spring traps |
+| A8, appendix C | the units of the allowance, read-only frames, growth of rows paid by a third party, and the functions a call frame cannot use are written down | each followed from the adopted text; contract authors and the test tables need them stated |
+| R5 | a note that contract-side caches such as `multi_index` are not covered | the CDT review found callers that would read a stale row |
+| Section 8 | tests for the above, and for a deadline hit inside a nested call | each is a boundary an implementation can get wrong |
 
 Use cases the design is sized for, in order of value: on-chain quotes and oracle reads; try-and-fall-back routing; swap hooks; flash loans and flash swaps; deposits proven through action proofs.
 
