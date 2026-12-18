@@ -6372,6 +6372,30 @@ default_key_prefix = "EOS"
         assert_eq!(args.verify, Some(RepackVerifyArg::Full));
         assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Full);
 
+        let with_jobs = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--verify",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = with_jobs.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Digest));
+        assert_eq!(args.jobs, 4);
+
         assert!(
             Cli::try_parse_from([
                 "antelope-node",

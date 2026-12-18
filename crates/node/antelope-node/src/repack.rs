@@ -58,7 +58,8 @@ use crate::ship_store_spring::{
     SpringShipStoreConfig, block_num_from_id, is_ship_magic,
 };
 use crate::zstd_segment::{
-    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_CHUNK_TOTAL_PAYLOAD_BYTES, MAX_FRAME_BLOCKS,
+    BLOCK_ZSEG_MAGIC, DEFAULT_CHUNK_CACHE_BYTES, DEFAULT_CHUNK_CACHE_ENTRIES, DEFAULT_FRAME_BLOCKS,
+    DEFAULT_MAX_OPEN_SEGMENTS, MAX_CHUNK_TOTAL_PAYLOAD_BYTES, MAX_FRAME_BLOCKS,
     MAX_ZSTD_SHIP_PAYLOAD_BYTES, PreparedBulkChunk, SHIP_ZSEG_MAGIC, SegmentKind, StreamMask,
     TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
 };
@@ -3554,6 +3555,10 @@ enum BlocksSource {
 
 impl BlocksSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        Self::open_ro_with_jobs(dir, format, 1)
+    }
+
+    fn open_ro_with_jobs(dir: &Path, format: RepackFormat, jobs: usize) -> Result<Self> {
         // Read-only open verifies `block_identity.bin` if present (fail closed on corruption)
         // and never stamps an unstamped directory.
         let _ = BlockLog::read_persisted_identity(dir)?;
@@ -3561,6 +3566,7 @@ impl BlocksSource {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1BlockReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {
                 let mut cfg = ZstdSegmentConfig::blocks_default();
+                scale_verify_read_cache(&mut cfg, jobs);
                 let retained_sub = dir.join("retained");
                 if !dir_has_rotated_segments(dir, &["blocks"], "zblk")?
                     && dir_has_rotated_segments(&retained_sub, &["blocks"], "zblk")?
@@ -3843,6 +3849,21 @@ impl RepackVerifyMode {
 /// 443 million blocks is about 27k windows, ~865 KiB of SHA-256 digests.
 pub(crate) const VERIFY_DIGEST_WINDOW_BLOCKS: u32 = 16_384;
 
+/// Gives each parallel verify worker its own decoded chunk and segment handle.
+///
+/// The default cache is 8 entries. Above that, workers on disjoint windows evict each other
+/// and re-decompress the same NativeV2 chunk. Bytes scale with the entry count and stop at 256 MiB.
+fn scale_verify_read_cache(cfg: &mut ZstdSegmentConfig, jobs: usize) {
+    let jobs = jobs.clamp(1, MAX_REPACK_JOBS);
+    let entries = DEFAULT_CHUNK_CACHE_ENTRIES.max(jobs);
+    let per_entry = DEFAULT_CHUNK_CACHE_BYTES / DEFAULT_CHUNK_CACHE_ENTRIES.max(1);
+    cfg.chunk_cache_entries = entries;
+    cfg.max_open_segments = DEFAULT_MAX_OPEN_SEGMENTS.max(jobs);
+    cfg.chunk_cache_bytes = per_entry
+        .saturating_mul(entries)
+        .clamp(DEFAULT_CHUNK_CACHE_BYTES, 256 * 1024 * 1024);
+}
+
 /// Stride-clipped windows of at most [`VERIFY_DIGEST_WINDOW_BLOCKS`].
 ///
 /// A window never crosses a stride boundary. Except at a stride clip or the range end, its
@@ -4048,16 +4069,28 @@ fn finalize_sha(hasher: Sha256) -> [u8; 32] {
     sha
 }
 
-fn destination_verify_span(
-    dst_first: Option<u32>,
-    dst_last: Option<u32>,
+struct DestinationSpan {
+    first: Option<u32>,
+    last: Option<u32>,
     max_retained_files: Option<u32>,
     stride: u32,
     range_first: u32,
     range_last: u32,
+}
+
+fn destination_verify_span(
+    span: DestinationSpan,
     dst_dir: &Path,
     what: &str,
 ) -> Result<Option<(u32, u32)>, RepackError> {
+    let DestinationSpan {
+        first: dst_first,
+        last: dst_last,
+        max_retained_files,
+        stride,
+        range_first,
+        range_last,
+    } = span;
     if max_retained_files == Some(0)
         && stride > 0
         && range_last.is_multiple_of(stride)
@@ -4098,8 +4131,8 @@ fn destination_verify_span(
     Ok(Some((actual_first, actual_last)))
 }
 
-fn retained_windows<'a>(
-    table: &'a WindowDigestTable,
+fn retained_windows(
+    table: &WindowDigestTable,
     actual_first: u32,
     actual_last: u32,
 ) -> Result<Vec<(u32, u32, [u8; 32])>, RepackError> {
@@ -4157,19 +4190,14 @@ where
     if windows.is_empty() {
         return Ok(0);
     }
-    let run_one = |index: usize| {
-        let (first, last, sha) = windows[index];
-        check(first, last, sha)
-    };
     if jobs <= 1 || windows.len() == 1 {
         let mut verified = 0u64;
-        for index in 0..windows.len() {
-            run_one(index)?;
-            let (first, last, _) = windows[index];
-            for bn in first..=last {
-                verified += 1;
-                on_block(bn);
-            }
+        for (first, last, sha) in windows {
+            check(*first, *last, *sha)?;
+            verified += u64::from(last - first).saturating_add(1);
+            // Report the window end. Reporting `first` would bill the whole window's elapsed
+            // time against one block and blow up the ETA.
+            on_block(*last);
         }
         return Ok(verified);
     }
@@ -4224,10 +4252,8 @@ where
                 match result {
                     Ok(()) => {
                         let (first, last, _) = windows[next_expected];
-                        for bn in first..=last {
-                            verified += 1;
-                            on_block(bn);
-                        }
+                        verified += u64::from(last - first).saturating_add(1);
+                        on_block(last);
                         next_expected += 1;
                     }
                     Err(err) => {
@@ -4257,14 +4283,16 @@ fn verify_blocks_digest(
     jobs: usize,
 ) -> Result<u64> {
     table.finish()?;
-    let dst = BlocksSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let dst = BlocksSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
     let Some((actual_first, actual_last)) = destination_verify_span(
-        dst.first_block_num(),
-        dst.last_block_num(),
-        opts.max_retained_files,
-        opts.stride,
-        range_first,
-        range_last,
+        DestinationSpan {
+            first: dst.first_block_num(),
+            last: dst.last_block_num(),
+            max_retained_files: opts.max_retained_files,
+            stride: opts.stride,
+            range_first,
+            range_last,
+        },
         &opts.dst_dir,
         "blocks",
     )?
@@ -4353,14 +4381,16 @@ fn verify_ship_digest(
     jobs: usize,
 ) -> Result<u64> {
     table.finish()?;
-    let dst = ShipSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let dst = ShipSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
     let Some((actual_first, actual_last)) = destination_verify_span(
-        dst.first_block_num(),
-        dst.last_block_num(),
-        opts.max_retained_files,
-        opts.stride,
-        range_first,
-        range_last,
+        DestinationSpan {
+            first: dst.first_block_num(),
+            last: dst.last_block_num(),
+            max_retained_files: opts.max_retained_files,
+            stride: opts.stride,
+            range_first,
+            range_last,
+        },
         &opts.dst_dir,
         "SHiP",
     )?
@@ -4447,43 +4477,140 @@ fn maybe_flip_dst_before_verify(dir: &Path) {
     if !FLIP_DST_BEFORE_VERIFY.with(|cell| cell.replace(false)) {
         return;
     }
-    let _ = flip_one_dst_data_byte(dir);
+    reseal_native_v1_payload_flip(dir).expect("reseal a valid payload byte");
 }
 
 #[cfg(test)]
-fn flip_one_dst_data_byte(dir: &Path) -> io::Result<()> {
-    fn consider(best: &mut Option<(PathBuf, u64)>, path: PathBuf, len: u64) {
-        if is_storage_data_file(&path) && best.as_ref().is_none_or(|(_, n)| len > *n) {
-            *best = Some((path, len));
-        }
+fn reseal_native_v1_payload_flip(dir: &Path) -> io::Result<()> {
+    let blocks_log = dir.join("blocks.log");
+    if blocks_log.is_file() {
+        return reseal_blocks_payload(&blocks_log);
     }
-    let mut best = None;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            if let Ok(children) = fs::read_dir(&path) {
-                for child in children.flatten() {
-                    let len = child.metadata().map(|m| m.len()).unwrap_or(0);
-                    consider(&mut best, child.path(), len);
-                }
-            }
-            continue;
-        }
-        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        consider(&mut best, path, len);
+    if dir.join(SHIP_LOG_FILENAME).is_file() {
+        return reseal_ship_payload(dir);
     }
-    let Some((path, len)) = best.filter(|(_, n)| *n > 64) else {
-        return Ok(());
-    };
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no native-v1 blocks.log or ship log to reseal",
+    ))
+}
+
+#[cfg(test)]
+fn reseal_blocks_payload(log_path: &Path) -> io::Result<()> {
     use std::io::{Seek, SeekFrom};
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    file.seek(SeekFrom::Start(len - 1))?;
-    let mut byte = [0u8; 1];
-    file.read_exact(&mut byte)?;
-    byte[0] ^= 0xff;
-    file.seek(SeekFrom::Start(len - 1))?;
-    file.write_all(&byte)?;
+    let mut index = OpenOptions::new()
+        .read(true)
+        .open(log_path.with_file_name("blocks.index"))?;
+    let mut entry = [0u8; NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES];
+    index.read_exact(&mut entry)?;
+    let log_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+    let payload_len = u32::from_le_bytes(entry[8..12].try_into().expect("4 bytes")) as usize;
+    if payload_len < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "block payload too small to flip",
+        ));
+    }
+    let total = NATIVE_V1_BLOCK_REC_HEADER_BYTES + payload_len + NATIVE_V1_BLOCK_REC_TRAILER_BYTES;
+    let mut log = OpenOptions::new().read(true).write(true).open(log_path)?;
+    log.seek(SeekFrom::Start(log_offset))?;
+    let mut buf = vec![0u8; total];
+    log.read_exact(&mut buf)?;
+    let body_end = NATIVE_V1_BLOCK_REC_HEADER_BYTES + payload_len;
+    // Last payload byte is past the signed-block header, so the stored block_id still matches.
+    buf[body_end - 1] ^= 0xff;
+    let crc = crc32_ieee(&buf[..body_end]).to_le_bytes();
+    buf[body_end..].copy_from_slice(&crc);
+    log.seek(SeekFrom::Start(log_offset))?;
+    log.write_all(&buf)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn reseal_ship_payload(dir: &Path) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut index = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(SHIP_INDEX_FILENAME))?;
+    let idx_len = index.metadata()?.len();
+    if idx_len < NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty ship index",
+        ));
+    }
+    let last = idx_len / NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64 - 1;
+    let mut entry = [0u8; NATIVE_V1_SHIP_INDEX_ENTRY_BYTES];
+    index.seek(SeekFrom::Start(
+        last * NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64,
+    ))?;
+    index.read_exact(&mut entry)?;
+    let log_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+    let record_len = u32::from_le_bytes(entry[8..12].try_into().expect("4 bytes")) as usize;
+    let log_path = dir.join(SHIP_LOG_FILENAME);
+    let mut log = OpenOptions::new().read(true).write(true).open(&log_path)?;
+    log.seek(SeekFrom::Start(log_offset))?;
+    let mut buf = vec![0u8; record_len];
+    log.read_exact(&mut buf)?;
+    if record_len < NATIVE_V1_SHIP_REC_HEADER_BYTES + NATIVE_V1_SHIP_REC_TRAILER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ship record too small",
+        ));
+    }
+    let body_end = record_len - NATIVE_V1_SHIP_REC_TRAILER_BYTES;
+    let flags = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
+    let raw_len = u32::from_le_bytes(buf[108..112].try_into().expect("4 bytes"));
+    let traces_len = u32::from_le_bytes(buf[112..116].try_into().expect("4 bytes"));
+    let deltas_len = u32::from_le_bytes(buf[116..120].try_into().expect("4 bytes"));
+    let finality_len = u32::from_le_bytes(buf[120..124].try_into().expect("4 bytes"));
+    let uncompressed = (u64::from(raw_len)
+        + u64::from(traces_len)
+        + u64::from(deltas_len)
+        + u64::from(finality_len)) as usize;
+    let payload = &buf[NATIVE_V1_SHIP_REC_HEADER_BYTES..body_end];
+    let mut logical = if flags & V1_SHIP_FLAG_COMPRESSED_ZLIB != 0 {
+        zlib_decompress_exact_bounded(payload, uncompressed, 0)
+            .map_err(|err| io::Error::other(err.to_string()))?
+    } else {
+        payload.to_vec()
+    };
+    if logical.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty ship payload",
+        ));
+    }
+    let flip_at = logical.len() - 1;
+    logical[flip_at] ^= 0xff;
+    let (on_disk, comp_len) = if flags & V1_SHIP_FLAG_COMPRESSED_ZLIB != 0 {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&logical)?;
+        let compressed = enc.finish()?;
+        let comp_len = u32::try_from(compressed.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recompressed ship payload too large",
+            )
+        })?;
+        (compressed, comp_len)
+    } else {
+        (logical, 0)
+    };
+    let mut rec = buf[..NATIVE_V1_SHIP_REC_HEADER_BYTES].to_vec();
+    rec[124..128].copy_from_slice(&comp_len.to_le_bytes());
+    rec.extend_from_slice(&on_disk);
+    let crc = crc32_ieee(&rec).to_le_bytes();
+    rec.extend_from_slice(&crc);
+    log.seek(SeekFrom::Start(log_offset))?;
+    log.write_all(&rec)?;
+    log.set_len(log_offset + rec.len() as u64)?;
+    entry[8..12].copy_from_slice(&(rec.len() as u32).to_le_bytes());
+    index.seek(SeekFrom::Start(
+        last * NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64,
+    ))?;
+    index.write_all(&entry)?;
     Ok(())
 }
 
@@ -4516,7 +4643,7 @@ fn verify_repacked_blocks_with_progress(
     progress: &mut VerifyProgress<'_>,
     jobs: usize,
 ) -> Result<u64> {
-    let dst = BlocksSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let dst = BlocksSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
 
     // When `max_retained_files == Some(0)` and the final block fell exactly on a stride
@@ -4663,6 +4790,10 @@ enum ShipSource {
 
 impl ShipSource {
     fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        Self::open_ro_with_jobs(dir, format, 1)
+    }
+
+    fn open_ro_with_jobs(dir: &Path, format: RepackFormat, jobs: usize) -> Result<Self> {
         // Read-only open verifies `ship_identity.bin` if present (fail closed on corruption)
         // and never stamps an unstamped directory.
         let _ = ShipDiskStore::read_persisted_identity(dir)?;
@@ -4670,6 +4801,7 @@ impl ShipSource {
             RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1ShipReader::open_ro(dir)?)),
             RepackFormat::NativeV2 => {
                 let mut cfg = ZstdSegmentConfig::ship_default();
+                scale_verify_read_cache(&mut cfg, jobs);
                 let retained_sub = dir.join("retained");
                 if !dir_has_rotated_segments(&retained_sub, &["ship"], "zseg")?
                     && dir_has_rotated_segments(dir, &["ship"], "zseg")?
@@ -5041,7 +5173,7 @@ fn verify_repacked_ship_with_progress(
     progress: &mut VerifyProgress<'_>,
     jobs: usize,
 ) -> Result<u64> {
-    let dst = ShipSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let dst = ShipSource::open_ro_with_jobs(&opts.dst_dir, opts.dst_format, jobs)?;
     let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
 
     if opts.max_retained_files == Some(0)
@@ -8496,7 +8628,7 @@ mod tests {
         assert_eq!(aligned[0], (1, 16_300));
         assert_eq!(aligned[1].0, 16_301);
         for (first, last) in &stride {
-            assert!(*last - *first + 1 <= 50 || *last == 120);
+            assert!(*last - *first < 50 || *last == 120);
             assert!(*first == 1 || (*first - 1).is_multiple_of(50));
         }
         let wide = plan_verify_windows(1, 20_000, 0, 64);
@@ -8504,7 +8636,7 @@ mod tests {
         assert_eq!(wide[1].0, VERIFY_DIGEST_WINDOW_BLOCKS + 1);
         assert!(
             wide.iter()
-                .all(|(a, b)| b - a + 1 <= VERIFY_DIGEST_WINDOW_BLOCKS)
+                .all(|(a, b)| b - a < VERIFY_DIGEST_WINDOW_BLOCKS)
         );
     }
 
@@ -8570,7 +8702,7 @@ mod tests {
             src_dir: src_dir.path().to_path_buf(),
             dst_dir: dst.path().to_path_buf(),
             src_format: RepackFormat::Auto,
-            dst_format: RepackFormat::NativeV2,
+            dst_format: RepackFormat::NativeV1,
             from_block: None,
             to_block: None,
             stride: 0,
@@ -8583,11 +8715,95 @@ mod tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("digest mismatch")
-                || msg.contains("Verification")
-                || msg.contains("corrupt"),
-            "{msg}"
+            msg.contains("digest mismatch"),
+            "expected a window digest mismatch, got {msg}"
         );
+    }
+
+    #[test]
+    fn ship_digest_matches_full_and_rejects_resealed_payload() {
+        let src_dir = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(1, 16, false, None);
+        {
+            let mut store = ShipDiskStore::open(src_dir.path()).unwrap();
+            for rec in &records {
+                let pos = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.replace_or_append_with_lib(rec, pos).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let run = |mode: RepackVerifyMode, jobs: u32, dst_format: RepackFormat| {
+            let dst = TempDir::new().unwrap();
+            let report = repack_ship_with_progress_and_jobs(
+                &RepackShipOptions {
+                    src_dir: src_dir.path().to_path_buf(),
+                    dst_dir: dst.path().to_path_buf(),
+                    src_format: RepackFormat::Auto,
+                    dst_format,
+                    from_block: None,
+                    to_block: None,
+                    stride: 8,
+                    max_retained_files: Some(1),
+                    archive_dir: None,
+                    zlib_level: 1,
+                    include_raw_block: false,
+                    verify: mode,
+                    disk_guard: DiskGuardConfig::disabled(),
+                },
+                ProgressReporter::disabled(),
+                jobs,
+            )
+            .unwrap();
+            assert_eq!(
+                report.verified_blocks, 8,
+                "{mode:?} {dst_format:?} jobs={jobs}"
+            );
+            let tree = collect_tree(dst.path());
+            (dst, tree)
+        };
+        let (_full, full_tree) = run(RepackVerifyMode::Full, 1, RepackFormat::NativeV2);
+        let (_digest, digest_tree) = run(RepackVerifyMode::Digest, 4, RepackFormat::NativeV2);
+        assert_eq!(digest_tree, full_tree);
+
+        let mismatch = TempDir::new().unwrap();
+        arm_flip_dst_before_verify_for_test();
+        let err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: mismatch.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV1,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify: RepackVerifyMode::Digest,
+            disk_guard: DiskGuardConfig::disabled(),
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("digest mismatch"),
+            "expected a SHiP window digest mismatch, got {msg}"
+        );
+    }
+
+    #[test]
+    fn verify_read_cache_grows_with_parallel_jobs() {
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        scale_verify_read_cache(&mut cfg, 16);
+        assert_eq!(cfg.chunk_cache_entries, 16);
+        assert_eq!(cfg.max_open_segments, 16);
+        assert!(cfg.chunk_cache_bytes > DEFAULT_CHUNK_CACHE_BYTES);
+        assert!(cfg.chunk_cache_bytes <= 256 * 1024 * 1024);
+        scale_verify_read_cache(&mut cfg, 1);
+        assert_eq!(cfg.chunk_cache_entries, DEFAULT_CHUNK_CACHE_ENTRIES);
+        assert_eq!(cfg.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
     }
 
     #[test]
