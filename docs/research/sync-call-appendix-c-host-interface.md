@@ -2,6 +2,8 @@
 
 Status: adopted on 2026-12-13. It may still be amended before activation if contract-side review finds a problem with how it is used from CDT. It belongs to [sync-call-invariants.md](sync-call-invariants.md) (v1) and specifies the names, signatures and exact rules left open by A8 and R2. Stage 3 implements the allowance; stage 4 the flag. Nothing here is implemented.
 
+Amended on 2026-12-17 after the contract-side review and the stage 2 to 4 test tables: the getter in an action, context-free actions and the functions a call frame cannot use (C.1), rows a callee grows or shrinks (C.3), the units of the allowance and read-only frames (C.4), and a note for router authors (C.4). C.8 lists the changes. Only the first changes a result that was already specified.
+
 Names, signatures, flag values and status codes below are consensus. After activation they cannot change without another protocol feature.
 
 ## C.1 The host functions under this feature
@@ -11,9 +13,13 @@ The four functions of section 1 are unchanged. Two are added:
 | Host function | Available in | Meaning |
 |---|---|---|
 | `set_call_ram_allowance(bytes: i64)` | actions and calls, not context-free | sets the allowance for the next `call` this frame makes |
-| `get_call_ram_allowance() -> i64` | calls only | bytes this frame may still add to its caller's RAM usage |
+| `get_call_ram_allowance() -> i64` | actions and calls, not context-free | bytes this frame may still add to its caller's RAM usage; `0` in an action |
 
 All six imports are rejected by `setcode` before activation and whitelisted by it (D1). A function used outside the contexts listed traps, as the existing four do.
+
+- `get_call_ram_allowance` in an action (frame 0) returns `0` and does not trap. An action has no caller it could charge, and a helper that reads the allowance can then run in both an action and a call. Amended on 2026-12-17; it trapped before.
+- `get_call_return_value` traps in a context-free action, as `call` does (A6). A context-free action cannot call, so there is nothing to read. Spring registers it with the same `context_aware_check` as `call`; section 1 is corrected to match.
+- In a frame above 0, these functions trap: `read_action_data`, `action_data_size`, `set_action_return_value`, `send_deferred`, `require_recipient` and `send_context_free_inline`. What they read or write belongs to the action, which a call frame cannot reach (appendix A.3; A1, A5). `require_auth`, `require_auth2` and `has_auth` trap there too (section 2). A callee reads its input with `get_call_data` and returns a value with `set_call_return_value`.
 
 CDT emits the original four. A contract that uses the allowance declares the two new imports itself until a CDT release carries them.
 
@@ -42,6 +48,7 @@ Any other payer traps. This is A8, and it holds whether or not the callee's acco
 - The callee names the payer through the existing `payer` argument of the table functions. No new table function is needed.
 - When `sender` and `receiver` are the same account (a self-call), rule 1 applies and no allowance is involved.
 - An operation that does not increase any account's usage is allowed as it is today: an update that shrinks a row, an erase, and a refund to the existing payer of a row.
+- Growing an existing row while keeping its payer charges that payer the extra bytes, and the payer must pass this rule. If it is the frame's `receiver`, growth is allowed. If it is the `sender`, the growth counts against the allowance (C.4). If it is any other account, growth traps. Shrinking such a row is allowed and refunds its payer. Moving a row to a new payer charges the new payer for the whole row, under the same rule.
 - Frame 0 is unchanged. An action or notification follows today's payer rules.
 
 The allowance is not transitive. If A calls B with an allowance and B calls C, C's `sender` is B. C can charge B, up to what B granted, and can never charge A.
@@ -58,6 +65,10 @@ Each frame above 0 holds two numbers: `granted`, fixed when the frame is created
 - `get_call_ram_allowance()` returns `granted - net`, limited to the range of a non-negative `i64`.
 - A trap for exceeding the allowance is a trap, not a status. The callee can avoid it by reading the remaining allowance first.
 - `net` and `granted - net` are computed without overflow for every `granted` up to the largest `i64` and every amount a frame can free. An implementation that tracks them in 64 bits must check every step.
+- **Units.** The bytes counted are the billable bytes the operation adds to or removes from the account's RAM usage, the same figure the transaction-end quota check uses. That is the row's data plus the per-row overhead, plus the table overhead and the secondary-index overhead when the operation creates or removes them. A grant of exactly the bytes an operation adds is enough; one byte less traps.
+- **Read-only frames.** A read-only frame still has the `granted` its caller set, and `get_call_ram_allowance()` returns it, but the frame cannot write and so cannot spend it. Every frame above a read-only frame has `granted = 0`, because the setter is a no-op in a read-only frame (C.2).
+
+**Note for contract authors (not consensus).** A caller that grants an allowance pays for every row its callee charges to it, including rows the callee opens for users. A router or aggregator that calls on behalf of users should grant only what one call needs, and recover the cost from the user in its own action, for example by charging the user before the call. An open-ended allowance lets anyone who can make the router call spend the router's RAM.
 
 ## C.5 Commit, rollback and the transaction check
 
@@ -104,3 +115,12 @@ Decided on 2026-12-13:
 - **The setter in a read-only frame** is a no-op (C.2); a negative value still traps. Trapping was the stricter alternative and would break shared code paths.
 - **Names.** `set_call_ram_allowance` and `get_call_ram_allowance` are final.
 - **Privileged callees** have no exemption from C.3 (amendment to A7, section 10 of the main document).
+
+Amended on 2026-12-17:
+
+- **The getter in an action** returns `0` (C.1). It trapped before. This is the only change to a result that was already specified.
+- **`get_call_return_value` in a context-free action** traps (C.1). Section 1 did not exclude it; Spring traps.
+- **Functions a call frame cannot use** are listed in C.1. This writes down what appendix A.3 already implies.
+- **Units and read-only frames** are stated in C.4. Neither changes the rule.
+- **Growing a row paid by a third party** traps (C.3). This follows from the rule; the case is now written down.
+- **The note for router authors** (C.4) is guidance, not consensus.
