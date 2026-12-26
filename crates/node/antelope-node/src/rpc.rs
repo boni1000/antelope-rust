@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use antelope_crypto::alcor_strings;
 use antelope_primitives::{
-    BlockHeader, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcReader, Name,
-    PackedTransaction, SignedBlockHeader, TimingSpec, TransactionReceipt, TransactionReceiptHeader,
-    TransactionReceiptTrx, TransactionStatus, VarUint32, WireSignature, WireWebAuthnSignature,
+    BlockHeader, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcReader,
+    MAX_WIRE_LMS_SIGNATURE_LEN, Name, PackedTransaction, SignedBlockHeader, TimingSpec,
+    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
+    VarUint32, WireSignature, WireWebAuthnSignature,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Response};
@@ -620,7 +621,9 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
-/// Decodes a Spring `SIG_K1_...`, `SIG_R1_...`, or `SIG_WA_...` Base58-check string into
+/// Decodes a Spring `SIG_K1_...`, `SIG_R1_...`, `SIG_WA_...`, `SIG_EM_...`, `SIG_ED_...`,
+/// `SIG_TR_...`, or post-quantum wire (`SIG_MLDSA_...`, `SIG_MLDSA65_...`, `SIG_FNDSA512_...`,
+/// `SIG_FNDSA1024_...`, `SIG_LMS_...` carrying the 32-byte `key_hint`) string into
 /// [`WireSignature`].
 pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature> {
     if let Some(b58) = s.strip_prefix("SIG_K1_") {
@@ -664,6 +667,67 @@ pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature> {
         return Ok(WireSignature::Tr(alcor_strings::parse_em_signature_body(
             body,
         )?));
+    }
+    // Post-quantum wire signatures carry `key_hint(32) || raw_signature` so accounts can be
+    // resolved by `key_hint`; raw hintless PQ strings remain rejected.
+    if s.starts_with("SIG_MLDSA65_")
+        || s.starts_with("SIG_MLDSA_")
+        || s.starts_with("SIG_FNDSA1024_")
+        || s.starts_with("SIG_FNDSA512_")
+        || s.starts_with("SIG_LMS_")
+    {
+        anyhow::ensure!(
+            s.len() <= MAX_BASE58_INPUT_LEN,
+            "signature string length {} exceeds limit {}",
+            s.len(),
+            MAX_BASE58_INPUT_LEN
+        );
+        anyhow::ensure!(
+            s.trim() == s,
+            "PQ signature string must not contain leading or trailing whitespace"
+        );
+        if s.starts_with("SIG_MLDSA65_") {
+            let (key_hint, sig) = antelope_crypto::mldsa65_wire_signature_from_str(s)?;
+            return Ok(WireSignature::MlDsa65 {
+                key_hint,
+                sig: Box::new(*sig.as_bytes()),
+            });
+        }
+        if s.starts_with("SIG_MLDSA_") {
+            let (key_hint, sig) = antelope_crypto::mldsa_wire_signature_from_str(s)?;
+            return Ok(WireSignature::MlDsa {
+                key_hint,
+                sig: Box::new(*sig.as_bytes()),
+            });
+        }
+        if s.starts_with("SIG_FNDSA1024_") {
+            let (key_hint, sig) = antelope_crypto::fndsa1024_wire_signature_from_str(s)?;
+            return Ok(WireSignature::FnDsa1024 {
+                key_hint,
+                sig: Box::new(*sig.as_bytes()),
+            });
+        }
+        if s.starts_with("SIG_FNDSA512_") {
+            let (key_hint, sig) = antelope_crypto::fndsa512_wire_signature_from_str(s)?;
+            return Ok(WireSignature::FnDsa512 {
+                key_hint,
+                sig: Box::new(*sig.as_bytes()),
+            });
+        }
+        if s.starts_with("SIG_LMS_") {
+            let (key_hint, sig) = antelope_crypto::lms_wire_signature_from_str(s)?;
+            let sig_bytes = sig.to_bytes();
+            anyhow::ensure!(
+                sig_bytes.len() <= MAX_WIRE_LMS_SIGNATURE_LEN,
+                "SIG_LMS signature length {} exceeds limit {}",
+                sig_bytes.len(),
+                MAX_WIRE_LMS_SIGNATURE_LEN
+            );
+            return Ok(WireSignature::Lms {
+                key_hint,
+                sig: sig_bytes,
+            });
+        }
     }
     bail!("unsupported Antelope signature prefix in '{s}'")
 }
@@ -752,6 +816,88 @@ mod tests {
         let parsed = parse_antelope_signature_str(&encoded_zeros).expect("69 leading zero bytes");
         assert_eq!(parsed, WireSignature::K1([0u8; 65]));
         let _ = sig;
+    }
+
+    #[test]
+    fn parses_all_five_pq_wire_signatures_and_rejects_raw_or_malformed() {
+        let mldsa_hint = [0x11u8; 32];
+        let mldsa_sig = antelope_crypto::MlDsaSignature::from_bytes([0x21u8; 4627]);
+        let mldsa_wire = antelope_crypto::mldsa_wire_signature_to_str(&mldsa_hint, &mldsa_sig);
+        assert_eq!(
+            parse_antelope_signature_str(&mldsa_wire).expect("parse SIG_MLDSA_ wire"),
+            WireSignature::MlDsa {
+                key_hint: mldsa_hint,
+                sig: Box::new(*mldsa_sig.as_bytes()),
+            }
+        );
+        assert!(parse_antelope_signature_str(&mldsa_sig.to_sig_string()).is_err());
+
+        let mldsa65_hint = [0x12u8; 32];
+        let mldsa65_sig = antelope_crypto::MlDsa65Signature::from_bytes([0x22u8; 3309]);
+        let mldsa65_wire =
+            antelope_crypto::mldsa65_wire_signature_to_str(&mldsa65_hint, &mldsa65_sig);
+        assert_eq!(
+            parse_antelope_signature_str(&mldsa65_wire).expect("parse SIG_MLDSA65_ wire"),
+            WireSignature::MlDsa65 {
+                key_hint: mldsa65_hint,
+                sig: Box::new(*mldsa65_sig.as_bytes()),
+            }
+        );
+        assert!(parse_antelope_signature_str(&mldsa65_sig.to_sig_string()).is_err());
+
+        let fndsa512_hint = [0x13u8; 32];
+        let fndsa512_sig = antelope_crypto::FnDsa512Signature::from_bytes([0x23u8; 666]);
+        let fndsa512_wire =
+            antelope_crypto::fndsa512_wire_signature_to_str(&fndsa512_hint, &fndsa512_sig);
+        assert_eq!(
+            parse_antelope_signature_str(&fndsa512_wire).expect("parse SIG_FNDSA512_ wire"),
+            WireSignature::FnDsa512 {
+                key_hint: fndsa512_hint,
+                sig: Box::new(*fndsa512_sig.as_bytes()),
+            }
+        );
+        assert!(parse_antelope_signature_str(&fndsa512_sig.to_sig_string()).is_err());
+
+        let fndsa1024_hint = [0x14u8; 32];
+        let fndsa1024_sig = antelope_crypto::FnDsa1024Signature::from_bytes([0x24u8; 1280]);
+        let fndsa1024_wire =
+            antelope_crypto::fndsa1024_wire_signature_to_str(&fndsa1024_hint, &fndsa1024_sig);
+        assert_eq!(
+            parse_antelope_signature_str(&fndsa1024_wire).expect("parse SIG_FNDSA1024_ wire"),
+            WireSignature::FnDsa1024 {
+                key_hint: fndsa1024_hint,
+                sig: Box::new(*fndsa1024_sig.as_bytes()),
+            }
+        );
+        assert!(parse_antelope_signature_str(&fndsa1024_sig.to_sig_string()).is_err());
+
+        let mut lms_state = antelope_crypto::LmsSecretState::from_seed(
+            &[0x33u8; 32],
+            [0x44u8; 16],
+            antelope_crypto::LmsParamSet::H5_W8,
+        )
+        .expect("build LMS H5_W8 tree");
+        let lms_hint = lms_state.public_key().key_hint();
+        let lms_sig = lms_state.sign_next(b"tx-digest").expect("sign LMS");
+        let lms_wire = antelope_crypto::lms_wire_signature_to_str(&lms_hint, &lms_sig);
+        assert_eq!(
+            parse_antelope_signature_str(&lms_wire).expect("parse SIG_LMS_ wire"),
+            WireSignature::Lms {
+                key_hint: lms_hint,
+                sig: lms_sig.to_bytes(),
+            }
+        );
+        assert!(parse_antelope_signature_str(&lms_sig.to_sig_string()).is_err());
+
+        // Reject trailing whitespace, corrupted checksum, and oversized Base58 DoS strings.
+        assert!(parse_antelope_signature_str(&format!("{mldsa65_wire} ")).is_err());
+        assert!(parse_antelope_signature_str(&format!(" {mldsa65_wire}")).is_err());
+        let mut bad_checksum = mldsa65_wire.clone();
+        let last = bad_checksum.pop().unwrap();
+        bad_checksum.push(if last == '1' { '2' } else { '1' });
+        assert!(parse_antelope_signature_str(&bad_checksum).is_err());
+        let oversized = format!("SIG_MLDSA_{}", "1".repeat(MAX_BASE58_INPUT_LEN));
+        assert!(parse_antelope_signature_str(&oversized).is_err());
     }
 
     #[test]
