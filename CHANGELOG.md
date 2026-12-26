@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Performance
 
 - Short `memcpy`, `memmove` and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import. Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.
+- Host functions that read tables, action data or the time, assert, or check authorization now read the deadline clock on the first call of an action and then on every 16th; host functions that write state or notify accounts still read it on every call. `memcpy`, `memmove`, `memset` and `memcmp` calls of up to 4 KiB leave the deadline to the engine's epoch interruption. Local block production and speculative execution only: block validation is unchanged.
 
 ## [0.2.0-beta.9] - 2026-12-24
 
