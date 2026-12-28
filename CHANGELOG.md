@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+
+- HTTP API transaction submission and block formatting now accept and emit wire-form post-quantum signatures (`SIG_MLDSA_`, `SIG_MLDSA65_`, `SIG_FNDSA512_`, `SIG_FNDSA1024_`, `SIG_LMS_` carrying the 32-byte `key_hint`, `#286`). Raw hintless PQ signature strings remain rejected with HTTP `400` / `3010010` (`packed_transaction_type_exception`), and PQ signatures returned by `get_block` now round-trip back through `push_transaction`, `send_transaction`, and `send_transaction2`.
+
 ### Performance
 
 - Short `memcpy`, `memmove` and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import. Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.

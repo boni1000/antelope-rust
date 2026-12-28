@@ -8324,8 +8324,8 @@ pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
         .map_err(|e| key_err(format!("failed decoding WirePublicKey '{trimmed}': {e}")))
 }
 
-/// Formats a [`WireSignature`] into canonical Spring `SIG_K1_`/`SIG_R1_`/`SIG_WA_` notation
-/// using `rs_abieos::AbiHandle::builtin_only()`.
+/// Formats a [`WireSignature`] into canonical Spring `SIG_K1_`/`SIG_R1_`/`SIG_WA_`,
+/// `SIG_EM_`/`SIG_ED_`/`SIG_TR_`, or wire post-quantum (`key_hint || signature`) notation.
 pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
     match sig {
         WireSignature::K1(_) | WireSignature::R1(_) | WireSignature::WebAuthn(_) => {
@@ -8348,20 +8348,30 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
             "SIG_TR_{}",
             alcor_strings::em_signature_body(bytes)
         )),
-        WireSignature::MlDsa { sig, .. } => {
-            Ok(antelope_crypto::MlDsaSignature::from_bytes(**sig).to_sig_string())
+        WireSignature::MlDsa { key_hint, sig } => Ok(antelope_crypto::mldsa_wire_signature_to_str(
+            key_hint,
+            &antelope_crypto::MlDsaSignature::from_bytes(**sig),
+        )),
+        WireSignature::MlDsa65 { key_hint, sig } => {
+            Ok(antelope_crypto::mldsa65_wire_signature_to_str(
+                key_hint,
+                &antelope_crypto::MlDsa65Signature::from_bytes(**sig),
+            ))
         }
-        WireSignature::MlDsa65 { sig, .. } => {
-            Ok(antelope_crypto::MlDsa65Signature::from_bytes(**sig).to_sig_string())
+        WireSignature::FnDsa512 { key_hint, sig } => {
+            Ok(antelope_crypto::fndsa512_wire_signature_to_str(
+                key_hint,
+                &antelope_crypto::FnDsa512Signature::from_bytes(**sig),
+            ))
         }
-        WireSignature::FnDsa512 { sig, .. } => {
-            Ok(antelope_crypto::FnDsa512Signature::from_bytes(**sig).to_sig_string())
+        WireSignature::FnDsa1024 { key_hint, sig } => {
+            Ok(antelope_crypto::fndsa1024_wire_signature_to_str(
+                key_hint,
+                &antelope_crypto::FnDsa1024Signature::from_bytes(**sig),
+            ))
         }
-        WireSignature::FnDsa1024 { sig, .. } => {
-            Ok(antelope_crypto::FnDsa1024Signature::from_bytes(**sig).to_sig_string())
-        }
-        WireSignature::Lms { sig, .. } => antelope_crypto::LmsSignature::from_bytes(sig)
-            .map(|s| s.to_sig_string())
+        WireSignature::Lms { key_hint, sig } => antelope_crypto::LmsSignature::from_bytes(sig)
+            .map(|s| antelope_crypto::lms_wire_signature_to_str(key_hint, &s))
             .map_err(|e| ApiError::Internal(format!("format SIG_LMS signature failed: {e}"))),
     }
 }
@@ -8393,6 +8403,155 @@ mod tests {
         assert_eq!(
             crate::rpc::parse_antelope_signature_str(&sig_text).unwrap(),
             sig
+        );
+    }
+
+    #[test]
+    fn pq_wire_signatures_round_trip_and_work_over_http_api() {
+        let mut lms_state = antelope_crypto::LmsSecretState::from_seed(
+            &[0x55u8; 32],
+            [0x66u8; 16],
+            antelope_crypto::LmsParamSet::H5_W8,
+        )
+        .expect("build LMS H5_W8 tree");
+        let lms_hint = lms_state.public_key().key_hint();
+        let lms_sig = lms_state.sign_next(b"http-api-pq-test").expect("sign LMS");
+
+        let cases: Vec<(&str, WireSignature, String)> = vec![
+            (
+                "SIG_MLDSA_",
+                WireSignature::MlDsa {
+                    key_hint: [0x11; 32],
+                    sig: Box::new([0x21; 4627]),
+                },
+                antelope_crypto::MlDsaSignature::from_bytes([0x21; 4627]).to_sig_string(),
+            ),
+            (
+                "SIG_MLDSA65_",
+                WireSignature::MlDsa65 {
+                    key_hint: [0x12; 32],
+                    sig: Box::new([0x22; 3309]),
+                },
+                antelope_crypto::MlDsa65Signature::from_bytes([0x22; 3309]).to_sig_string(),
+            ),
+            (
+                "SIG_FNDSA512_",
+                WireSignature::FnDsa512 {
+                    key_hint: [0x13; 32],
+                    sig: Box::new([0x23; 666]),
+                },
+                antelope_crypto::FnDsa512Signature::from_bytes([0x23; 666]).to_sig_string(),
+            ),
+            (
+                "SIG_FNDSA1024_",
+                WireSignature::FnDsa1024 {
+                    key_hint: [0x14; 32],
+                    sig: Box::new([0x24; 1280]),
+                },
+                antelope_crypto::FnDsa1024Signature::from_bytes([0x24; 1280]).to_sig_string(),
+            ),
+            (
+                "SIG_LMS_",
+                WireSignature::Lms {
+                    key_hint: lms_hint,
+                    sig: lms_sig.to_bytes(),
+                },
+                lms_sig.to_sig_string(),
+            ),
+        ];
+
+        let mut svc = MockChainService::new();
+        for (prefix, wire_sig, raw_sig_str) in &cases {
+            let formatted = format_wire_signature(wire_sig).expect("format PQ wire signature");
+            assert!(
+                formatted.starts_with(prefix),
+                "expected prefix {prefix}, got {formatted}"
+            );
+            assert_ne!(
+                formatted, *raw_sig_str,
+                "wire PQ signature must include 32-byte key_hint"
+            );
+            assert_eq!(
+                crate::rpc::parse_antelope_signature_str(&formatted)
+                    .expect("parse formatted PQ wire signature"),
+                *wire_sig
+            );
+
+            // Push via push_transaction, send_transaction, and send_transaction2.
+            let trx = json!({
+                "signatures": [formatted],
+                "transaction": sample_transfer_trx()
+            });
+            for (route, payload) in [
+                ("/v1/chain/push_transaction", trx.clone()),
+                ("/v1/chain/send_transaction", trx.clone()),
+                (
+                    "/v1/chain/send_transaction2",
+                    json!({"retry_trx": false, "transaction": trx}),
+                ),
+            ] {
+                let (status, body) = post_json(&svc, route, &payload);
+                assert_eq!(status, 202, "{route} rejected {prefix}: {body}");
+                assert_eq!(
+                    *svc.last_push_signatures.lock().unwrap(),
+                    vec![wire_sig.clone()],
+                    "{route} decoded wrong WireSignature for {prefix}"
+                );
+            }
+
+            // Raw hintless PQ string must still be rejected with 400 / 3010010.
+            let raw_trx = json!({
+                "signatures": [raw_sig_str],
+                "transaction": sample_transfer_trx()
+            });
+            for route in ["/v1/chain/push_transaction", "/v1/chain/send_transaction"] {
+                let (status, body) = post_json(&svc, route, &raw_trx);
+                assert_eq!(status, 400, "{route} must reject raw {prefix}: {body}");
+                assert_eq!(body["error"]["code"], 3_010_010);
+                assert_eq!(body["error"]["name"], "packed_transaction_type_exception");
+            }
+        }
+
+        // get_block returns wire-form PQ signatures (with key_hint) that round-trip straight back
+        // into push_transaction.
+        let pq_tx_sig = cases[1].1.clone();
+        let pq_prod_sig = cases[0].1.clone();
+        svc.sample_block.signed_header.producer_signature = pq_prod_sig.clone();
+        if let TransactionReceiptTrx::Packed(packed) = &mut svc.sample_block.transactions[0].trx {
+            packed.signatures = vec![pq_tx_sig.clone()];
+        }
+        let (status, block_body) = post_json(
+            &svc,
+            "/v1/chain/get_block",
+            &json!({"block_num_or_id": "100"}),
+        );
+        assert_eq!(status, 200, "{block_body}");
+        let block_prod_sig = block_body["producer_signature"]
+            .as_str()
+            .expect("get_block producer_signature string");
+        assert_eq!(
+            crate::rpc::parse_antelope_signature_str(block_prod_sig).unwrap(),
+            pq_prod_sig
+        );
+        let block_tx_sig = block_body["transactions"][0]["trx"]["transaction"]["signatures"][0]
+            .as_str()
+            .or_else(|| block_body["transactions"][0]["trx"]["signatures"][0].as_str())
+            .expect("get_block transaction signature string");
+        assert_eq!(
+            crate::rpc::parse_antelope_signature_str(block_tx_sig).unwrap(),
+            pq_tx_sig
+        );
+        let (status, resend_body) = post_json(
+            &svc,
+            "/v1/chain/push_transaction",
+            &json!({
+                "signatures": [block_tx_sig],
+                "transaction": sample_transfer_trx()
+            }),
+        );
+        assert_eq!(
+            status, 202,
+            "re-submitting get_block PQ sig failed: {resend_body}"
         );
     }
 
@@ -8527,6 +8686,7 @@ mod tests {
         /// `get_account_details` waits for a message (or a hang-up) here first (PRR-064).
         details_gate: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
         last_push_read_only: AtomicBool,
+        last_push_signatures: std::sync::Mutex<Vec<WireSignature>>,
         snapshot_called: AtomicBool,
     }
 
@@ -8628,6 +8788,7 @@ mod tests {
                 account_details: None,
                 details_gate: None,
                 last_push_read_only: AtomicBool::new(false),
+                last_push_signatures: std::sync::Mutex::new(Vec::new()),
                 snapshot_called: AtomicBool::new(false),
             }
         }
@@ -9254,6 +9415,7 @@ mod tests {
             read_only: bool,
         ) -> Result<TransactionTrace, ApiError> {
             self.last_push_read_only.store(read_only, Ordering::SeqCst);
+            *self.last_push_signatures.lock().unwrap() = packed_trx.signatures.clone();
             let trx = packed_trx
                 .unpack_transaction()
                 .map_err(|e| ApiError::BadRequest(e.to_string()))?;
