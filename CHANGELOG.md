@@ -5,14 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.2.0-beta.10] - 2026-12-30
+
+This release lowers per-action WASM and host-call overhead by executing short (1–64 byte) `memcpy`, `memmove`, and `memset` calls inside the contract module (`#282`) and reducing deadline clock reads on cheap host calls during local block production and speculative execution (`#287`), fixes HTTP API acceptance and block formatting for wire-form post-quantum signatures (`#290`, closes `#286`), and keeps the build clean on Rust 1.101 Clippy (`#289`).
+
+### Upgrade & Operator Notes
+
+- **Drop-in upgrade and clean rollback from `v0.2.0-beta.9`:** No new `node-config.toml` keys or storage format changes were introduced in this release.
+- **One-time compiled contract cache rebuild (`#282`):** Because the WASM frontend rewriter now inlines short (1–64 byte) `memcpy`, `memmove`, and `memset` calls inside contract modules, cached `.aclr` compiled contract artifacts are invalidated by the rewriter fingerprint and rebuilt automatically on first use after upgrading. No manual cache purge is required.
+- **Pre-release public-network replay gate (`#282`):** Verified with zero snapshot diffs (25/25 Spring v8 canonical sections matched, byte-identical exports across `winch`, `cranelift`, and `tiered`) against independent Spring v8 snapshots across both **Vaulta mainnet** (`538,637,628` → `538,659,250`: 21,622 blocks, 64,350 txs, 512,118 actions, plus 2,000-block `lockstep` `wasmi == Winch` with 0 divergences) and **WAX mainnet** (`474,301,039` → `474,322,603`: 21,564 blocks, 588,152 txs, 1,695,300 actions).
+
 ### Fixed
 
-- HTTP API transaction submission and block formatting now accept and emit wire-form post-quantum signatures (`SIG_MLDSA_`, `SIG_MLDSA65_`, `SIG_FNDSA512_`, `SIG_FNDSA1024_`, `SIG_LMS_` carrying the 32-byte `key_hint`, `#286`). Raw hintless PQ signature strings remain rejected with HTTP `400` / `3010010` (`packed_transaction_type_exception`), and PQ signatures returned by `get_block` now round-trip back through `push_transaction`, `send_transaction`, and `send_transaction2`.
+- HTTP API transaction submission and block formatting now accept and emit wire-form post-quantum signatures (`SIG_MLDSA_`, `SIG_MLDSA65_`, `SIG_FNDSA512_`, `SIG_FNDSA1024_`, `SIG_LMS_` carrying the 32-byte `key_hint`, `#290`, closes `#286`). Raw hintless PQ signature strings remain rejected with HTTP `400` / `3010010` (`packed_transaction_type_exception`), and PQ signatures returned by `get_block` now round-trip back through `push_transaction`, `send_transaction`, and `send_transaction2`.
+- Satisfied Rust 1.101 Clippy lints in the P2P peer read loop (`#289`).
 
 ### Performance
 
-- Short `memcpy`, `memmove` and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import. Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.
-- Host functions that read tables, action data or the time, assert, or check authorization now read the deadline clock on the first call of an action and then on every 16th; host functions that write state or notify accounts still read it on every call. `memcpy`, `memmove`, `memset` and `memcmp` calls of up to 4 KiB leave the deadline to the engine's epoch interruption. Local block production and speculative execution only: block validation is unchanged.
+- Short `memcpy`, `memmove`, and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import (`#282`). Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.
+- Host functions that read tables, action data or the time, assert, or check authorization now read the deadline clock on the first call of an action and then on every 16th; host functions that write state or notify accounts still read it on every call (`#287`). `memcpy`, `memmove`, `memset`, and `memcmp` calls of up to 4 KiB leave the deadline to the engine's epoch interruption. Local block production and speculative execution only: block validation is unchanged.
 
 ## [0.2.0-beta.9] - 2026-12-24
 
