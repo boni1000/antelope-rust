@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [0.2.0-beta.11] - 2026-12-31
 
-This release enables `[http].enable_account_queries = true` (`POST /v1/chain/get_accounts_by_authorizers`) on legacy DPoS followers with seamless handoff into Savanna and clearer legacy startup config errors (`#296`, closes `#294`), adds Spring-compatible opt-in `POST /v1/chain/get_transaction_status` finality tracking across both Savanna and legacy DPoS with strict storage-budget accounting (`#297`, `#298`, closes `#295`), and shrinks `HostError` and host-dispatch `Result` to `<= 32` bytes with a compile-time layout guard (`#186`).
+This release enables `[http].enable_account_queries = true` (`POST /v1/chain/get_accounts_by_authorizers`) on legacy DPoS followers with seamless handoff into Savanna and clearer legacy startup config errors (`#296`, closes `#294`), adds Spring-compatible opt-in `POST /v1/chain/get_transaction_status` finality tracking across both Savanna and legacy DPoS with estimated storage-budget accounting (`#297`, `#298`, closes `#295`), and shrinks `HostError` and host-dispatch `Result` to `<= 32` bytes with a compile-time layout guard (`#186`).
 
 ### Upgrade & Operator Notes
 
