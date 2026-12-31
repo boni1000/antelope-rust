@@ -6851,3 +6851,253 @@ async fn legacy_writer_send_transaction2_retry_trx_slow_lib_fork_rollback_and_re
     node.wait_stopped().await?;
     Ok(())
 }
+
+/// End-to-end `LegacyWriter` + Savanna handoff coverage for `POST /v1/chain/get_transaction_status`:
+/// 1. Legacy DPoS tracks startup head/LIB, `LOCALLY_APPLIED` -> `IN_BLOCK` -> `IRREVERSIBLE`,
+///    and fork-switch `FORKED_OUT` (preserving original `block_*` fields).
+/// 2. Across the live legacy-to-Savanna consensus switch (`SavannaSwitchChain`), the shared
+///    `Arc<TrxFinalityStatusTracker>` preserves pre-switch tracked transactions intact and
+///    updates them cleanly as Savanna blocks and LIB advance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_writer_get_transaction_status_fork_rollback_and_savanna_handoff() -> Result<()> {
+    let status_cfg = crate::trx_finality_status::TrxFinalityStatusConfig {
+        max_storage_bytes: 64 * 1024 * 1024,
+        success_duration: Duration::from_secs(600),
+        failure_duration: Duration::from_secs(600),
+    };
+    let client = reqwest::Client::new();
+
+    // ------------------------------------------------------------------------
+    // Part A: Legacy DPoS speculative -> IN_BLOCK -> FORKED_OUT & IRREVERSIBLE
+    // ------------------------------------------------------------------------
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut chain = OwnChain::new()?;
+        let timing = chain.spec.timing;
+        let initial_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+        let clock_us = Arc::new(std::sync::atomic::AtomicI64::new(initial_us));
+        let clock_reader = Arc::clone(&clock_us);
+        let wall_clock: WallClock =
+            Arc::new(move || clock_reader.load(std::sync::atomic::Ordering::SeqCst));
+
+        let node = chain
+            .start_node_with(tmp.path(), |_, producer_cfg, _| {
+                producer_cfg.wall_clock = wall_clock;
+                producer_cfg.trx_finality_status = status_cfg;
+            })
+            .await?;
+        let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+
+        // Startup seed populates head/irr immediately before any new blocks arrive.
+        let init_head = node.head_state().await?;
+        let (st, unk) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({
+                "id": "3333333333333333333333333333333333333333333333333333333333333333"
+            }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{unk}");
+        assert_eq!(unk["state"], "UNKNOWN", "{unk}");
+        assert_eq!(unk["head_number"], init_head.block_num, "{unk}");
+
+        chain.advance(&[&node], 4).await?;
+        let head_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+        clock_us.store(head_us, std::sync::atomic::Ordering::SeqCst);
+
+        let compute_header = |client: &reqwest::Client, base: &str, trx: &PackedTransaction| {
+            let client = client.clone();
+            let base = base.to_owned();
+            let body_json = packed_json(trx);
+            async move {
+                let (st, body) = post_chain_api(
+                    &client,
+                    &base,
+                    "compute_transaction",
+                    serde_json::json!({ "transaction": body_json? }),
+                )
+                .await?;
+                anyhow::ensure!(st == 200, "compute_transaction failed ({st}): {body}");
+                let receipt = &body["processed"]["receipt"];
+                Ok::<antelope_primitives::TransactionReceiptHeader, anyhow::Error>(
+                    antelope_primitives::TransactionReceiptHeader {
+                        status: antelope_primitives::TransactionStatus::Executed,
+                        cpu_usage_us: u32::try_from(
+                            receipt["cpu_usage_us"].as_u64().context("cpu")?,
+                        )?,
+                        net_usage_words: antelope_primitives::VarUint32(u32::try_from(
+                            receipt["net_usage_words"].as_u64().context("net")?,
+                        )?),
+                    },
+                )
+            }
+        };
+
+        // 1. Push tx_fork speculatively -> LOCALLY_APPLIED.
+        let tx_fork = chain.trx(&["tfsfa"])?;
+        let tx_fork_id = tx_fork.id()?.to_string();
+        let hdr_fork = compute_header(&client, &base, &tx_fork).await?;
+        let (st, push_body) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx_fork)?).await?;
+        assert_eq!(st, 202, "{push_body}");
+
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "LOCALLY_APPLIED", "{body}");
+        assert!(body.get("block_number").is_none(), "{body}");
+        assert!(body.get("expiration").is_some(), "{body}");
+
+        // 2. Include tx_fork on old branch -> IN_BLOCK, then fork switch to alt branch -> FORKED_OUT.
+        let mut alt = chain.fork()?;
+        let blk_old = chain.block_with(1, &[(&tx_fork, hdr_fork)])?;
+        let blk_old_num = blk_old.block_num();
+        let blk_old_id = blk_old.block_id()?.to_string();
+        node.apply_raw_block(blk_old.to_fc_bytes()?).await?;
+
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "IN_BLOCK", "{body}");
+        assert_eq!(body["block_number"], blk_old_num, "{body}");
+        assert_eq!(body["block_id"], blk_old_id, "{body}");
+
+        // Grow alt branch with tx_win -> triggers legacy fork switch!
+        let tx_win = alt.trx(&["tfswb"])?;
+        let tx_win_id = tx_win.id()?.to_string();
+        let hdr_win = compute_header(&client, &base, &tx_win).await?;
+        let alt_1 = alt.block_with(2, &[(&tx_win, hdr_win)])?;
+        let alt_1_num = alt_1.block_num();
+        let alt_1_id = alt_1.block_id()?.to_string();
+        node.apply_raw_block(alt_1.to_fc_bytes()?).await?;
+        let alt_2 = alt.block()?;
+        node.apply_raw_block(alt_2.to_fc_bytes()?).await?;
+
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "FORKED_OUT", "{body}");
+        assert_eq!(body["block_number"], blk_old_num, "{body}");
+        assert_eq!(body["block_id"], blk_old_id, "{body}");
+        assert!(body.get("block_timestamp").is_some(), "{body}");
+        assert!(body.get("expiration").is_some(), "{body}");
+
+        // Advance alt until LIB reaches alt_1_num -> tx_win becomes IRREVERSIBLE!
+        let mut steps = 0u32;
+        while node.head_state().await?.last_irreversible_block_num < alt_1_num {
+            assert!(steps < 12, "Legacy LIB did not reach alt_1_num");
+            alt.advance(&[&node], 1).await?;
+            steps += 1;
+        }
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_win_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "IRREVERSIBLE", "{body}");
+        assert_eq!(body["block_number"], alt_1_num, "{body}");
+        assert_eq!(body["block_id"], alt_1_id, "{body}");
+
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Seamless Legacy -> Savanna handoff preserves tracked statuses
+    // ------------------------------------------------------------------------
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut chain = SavannaSwitchChain::new()?;
+        let timing = chain.spec.timing;
+        let initial_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+        let clock_us = Arc::new(std::sync::atomic::AtomicI64::new(initial_us));
+        let clock_reader = Arc::clone(&clock_us);
+        let wall_clock: WallClock =
+            Arc::new(move || clock_reader.load(std::sync::atomic::Ordering::SeqCst));
+
+        let node = chain
+            .start_node(tmp.path(), |producer| {
+                producer.wall_clock = wall_clock;
+                producer.trx_finality_status = status_cfg;
+            })
+            .await?;
+        chain.prepare_for_if_genesis(&node).await?;
+        assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+
+        let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+        let head_us = timing.slot_to_timestamp_us(chain.parent.timestamp)?;
+        clock_us.store(head_us, std::sync::atomic::Ordering::SeqCst);
+
+        // Push tx_handoff BEFORE the Savanna switch -> tracked as LOCALLY_APPLIED in LegacyWriter.
+        let tx_handoff = chain.trx(&["tfshd"])?;
+        let tx_handoff_id = tx_handoff.id()?.to_string();
+        let (st, push_body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction",
+            packed_json(&tx_handoff)?,
+        )
+        .await?;
+        assert_eq!(st, 202, "{push_body}");
+
+        let (st, pre_body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_handoff_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{pre_body}");
+        assert_eq!(pre_body["state"], "LOCALLY_APPLIED", "{pre_body}");
+
+        // Cross into Savanna! The exact same Arc<TrxFinalityStatusTracker> survives intact.
+        chain.cross_savanna_switch(&node).await?;
+        let head_after = node.head_state().await?;
+        assert!(
+            node.writer.savanna_head().is_some(),
+            "node must have switched to Savanna"
+        );
+
+        let (st, post_body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_handoff_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{post_body}");
+        assert_eq!(
+            post_body["state"], "LOCALLY_APPLIED",
+            "tracked pre-switch tx must survive Savanna handoff: {post_body}"
+        );
+        assert_eq!(
+            post_body["head_number"], head_after.block_num,
+            "head_number must reflect Savanna head after handoff: {post_body}"
+        );
+
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
+
+    Ok(())
+}

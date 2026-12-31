@@ -137,6 +137,7 @@ const CHAIN_NAMESPACE: &str = "chain";
 const SUPPORTED_APIS_PATH: &str = "/v1/node/get_supported_apis";
 const LIGHT_STREAM_INFO_PATH: &str = "/v1/chain/get_light_stream_info";
 const ACCOUNT_QUERIES_PATH: &str = "/v1/chain/get_accounts_by_authorizers";
+const TRANSACTION_FINALITY_STATUS_PATH: &str = "/v1/chain/get_transaction_status";
 
 /// HTTP methods accepted by a route. The method set is part of the route identity: a module can
 /// change the methods of a core path only through a declared override.
@@ -181,6 +182,9 @@ pub enum CoreRouteGate {
     LightStream,
     /// Served only with `enable_account_queries` (Spring `enable-account-queries`).
     AccountQueries,
+    /// Served only when `transaction_finality_status_max_storage_size_gb > 0`
+    /// (Spring `get_transaction_status`).
+    TransactionFinalityStatus,
 }
 
 /// Identifier of one core-owned chain API route handler.
@@ -217,6 +221,7 @@ pub enum CoreChainRoute {
     GetTableByScope,
     GetTableRows,
     GetTransactionId,
+    GetTransactionStatus,
     PushTransaction,
     PushTransactions,
     SendReadOnlyTransaction,
@@ -295,7 +300,7 @@ const fn core_route(
 /// registry existed; `/v1/node/get_supported_apis` is listed so its ownership stays with core.
 pub const CORE_CHAIN_ROUTES: &[CoreChainRouteSpec] = {
     use CoreChainRoute as R;
-    use CoreRouteGate::{AccountQueries, Always, LightStream};
+    use CoreRouteGate::{AccountQueries, Always, LightStream, TransactionFinalityStatus};
     use RouteMethods::{GetOrPost, PostOnly};
     &[
         core_route(
@@ -432,6 +437,12 @@ pub const CORE_CHAIN_ROUTES: &[CoreChainRouteSpec] = {
             R::GetTransactionId,
             PostOnly,
             Always,
+        ),
+        core_route(
+            TRANSACTION_FINALITY_STATUS_PATH,
+            R::GetTransactionStatus,
+            PostOnly,
+            TransactionFinalityStatus,
         ),
         core_route(
             "/v1/chain/push_transaction",
@@ -1370,10 +1381,16 @@ impl ChainRouteRegistry {
 
         // Exactly today's base listing: always-on core chain routes, the light stream discovery
         // route (dropped per request when unsupported) and the core node route, plus the active
-        // profile's new routes. Config-gated account queries are inserted per request.
+        // profile's new routes. Config-gated account queries and transaction finality status are
+        // inserted per request.
         let mut base_supported_apis: Vec<&'static str> = CORE_CHAIN_ROUTES
             .iter()
-            .filter(|spec| spec.gate != CoreRouteGate::AccountQueries)
+            .filter(|spec| {
+                !matches!(
+                    spec.gate,
+                    CoreRouteGate::AccountQueries | CoreRouteGate::TransactionFinalityStatus
+                )
+            })
             .map(|spec| spec.path)
             .chain(
                 module_routes
@@ -1982,6 +1999,11 @@ mod tests {
         assert_eq!(spring.base_supported_apis().len(), 35);
         assert!(!spring.base_supported_apis().contains(&ACCOUNT_QUERIES_PATH));
         assert!(
+            !spring
+                .base_supported_apis()
+                .contains(&TRANSACTION_FINALITY_STATUS_PATH)
+        );
+        assert!(
             spring
                 .base_supported_apis()
                 .contains(&LIGHT_STREAM_INFO_PATH)
@@ -2109,6 +2131,14 @@ mod tests {
             ),
             (
                 ModuleRoute::override_core(ACCOUNT_QUERIES_PATH, RouteMethods::PostOnly, noop),
+                "gated",
+            ),
+            (
+                ModuleRoute::override_core(
+                    TRANSACTION_FINALITY_STATUS_PATH,
+                    RouteMethods::PostOnly,
+                    noop,
+                ),
                 "gated",
             ),
             (

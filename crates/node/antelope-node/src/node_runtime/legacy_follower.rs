@@ -450,9 +450,11 @@ impl LegacyShipRecorder {
 /// IDs it carries in receipt order, taken from its execution traces.
 pub(super) struct JoinedBlock {
     pub(super) block_num: u32,
+    pub(super) block_id: Checksum256,
     pub(super) slot: antelope_primitives::BlockSlot,
     pub(super) included_trx_ids: Vec<Checksum256>,
     pub(super) transaction_traces: Vec<TransactionTrace>,
+    pub(super) finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
 }
 
 /// The transaction IDs a block carries, in receipt order, from its execution traces: a packed
@@ -519,6 +521,9 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     /// transaction writes squashed into one pending speculative block (`undo_depth == 1`) until
     /// [`Self::abort_pending_speculative_block`] runs. Defaults to `false` (`head` mode).
     keep_speculative_writes: bool,
+    /// When `true`, populate [`JoinedBlock::finality_trx_metas`] with real signed transaction
+    /// expirations for [`crate::trx_finality_status::TrxFinalityStatusTracker`].
+    collect_finality_trx_metas: bool,
     /// Pending-block tracking metadata for the currently open speculative pending block session.
     speculative_pending: antelope_chain::SpeculativePendingBlockState,
 }
@@ -692,6 +697,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             failed: false,
             joined: Vec::new(),
             keep_speculative_writes: false,
+            collect_finality_trx_metas: false,
             speculative_pending: antelope_chain::SpeculativePendingBlockState::default(),
         };
         let inserted = match log.as_deref() {
@@ -939,6 +945,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.gate = Some(gate);
     }
 
+    pub(super) fn set_collect_finality_trx_metas(&mut self, enabled: bool) {
+        self.collect_finality_trx_metas = enabled;
+    }
+
     pub(super) fn push(
         &mut self,
         block: &SignedBlock,
@@ -1180,15 +1190,26 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 } else {
                     None
                 };
+                let block_id = child.block_id();
+                let finality_trx_metas = if self.collect_finality_trx_metas {
+                    crate::trx_finality_status::collect_applied_block_trx_metas(
+                        block,
+                        &traces.transaction_traces,
+                    )
+                } else {
+                    Vec::new()
+                };
                 self.path.push_back(child);
                 if let (Some(ship), Some(record)) = (&mut self.ship, record) {
                     ship.pending.push_back(record);
                 }
                 joined.push(JoinedBlock {
                     block_num: block.block_num(),
+                    block_id,
                     slot: block.signed_header.header.timestamp,
                     included_trx_ids,
                     transaction_traces: traces.transaction_traces,
+                    finality_trx_metas,
                 });
                 Ok(())
             }
@@ -1254,12 +1275,23 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 };
             ship.pending.push_back(record);
         }
+        let block_id = child.block_id();
+        let finality_trx_metas = if self.collect_finality_trx_metas {
+            crate::trx_finality_status::collect_applied_block_trx_metas(
+                block,
+                &traces.transaction_traces,
+            )
+        } else {
+            Vec::new()
+        };
         self.path.push_back(child);
         Ok(JoinedBlock {
             block_num: block.block_num(),
+            block_id,
             slot: block.signed_header.header.timestamp,
             included_trx_ids,
             transaction_traces: traces.transaction_traces,
+            finality_trx_metas,
         })
     }
 

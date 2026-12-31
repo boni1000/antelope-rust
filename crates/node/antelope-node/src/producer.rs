@@ -237,6 +237,10 @@ pub struct ProducerNodeConfig {
     /// `retry_trx = true`). Disabled by default (`max_storage_bytes == 0`).
     pub trx_retry: crate::trx_retry::TrxRetryConfig,
 
+    /// Transaction finality status tracker configuration (`POST /v1/chain/get_transaction_status`).
+    /// Disabled by default (`max_storage_bytes == 0`). Permitted on any node role and read mode.
+    pub trx_finality_status: crate::trx_finality_status::TrxFinalityStatusConfig,
+
     /// Immutable startup chain HTTP route registry built for the resolved profile
     /// ([`crate::http_routes::ChainRouteRegistry::build`]). `None` serves core's built-in Spring
     /// routes. The runtime refuses a registry built for a different profile.
@@ -305,6 +309,7 @@ impl fmt::Debug for ProducerNodeConfig {
             )
             .field("read_only_trx", &self.read_only_trx)
             .field("trx_retry", &self.trx_retry)
+            .field("trx_finality_status", &self.trx_finality_status)
             .field(
                 "production_pause_vote_timeout_ms",
                 &self.production_pause_vote_timeout_ms,
@@ -354,6 +359,7 @@ impl Default for ProducerNodeConfig {
             http_read_view_concurrency: crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
             trx_retry: crate::trx_retry::TrxRetryConfig::default(),
+            trx_finality_status: crate::trx_finality_status::TrxFinalityStatusConfig::default(),
             http_route_registry: None,
             snapshot_registry: None,
         }

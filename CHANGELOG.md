@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Upgrade & Operator Notes
+
+- **Opt-in `POST /v1/chain/get_transaction_status` & rollback (`#295`):**
+  - Enable on any node role (including block producers and `[http].read_mode = "irreversible"`) by setting `[http].transaction_finality_status_max_storage_size_gb = 1` (or higher; `0` disables the endpoint with `404` and omits it from `/v1/node/get_supported_apis`), with optional `transaction_finality_status_success_duration_sec` (default `180`) and `transaction_finality_status_failure_duration_sec` (default `180`).
+  - **Rollback:** `v0.2.0-beta.10` and earlier enforce `deny_unknown_fields` on `[http]`, so remove all `transaction_finality_status_*` keys from `node-config.toml` before rolling back to `v0.2.0-beta.10` or earlier.
+
+### Features
+
+- Spring-compatible `POST /v1/chain/get_transaction_status` and in-memory transaction finality status tracking (`#295`): opt-in via `[http].transaction_finality_status_max_storage_size_gb` (`--transaction-finality-status-max-storage-size-gb`, default `0` = off), `transaction_finality_status_success_duration_sec` (`--transaction-finality-status-success-duration-sec`, default `180`), and `transaction_finality_status_failure_duration_sec` (`--transaction-finality-status-failure-duration-sec`, default `180`), permitted on any node role and `[http].read_mode`. Serves status lookups off the chain writer (`RwLock`-backed `TrxFinalityStatusTracker`) across both Savanna and legacy DPoS (retaining tracked state seamlessly across the live Savanna handoff), derives exact Spring states (`LOCALLY_APPLIED`, `IN_BLOCK`, `IRREVERSIBLE`, `FORKED_OUT`, `FAILED`, `UNKNOWN`) and wire fields (preserving `block_*` on `FORKED_OUT` and expired-after-forked-out `FAILED` while omitting them on `LOCALLY_APPLIED`, expired-while-speculative `FAILED`, and `UNKNOWN`), enforces strict Spring request body/ID validation (`400` `3200006`), sweeps expired entries by success/failure duration, and evicts oldest block groups down to 90% under storage pressure.
+
 ## [0.2.0-beta.10] - 2026-12-30
 
 This release lowers per-action WASM and host-call overhead by executing short (1–64 byte) `memcpy`, `memmove`, and `memset` calls inside the contract module (`#282`) and reducing deadline clock reads on cheap host calls during local block production and speculative execution (`#287`), fixes HTTP API acceptance and block formatting for wire-form post-quantum signatures (`#290`, closes `#286`), and keeps the build clean on Rust 1.101 Clippy (`#289`).
