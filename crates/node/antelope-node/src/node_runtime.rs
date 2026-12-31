@@ -40,8 +40,8 @@ use antelope_chain::{
     ChainError, ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats,
     CurrencyStatsBudgetedResult, DEFAULT_GREYLIST_LIMIT, DEFAULT_SUBJECTIVE_CPU_LEEWAY_US,
     DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
-    PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
-    ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
+    PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, PriorityLane, ProduceBlockRequest,
+    ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
     SavannaChainController, ShipBlockDeltas, ShipTraceExtras, SpeculativeTrxOptions,
     SubjectiveBillingLane, SubjectiveBillingSnapshot, SubjectiveBillingUpdate, TableRowsRawResult,
     TableRowsRequest, TransactionFilterLists, TransactionTrace, WhitelistBlacklistUpdate,
@@ -77,8 +77,8 @@ use crate::account_query_index::{
     AccountQueryIndex, AccountQueryIndexStats, AccountQuerySeeder, FanoutCommitmentHook,
 };
 use crate::account_system_rows::{
-    AccountDetails, AccountDetailsQuery, AccountReadHead, read_account_details,
-    read_account_details_at,
+    AccountDetails, AccountDetailsQuery, AccountReadHead, read_account_details_at,
+    read_account_details_with_billing,
 };
 use crate::api_queue::{
     ApiDrainHost, ApiEnvelope, ApiJob, ApiLane, ApiQueue, ApiQueueCapacities, ApiQueueCloseGuard,
@@ -149,22 +149,24 @@ use crate::p2p_server::{
     handshake_is_valid, idle_timeout_for_keepalive, is_transactions_only_address,
     min_blocks_distance, notice_peer_head, rehandshake_reply,
 };
+use crate::priority_lane::{PRIORITY_RULE_ROW_BYTES, PRIORITY_RULES_TABLE, PriorityRuleCache};
 use crate::producer::{
-    BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
-    PendingTrxPool, PqSavannaForkTracker, ProducerDrainRequest, ProducerDrainState,
-    ProducerDrainStatus, ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate,
-    ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind, SavannaForkTree, VotePauseReason,
-    VotePauseStatus, WallClock, calculate_pending_block_slot, compute_producer_window,
-    current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
-    is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
+    BlockCandidates, BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool,
+    ForkVoteOutcome, PendingTrxPool, PqSavannaForkTracker, ProducerDrainRequest,
+    ProducerDrainState, ProducerDrainStatus, ProducerNodeConfig, ProducerRuntimeOptions,
+    ProducerRuntimeOptionsUpdate, ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind,
+    SavannaForkTree, VotePauseReason, VotePauseStatus, WallClock, calculate_pending_block_slot,
+    compute_producer_window, current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire,
+    is_last_block_of_round, is_safe_to_drain_now, plan_wall_clock_production,
+    production_round_block_start_time_us, scheduled_producer_at, unix_us_to_slot,
     wire_vote_to_finality,
 };
 use crate::read_view::{
     FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope,
-    query_activated_protocol_features, query_consensus_parameters,
+    TrackedFinalizerVotes, query_activated_protocol_features, query_consensus_parameters,
     query_finalizer_info_from_bootstrap, query_finalizer_info_from_state,
-    query_producer_schedule_from_bootstrap, query_producer_schedule_from_state,
-    query_table_by_scope,
+    query_producer_schedule_from_bootstrap, query_producer_schedule_from_legacy,
+    query_producer_schedule_from_state, query_table_by_scope,
 };
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
@@ -340,6 +342,11 @@ pub struct NodeRuntimeConfig {
     /// [`crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL`]). A connection that sends nothing for
     /// twice this long is closed, as Spring's heartbeat timeout does.
     pub p2p_keepalive_interval: Duration,
+    /// Inbound per-peer P2P token-bucket rate limit in messages per second (default
+    /// [`crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER`]; `0` disables the limit).
+    /// Solicited sync blocks are exempt; relayed transactions, unsolicited blocks, and Savanna
+    /// votes count toward the limit.
+    pub p2p_max_messages_per_sec_per_peer: u32,
     /// Per-host limits on inbound P2P connections, applied by every listener of this node:
     /// a cap on simultaneous connections and a cooldown after a connection is closed for
     /// misbehavior.
@@ -826,7 +833,7 @@ pub(crate) struct RuntimeBlockProvider {
     cache: RwLock<ReversibleBlockCache>,
     has_borrowed_blocks: AtomicBool,
     missing_reversible_backing: AtomicUsize,
-    light_cache: RwLock<LightProofCache>,
+    light_cache: Option<RwLock<LightProofCache>>,
     finalized_tip: watch::Sender<u32>,
     block_log: RwLock<BlockLog>,
     cold_reads: cold_reads::ColdReads,
@@ -851,6 +858,9 @@ pub(crate) struct RuntimeBlockProvider {
     /// Blocks peer votes can be verified against off the chain writer, published by the
     /// writer's Savanna fork tree (PRR-046).
     vote_targets: Arc<VoteTargetRegistry>,
+    /// Last observed QC vote per finalizer BLS public key (`POST /v1/chain/get_finalizer_info`,
+    /// matching Spring `eosio::chain_apis::tracked_votes`).
+    tracked_votes: RwLock<TrackedFinalizerVotes>,
 }
 
 impl RuntimeBlockProvider {
@@ -877,10 +887,13 @@ impl RuntimeBlockProvider {
         initial_bootstrap: Option<SavannaBootstrapState>,
         light_proof_cache_blocks: usize,
     ) -> Self {
-        let mut light_cache = LightProofCache::with_capacity(light_proof_cache_blocks);
-        if let Some(seed) = initial_bootstrap {
-            light_cache.record_block(initial_head, seed, None);
-        }
+        let light_cache = (light_proof_cache_blocks > 0).then(|| {
+            let mut cache = LightProofCache::with_capacity(light_proof_cache_blocks);
+            if let Some(seed) = initial_bootstrap {
+                cache.record_block(initial_head, seed, None);
+            }
+            RwLock::new(cache)
+        });
         let durable_tip = block_log.last_block_num().unwrap_or(0);
         Self {
             chain_id,
@@ -888,7 +901,7 @@ impl RuntimeBlockProvider {
             cache: RwLock::new(ReversibleBlockCache::new(initial_head)),
             has_borrowed_blocks: AtomicBool::new(false),
             missing_reversible_backing: AtomicUsize::new(0),
-            light_cache: RwLock::new(light_cache),
+            light_cache,
             finalized_tip: watch::channel(initial_head.lib_block_num).0,
             block_log: RwLock::new(block_log),
             cold_reads: cold_reads::ColdReads::default(),
@@ -899,7 +912,29 @@ impl RuntimeBlockProvider {
             injected_append_failures: AtomicU32::new(0),
             block_gate: Arc::new(BlockGate::default()),
             vote_targets: Arc::new(VoteTargetRegistry::default()),
+            tracked_votes: RwLock::new(TrackedFinalizerVotes::default()),
         }
+    }
+
+    /// Records every finalizer vote carried in `qc` on an accepted proper Savanna block
+    /// (`POST /v1/chain/get_finalizer_info`, matching Spring `tracked_votes::on_accepted_block`).
+    fn record_tracked_qc_votes(
+        &self,
+        header_state: &SavannaBlockHeaderState,
+        qc: &antelope_primitives::Qc,
+    ) {
+        self.tracked_votes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_qc(header_state, qc);
+    }
+
+    /// Populates `info.last_tracked_votes` for every finalizer in `info`'s active/pending policies.
+    fn populate_tracked_votes(&self, info: &mut FinalizerInfoResult) {
+        self.tracked_votes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .populate_finalizer_info(info);
     }
 
     /// `true` when `block_id` is our head, our LIB, a canonical reversible block, or any block
@@ -1071,14 +1106,21 @@ impl RuntimeBlockProvider {
         }
     }
 
+    #[inline]
+    fn light_proof_cache_enabled(&self) -> bool {
+        self.light_cache.is_some()
+    }
+
     fn record_light_proof(
         &self,
         new_head: ChainHeadInfo,
         bootstrap: SavannaBootstrapState,
         proof_record: BlockActionProofRecord,
     ) {
-        let mut guard = self
-            .light_cache
+        let Some(light_cache) = &self.light_cache else {
+            return;
+        };
+        let mut guard = light_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.record_block(new_head, bootstrap, Some(proof_record));
@@ -1102,13 +1144,18 @@ impl RuntimeBlockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (resident, borrowed) = (recent.retained_bytes(), recent.borrowed_bytes);
         drop(recent);
-        let light = self
-            .light_cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (bootstrap_bytes, action_proof_bytes) = match &self.light_cache {
+            Some(light_cache) => {
+                let light = light_cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (light.bootstraps.bytes, light.action_proofs.bytes)
+            }
+            None => (0, 0),
+        };
         telemetry.record_cache_bytes(
-            light.bootstraps.bytes,
-            light.action_proofs.bytes,
+            bootstrap_bytes,
+            action_proof_bytes,
             resident,
             borrowed,
             self.missing_reversible_backing.load(Ordering::Relaxed),
@@ -1120,8 +1167,12 @@ impl RuntimeBlockProvider {
         lookup: LightBootstrapLookup,
         timing_spec: TimingSpec,
     ) -> Result<LightBootstrapResponse, ApiError> {
-        let guard = self
-            .light_cache
+        let Some(light_cache) = &self.light_cache else {
+            return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                "light-client proof cache is disabled (light_proof_cache_blocks = 0)".into(),
+            )));
+        };
+        let guard = light_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (block_num, block_id, rec) = guard.lookup_bootstrap(lookup)?;
@@ -1165,8 +1216,12 @@ impl RuntimeBlockProvider {
                 Ok(())
             }
         };
-        let guard = self
-            .light_cache
+        let Some(light_cache) = &self.light_cache else {
+            return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                "light-client proof cache is disabled (light_proof_cache_blocks = 0)".into(),
+            )));
+        };
+        let guard = light_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Pin one immutable record, never the writer's lock during predicate
@@ -1810,6 +1865,11 @@ enum WriterCommand {
     },
     /// Doorbell: HTTP API work is waiting in the [`WriterApiQueue`] (PRR-012, PRR-045).
     DrainApiQueue,
+    /// Removes an abandoned `send_transaction2` (`retry_trx = true`) entry from [`TrxRetryDb`]
+    /// when its HTTP waiter disconnects, times out, shuts down, or completes as a late reply.
+    UntrackRetryTrx {
+        tx_id: Checksum256,
+    },
     HaApplyRole {
         active: bool,
         reason: String,
@@ -1869,6 +1929,49 @@ enum WriterCommand {
     HandoffProbeForTest {
         reply: oneshot::Sender<HandoffProbeForTest>,
     },
+    /// Test-only override for [`SpeculativeTrxHost::rebuild_pass_budget`] on both Savanna and
+    /// legacy writers (`None` restores [`SPECULATIVE_REBUILD_BUDGET`]).
+    #[cfg(test)]
+    SetRebuildPassBudgetForTest {
+        budget: Option<Duration>,
+        reply: oneshot::Sender<()>,
+    },
+    /// Test-only probe inspecting the writer's speculative pending-block and production-window
+    /// state (exact `undo_depth`, open pending block flag, kept-writes mode, and rebuild counter).
+    #[cfg(test)]
+    SpeculativeStateProbeForTest {
+        reply: oneshot::Sender<SpeculativeStateProbeForTest>,
+    },
+    /// Test-only hook replacing the writer's [`HaSigningGate`] and HA production floor lease TTL
+    /// so active-to-standby / lease-expiry transitions can be exercised deterministically.
+    #[cfg(test)]
+    InstallHaGateForTest {
+        gate: HaSigningGate,
+        lease_ttl_ms: u64,
+        reply: oneshot::Sender<()>,
+    },
+    /// Test-only hook inserting signed transactions directly into `PendingTrxPool` without
+    /// speculative execution, used to verify byte-identical block production with kept writes OFF.
+    #[cfg(test)]
+    SeedMempoolForTest {
+        trxs: Vec<PackedTransaction>,
+        reply: oneshot::Sender<usize>,
+    },
+}
+
+/// Reply of [`WriterCommand::SpeculativeStateProbeForTest`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpeculativeStateProbeForTest {
+    pub(crate) keeps_speculative_writes: bool,
+    pub(crate) has_speculative_block: bool,
+    pub(crate) undo_depth: usize,
+    pub(crate) speculative_rebuild_pending: bool,
+    pub(crate) has_rebuild_cursor: bool,
+    pub(crate) has_rebuild_backoff: bool,
+    pub(crate) speculative_rebuild_attempts: u64,
+    pub(crate) in_active_production_window: bool,
+    pub(crate) produced_blocks_past_deadline_total: u64,
 }
 
 /// Reply of [`WriterCommand::HandoffProbeForTest`].
@@ -1899,6 +2002,20 @@ enum ApiTrxMode {
 /// HTTP API work the chain writer runs from the [`WriterApiQueue`] between its own commands
 /// (PRR-012, PRR-045). Queries run under a [`QueryBudget`] built from the request deadline and
 /// cancel flag; transactions run with that deadline as a hard cap.
+/// Payload returned by [`WriterApiJob::PushTransactionWithRetry`]: tracked transaction ID,
+/// async waiter handle, and optional raw packed bytes to broadcast over P2P.
+type RetryPushPayload = (
+    Checksum256,
+    crate::http_api::PendingRetryTransaction,
+    Option<Vec<u8>>,
+);
+
+/// Reply channel for [`WriterApiJob::PushTransactionWithRetry`].
+type RetryPushReply = ApiReply<Result<RetryPushPayload, ApiError>>;
+
+/// Writer answer received by late-reply cleanup for [`WriterApiJob::PushTransactionWithRetry`].
+type RetryPushAnswer = Result<Result<RetryPushPayload, ApiError>, ApiSkip>;
+
 type BlockScopedReply<T> = ApiReply<Result<(u32, Option<T>), ChainError>>;
 
 enum WriterApiJob {
@@ -1979,6 +2096,12 @@ enum WriterApiJob {
         mode: ApiTrxMode,
         reply: ApiReply<Result<(TransactionTrace, bool), ChainError>>,
     },
+    PushTransactionWithRetry {
+        packed_trx: PackedTransaction,
+        pre_recovered: Option<Box<PreRecoveredTx>>,
+        num_blocks: Option<u16>,
+        reply: RetryPushReply,
+    },
 }
 
 impl ApiJob for WriterApiJob {
@@ -1988,7 +2111,7 @@ impl ApiJob for WriterApiJob {
                 mode: ApiTrxMode::ReadOnly,
                 ..
             } => ApiLane::ReadOnly,
-            Self::PushTransaction { .. } => ApiLane::Txn,
+            Self::PushTransaction { .. } | Self::PushTransactionWithRetry { .. } => ApiLane::Txn,
             Self::GetAccount { .. }
             | Self::GetAccountDetails { .. }
             | Self::GetAbi { .. }
@@ -2025,6 +2148,7 @@ impl ApiJob for WriterApiJob {
             Self::GetProducers { reply, .. } => drop(reply.send(Err(reason))),
             Self::GetRequiredKeys { reply, .. } => drop(reply.send(Err(reason))),
             Self::PushTransaction { reply, .. } => drop(reply.send(Err(reason))),
+            Self::PushTransactionWithRetry { reply, .. } => drop(reply.send(Err(reason))),
         }
     }
 }
@@ -2044,6 +2168,57 @@ struct WriterClient {
     published_chain_info: PublishedChainInfo,
     /// HTTP API work for the writer, served between its commands (PRR-012, PRR-045).
     api_queue: Arc<WriterApiQueue>,
+    /// Number of queued/stashed priority writer commands (blocks, production, votes, snapshots,
+    /// shutdown) so bounded speculative rebuilds yield promptly to consensus/lifecycle work.
+    pending_priority_commands: Arc<AtomicUsize>,
+}
+
+fn is_priority_writer_command(cmd: &WriterCommand) -> bool {
+    matches!(
+        cmd,
+        WriterCommand::ApplyRawBlock { .. }
+            | WriterCommand::ProduceBlock { .. }
+            | WriterCommand::IngestVote { .. }
+            | WriterCommand::IngestPqVote { .. }
+            | WriterCommand::ProducerPauseSync { .. }
+            | WriterCommand::HaApplyRole { .. }
+            | WriterCommand::HaArmHandoff { .. }
+            | WriterCommand::ExportSnapshotAsync { .. }
+            | WriterCommand::ExportSnapshotSync { .. }
+            | WriterCommand::Shutdown
+    )
+}
+
+/// RAII guard for `pending_priority_commands`: increments on creation when armed, transfers
+/// ownership to [`ApiSchedule::finish_command`] via [`Self::disarm`], and automatically
+/// decrements on drop if enqueueing fails, panics, or `spawn_blocking` unwinds.
+struct PriorityCommandGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl PriorityCommandGuard {
+    fn new_if(is_priority: bool, counter: &Arc<AtomicUsize>) -> Self {
+        if is_priority {
+            counter.fetch_add(1, Ordering::Release);
+            Self {
+                counter: Some(Arc::clone(counter)),
+            }
+        } else {
+            Self { counter: None }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.counter = None;
+    }
+}
+
+impl Drop for PriorityCommandGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// `/v1/chain/get_info` snapshot the chain writer republishes with every new head, so the
@@ -2492,26 +2667,44 @@ impl PreRecoverPending {
 
 impl WriterClient {
     async fn send_cmd_async(&self, cmd: WriterCommand) -> Result<()> {
-        if self.latest_header_state.get().is_none()
-            && !matches!(
+        if self.latest_header_state.get().is_none() {
+            let allowed_in_legacy = matches!(
                 &cmd,
                 WriterCommand::ApplyRawBlock { .. }
                     | WriterCommand::HeadState { .. }
                     | WriterCommand::MempoolLen { .. }
                     | WriterCommand::ExportSnapshotAsync { .. }
                     | WriterCommand::VerifyHybridCutoffs { .. }
+                    | WriterCommand::PushTransactionAsync { .. }
                     | WriterCommand::Shutdown
-            )
-        {
-            bail!("legacy DPoS is follower-only: this operation requires Savanna");
+            );
+            #[cfg(test)]
+            let allowed_in_legacy = allowed_in_legacy
+                || matches!(&cmd, WriterCommand::SetRebuildPassBudgetForTest { .. });
+            if !allowed_in_legacy {
+                bail!("legacy DPoS is follower-only: this operation requires Savanna");
+            }
         }
+        let mut guard = PriorityCommandGuard::new_if(
+            is_priority_writer_command(&cmd),
+            &self.pending_priority_commands,
+        );
         match self.tx.try_send(cmd) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                guard.disarm();
+                Ok(())
+            }
             Err(std_mpsc::TrySendError::Full(cmd)) => {
                 let tx = self.tx.clone();
-                let sent = tokio::task::spawn_blocking(move || tx.send(cmd).is_ok())
-                    .await
-                    .map_err(|e| anyhow!("writer dispatch join error: {e}"))?;
+                let sent = tokio::task::spawn_blocking(move || {
+                    let ok = tx.send(cmd).is_ok();
+                    if ok {
+                        guard.disarm();
+                    }
+                    ok
+                })
+                .await
+                .map_err(|e| anyhow!("writer dispatch join error: {e}"))?;
                 if sent {
                     Ok(())
                 } else {
@@ -3270,6 +3463,9 @@ struct RuntimeChainApiService {
     /// Authorizer index behind `get_accounts_by_authorizers` (`None` unless
     /// `enable_account_queries`, PRR-044).
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    /// Thread-safe Spring `get_transaction_status` tracker served directly off the chain writer
+    /// (`None` unless `transaction_finality_status_max_storage_size_gb > 0`).
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     /// Finalized read view serving chain reads off the writer when `[http] read_mode =
     /// "irreversible"` (`None` in the default `head` mode, PRR-045 phase 2).
     read_view: Option<Arc<FinalizedReadView>>,
@@ -3349,6 +3545,13 @@ impl RuntimeChainApiService {
         })
     }
 
+    /// The finalized read view chain-state reads use: `Some(read_view)` in `irreversible` mode;
+    /// `None` in `head` mode on both legacy DPoS and Savanna, so reads run on the writer at
+    /// reversible head.
+    fn state_view(&self) -> Option<&Arc<FinalizedReadView>> {
+        self.read_view.as_ref()
+    }
+
     /// Runs `f` in the finalized read view on this HTTP worker thread, bounded by the
     /// request's deadline and cancel flag (PRR-045 phase 2). No writer work.
     fn in_view<T>(
@@ -3399,10 +3602,17 @@ impl RuntimeChainApiService {
         build: impl FnOnce(std_mpsc::SyncSender<T>) -> WriterCommand,
     ) -> Result<T, ApiError> {
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        self.writer
-            .tx
-            .send(build(reply_tx))
-            .map_err(|_| ApiError::Internal("chain writer thread is not running".into()))?;
+        let cmd = build(reply_tx);
+        let mut guard = PriorityCommandGuard::new_if(
+            is_priority_writer_command(&cmd),
+            &self.writer.pending_priority_commands,
+        );
+        if self.writer.tx.send(cmd).is_err() {
+            return Err(ApiError::Internal(
+                "chain writer thread is not running".into(),
+            ));
+        }
+        guard.disarm();
         // An HTTP request stops waiting at its deadline, so a busy writer does not pin the
         // blocking worker after the request has answered 408 (PRR-012).
         let Some(ctx) = crate::http_api::current_request_context() else {
@@ -3439,13 +3649,6 @@ impl RuntimeChainApiService {
         build: impl FnOnce(ApiReply<T>) -> WriterApiJob,
         late: impl FnOnce(std_mpsc::Receiver<Result<T, ApiSkip>>),
     ) -> Result<T, ApiError> {
-        // The DPoS loop has no API executor. Keep the queue open for the later
-        // handoff, but never admit a request until a writer can drain it.
-        if self.writer.latest_header_state.get().is_none() {
-            return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
-                "this request requires Savanna".into(),
-            )));
-        }
         let now = Instant::now();
         let ctx = crate::http_api::current_request_context().unwrap_or_else(|| {
             crate::http_api::RequestContext {
@@ -3454,8 +3657,8 @@ impl RuntimeChainApiService {
             }
         });
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        let envelope =
-            ApiEnvelope::new(build(reply_tx), now, ctx.deadline, Arc::clone(&ctx.cancel));
+        let job = build(reply_tx);
+        let envelope = ApiEnvelope::new(job, now, ctx.deadline, Arc::clone(&ctx.cancel));
         let lane = envelope.job.lane();
         // The wait for an HTTP slot may have used up the budget: answer 408 without leaving a
         // dead envelope in the lane.
@@ -3589,6 +3792,35 @@ fn relay_late_signed_trx(
     }
 }
 
+/// Handles a `send_transaction2` (`retry_trx = true`) writer reply that arrived after the
+/// HTTP submission timed out: relays the newly queued signed transaction over P2P so the first
+/// broadcast is not lost, drops the pending handle, and sends a non-blocking `UntrackRetryTrx`
+/// command so a client resend does not hit `409 tx_duplicate`.
+///
+/// Returns `(relayed, untracked)`.
+fn handle_late_retry_trx(
+    reply_rx: &std_mpsc::Receiver<RetryPushAnswer>,
+    gossip: &GossipHub,
+    writer_tx: &std_mpsc::SyncSender<WriterCommand>,
+) -> (bool, bool) {
+    match reply_rx.recv_timeout(LATE_SIGNED_TRX_REPLY_WAIT) {
+        Ok(Ok(Ok((tx_id, pending, to_broadcast)))) => {
+            drop(pending);
+            let untracked = writer_tx
+                .try_send(WriterCommand::UntrackRetryTrx { tx_id })
+                .is_ok();
+            let relayed = if let Some(raw_trx) = to_broadcast {
+                gossip.broadcast_packed_transaction(raw_trx);
+                true
+            } else {
+                false
+            };
+            (relayed, untracked)
+        }
+        _ => (false, false),
+    }
+}
+
 /// A `get_currency_balance` / `get_currency_stats` scan that hit its budget answers 408
 /// rather than a partial result: Spring walks the whole scope on a read-only thread (PRR-045).
 fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
@@ -3602,6 +3834,11 @@ fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
 impl ChainApiService for RuntimeChainApiService {
     fn supports_light_stream(&self) -> bool {
         self.writer.latest_header_state.get().is_some()
+            && self.writer.provider.light_proof_cache_enabled()
+    }
+
+    fn supports_light_proofs(&self) -> bool {
+        self.writer.provider.light_proof_cache_enabled()
     }
 
     fn subscribe_finalized(&self) -> Option<watch::Receiver<u32>> {
@@ -3628,7 +3865,8 @@ impl ChainApiService for RuntimeChainApiService {
                 "chain info is not available until the chain writer has started".into(),
             ))
         })?;
-        // `read_mode = irreversible`: the finalized block is head, as in Spring.
+        // `read_mode = irreversible`: the finalized block is head, as in Spring. On a legacy
+        // DPoS chain in `head` mode, `get_info` still reports the writer's head.
         if let Some(view) = &self.read_view {
             let ctx = self.request_context();
             return view.chain_info(&info, ctx.deadline, &ctx.cancel);
@@ -3662,7 +3900,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_account_at_block(&self, account: Name) -> Result<(u32, AccountQueryInfo), ApiError> {
-        let (block_num, maybe) = if let Some(view) = &self.read_view {
+        let (block_num, maybe) = if let Some(view) = self.state_view() {
             let timing = self.timing;
             self.in_view(view, |scope, _| {
                 let Some((slot, time_us)) = scope.head_time() else {
@@ -3693,7 +3931,7 @@ impl ChainApiService for RuntimeChainApiService {
     /// from the same head (PRR-064).
     fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
         let query = *query;
-        let maybe = if let Some(view) = &self.read_view {
+        let maybe = if let Some(view) = self.state_view() {
             let timing = self.timing;
             self.in_view(view, |scope, _| {
                 let Some((slot, time_us)) = scope.head_time() else {
@@ -3718,7 +3956,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_abi_bytes_at_block(&self, account: Name) -> Result<(u32, Vec<u8>), ApiError> {
-        let (block_num, maybe) = if let Some(view) = &self.read_view {
+        let (block_num, maybe) = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, _| {
                 let block_num = scope.watermark.lib_block_num;
                 let abi =
@@ -3739,7 +3977,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_code_hash_at_block(&self, account: Name) -> Result<(u32, Checksum256), ApiError> {
-        let (block_num, maybe) = if let Some(view) = &self.read_view {
+        let (block_num, maybe) = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, _| {
                 let block_num = scope.watermark.lib_block_num;
                 let hash =
@@ -3756,7 +3994,7 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
-        let maybe = if let Some(view) = &self.read_view {
+        let maybe = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, _| {
                 antelope_chain::get_raw_code_and_abi(scope.state, account).map_err(ApiError::from)
             })?
@@ -3776,7 +4014,7 @@ impl ChainApiService for RuntimeChainApiService {
         req: &TableRowsRequest,
         time_limit: Option<Duration>,
     ) -> Result<TableRowsRawResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, ctx| {
                 let budget = Self::row_walk_budget(ctx, time_limit);
                 table_rows_with_progress(scope.state, req, &budget).map_err(ApiError::from)
@@ -3802,7 +4040,7 @@ impl ChainApiService for RuntimeChainApiService {
         req: &TableByScopeRequest,
         time_limit: Option<Duration>,
     ) -> Result<TableByScopeResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, ctx| {
                 let effective = match (
                     ctx.deadline.checked_duration_since(Instant::now()),
@@ -3823,25 +4061,27 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, _| {
-                query_producer_schedule_from_state(scope.state)
+                query_producer_schedule_from_state(scope.state, scope.timing())
             });
         }
         self.call_api(|reply| WriterApiJob::GetProducerSchedule { reply })?
     }
 
     fn get_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
-        if let Some(view) = &self.read_view {
-            return self.in_view(view, |scope, _| {
-                query_finalizer_info_from_state(scope.state)
-            });
+        if let Some(view) = self.state_view() {
+            let mut info = self.in_view(view, |scope, _| {
+                query_finalizer_info_from_state(scope.state, scope.timing())
+            })?;
+            self.writer.provider.populate_tracked_votes(&mut info);
+            return Ok(info);
         }
         self.call_api(|reply| WriterApiJob::GetFinalizerInfo { reply })?
     }
 
     fn get_consensus_parameters(&self) -> Result<ConsensusParameters, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, _| query_consensus_parameters(scope.state));
         }
         self.call_api(|reply| WriterApiJob::GetConsensusParameters { reply })?
@@ -3851,7 +4091,7 @@ impl ChainApiService for RuntimeChainApiService {
         &self,
         req: &ActivatedProtocolFeaturesRequest,
     ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, _| {
                 query_activated_protocol_features(scope.state, req)
             });
@@ -3866,7 +4106,7 @@ impl ChainApiService for RuntimeChainApiService {
         symbol_filter: Option<&str>,
     ) -> Result<Vec<Asset>, ApiError> {
         let max_scanned_rows = self.max_scanned_rows;
-        let res = if let Some(view) = &self.read_view {
+        let res = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, ctx| {
                 antelope_chain::get_currency_balance_budgeted(
                     scope.state,
@@ -3905,7 +4145,7 @@ impl ChainApiService for RuntimeChainApiService {
         symbol: &str,
     ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
         let max_scanned_rows = self.max_scanned_rows;
-        let res = if let Some(view) = &self.read_view {
+        let res = if let Some(view) = self.state_view() {
             self.in_view(view, |scope, ctx| {
                 antelope_chain::get_currency_stats_budgeted(
                     scope.state,
@@ -3945,7 +4185,7 @@ impl ChainApiService for RuntimeChainApiService {
         req: &ProducersQueryRequest,
         time_limit: Option<Duration>,
     ) -> Result<ProducersQueryResult, ApiError> {
-        if let Some(view) = &self.read_view {
+        if let Some(view) = self.state_view() {
             return self.in_view(view, |scope, ctx| {
                 let budget = Self::row_walk_budget(ctx, time_limit);
                 producers_with_progress(scope.state, req, &budget).map_err(ApiError::from)
@@ -3959,9 +4199,8 @@ impl ChainApiService for RuntimeChainApiService {
         .map_err(ApiError::from)
     }
 
-    /// Always on the writer's query lane, also in `irreversible` read mode: the check needs
-    /// the controller's activated protocol features, which finalized state alone does not
-    /// carry. It is bounded by the transaction's authorizations.
+    /// Always on the writer's query lane, also in `irreversible` read mode, so it checks the
+    /// keys against the permissions at head. It is bounded by the transaction's authorizations.
     fn get_required_keys(
         &self,
         trx: &Transaction,
@@ -3984,6 +4223,20 @@ impl ChainApiService for RuntimeChainApiService {
         account_queries_from_index(self.account_query_index.as_deref(), req)
     }
 
+    /// Answered directly off the chain writer from the shared `RwLock`-backed
+    /// [`crate::trx_finality_status::TrxFinalityStatusTracker`].
+    fn get_transaction_status(
+        &self,
+        tx_id: Checksum256,
+    ) -> Result<crate::trx_finality_status::TransactionStatusResponse, ApiError> {
+        let Some(tracker) = &self.trx_finality_status else {
+            return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                crate::trx_finality_status::TRX_FINALITY_STATUS_DISABLED_MESSAGE.to_owned(),
+            )));
+        };
+        Ok(tracker.get_transaction_status(tx_id))
+    }
+
     fn push_transaction(
         &self,
         packed_trx: &PackedTransaction,
@@ -3995,6 +4248,38 @@ impl ChainApiService for RuntimeChainApiService {
             ApiTrxMode::Signed
         };
         self.call_api_trx(packed_trx, mode)
+    }
+
+    fn push_transaction_with_retry(
+        &self,
+        packed_trx: &PackedTransaction,
+        retry_trx_num_blocks: Option<u16>,
+    ) -> Result<crate::http_api::PendingRetryTransaction, ApiError> {
+        let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, false);
+        let gossip = self.gossip.clone();
+        let late_writer_tx = self.writer.tx.clone();
+        let rt_handle = self.rt_handle.clone();
+        let (tx_id, mut pending, to_broadcast) = self.call_api_with_late_reply(
+            |reply| WriterApiJob::PushTransactionWithRetry {
+                packed_trx: packed_trx.clone(),
+                pre_recovered: pre_recovered.map(Box::new),
+                num_blocks: retry_trx_num_blocks,
+                reply,
+            },
+            move |reply_rx| {
+                rt_handle.spawn_blocking(move || {
+                    handle_late_retry_trx(&reply_rx, &gossip, &late_writer_tx);
+                });
+            },
+        )??;
+        let abandon_tx = self.writer.tx.clone();
+        pending.set_on_abandon(move || {
+            let _ = abandon_tx.try_send(WriterCommand::UntrackRetryTrx { tx_id });
+        });
+        if let Some(raw_trx) = to_broadcast {
+            self.gossip.broadcast_packed_transaction(raw_trx);
+        }
+        Ok(pending)
     }
 
     fn compute_transaction(
@@ -4634,6 +4919,10 @@ pub struct NodeRuntimeHandle {
     /// provider and its block log lock) until the chain writer and its finalizer worker drop
     /// their vote senders, so [`Self::wait_stopped`] awaits it after joining the writer.
     local_vote_gossip_task: Option<JoinHandle<()>>,
+    /// Test-only switch to suppress periodic production-loop ticks without pausing the producer
+    /// or disabling `production_loop_enabled` on the writer.
+    #[cfg(test)]
+    suppress_production_ticks: Arc<AtomicBool>,
     vote_workers: VoteWorkers,
 }
 
@@ -4768,6 +5057,181 @@ fn trigger_disk_guard_trip(
     telemetry.record_critical_failure("disk-space-guard", &msg);
     critical_failure.record("disk-space-guard", msg);
     let _ = shutdown_tx.send(true);
+}
+
+/// Polling interval for the off-writer allocator-trim maintenance task (`15s`).
+const ALLOCATOR_TRIM_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Minimum interval between consecutive `malloc_trim(0)` invocations (`60s`).
+const ALLOCATOR_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Quiet dwell window after burst drain before triggering `malloc_trim(0)` (`60s`).
+const ALLOCATOR_TRIM_IDLE_DELAY: Duration = Duration::from_secs(60);
+
+/// Periodic ceiling between trims under continuous low steady-state traffic (`300s`).
+const ALLOCATOR_TRIM_PERIODIC_CEILING: Duration = Duration::from_secs(300);
+
+/// Transaction activity delta per poll window classified as active burst traffic.
+const ALLOCATOR_TRIM_BURST_TX_DELTA: u64 = 64;
+
+/// Pending mempool length threshold classified as active burst traffic.
+const ALLOCATOR_TRIM_BURST_MEMPOOL_LEN: usize = 16;
+
+/// Duration threshold above which an off-writer allocator arena trim logs a warning (`5 ms`).
+const ALLOCATOR_TRIM_WARN_THRESHOLD: Duration = Duration::from_millis(5);
+
+/// Rate-limited idle/post-burst scheduler for off-writer Linux/glibc `malloc_trim(0)`.
+///
+/// Guarantees:
+/// - Never trims when no transaction activity occurred since startup or the previous trim.
+/// - Never trims while a burst is actively in progress (`mempool_len > 0` or high tx delta).
+/// - Never trims more frequently than `min_interval` (`>= 60s`).
+/// - Trims once after a burst drains and stays quiet for `idle_delay` (`60s`), including when low
+///   steady-state traffic continues after the burst.
+#[derive(Debug)]
+struct AllocatorTrimScheduler {
+    min_interval: Duration,
+    idle_delay: Duration,
+    periodic_ceiling: Duration,
+    last_observed_tx: u64,
+    last_trimmed_tx: u64,
+    first_untrimmed_activity_at: Option<Instant>,
+    last_activity_at: Option<Instant>,
+    last_burst_at: Option<Instant>,
+    last_trim_at: Option<Instant>,
+    saw_burst_since_trim: bool,
+}
+
+impl AllocatorTrimScheduler {
+    fn new() -> Self {
+        Self::with_timings(
+            ALLOCATOR_TRIM_MIN_INTERVAL,
+            ALLOCATOR_TRIM_IDLE_DELAY,
+            ALLOCATOR_TRIM_PERIODIC_CEILING,
+        )
+    }
+
+    fn with_timings(
+        min_interval: Duration,
+        idle_delay: Duration,
+        periodic_ceiling: Duration,
+    ) -> Self {
+        Self {
+            min_interval: min_interval.max(ALLOCATOR_TRIM_MIN_INTERVAL),
+            idle_delay,
+            periodic_ceiling: periodic_ceiling.max(ALLOCATOR_TRIM_MIN_INTERVAL),
+            last_observed_tx: 0,
+            last_trimmed_tx: 0,
+            first_untrimmed_activity_at: None,
+            last_activity_at: None,
+            last_burst_at: None,
+            last_trim_at: None,
+            saw_burst_since_trim: false,
+        }
+    }
+
+    fn should_trim(&mut self, now: Instant, tx_activity_total: u64, mempool_len: usize) -> bool {
+        let delta = tx_activity_total.saturating_sub(self.last_observed_tx);
+        self.last_observed_tx = tx_activity_total;
+
+        if delta > 0 || mempool_len > 0 {
+            self.last_activity_at = Some(now);
+            self.first_untrimmed_activity_at.get_or_insert(now);
+        }
+        if delta >= ALLOCATOR_TRIM_BURST_TX_DELTA || mempool_len >= ALLOCATOR_TRIM_BURST_MEMPOOL_LEN
+        {
+            self.saw_burst_since_trim = true;
+            self.last_burst_at = Some(now);
+        }
+
+        if tx_activity_total == self.last_trimmed_tx && !self.saw_burst_since_trim {
+            return false;
+        }
+        if mempool_len > 0 || delta >= ALLOCATOR_TRIM_BURST_TX_DELTA {
+            return false;
+        }
+        if let Some(last_trim) = self.last_trim_at
+            && now.saturating_duration_since(last_trim) < self.min_interval
+        {
+            return false;
+        }
+
+        let burst_drained = self.saw_burst_since_trim
+            && self
+                .last_burst_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_delay);
+        let idle_quiet = delta == 0
+            && self
+                .last_activity_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_delay);
+        let periodic_due = !self.saw_burst_since_trim
+            && self
+                .first_untrimmed_activity_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.periodic_ceiling);
+
+        if burst_drained || idle_quiet || periodic_due {
+            self.last_trim_at = Some(now);
+            self.last_trimmed_tx = tx_activity_total;
+            self.saw_burst_since_trim = false;
+            self.first_untrimmed_activity_at = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// Spawns a strictly off-writer background maintenance task that invokes Linux/glibc
+/// `malloc_trim(0)` via `tokio::task::spawn_blocking` on a rate-limited idle/post-burst cadence
+/// (`>= 60s`). Never runs on the chain writer thread, never inside block apply, and never inside
+/// block production.
+fn spawn_allocator_trim_task(
+    telemetry: Arc<TelemetryHub>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let mut ticker = tokio::time::interval(ALLOCATOR_TRIM_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate first tick so startup does not poll immediately.
+        ticker.tick().await;
+        let mut scheduler = AllocatorTrimScheduler::new();
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let (tx_activity, mempool_len) = telemetry.allocator_trim_activity();
+                    if scheduler.should_trim(Instant::now(), tx_activity, mempool_len)
+                        && let Ok(elapsed) = tokio::task::spawn_blocking(|| {
+                            let started = Instant::now();
+                            antelope_state::release_allocator_arenas();
+                            started.elapsed()
+                        })
+                        .await
+                    {
+                        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                        let warn_us = u64::try_from(ALLOCATOR_TRIM_WARN_THRESHOLD.as_micros())
+                            .unwrap_or(5_000);
+                        telemetry.record_allocator_trim(elapsed_us, warn_us);
+                        if elapsed > ALLOCATOR_TRIM_WARN_THRESHOLD {
+                            tracing::warn!(
+                                target: "node",
+                                duration_us = elapsed_us,
+                                duration_ms = elapsed.as_secs_f64() * 1_000.0,
+                                "off-writer allocator arena trim exceeded warning threshold"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Periodically probes every deduplicated storage mount concurrently via bounded per-mount
@@ -5150,6 +5614,81 @@ impl NodeRuntimeHandle {
         self.writer.provider.inject_block_log_append_failures(count);
     }
 
+    /// Test-only hook to override the speculative pending-block rebuild pass wall-clock budget
+    /// (`None` restores [`SPECULATIVE_REBUILD_BUDGET`]).
+    #[cfg(test)]
+    pub(crate) async fn set_rebuild_pass_budget_for_test(
+        &self,
+        budget: Option<Duration>,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::SetRebuildPassBudgetForTest { budget, reply: tx })
+            .await?;
+        rx.await
+            .context("chain writer dropped SetRebuildPassBudgetForTest reply")
+    }
+
+    /// Test-only probe inspecting speculative pending-block and production-window state.
+    #[cfg(test)]
+    pub(crate) fn set_suppress_production_ticks_for_test(&self, suppress: bool) {
+        self.suppress_production_ticks
+            .store(suppress, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn speculative_state_probe_for_test(
+        &self,
+    ) -> Result<SpeculativeStateProbeForTest> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::SpeculativeStateProbeForTest { reply: tx })
+            .await?;
+        rx.await
+            .context("chain writer dropped SpeculativeStateProbeForTest reply")
+    }
+
+    /// Test-only hook replacing the writer's [`HaSigningGate`] and HA production floor lease TTL.
+    #[cfg(test)]
+    pub(crate) async fn install_ha_gate_for_test(
+        &self,
+        gate: HaSigningGate,
+        lease_ttl_ms: u64,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::InstallHaGateForTest {
+                gate,
+                lease_ttl_ms,
+                reply: tx,
+            })
+            .await?;
+        rx.await
+            .context("chain writer dropped InstallHaGateForTest reply")
+    }
+
+    /// Test-only hook applying an HA active/standby role transition directly on the chain writer.
+    #[cfg(test)]
+    pub(crate) async fn ha_apply_role_for_test(&self, active: bool, reason: String) -> Result<()> {
+        self.writer
+            .send_cmd_async(WriterCommand::HaApplyRole { active, reason })
+            .await
+    }
+
+    /// Test-only hook inserting signed transactions directly into the writer's mempool.
+    #[cfg(test)]
+    pub(crate) async fn seed_mempool_for_test(
+        &self,
+        trxs: Vec<PackedTransaction>,
+    ) -> Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send_cmd_async(WriterCommand::SeedMempoolForTest { trxs, reply: tx })
+            .await?;
+        rx.await
+            .context("chain writer dropped SeedMempoolForTest reply")
+    }
+
     /// Highest block number currently stored in the node's block log (`0` when empty).
     #[must_use]
     pub fn block_log_last_block_num(&self) -> u32 {
@@ -5481,7 +6020,10 @@ impl NodeRuntimeHandle {
         if let Some(ha) = &self.ha_mesh {
             ha.shutdown();
         }
-        let _ = self.writer.tx.try_send(WriterCommand::Shutdown);
+        let mut guard = PriorityCommandGuard::new_if(true, &self.writer.pending_priority_commands);
+        if self.writer.tx.try_send(WriterCommand::Shutdown).is_ok() {
+            guard.disarm();
+        }
     }
 
     /// Signals graceful shutdown and awaits complete teardown of every background task,
@@ -6591,6 +7133,11 @@ impl NodeRuntime {
         crate::http_api::validate_light_stream_origin(
             producer_cfg.light_stream_allowed_origin.as_deref(),
         )?;
+        anyhow::ensure!(
+            !(storage_cfg.light_proof_cache_blocks == 0
+                && producer_cfg.light_webtransport.is_some()),
+            "[light_webtransport] cannot be enabled when [http] light_proof_cache_blocks = 0"
+        );
         // Validate discovery and bind the QUIC TLS listener before starting any node tasks.
         let webtransport = producer_cfg
             .light_webtransport
@@ -6792,8 +7339,8 @@ impl NodeRuntime {
         let http_max_scanned_rows =
             usize::try_from(producer_cfg.http_max_scanned_rows).unwrap_or(usize::MAX);
         anyhow::ensure!(
-            (1..=MAX_LIGHT_PROOF_CACHE_BLOCKS).contains(&storage_cfg.light_proof_cache_blocks),
-            "[http] light_proof_cache_blocks ({}) must be in 1..={MAX_LIGHT_PROOF_CACHE_BLOCKS}",
+            storage_cfg.light_proof_cache_blocks <= MAX_LIGHT_PROOF_CACHE_BLOCKS,
+            "[http] light_proof_cache_blocks ({}) must be in 0..={MAX_LIGHT_PROOF_CACHE_BLOCKS}",
             storage_cfg.light_proof_cache_blocks
         );
         // PRR-045 phase 2: `irreversible` read mode reads finalized state from pinned backend
@@ -6816,6 +7363,14 @@ impl NodeRuntime {
             )
             .map_err(|e| anyhow!("invalid read-only transaction options: {e}"))?;
         producer_cfg.read_only_trx.threads = Some(read_only_trx.threads);
+        producer_cfg
+            .trx_retry
+            .validate_runtime(!producer_cfg.producer_names.is_empty(), http_read_mode)
+            .map_err(|e| anyhow!("[http] {e}"))?;
+        producer_cfg
+            .trx_finality_status
+            .validate_runtime()
+            .map_err(|e| anyhow!("[http] {e}"))?;
         let default_snapshot_dir = config
             .snapshot_dir
             .clone()
@@ -7329,6 +7884,8 @@ impl NodeRuntime {
         let commitment_blocks_committed = Arc::new(AtomicU64::new(0));
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+        let pending_priority_commands = Arc::new(AtomicUsize::new(0));
+        let writer_pending_priority_commands = Arc::clone(&pending_priority_commands);
         // PRR-012 / PRR-045: HTTP API work for the writer, prioritized below its commands.
         let api_queue = Arc::new(WriterApiQueue::new(
             ApiQueueCapacities::for_read_only_threads(read_only_trx.threads),
@@ -7421,6 +7978,15 @@ impl NodeRuntime {
         let account_query_index = (enable_account_queries && config.http_listen.is_some())
             .then(|| Arc::new(AccountQueryIndex::new()));
         let writer_account_query_index = account_query_index.clone();
+        let trx_finality_status = producer_cfg.trx_finality_status.is_enabled().then(|| {
+            Arc::new(
+                crate::trx_finality_status::TrxFinalityStatusTracker::with_clock(
+                    producer_cfg.trx_finality_status,
+                    Arc::clone(&producer_cfg.wall_clock),
+                ),
+            )
+        });
+        let writer_trx_finality_status = trx_finality_status.clone();
         let writer_ha_gate = ha_gate.clone();
         let critical_failure = CriticalFailureSlot::new();
         let writer_critical_failure = Arc::clone(&critical_failure);
@@ -7465,6 +8031,7 @@ impl NodeRuntime {
                             writer_latest_commitment,
                             writer_commitment_blocks,
                             writer_account_query_index,
+                            writer_trx_finality_status,
                             drain_trigger_tx,
                             writer_ha_gate,
                             ha_safety_store,
@@ -7472,6 +8039,7 @@ impl NodeRuntime {
                             ha_block_index,
                             ha_handoff_ready_tx,
                             cmd_rx,
+                            writer_pending_priority_commands,
                             writer_api_queue,
                             ready_tx,
                             ship_critical_failure,
@@ -7529,6 +8097,7 @@ impl NodeRuntime {
             latest_header_state: startup.latest_header_state.clone(),
             published_chain_info: Arc::clone(&startup.published_chain_info),
             api_queue,
+            pending_priority_commands,
         };
 
         if let Some(archive) = replay_archive.as_ref() {
@@ -7612,6 +8181,12 @@ impl NodeRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
+        if storage_cfg.allocator_trim_enabled {
+            background_tasks.push(spawn_allocator_trim_task(
+                Arc::clone(&telemetry),
+                shutdown_rx.clone(),
+            ));
+        }
 
         // PRR-044: seed the authorizer index from the finalized state on its own thread, now
         // that any snapshot import and the startup replay are done. The endpoint answers 503
@@ -7951,6 +8526,7 @@ impl NodeRuntime {
             p2p_cfg.max_sync_batch_blocks = config.sync_batch_size.max(1);
             p2p_cfg.keepalive_interval = p2p_keepalive_interval;
             p2p_cfg.idle_timeout = idle_timeout_for_keepalive(p2p_keepalive_interval);
+            p2p_cfg.max_messages_per_sec_per_peer = config.p2p_max_messages_per_sec_per_peer;
             p2p_cfg.inbound_admission = config.p2p_inbound_admission;
             p2p_cfg.suppress_tx_gossip = config.p2p_suppress_tx_gossip;
             p2p_cfg.tx_isolated_peers = p2p_isolated_ips.clone();
@@ -7964,6 +8540,13 @@ impl NodeRuntime {
                     .await
                     .with_context(|| format!("failed binding P2P server on {listen_addr}"))?;
             let addr = handle.local_addr();
+            if config.p2p_max_messages_per_sec_per_peer == 0 {
+                tracing::warn!(
+                    target: "antelope_node::p2p",
+                    listen_addr = %addr,
+                    "P2P    inbound per-peer message rate limit is disabled (max_messages_per_sec_per_peer = 0) on {addr}; only use 0 on private or trusted peering links"
+                );
+            }
             if dedicated {
                 let mut stop = shutdown_rx.clone();
                 background_tasks.push(tokio::spawn(async move {
@@ -8188,9 +8771,15 @@ impl NodeRuntime {
             http_cfg.allow_remote_producer_api = producer_cfg.allow_remote_producer_api;
             http_cfg.producer_api_token = producer_cfg.producer_api_token.clone();
             http_cfg.enable_account_queries = enable_account_queries;
+            http_cfg.transaction_finality_status_enabled =
+                producer_cfg.trx_finality_status.is_enabled();
             http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
             http_cfg.max_response_time = http_max_response_time;
+            if producer_cfg.trx_retry.is_enabled() {
+                http_cfg.max_retry_waiters = producer_cfg.trx_retry.max_tracked_transactions.max(1);
+                http_cfg.max_retry_waiters_per_ip = producer_cfg.trx_retry.max_waiters_per_ip;
+            }
             if let Some(routes) = &producer_cfg.http_route_registry {
                 http_cfg.route_registry = Arc::clone(routes);
             }
@@ -8198,7 +8787,7 @@ impl NodeRuntime {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
             let read_view = match http_read_mode {
-                HttpReadMode::Head => None,
+                HttpReadMode::Head | HttpReadMode::Speculative => None,
                 HttpReadMode::Irreversible => {
                     let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
                         provider: Arc::clone(&writer_client.provider),
@@ -8221,7 +8810,7 @@ impl NodeRuntime {
                 read_view_concurrency = read_view
                     .as_ref()
                     .map(|_| producer_cfg.http_read_view_concurrency),
-                "HTTP chain reads: head reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
+                "HTTP chain reads: head/speculative reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
             );
             tracing::info!(
                 max_response_time_ms = ?http_max_response_time.map(|d| d.as_millis()),
@@ -8244,6 +8833,7 @@ impl NodeRuntime {
                 max_scanned_rows: http_max_scanned_rows,
                 scan_time_limit: http_max_response_time,
                 account_query_index: account_query_index.clone(),
+                trx_finality_status: trx_finality_status.clone(),
                 read_view,
             });
             let http = if config.http_listen.is_some() {
@@ -8432,6 +9022,8 @@ impl NodeRuntime {
         }
 
         // 5. Spawn scheduled wall-clock Savanna block production loop when producers configured.
+        #[cfg(test)]
+        let suppress_production_ticks = Arc::new(AtomicBool::new(false));
         if !producer_cfg.producer_names.is_empty() && producer_cfg.enable_production_loop {
             let prod_writer = writer_client.clone();
             let prod_gossip = gossip.clone();
@@ -8439,6 +9031,8 @@ impl NodeRuntime {
             let prod_timing = config.spec.timing;
             let prod_clock = Arc::clone(&producer_cfg.wall_clock);
             let mut prod_shutdown = shutdown_rx.clone();
+            #[cfg(test)]
+            let prod_suppress_ticks = Arc::clone(&suppress_production_ticks);
             // Poll at `block_interval / 40` (5 ms on 200 ms Alcor, 12 ms on 500 ms chains)
             // so blocks start close to their Spring start times (PRR-043); a late start only
             // shrinks the block, because its deadline stays anchored to the round.
@@ -8460,6 +9054,10 @@ impl NodeRuntime {
                             }
                         }
                         _ = ticker.tick() => {
+                            #[cfg(test)]
+                            if prod_suppress_ticks.load(Ordering::SeqCst) {
+                                continue;
+                            }
                             match prod_writer.produce_block(None).await {
                                 Ok(Some(produced)) => {
                                     idle_flush_counter = 0;
@@ -8639,6 +9237,8 @@ impl NodeRuntime {
             l1_cache_stats,
             finalizer_worker: startup.finalizer_worker,
             local_vote_gossip_task: local_vote_gossip_task.into_inner(),
+            #[cfg(test)]
+            suppress_production_ticks,
             vote_workers,
         })
     }
@@ -8718,25 +9318,44 @@ fn ensure_legacy_follower_config(
         !storage_cfg.genesis_peer_requires_tls,
         "encrypted-only genesis P2P is unavailable; supply a read-only Spring block log"
     );
+    let mut savanna_only = Vec::new();
+    if !producer_cfg.producer_names.is_empty() {
+        savanna_only.push("[producer].names");
+    }
+    if producer_cfg.enable_producer_api {
+        savanna_only.push("[http].enable_producer_api");
+    }
+    if key_store.finalizer_key_count() > 0 {
+        savanna_only.push("finalizer keys ([producer].signature_providers)");
+    }
+    if producer_cfg.ha_mesh.is_some() {
+        savanna_only.push("[ha_mesh]");
+    }
+    if ha_threshold_signer.is_some() {
+        savanna_only.push("HA threshold signer");
+    }
     ensure!(
-        producer_cfg.producer_names.is_empty()
-            && !producer_cfg.enable_producer_api
-            && key_store.finalizer_key_count() == 0
-            && producer_cfg.ha_mesh.is_none()
-            && ha_threshold_signer.is_none(),
-        "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna"
+        savanna_only.is_empty(),
+        "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna (disable: {})",
+        savanna_only.join(", ")
     );
+    let mut unsupported_services = Vec::new();
+    if config.deep_api.is_some() {
+        unsupported_services.push("[deep_api]");
+    }
+    if config.wormdb.is_some() {
+        unsupported_services.push("[wormdb]");
+    }
+    if config.state_commitment_hook {
+        unsupported_services.push("[node].state_commitment_hook");
+    }
+    if producer_cfg.light_webtransport.is_some() {
+        unsupported_services.push("[light_webtransport]");
+    }
     ensure!(
-        config.http_listen.is_none() || producer_cfg.http_read_mode == HttpReadMode::Head,
-        "legacy DPoS HTTP publication requires head read mode"
-    );
-    ensure!(
-        config.deep_api.is_none()
-            && config.wormdb.is_none()
-            && !config.state_commitment_hook
-            && !producer_cfg.enable_account_queries
-            && producer_cfg.light_webtransport.is_none(),
-        "legacy DPoS follower cannot start indexing or WebTransport light-proof services"
+        unsupported_services.is_empty(),
+        "legacy DPoS follower cannot start unsupported services (disable: {})",
+        unsupported_services.join(", ")
     );
     Ok(())
 }
@@ -8764,6 +9383,7 @@ fn run_writer_thread(
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
@@ -8771,6 +9391,7 @@ fn run_writer_thread(
     ha_block_index: Option<HaValidatedBlockIndex>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
+    pending_priority_commands: Arc<AtomicUsize>,
     api_queue: Arc<WriterApiQueue>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
@@ -8808,6 +9429,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -8816,6 +9438,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                pending_priority_commands,
                 api_queue,
                 ready_tx,
                 critical_failure,
@@ -8852,6 +9475,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -8860,6 +9484,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                pending_priority_commands,
                 api_queue,
                 ready_tx,
                 critical_failure,
@@ -8894,6 +9519,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -8902,6 +9528,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                pending_priority_commands,
                 api_queue,
                 ready_tx,
                 critical_failure,
@@ -8938,6 +9565,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -8946,6 +9574,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                pending_priority_commands,
                 api_queue,
                 ready_tx,
                 critical_failure,
@@ -8980,6 +9609,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -8988,6 +9618,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                pending_priority_commands,
                 api_queue,
                 ready_tx,
                 critical_failure,
@@ -9024,6 +9655,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -9032,6 +9664,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                pending_priority_commands,
                 api_queue,
                 ready_tx,
                 critical_failure,
@@ -9832,17 +10465,23 @@ fn topology_billed_cpu_us(telemetry: &TelemetryHub, block: &SignedBlock) -> Opti
     })
 }
 
-struct SideEffectDetailed {
-    billed_cpu_us: Option<u64>,
-    outcome: BlockApplyOutcome,
-    qc_verified: bool,
+struct SideEffectLightProof {
     finality_leaf: FinalityLeafNode,
     validation_mroot: Checksum256,
     pre_validation_tree: IncrementalMerkleTree,
     action_receipt_digests: Vec<Checksum256>,
     action_details: CachedActionDetails,
+}
+
+struct SideEffectDetailed {
+    billed_cpu_us: Option<u64>,
+    outcome: BlockApplyOutcome,
+    qc_verified: bool,
+    light_proof: Option<SideEffectLightProof>,
     profile: BlockExecutionProfile,
     included_ids: Vec<Checksum256>,
+    retry_traces: Vec<TransactionTrace>,
+    finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
     action_samples: Vec<ActionSample>,
     ship_payload: Option<ShipSideEffectPayload>,
     /// Core's reason when the implicit `eosio::onblock` was rejected and rolled back (PRR-087).
@@ -9995,6 +10634,7 @@ impl SideEffectDetailed {
         action_samples
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_owned(
         detailed: DetailedBlockOutcome,
         need_ship: bool,
@@ -10003,24 +10643,46 @@ impl SideEffectDetailed {
         need_finality: bool,
         billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
+        light_cache_enabled: bool,
+        trx_retry: &crate::trx_retry::TrxRetryDb,
+        finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
+        let retry_traces: Vec<TransactionTrace> = if trx_retry.is_empty() {
+            Vec::new()
+        } else {
+            detailed
+                .transaction_traces
+                .iter()
+                .filter(|t| trx_retry.contains(&t.id))
+                .cloned()
+                .collect()
+        };
         let action_samples = Self::collect_action_samples(
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
             detailed.outcome.actions_executed,
             monitor_enabled,
         );
-        let action_details = Self::collect_action_details(
-            detailed.onblock_trace.as_ref(),
-            &detailed.transaction_traces,
-            &detailed.action_receipt_digests,
-            BlockActionProofRecord::base_bytes(
-                detailed.action_receipt_digests.capacity(),
-                detailed.pre_validation_tree.trees.capacity(),
-            ),
-        );
+        let light_proof = light_cache_enabled.then(|| {
+            let action_details = Self::collect_action_details(
+                detailed.onblock_trace.as_ref(),
+                &detailed.transaction_traces,
+                &detailed.action_receipt_digests,
+                BlockActionProofRecord::base_bytes(
+                    detailed.action_receipt_digests.capacity(),
+                    detailed.pre_validation_tree.trees.capacity(),
+                ),
+            );
+            SideEffectLightProof {
+                finality_leaf: detailed.finality_leaf,
+                validation_mroot: detailed.validation_mroot,
+                pre_validation_tree: detailed.pre_validation_tree,
+                action_receipt_digests: detailed.action_receipt_digests,
+                action_details,
+            }
+        });
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
             onblock_trace: if need_traces {
                 detailed.onblock_trace
@@ -10048,20 +10710,19 @@ impl SideEffectDetailed {
         Self {
             outcome: detailed.outcome,
             qc_verified: detailed.qc_verified,
-            finality_leaf: detailed.finality_leaf,
-            validation_mroot: detailed.validation_mroot,
-            pre_validation_tree: detailed.pre_validation_tree,
-            action_receipt_digests: detailed.action_receipt_digests,
-            action_details,
+            light_proof,
             billed_cpu_us,
             profile: detailed.profile,
             included_ids,
+            retry_traces,
+            finality_trx_metas,
             action_samples,
             ship_payload,
             onblock_error: detailed.onblock_error,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_borrowed(
         detailed: &DetailedBlockOutcome,
         need_ship: bool,
@@ -10070,25 +10731,47 @@ impl SideEffectDetailed {
         need_finality: bool,
         billed_cpu_us: Option<u64>,
         monitor_enabled: bool,
+        light_cache_enabled: bool,
+        trx_retry: &crate::trx_retry::TrxRetryDb,
+        finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
+        let retry_traces: Vec<TransactionTrace> = if trx_retry.is_empty() {
+            Vec::new()
+        } else {
+            detailed
+                .transaction_traces
+                .iter()
+                .filter(|t| trx_retry.contains(&t.id))
+                .cloned()
+                .collect()
+        };
         let action_samples = Self::collect_action_samples(
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
             detailed.outcome.actions_executed,
             monitor_enabled,
         );
-        let action_details = Self::collect_action_details(
-            detailed.onblock_trace.as_ref(),
-            &detailed.transaction_traces,
-            &detailed.action_receipt_digests,
-            // Cloning the borrowed vectors below retains only initialized elements.
-            BlockActionProofRecord::base_bytes(
-                detailed.action_receipt_digests.len(),
-                detailed.pre_validation_tree.trees.len(),
-            ),
-        );
+        let light_proof = light_cache_enabled.then(|| {
+            let action_details = Self::collect_action_details(
+                detailed.onblock_trace.as_ref(),
+                &detailed.transaction_traces,
+                &detailed.action_receipt_digests,
+                // Cloning the borrowed vectors below retains only initialized elements.
+                BlockActionProofRecord::base_bytes(
+                    detailed.action_receipt_digests.len(),
+                    detailed.pre_validation_tree.trees.len(),
+                ),
+            );
+            SideEffectLightProof {
+                finality_leaf: detailed.finality_leaf,
+                validation_mroot: detailed.validation_mroot,
+                pre_validation_tree: detailed.pre_validation_tree.clone(),
+                action_receipt_digests: detailed.action_receipt_digests.clone(),
+                action_details,
+            }
+        });
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
             onblock_trace: if need_traces {
                 detailed.onblock_trace.clone()
@@ -10116,14 +10799,12 @@ impl SideEffectDetailed {
         Self {
             outcome: detailed.outcome.clone(),
             qc_verified: detailed.qc_verified,
-            finality_leaf: detailed.finality_leaf,
-            validation_mroot: detailed.validation_mroot,
-            pre_validation_tree: detailed.pre_validation_tree.clone(),
-            action_receipt_digests: detailed.action_receipt_digests.clone(),
-            action_details,
+            light_proof,
             billed_cpu_us,
             profile: detailed.profile,
             included_ids,
+            retry_traces,
+            finality_trx_metas,
             action_samples,
             ship_payload,
             onblock_error: detailed.onblock_error.clone(),
@@ -10141,6 +10822,38 @@ struct WriterContext<B: FinalizedBackend> {
     fork_tree: SavannaForkTree,
     pq_fork_tracker: PqSavannaForkTracker,
     mempool: PendingTrxPool,
+    /// Spring-compatible `send_transaction2` (`retry_trx = true`) tracker.
+    trx_retry: crate::trx_retry::TrxRetryDb,
+    /// Shared thread-safe Spring `get_transaction_status` tracker (survives Savanna handoff).
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
+    /// Per-call ABI decode deadline for formatting block-applied retry responses.
+    abi_serializer_max_time_ms: u64,
+    /// Producer priority lane rules (`[producer.priority_lane]`); `None` produces in FIFO order.
+    priority_rules: Option<PriorityRuleCache>,
+    /// `mempool.eviction_epoch()` when the current speculative pending block was last synced.
+    pending_block_eviction_epoch: u64,
+    /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
+    pending_block_rebuild_backoff: Option<(u32, u64, usize)>,
+    /// Incremental FIFO continuation cursor for multi-pass speculative pending-block rebuilds.
+    pending_block_rebuild_cursor: Option<PendingRebuildCursor>,
+    /// Set after a canonical block is applied with surviving pending transactions in speculative
+    /// read mode so the writer runs one bounded rebuild pass once idle.
+    speculative_rebuild_pending: bool,
+    /// Configured HTTP read mode (`head`, `speculative`, or `irreversible`).
+    http_read_mode: HttpReadMode,
+    /// Explicit `[producer].speculative_pending_writes` switch enabling kept pending writes
+    /// strictly inside an active local production window (even in default `read_mode = "head"`).
+    producer_speculative_pending_writes: bool,
+    /// Test-only override for [`SpeculativeTrxHost::rebuild_pass_budget`].
+    #[cfg(test)]
+    rebuild_pass_budget_override: Option<Duration>,
+    /// Test-only counter incremented for each candidate attempted by a speculative pending-block
+    /// rebuild pass.
+    #[cfg(test)]
+    speculative_rebuild_attempts_for_test: u64,
+    /// Number of queued/stashed priority writer commands waiting on the writer channel so
+    /// bounded speculative rebuilds yield promptly to consensus/lifecycle work.
+    pending_priority_commands: Arc<AtomicUsize>,
     /// Local finalizer voting thread (Spring `async_voting`, PRR-069 phase 2); `None` without
     /// finalizer keys.
     finalizer_worker: Option<FinalizerWorker>,
@@ -10284,6 +10997,200 @@ impl<B: FinalizedBackend> WriterContext<B> {
     /// Unix microseconds from the injected [`WallClock`] (the system clock in production).
     fn clock_now(&self) -> i64 {
         (self.clock)()
+    }
+
+    /// Returns `true` iff this node is currently inside an active local production window where
+    /// accepted signed non-dry-run transactions may keep their writes in a pending block session
+    /// so dependent pending transactions can enter `PendingTrxPool` ahead of the upcoming block.
+    ///
+    /// Returns `false` for non-producing nodes, paused/gated producers, HA standbys or expired
+    /// leases, slots blocked by startup ceiling / HA production floor / watermarks, and slots
+    /// scheduled to other producers.
+    fn is_in_active_production_window(&self) -> bool {
+        if self.http_read_mode == HttpReadMode::Irreversible
+            || !self.producer_speculative_pending_writes
+            || !self.production_loop_enabled
+            || self.paused
+            || self.producer_names.is_empty()
+        {
+            return false;
+        }
+        if !self.ha_gate.is_signing_allowed_now() {
+            return false;
+        }
+        let head = self.ctrl.head();
+        if max_reversible_production_blocked(
+            self.max_reversible_blocks,
+            head.block_num,
+            head.last_irreversible_block_num,
+        ) {
+            return false;
+        }
+        let now_us = self.clock_now();
+        if wall_clock_production_gate(self, head.slot, now_us).is_some() {
+            return false;
+        }
+        let pending_slot = calculate_pending_block_slot(now_us, head.slot, &self.timing);
+        if pending_slot <= head.slot {
+            return false;
+        }
+        if self
+            .startup_signed_slot_ceiling
+            .is_some_and(|ceiling| pending_slot <= ceiling)
+        {
+            return false;
+        }
+        if self.ha_gate.is_managed()
+            && !self.ha_production_floor.would_allow(
+                self.ha_gate.current_epoch(),
+                pending_slot,
+                now_us,
+                &self.timing,
+            )
+        {
+            return false;
+        }
+        let Ok(scheduled) =
+            scheduled_producer_at(self.ctrl.header_state(), pending_slot, &self.timing)
+        else {
+            return false;
+        };
+        if !self.producer_names.contains(&scheduled) {
+            return false;
+        }
+        if self
+            .producer_watermarks
+            .get(scheduled)
+            .is_some_and(|wm| pending_slot <= wm.slot)
+        {
+            return false;
+        }
+        let Ok(start_us) = production_round_block_start_time_us(
+            &self.timing,
+            self.produce_block_effort_us,
+            pending_slot,
+        ) else {
+            return false;
+        };
+        let max_lead_us = block_interval_us(&self.timing).saturating_add(
+            i64::from(self.runtime_options.produce_block_offset_ms).saturating_mul(1_000),
+        );
+        start_us.saturating_sub(now_us) <= max_lead_us
+    }
+
+    /// Returns `true` iff kept pending writes are currently active (either via opt-in
+    /// `read_mode = "speculative"` or strictly inside an active local production window).
+    fn effective_keeps_speculative_writes(&self) -> bool {
+        self.http_read_mode == HttpReadMode::Speculative || self.is_in_active_production_window()
+    }
+
+    /// Remaining wall-clock time until the Spring start time of the next scheduled local
+    /// production slot.
+    ///
+    /// Returns:
+    /// - `None` when local block production is not actively scheduled (non-producer, paused,
+    ///   HA standby/expired lease, production gate holding, or not in the active schedule).
+    /// - `Some(Duration::ZERO)` when the next local production slot is already due.
+    /// - `Some(remaining)` when the next local production slot starts in `remaining`.
+    fn production_time_until_next_slot(&self) -> Option<Duration> {
+        if !self.production_loop_enabled || self.paused || self.producer_names.is_empty() {
+            return None;
+        }
+        if !self.ha_gate.is_signing_allowed_now() {
+            return None;
+        }
+        let head = self.ctrl.head();
+        if max_reversible_production_blocked(
+            self.max_reversible_blocks,
+            head.block_num,
+            head.last_irreversible_block_num,
+        ) {
+            return None;
+        }
+        let now_us = self.clock_now();
+        if wall_clock_production_gate(self, head.slot, now_us).is_some() {
+            return None;
+        }
+        let pending_slot = calculate_pending_block_slot(now_us, head.slot, &self.timing);
+        let window = compute_producer_window(
+            self.ctrl.header_state(),
+            &self.producer_names,
+            pending_slot,
+            &self.timing,
+        );
+        let next_own_slot = if window.in_own_round {
+            pending_slot
+        } else {
+            let slots_until = window.slots_until_own_round?;
+            BlockSlot::new(pending_slot.as_u32().saturating_add(slots_until))
+        };
+        let Ok(next_start_us) = production_round_block_start_time_us(
+            &self.timing,
+            self.produce_block_effort_us,
+            next_own_slot,
+        ) else {
+            return Some(Duration::ZERO);
+        };
+        let time_until_prod_us = next_start_us.saturating_sub(now_us);
+        if time_until_prod_us <= 0 {
+            Some(Duration::ZERO)
+        } else {
+            Some(Duration::from_micros(
+                u64::try_from(time_until_prod_us).unwrap_or(u64::MAX),
+            ))
+        }
+    }
+
+    /// Remaining wall-clock headroom before the guard window of the next scheduled local
+    /// production slot.
+    ///
+    /// Returns:
+    /// - `None` when local block production is not actively scheduled (non-producer, paused,
+    ///   HA standby/expired lease, production gate holding, or not in the active schedule).
+    /// - `Some(Duration::ZERO)` when a local production slot is already due or within
+    ///   [`PRODUCTION_REBUILD_GUARD_US`] of starting (rebuilds and idle rebuilds must skip).
+    /// - `Some(headroom)` when a local production slot is further away, capping rebuild duration
+    ///   so no rebuild pass or candidate can overrun into the production slot.
+    fn production_rebuild_headroom(&self) -> Option<Duration> {
+        let time_until = self.production_time_until_next_slot()?;
+        let guard = Duration::from_micros(u64::try_from(PRODUCTION_REBUILD_GUARD_US).unwrap_or(0));
+        Some(time_until.saturating_sub(guard))
+    }
+
+    /// Returns `true` when an upcoming or due local production slot prohibits running a
+    /// speculative pending-block rebuild pass.
+    fn production_blocks_speculative_rebuild(&self) -> bool {
+        self.production_rebuild_headroom()
+            .is_some_and(|headroom| headroom.is_zero())
+    }
+
+    /// Synchronizes `ctrl.keep_speculative_writes` with [`Self::effective_keeps_speculative_writes`],
+    /// immediately aborting any open pending speculative block through the single canonical abort
+    /// owner whenever kept pending writes become inactive.
+    fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
+        let active = self.effective_keeps_speculative_writes();
+        if !active {
+            if self.ctrl.has_speculative_block() || self.speculative_rebuild_pending {
+                SpeculativeTrxHost::abort_pending_speculative_block(self)?;
+            }
+            if self.ctrl.keeps_speculative_writes() {
+                self.ctrl.set_keep_speculative_writes(false)?;
+            }
+        } else if !self.ctrl.keeps_speculative_writes() {
+            self.ctrl.set_keep_speculative_writes(true)?;
+        }
+        Ok(active)
+    }
+
+    /// Aborts any open pending speculative block immediately and synchronizes speculative write
+    /// mode after pausing production, losing HA leadership/signing permission, or handing off.
+    fn abort_and_sync_speculative_on_pause_or_demotion(&mut self) {
+        if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(self)
+            .and_then(|()| self.sync_speculative_write_mode().map(|_| ()))
+            && err.is_local_fault()
+        {
+            let _ = mark_writer_fatal(self, err.into());
+        }
     }
 }
 
@@ -10453,6 +11360,7 @@ fn runtime_block_log_config(
         hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
         chunk_sync: storage_cfg.durability.blocks.zstd_chunk_sync(),
         expected_identity: Some(expected_identity),
+        page_cache: storage_cfg.sealed_page_cache,
         ..BlockLogConfig::default()
     })
 }
@@ -10600,6 +11508,7 @@ pub(crate) fn open_runtime_ship_store(
         },
         chunk_sync: storage_cfg.durability.ship.zstd_chunk_sync(),
         expected_identity: Some(expected_identity),
+        page_cache: storage_cfg.sealed_page_cache,
         ..ShipDiskStoreOptions::default()
     };
     if let Some(lib) = initial_committed_lib {
@@ -10736,6 +11645,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
@@ -10744,6 +11654,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
+    pending_priority_commands: Arc<AtomicUsize>,
     api_queue: Arc<WriterApiQueue>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
@@ -11136,6 +12047,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         };
         let mut legacy_history = None;
         let mut prepared_ship = None;
+        // The transaction pool and subjective billing ledger of the legacy DPoS loop, kept
+        // across the Savanna switch.
+        let mut legacy_pending_trxs = None;
+        let mut legacy_transition_write_sets: Vec<antelope_state::BlockWriteSet> = Vec::new();
+        let mut legacy_account_query_dropped_at: Option<u32> = None;
+        let mut trx_retry_db = crate::trx_retry::TrxRetryDb::new(producer_cfg.trx_retry);
+        if trx_retry_db.is_enabled() {
+            telemetry.attach_trx_retry_metrics(trx_retry_db.metrics());
+        }
+        #[cfg(test)]
+        let mut legacy_rebuild_pass_budget_override: Option<Duration> = None;
         let mut published_chain_info: PublishedChainInfo = Arc::new(RwLock::new(None));
         let mut published_head = PublishedSavannaHead::default();
         let has_replay_archive = replay_archive.is_some();
@@ -11213,6 +12135,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 Arc::clone(&feature_registry),
                 Arc::clone(resolved_profile.ship_registry().tables()),
                 resolved_profile.native_action_registry(),
+                resolved_profile.action_admission_registry(),
                 code_binding,
                 state,
                 cranelift_cache_dir,
@@ -11230,6 +12153,19 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             let provider = Arc::clone(&startup.provider);
             published_chain_info = Arc::clone(&startup.published_chain_info);
             published_head = Arc::clone(&startup.latest_header_state);
+            writer.configure_transactions(
+                &producer_cfg,
+                config.contracts_console,
+                Arc::clone(&critical_failure),
+                Arc::clone(&pending_priority_commands),
+            )?;
+            writer.configure_trx_retry(
+                trx_retry_db,
+                gossip.clone(),
+                Arc::clone(&producer_cfg.wall_clock),
+                producer_cfg.abi_serializer_max_time_ms,
+            );
+            writer.configure_trx_finality_status(trx_finality_status.clone());
             if !writer.ready() {
                 ensure_legacy_follower_config(
                     &config,
@@ -11244,6 +12180,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         "no source for legacy genesis sync: configure --genesis-block-log, at least one block-capable --p2p-peer, or --p2p-listen"
                     );
                 }
+                let legacy_account_query_hook_cap = if config.state_commitment_hook {
+                    0
+                } else {
+                    crate::account_query_index::account_query_hook_buffer_cap(
+                        writer.reversible_max_in_memory_blocks(),
+                    )
+                };
+                writer.configure_account_query_index(
+                    account_query_index.clone(),
+                    legacy_account_query_hook_cap,
+                );
                 if ready_tx
                     .take()
                     .expect("first startup")
@@ -11252,15 +12199,34 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 {
                     return Ok(None);
                 }
-                writer.run(&cmd_rx)?;
+                writer.run(
+                    &cmd_rx,
+                    &api_queue,
+                    ApiSchedule::new(
+                        &producer_cfg.read_only_trx,
+                        Arc::clone(&pending_priority_commands),
+                    ),
+                )?;
                 if !writer.ready() {
                     return Ok(None);
                 }
             }
-            let (controller, forks, ship) = writer.handoff(config.engine)?;
-            prepared_ship = Some(ship);
-            legacy_history = Some((provider, forks, cutoff));
-            controller
+            #[cfg(test)]
+            {
+                legacy_rebuild_pass_budget_override = writer.rebuild_pass_budget_override();
+            }
+            trx_retry_db = writer.take_trx_retry();
+            let extract_transition_ws =
+                account_query_index.is_some() || config.state_commitment_hook;
+            let permission_only_ws = !config.state_commitment_hook;
+            let handoff =
+                writer.handoff(config.engine, extract_transition_ws, permission_only_ws)?;
+            prepared_ship = Some(handoff.prepared_ship);
+            legacy_pending_trxs = Some((handoff.mempool, handoff.subjective_billing));
+            legacy_history = Some((provider, handoff.forks, cutoff));
+            legacy_transition_write_sets = handoff.transition_write_sets;
+            legacy_account_query_dropped_at = handoff.account_query_hook_dropped_at;
+            handoff.controller
         } else {
             SavannaChainController::from_chain_state_with_feature_registry(
                 config.spec.clone(),
@@ -11279,7 +12245,22 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             .context("failed binding compiled-code cache to resolved profile")?;
         ctrl.set_native_action_registry(resolved_profile.native_action_registry())
             .context("failed binding native action registry to resolved profile")?;
+        ctrl.set_action_admission_registry(resolved_profile.action_admission_registry())
+            .context("failed binding action admission registry to resolved profile")?;
         ctrl.set_contracts_console(config.contracts_console);
+        let keep_speculative_writes = producer_cfg.http_read_mode == HttpReadMode::Speculative;
+        ctrl.set_keep_speculative_writes(keep_speculative_writes)
+            .context("failed configuring speculative pending block mode")?;
+        if matches!(
+            config.engine,
+            ExecutionTier::Cranelift | ExecutionTier::Tiered
+        ) && let Err(reason) = ctrl.check_oop_compiler()
+        {
+            tracing::warn!(
+                reason = %reason,
+                "Cranelift compiler startup self-check failed; contracts will run on Winch until antelope-cranelift-compiler matches this node"
+            );
+        }
 
         // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.
         // PRR-044: the controller has one hook slot, so the commitment hook and the account
@@ -11308,6 +12289,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let writer_account_query_index = account_query_index.clone();
         if let Some(hook) = FanoutCommitmentHook::new(commitment_hook, account_query_index) {
             ctrl.set_commitment_hook(Some(Box::new(hook)));
+        }
+        if !legacy_transition_write_sets.is_empty() {
+            ctrl.seed_transition_write_sets(legacy_transition_write_sets)
+                .context(
+                    "failed seeding legacy-to-Savanna transition write sets into commitment hook",
+                )?;
+        }
+        if let Some(index) = writer_account_query_index.as_ref() {
+            index.record_hook_buffer(ctrl.reversible_write_sets_len());
         }
         if deep_archive.is_some() || wormdb_sender.is_some() {
             ctrl.set_deep_event_sink(Some(Box::new(NodeDeepEventSink {
@@ -11371,11 +12361,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             // PRR-054: the block log must continue exactly where the committed state is, before
             // `fork_db` is pruned: repair a lost block log tail from `fork_db.dat`, or fail fast.
             reconcile_block_log_with_state(&mut block_log, &fork_db, block_log_base)?;
+            let initial_bootstrap = (storage_cfg.light_proof_cache_blocks > 0)
+                .then(|| ctrl.header_state().to_bootstrap());
             let provider = Arc::new(RuntimeBlockProvider::new_with_light_cache_capacity(
                 config.chain_id,
                 block_log,
                 head_info,
-                Some(ctrl.header_state().to_bootstrap()),
+                initial_bootstrap,
                 storage_cfg.light_proof_cache_blocks,
             ));
             provider.set_block_log_base(block_log_base.block_num);
@@ -11483,6 +12475,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 }
                 if let Some(st) = archive.disk_stats()
                     && st.total_block_count > 0
+                    && st.last_block_num >= base_head.block_num
+                    && let Some(stored) = archive.get_block_id(base_head.block_num)
+                    && stored != base_head.block_id
+                {
+                    bail!(
+                        "SHiP history at {} holds block #{} with id {stored}, but committed chain state #{} is {}: the SHiP history belongs to another fork or chain; pass --delete-state-history to delete it or point --ship-dir at a fresh directory",
+                        ship_dir.display(),
+                        base_head.block_num,
+                        base_head.block_num,
+                        base_head.block_id,
+                    );
+                }
+                if let Some(st) = archive.disk_stats()
+                    && st.total_block_count > 0
                     && st.last_block_num < base_head.block_num
                 {
                     bail!(
@@ -11513,9 +12519,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 archive.set_expected_next_block(base_head.block_num.saturating_add(1));
                 // The initial-state entry moves the head to `base_head` but carries no LIB, so
                 // a store whose head is exactly `base_head` still takes the controller LIB
-                // (Spring reports the controller LIB in get_status).
+                // (Spring reports the controller LIB in get_status). On non-resumed boots
+                // (snapshot / genesis), set the advertised head/LIB unconditionally to the
+                // node's validated base state while preserving existing disk records so SHiP
+                // sessions never stream unvalidated records above what this node has validated.
                 let st = archive.status_v1().base;
-                if st.head.block_num < base_head.block_num
+                if resumed_checkpoint.is_none()
+                    || st.head.block_num < base_head.block_num
                     || (st.head.block_num == base_head.block_num
                         && st.last_irreversible.block_num < base_lib_num)
                 {
@@ -11623,6 +12633,31 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 ceiling.as_u32()
             );
         }
+        // After a legacy DPoS phase the Savanna writer keeps that loop's transaction pool and
+        // subjective billing ledger: a transaction accepted before the switch is still a
+        // duplicate after it, and its accounts keep what they were billed.
+        let mut mempool = match legacy_pending_trxs {
+            Some((pool, billing)) => {
+                *ctrl.subjective_billing_mut() = billing;
+                pool
+            }
+            None => PendingTrxPool::new(
+                producer_cfg.max_mempool_trxs,
+                producer_cfg.max_mempool_bytes,
+            ),
+        };
+        let priority_rules = producer_cfg.priority_lane.map(|lane| {
+            tracing::info!(
+                contract = %lane.contract,
+                cpu_share_pct = lane.limits.cpu_share_pct(),
+                net_share_pct = lane.limits.net_share_pct(),
+                max_trx_cpu_us = lane.limits.max_trx_cpu_us(),
+                max_trxs_per_account = lane.max_trxs_per_account,
+                "PROD   priority lane enabled"
+            );
+            mempool.track_trx_shapes();
+            PriorityRuleCache::new(lane)
+        });
         let mut ctx = WriterContext {
             ctrl,
             transition_tip,
@@ -11630,10 +12665,22 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             fork_db,
             fork_tree,
             pq_fork_tracker: PqSavannaForkTracker::new(),
-            mempool: PendingTrxPool::new(
-                producer_cfg.max_mempool_trxs,
-                producer_cfg.max_mempool_bytes,
-            ),
+            pending_block_eviction_epoch: mempool.eviction_epoch(),
+            pending_block_rebuild_backoff: None,
+            pending_block_rebuild_cursor: None,
+            speculative_rebuild_pending: false,
+            http_read_mode: producer_cfg.http_read_mode,
+            producer_speculative_pending_writes: producer_cfg.speculative_pending_writes,
+            #[cfg(test)]
+            rebuild_pass_budget_override: legacy_rebuild_pass_budget_override,
+            #[cfg(test)]
+            speculative_rebuild_attempts_for_test: 0,
+            pending_priority_commands: Arc::clone(&pending_priority_commands),
+            mempool,
+            trx_retry: trx_retry_db,
+            trx_finality_status,
+            abi_serializer_max_time_ms: producer_cfg.abi_serializer_max_time_ms,
+            priority_rules,
             finalizer_worker,
             last_local_vote_job: None,
             key_store,
@@ -11696,7 +12743,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             reversible_depth_warned_at: 0,
             account_query_index: writer_account_query_index,
             account_query_hook_cap,
-            account_query_hook_dropped_at: None,
+            account_query_hook_dropped_at: legacy_account_query_dropped_at,
             fatal_error: None,
             critical_failure: Arc::clone(&critical_failure),
             exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor::for_current_thread(
@@ -11737,6 +12784,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             provider.sync_block_log()?;
             provider.replace_reversible_branch(head_info, |_, id| ctx.fork_db.shared_entry(id));
             provider.notify_finalized_tip(head_info);
+            bound_account_query_hook_buffer(&mut ctx, base_head.block_num, base_lib_num);
             tracing::info!(
                 critical = base_head.block_num,
                 if_genesis = base_lib_num,
@@ -11774,6 +12822,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_subjective_billing_config(producer_cfg.subjective_billing.clone())
             .map_err(|e| anyhow!("failed applying startup subjective billing config: {e}"))?;
+        ctx.ctrl
+            .set_block_exhausted_thresholds(producer_cfg.block_exhausted_thresholds)
+            .map_err(|e| anyhow!("[producer]: {e}"))?;
         tracing::info!(
             max_transaction_time_ms = max_trx_ms,
             read_only_enabled = read_only_trx.enabled(),
@@ -11870,6 +12921,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             *guard = Arc::new(ctx.ctrl.header_state().clone());
         }
         publish_chain_info(&ctx);
+        if let Some(tracker) = &ctx.trx_finality_status {
+            let hs = ctx.ctrl.header_state();
+            let head_id = ctx.ctrl.head().block_id;
+            let head_ts_us = ctx.timing.slot_to_timestamp_us(hs.timestamp()).unwrap_or(0);
+            let (lib_id, lib_ts_us) = resolve_savanna_lib_id_and_time_us(&ctx, hs);
+            tracker.seed_chain_state(head_id, head_ts_us, lib_id, lib_ts_us);
+        }
         let committed_lib = ctx.ctrl.state().committed_lib_block_num();
         if ctx.finalized_since_durable_sync > 0
             || committed_lib > ctx.provider.block_log_durable_tip()
@@ -11929,33 +12987,41 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 
         let initial_head = ctx.ctrl.head();
         if let Some(archive) = ctx.ship_archive.as_ref() {
-            // PRR-082: compare the highest catalog tip, so a Spring catalog that is ahead of
-            // the replayed head is trimmed even when the common tip is not. Never trim into a
-            // Hybrid read-only Spring prefix during deferred legacy-genesis archive catch-up.
-            let trim_floor = initial_head
-                .block_num
-                .max(ctx.ship_hybrid_cutoff.unwrap_or(0));
-            if archive
-                .disk_stats()
-                .is_some_and(|st| st.max_catalog_last_block_num > trim_floor)
-            {
-                archive
-                    .truncate_from(trim_floor.saturating_add(1))
-                    .with_context(|| {
-                        format!(
-                            "failed trimming the SHiP archive to the replayed head #{}",
-                            trim_floor
-                        )
-                    })?;
+            // PRR-082: on crash-recovery resume, trim uncommitted reversible SHiP records above
+            // the replayed head (comparing the highest Spring catalog tip). Never trim into a
+            // Hybrid read-only Spring prefix, never trim at or below the archive's stored LIB,
+            // and never truncate existing history ahead of a snapshot/genesis boot head (replay
+            // and sync skip matching stored records without rewriting).
+            if matches!(boot_mode, BootMode::Resumed { .. }) {
+                let stored_lib = archive.status_v1().base.last_irreversible.block_num;
+                let trim_floor = initial_head
+                    .block_num
+                    .max(ctx.ship_hybrid_cutoff.unwrap_or(0))
+                    .max(stored_lib);
+                if archive
+                    .disk_stats()
+                    .is_some_and(|st| st.max_catalog_last_block_num > trim_floor)
+                {
+                    archive
+                        .truncate_from(trim_floor.saturating_add(1))
+                        .with_context(|| {
+                            format!(
+                                "failed trimming the SHiP archive to the replayed head #{}",
+                                trim_floor
+                            )
+                        })?;
+                }
             }
-            if archive.status_v1().base.head.block_num < initial_head.block_num {
-                let init_lib_num = initial_head.last_irreversible_block_num;
-                let init_lib_id = ctx
-                    .ctrl
-                    .header_state()
-                    .core()
-                    .get_block_reference(init_lib_num)
-                    .map_or(initial_head.block_id, |r| r.block_id);
+            let init_lib_num = initial_head.last_irreversible_block_num;
+            let init_lib_id = ctx
+                .ctrl
+                .header_state()
+                .core()
+                .get_block_reference(init_lib_num)
+                .map_or(initial_head.block_id, |r| r.block_id);
+            if !matches!(boot_mode, BootMode::Resumed { .. })
+                || archive.status_v1().base.head.block_num < initial_head.block_num
+            {
                 archive.set_initial_head(
                     BlockPosition {
                         block_num: initial_head.block_num,
@@ -12004,6 +13070,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-075: a snapshot or block log replay may have installed a `wasm_config` larger than the
     // stack the writer was spawned with (sized before the state held a chain).
     check_writer_execution_stack(&mut ctx);
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        let msg = format!("failed synchronizing startup speculative write mode: {err}");
+        tracing::error!("{msg}");
+        critical_failure.record("antelope-chain-writer", msg);
+        api_queue.close();
+        return;
+    }
 
     publish_canonical_bp_authority(&ctx);
     if ready_tx.is_some_and(|ready| ready.send(Ok(startup)).is_err()) {
@@ -12016,73 +13089,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-012 / PRR-045: HTTP API work waits in `api_queue` and runs only between writer
     // commands: when the channel is empty, or when a `DrainApiQueue` doorbell reaches the head
     // of the channel. A command that arrives during a drain is kept in `stashed` and runs next.
-    let mut read_window = ReadWindowPolicy::new(
-        Duration::from_micros(u64::from(producer_cfg.read_only_trx.write_window_time_us)),
-        Duration::from_micros(u64::from(producer_cfg.read_only_trx.read_window_time_us)),
-        Instant::now(),
+    let mut api_schedule = ApiSchedule::new(
+        &producer_cfg.read_only_trx,
+        Arc::clone(&pending_priority_commands),
     );
-    let mut stashed: Option<WriterCommand> = None;
-    // A drain or read window can end with query or transaction work left after consuming the
-    // doorbell that asked for it (`WriterApiHost::main_pending`). Under a never-empty channel
-    // nothing would ring again, so the writer re-arms itself: after the next writer command it
-    // runs one more slice, keeping one API slice per writer command, as a doorbell would.
-    let mut api_rearm = false;
-    let mut command_since_drain = false;
     loop {
-        // Spring's read window: once a write window has elapsed, waiting read-only
-        // transactions run even while other writer commands wait; a waiting block ends the
-        // window early, as Spring's `should_exit` does when `net_plugin` receives one.
-        if api_queue.len(ApiLane::ReadOnly) > 0 && read_window.due(Instant::now()) {
-            let mut host = WriterApiHost {
-                ctx: &mut ctx,
-                cmd_rx: &cmd_rx,
-                api_queue: &api_queue,
-                stashed: &mut stashed,
-            };
-            crate::api_queue::run_read_window(&api_queue, &mut host, &mut read_window, false);
-            api_rearm |= api_queue.has_drain_work();
-        }
-        if api_rearm && command_since_drain {
-            let mut host = WriterApiHost {
-                ctx: &mut ctx,
-                cmd_rx: &cmd_rx,
-                api_queue: &api_queue,
-                stashed: &mut stashed,
-            };
-            crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, false);
-            api_rearm = api_queue.has_drain_work();
-            command_since_drain = false;
-        }
-        let cmd = if let Some(cmd) = stashed.take() {
-            cmd
-        } else {
-            match cmd_rx.try_recv() {
-                Ok(cmd) => cmd,
-                Err(std_mpsc::TryRecvError::Disconnected) => break,
-                Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
-                    let mut host = WriterApiHost {
-                        ctx: &mut ctx,
-                        cmd_rx: &cmd_rx,
-                        api_queue: &api_queue,
-                        stashed: &mut stashed,
-                    };
-                    crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, true);
-                    api_rearm = api_queue.has_drain_work();
-                    command_since_drain = false;
-                    continue;
-                }
-                Err(std_mpsc::TryRecvError::Empty) => match cmd_rx.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                },
-            }
+        let Some(cmd) = api_schedule.next_command(&mut ctx, &cmd_rx, &api_queue) else {
+            break;
         };
         // PRR-062: a failed SHiP writer stops the node before this command runs (no block is
         // applied after the failure has been observed).
         if latch_ship_writer_failure(&mut ctx, &critical_failure) {
             break;
         }
-        command_since_drain |= !matches!(cmd, WriterCommand::DrainApiQueue);
+        api_schedule.note_command(&cmd);
         // Aggregate the finalizer worker's own votes before anything that may read the fork
         // tree's QCs (PRR-069 phase 2).
         if matches!(cmd, WriterCommand::LocalVotesReady)
@@ -12096,15 +13116,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 break;
             }
             WriterCommand::DrainApiQueue => {
-                let mut host = WriterApiHost {
-                    ctx: &mut ctx,
-                    cmd_rx: &cmd_rx,
-                    api_queue: &api_queue,
-                    stashed: &mut stashed,
-                };
-                crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, false);
-                api_rearm = api_queue.has_drain_work();
-                command_since_drain = false;
+                api_schedule.drain(&mut ctx, &cmd_rx, &api_queue, false);
+            }
+            WriterCommand::UntrackRetryTrx { tx_id } => {
+                ctx.trx_retry.untrack(&tx_id);
             }
             #[cfg(test)]
             WriterCommand::ApiQueueStatsForTest { reply } => {
@@ -12132,6 +13147,62 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     ctx.ha_handoff_ready_tx.subscribe(),
                     events,
                 ));
+            }
+            #[cfg(test)]
+            WriterCommand::SetRebuildPassBudgetForTest { budget, reply } => {
+                ctx.rebuild_pass_budget_override = budget;
+                ctx.pending_block_rebuild_backoff = None;
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            WriterCommand::SpeculativeStateProbeForTest { reply } => {
+                let _ = reply.send(SpeculativeStateProbeForTest {
+                    keeps_speculative_writes: ctx.ctrl.keeps_speculative_writes(),
+                    has_speculative_block: ctx.ctrl.has_speculative_block(),
+                    undo_depth: ctx.ctrl.state().undo_depth(),
+                    speculative_rebuild_pending: ctx.speculative_rebuild_pending,
+                    has_rebuild_cursor: ctx.pending_block_rebuild_cursor.is_some(),
+                    has_rebuild_backoff: ctx.pending_block_rebuild_backoff.is_some(),
+                    speculative_rebuild_attempts: ctx.speculative_rebuild_attempts_for_test,
+                    in_active_production_window: ctx.is_in_active_production_window(),
+                    produced_blocks_past_deadline_total: ctx
+                        .telemetry
+                        .snapshot(0, 0, 0)
+                        .produced_blocks_past_deadline_total,
+                });
+            }
+            #[cfg(test)]
+            WriterCommand::InstallHaGateForTest {
+                gate,
+                lease_ttl_ms,
+                reply,
+            } => {
+                ctx.ha_gate = gate;
+                ctx.ha_production_floor = HaProductionFloor::new(lease_ttl_ms);
+                if !ctx.ha_gate.is_signing_allowed_now() {
+                    ctx.abort_and_sync_speculative_on_pause_or_demotion();
+                } else if let Err(err) = ctx.sync_speculative_write_mode()
+                    && err.is_local_fault()
+                {
+                    let _ = mark_writer_fatal(&mut ctx, err.into());
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            WriterCommand::SeedMempoolForTest { trxs, reply } => {
+                let now_sec = pool_now_sec(&ctx);
+                let mut inserted = 0usize;
+                for packed in trxs {
+                    if let Ok(Some(_)) = ctx.mempool.insert_with_pre_recovered_and_lane(
+                        packed,
+                        None,
+                        SubjectiveBillingLane::Api,
+                        now_sec,
+                    ) {
+                        inserted += 1;
+                    }
+                }
+                let _ = reply.send(inserted);
             }
             WriterCommand::LocalVotesReady => {}
             #[cfg(test)]
@@ -12173,6 +13244,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 ctx.paused = true;
                 // The operator's pause: a drain cancel must not lift it.
                 ctx.drain_paused.production = false;
+                ctx.abort_and_sync_speculative_on_pause_or_demotion();
                 let _ = reply.send(());
             }
             WriterCommand::ProducerResumeSync { reply } => {
@@ -12181,6 +13253,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 // Spring `resume()`: an explicit resume also lifts a vote-timeout pause until
                 // the timeout elapses again (PRR-043 F1).
                 ctx.vote_pause.force_unpause();
+                if let Err(err) = ctx.sync_speculative_write_mode()
+                    && err.is_local_fault()
+                {
+                    let _ = mark_writer_fatal(&mut ctx, err.into());
+                }
                 let _ = reply.send(());
             }
             WriterCommand::ProducerPausedSync { reply } => {
@@ -12194,6 +13271,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ProducerUpdateOptionsSync { update, reply } => {
                 let res = update_producer_runtime_options(&mut ctx, &update);
+                if res.is_ok()
+                    && let Err(err) = ctx.sync_speculative_write_mode()
+                    && err.is_local_fault()
+                {
+                    let _ = mark_writer_fatal(&mut ctx, err.into());
+                }
                 let _ = reply.send(res);
             }
             WriterCommand::ProducerScheduleFeaturesSync { digests, reply } => {
@@ -12304,17 +13387,24 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         ctx.paused = true;
                         ctx.finalizer_paused = true;
                         ctx.ha_gate.revoke();
+                        ctx.abort_and_sync_speculative_on_pause_or_demotion();
                         continue;
                     }
                     ctx.ha_handoff_armed = None;
                     ctx.paused = false;
                     resume_local_finalizer_voting(&mut ctx);
+                    if let Err(err) = ctx.sync_speculative_write_mode()
+                        && err.is_local_fault()
+                    {
+                        let _ = mark_writer_fatal(&mut ctx, err.into());
+                    }
                     tracing::info!(target: "ha_mesh", "HA {reason}");
                     ctx.telemetry.record_event("info", "ha_mesh", reason);
                 } else {
                     ctx.paused = true;
                     ctx.finalizer_paused = true;
                     ctx.ha_handoff_armed = None;
+                    ctx.abort_and_sync_speculative_on_pause_or_demotion();
                     tracing::warn!(target: "ha_mesh", "HA {reason}");
                     ctx.telemetry.record_event("warn", "ha_mesh", reason);
                 }
@@ -12372,8 +13462,36 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 pre_recovered,
                 reply,
             } => {
+                let prev_head_id = ctx.ctrl.head().block_id;
                 let res =
                     apply_block_in_writer(&mut ctx, raw_signed_block, parsed_block, pre_recovered);
+                let head_changed = ctx.ctrl.head().block_id != prev_head_id;
+                if head_changed {
+                    ctx.pending_block_rebuild_cursor = None;
+                    ctx.pending_block_rebuild_backoff = None;
+                    match ctx.sync_speculative_write_mode() {
+                        Ok(true) => {
+                            // Only arm post-block idle speculative rebuilds in explicit
+                            // `read_mode = "speculative"`, and never when a local production
+                            // slot is due or imminent.
+                            if ctx.http_read_mode == HttpReadMode::Speculative
+                                && !ctx.ctrl.has_speculative_block()
+                                && !ctx.mempool.is_empty()
+                                && !ctx.production_blocks_speculative_rebuild()
+                            {
+                                ctx.speculative_rebuild_pending = true;
+                            }
+                        }
+                        Ok(false) => {
+                            ctx.speculative_rebuild_pending = false;
+                        }
+                        Err(err) => {
+                            if err.is_local_fault() {
+                                let _ = mark_writer_fatal(&mut ctx, err.into());
+                            }
+                        }
+                    }
+                }
                 let _ = reply.send(res);
             }
             WriterCommand::ProduceBlock {
@@ -12430,7 +13548,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let _ = reply.send(res);
             }
             WriterCommand::GetAbiSync { account, reply } => {
-                let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
+                if let Err(err) = ctx.sync_speculative_write_mode() {
+                    if err.is_local_fault() {
+                        let _ = mark_writer_fatal(&mut ctx, err.clone().into());
+                    }
+                    let _ = reply.send(Err(err));
+                } else {
+                    let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
+                }
             }
             WriterCommand::VerifyHybridCutoffs { reply } => {
                 let res = (|| -> Result<()> {
@@ -12505,6 +13630,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
     // at once instead of letting them wait out their deadline during the shutdown flush.
     api_queue.close();
+    ctx.trx_retry.fail_all_on_shutdown();
+    if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(&mut ctx) {
+        let msg = format!("failed aborting pending speculative block on shutdown: {err}");
+        tracing::error!("{msg}");
+        critical_failure.record("antelope-chain-writer", msg.clone());
+        if ctx.fatal_error.is_none() {
+            ctx.fatal_error = Some(msg);
+        }
+    }
 
     // Graceful shutdown: durably flush BlockLog buffers FIRST, then commit every deferred
     // finalized block and sync the MDBX pages (so the durable backend LIB never passes the
@@ -12940,25 +14074,26 @@ impl PushTrxReply {
 /// pushed through the runtime handle. Those lanes give each transaction its request deadline
 /// as a hard cap; this one gets the transaction time limit plus a compile allowance (see
 /// [`push_trx_hard_deadline`]), so that compile pauses cannot extend it without bound.
-fn handle_push_trx_in_writer<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn handle_push_trx_in_writer<H: SpeculativeTrxHost>(
+    ctx: &mut H,
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
     lane: SubjectiveBillingLane,
     sender_left: Option<Duration>,
 ) -> PushTrxReply {
-    let time_limit_us = if read_only {
-        ctx.ctrl.read_only_max_transaction_time_us()
-    } else {
-        ctx.ctrl.max_transaction_time_us()
-    };
+    let time_limit_us = ctx.trx_time_limit_us(read_only);
     let (result, exec) = push_trx_in_writer_timed(
         ctx,
         packed_trx,
         pre_recovered,
-        &pushed_trx_options(read_only, lane, Instant::now(), time_limit_us, sender_left),
+        read_only,
+        false,
+        None,
         true,
+        |exec_started| {
+            pushed_trx_options(read_only, lane, exec_started, time_limit_us, sender_left)
+        },
     );
     PushTrxReply { result, exec }
 }
@@ -12971,41 +14106,635 @@ fn pool_now_sec<B: FinalizedBackend>(ctx: &WriterContext<B>) -> u32 {
         / 1_000_000) as u32
 }
 
+/// Wall-clock time budget for one bounded speculative pending-block rebuild pass.
+const SPECULATIVE_REBUILD_BUDGET: Duration = Duration::from_millis(25);
+/// Maximum queued transactions replayed during one speculative pending-block rebuild pass.
+const SPECULATIVE_REBUILD_MAX_CANDIDATES: usize = 64;
+/// Guard margin before a scheduled local production slot during which speculative pending-block
+/// rebuilds (idle or push-triggered) are skipped or cut off so rebuild work never delays block
+/// production.
+const PRODUCTION_REBUILD_GUARD_US: i64 = 50_000;
+
+/// Tracks incremental FIFO progression across bounded speculative pending-block rebuild passes so
+/// queued candidates beyond [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] (or past one pass budget) are
+/// never starved while preserving strict deterministic FIFO order (while a cursor is active,
+/// newly pushed transactions execute rolled back and queue at the tail so they never overtake
+/// un-replayed older candidates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingRebuildCursor {
+    head_block_num: u32,
+    eviction_epoch: u64,
+    pending_generation: u64,
+    last_seq: u64,
+    skipped_transient: bool,
+    applied_any: bool,
+}
+
+/// Outcome of one [`rebuild_pending_speculative_block`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildOutcome {
+    /// Reached the end of `PendingTrxPool` cleanly with no remaining un-replayed candidates.
+    Complete,
+    /// Stopped before finishing the pool (yielded at entry or mid-pass on budget / priority /
+    /// headroom / cancel, hit the per-pass candidate cap, or hit pending-block CPU/NET budget).
+    Incomplete,
+}
+
+/// The loop that owns the chain state, as transaction intake sees it: the Savanna writer, or
+/// the legacy DPoS loop before the switch. Both take transactions through
+/// [`push_trx_in_writer_timed`], so deduplication, the pool limits and the lanes are the same
+/// on either side of the switch.
+trait SpeculativeTrxHost {
+    fn head_block_num(&self) -> u32;
+    fn chain_id(&self) -> Checksum256;
+    fn chain_spec(&self) -> &ChainSpec;
+    /// The head block's time in seconds (see [`pool_now_sec`]).
+    fn pool_now_sec(&self) -> u32;
+    /// Pending block timestamp (`head_slot + 1`) in microseconds matching `SpeculativeTrxEnv::run`.
+    fn pending_block_time_us(&self) -> Option<i64> {
+        let interval_us = i64::try_from(self.chain_spec().timing.block_interval_ms)
+            .ok()?
+            .checked_mul(1_000)?;
+        Some(
+            i64::from(self.pool_now_sec())
+                .saturating_mul(1_000_000)
+                .saturating_add(interval_us),
+        )
+    }
+    fn trx_pool(&mut self) -> &mut PendingTrxPool;
+    /// Whether accepted signed non-dry-run speculative transactions keep their writes applied in
+    /// a pending speculative block session (opt-in `[http] read_mode = "speculative"` or strictly
+    /// inside an active local production window).
+    fn keeps_speculative_writes(&self) -> bool;
+    /// Synchronizes whether kept pending writes are currently active (e.g. entering/leaving an
+    /// active local production window or losing HA signing permission), immediately aborting any
+    /// open speculative pending block when kept writes become inactive.
+    fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
+        Ok(self.keeps_speculative_writes())
+    }
+    /// Remaining wall-clock headroom before the guard window of the next scheduled local
+    /// production slot (`None` when no local production slot is active/upcoming;
+    /// `Some(Duration::ZERO)` when a local production slot is due or imminent).
+    fn production_rebuild_headroom(&self) -> Option<Duration> {
+        None
+    }
+    /// Test-only hook counting attempted candidates in speculative pending-block rebuild passes.
+    #[cfg(test)]
+    fn record_speculative_rebuild_attempt(&mut self) {}
+    /// Whether a speculative pending block session is currently open on the underlying state.
+    fn has_speculative_block(&self) -> bool;
+    /// Monotonic generation counter bumped whenever the underlying controller opens, aborts, or
+    /// clears a speculative pending block session, so direct controller aborts invalidate stale
+    /// [`PendingRebuildCursor`] entries.
+    fn speculative_block_generation(&self) -> u64;
+    /// Last `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
+    fn pending_block_eviction_epoch(&self) -> u64;
+    /// Records the `PendingTrxPool::eviction_epoch()` synchronized with the open pending block.
+    fn set_pending_block_eviction_epoch(&mut self, epoch: u64);
+    /// Zero-progress rebuild backoff key `(head_block_num, eviction_epoch, pool_len)`.
+    fn rebuild_backoff(&self) -> Option<(u32, u64, usize)>;
+    /// Updates the zero-progress rebuild backoff key.
+    fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>);
+    /// Incremental FIFO continuation cursor for multi-pass pending-block rebuilds.
+    fn rebuild_cursor(&self) -> Option<PendingRebuildCursor>;
+    /// Updates the incremental FIFO continuation cursor.
+    fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>);
+    /// Wall-clock budget between candidates for one pending-block rebuild pass (injectable for
+    /// deterministic tests; defaults to [`SPECULATIVE_REBUILD_BUDGET`]).
+    fn rebuild_pass_budget(&self) -> Duration {
+        SPECULATIVE_REBUILD_BUDGET
+    }
+    /// Single canonical abort entry point for any open speculative pending block session.
+    fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError>;
+    /// Returns `true` when a priority consensus/lifecycle command (block apply, produce, vote,
+    /// snapshot export, shutdown) is waiting on the writer channel so speculative rebuild yields.
+    fn has_pending_writer_command(&self) -> bool;
+    /// The node's time limit of a signed or a read-only transaction, in microseconds.
+    fn trx_time_limit_us(&self, read_only: bool) -> u64;
+    /// Executes the transaction on the head state (or open speculative pending block), returning
+    /// a classified error so rebuild never evicts transient capacity/deadline deferrals.
+    fn execute_speculative_classified(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, antelope_chain::SpeculativeExecError>;
+    /// Stops the loop after a node-local fault (see [`ChainError::is_local_fault`]).
+    fn halt_on_local_fault(&mut self, error: &ChainError);
+    /// Records transaction intake activity (HTTP or P2P) for the opt-in off-writer allocator trim
+    /// scheduler.
+    fn record_tx_intake_activity(&self) {}
+    /// Current wall-clock time in Unix microseconds.
+    fn clock_now_us(&self) -> u64 {
+        u64::try_from(current_unix_us()).unwrap_or(0)
+    }
+    /// Mutable access to the writer's transaction retry database, if attached.
+    fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
+        None
+    }
+    /// Shared reference to the node's transaction finality status tracker, if enabled.
+    fn trx_finality_status(
+        &self,
+    ) -> Option<&Arc<crate::trx_finality_status::TrxFinalityStatusTracker>> {
+        None
+    }
+}
+
+impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
+    fn head_block_num(&self) -> u32 {
+        self.ctrl.head().block_num
+    }
+
+    fn chain_id(&self) -> Checksum256 {
+        self.ctrl.chain_id()
+    }
+
+    fn chain_spec(&self) -> &ChainSpec {
+        &self.spec
+    }
+
+    fn pool_now_sec(&self) -> u32 {
+        pool_now_sec(self)
+    }
+
+    fn pending_block_time_us(&self) -> Option<i64> {
+        let pending_slot = BlockSlot::new(
+            self.ctrl
+                .header_state()
+                .timestamp()
+                .as_u32()
+                .saturating_add(1),
+        );
+        self.spec.timing.slot_to_timestamp_us(pending_slot).ok()
+    }
+
+    fn trx_pool(&mut self) -> &mut PendingTrxPool {
+        &mut self.mempool
+    }
+
+    fn record_tx_intake_activity(&self) {
+        self.telemetry.record_tx_intake_activity();
+    }
+
+    fn keeps_speculative_writes(&self) -> bool {
+        self.ctrl.keeps_speculative_writes()
+    }
+
+    fn sync_speculative_write_mode(&mut self) -> Result<bool, ChainError> {
+        WriterContext::sync_speculative_write_mode(self)
+    }
+
+    fn production_rebuild_headroom(&self) -> Option<Duration> {
+        WriterContext::production_rebuild_headroom(self)
+    }
+
+    #[cfg(test)]
+    fn record_speculative_rebuild_attempt(&mut self) {
+        self.speculative_rebuild_attempts_for_test =
+            self.speculative_rebuild_attempts_for_test.saturating_add(1);
+    }
+
+    fn has_speculative_block(&self) -> bool {
+        self.ctrl.has_speculative_block()
+    }
+
+    fn speculative_block_generation(&self) -> u64 {
+        self.ctrl.speculative_block_generation()
+    }
+
+    fn pending_block_eviction_epoch(&self) -> u64 {
+        self.pending_block_eviction_epoch
+    }
+
+    fn set_pending_block_eviction_epoch(&mut self, epoch: u64) {
+        self.pending_block_eviction_epoch = epoch;
+    }
+
+    fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+        self.pending_block_rebuild_backoff
+    }
+
+    fn set_rebuild_backoff(&mut self, key: Option<(u32, u64, usize)>) {
+        self.pending_block_rebuild_backoff = key;
+    }
+
+    fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+        self.pending_block_rebuild_cursor
+    }
+
+    fn set_rebuild_cursor(&mut self, cursor: Option<PendingRebuildCursor>) {
+        self.pending_block_rebuild_cursor = cursor;
+    }
+
+    #[cfg(test)]
+    fn rebuild_pass_budget(&self) -> Duration {
+        self.rebuild_pass_budget_override
+            .unwrap_or(SPECULATIVE_REBUILD_BUDGET)
+    }
+
+    fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
+        self.pending_block_eviction_epoch = self.mempool.eviction_epoch();
+        self.pending_block_rebuild_backoff = None;
+        self.pending_block_rebuild_cursor = None;
+        self.speculative_rebuild_pending = false;
+        self.ctrl.abort_pending_speculative_block()
+    }
+
+    fn has_pending_writer_command(&self) -> bool {
+        self.pending_priority_commands.load(Ordering::Acquire) > 0
+    }
+
+    fn trx_time_limit_us(&self, read_only: bool) -> u64 {
+        if read_only {
+            self.ctrl.read_only_max_transaction_time_us()
+        } else {
+            self.ctrl.max_transaction_time_us()
+        }
+    }
+
+    fn execute_speculative_classified(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+        self.ctrl
+            .push_transaction_speculative_classified(packed_trx, pre_recovered, opts)
+    }
+
+    fn halt_on_local_fault(&mut self, error: &ChainError) {
+        let _ = mark_writer_fatal(self, anyhow::Error::new(error.clone()));
+    }
+
+    fn clock_now_us(&self) -> u64 {
+        u64::try_from(self.clock_now()).unwrap_or(0)
+    }
+
+    fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
+        Some(&mut self.trx_retry)
+    }
+
+    fn trx_finality_status(
+        &self,
+    ) -> Option<&Arc<crate::trx_finality_status::TrxFinalityStatusTracker>> {
+        self.trx_finality_status.as_ref()
+    }
+}
+
+/// Aborts any stale speculative pending block (or continues an active FIFO cursor pass) and
+/// cleanly rebuilds up to [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] FIFO transactions, checking the
+/// pass budget (`ctx.rebuild_pass_budget()`), priority writer commands, and cancellation between
+/// candidates.
+///
+/// Each replayed transaction receives its normal admission per-transaction hard deadline (never
+/// clamped under the pass budget) and skips subjective billing (`skip_subjective_billing = true`)
+/// so no transaction is ever charged twice:
+/// - `BlockBudgetExhausted`: stops the pass without evicting remaining queued transactions.
+/// - `Transient` (per-tx subjective cap/throttle/deadline): skips past the candidate without
+///   head-of-line blocking later FIFO candidates (and suppresses eviction of later state-dependent
+///   failures so a dependent of the transiently skipped candidate is never falsely evicted).
+/// - `PermanentStateIndependent` (unpack failure, disallowed extensions, delay rules,
+///   malformed/invalid classical signature, past expiration): always evicted from
+///   `PendingTrxPool`, even after an earlier candidate was transiently skipped.
+/// - `Permanent` (state-dependent, including duplicate, TaPoS, and expiration too far in future):
+///   evicted from `PendingTrxPool` when no earlier candidate was transiently skipped, otherwise
+///   kept queued.
+/// - Incremental cursor: if a pass stops at [`SPECULATIVE_REBUILD_MAX_CANDIDATES`] or yields on
+///   pass budget/priority/cancellation with more candidates remaining in the rebuild range, saves
+///   [`PendingRebuildCursor`] so the next pass advances without starving candidates beyond the
+///   first 64 or losing already-rebuilt prefix writes.
+/// - Zero-progress backoff: if the full scan applies 0 transactions (or yields before attempting
+///   any candidate), records `(head, epoch, pool_len)` so subsequent pushes at the same head and
+///   pool skip repeated zero-progress passes.
+fn rebuild_pending_speculative_block<H: SpeculativeTrxHost>(
+    ctx: &mut H,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<RebuildOutcome, ChainError> {
+    if !ctx.keeps_speculative_writes() {
+        ctx.abort_pending_speculative_block()?;
+        return Ok(RebuildOutcome::Complete);
+    }
+    let head_bn = ctx.head_block_num();
+    let now_sec = ctx.pool_now_sec();
+    let _ = ctx.trx_pool().prune_expired(now_sec);
+    let pool_epoch = ctx.trx_pool().eviction_epoch();
+    let continuing = ctx.rebuild_cursor().filter(|c| {
+        c.head_block_num == head_bn
+            && c.eviction_epoch == pool_epoch
+            && c.pending_generation == ctx.speculative_block_generation()
+            && (!c.applied_any || ctx.has_speculative_block())
+    });
+    if continuing.is_none() {
+        ctx.abort_pending_speculative_block()?;
+    }
+    let prod_headroom = ctx.production_rebuild_headroom();
+    let pass_budget = match prod_headroom {
+        Some(headroom) => ctx.rebuild_pass_budget().min(headroom),
+        None => ctx.rebuild_pass_budget(),
+    };
+    if pass_budget.is_zero()
+        || ctx.has_pending_writer_command()
+        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        let epoch = ctx.trx_pool().eviction_epoch();
+        let pool_len = ctx.trx_pool().len();
+        ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        return Ok(RebuildOutcome::Incomplete);
+    }
+    let (after_seq, mut skipped_transient, mut applied_any) = match continuing {
+        Some(c) => (c.last_seq, c.skipped_transient, c.applied_any),
+        None => (0, false, false),
+    };
+    // Whenever a continuation cursor is active (an earlier pass stopped due to pass budget, slice
+    // cap, or priority yield — not pending-block budget exhaustion, which stops rebuild and clears
+    // the cursor), newly pushed transactions run rolled back so the pending block contains
+    // strictly the FIFO prefix `<= after_seq` and continuing with `max_seq = None` replays
+    // remaining older candidates and tail pushes in exact FIFO order.
+    let (candidates, has_more_after_slice, _, _) = ctx.trx_pool().snapshot_rebuild_candidates(
+        after_seq,
+        None,
+        SPECULATIVE_REBUILD_MAX_CANDIDATES,
+        now_sec,
+    );
+    if candidates.is_empty() {
+        let epoch = ctx.trx_pool().eviction_epoch();
+        let pool_len = ctx.trx_pool().len();
+        ctx.set_pending_block_eviction_epoch(epoch);
+        ctx.set_rebuild_cursor(None);
+        if !applied_any && pool_len > 0 {
+            ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        } else {
+            ctx.set_rebuild_backoff(None);
+        }
+        return Ok(RebuildOutcome::Complete);
+    }
+    let pass_started = Instant::now();
+    let pass_deadline = pass_started + pass_budget;
+    let production_cutoff = prod_headroom.map(|headroom| pass_started + headroom);
+    let per_tx_limit_us = ctx.trx_time_limit_us(false);
+    let mut stale_ids = Vec::new();
+    let mut last_attempted_seq = after_seq;
+    let mut attempted = 0usize;
+    let mut interrupted = false;
+    let mut block_budget_exhausted = false;
+    for candidate in candidates {
+        if (attempted > 0 && Instant::now() >= pass_deadline)
+            || ctx.has_pending_writer_command()
+            || ctx
+                .production_rebuild_headroom()
+                .is_some_and(|h| h.is_zero())
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            interrupted = true;
+            break;
+        }
+        attempted += 1;
+        #[cfg(test)]
+        ctx.record_speculative_rebuild_attempt();
+        last_attempted_seq = candidate.received_seq;
+        // Preserve each candidate's normal admission per-tx deadline (not clamped under the pass
+        // budget) while checking `pass_deadline` between candidates; when a local production slot
+        // is upcoming, also bound the candidate by `production_cutoff` so rebuild never overruns
+        // into the production slot.
+        let normal_deadline = push_trx_hard_deadline(Instant::now(), per_tx_limit_us, None);
+        let hard_deadline = match production_cutoff {
+            Some(cutoff) => normal_deadline.min(cutoff),
+            None => normal_deadline,
+        };
+        let rebuild_opts = SpeculativeTrxOptions {
+            hard_deadline: Some(hard_deadline),
+            cancel: cancel.cloned(),
+            subjective_billing_lane: candidate.lane,
+            skip_subjective_billing: true,
+            ..SpeculativeTrxOptions::default()
+        };
+        match ctx.execute_speculative_classified(
+            &candidate.packed,
+            candidate.pre_recovered.as_ref(),
+            &rebuild_opts,
+        ) {
+            Ok(_) => {
+                applied_any = true;
+            }
+            Err(antelope_chain::SpeculativeExecError::LocalFault(err)) => {
+                ctx.set_rebuild_cursor(None);
+                ctx.halt_on_local_fault(&err);
+                return Err(err);
+            }
+            Err(antelope_chain::SpeculativeExecError::BlockBudgetExhausted(_)) => {
+                // Pending block CPU/NET budget is full: stop replaying further FIFO candidates
+                // without evicting them from the pool.
+                block_budget_exhausted = true;
+                break;
+            }
+            Err(antelope_chain::SpeculativeExecError::Transient(_)) => {
+                // Per-transaction transient deferral (subjective cap/throttle or single-tx
+                // deadline): skip past it so later independent FIFO candidates are not blocked.
+                skipped_transient = true;
+                continue;
+            }
+            Err(antelope_chain::SpeculativeExecError::PermanentStateIndependent(_)) => {
+                // State-independent permanent failures (unpack failure, disallowed extensions,
+                // delay rules, malformed/invalid classical signature, past expiration) can never
+                // succeed regardless of any earlier transiently skipped candidate.
+                stale_ids.push(candidate.trx_id);
+            }
+            Err(antelope_chain::SpeculativeExecError::Permanent(_)) => {
+                if !skipped_transient {
+                    stale_ids.push(candidate.trx_id);
+                }
+            }
+        }
+    }
+    if !stale_ids.is_empty() {
+        ctx.trx_pool().evict_permanent(&stale_ids);
+    }
+    let epoch = ctx.trx_pool().eviction_epoch();
+    let pool_len = ctx.trx_pool().len();
+    ctx.set_pending_block_eviction_epoch(epoch);
+    let more_remaining = !block_budget_exhausted && (interrupted || has_more_after_slice);
+    if more_remaining {
+        if attempted > 0 {
+            ctx.set_rebuild_cursor(Some(PendingRebuildCursor {
+                head_block_num: head_bn,
+                eviction_epoch: epoch,
+                pending_generation: ctx.speculative_block_generation(),
+                last_seq: last_attempted_seq,
+                skipped_transient,
+                applied_any,
+            }));
+            ctx.set_rebuild_backoff(None);
+        } else {
+            ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        }
+    } else {
+        ctx.set_rebuild_cursor(None);
+        if !applied_any {
+            ctx.set_rebuild_backoff(Some((head_bn, epoch, pool_len)));
+        } else {
+            ctx.set_rebuild_backoff(None);
+        }
+    }
+    if more_remaining || block_budget_exhausted {
+        Ok(RebuildOutcome::Incomplete)
+    } else {
+        Ok(RebuildOutcome::Complete)
+    }
+}
+
+/// Runs one bounded speculative pending-block rebuild pass after a canonical block is applied
+/// once the writer is idle, so immediate speculative reads observe surviving pending transactions
+/// without delaying block apply, production, commit, export, or shutdown.
+fn maybe_rebuild_speculative_after_block<H: SpeculativeTrxHost>(ctx: &mut H) {
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            ctx.halt_on_local_fault(&err);
+        }
+        return;
+    }
+    if !ctx.keeps_speculative_writes()
+        || ctx.has_speculative_block()
+        || ctx.has_pending_writer_command()
+        || ctx
+            .production_rebuild_headroom()
+            .is_some_and(|h| h.is_zero())
+    {
+        return;
+    }
+    let now_sec = ctx.pool_now_sec();
+    let _ = ctx.trx_pool().prune_expired(now_sec);
+    let pool_epoch = ctx.trx_pool().eviction_epoch();
+    let pool_len = ctx.trx_pool().len();
+    if pool_len == 0 {
+        ctx.set_pending_block_eviction_epoch(pool_epoch);
+        ctx.set_rebuild_backoff(None);
+        ctx.set_rebuild_cursor(None);
+        return;
+    }
+    let backoff_key = (ctx.head_block_num(), pool_epoch, pool_len);
+    if ctx.rebuild_backoff() == Some(backoff_key) {
+        return;
+    }
+    if let Err(err) = rebuild_pending_speculative_block(ctx, None)
+        && err.is_local_fault()
+    {
+        ctx.halt_on_local_fault(&err);
+    }
+}
+
+/// Returns `true` when every signature in `packed` uses a classical recoverable key scheme
+/// supported by [`PreRecoveredTx::recover`] (so signature verification can run before triggering
+/// a speculative pending-block rebuild).
+fn all_classical_recoverable_signatures(packed: &PackedTransaction) -> bool {
+    packed.signatures.iter().all(|sig| {
+        matches!(
+            sig,
+            antelope_primitives::WireSignature::K1(_)
+                | antelope_primitives::WireSignature::R1(_)
+                | antelope_primitives::WireSignature::WebAuthn(_)
+                | antelope_primitives::WireSignature::Em(_)
+                | antelope_primitives::WireSignature::Ed(_)
+                | antelope_primitives::WireSignature::Tr(_)
+        )
+    })
+}
+
 /// Executes a speculative transaction with core's [`SpeculativeTrxOptions`] (PRR-012):
 /// `hard_deadline` and `cancel` bound it, cold WASM compiles included, and a `dry_run`
 /// (`compute_transaction`) is neither deduplicated against nor added to the mempool.
-fn handle_push_trx_in_writer_with_options<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn handle_push_trx_in_writer_with_options<H: SpeculativeTrxHost>(
+    ctx: &mut H,
     packed_trx: PackedTransaction,
     pre_recovered: Option<PreRecoveredTx>,
     opts: &SpeculativeTrxOptions,
 ) -> Result<(TransactionTrace, bool), ChainError> {
-    push_trx_in_writer_timed(ctx, packed_trx, pre_recovered, opts, false).0
+    push_trx_in_writer_timed(
+        ctx,
+        packed_trx,
+        pre_recovered,
+        opts.read_only,
+        opts.dry_run,
+        opts.cancel.as_ref(),
+        false,
+        |_| opts.clone(),
+    )
+    .0
 }
 
 /// [`handle_push_trx_in_writer_with_options`] that also returns the chain-writer time spent
-/// on the transaction, whatever its outcome, except that a duplicate reports zero: peers
-/// relay the same transactions to each other all the time, and that must cost them nothing.
+/// on the transaction itself (excluding any pending-block rebuild time), except that a
+/// duplicate reports zero: peers relay the same transactions to each other all the time, and
+/// that must cost them nothing.
 ///
 /// With `refuse_when_full`, a transaction the pool has no room for is refused before it is
 /// executed. It would otherwise be executed and then dropped, with nobody billed for it.
-fn push_trx_in_writer_timed<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+#[allow(clippy::too_many_arguments)]
+fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
+    ctx: &mut H,
     packed_trx: PackedTransaction,
-    pre_recovered: Option<PreRecoveredTx>,
-    opts: &SpeculativeTrxOptions,
+    mut pre_recovered: Option<PreRecoveredTx>,
+    read_only: bool,
+    dry_run: bool,
+    cancel: Option<&Arc<AtomicBool>>,
     refuse_when_full: bool,
+    build_opts: impl FnOnce(Instant) -> SpeculativeTrxOptions,
 ) -> (Result<(TransactionTrace, bool), ChainError>, Duration) {
-    let started = Instant::now();
-    let read_only = opts.read_only;
-    let queues = !read_only && !opts.dry_run;
-    // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
-    // duplicate floods never burn single-writer ECDSA + WASM CPU.
+    ctx.record_tx_intake_activity();
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            ctx.halt_on_local_fault(&err);
+        }
+        return (Err(err), Duration::ZERO);
+    }
+    let queues = !read_only && !dry_run;
+    let mut expired_during_checks = 0usize;
+    let mut precheck_first_auth: Option<antelope_primitives::PermissionLevel> = None;
+    let mut precheck_invalid_auth: Option<antelope_primitives::PermissionLevel> = None;
+    let mut precheck_delay_sec: u32 = 0;
+    let mut precheck_expiration = u32::MAX;
+    let extract_precheck = |trx: &Transaction| {
+        let mut first_auth: Option<antelope_primitives::PermissionLevel> = None;
+        let mut invalid_auth: Option<antelope_primitives::PermissionLevel> = None;
+        for action in &trx.actions {
+            for &perm in &action.authorization {
+                if invalid_auth.is_none() && (perm.actor.is_empty() || perm.permission.is_empty()) {
+                    invalid_auth = Some(perm);
+                }
+                first_auth = match first_auth {
+                    None => Some(perm),
+                    Some(cur)
+                        if (perm.actor.as_u64(), perm.permission.as_u64())
+                            < (cur.actor.as_u64(), cur.permission.as_u64()) =>
+                    {
+                        Some(perm)
+                    }
+                    Some(cur) => Some(cur),
+                };
+            }
+        }
+        (
+            first_auth,
+            invalid_auth,
+            trx.header.delay_sec.0,
+            trx.header.expiration,
+        )
+    };
+    // Cheap pre-execution deduplication, room checks, and signature/expiration prechecks run
+    // BEFORE any pending-block rebuild so duplicate P2P/HTTP relays, full-pool rejections,
+    // unsigned/malformed-signature junk, expired txs, read-only calls, and dry-run calls never
+    // trigger a speculative pending-block rebuild.
     if queues {
-        let head_bn = ctx.ctrl.head().block_num;
+        let precheck_started = Instant::now();
+        let head_bn = ctx.head_block_num();
         let trx_id = if let Some(ref pre) = pre_recovered
-            && pre.matches(&ctx.ctrl.chain_id(), &ctx.spec, &packed_trx)
+            && pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx)
         {
+            (
+                precheck_first_auth,
+                precheck_invalid_auth,
+                precheck_delay_sec,
+                precheck_expiration,
+            ) = extract_precheck(pre.transaction());
             pre.tx_id()
         } else {
             let trx = match packed_trx.unpack_transaction() {
@@ -13015,9 +14744,15 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
                         block_num: head_bn,
                         reason: format!("failed unpacking packed_transaction: {e}"),
                     };
-                    return (Err(error), started.elapsed());
+                    return (Err(error), precheck_started.elapsed());
                 }
             };
+            (
+                precheck_first_auth,
+                precheck_invalid_auth,
+                precheck_delay_sec,
+                precheck_expiration,
+            ) = extract_precheck(&trx);
             match trx.id() {
                 Ok(id) => id,
                 Err(e) => {
@@ -13025,75 +14760,528 @@ fn push_trx_in_writer_timed<B: FinalizedBackend>(
                         block_num: head_bn,
                         reason: format!("failed computing transaction id: {e}"),
                     };
-                    return (Err(error), started.elapsed());
+                    return (Err(error), precheck_started.elapsed());
                 }
             }
         };
-        if ctx.mempool.contains_or_recent(&trx_id) {
+        if ctx.trx_pool().contains_or_recent(&trx_id) {
             let error = ChainError::ValidationFailed {
                 block_num: head_bn,
                 reason: format!("duplicate transaction {trx_id}"),
             };
             return (Err(error), Duration::ZERO);
         }
-        if refuse_when_full {
-            let now_sec = pool_now_sec(ctx);
-            if ctx.mempool.lacks_room_for(&packed_trx, now_sec) {
+        if refuse_when_full || ctx.keeps_speculative_writes() {
+            let now_sec = ctx.pool_now_sec();
+            let (lacks_room, more_expired) = ctx
+                .trx_pool()
+                .lacks_room_for_tracking_expiry(&packed_trx, now_sec);
+            expired_during_checks += more_expired;
+            if lacks_room {
+                if more_expired > 0
+                    && ctx.has_speculative_block()
+                    && let Err(err) = ctx.abort_pending_speculative_block()
+                {
+                    if err.is_local_fault() {
+                        ctx.halt_on_local_fault(&err);
+                    }
+                    return (Err(err), precheck_started.elapsed());
+                }
                 let error = ChainError::ValidationFailed {
                     block_num: head_bn,
                     reason: "transaction pool is full".to_string(),
                 };
-                return (Err(error), started.elapsed());
+                return (Err(error), precheck_started.elapsed());
             }
         }
     }
-    let trace = match ctx.ctrl.push_transaction_speculative_with_options(
-        &packed_trx,
-        pre_recovered.as_ref(),
-        opts,
-    ) {
-        Ok(trace) => trace,
-        Err(error) => {
-            if error.is_local_fault() {
-                let _ = mark_writer_fatal(ctx, anyhow::Error::new(error.clone()));
+    let mut rebuild_incomplete = false;
+    if ctx.keeps_speculative_writes() {
+        let now_sec = ctx.pool_now_sec();
+        let expired = expired_during_checks + ctx.trx_pool().prune_expired(now_sec);
+        let pool_epoch = ctx.trx_pool().eviction_epoch();
+        let epoch_changed = ctx.has_speculative_block()
+            && (expired > 0 || pool_epoch != ctx.pending_block_eviction_epoch());
+        if queues {
+            let backoff_key = (ctx.head_block_num(), pool_epoch, ctx.trx_pool().len());
+            let backed_off = ctx.rebuild_backoff() == Some(backoff_key);
+            let needs_rebuild = !backed_off
+                && (epoch_changed
+                    || (!ctx.has_speculative_block() && !ctx.trx_pool().is_empty())
+                    || ctx.rebuild_cursor().is_some());
+            if needs_rebuild {
+                // Verify expiration and cryptographic signatures BEFORE a push can trigger a
+                // pending-block rebuild, so unsigned/malformed/expired junk can never cause a
+                // rebuild pass. Error formatting is shared with `exec.rs` so HTTP error payloads
+                // match identically regardless of whether `needs_rebuild` triggered.
+                let verify_started = Instant::now();
+                let pending_block_num = ctx.head_block_num().saturating_add(1);
+                if let Some(pending_block_time_us) = ctx.pending_block_time_us()
+                    && let Err(error) = antelope_chain::check_transaction_not_expired(
+                        precheck_expiration,
+                        pending_block_time_us,
+                        pending_block_num,
+                    )
+                {
+                    return (Err(error), verify_started.elapsed());
+                }
+                if packed_trx.signatures.is_empty() {
+                    if let Some(invalid_perm) = precheck_invalid_auth {
+                        return (
+                            Err(antelope_chain::format_invalid_permission_error(
+                                invalid_perm,
+                                pending_block_num,
+                            )),
+                            verify_started.elapsed(),
+                        );
+                    }
+                    let any_permission = match antelope_chain::SystemAccounts::from_identity(
+                        &ctx.chain_spec().identity,
+                    ) {
+                        Ok(sys) => sys.any_permission,
+                        Err(err) => return (Err(err.into()), verify_started.elapsed()),
+                    };
+                    if precheck_delay_sec == 0
+                        && let Some(perm) = precheck_first_auth
+                        && perm.permission != any_permission
+                    {
+                        return (
+                            Err(antelope_chain::format_unsatisfied_authorization_error(
+                                perm,
+                                pending_block_num,
+                            )),
+                            verify_started.elapsed(),
+                        );
+                    }
+                }
+                let already_recovered = pre_recovered
+                    .as_ref()
+                    .is_some_and(|pre| pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx));
+                if !already_recovered
+                    && !packed_trx.signatures.is_empty()
+                    && all_classical_recoverable_signatures(&packed_trx)
+                {
+                    // Key recovery only (non-classical/unknown signature types skip this precheck;
+                    // the real DoS bound against repeated rebuilds is zero-progress backoff, not
+                    // pre-rebuild authorization).
+                    match PreRecoveredTx::recover_at_block(
+                        ctx.chain_id(),
+                        ctx.chain_spec(),
+                        &packed_trx,
+                        pending_block_num,
+                    ) {
+                        Ok(recovered) => {
+                            pre_recovered = Some(recovered);
+                        }
+                        Err(err) => {
+                            return (Err(err), verify_started.elapsed());
+                        }
+                    }
+                }
+                match rebuild_pending_speculative_block(ctx, cancel) {
+                    Ok(RebuildOutcome::Complete) => {}
+                    Ok(RebuildOutcome::Incomplete) => {
+                        rebuild_incomplete = true;
+                    }
+                    Err(err) => {
+                        if err.is_local_fault() {
+                            ctx.halt_on_local_fault(&err);
+                        }
+                        return (Err(err), Duration::ZERO);
+                    }
+                }
             }
-            return (Err(error), started.elapsed());
+        } else if epoch_changed {
+            // Read-only and dry-run calls never trigger a rebuild, but an O(dirty_keys) abort
+            // ensures expired/evicted predecessor writes are never exposed to them.
+            if let Err(err) = ctx.abort_pending_speculative_block() {
+                if err.is_local_fault() {
+                    ctx.halt_on_local_fault(&err);
+                }
+                return (Err(err), Duration::ZERO);
+            }
+        }
+    }
+    // Arm the caller's execution clock and P2P deadline AFTER any pending-block rebuild so
+    // rebuild latency is never charged against P2P deadlines or peer-time accounting.
+    let exec_started = Instant::now();
+    let mut opts = build_opts(exec_started);
+    let mut fallback_rolled_back = false;
+    let must_roll_back_behind_incomplete_rebuild = queues
+        && ctx.keeps_speculative_writes()
+        && (rebuild_incomplete
+            || ctx.rebuild_cursor().is_some()
+            || (!ctx.has_speculative_block()
+                && !ctx.trx_pool().is_empty()
+                && (ctx.has_pending_writer_command()
+                    || ctx.rebuild_pass_budget().is_zero()
+                    || ctx
+                        .production_rebuild_headroom()
+                        .is_some_and(|h| h.is_zero())
+                    || ctx.rebuild_backoff().is_some())));
+    if must_roll_back_behind_incomplete_rebuild {
+        // Whenever the pending-block rebuild did not finish (cursor outstanding, yielded on
+        // budget / priority command / production headroom / cancel, or pending-block budget
+        // exhausted), validate this pushed transaction rolled back and queue it at the tail so it
+        // never overtakes un-replayed older candidates or opens an inconsistent partial pending
+        // block.
+        opts.rollback_only_ignore_pending_block = true;
+        fallback_rolled_back = true;
+    }
+    let trace = match ctx.execute_speculative_classified(&packed_trx, pre_recovered.as_ref(), &opts)
+    {
+        Ok(trace) => trace,
+        Err(antelope_chain::SpeculativeExecError::BlockBudgetExhausted(_))
+            if queues && ctx.keeps_speculative_writes() =>
+        {
+            // Pending speculative block CPU/NET is full (not an error in this transaction):
+            // validate the signed transaction rolled back ignoring accumulated pending-block
+            // usage so valid transactions are still queued in `PendingTrxPool` and relayed
+            // without erroring the sender or charging peer failure budgets (leaving the full
+            // pending block intact).
+            let fallback_opts = SpeculativeTrxOptions {
+                rollback_only_ignore_pending_block: true,
+                ..opts.clone()
+            };
+            match ctx.execute_speculative_classified(
+                &packed_trx,
+                pre_recovered.as_ref(),
+                &fallback_opts,
+            ) {
+                Ok(trace) => {
+                    fallback_rolled_back = true;
+                    trace
+                }
+                Err(error) => {
+                    let error = error.into_chain_error();
+                    if error.is_local_fault() {
+                        ctx.halt_on_local_fault(&error);
+                    }
+                    return (Err(error), exec_started.elapsed());
+                }
+            }
+        }
+        Err(error) => {
+            let error = error.into_chain_error();
+            if error.is_local_fault() {
+                ctx.halt_on_local_fault(&error);
+            }
+            return (Err(error), exec_started.elapsed());
         }
     };
     let newly_queued = if !queues {
         false
     } else {
-        let now_sec = pool_now_sec(ctx);
-        match ctx.mempool.insert_with_pre_recovered_and_lane(
+        let now_sec = ctx.pool_now_sec();
+        match ctx.trx_pool().insert_with_pre_recovered_and_lane(
             packed_trx,
             pre_recovered,
             opts.subjective_billing_lane,
             now_sec,
         ) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(_) => false,
+            Ok(Some(_)) => {
+                if ctx.keeps_speculative_writes() {
+                    let epoch = ctx.trx_pool().eviction_epoch();
+                    ctx.set_pending_block_eviction_epoch(epoch);
+                }
+                true
+            }
+            Ok(None) | Err(_) => {
+                // Defensive guard: a transaction that could not enter the pool must never remain
+                // squashed inside the speculative pending block.
+                if ctx.keeps_speculative_writes()
+                    && !fallback_rolled_back
+                    && let Err(err) = ctx.abort_pending_speculative_block()
+                {
+                    if err.is_local_fault() {
+                        ctx.halt_on_local_fault(&err);
+                    }
+                    return (Err(err), exec_started.elapsed());
+                }
+                false
+            }
         }
     };
-    (Ok((trace, newly_queued)), started.elapsed())
+    if newly_queued && let Some(tracker) = ctx.trx_finality_status() {
+        let executed = trace
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.status == antelope_primitives::TransactionStatus::Executed);
+        let is_onblock = crate::trx_finality_status::is_onblock_trace(&trace);
+        let expiry_us = i64::from(precheck_expiration).saturating_mul(1_000_000);
+        tracker.on_applied_transaction(
+            trace.id,
+            expiry_us,
+            None,
+            executed,
+            trace.scheduled,
+            is_onblock,
+        );
+    }
+    (Ok((trace, newly_queued)), exec_started.elapsed())
+}
+
+/// The loop that runs API queue jobs between writer commands: the Savanna writer, or the
+/// legacy DPoS loop before the switch.
+trait ApiJobRunner {
+    /// Runs one job (see [`ApiDrainHost::run`]).
+    fn run_api_job(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>);
+    /// `true` once the loop has to stop: a drain then ends at once.
+    fn halted(&self) -> bool;
+    /// The budget of one read-only transaction (Spring `_ro_max_trx_time_us`).
+    fn read_only_trx_budget(&self) -> Duration;
+    /// Returns `true` when a post-block idle speculative rebuild is pending.
+    fn has_pending_idle_speculative_rebuild(&self) -> bool {
+        false
+    }
+    /// Runs one bounded speculative pending-block rebuild pass once the writer is idle.
+    fn maybe_idle_speculative_rebuild(&mut self) {}
+    /// Returns `true` when at least one retry transaction is currently tracked.
+    fn has_tracked_retry_trxs(&self) -> bool {
+        false
+    }
+    /// Expires tracked retry transactions past their wall-clock LIB-stall grace period.
+    fn sweep_expired_retry_trxs(&mut self) {}
+}
+
+impl<B: FinalizedBackend> ApiJobRunner for WriterContext<B> {
+    fn run_api_job(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
+        run_api_job(self, envelope, window_end);
+    }
+
+    fn halted(&self) -> bool {
+        self.fatal_error.is_some()
+    }
+
+    fn read_only_trx_budget(&self) -> Duration {
+        Duration::from_micros(self.ctrl.read_only_max_transaction_time_us())
+    }
+
+    fn has_pending_idle_speculative_rebuild(&self) -> bool {
+        self.speculative_rebuild_pending
+            && self.fatal_error.is_none()
+            && !self.production_blocks_speculative_rebuild()
+    }
+
+    fn maybe_idle_speculative_rebuild(&mut self) {
+        if !self.speculative_rebuild_pending || self.fatal_error.is_some() {
+            return;
+        }
+        if self.production_blocks_speculative_rebuild() {
+            self.speculative_rebuild_pending = false;
+            return;
+        }
+        self.speculative_rebuild_pending = false;
+        maybe_rebuild_speculative_after_block(self);
+    }
+
+    fn has_tracked_retry_trxs(&self) -> bool {
+        !self.trx_retry.is_empty() && self.fatal_error.is_none()
+    }
+
+    fn sweep_expired_retry_trxs(&mut self) {
+        if self.trx_retry.is_empty() || self.fatal_error.is_some() {
+            return;
+        }
+        let now_sec = (u64::try_from(self.clock_now()).unwrap_or(0) / 1_000_000) as u32;
+        self.trx_retry
+            .sweep_wall_clock_expired(now_sec, Instant::now());
+    }
 }
 
 /// The chain writer as seen by an API queue drain (PRR-012, PRR-045).
-struct WriterApiHost<'a, B: FinalizedBackend> {
-    ctx: &'a mut WriterContext<B>,
+struct WriterApiHost<'a, R: ApiJobRunner> {
+    ctx: &'a mut R,
     cmd_rx: &'a std_mpsc::Receiver<WriterCommand>,
     api_queue: &'a WriterApiQueue,
     /// A writer command received during the drain; the writer loop runs it next.
     stashed: &'a mut Option<WriterCommand>,
 }
 
-impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
+/// When API queue work runs between writer commands (PRR-012, PRR-045): only when the
+/// command channel is empty, when a `DrainApiQueue` doorbell reaches the head of the channel,
+/// or when a read window is due. A command that arrives during a drain is kept in `stashed`
+/// and runs next.
+struct ApiSchedule {
+    read_window: ReadWindowPolicy,
+    stashed: Option<WriterCommand>,
+    pending_priority_commands: Arc<AtomicUsize>,
+    /// A drain or read window can end with query or transaction work left after consuming the
+    /// doorbell that asked for it ([`WriterApiHost::main_pending`]). Under a never-empty
+    /// channel nothing would ring again, so the loop re-arms itself: after the next writer
+    /// command it runs one more slice, keeping one API slice per writer command, as a
+    /// doorbell would.
+    rearm: bool,
+    command_since_drain: bool,
+}
+
+impl ApiSchedule {
+    fn new(
+        read_only_trx: &crate::trx_time_limits::ReadOnlyTrxOptions,
+        pending_priority_commands: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            read_window: ReadWindowPolicy::new(
+                Duration::from_micros(u64::from(read_only_trx.write_window_time_us)),
+                Duration::from_micros(u64::from(read_only_trx.read_window_time_us)),
+                Instant::now(),
+            ),
+            stashed: None,
+            pending_priority_commands,
+            rearm: false,
+            command_since_drain: false,
+        }
+    }
+
+    fn finish_command(&self, cmd: WriterCommand) -> WriterCommand {
+        if is_priority_writer_command(&cmd) {
+            self.pending_priority_commands
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        cmd
+    }
+
+    /// The next writer command, after the API work that is due before it. `None` once the
+    /// command channel is closed.
+    fn next_command<R: ApiJobRunner>(
+        &mut self,
+        runner: &mut R,
+        cmd_rx: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+    ) -> Option<WriterCommand> {
+        loop {
+            // Spring's read window: once a write window has elapsed, waiting read-only
+            // transactions run even while other writer commands wait; a waiting block ends
+            // the window early, as Spring's `should_exit` does when `net_plugin` receives one.
+            if api_queue.len(ApiLane::ReadOnly) > 0 && self.read_window.due(Instant::now()) {
+                let mut host = WriterApiHost {
+                    ctx: &mut *runner,
+                    cmd_rx,
+                    api_queue,
+                    stashed: &mut self.stashed,
+                };
+                crate::api_queue::run_read_window(
+                    api_queue,
+                    &mut host,
+                    &mut self.read_window,
+                    false,
+                );
+                self.rearm |= api_queue.has_drain_work();
+            }
+            if self.rearm
+                && self.command_since_drain
+                && self.drain(runner, cmd_rx, api_queue, false)
+            {
+                return None;
+            }
+            if let Some(cmd) = self.stashed.take() {
+                return Some(self.finish_command(cmd));
+            }
+            match cmd_rx.try_recv() {
+                Ok(cmd) => return Some(self.finish_command(cmd)),
+                Err(std_mpsc::TryRecvError::Disconnected) => return None,
+                Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
+                    if self.drain(runner, cmd_rx, api_queue, true) {
+                        return None;
+                    }
+                }
+                Err(std_mpsc::TryRecvError::Empty) => {
+                    if runner.has_pending_idle_speculative_rebuild()
+                        && self.pending_priority_commands.load(Ordering::Acquire) == 0
+                    {
+                        runner.maybe_idle_speculative_rebuild();
+                        if runner.halted() {
+                            return None;
+                        }
+                    }
+                    if runner.has_tracked_retry_trxs() {
+                        runner.sweep_expired_retry_trxs();
+                        if runner.has_tracked_retry_trxs() {
+                            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                                Ok(cmd) => return Some(self.finish_command(cmd)),
+                                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std_mpsc::RecvTimeoutError::Disconnected) => return None,
+                            }
+                        }
+                    }
+                    return cmd_rx.recv().ok().map(|cmd| self.finish_command(cmd));
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff no priority writer command is in flight and no non-doorbell writer
+    /// command is stashed or currently queued on `cmd_rx`. Any non-doorbell command peeked from
+    /// `cmd_rx` is stashed so the writer loop runs it next without reordering.
+    fn is_idle_for_speculative_rebuild(
+        &mut self,
+        cmd_rx: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+    ) -> bool {
+        if self.stashed.is_some() || self.pending_priority_commands.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(WriterCommand::DrainApiQueue) => {
+                    api_queue.begin_drain();
+                    self.rearm |= api_queue.has_drain_work();
+                }
+                Ok(cmd) => {
+                    self.stashed = Some(cmd);
+                    return false;
+                }
+                Err(std_mpsc::TryRecvError::Empty) => return true,
+                Err(std_mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
+    /// Records the command the loop is about to run.
+    fn note_command(&mut self, cmd: &WriterCommand) {
+        self.command_since_drain |= !matches!(cmd, WriterCommand::DrainApiQueue);
+    }
+
+    /// One slice of API work (`idle`: the command channel was empty).
+    ///
+    /// Returns `true` ONLY when an idle speculative pending-block rebuild ran and halted the
+    /// writer with a local fault (never `true` on non-speculative nodes, preserving their exact
+    /// control flow).
+    fn drain<R: ApiJobRunner>(
+        &mut self,
+        runner: &mut R,
+        cmd_rx: &std_mpsc::Receiver<WriterCommand>,
+        api_queue: &WriterApiQueue,
+        idle: bool,
+    ) -> bool {
+        if runner.has_pending_idle_speculative_rebuild()
+            && self.is_idle_for_speculative_rebuild(cmd_rx, api_queue)
+        {
+            runner.maybe_idle_speculative_rebuild();
+            if runner.halted() {
+                return true;
+            }
+        }
+        let mut host = WriterApiHost {
+            ctx: runner,
+            cmd_rx,
+            api_queue,
+            stashed: &mut self.stashed,
+        };
+        crate::api_queue::drain_slice(api_queue, &mut host, &mut self.read_window, idle);
+        self.rearm = api_queue.has_drain_work();
+        self.command_since_drain = false;
+        false
+    }
+}
+
+impl<R: ApiJobRunner> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, R> {
     fn run(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
-        run_api_job(self.ctx, envelope, window_end);
+        self.ctx.run_api_job(envelope, window_end);
     }
 
     fn main_pending(&mut self) -> bool {
-        if self.ctx.fatal_error.is_some() || self.stashed.is_some() {
+        if self.ctx.halted() || self.stashed.is_some() {
             return true;
         }
         loop {
@@ -13119,7 +15307,7 @@ impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
     }
 
     fn read_only_trx_budget(&self) -> Duration {
-        Duration::from_micros(self.ctx.ctrl.read_only_max_transaction_time_us())
+        self.ctx.read_only_trx_budget()
     }
 
     fn now(&self) -> Instant {
@@ -13178,16 +15366,88 @@ fn producers_with_progress<B: FinalizedBackend>(
     )
 }
 
+/// Shared head-state query surface for both the Savanna writer ([`WriterContext`]) and the
+/// legacy DPoS writer ([`legacy_writer::LegacyWriter`]). Both run API jobs serially on the
+/// single writer thread between block/command applications, so every read observes a complete,
+/// non-torn reversible head state.
+trait ApiQueryHost<B: FinalizedBackend>: SpeculativeTrxHost {
+    fn chain_state(&self) -> &ChainState<B>;
+    fn read_head(&self) -> AccountReadHead;
+    fn timing(&self) -> TimingSpec {
+        self.chain_spec().timing
+    }
+    fn any_permission(&self) -> Result<Name, ChainError> {
+        Ok(
+            antelope_chain::SystemAccounts::from_identity(&self.chain_spec().identity)?
+                .any_permission,
+        )
+    }
+    fn subjective_cpu_bill_for_account(&self, account: Name) -> u64;
+    fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError>;
+    fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError>;
+    fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ChainError>;
+}
+
+impl<B: FinalizedBackend> ApiQueryHost<B> for WriterContext<B> {
+    fn chain_state(&self) -> &ChainState<B> {
+        self.ctrl.state()
+    }
+
+    fn read_head(&self) -> AccountReadHead {
+        let slot = self.ctrl.header_state().timestamp();
+        let time_us = self.spec.timing.slot_to_timestamp_us(slot).unwrap_or(0);
+        AccountReadHead {
+            block_num: self.ctrl.head().block_num,
+            slot,
+            time_us,
+        }
+    }
+
+    fn subjective_cpu_bill_for_account(&self, account: Name) -> u64 {
+        self.ctrl.subjective_cpu_bill_for_account(account)
+    }
+
+    fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+        let boot = self.ctrl.header_state().to_bootstrap();
+        query_producer_schedule_from_bootstrap(&boot, self.ctrl.state())
+    }
+
+    fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+        let boot = self.ctrl.header_state().to_bootstrap();
+        let mut info = query_finalizer_info_from_bootstrap(&boot);
+        self.provider.populate_tracked_votes(&mut info);
+        Ok(info)
+    }
+
+    fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ChainError> {
+        self.ctrl.get_required_keys(trx, available_keys)
+    }
+}
+
 /// Runs one HTTP API job on the writer (PRR-012, PRR-045). Queries get a [`QueryBudget`]:
 /// the request deadline (narrowed by Spring's row-walk limit for table and producer rows, and
 /// by `max_response_time_ms` for whole-scope scans), the request's cancel flag and, for
 /// whole-scope scans, `max_scanned_rows`. Transactions run
 /// with the request deadline (and the read window end for read-only ones) as a hard cap.
-fn run_api_job<B: FinalizedBackend>(
-    ctx: &mut WriterContext<B>,
+fn run_api_job<B: FinalizedBackend, H: ApiQueryHost<B>>(
+    host: &mut H,
     envelope: ApiEnvelope<WriterApiJob>,
     window_end: Option<Instant>,
 ) {
+    if let Err(err) = host.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            host.halt_on_local_fault(&err);
+        }
+        return;
+    }
     let ApiEnvelope {
         job,
         deadline,
@@ -13202,25 +15462,55 @@ fn run_api_job<B: FinalizedBackend>(
     };
     match job {
         WriterApiJob::GetAccount { account, reply } => {
-            let block_num = ctx.ctrl.head().block_num;
-            let _ = reply.send(Ok(ctx
-                .ctrl
-                .get_account_info(account)
-                .map(|v| (block_num, v))));
+            let head = host.read_head();
+            let timing = host.timing();
+            let _ = reply.send(Ok(antelope_chain::get_account_info(
+                host.chain_state(),
+                account,
+                head.block_num,
+                head.slot,
+                head.time_us,
+                timing,
+            )
+            .map(|v| (head.block_num, v))));
         }
         WriterApiJob::GetAccountDetails { query, reply } => {
-            let _ = reply.send(Ok(read_account_details(&ctx.ctrl, &query)));
+            let head = host.read_head();
+            let timing = host.timing();
+            let result = host.any_permission().and_then(|any_permission| {
+                let subjective_used = host.subjective_cpu_bill_for_account(query.account);
+                read_account_details_with_billing(
+                    host.chain_state(),
+                    &query,
+                    head,
+                    timing,
+                    any_permission,
+                    subjective_used,
+                )
+            });
+            let _ = reply.send(Ok(result));
         }
         WriterApiJob::GetAbi { account, reply } => {
-            let block_num = ctx.ctrl.head().block_num;
-            let _ = reply.send(Ok(ctx.ctrl.get_abi_bytes(account).map(|v| (block_num, v))));
+            let block_num = host.read_head().block_num;
+            let _ = reply.send(Ok(antelope_chain::get_abi_bytes(
+                host.chain_state(),
+                account,
+            )
+            .map(|v| (block_num, v))));
         }
         WriterApiJob::GetCodeHash { account, reply } => {
-            let block_num = ctx.ctrl.head().block_num;
-            let _ = reply.send(Ok(ctx.ctrl.get_code_hash(account).map(|v| (block_num, v))));
+            let block_num = host.read_head().block_num;
+            let _ = reply.send(Ok(antelope_chain::get_code_hash(
+                host.chain_state(),
+                account,
+            )
+            .map(|v| (block_num, v))));
         }
         WriterApiJob::GetRawCodeAndAbi { account, reply } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_raw_code_and_abi(account)));
+            let _ = reply.send(Ok(antelope_chain::get_raw_code_and_abi(
+                host.chain_state(),
+                account,
+            )));
         }
         WriterApiJob::GetTableRows {
             req,
@@ -13229,7 +15519,7 @@ fn run_api_job<B: FinalizedBackend>(
         } => {
             let budget = budget(time_limit, None);
             let _ = reply.send(Ok(table_rows_with_progress(
-                ctx.ctrl.state(),
+                host.chain_state(),
                 &req,
                 &budget,
             )));
@@ -13244,25 +15534,24 @@ fn run_api_job<B: FinalizedBackend>(
                 (Some(rem), None) => Some(rem),
                 (None, _) => Some(Duration::ZERO),
             };
-            let _ = reply.send(Ok(query_table_by_scope(ctx.ctrl.state(), &req, effective)));
-        }
-        WriterApiJob::GetProducerSchedule { reply } => {
-            let boot = ctx.ctrl.header_state().to_bootstrap();
-            let _ = reply.send(Ok(query_producer_schedule_from_bootstrap(
-                &boot,
-                ctx.ctrl.state(),
+            let _ = reply.send(Ok(query_table_by_scope(
+                host.chain_state(),
+                &req,
+                effective,
             )));
         }
+        WriterApiJob::GetProducerSchedule { reply } => {
+            let _ = reply.send(Ok(host.query_producer_schedule()));
+        }
         WriterApiJob::GetFinalizerInfo { reply } => {
-            let boot = ctx.ctrl.header_state().to_bootstrap();
-            let _ = reply.send(Ok(Ok(query_finalizer_info_from_bootstrap(&boot))));
+            let _ = reply.send(Ok(host.query_finalizer_info()));
         }
         WriterApiJob::GetConsensusParameters { reply } => {
-            let _ = reply.send(Ok(query_consensus_parameters(ctx.ctrl.state())));
+            let _ = reply.send(Ok(query_consensus_parameters(host.chain_state())));
         }
         WriterApiJob::GetActivatedProtocolFeatures { req, reply } => {
             let _ = reply.send(Ok(query_activated_protocol_features(
-                ctx.ctrl.state(),
+                host.chain_state(),
                 &req,
             )));
         }
@@ -13274,7 +15563,8 @@ fn run_api_job<B: FinalizedBackend>(
             max_scanned_rows,
             reply,
         } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_currency_balance_budgeted(
+            let _ = reply.send(Ok(antelope_chain::get_currency_balance_budgeted(
+                host.chain_state(),
                 code,
                 account,
                 symbol_filter.as_deref(),
@@ -13288,7 +15578,8 @@ fn run_api_job<B: FinalizedBackend>(
             max_scanned_rows,
             reply,
         } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_currency_stats_budgeted(
+            let _ = reply.send(Ok(antelope_chain::get_currency_stats_budgeted(
+                host.chain_state(),
                 code,
                 &symbol,
                 &budget(time_limit, Some(max_scanned_rows)),
@@ -13300,14 +15591,18 @@ fn run_api_job<B: FinalizedBackend>(
             reply,
         } => {
             let budget = budget(time_limit, None);
-            let _ = reply.send(Ok(producers_with_progress(ctx.ctrl.state(), &req, &budget)));
+            let _ = reply.send(Ok(producers_with_progress(
+                host.chain_state(),
+                &req,
+                &budget,
+            )));
         }
         WriterApiJob::GetRequiredKeys {
             trx,
             available_keys,
             reply,
         } => {
-            let _ = reply.send(Ok(ctx.ctrl.get_required_keys(&trx, &available_keys)));
+            let _ = reply.send(Ok(host.get_required_keys(&trx, &available_keys)));
         }
         WriterApiJob::PushTransaction {
             packed_trx,
@@ -13315,20 +15610,112 @@ fn run_api_job<B: FinalizedBackend>(
             mode,
             reply,
         } => {
-            let opts = SpeculativeTrxOptions {
-                read_only: mode == ApiTrxMode::ReadOnly,
-                dry_run: mode == ApiTrxMode::DryRun,
-                hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
-                cancel: Some(cancel),
-                subjective_billing_lane: SubjectiveBillingLane::Api,
-            };
+            let opts = api_trx_options(mode, deadline, cancel, window_end);
             let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
-                ctx,
+                host,
                 packed_trx,
                 pre_recovered.map(|b| *b),
                 &opts,
             )));
         }
+        WriterApiJob::PushTransactionWithRetry {
+            packed_trx,
+            pre_recovered,
+            num_blocks,
+            reply,
+        } => {
+            let opts = api_trx_options(ApiTrxMode::Signed, deadline, cancel, window_end);
+            let _ = reply.send(Ok(handle_push_trx_with_retry_in_writer(
+                host,
+                packed_trx,
+                pre_recovered.map(|b| *b),
+                num_blocks,
+                &opts,
+            )));
+        }
+    }
+}
+
+/// Atomically pre-checks retry limits, executes `packed_trx` speculatively, and registers it
+/// in [`crate::trx_retry::TrxRetryDb`] on the same single-writer turn so no arriving block can
+/// race between speculative admission and tracking.
+fn handle_push_trx_with_retry_in_writer<H: SpeculativeTrxHost>(
+    ctx: &mut H,
+    packed_trx: PackedTransaction,
+    pre_recovered: Option<PreRecoveredTx>,
+    num_blocks: Option<u16>,
+    opts: &SpeculativeTrxOptions,
+) -> Result<RetryPushPayload, ApiError> {
+    if !ctx.trx_retry_mut().is_some_and(|db| db.is_enabled()) {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
+                .into(),
+        )));
+    }
+    let raw_packed_trx = packed_trx.to_fc_bytes().map_err(|e| {
+        ApiError::Spring(SpringRpcError::PackedTransactionTypeException(format!(
+            "failed encoding packed_transaction: {e}"
+        )))
+    })?;
+    let (tx_id, expiration_sec) = if let Some(ref pre) = pre_recovered
+        && pre.matches(&ctx.chain_id(), ctx.chain_spec(), &packed_trx)
+    {
+        (pre.tx_id(), pre.transaction().header.expiration)
+    } else {
+        let trx = packed_trx.unpack_transaction().map_err(|e| {
+            ApiError::Spring(SpringRpcError::PackedTransactionTypeException(format!(
+                "failed unpacking packed_transaction: {e}"
+            )))
+        })?;
+        let id = trx
+            .id()
+            .map_err(|e| ApiError::Internal(format!("failed computing transaction id: {e}")))?;
+        (id, trx.header.expiration)
+    };
+    let now_us = ctx.clock_now_us();
+    ctx.trx_retry_mut()
+        .expect("checked enabled above")
+        .check_admissible(tx_id, raw_packed_trx.len(), expiration_sec, now_us)?;
+
+    let (_trace, newly_queued) =
+        handle_push_trx_in_writer_with_options(ctx, packed_trx, pre_recovered, opts)
+            .map_err(ApiError::from)?;
+
+    let now_instant = Instant::now();
+    let retry_db = ctx.trx_retry_mut().expect("checked enabled above");
+    let rx = retry_db.track_transaction(
+        tx_id,
+        raw_packed_trx.clone(),
+        expiration_sec,
+        num_blocks,
+        now_us,
+        now_instant,
+    )?;
+    let now_sec = (now_us / 1_000_000) as u32;
+    let wait_timeout = retry_db.config().wait_timeout_for(expiration_sec, now_sec);
+    Ok((
+        tx_id,
+        crate::http_api::PendingRetryTransaction::new(rx, wait_timeout),
+        newly_queued.then_some(raw_packed_trx),
+    ))
+}
+
+/// Execution options of an HTTP API transaction: the request deadline (and the read window
+/// end for a read-only one) as a hard cap, and the request's cancel flag.
+fn api_trx_options(
+    mode: ApiTrxMode,
+    deadline: Instant,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    window_end: Option<Instant>,
+) -> SpeculativeTrxOptions {
+    SpeculativeTrxOptions {
+        read_only: mode == ApiTrxMode::ReadOnly,
+        dry_run: mode == ApiTrxMode::DryRun,
+        hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
+        cancel: Some(cancel),
+        subjective_billing_lane: SubjectiveBillingLane::Api,
+        skip_subjective_billing: false,
+        rollback_only_ignore_pending_block: false,
     }
 }
 
@@ -14105,6 +16492,40 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     })
 }
 
+fn resolve_savanna_lib_id_and_time_us<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    header_state: &SavannaBlockHeaderState,
+) -> (Checksum256, i64) {
+    let lib_num = header_state.last_final_block_num();
+    if let Ok(r) = header_state.core().get_block_reference(lib_num) {
+        let ts_us = ctx.timing.slot_to_timestamp_us(r.timestamp).unwrap_or(0);
+        return (r.block_id, ts_us);
+    }
+    let ts_us = ctx
+        .timing
+        .slot_to_timestamp_us(header_state.core().last_final_block_timestamp())
+        .unwrap_or(0);
+    if lib_num == header_state.block_num() {
+        return (header_state.block_id(), ts_us);
+    }
+    if let Ok(Some(summary)) = ctx
+        .ctrl
+        .state()
+        .get_block_summary((lib_num & 0xffff) as u16)
+    {
+        let id = Checksum256::from_bytes(summary.block_id);
+        if antelope_primitives::BlockHeader::num_from_id(&id) == lib_num {
+            return (id, ts_us);
+        }
+    }
+    if let Some(id) = ctx.provider.block_id_for_num(lib_num) {
+        return (id, ts_us);
+    }
+    let mut id_bytes = [0u8; 32];
+    id_bytes[..4].copy_from_slice(&lib_num.to_be_bytes());
+    (Checksum256(id_bytes), ts_us)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
@@ -14127,10 +16548,15 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         report_onblock_failure(ctx, block_num, &onblock_error, produced_locally);
     }
     let lib_num = header_state.last_final_block_num();
+    let lib_timestamp = header_state.core().last_final_block_timestamp();
     let lib_id = header_state
         .core()
         .get_block_reference(lib_num)
         .map_or(block_id, |r| r.block_id);
+    let finality_lib = ctx
+        .trx_finality_status
+        .is_some()
+        .then(|| resolve_savanna_lib_id_and_time_us(ctx, &header_state));
     let header_timestamp = header_state.timestamp();
     let header_producer = header_state.header().producer;
     let finalizer_policy_gen = header_state.active_finalizer_policy().generation;
@@ -14145,6 +16571,12 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             &raw_signed_block,
             current_unix_us(),
         );
+    }
+
+    if header_state.header().is_proper_svnn_block()
+        && let Some(qc) = received_qc
+    {
+        ctx.provider.record_tracked_qc_votes(&header_state, qc);
     }
 
     // Spring `on_accepted_block_header` for a proper Savanna block (PRR-043 F1): follow the
@@ -14162,7 +16594,10 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
 
     // Extract bootstrap & publish active proposer schedule before moving `header_state` into
     // `ctx.fork_tree` (eliminates redundant deep clones on the writer hot path).
-    let light_bootstrap = header_state.to_bootstrap();
+    let light_bootstrap = ctx
+        .provider
+        .light_proof_cache_enabled()
+        .then(|| header_state.to_bootstrap());
     sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
 
     // Prune any scheduled protocol feature activations that were already activated by this block
@@ -14204,10 +16639,9 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     )?;
     record_drained_votes_for_pause(ctx, &drained_votes);
 
-    // 2. Mark included transaction IDs in the mempool.
-    if !detailed.included_ids.is_empty() {
-        ctx.mempool.mark_included(&detailed.included_ids);
-    }
+    // 2. Mark included transaction IDs in the mempool (and tick post-burst shrink hysteresis even
+    //    on empty blocks).
+    ctx.mempool.mark_included(&detailed.included_ids);
 
     // 3. Update reversible ForkDbStore and flush contiguous canonical finalized blocks into BlockLog.
     if let Err(err) = ctx.fork_db.insert(ForkDbEntry {
@@ -14409,20 +16843,22 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         }
         ctx.provider.block_gate.record_accepted(block_id);
     }
-    ctx.provider.record_light_proof(
-        new_head_info,
-        light_bootstrap,
-        BlockActionProofRecord {
-            block_num,
-            block_id,
-            action_mroot: detailed.finality_leaf.action_mroot,
-            finality_mroot: detailed.validation_mroot,
-            finality_leaf: detailed.finality_leaf,
-            pre_validation_tree: detailed.pre_validation_tree,
-            action_receipt_digests: detailed.action_receipt_digests,
-            action_details: detailed.action_details,
-        },
-    );
+    if let (Some(light_bootstrap), Some(light_proof)) = (light_bootstrap, detailed.light_proof) {
+        ctx.provider.record_light_proof(
+            new_head_info,
+            light_bootstrap,
+            BlockActionProofRecord {
+                block_num,
+                block_id,
+                action_mroot: light_proof.finality_leaf.action_mroot,
+                finality_mroot: light_proof.validation_mroot,
+                finality_leaf: light_proof.finality_leaf,
+                pre_validation_tree: light_proof.pre_validation_tree,
+                action_receipt_digests: light_proof.action_receipt_digests,
+                action_details: light_proof.action_details,
+            },
+        );
+    }
     // The stream watches a high-water mark, not individual events. Readers
     // drain consecutive headers up to that height. Wake them only after the
     // winning raw index and all its proof records have been published.
@@ -14435,6 +16871,65 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     // A multi-block fork switch publishes once, at the entry that is the controller head.
     if !ctx.replaying_startup_fork_db && at_head {
         publish_chain_info(ctx);
+    }
+
+    // 4b. Transaction retry tracker (`send_transaction2` `retry_trx = true`): record executed
+    //     in-block traces using the block's live ABI state, ack confirmed waiters, re-broadcast
+    //     overdue unseen transactions, and process LIB confirmations / expirations.
+    if !ctx.replaying_startup_fork_db && !ctx.trx_retry.is_empty() {
+        let now = Instant::now();
+        if !detailed.retry_traces.is_empty() {
+            let timing = ctx.timing;
+            let abi_max_ms = Some(ctx.abi_serializer_max_time_ms);
+            let state = ctx.ctrl.state();
+            ctx.trx_retry.on_applied_block_transactions(
+                block_num,
+                &detailed.retry_traces,
+                now,
+                |trace| {
+                    crate::http_api::format_transaction_response_with_abi_lookup(
+                        trace,
+                        &timing,
+                        abi_max_ms,
+                        |account| antelope_chain::get_abi_bytes(state, account).ok().flatten(),
+                    )
+                },
+            );
+        }
+        let rebroadcasts = ctx.trx_retry.on_accepted_block(block_num, now);
+        for raw in rebroadcasts {
+            ctx.gossip.broadcast_packed_transaction(raw);
+        }
+        let lib_ts_sec =
+            (ctx.timing.slot_to_timestamp_us(lib_timestamp).unwrap_or(0) / 1_000_000) as u32;
+        ctx.trx_retry.on_irreversible_block(lib_num, lib_ts_sec);
+        let wall_now_sec = (u64::try_from(ctx.clock_now()).unwrap_or(0) / 1_000_000) as u32;
+        ctx.trx_retry.sweep_wall_clock_expired(wall_now_sec, now);
+    }
+
+    // 4c. Transaction finality status tracker (`POST /v1/chain/get_transaction_status`).
+    if !ctx.replaying_startup_fork_db
+        && let Some(tracker) = &ctx.trx_finality_status
+    {
+        let block_ts_us = ctx
+            .timing
+            .slot_to_timestamp_us(header_timestamp)
+            .unwrap_or(0);
+        tracker.on_block_start(block_num);
+        for meta in &detailed.finality_trx_metas {
+            tracker.on_applied_transaction(
+                meta.trx_id,
+                meta.expiry_us,
+                Some((block_id, block_ts_us)),
+                meta.executed,
+                meta.scheduled,
+                meta.is_onblock,
+            );
+        }
+        tracker.on_accepted_block(block_id, block_ts_us);
+        if let Some((finality_lib_id, finality_lib_ts_us)) = finality_lib {
+            tracker.on_irreversible_block(finality_lib_id, finality_lib_ts_us);
+        }
     }
 
     // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
@@ -15009,6 +17504,15 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                 .as_ref()
                 .and_then(PreRecoveredBlock::verified_qc)
         });
+        note_priority_rules_writes(ctx, &detailed);
+        let finality_trx_metas = if ctx.trx_finality_status.is_some() {
+            crate::trx_finality_status::collect_applied_block_trx_metas(
+                &parsed,
+                &detailed.transaction_traces,
+            )
+        } else {
+            Vec::new()
+        };
         let side_effects = SideEffectDetailed::from_owned(
             detailed,
             ctx.ship_writer.is_some(),
@@ -15017,6 +17521,9 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             ctx.ship_finality_data_history,
             topology_billed_cpu_us(&ctx.telemetry, &parsed),
             ctx.monitor_enabled,
+            ctx.provider.light_proof_cache_enabled(),
+            &ctx.trx_retry,
+            finality_trx_metas,
         );
         let block_num = parsed.block_num();
         let block_producer = parsed.signed_header.header.producer;
@@ -15240,6 +17747,10 @@ fn execute_branch_switch<B: FinalizedBackend>(
         }
     }
     saved_old_branch.reverse();
+    // Popping blocks rolls their writes back, the rules table's included.
+    if let Some(cache) = ctx.priority_rules.as_mut() {
+        cache.mark_stale();
+    }
 
     let bp_transition = ctx
         .telemetry
@@ -15278,6 +17789,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
     struct AppliedBranchBlock {
         billed_cpu_us: Option<u64>,
         detailed: DetailedBlockOutcome,
+        finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
         header_state: SavannaBlockHeaderState,
         valid_state: SavannaValidState,
         prev_id: Checksum256,
@@ -15323,9 +17835,18 @@ fn execute_branch_switch<B: FinalizedBackend>(
             b_pre_recovered,
         ) {
             Ok(detailed) => {
+                let finality_trx_metas = if ctx.trx_finality_status.is_some() {
+                    crate::trx_finality_status::collect_applied_block_trx_metas(
+                        &b_parsed,
+                        &detailed.transaction_traces,
+                    )
+                } else {
+                    Vec::new()
+                };
                 applied_entries.push(AppliedBranchBlock {
                     billed_cpu_us: topology_billed_cpu_us(&ctx.telemetry, &b_parsed),
                     detailed,
+                    finality_trx_metas,
                     header_state: ctx.ctrl.header_state().clone(),
                     valid_state: ctx.ctrl.valid_state().clone(),
                     prev_id: b_prev,
@@ -15393,13 +17914,18 @@ fn execute_branch_switch<B: FinalizedBackend>(
             // archive (or a gap), so it halts the writer (logged by
             // `mark_writer_fatal`); the side effects below then fail fast and the
             // command loop stops the node.
-            let _ = truncate_ship_for_fork_switch(
-                ctx,
-                applied_entries
-                    .first()
-                    .map(|e| e.detailed.outcome.block_num),
-            );
+            let rollback_from = applied_entries
+                .first()
+                .map(|e| e.detailed.outcome.block_num);
+            if let Some(from_bn) = rollback_from {
+                ctx.trx_retry.on_rollback_to(from_bn, Instant::now());
+                if let Some(tracker) = &ctx.trx_finality_status {
+                    tracker.on_rollback_to(from_bn);
+                }
+            }
+            let _ = truncate_ship_for_fork_switch(ctx, rollback_from);
             for entry in applied_entries {
+                note_priority_rules_writes(ctx, &entry.detailed);
                 let side_effects = SideEffectDetailed::from_owned(
                     entry.detailed,
                     ctx.ship_writer.is_some(),
@@ -15408,6 +17934,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     ctx.ship_finality_data_history,
                     entry.billed_cpu_us,
                     ctx.monitor_enabled,
+                    ctx.provider.light_proof_cache_enabled(),
+                    &ctx.trx_retry,
+                    entry.finality_trx_metas,
                 );
                 let entry_num = side_effects.outcome.block_num;
                 match record_canonical_block_side_effects(
@@ -15470,14 +17999,19 @@ fn execute_branch_switch<B: FinalizedBackend>(
 
     ctx.telemetry
         .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
-    truncate_ship_for_fork_switch(
-        ctx,
-        applied_entries
-            .first()
-            .map(|e| e.detailed.outcome.block_num),
-    )?;
+    let rollback_from = applied_entries
+        .first()
+        .map(|e| e.detailed.outcome.block_num);
+    if let Some(from_bn) = rollback_from {
+        ctx.trx_retry.on_rollback_to(from_bn, Instant::now());
+        if let Some(tracker) = &ctx.trx_finality_status {
+            tracker.on_rollback_to(from_bn);
+        }
+    }
+    truncate_ship_for_fork_switch(ctx, rollback_from)?;
     let mut last_outcome: Option<BlockApplyOutcome> = None;
     for entry in applied_entries {
+        note_priority_rules_writes(ctx, &entry.detailed);
         let side_effects = SideEffectDetailed::from_owned(
             entry.detailed,
             ctx.ship_writer.is_some(),
@@ -15486,6 +18020,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
             ctx.ship_finality_data_history,
             entry.billed_cpu_us,
             ctx.monitor_enabled,
+            ctx.provider.light_proof_cache_enabled(),
+            &ctx.trx_retry,
+            entry.finality_trx_metas,
         );
         let (outcome, votes) = record_canonical_block_side_effects(
             ctx,
@@ -16145,6 +18682,25 @@ impl HaProductionFloor {
         }
     }
 
+    /// Read-only check matching [`Self::allows`] without advancing `self.epoch`, used when
+    /// evaluating whether `target_slot` lies inside an active local production window.
+    fn would_allow(
+        &self,
+        epoch: u64,
+        target_slot: BlockSlot,
+        now_us: i64,
+        timing: &TimingSpec,
+    ) -> bool {
+        if epoch == self.epoch {
+            target_slot > self.min_slot
+        } else {
+            let horizon_ms = self.lease_ttl_ms.saturating_add(timing.block_interval_ms);
+            let horizon_us = i64::try_from(horizon_ms.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let prospective_min_slot = unix_us_to_slot(now_us.saturating_add(horizon_us), timing);
+            target_slot > prospective_min_slot
+        }
+    }
+
     /// Whether wall-clock production may sign `target_slot` under lease `epoch` at `now_us`.
     fn allows(
         &mut self,
@@ -16627,6 +19183,12 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         maybe_resolve_deferred_fork_switch(ctx);
         ensure_writer_not_halted(ctx)?;
     }
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
     if ctx.paused || ctx.producer_names.is_empty() || !ctx.ha_gate.is_signing_allowed_now() {
         if ctx.paused && explicit_slot.is_none() && !ctx.producer_names.is_empty() {
             publish_production_gate(ctx, Some("paused"));
@@ -16745,9 +19307,20 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         .slot_to_timestamp_us(target_slot)
         .unwrap_or_else(|_| ctx.clock_now())
         / 1_000_000) as u32;
-    let (candidates, pre_recovered_txs, candidate_lanes) = ctx
-        .mempool
-        .snapshot_candidates_with_pre_recovered_and_lanes(512, slot_sec);
+    // With a priority lane the speculative block goes first, so the lane rules are read at
+    // canonical head. Without one, production keeps its order: candidates, then the abort.
+    let lane_on = ctx.priority_rules.is_some();
+    if lane_on {
+        abort_speculative_before_production(ctx)?;
+    }
+    let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) =
+        match snapshot_block_candidates(ctx, slot_sec, head.block_num.saturating_add(1)) {
+            Ok(snapshot) => snapshot,
+            Err(err) if err.is_local_fault() => {
+                return Err(mark_writer_fatal(ctx, err.into()));
+            }
+            Err(err) => return Err(err.into()),
+        };
     if !pre_recovered_txs.is_empty() {
         ctx.fast_path_counters
             .prerecover_mempool_hints_supplied
@@ -16773,17 +19346,23 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
     let additional_features = ctx.scheduled_features.clone();
     let prev_id = head.block_id;
+    if !lane_on {
+        abort_speculative_before_production(ctx)?;
+    }
+    if let Some(tracker) = &ctx.trx_finality_status {
+        tracker.on_block_start(head.block_num.saturating_add(1));
+    }
     // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
     // (PRR-067): production can outlive the lease that was valid when it started. The core
     // signs before it commits the block, so a refusal leaves the chain state untouched.
-    let gated_signer = HaGatedBlockSigner::new(ctx.key_store.as_ref(), &ctx.ha_gate);
-    let block_signer: &dyn antelope_crypto::BlockSigner = if ctx.ha_gate.is_managed() {
-        &gated_signer
-    } else {
-        ctx.key_store.as_ref()
-    };
-    let produced = match ctx.ctrl.produce_block_with_pre_recovered_and_lanes(
-        ProduceBlockRequest {
+    let (produce_res, ha_refused) = {
+        let gated_signer = HaGatedBlockSigner::new(ctx.key_store.as_ref(), &ctx.ha_gate);
+        let block_signer: &dyn antelope_crypto::BlockSigner = if ctx.ha_gate.is_managed() {
+            &gated_signer
+        } else {
+            ctx.key_store.as_ref()
+        };
+        let request = ProduceBlockRequest {
             slot: target_slot,
             expected_producer: Some(scheduled),
             qc: qc.clone(),
@@ -16793,14 +19372,30 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             max_block_cpu_budget_us,
             max_transaction_time_us,
             production_deadline,
-        },
-        &pre_recovered_txs,
-        &candidate_lanes,
-        block_signer,
-        None,
-    ) {
+        };
+        let res = match priority_lane.as_ref() {
+            Some(lane) => ctx.ctrl.produce_block_with_priority_lane(
+                request,
+                &pre_recovered_txs,
+                &candidate_lanes,
+                lane,
+                block_signer,
+                None,
+            ),
+            None => ctx.ctrl.produce_block_with_pre_recovered_and_lanes(
+                request,
+                &pre_recovered_txs,
+                &candidate_lanes,
+                block_signer,
+                None,
+            ),
+        };
+        (res, gated_signer.refused())
+    };
+    let produced = match produce_res {
         Ok(produced) => produced,
-        Err(err) if gated_signer.refused() => {
+        Err(err) if ha_refused => {
+            ctx.abort_and_sync_speculative_on_pause_or_demotion();
             tracing::info!(
                 target: "ha_mesh",
                 slot = target_slot.as_u32(),
@@ -16818,6 +19413,23 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     };
     if let Some(deadline_us) = wall_clock_deadline_us {
         record_produced_block_timing(ctx, target_slot, start_us, deadline_us);
+    }
+    if let Some(lane) = produced.priority_lane.as_ref() {
+        tracing::debug!(
+            block_num = produced.detailed.outcome.block_num,
+            candidates = lane.candidates,
+            included = lane.included,
+            demoted = lane.demoted,
+            deferred = lane.deferred,
+            stopped = lane.stopped_trx_ids.len(),
+            cpu_us = lane.cpu_us,
+            cpu_budget_us = lane.cpu_budget_us,
+            net_bytes = lane.net_bytes,
+            net_budget_bytes = lane.net_budget_bytes,
+            "PROD   priority lane"
+        );
+        ctx.telemetry.record_priority_lane(lane);
+        ctx.mempool.mark_lane_stopped(&lane.stopped_trx_ids);
     }
     // Record the signature before anything that can still fail (PRR-041). Own blocks are never
     // bounded by the clock.
@@ -16850,6 +19462,15 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     let attached_qc_proof = attached_qc.as_ref().and(qc_proof.as_ref());
     let hs_snap = ctx.ctrl.header_state().clone();
     let valid_snap = ctx.ctrl.valid_state().clone();
+    note_priority_rules_writes(ctx, &produced.detailed);
+    let finality_trx_metas = if ctx.trx_finality_status.is_some() {
+        crate::trx_finality_status::collect_applied_block_trx_metas(
+            &produced.signed_block,
+            &produced.detailed.transaction_traces,
+        )
+    } else {
+        Vec::new()
+    };
     let side_effects = SideEffectDetailed::from_borrowed(
         &produced.detailed,
         ctx.ship_writer.is_some(),
@@ -16858,6 +19479,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         ctx.ship_finality_data_history,
         topology_billed_cpu_us(&ctx.telemetry, &produced.signed_block),
         ctx.monitor_enabled,
+        ctx.provider.light_proof_cache_enabled(),
+        &ctx.trx_retry,
+        finality_trx_metas,
     );
     // The local vote on the block is deferred until after the reply (PRR-069).
     let (_, drained_votes) = record_canonical_block_side_effects(
@@ -16914,7 +19538,107 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         complete_ha_handoff(ctx, target_id, min_quiet_seconds);
     }
 
+    if let Err(err) = ctx.sync_speculative_write_mode() {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
+
     Ok(Some(produced))
+}
+
+/// Aborts any open speculative pending block through the single canonical abort owner BEFORE
+/// canonical block production, so nothing speculative reaches a produced block except by
+/// re-execution from `PendingTrxPool` in candidate order (FIFO, after the priority lane if one
+/// is on). A local fault stops the writer.
+fn abort_speculative_before_production<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+) -> Result<()> {
+    if let Err(err) = SpeculativeTrxHost::abort_pending_speculative_block(ctx) {
+        if err.is_local_fault() {
+            return Err(mark_writer_fatal(ctx, err.into()));
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Most FIFO mempool transactions offered to one produced block.
+const MAX_BLOCK_CANDIDATES: usize = 512;
+/// Most priority lane transactions offered to one produced block, on top of the FIFO ones.
+const MAX_LANE_CANDIDATES: usize = 256;
+
+/// Mempool candidates for block `block_num`, which this node is about to produce at `slot_sec`.
+/// With `[producer.priority_lane]` on and a usable rules table, the transactions the rules lift
+/// come first and the returned [`PriorityLane`] covers them; otherwise the order is FIFO. The
+/// rules are read at the current state, so the caller drops the speculative block first. A
+/// failed read is a local fault.
+fn snapshot_block_candidates<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    slot_sec: u32,
+    block_num: u32,
+) -> Result<(BlockCandidates, Option<PriorityLane>), ChainError> {
+    let Some(cache) = ctx.priority_rules.as_mut() else {
+        return Ok((
+            ctx.mempool
+                .snapshot_candidates_with_pre_recovered_and_lanes(MAX_BLOCK_CANDIDATES, slot_sec),
+            None,
+        ));
+    };
+    let config = *cache.config();
+    let ctrl = &ctx.ctrl;
+    let rules = cache
+        .rules(|max_rules| {
+            ctrl.read_fixed_size_rows(
+                config.contract,
+                config.contract.as_u64(),
+                PRIORITY_RULES_TABLE,
+                PRIORITY_RULE_ROW_BYTES,
+                max_rules as usize,
+            )
+        })?
+        .map(|set| (set.rows(), set.in_force(block_num)));
+    ctx.telemetry
+        .set_priority_lane_rules(rules.as_ref().map(|(rows, _)| *rows));
+    let active = rules.map(|(_, active)| active).unwrap_or_default();
+    let snap = ctx.mempool.snapshot_candidates_with_priority_lane(
+        MAX_LANE_CANDIDATES,
+        MAX_BLOCK_CANDIDATES,
+        slot_sec,
+        &active,
+        config.max_trxs_per_account,
+    );
+    let lane = (snap.lane_len > 0).then_some(PriorityLane {
+        len: snap.lane_len,
+        arrival: snap.arrival,
+        limits: config.limits,
+    });
+    Ok((snap.candidates, lane))
+}
+
+/// The priority lane rules table can change only through an action its contract receives:
+/// reload it before the next produced block if `detailed` ran one.
+fn note_priority_rules_writes<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    detailed: &DetailedBlockOutcome,
+) {
+    let Some(cache) = ctx.priority_rules.as_mut() else {
+        return;
+    };
+    if cache.is_stale() {
+        return;
+    }
+    let contract = cache.config().contract;
+    let ran_contract = detailed
+        .onblock_trace
+        .iter()
+        .chain(&detailed.transaction_traces)
+        .flat_map(|trace| &trace.action_traces)
+        .any(|at| at.receiver == contract);
+    if ran_contract {
+        cache.mark_stale();
+    }
 }
 
 fn build_producer_drain_status<B: FinalizedBackend>(
@@ -16964,6 +19688,7 @@ fn pause_for_drain<B: FinalizedBackend>(
         ctx.paused = true;
         ctx.drain_paused.production = true;
     }
+    ctx.abort_and_sync_speculative_on_pause_or_demotion();
     if !ctx.finalizer_paused {
         ctx.drain_paused.voting = true;
     }
@@ -16976,6 +19701,11 @@ fn undo_drain_pauses<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> DrainOw
     let owned = std::mem::take(&mut ctx.drain_paused);
     if owned.production {
         ctx.paused = false;
+        if let Err(err) = ctx.sync_speculative_write_mode()
+            && err.is_local_fault()
+        {
+            let _ = mark_writer_fatal(ctx, err.into());
+        }
     }
     if owned.voting {
         resume_local_finalizer_voting(ctx);
@@ -17062,6 +19792,7 @@ fn complete_ha_handoff<B: FinalizedBackend>(
     // must no longer resume them.
     ctx.drain_paused = DrainOwnedPauses::default();
     ctx.paused = true;
+    ctx.abort_and_sync_speculative_on_pause_or_demotion();
     let pause = pause_local_finalizer_voting(ctx);
     match signal_ha_handoff_ready(
         pause,
@@ -19696,6 +22427,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20102,6 +22835,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20243,6 +22978,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20476,6 +23213,8 @@ mod tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
@@ -20639,6 +23378,7 @@ mod tests {
                 creator_action_ordinal: 0,
                 closest_unnotified_ancestor_action_ordinal: 0,
                 receipt: Some(receipt),
+                receipt_extension: None,
                 receiver: Name::EMPTY,
                 act: Action {
                     data: vec![0x41; payload - 16],
@@ -20669,6 +23409,322 @@ mod tests {
             ),
         );
         proof
+    }
+
+    /// Builds a trace from `(account, name, payload)` with a matching receipt whose digest is
+    /// included in `proof.action_receipt_digests` at the returned index.
+    fn traced_action(
+        height: u32,
+        global_sequence: u64,
+        account: &str,
+        name: &str,
+        data: Vec<u8>,
+    ) -> (ActionTrace, Checksum256) {
+        let mut receipt = ActionReceipt {
+            receiver: Name::from_raw(Name::encode_unchecked(account)),
+            global_sequence,
+            recv_sequence: global_sequence,
+            ..Default::default()
+        };
+        receipt.auth_sequence.insert(Name::EMPTY, global_sequence);
+        let at = ActionTrace {
+            action_ordinal: 1,
+            creator_action_ordinal: 0,
+            closest_unnotified_ancestor_action_ordinal: 0,
+            receipt: Some(receipt),
+            receipt_extension: None,
+            receiver: Name::from_raw(Name::encode_unchecked(account)),
+            act: Action {
+                account: Name::from_raw(Name::encode_unchecked(account)),
+                name: Name::from_raw(Name::encode_unchecked(name)),
+                authorization: Vec::new(),
+                data,
+            },
+            context_free: false,
+            console: String::new(),
+            trx_id: Checksum256::ZERO,
+            block_num: height,
+            block_time: BlockSlot::new(height),
+            account_ram_deltas: BTreeMap::new(),
+            return_value: Vec::new(),
+            elapsed_us: 0,
+            executed_wasm: false,
+        };
+        let digest = at.digest_savanna().unwrap();
+        (at, digest)
+    }
+
+    fn proof_from_traces(
+        height: u32,
+        branch: u8,
+        traces: Vec<ActionTrace>,
+        digests: Vec<Checksum256>,
+        proof_base_bytes: usize,
+    ) -> BlockActionProofRecord {
+        let mut proof = synthetic_record(height, branch);
+        proof.action_receipt_digests = digests;
+        proof.action_mroot = SavannaMerkle.root(&proof.action_receipt_digests);
+        let leaf = FinalityLeafNode::new(
+            height,
+            BlockSlot::new(height),
+            BlockSlot::new(height.saturating_sub(1)),
+            sha256(&[b"fd", &height.to_le_bytes()[..], &[branch]].concat()),
+            proof.action_mroot,
+        );
+        let mut tree = IncrementalMerkleTree::default();
+        proof.pre_validation_tree = tree.clone();
+        tree.append(leaf.digest().expect("leaf digest"));
+        proof.finality_leaf = leaf;
+        proof.finality_mroot = tree.root();
+        if traces.is_empty() {
+            proof.action_details = CachedActionDetails::default();
+        } else {
+            let trace = TransactionTrace {
+                id: Checksum256::ZERO,
+                block_num: height,
+                block_time: BlockSlot::new(height),
+                receipt: None,
+                net_usage: 0,
+                scheduled: false,
+                action_traces: traces,
+            };
+            proof.action_details = SideEffectDetailed::collect_action_details(
+                None,
+                &[trace],
+                &proof.action_receipt_digests,
+                proof_base_bytes,
+            );
+        }
+        proof
+    }
+
+    fn assert_exact_proofs_verify(
+        provider: &RuntimeBlockProvider,
+        height: u32,
+        expected_leaves: usize,
+    ) {
+        let rec = provider
+            .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(0))
+            .expect("first leaf proof");
+        let leaf_count = rec.leaf_count;
+        assert_eq!(leaf_count, expected_leaves);
+        for idx in 0..leaf_count {
+            let by_index = provider
+                .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(idx))
+                .expect("index proof");
+            assert_eq!(by_index.leaf_index, idx);
+            assert!(SavannaMerkle::verify_inclusion(
+                &by_index.action_mroot,
+                &by_index.receipt_digest,
+                &by_index.action_proof
+            ));
+            let by_digest = provider
+                .get_action_proof(
+                    BlockLookup::Num(height),
+                    ActionProofSelector::ReceiptDigest(by_index.receipt_digest),
+                )
+                .expect("digest proof");
+            assert_eq!(by_digest, by_index);
+        }
+    }
+
+    #[test]
+    fn light_proof_cache_unaligned_traces_stop_at_first_gap_but_exact_lookups_still_verify() {
+        let tmp = TempDir::new().unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            Checksum256::ZERO,
+            BlockLog::open(tmp.path().join("blocks")).unwrap(),
+            synthetic_head(1, 1),
+            None,
+            DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+        );
+        let base = BlockActionProofRecord::base_bytes(3, 0);
+
+        // Case A: traces skip leaf 1 (trace list has leaves 0 and 2).
+        let (a0, d0) = traced_action(10, 1, "alice", "transfer", vec![1]);
+        let (a2, d2) = traced_action(10, 3, "bob", "transfer", vec![3]);
+        // Leaf 1 has no trace; compute a digest from another trace and keep it in the leaf list.
+        let (_, d1) = traced_action(10, 2, "charlie", "transfer", vec![2]);
+        let first = proof_from_traces(10, 1, vec![a0, a2], vec![d0, d1, d2], base);
+        assert_eq!(first.action_details.prefix_before_gap, Some(1));
+        assert_eq!(first.action_details.entries.len(), 2);
+        assert_eq!(first.action_details.entries[0].leaf_index, 0);
+        assert_eq!(first.action_details.entries[1].leaf_index, 2);
+        provider.record_light_proof(synthetic_head(10, 1), synthetic_bootstrap(10, 1), first);
+
+        let p10 = provider
+            .get_action_proof(BlockLookup::Num(10), ActionProofSelector::Index(2))
+            .expect("leaf past skipped trace");
+        assert!(p10.details_omitted);
+        assert_eq!(
+            p10.action.as_ref().map(|a| a.account.to_string()),
+            Some("bob".into())
+        );
+        assert_exact_proofs_verify(&provider, 10, 3);
+        let by_index_0 = provider
+            .get_action_proof(BlockLookup::Num(10), ActionProofSelector::Index(0))
+            .expect("leaf 0 proof");
+        assert!(by_index_0.details_omitted);
+        let missing = provider
+            .get_action_proof(
+                BlockLookup::Num(10),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    action_name: Some(Name::from_raw(Name::encode_unchecked("transfer"))),
+                    occurrence: 1,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("filter occurrence at/beyond gap is indeterminate");
+        assert!(matches!(
+            missing,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
+        let resolved_before_gap = provider
+            .get_action_proof(
+                BlockLookup::Num(10),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    account: Some(Name::from_raw(Name::encode_unchecked("alice"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect("match before gap");
+        assert_eq!(resolved_before_gap.leaf_index, 0);
+
+        // Case B: four receipt leaves, three traces. Leaf 0 matches, the middle trace's
+        // digest is not in the leaf list (skipped), and leaves 1-2 have no trace before a
+        // valid trace for leaf 3. The gap is at leaf 1 (rel != 0), not the ghost trace.
+        let (a0b, d0b) = traced_action(11, 1, "alice", "transfer", vec![1]);
+        let (u0, _) = traced_action(11, 2, "ghost", "noop", vec![9]);
+        let (_, d1b) = traced_action(11, 3, "charlie", "transfer", vec![2]);
+        let (_, d2b_extra) = traced_action(11, 4, "dave", "transfer", vec![3]);
+        let (v2, d3b) = traced_action(11, 5, "bob", "transfer", vec![7]);
+        let second = proof_from_traces(
+            11,
+            1,
+            vec![a0b, u0, v2],
+            vec![d0b, d1b, d2b_extra, d3b],
+            base,
+        );
+        assert_eq!(second.action_details.prefix_before_gap, Some(1));
+        assert_eq!(second.action_details.entries.len(), 2);
+        assert_eq!(second.action_details.entries[0].leaf_index, 0);
+        assert_eq!(second.action_details.entries[1].leaf_index, 3);
+        provider.record_light_proof(synthetic_head(11, 1), synthetic_bootstrap(11, 1), second);
+        let p11 = provider
+            .get_action_proof(BlockLookup::Num(11), ActionProofSelector::Index(3))
+            .expect("valid leaf past the untraced leaves and the ghost trace");
+        assert!(p11.details_omitted);
+        assert_exact_proofs_verify(&provider, 11, 4);
+        let resolved11 = provider
+            .get_action_proof(
+                BlockLookup::Num(11),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    account: Some(Name::from_raw(Name::encode_unchecked("alice"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect("match before the gap still resolves");
+        assert_eq!(resolved11.leaf_index, 0);
+        let missing11 = provider
+            .get_action_proof(
+                BlockLookup::Num(11),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    account: Some(Name::from_raw(Name::encode_unchecked("bob"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("gaps before the matched leaf leave the filter indeterminate");
+        assert!(matches!(
+            missing11,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
+
+        // Case C: trailing leaves with no traces. Two traced leaves are followed by two
+        // receipt leaves that have no trace; the end-of-list gap mark must record the gap
+        // after leaf 1 rather than treating the missing tails as non-matches.
+        let (c0, dc0) = traced_action(12, 1, "alice", "transfer", vec![1]);
+        let (c1, dc1) = traced_action(12, 2, "bob", "transfer", vec![2]);
+        let (_, dc2) = traced_action(12, 3, "charlie", "transfer", vec![3]);
+        let (_, dc3) = traced_action(12, 4, "dave", "transfer", vec![4]);
+        let third = proof_from_traces(12, 1, vec![c0, c1], vec![dc0, dc1, dc2, dc3], base);
+        assert_eq!(third.action_details.prefix_before_gap, Some(2));
+        assert_eq!(third.action_details.entries.len(), 2);
+        provider.record_light_proof(synthetic_head(12, 1), synthetic_bootstrap(12, 1), third);
+        let p12 = provider
+            .get_action_proof(BlockLookup::Num(12), ActionProofSelector::Index(1))
+            .expect("traced leaf before the trailing gap");
+        assert!(p12.details_omitted);
+        assert_exact_proofs_verify(&provider, 12, 4);
+        let missing12 = provider
+            .get_action_proof(
+                BlockLookup::Num(12),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    action_name: Some(Name::from_raw(Name::encode_unchecked("transfer"))),
+                    occurrence: 2,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("trailing untraced leaves leave a third occurrence indeterminate");
+        assert!(matches!(
+            missing12,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
+    }
+
+    #[test]
+    fn light_proof_cache_zero_detail_budget_still_serves_exact_proofs() {
+        let height = 13;
+        let (t0, d0) = traced_action(height, 1, "alice", "transfer", vec![1]);
+        let (t1, d1) = traced_action(height, 2, "bob", "transfer", vec![2]);
+        let (t2, d2) = traced_action(height, 3, "charlie", "transfer", vec![3]);
+        let proof = proof_from_traces(
+            height,
+            1,
+            vec![t0, t1, t2],
+            vec![d0, d1, d2],
+            MAX_ACTION_PROOF_CACHE_BYTES,
+        );
+        assert_eq!(proof.action_details.prefix_before_gap, Some(0));
+        assert!(proof.action_details.entries.is_empty());
+        assert_eq!(proof.action_details.bytes, 0);
+
+        let tmp = TempDir::new().unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            Checksum256::ZERO,
+            BlockLog::open(tmp.path().join("blocks")).unwrap(),
+            synthetic_head(1, 1),
+            None,
+            DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+        );
+        provider.record_light_proof(
+            synthetic_head(height, 1),
+            synthetic_bootstrap(height, 1),
+            proof,
+        );
+        let p = provider
+            .get_action_proof(BlockLookup::Num(height), ActionProofSelector::Index(1))
+            .expect("exact lookup with zero budget");
+        assert_eq!(p.leaf_index, 1);
+        assert!(p.details_omitted);
+        assert!(p.action.is_none() && p.return_value.is_none() && p.receipt.is_none());
+        assert_exact_proofs_verify(&provider, height, 3);
+        let filtered = provider
+            .get_action_proof(
+                BlockLookup::Num(height),
+                ActionProofSelector::Filter(ActionProofFilter {
+                    action_name: Some(Name::from_raw(Name::encode_unchecked("transfer"))),
+                    occurrence: 0,
+                    ..Default::default()
+                }),
+            )
+            .expect_err("zero budget makes filters indeterminate");
+        assert!(matches!(
+            filtered,
+            ApiError::Spring(SpringRpcError::ActionProofDetailsOmitted(_))
+        ));
     }
 
     #[test]
@@ -20737,7 +23793,12 @@ mod tests {
             });
             paused_rx.recv().expect("scan stopped before cancellation");
             assert!(
-                provider.light_cache.try_write().is_ok(),
+                provider
+                    .light_cache
+                    .as_ref()
+                    .expect("light_cache enabled")
+                    .try_write()
+                    .is_ok(),
                 "reader still holds the cache"
             );
             provider.record_light_proof(
@@ -21143,7 +24204,12 @@ mod tests {
                 synthetic_record(bn, 0x0B),
             );
         }
-        let guard = provider.light_cache.read().expect("light_cache read");
+        let guard = provider
+            .light_cache
+            .as_ref()
+            .expect("light_cache enabled")
+            .read()
+            .expect("light_cache read");
         assert_eq!(guard.bootstraps.entries.len(), test_cap);
         assert_eq!(guard.bootstraps.ids.len(), test_cap);
         assert_eq!(guard.action_proofs.entries.len(), test_cap);
@@ -21181,6 +24247,338 @@ mod tests {
             )
             .expect("clamped after eviction");
         assert_eq!(oldest_clamped.block_num, earliest);
+    }
+
+    #[test]
+    fn light_proof_cache_disabled_mode_uses_zero_bytes_and_never_panics() {
+        let tmp = TempDir::new().unwrap();
+        let blog = BlockLog::open(tmp.path()).unwrap();
+        let provider = RuntimeBlockProvider::new_with_light_cache_capacity(
+            synthetic_id(1, 0x01),
+            blog,
+            synthetic_head(100, 0x0A),
+            Some(synthetic_bootstrap(100, 0x0A)),
+            0,
+        );
+        assert!(!provider.light_proof_cache_enabled());
+        assert!(provider.light_cache.is_none());
+
+        // Recording blocks when disabled must be a clean no-op with zero retained bytes.
+        for bn in 101..=105 {
+            provider.record_light_proof(
+                synthetic_head(bn, 0x0A),
+                synthetic_bootstrap(bn, 0x0A),
+                synthetic_record(bn, 0x0A),
+            );
+        }
+
+        // Direct `LightProofCache::with_capacity(0)` must also stay empty and never panic.
+        let mut direct = LightProofCache::with_capacity(0);
+        direct.record_block(
+            synthetic_head(101, 0x0A),
+            synthetic_bootstrap(101, 0x0A),
+            Some(synthetic_record(101, 0x0A)),
+        );
+        assert_eq!(direct.bootstraps.bytes, 0);
+        assert_eq!(direct.action_proofs.bytes, 0);
+        assert!(direct.bootstraps.entries.is_empty());
+        assert!(direct.action_proofs.entries.is_empty());
+
+        // Every bootstrap lookup mode must return a distinct `UnsupportedFeature` error (no panic).
+        for lookup in [
+            LightBootstrapLookup::Default,
+            LightBootstrapLookup::Block(BlockLookup::Num(100)),
+            LightBootstrapLookup::Block(BlockLookup::Id(synthetic_id(101, 0x0A))),
+            LightBootstrapLookup::BlocksBehindHead(5),
+        ] {
+            assert!(matches!(
+                provider.get_light_bootstrap(lookup, TimingSpec::ANTELOPE_500MS),
+                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(_)))
+            ));
+        }
+
+        // Every action proof selector mode must return a distinct `UnsupportedFeature` error (no panic).
+        for lookup in [
+            BlockLookup::Num(101),
+            BlockLookup::Id(synthetic_id(101, 0x0A)),
+        ] {
+            assert!(matches!(
+                provider.get_action_proof(lookup, ActionProofSelector::Index(0)),
+                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn allocator_trim_scheduler_enforces_idle_drain_and_60s_rate_limit() {
+        let mut sched = AllocatorTrimScheduler::new();
+        let t0 = Instant::now();
+
+        // 1. Completely idle node with zero transaction activity never trims.
+        for secs in (15..=600).step_by(15) {
+            assert!(!sched.should_trim(t0 + Duration::from_secs(secs), 0, 0));
+        }
+
+        // 2. Active burst (8,400 txs + non-empty mempool) suppresses trim while active.
+        assert!(!sched.should_trim(t0 + Duration::from_secs(615), 4_200, 1_024));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(630), 8_400, 512));
+        // Burst finishes draining at t0 + 645s (delta=0, mempool=0), still < 60s since last burst.
+        assert!(!sched.should_trim(t0 + Duration::from_secs(645), 8_400, 0));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(675), 8_400, 0));
+        // At t0 + 690s (60s after last burst poll at 630s), trims exactly once.
+        assert!(sched.should_trim(t0 + Duration::from_secs(690), 8_400, 0));
+        // Subsequent idle polls must NOT keep trimming.
+        for secs in (705..=1_200).step_by(15) {
+            assert!(!sched.should_trim(t0 + Duration::from_secs(secs), 8_400, 0));
+        }
+
+        // 3. Burst followed by steady low trickle (e.g. 2 TPS = 30 txs/15s, mempool=0) still trims
+        //    once after 60s post-burst drain.
+        assert!(!sched.should_trim(t0 + Duration::from_secs(1_215), 10_000, 200));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(1_230), 10_030, 0));
+        assert!(!sched.should_trim(t0 + Duration::from_secs(1_260), 10_090, 0));
+        assert!(sched.should_trim(t0 + Duration::from_secs(1_275), 10_120, 0));
+
+        // 4. Hard >= 60s minimum interval prevents back-to-back trims even with shorter idle_delay.
+        let mut fast_idle = AllocatorTrimScheduler::with_timings(
+            Duration::from_secs(10), // must be clamped up to 60s!
+            Duration::from_secs(15),
+            Duration::from_secs(300),
+        );
+        assert!(!fast_idle.should_trim(t0, 500, 100));
+        assert!(fast_idle.should_trim(t0 + Duration::from_secs(15), 500, 0));
+        assert!(!fast_idle.should_trim(t0 + Duration::from_secs(30), 1_000, 100));
+        assert!(!fast_idle.should_trim(t0 + Duration::from_secs(45), 1_000, 0));
+        assert!(!fast_idle.should_trim(t0 + Duration::from_secs(74), 1_000, 0));
+        assert!(fast_idle.should_trim(t0 + Duration::from_secs(75), 1_000, 0));
+    }
+
+    #[test]
+    fn synthetic_burst_steady_state_memory_footprint_measurement() {
+        use antelope_chain::{
+            SubjectiveBillingConfig, SubjectiveBillingEngine, SubjectiveBillingLane,
+        };
+        use antelope_primitives::{
+            Action, CompressionType, Name, PackedTransaction, SignedTransaction, Transaction,
+            TransactionHeader, VarUint32,
+        };
+        use antelope_state::{
+            ChainState, ChainbaseTable, ReversibleLimits, UndoLevel, UndoSession, encode_u64_key,
+        };
+        use std::str::FromStr;
+
+        // 1. ChainState transient buffers under an 8,400-mutation burst block.
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        {
+            let mut blk = state.open_block_session().unwrap();
+            let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+            for k in 1..=8_400u64 {
+                tx.put(
+                    ChainbaseTable::Account,
+                    &encode_u64_key(k),
+                    &k.to_le_bytes(),
+                )
+                .unwrap();
+            }
+            tx.squash().unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+        let state_before_bytes = state.transient_buffer_allocated_bytes();
+        let state_before_caps = (
+            state.undo_journal_capacity(),
+            state.dirty_entries_capacity(),
+            state.dirty_index_total_capacity(),
+        );
+        for bn in 2u32..=17u32 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"idle")
+                .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        let state_after_bytes = state.transient_buffer_allocated_bytes();
+        let state_after_caps = (
+            state.undo_journal_capacity(),
+            state.dirty_entries_capacity(),
+            state.dirty_index_total_capacity(),
+        );
+        assert!(state_after_bytes < state_before_bytes);
+
+        // 2. PendingTrxPool::by_id under a 4,096-tx peak mempool burst (from an 8,400-tx load).
+        let mut pool = PendingTrxPool::default();
+        let mut ids = Vec::with_capacity(crate::producer::DEFAULT_MAX_MEMPOOL_TRXS);
+        for i in 0..crate::producer::DEFAULT_MAX_MEMPOOL_TRXS {
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: 10_000,
+                    ref_block_num: 1,
+                    ref_block_prefix: i as u32 + 1,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("alice").unwrap(),
+                    name: Name::from_str("ping").unwrap(),
+                    authorization: vec![antelope_primitives::PermissionLevel {
+                        actor: Name::from_str("alice").unwrap(),
+                        permission: Name::from_str("active").unwrap(),
+                    }],
+                    data: (i as u32).to_le_bytes().repeat(4),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let packed = PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )
+            .unwrap();
+            ids.push(pool.insert(packed, 100).unwrap().unwrap());
+        }
+        pool.mark_included(&ids);
+        let pool_before_cap = pool.by_id_capacity();
+        let pool_before_bytes = pool.by_id_allocated_bytes();
+        for _ in 0..16 {
+            pool.mark_included(&[]);
+        }
+        let pool_after_cap = pool.by_id_capacity();
+        let pool_after_bytes = pool.by_id_allocated_bytes();
+        assert!(pool_after_bytes < pool_before_bytes);
+
+        // 3. SubjectiveBillingEngine::pending_trxs under an 8,400-tx speculative burst.
+        let mut sb = SubjectiveBillingEngine::with_limits(
+            SubjectiveBillingConfig {
+                disable_subjective_api_billing: false,
+                ..SubjectiveBillingConfig::default()
+            },
+            1_024,
+            10_000,
+        );
+        let alice = Name::from_str("alice").unwrap();
+        let t0 = 1_000_000_000_i64;
+        let mut sb_ids = Vec::with_capacity(8_400);
+        for i in 0..8_400u64 {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i + 1).to_le_bytes());
+            let id = Checksum256::from_bytes(b);
+            sb.record_speculative_success(
+                SubjectiveBillingLane::Api,
+                id,
+                t0 + 60_000_000,
+                &[alice],
+                100,
+                t0,
+                1,
+            )
+            .unwrap();
+            sb_ids.push(id);
+        }
+        sb.on_block_committed(&sb_ids, 2, t0 + 500_000);
+        let sb_before_cap = sb.pending_trxs_capacity();
+        let sb_before_bytes = sb.pending_trxs_allocated_bytes();
+        for blk in 3u32..=18u32 {
+            sb.on_block_committed(&[], blk, t0 + i64::from(blk) * 500_000);
+        }
+        let sb_after_cap = sb.pending_trxs_capacity();
+        let sb_after_bytes = sb.pending_trxs_allocated_bytes();
+        assert!(sb_after_bytes < sb_before_bytes);
+
+        // 4. Separate config choice check: `LightProofCache` default (18,000 blocks) vs disabled
+        //    (`light_proof_cache_blocks = 0`) over 2,000 synthetic blocks.
+        let mut cache_enabled = LightProofCache::default();
+        let mut cache_disabled = LightProofCache::with_capacity(0);
+        for bn in 1u32..=2_000u32 {
+            let head = synthetic_head(bn, 0x0A);
+            let bs = synthetic_bootstrap(bn, 0x0A);
+            let rec = synthetic_record(bn, 0x0A);
+            cache_enabled.record_block(head, bs.clone(), Some(rec.clone()));
+            cache_disabled.record_block(head, bs, Some(rec));
+        }
+        let light_default_bytes =
+            cache_enabled.bootstraps.bytes + cache_enabled.action_proofs.bytes;
+        let light_disabled_bytes =
+            cache_disabled.bootstraps.bytes + cache_disabled.action_proofs.bytes;
+        assert!(light_default_bytes > 0);
+        assert_eq!(light_disabled_bytes, 0);
+
+        eprintln!(
+            "CAPACITY_CHECK chain_state_peak={state_before_bytes}B caps={state_before_caps:?} \
+             chain_state_post_shrink={state_after_bytes}B caps={state_after_caps:?} \
+             mempool_peak={pool_before_bytes}B (cap={pool_before_cap}) \
+             mempool_post_shrink={pool_after_bytes}B (cap={pool_after_cap}) \
+             subjective_peak={sb_before_bytes}B (cap={sb_before_cap}) \
+             subjective_post_shrink={sb_after_bytes}B (cap={sb_after_cap}) \
+             light_cache_config_default_2000blk={light_default_bytes}B \
+             light_cache_config_disabled={light_disabled_bytes}B"
+        );
+    }
+
+    #[test]
+    fn linux_rss_anon_and_malloc_trim_duration_measurement() {
+        #[cfg(target_os = "linux")]
+        fn read_proc_status_kb(field: &str) -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix(field) {
+                    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    return Some(kb);
+                }
+            }
+            None
+        }
+
+        // Simulate multi-threaded burst allocations across worker threads (like signature recovery
+        // or concurrent HTTP/P2P intake) followed by full drop so per-thread glibc arenas retain
+        // freed chunks before `malloc_trim(0)`.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            handles.push(std::thread::spawn(move || {
+                let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(2_048);
+                for i in 0..2_048usize {
+                    let mut buf = vec![(tid ^ i) as u8; 4_096];
+                    buf[0] = (i & 0xFF) as u8;
+                    chunks.push(buf);
+                }
+                std::hint::black_box(&chunks);
+                drop(chunks);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker burst thread");
+        }
+
+        #[cfg(target_os = "linux")]
+        let before_rss_anon_kb = read_proc_status_kb("RssAnon:");
+        #[cfg(target_os = "linux")]
+        let before_vm_rss_kb = read_proc_status_kb("VmRSS:");
+
+        let started = Instant::now();
+        antelope_state::release_allocator_arenas();
+        let trim_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        #[cfg(target_os = "linux")]
+        {
+            let after_rss_anon_kb = read_proc_status_kb("RssAnon:");
+            let after_vm_rss_kb = read_proc_status_kb("VmRSS:");
+            eprintln!(
+                "LINUX_RSS_TRIM before_rss_anon_kb={before_rss_anon_kb:?} \
+                 after_rss_anon_kb={after_rss_anon_kb:?} \
+                 before_vm_rss_kb={before_vm_rss_kb:?} \
+                 after_vm_rss_kb={after_vm_rss_kb:?} \
+                 trim_us={trim_us}"
+            );
+            assert!(before_rss_anon_kb.is_some());
+            assert!(after_rss_anon_kb.is_some());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("LINUX_RSS_TRIM platform=non-linux trim_noop_us={trim_us}");
+        }
     }
 
     #[tokio::test]
@@ -21242,6 +24640,8 @@ mod tests {
                 sync_batch_size: 16,
                 contracts_console: false,
                 p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
                 p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
                 vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
@@ -21400,6 +24800,8 @@ mod tests {
                 sync_batch_size: 16,
                 contracts_console: false,
                 p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
                 p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
                 vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
@@ -22179,6 +25581,8 @@ mod prr052_prr078_runtime_tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         }
@@ -24387,12 +27791,20 @@ mod prr047_p2p_tests {
     pub(super) async fn start_node_with_listener(
         tmp: &TempDir,
     ) -> (NodeRuntimeHandle, SocketAddr, Checksum256) {
+        start_node_with_listener_config(tmp, |_| {}).await
+    }
+
+    pub(super) async fn start_node_with_listener_config(
+        tmp: &TempDir,
+        customize: impl FnOnce(&mut NodeRuntimeConfig),
+    ) -> (NodeRuntimeHandle, SocketAddr, Checksum256) {
         let mut cfg = super::prr052_prr078_runtime_tests::test_config(
             tmp.path().join("node"),
             ReplayBackendKind::Mem,
         );
         cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         cfg.p2p_keepalive_interval = FIXTURE_KEEPALIVE;
+        customize(&mut cfg);
         let chain_id = cfg.chain_id;
         let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
         let addr = handle.p2p_local_addr().expect("p2p listen addr");
@@ -24544,7 +27956,12 @@ mod prr047_p2p_tests {
         // (blocks it then processes in one burst share a rejected window).
         const MAX_FLOOD: u32 = 2_000;
         let tmp = TempDir::new().expect("temp dir");
-        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        // Keep the inbound token bucket out of the way so this test exercises the PRR-047
+        // rejected-window disconnect rather than the benign per-peer message rate limit.
+        let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
+            cfg.p2p_max_messages_per_sec_per_peer = 1_000_000;
+        })
+        .await;
         let reg = handle.peer_registry();
         let (mut peer, node_hs) = connect_peer(addr, chain_id, 0x51).await;
         let head = node_hs.fork_db_head_num;
@@ -25513,7 +28930,7 @@ mod prr047_p2p_tests {
 mod prr046_vote_tests {
     use super::prr047_p2p_tests::{
         assert_still_open, connect_peer, expect_closed_without_go_away, fixture_blocks,
-        start_node_with_listener, wait_head,
+        start_node_with_listener, start_node_with_listener_config, wait_head,
     };
     use super::prr050_prr051_p2p_tests::{
         FAKE_IO, expect_go_away_then_close, expect_sync_request, read_msg, send_block, wait_stats,
@@ -25562,7 +28979,13 @@ mod prr046_vote_tests {
         const FLOOD: usize = 2_000;
         let blocks = fixture_blocks();
         let tmp = TempDir::new().expect("temp dir");
-        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        // Raise the inbound message rate limit so the tight loopback flood reaches the PRR-046
+        // invalid-vote close path (`expect_closed_without_go_away`) at full speed instead of
+        // being slowed by the 500 msg/s token bucket.
+        let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
+            cfg.p2p_max_messages_per_sec_per_peer = 1_000_000;
+        })
+        .await;
         let reg = handle.peer_registry();
         let (mut honest, node_hs) = connect_peer(addr, chain_id, 0x61).await;
         let (mut attacker, _) = connect_peer(addr, chain_id, 0x62).await;
@@ -25614,6 +29037,111 @@ mod prr046_vote_tests {
         );
 
         // Block apply was never queued behind the attacker's votes.
+        send_block(&mut honest, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        assert_still_open(&mut honest).await;
+        drop(honest);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// When a peer floods invalid votes faster than `max_messages_per_sec_per_peer`, the rate
+    /// limiter only slows it down (#194): it never closes a handshaked peer. The forged votes it
+    /// lets through still record a misbehavior strike, which closes the connection without a
+    /// `go_away` and puts the host into cooldown, so flooding above the limit evades nothing.
+    #[tokio::test]
+    async fn prr046_over_limit_invalid_vote_flood_still_records_strike_and_cools_host() {
+        const FLOOD: usize = 200;
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener_config(&tmp, |cfg| {
+            cfg.p2p_max_messages_per_sec_per_peer = 5;
+            cfg.p2p_inbound_admission = crate::p2p_admission::InboundAdmissionConfig {
+                limit_loopback: true,
+                cooldown: Duration::from_secs(60),
+                cooldown_max: Duration::from_secs(60),
+                ..Default::default()
+            };
+        })
+        .await;
+        let reg = handle.peer_registry();
+        let (mut honest, node_hs) = connect_peer(addr, chain_id, 0x6A).await;
+        let (mut attacker, _) = connect_peer(addr, chain_id, 0x6B).await;
+        let head = node_hs.fork_db_head_num;
+
+        send_block(&mut honest, &blocks[0]).await.expect("block 1");
+        wait_head(&handle, head + 1, &reg).await;
+        let voted_id = block_id_of(&blocks[0]);
+        let target = handle
+            .writer
+            .provider
+            .vote_targets
+            .get(&voted_id)
+            .expect("applied block is a vote target");
+        let key = target
+            .active_policy()
+            .finalizers
+            .first()
+            .expect("Savanna fixture has finalizers")
+            .public_key;
+
+        let payload = forged_vote_payload(voted_id, key);
+        let frame_len = u32::try_from(payload.len())
+            .expect("frame fits u32")
+            .to_le_bytes();
+        let mut burst = Vec::with_capacity(FLOOD * (4 + payload.len()));
+        for _ in 0..FLOOD {
+            burst.extend_from_slice(&frame_len);
+            burst.extend_from_slice(&payload);
+        }
+        // Push all frames in one burst so the read loop hits the 5 msg/s rate limit before the
+        // vote verifier finishes pairing the first forged vote.
+        let _ = attacker.write_all(&burst).await;
+        let _ = attacker.flush().await;
+
+        // Drain the attacker socket until the server closes it. The strike closes it without a
+        // `go_away`; the rate limiter must not close it with one.
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "attacker connection was never closed");
+            match read_msg(&mut attacker, left).await {
+                None => break,
+                Some(NetMessage::GoAway(ga)) => {
+                    panic!("the rate limiter closed a handshaked peer: {:?}", ga.reason)
+                }
+                Some(_) => {}
+            }
+        }
+        drop(attacker);
+
+        let stats = wait_stats(
+            &reg,
+            "invalid vote rejected during a rate-limited flood",
+            |s| s.votes_rejected_invalid >= 1,
+        )
+        .await;
+        assert_eq!(stats.votes_verified, 0, "{stats:?}");
+
+        // A reconnect attempt from the same host must be refused at accept time due to cooldown.
+        let cooldown_deadline = Instant::now() + FAKE_IO;
+        loop {
+            if let Ok(mut probe) = TcpStream::connect(addr).await {
+                let mut byte = [0u8; 1];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(300), probe.read(&mut byte)).await;
+            }
+            if reg.stats().inbound_refused_cooldown >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < cooldown_deadline,
+                "host was never placed into cooldown after over-limit forged vote flood: {:?}",
+                reg.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // An already-open honest connection is unaffected by the host cooldown and keeps applying.
         send_block(&mut honest, &blocks[1]).await.expect("block 2");
         wait_head(&handle, head + 2, &reg).await;
         assert_still_open(&mut honest).await;
@@ -27196,6 +30724,7 @@ mod prr012_prr044_read_path_tests {
             enable_producer_api: true,
             runtime_options: ProducerRuntimeOptions {
                 max_transaction_time: 100,
+                max_irreversible_block_age: 60,
                 ..ProducerRuntimeOptions::default()
             },
             read_only_trx: ReadOnlyTrxOptions {
@@ -27221,11 +30750,26 @@ mod prr012_prr044_read_path_tests {
                 .send()
         };
 
-        // Spring `update_runtime_options`: -1 is unlimited and only the speculative limit moves.
-        let resp = update(json!({ "max_transaction_time": -1 }))
+        let get_options = || async {
+            client
+                .post(format!("{base}/v1/producer/get_runtime_options"))
+                .send()
+                .await
+                .expect("get_runtime_options request")
+                .json::<Value>()
+                .await
+                .expect("runtime options json")
+        };
+
+        // Plain -1 disables the irreversible age gate and makes only the speculative
+        // transaction limit unlimited.
+        let resp = update(json!({ "max_transaction_time": -1, "max_irreversible_block_age": -1 }))
             .await
             .expect("update request");
         assert!(resp.status().is_success(), "{}", resp.status());
+        let opts = get_options().await;
+        assert_eq!(opts["max_transaction_time"], -1, "{opts}");
+        assert_eq!(opts["max_irreversible_block_age"], -1, "{opts}");
         assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
 
         let resp = update(json!({ "max_transaction_time": 250 }))
@@ -27247,36 +30791,33 @@ mod prr012_prr044_read_path_tests {
             .await
             .expect("update request");
         assert_eq!(resp.status(), 400);
-        let opts: Value = client
-            .post(format!("{base}/v1/producer/get_runtime_options"))
-            .send()
-            .await
-            .expect("get_runtime_options request")
-            .json()
-            .await
-            .expect("runtime options json");
+        let opts = get_options().await;
         assert_eq!(opts["max_transaction_time"], 250, "{opts}");
         assert_eq!(probe_trx_limits(&handle).await, (250_000, 35_000));
 
-        // One update carrying a produce-block offset (PRR-043) and an unlimited
-        // `max_transaction_time` (PRR-012) applies both.
-        let get_options = || async {
-            client
-                .post(format!("{base}/v1/producer/get_runtime_options"))
-                .send()
-                .await
-                .expect("get_runtime_options request")
-                .json::<Value>()
-                .await
-                .expect("runtime options json")
-        };
-        let resp = update(json!({ "produce_block_offset_ms": 300, "max_transaction_time": -1 }))
-            .await
-            .expect("update request");
+        // The writer must see the narrowed FC values: a string offset and
+        // 0xffffffff as an unlimited (signed -1) speculative limit.
+        let resp = update(
+            json!({ "produce_block_offset_ms": "300", "max_transaction_time": 4_294_967_295_u64 }),
+        )
+        .await
+        .expect("update request");
         assert!(resp.status().is_success(), "{}", resp.status());
         let opts = get_options().await;
         assert_eq!(opts["produce_block_offset_ms"], 300, "{opts}");
         assert_eq!(opts["max_transaction_time"], -1, "{opts}");
+        assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
+
+        // A wrapped zero greylist limit rejects even the earlier valid fields.
+        let resp = update(json!({
+            "max_transaction_time": "40", "max_irreversible_block_age": 12,
+            "produce_block_offset_ms": 200, "subjective_cpu_leeway_us": 15,
+            "greylist_limit": 4_294_967_296_u64,
+        }))
+        .await
+        .expect("update request");
+        assert_eq!(resp.status(), 400);
+        assert_eq!(get_options().await, opts);
         assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
 
         // An out-of-range offset next to a valid `max_transaction_time` moves neither.
@@ -27694,6 +31235,7 @@ mod prr012_prr045_api_queue_tests {
             max_scanned_rows,
             scan_time_limit,
             account_query_index: None,
+            trx_finality_status: None,
             read_view: None,
         })
     }
@@ -27884,6 +31426,7 @@ mod prr012_prr045_api_queue_tests {
             max_scanned_rows: 100_000,
             scan_time_limit: None,
             account_query_index: None,
+            trx_finality_status: None,
             read_view: None,
         });
         let release = hold_writer(&handle).await;
@@ -27984,6 +31527,55 @@ mod prr012_prr045_api_queue_tests {
         assert!(!relayed(Some(Ok(Ok((trace, false))))));
         assert!(!relayed(Some(Err(ApiSkip::Expired))));
         assert!(!relayed(None));
+    }
+
+    #[test]
+    fn send_transaction2_late_retry_trx_relays_and_untracks_orphan() {
+        let gossip = GossipHub::new(Arc::new(PeerRegistry::new()), 8 * 1024 * 1024);
+        let id = Checksum256::from_bytes([0x42; 32]);
+
+        let run = |answer: Option<RetryPushAnswer>| {
+            let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+            if let Some(answer) = answer {
+                reply_tx.send(answer).expect("send");
+            }
+            drop(reply_tx);
+            let (writer_tx, writer_rx) = std_mpsc::sync_channel(4);
+            let res = handle_late_retry_trx(&reply_rx, &gossip, &writer_tx);
+            let cmd = writer_rx.try_recv().ok();
+            (res, cmd)
+        };
+
+        // Newly queued late reply relays over P2P AND sends UntrackRetryTrx.
+        let (_wait_tx, wait_rx) = oneshot::channel();
+        let pending =
+            crate::http_api::PendingRetryTransaction::new(wait_rx, Duration::from_secs(5));
+        let ((relayed, untracked), cmd) = run(Some(Ok(Ok((id, pending, Some(vec![1, 2, 3]))))));
+        assert!((relayed, untracked) == (true, true));
+        assert!(matches!(
+            cmd,
+            Some(WriterCommand::UntrackRetryTrx { tx_id }) if tx_id == id
+        ));
+
+        // Duplicate-mempool late reply (no broadcast) STILL sends UntrackRetryTrx.
+        let (_wait_tx, wait_rx) = oneshot::channel();
+        let pending =
+            crate::http_api::PendingRetryTransaction::new(wait_rx, Duration::from_secs(5));
+        let ((relayed, untracked), cmd) = run(Some(Ok(Ok((id, pending, None)))));
+        assert!((relayed, untracked) == (false, true));
+        assert!(matches!(
+            cmd,
+            Some(WriterCommand::UntrackRetryTrx { tx_id }) if tx_id == id
+        ));
+
+        // Expired / closed replies neither relay nor send untrack.
+        let ((relayed, untracked), cmd) = run(Some(Err(ApiSkip::Expired)));
+        assert!((relayed, untracked) == (false, false));
+        assert!(cmd.is_none());
+
+        let ((relayed, untracked), cmd) = run(None);
+        assert!((relayed, untracked) == (false, false));
+        assert!(cmd.is_none());
     }
 
     /// When the writer dies, a caller waiting in the API queue is answered at once instead of
@@ -29456,6 +33048,17 @@ mod drain_handoff_wiring_tests {
         }
 
         pub(in crate::node_runtime) fn build(tmp_dir: &Path) -> Fixture {
+            build_with_options(tmp_dir, &["proda"], 100, false, "prr069-drain-v8.bin")
+        }
+
+        pub(in crate::node_runtime) fn build_with_options(
+            tmp_dir: &Path,
+            producer_names: &[&str],
+            min_transaction_cpu_usage: u32,
+            allow_deferred: bool,
+            snapshot_filename: &str,
+        ) -> Fixture {
+            assert!(!producer_names.is_empty(), "at least one producer required");
             let spec = ChainSpec {
                 network: NetworkSpec {
                     name: "prr069-drain-testnet".to_owned(),
@@ -29474,7 +33077,11 @@ mod drain_handoff_wiring_tests {
                 extensions: ForkExtensions::default(),
             };
             let genesis_slot = BlockSlot::new(1_000);
-            let producer: Name = "proda".parse().expect("producer name");
+            let parsed_producers: Vec<Name> = producer_names
+                .iter()
+                .map(|s| s.parse().expect("producer name"))
+                .collect();
+            let producer = parsed_producers[0];
             let prod_sk = PrivateKey::from_k1_bytes(scalar(0x69)).expect("producer key");
             let fin_sk = BlsSecretKey::from_seed(b"antelope-prr069-drain-finalizer-seed-padding")
                 .expect("finalizer key");
@@ -29491,16 +33098,19 @@ mod drain_handoff_wiring_tests {
                 proposal_time: genesis_slot,
                 proposer_schedule: ProducerAuthoritySchedule {
                     version: 1,
-                    producers: vec![ProducerAuthority {
-                        producer_name: producer,
-                        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
-                            threshold: 1,
-                            keys: vec![KeyWeight {
-                                key: prod_sk.public_key(),
-                                weight: 1,
-                            }],
-                        }),
-                    }],
+                    producers: parsed_producers
+                        .iter()
+                        .map(|&name| ProducerAuthority {
+                            producer_name: name,
+                            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                                threshold: 1,
+                                keys: vec![KeyWeight {
+                                    key: prod_sk.public_key(),
+                                    weight: 1,
+                                }],
+                            }),
+                        })
+                        .collect(),
                 },
             };
 
@@ -29531,6 +33141,14 @@ mod drain_handoff_wiring_tests {
             let genesis_id = header.block_id().expect("genesis id");
             let activated: BTreeSet<Checksum256> = ProtocolFeature::ALL
                 .iter()
+                .filter(|f| {
+                    !allow_deferred
+                        || !matches!(
+                            f,
+                            ProtocolFeature::DisableDeferredTrxsStage1
+                                | ProtocolFeature::DisableDeferredTrxsStage2
+                        )
+                })
                 .map(|f| f.default_digest())
                 .collect();
             let bootstrap = SavannaBootstrapState {
@@ -29579,7 +33197,7 @@ mod drain_handoff_wiring_tests {
                     max_block_cpu_usage: 200_000,
                     target_block_cpu_usage_pct: 1_000,
                     max_transaction_cpu_usage: 150_000,
-                    min_transaction_cpu_usage: 100,
+                    min_transaction_cpu_usage,
                     max_transaction_lifetime: 3_600,
                     deferred_trx_expiration_window: 600,
                     max_transaction_delay: 3_888_000,
@@ -29641,11 +33259,14 @@ mod drain_handoff_wiring_tests {
             .expect("resource limits state");
             blk.record_block_summary(GENESIS_BLOCK_NUM, *genesis_id.as_bytes())
                 .expect("block summary");
-            for (acct, flags) in [
+            let mut accounts_to_seed = vec![
                 (EOSIO_ACCOUNT, ACCOUNT_FLAG_PRIVILEGED),
                 (well_known_name("eosio.prods"), 0),
-                (producer, 0),
-            ] {
+            ];
+            for &p in &parsed_producers {
+                accounts_to_seed.push((p, 0));
+            }
+            for (acct, flags) in accounts_to_seed {
                 blk.put_account(&AccountRow {
                     name: acct.as_u64(),
                     creation_date: genesis_slot.as_u32(),
@@ -29720,7 +33341,7 @@ mod drain_handoff_wiring_tests {
             ctrl.state_mut()
                 .set_block_state_raw(raw_bs)
                 .expect("set block state");
-            let snapshot_path = tmp_dir.join("prr069-drain-v8.bin");
+            let snapshot_path = tmp_dir.join(snapshot_filename);
             ctrl.state()
                 .export_to_v8_snapshot_file(&snapshot_path)
                 .expect("export fixture snapshot");
@@ -29871,6 +33492,8 @@ mod durability_cadence_tests {
             sync_batch_size: 16,
             contracts_console: false,
             p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
             vote_threads: 0,
         }
@@ -31555,5 +35178,4114 @@ mod durability_cadence_tests {
         );
 
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+#[cfg(test)]
+mod issue_235_savanna_node_pool_tests {
+    use super::drain_handoff_wiring_tests::producing_fixture;
+    use super::*;
+    use antelope_crypto::PrivateKey;
+    use antelope_primitives::{
+        CompressionType, KeyWeight, PermissionLevel, SignedTransaction, TransactionHeader,
+        VarUint32,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+    use tempfile::TempDir;
+
+    async fn post_chain_api(
+        client: &reqwest::Client,
+        base: &str,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        let resp = client
+            .post(format!("{base}/{endpoint}"))
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        let parsed = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => serde_json::Value::String(text),
+        };
+        Ok((status, parsed))
+    }
+
+    fn packed_json(packed: &PackedTransaction) -> Result<serde_json::Value> {
+        let signatures = packed
+            .signatures
+            .iter()
+            .map(|sig| crate::http_api::format_wire_signature(sig).map_err(|e| anyhow!("{e:?}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "signatures": signatures,
+            "compression": "none",
+            "packed_context_free_data": "",
+            "packed_trx": hex::encode(&packed.packed_trx),
+        }))
+    }
+
+    /// Issue #235 (node-level Savanna + `PendingTrxPool` integration proof):
+    /// 1. A Savanna producing node in default `read_mode = "head"` MUST stay on per-transaction
+    ///    rollback (strictly opt-in via `[http] read_mode = "speculative"`): dependent `tx2` fails
+    ///    on the producing node when `read_mode = "head"`.
+    /// 2. A Savanna node in opt-in `read_mode = "speculative"` accepts dependent pending pairs
+    ///    through the real HTTP API + `PendingTrxPool`, exposes pending writes to HTTP reads while
+    ///    `get_info` stays at canonical head, and NEVER squashes `compute_transaction` /
+    ///    `send_read_only_transaction`.
+    /// 3. Predecessor expiry triggers bounded pending-block rebuild on the Savanna writer: expired
+    ///    writes disappear, surviving writes remain applied for new dependents, and subjective CPU
+    ///    billing is strictly unchanged (`used_after == used_before`, `> 0`).
+    /// 4. Applying canonical blocks produced by the Savanna producer aborts the pending block and
+    ///    leaves the speculative node's exported v8 snapshot SHA-256 bit-for-bit identical to a
+    ///    quiet Savanna follower that never saw any pending transactions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issue_235_savanna_node_pool_dependent_pair_rebuild_apply_and_eviction() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let pvt_str = fx
+            .signature_provider
+            .split_once("=KEY:")
+            .context("fixture key")?
+            .1;
+        let sk = PrivateKey::parse_str(pvt_str)?;
+
+        let sb_cfg = || antelope_chain::SubjectiveBillingConfig {
+            disable_subjective_billing: false,
+            disable_subjective_api_billing: false,
+            disable_subjective_p2p_billing: false,
+            ..antelope_chain::SubjectiveBillingConfig::default()
+        };
+        let make_cfg = |name: &str, with_http: bool| {
+            let dir = tmp.path().join(name);
+            NodeRuntimeConfig {
+                chain_id: fx.spec.network.chain_id,
+                spec: fx.spec.clone(),
+                allow_chain_id_override: false,
+                snapshot: Some(fx.snapshot_path.display().to_string()),
+                genesis_json: None,
+                genesis_finalizer_keys: Vec::new(),
+                reset_from_snapshot: false,
+                snapshot_sha256: None,
+                allow_insecure_http: false,
+                backend: ReplayBackendKind::Mdbx,
+                data_dir: dir.clone(),
+                redb_path: None,
+                mdbx_path: None,
+                engine: ExecutionTier::Wasmi,
+                p2p_listen: None,
+                p2p_peers: Vec::new(),
+                p2p_suppress_tx_gossip: false,
+                p2p_tx_isolated_peers: Vec::new(),
+                http_listen: with_http
+                    .then_some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                ship_listen: None,
+                ship_dir: None,
+                monitor_listen: None,
+                deep_api: None,
+                wormdb: None,
+                state_commitment_hook: false,
+                finality_data_history: false,
+                ship_retain_blocks: 0,
+                snapshot_dir: Some(dir.join("snapshots")),
+                snapshot_interval_blocks: None,
+                enable_admin_snapshot_api: false,
+                io_timeout: Duration::from_secs(10),
+                max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+                sync_batch_size: 16,
+                contracts_console: false,
+                p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
+                p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
+                vote_threads: 0,
+            }
+        };
+
+        // 1. Savanna producing node in DEFAULT `read_mode = "head"`.
+        let prod_head = NodeRuntime::start_with_producer(
+            make_cfg("prod-head", true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                subjective_billing: sb_cfg(),
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // 2. Savanna node in opt-in `read_mode = "speculative"`.
+        let spec_node = NodeRuntime::start_with_producer(
+            make_cfg("spec-node", true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Speculative,
+                subjective_billing: sb_cfg(),
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // 3. Quiet Savanna follower (never sees any speculative transaction).
+        let quiet_node = NodeRuntime::start_with_producer(
+            make_cfg("quiet-node", false),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let prod_base = format!("http://{}/v1/chain", prod_head.http_local_addr().unwrap());
+        let spec_base = format!("http://{}/v1/chain", spec_node.http_local_addr().unwrap());
+
+        let newaccount_trx = |head: &HeadState,
+                              creator: &str,
+                              new_acct: &str,
+                              exp_offset_sec: i64|
+         -> Result<PackedTransaction> {
+            let creator_name = Name::from_str(creator)?;
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: sk.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator_name.to_fc_bytes()?;
+            data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+            let ref_prefix =
+                u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: (head_time_sec + exp_offset_sec) as u32,
+                    ref_block_num: (head.block_num & 0xffff) as u16,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("eosio")?,
+                    name: Name::from_str("newaccount")?,
+                    authorization: vec![PermissionLevel {
+                        actor: creator_name,
+                        permission: Name::from_str("active")?,
+                    }],
+                    data,
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+            let sig = sk.sign_digest(&digest)?;
+            Ok(PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )?)
+        };
+
+        let read_only_trx = |head: &HeadState| -> Result<PackedTransaction> {
+            let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+            let ref_prefix =
+                u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: (head_time_sec + 30) as u32,
+                    ref_block_num: (head.block_num & 0xffff) as u16,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("eosio")?,
+                    name: Name::from_str("hello")?,
+                    authorization: Vec::new(),
+                    data: Vec::new(),
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            Ok(PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )?)
+        };
+
+        let head0 = spec_node.head_state().await?;
+        let tx1 = newaccount_trx(&head0, "eosio", "dave", 30)?;
+        let tx2 = newaccount_trx(&head0, "dave", "erin", 30)?;
+        let tx_dry = newaccount_trx(&head0, "eosio", "frank", 30)?;
+        let tx_ro = read_only_trx(&head0)?;
+
+        // A. Savanna producing node in default `head` mode MUST roll back speculative writes:
+        //    tx1 succeeds (rolled back), get_account("dave") != 200, and dependent tx2 is rejected.
+        let (status, body) =
+            post_chain_api(&client, &prod_base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(status, 202, "{body}");
+        let (status, _) = post_chain_api(
+            &client,
+            &prod_base,
+            "get_account",
+            serde_json::json!({ "account_name": "dave" }),
+        )
+        .await?;
+        assert_ne!(
+            status, 200,
+            "producing Savanna node in default head mode must roll back speculative writes"
+        );
+        let (status, body) =
+            post_chain_api(&client, &prod_base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(
+            status, 202,
+            "dependent tx2 must fail on producing Savanna node in default head mode: {body}"
+        );
+
+        // B. Savanna `speculative` node accepts dependent pair through HTTP + `PendingTrxPool`!
+        let (status, body) =
+            post_chain_api(&client, &spec_base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(status, 202, "{body}");
+        let (status, info) =
+            post_chain_api(&client, &spec_base, "get_info", serde_json::json!({})).await?;
+        assert_eq!(status, 200, "{info}");
+        assert_eq!(
+            info["head_block_num"].as_u64(),
+            Some(u64::from(head0.block_num))
+        );
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "dave" }),
+        )
+        .await?;
+        assert_eq!(
+            status, 200,
+            "speculative Savanna HTTP read must see pending dave"
+        );
+
+        // dry_run and read_only NEVER squash!
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "compute_transaction",
+            serde_json::json!({ "transaction": packed_json(&tx_dry)? }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "frank" }),
+        )
+        .await?;
+        assert_ne!(status, 200, "compute_transaction must never squash");
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_read_only_transaction",
+            serde_json::json!({ "transaction": packed_json(&tx_ro)? }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+
+        // Dependent tx2 succeeds!
+        let (status, body) =
+            post_chain_api(&client, &spec_base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_eq!(
+            status, 202,
+            "dependent tx2 must succeed on Savanna speculative node: {body}"
+        );
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "erin" }),
+        )
+        .await?;
+        assert_eq!(
+            status, 200,
+            "speculative Savanna HTTP read must see pending erin"
+        );
+
+        // C. Produce canonical blocks from `prod_head` (which includes `tx1` in block 1 and
+        //    empty blocks afterwards) and apply to `spec_node` + `quiet_node`: digest parity!
+        let mut next_slot = head0.slot.as_u32() + 1;
+        for _ in 0..2 {
+            let produced = prod_head
+                .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+                .await?
+                .context("expected produced block")?;
+            next_slot += 1;
+            spec_node
+                .apply_raw_block(produced.raw_signed_block.clone())
+                .await?;
+            quiet_node
+                .apply_raw_block(produced.raw_signed_block)
+                .await?;
+        }
+        let spec_snap1 = spec_node
+            .export_snapshot_now(Some(tmp.path().join("savanna_spec_1.bin")))
+            .await?;
+        let quiet_snap1 = quiet_node
+            .export_snapshot_now(Some(tmp.path().join("savanna_quiet_1.bin")))
+            .await?;
+        assert_eq!(
+            spec_snap1.uncompressed_sha256, quiet_snap1.uncompressed_sha256,
+            "Savanna speculative node post-block digest must match quiet follower"
+        );
+
+        // D. Predecessor expiry + bounded rebuild + ZERO subjective billing double-charge!
+        //    Advance 65 slots (32.5s) so earlier tx2 expires cleanly out of `spec_node`'s pool.
+        for _ in 0..65 {
+            let produced = prod_head
+                .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+                .await?
+                .context("expected produced block")?;
+            next_slot += 1;
+            spec_node
+                .apply_raw_block(produced.raw_signed_block.clone())
+                .await?;
+            quiet_node
+                .apply_raw_block(produced.raw_signed_block)
+                .await?;
+        }
+
+        let head_mid = spec_node.head_state().await?;
+        let tx_keep = newaccount_trx(&head_mid, "eosio", "keeper", 30)?;
+        let tx_short = newaccount_trx(&head_mid, "proda", "shorty", 1)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_keep)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_short)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+
+        let (status, eosio_before) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "eosio" }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{eosio_before}");
+        let used_before = eosio_before["subjective_cpu_bill_limit"]["used"]
+            .as_u64()
+            .context("missing subjective_cpu_bill_limit.used")?;
+        assert!(
+            used_before > 0,
+            "eosio must be subjectively billed: {eosio_before}"
+        );
+
+        // Produce & apply 4 empty blocks (2 seconds): `tx_short` (+1s) expires; `tx_keep` (+30s) survives.
+        for _ in 0..4 {
+            let produced = prod_head
+                .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+                .await?
+                .context("expected produced block")?;
+            next_slot += 1;
+            spec_node
+                .apply_raw_block(produced.raw_signed_block.clone())
+                .await?;
+            quiet_node
+                .apply_raw_block(produced.raw_signed_block)
+                .await?;
+        }
+
+        let head_post = spec_node.head_state().await?;
+        let tx_dep = newaccount_trx(&head_post, "keeper", "kchild", 30)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_dep)?,
+        )
+        .await?;
+        assert_eq!(
+            status, 202,
+            "dependent tx_dep must succeed after Savanna pending-block rebuild: {body}"
+        );
+
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "shorty" }),
+        )
+        .await?;
+        assert_ne!(status, 200, "expired shorty must not remain applied");
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "keeper" }),
+        )
+        .await?;
+        assert_eq!(status, 200, "surviving keeper must be rebuilt");
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "kchild" }),
+        )
+        .await?;
+        assert_eq!(status, 200, "dependent kchild must be applied");
+
+        let (status, eosio_after) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "eosio" }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{eosio_after}");
+        let used_after = eosio_after["subjective_cpu_bill_limit"]["used"]
+            .as_u64()
+            .context("missing subjective_cpu_bill_limit.used after rebuild")?;
+        assert_eq!(
+            used_after, used_before,
+            "Savanna pending-block rebuild must NOT double-charge eosio subjective billing (before={used_before}, after={used_after})"
+        );
+
+        // E. Final canonical block + v8 snapshot digest parity with quiet Savanna follower.
+        let produced = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected final produced block")?;
+        spec_node
+            .apply_raw_block(produced.raw_signed_block.clone())
+            .await?;
+        quiet_node
+            .apply_raw_block(produced.raw_signed_block)
+            .await?;
+        let spec_snap2 = spec_node
+            .export_snapshot_now(Some(tmp.path().join("savanna_spec_2.bin")))
+            .await?;
+        let quiet_snap2 = quiet_node
+            .export_snapshot_now(Some(tmp.path().join("savanna_quiet_2.bin")))
+            .await?;
+        assert_eq!(
+            spec_snap2.uncompressed_sha256, quiet_snap2.uncompressed_sha256,
+            "Savanna speculative node final state digest must match quiet follower 100%"
+        );
+
+        for node in [prod_head, spec_node, quiet_node] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn api_query_host_any_permission_rejects_invalid_identity_without_fallback() {
+        struct StubApiQueryHost {
+            spec: ChainSpec,
+            state: ChainState<MemBackend>,
+            pool: PendingTrxPool,
+        }
+
+        impl SpeculativeTrxHost for StubApiQueryHost {
+            fn head_block_num(&self) -> u32 {
+                1
+            }
+            fn chain_id(&self) -> Checksum256 {
+                Checksum256::ZERO
+            }
+            fn chain_spec(&self) -> &ChainSpec {
+                &self.spec
+            }
+            fn pool_now_sec(&self) -> u32 {
+                0
+            }
+            fn trx_pool(&mut self) -> &mut PendingTrxPool {
+                &mut self.pool
+            }
+            fn keeps_speculative_writes(&self) -> bool {
+                false
+            }
+            fn has_speculative_block(&self) -> bool {
+                false
+            }
+            fn speculative_block_generation(&self) -> u64 {
+                0
+            }
+            fn pending_block_eviction_epoch(&self) -> u64 {
+                0
+            }
+            fn set_pending_block_eviction_epoch(&mut self, _epoch: u64) {}
+            fn rebuild_backoff(&self) -> Option<(u32, u64, usize)> {
+                None
+            }
+            fn set_rebuild_backoff(&mut self, _key: Option<(u32, u64, usize)>) {}
+            fn rebuild_cursor(&self) -> Option<PendingRebuildCursor> {
+                None
+            }
+            fn set_rebuild_cursor(&mut self, _cursor: Option<PendingRebuildCursor>) {}
+            fn abort_pending_speculative_block(&mut self) -> Result<(), ChainError> {
+                Ok(())
+            }
+            fn has_pending_writer_command(&self) -> bool {
+                false
+            }
+            fn trx_time_limit_us(&self, _read_only: bool) -> u64 {
+                30_000
+            }
+            fn execute_speculative_classified(
+                &mut self,
+                _packed_trx: &PackedTransaction,
+                _pre_recovered: Option<&PreRecoveredTx>,
+                _opts: &SpeculativeTrxOptions,
+            ) -> Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+            fn halt_on_local_fault(&mut self, _error: &ChainError) {}
+        }
+
+        impl ApiQueryHost<MemBackend> for StubApiQueryHost {
+            fn chain_state(&self) -> &ChainState<MemBackend> {
+                &self.state
+            }
+            fn read_head(&self) -> AccountReadHead {
+                AccountReadHead {
+                    block_num: 1,
+                    slot: BlockSlot::new(1),
+                    time_us: 0,
+                }
+            }
+            fn subjective_cpu_bill_for_account(&self, _account: Name) -> u64 {
+                0
+            }
+            fn query_producer_schedule(&self) -> Result<ProducerScheduleInfo, ApiError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+            fn query_finalizer_info(&self) -> Result<FinalizerInfoResult, ApiError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+            fn get_required_keys(
+                &self,
+                _trx: &Transaction,
+                _available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ChainError> {
+                unreachable!("not exercised by any_permission unit test")
+            }
+        }
+
+        let make_host = |system_account: Name, system_account_prefix: &str| {
+            let spec = ChainSpec {
+                network: antelope_primitives::NetworkSpec {
+                    name: "unit-test-chain".to_owned(),
+                    chain_id: Checksum256::from_bytes([0x11; 32]),
+                },
+                timing: TimingSpec::ANTELOPE_500MS,
+                identity: antelope_primitives::IdentitySpec {
+                    system_account,
+                    system_account_prefix: system_account_prefix.to_owned(),
+                    default_key_prefix: "EOS".to_owned(),
+                },
+                extensions: antelope_primitives::ForkExtensions::default(),
+            };
+            StubApiQueryHost {
+                spec,
+                state: ChainState::new_in_memory(antelope_state::ReversibleLimits::default()),
+                pool: PendingTrxPool::default(),
+            }
+        };
+
+        let default_host = make_host(Name::from_str("eosio").unwrap(), "eosio.");
+        assert_eq!(
+            default_host.any_permission().unwrap(),
+            Name::from_str("eosio.any").unwrap()
+        );
+
+        let custom_host = make_host(Name::from_str("sysacc").unwrap(), "sysacc.");
+        assert_eq!(
+            custom_host.any_permission().unwrap(),
+            Name::from_str("sysacc.any").unwrap()
+        );
+
+        let conflicting_host = make_host(Name::from_str("eosio").unwrap(), "other.");
+        assert!(
+            matches!(conflicting_host.any_permission(), Err(ChainError::Spec(_))),
+            "conflicting system_account_prefix must return ChainError::Spec instead of falling back to eosio.any"
+        );
+
+        let mut invalid_host = make_host(Name::from_raw(0), "eosio.");
+        assert!(
+            matches!(invalid_host.any_permission(), Err(ChainError::Spec(_))),
+            "empty system_account must return ChainError::Spec instead of falling back to eosio.any"
+        );
+
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let envelope = ApiEnvelope {
+            job: WriterApiJob::GetAccountDetails {
+                query: AccountDetailsQuery {
+                    account: Name::from_str("alice").unwrap(),
+                    expected_core_symbol: None,
+                },
+                reply: reply_tx,
+            },
+            enqueued: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        run_api_job(&mut invalid_host, envelope, None);
+        let response = reply_rx
+            .try_recv()
+            .expect("GetAccountDetails job must send a reply")
+            .expect("job should not be skipped");
+        assert!(
+            matches!(response, Err(ChainError::Spec(_))),
+            "GetAccountDetails must propagate ChainError::Spec on invalid chain identity, got {response:?}"
+        );
+    }
+
+    /// Node-level Savanna integration proof for speculative pending-block rebuild polish:
+    /// 1. Post-`ApplyRawBlock` idle speculative rebuild exposes surviving pending transactions to
+    ///    immediate HTTP reads without requiring a subsequent `send_transaction`, while never
+    ///    affecting canonical snapshot state parity against a quiet follower.
+    /// 2. Injectable `rebuild_pass_budget` (`set_rebuild_pass_budget_for_test`) deterministically
+    ///    controls bounded rebuild yielding on a real `NodeRuntime` (`Duration::ZERO` yields with
+    ///    zero progress; `Duration::from_nanos(1)` advances one FIFO candidate per pass via the
+    ///    continuation cursor without losing earlier prefix writes, invalidates the cursor on
+    ///    direct controller abort, and preserves the cursor across non-head side-branch blocks).
+    /// 3. Pre-rebuild HTTP rejection payloads (status code + full JSON error body) for expired,
+    ///    unsigned, and malformed-signature transactions match normal `exec.rs` rejection payloads
+    ///    identically at the same head block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issue_255_speculative_post_block_idle_reads_budget_yield_and_precheck_http_parity()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let pvt_str = fx
+            .signature_provider
+            .split_once("=KEY:")
+            .context("fixture key")?
+            .1;
+        let sk = PrivateKey::parse_str(pvt_str)?;
+
+        let make_cfg = |name: &str, with_http: bool| {
+            let dir = tmp.path().join(name);
+            NodeRuntimeConfig {
+                chain_id: fx.spec.network.chain_id,
+                spec: fx.spec.clone(),
+                allow_chain_id_override: false,
+                snapshot: Some(fx.snapshot_path.display().to_string()),
+                genesis_json: None,
+                genesis_finalizer_keys: Vec::new(),
+                reset_from_snapshot: false,
+                snapshot_sha256: None,
+                allow_insecure_http: false,
+                backend: ReplayBackendKind::Mdbx,
+                data_dir: dir.clone(),
+                redb_path: None,
+                mdbx_path: None,
+                engine: ExecutionTier::Wasmi,
+                p2p_listen: None,
+                p2p_peers: Vec::new(),
+                p2p_suppress_tx_gossip: false,
+                p2p_tx_isolated_peers: Vec::new(),
+                http_listen: with_http
+                    .then_some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                ship_listen: None,
+                ship_dir: None,
+                monitor_listen: None,
+                deep_api: None,
+                wormdb: None,
+                state_commitment_hook: false,
+                finality_data_history: false,
+                ship_retain_blocks: 0,
+                snapshot_dir: Some(dir.join("snapshots")),
+                snapshot_interval_blocks: None,
+                enable_admin_snapshot_api: false,
+                io_timeout: Duration::from_secs(10),
+                max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+                sync_batch_size: 16,
+                contracts_console: false,
+                p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                p2p_max_messages_per_sec_per_peer:
+                    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
+                p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
+                vote_threads: 0,
+            }
+        };
+
+        let prod_head = NodeRuntime::start_with_producer(
+            make_cfg("prod-head", false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let spec_node = NodeRuntime::start_with_producer(
+            make_cfg("spec-node", true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Speculative,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prod_side = NodeRuntime::start_with_producer(
+            make_cfg("prod-side", false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let quiet_node = NodeRuntime::start_with_producer(
+            make_cfg("quiet-node", false),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let spec_base = format!("http://{}/v1/chain", spec_node.http_local_addr().unwrap());
+
+        let newaccount_trx = |head: &HeadState,
+                              creator: &str,
+                              new_acct: &str,
+                              exp_offset_sec: i64|
+         -> Result<PackedTransaction> {
+            let creator_name = Name::from_str(creator)?;
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: sk.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator_name.to_fc_bytes()?;
+            data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+            let ref_prefix =
+                u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: (head_time_sec + exp_offset_sec) as u32,
+                    ref_block_num: (head.block_num & 0xffff) as u16,
+                    ref_block_prefix: ref_prefix,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("eosio")?,
+                    name: Name::from_str("newaccount")?,
+                    authorization: vec![PermissionLevel {
+                        actor: creator_name,
+                        permission: Name::from_str("active")?,
+                    }],
+                    data,
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+            let sig = sk.sign_digest(&digest)?;
+            Ok(PackedTransaction::from_signed_transaction(
+                &SignedTransaction {
+                    transaction: trx,
+                    signatures: vec![sig],
+                    context_free_data: Vec::new(),
+                },
+                CompressionType::None,
+            )?)
+        };
+
+        let head0 = spec_node.head_state().await?;
+        let mut next_slot = head0.slot.as_u32() + 1;
+        for acct in ["speca", "specb", "specc"] {
+            let tx = newaccount_trx(&head0, "eosio", acct, 60)?;
+            let (status, body) =
+                post_chain_api(&client, &spec_base, "send_transaction", packed_json(&tx)?).await?;
+            assert_eq!(status, 202, "push {acct}: {body}");
+        }
+
+        // 1. Apply an empty canonical block and immediately read pending accounts via HTTP
+        //    (without sending any new transaction): idle post-block rebuild exposes all 3!
+        let blk1 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk1")?;
+        next_slot += 1;
+        spec_node
+            .apply_raw_block(blk1.raw_signed_block.clone())
+            .await?;
+        prod_side
+            .apply_raw_block(blk1.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk1.raw_signed_block).await?;
+
+        for acct in ["speca", "specb", "specc"] {
+            let (status, body) = post_chain_api(
+                &client,
+                &spec_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                status, 200,
+                "speculative HTTP read right after ApplyRawBlock must observe surviving {acct}: {body}"
+            );
+        }
+
+        // 2. Injectable zero pass budget on real NodeRuntime: post-block rebuild yields with
+        //    zero progress and arms backoff.
+        spec_node
+            .set_rebuild_pass_budget_for_test(Some(Duration::ZERO))
+            .await?;
+        let blk2 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk2")?;
+        next_slot += 1;
+        spec_node
+            .apply_raw_block(blk2.raw_signed_block.clone())
+            .await?;
+        prod_side
+            .apply_raw_block(blk2.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk2.raw_signed_block).await?;
+
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        assert_ne!(
+            status, 200,
+            "zero rebuild_pass_budget must yield without rebuilding pending state"
+        );
+
+        // 2b. HTTP error payload parity at the exact same head block (`needs_rebuild == true` vs
+        //     `needs_rebuild == false`): restore normal budget (clears backoff while pending block
+        //     stays closed -> `needs_rebuild == true`!).
+        spec_node.set_rebuild_pass_budget_for_test(None).await?;
+        let head_parity = spec_node.head_state().await?;
+        let tx_expired = newaccount_trx(&head_parity, "eosio", "httpex", -10)?;
+        let mut tx_unsigned = newaccount_trx(&head_parity, "eosio", "httpun", 60)?;
+        tx_unsigned.signatures.clear();
+        let mut tx_bad_sig = newaccount_trx(&head_parity, "eosio", "httpbs", 60)?;
+        tx_bad_sig.signatures = vec![antelope_primitives::WireSignature::K1([0x00; 65])];
+
+        let (exp_pre_status, exp_pre_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_expired)?,
+        )
+        .await?;
+        let (uns_pre_status, uns_pre_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_unsigned)?,
+        )
+        .await?;
+        let (sig_pre_status, sig_pre_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_bad_sig)?,
+        )
+        .await?;
+        assert_eq!(
+            exp_pre_body["error"]["code"].as_u64(),
+            Some(3_040_005),
+            "expired precheck must classify as 3040005 expired_tx_exception: {exp_pre_body}"
+        );
+        assert_eq!(
+            uns_pre_status, 500,
+            "unsigned send_transaction must return HTTP 500 with Spring error envelope: {uns_pre_body}"
+        );
+        assert_eq!(
+            uns_pre_body["error"]["code"].as_u64(),
+            Some(3_090_003),
+            "unsigned precheck must classify as 3090003 unsatisfied_authorization: {uns_pre_body}"
+        );
+
+        // None of the 3 junk pushes triggered a rebuild (`speca` is still not open).
+        let (status, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        assert_ne!(status, 200, "precheck rejections must not trigger rebuild");
+
+        // Now push 1 valid tx at the SAME head block to open the rebuilt pending block
+        // (`needs_rebuild == false`), then re-send the exact same 3 invalid txs!
+        let tx_open = newaccount_trx(&head_parity, "eosio", "specx", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_open)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+
+        let (exp_exec_status, exp_exec_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_expired)?,
+        )
+        .await?;
+        let (uns_exec_status, uns_exec_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_unsigned)?,
+        )
+        .await?;
+        let (sig_exec_status, sig_exec_body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_bad_sig)?,
+        )
+        .await?;
+
+        assert_eq!(exp_pre_status, exp_exec_status);
+        assert_eq!(exp_pre_body, exp_exec_body);
+        assert_eq!(uns_pre_status, uns_exec_status);
+        assert_eq!(uns_pre_body, uns_exec_body);
+        assert_eq!(sig_pre_status, sig_exec_status);
+        assert_eq!(sig_pre_body, sig_exec_body);
+
+        // 3. Tiny non-zero budget (`1ns`) yields deterministically after 1 FIFO candidate per pass
+        //    and advances via the continuation cursor on subsequent passes without losing prefix.
+        spec_node
+            .set_rebuild_pass_budget_for_test(Some(Duration::from_nanos(1)))
+            .await?;
+        let side_slot = next_slot;
+        let blk3 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot + 1)))
+            .await?
+            .context("expected blk3")?;
+        let blk3_child = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot + 2)))
+            .await?
+            .context("expected blk3_child")?;
+        next_slot += 3;
+        spec_node
+            .apply_raw_block(blk3.raw_signed_block.clone())
+            .await?;
+        spec_node
+            .apply_raw_block(blk3_child.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk3.raw_signed_block).await?;
+        quiet_node
+            .apply_raw_block(blk3_child.raw_signed_block)
+            .await?;
+
+        // Pass 1 (idle after blk3_child) applies ONLY the first FIFO candidate (`speca`), yielding before `specb`.
+        let (s_a, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        let (s_b, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specb" }),
+        )
+        .await?;
+        assert_eq!(
+            s_a, 200,
+            "1ns pass budget must replay first FIFO candidate speca"
+        );
+        assert_ne!(
+            s_b, 200,
+            "1ns pass budget must yield before second candidate specb"
+        );
+
+        // 3b. Direct controller abort via snapshot export while a continuation cursor is active
+        //     must bump `speculative_block_generation` and invalidate the stale cursor so
+        //     subsequent pushes replay the prefix (`speca`) rather than skipping it.
+        let _mid_snap = spec_node
+            .export_snapshot_now(Some(tmp.path().join("issue_255_mid_abort.bin")))
+            .await?;
+        let head_post_abort = spec_node.head_state().await?;
+        let tx_after_abort_1 = newaccount_trx(&head_post_abort, "eosio", "specz", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_after_abort_1)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+        let (s_a_after_abort, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        assert_eq!(
+            s_a_after_abort, 200,
+            "generation mismatch after direct snapshot abort must replay prefix speca"
+        );
+
+        // 3c. Non-head side-branch block (`newly_applied == true` with unchanged canonical head)
+        //     between rebuild passes must NOT clear `pending_block_rebuild_cursor`!
+        let blk3_side = prod_side
+            .produce_block_for_slot(Some(BlockSlot::new(side_slot)))
+            .await?
+            .context("expected blk3_side")?;
+        let head_before_side = spec_node.head_state().await?;
+        let side_outcome = spec_node
+            .apply_raw_block(blk3_side.raw_signed_block)
+            .await?;
+        assert_ne!(
+            blk3_side.detailed.outcome.block_id,
+            head_before_side.block_id
+        );
+        assert_eq!(
+            side_outcome.block_id, head_before_side.block_id,
+            "shorter lower-slot side-branch block must stay non-head"
+        );
+        assert_eq!(
+            spec_node.head_state().await?.block_id,
+            head_before_side.block_id,
+            "shorter side-branch block must leave canonical head unchanged"
+        );
+
+        // Next valid push triggers continuation Pass 2: because `blk3_side` did NOT clear the
+        // cursor, Pass 2 advances from `speca` to `specb` (keeping `speca`) rather than resetting
+        // back to `speca` and starving `specb`!
+        let head_yield = spec_node.head_state().await?;
+        let tx_next = newaccount_trx(&head_yield, "eosio", "specy", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &spec_base,
+            "send_transaction",
+            packed_json(&tx_next)?,
+        )
+        .await?;
+        assert_eq!(status, 202, "{body}");
+
+        let (s_a2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "speca" }),
+        )
+        .await?;
+        let (s_b2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specb" }),
+        )
+        .await?;
+        let (s_c2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specc" }),
+        )
+        .await?;
+        let (s_y2, _) = post_chain_api(
+            &client,
+            &spec_base,
+            "get_account",
+            serde_json::json!({ "account_name": "specy" }),
+        )
+        .await?;
+        assert_eq!(s_a2, 200, "pass 2 must preserve pass 1 prefix speca");
+        assert_eq!(s_b2, 200, "pass 2 must advance cursor to specb");
+        assert_ne!(s_c2, 200, "1ns pass budget must yield before specc");
+        assert_ne!(
+            s_y2, 200,
+            "pushed tx specy must run rolled back while rebuild cursor is outstanding so it cannot overtake specc"
+        );
+
+        // Restore normal budget, apply final block, verify all surviving txs rebuild cleanly and
+        // canonical v8 snapshot SHA-256 stays bit-for-bit identical to the quiet follower.
+        spec_node.set_rebuild_pass_budget_for_test(None).await?;
+        let blk4 = prod_head
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected blk4")?;
+        spec_node
+            .apply_raw_block(blk4.raw_signed_block.clone())
+            .await?;
+        quiet_node.apply_raw_block(blk4.raw_signed_block).await?;
+
+        for acct in ["speca", "specb", "specc", "specx", "specy", "specz"] {
+            let (status, body) = post_chain_api(
+                &client,
+                &spec_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                status, 200,
+                "restored budget post-block idle rebuild must expose {acct}: {body}"
+            );
+        }
+
+        let spec_snap = spec_node
+            .export_snapshot_now(Some(tmp.path().join("issue_255_spec.bin")))
+            .await?;
+        let quiet_snap = quiet_node
+            .export_snapshot_now(Some(tmp.path().join("issue_255_quiet.bin")))
+            .await?;
+        assert_eq!(
+            spec_snap.uncompressed_sha256, quiet_snap.uncompressed_sha256,
+            "canonical snapshot digest must stay bit-for-bit identical to quiet follower"
+        );
+
+        for node in [prod_head, prod_side, spec_node, quiet_node] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod speculative_production_window_tests {
+    use super::drain_handoff_wiring_tests::producing_fixture;
+    use super::*;
+    use crate::ha_mesh::ManualClock;
+    use antelope_crypto::PrivateKey;
+    use antelope_primitives::{
+        CompressionType, KeyWeight, PermissionLevel, SignedTransaction, TransactionHeader,
+        VarUint32,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+    use std::sync::atomic::AtomicI64;
+    use tempfile::TempDir;
+
+    async fn post_chain_api(
+        client: &reqwest::Client,
+        base: &str,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        let resp = client
+            .post(format!("{base}/{endpoint}"))
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        let parsed = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => serde_json::Value::String(text),
+        };
+        Ok((status, parsed))
+    }
+
+    fn packed_json(packed: &PackedTransaction) -> Result<serde_json::Value> {
+        let signatures = packed
+            .signatures
+            .iter()
+            .map(|sig| crate::http_api::format_wire_signature(sig).map_err(|e| anyhow!("{e:?}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "signatures": signatures,
+            "compression": "none",
+            "packed_context_free_data": "",
+            "packed_trx": hex::encode(&packed.packed_trx),
+        }))
+    }
+
+    fn make_runtime_cfg(
+        dir: PathBuf,
+        fx: &producing_fixture::Fixture,
+        with_http: bool,
+    ) -> NodeRuntimeConfig {
+        NodeRuntimeConfig {
+            chain_id: fx.spec.network.chain_id,
+            spec: fx.spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some(fx.snapshot_path.display().to_string()),
+            genesis_json: None,
+            genesis_finalizer_keys: Vec::new(),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir: dir.clone(),
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
+            http_listen: with_http.then_some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            ship_listen: None,
+            ship_dir: None,
+            monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
+            finality_data_history: false,
+            ship_retain_blocks: 0,
+            snapshot_dir: Some(dir.join("snapshots")),
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            p2p_max_messages_per_sec_per_peer:
+                crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
+            p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig::default(),
+            vote_threads: 0,
+        }
+    }
+
+    fn sign_newaccount_trx(
+        fx: &producing_fixture::Fixture,
+        sk: &PrivateKey,
+        head: &HeadState,
+        creator: &str,
+        new_acct: &str,
+        exp_offset_sec: i64,
+    ) -> Result<PackedTransaction> {
+        let creator_name = Name::from_str(creator)?;
+        let auth = antelope_chain::Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: sk.public_key(),
+                weight: 1,
+            }],
+            accounts: Vec::new(),
+            waits: Vec::new(),
+        };
+        let mut data = creator_name.to_fc_bytes()?;
+        data.extend(Name::from_str(new_acct)?.to_fc_bytes()?);
+        data.extend(auth.to_fc_bytes()?);
+        data.extend(auth.to_fc_bytes()?);
+        let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+        let ref_prefix = u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: (head_time_sec + exp_offset_sec) as u32,
+                ref_block_num: (head.block_num & 0xffff) as u16,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str("eosio")?,
+                name: Name::from_str("newaccount")?,
+                authorization: vec![PermissionLevel {
+                    actor: creator_name,
+                    permission: Name::from_str("active")?,
+                }],
+                data,
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+        let sig = sk.sign_digest(&digest)?;
+        Ok(PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )?)
+    }
+
+    fn fixture_private_key(fx: &producing_fixture::Fixture) -> Result<PrivateKey> {
+        let pvt_str = fx
+            .signature_provider
+            .split_once("=KEY:")
+            .context("fixture key")?
+            .1;
+        PrivateKey::parse_str(pvt_str).map_err(|e| anyhow!("{e:?}"))
+    }
+
+    fn make_atomic_clock(initial_us: i64) -> (Arc<AtomicI64>, WallClock) {
+        let now = Arc::new(AtomicI64::new(initial_us));
+        let reader = Arc::clone(&now);
+        let clock: WallClock = Arc::new(move || reader.load(Ordering::SeqCst));
+        (now, clock)
+    }
+
+    /// Producing a block with kept pending writes active inside the production window (in either
+    /// default `read_mode = "head"` or opt-in `read_mode = "speculative"`) MUST abort the open
+    /// pending block first and re-execute the pending transaction pool in canonical FIFO order,
+    /// yielding a byte-identical signed block (exact bytes, transaction order, receipts, block ID,
+    /// action Merkle root, and post-production v8 snapshot SHA-256) compared to producing from
+    /// the exact same pool with kept pending writes OFF.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_byte_identical_produced_block() -> Result<()> {
+        let tmp = TempDir::new()?;
+        // Use a 10 ms `min_transaction_cpu_usage` floor so native `newaccount` receipt CPU is
+        // completely deterministic across loaded CI hosts.
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda"],
+            10_000,
+            false,
+            "prod-window-byte-eq-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let target_slot = BlockSlot::new(1_001);
+        let start_1001_us = production_round_block_start_time_us(&timing, effort_us, target_slot)?;
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let (clock_head_us, clock_head) = make_atomic_clock(boot_us);
+        let (clock_spec_us, clock_spec) = make_atomic_clock(boot_us);
+
+        let prod_head_active = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-head-active"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prod_spec_active = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-spec-active"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Speculative,
+                wall_clock: clock_spec,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prod_off = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-off"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Advance active producers into slot 1001's production window (200 ms before start time,
+        // so the background production loop stays parked in WaitUntil while kept writes are ON).
+        clock_head_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+        clock_spec_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+
+        let head0 = prod_head_active.head_state().await?;
+        let tx0 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "alpha", 60)?;
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "dave", 60)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "dave", "erin", 60)?;
+
+        let client = reqwest::Client::new();
+        let head_base = format!(
+            "http://{}/v1/chain",
+            prod_head_active.http_local_addr().unwrap()
+        );
+        let spec_base = format!(
+            "http://{}/v1/chain",
+            prod_spec_active.http_local_addr().unwrap()
+        );
+
+        for (label, base) in [("head-active", &head_base), ("spec-active", &spec_base)] {
+            for (tx_name, tx) in [("tx0", &tx0), ("tx1", &tx1), ("tx2", &tx2)] {
+                let (status, body) =
+                    post_chain_api(&client, base, "send_transaction", packed_json(tx)?).await?;
+                assert_eq!(status, 202, "{label} {tx_name} failed: {body}");
+            }
+        }
+
+        let probe_head = prod_head_active.speculative_state_probe_for_test().await?;
+        assert!(probe_head.in_active_production_window);
+        assert!(probe_head.keeps_speculative_writes);
+        assert!(probe_head.has_speculative_block);
+        assert_eq!(probe_head.undo_depth, 1);
+
+        let probe_spec = prod_spec_active.speculative_state_probe_for_test().await?;
+        assert!(probe_spec.in_active_production_window);
+        assert!(probe_spec.keeps_speculative_writes);
+        assert!(probe_spec.has_speculative_block);
+        assert_eq!(probe_spec.undo_depth, 1);
+
+        // Mode-OFF producer receives the exact same pending pool without opening a pending block.
+        let seeded = prod_off
+            .seed_mempool_for_test(vec![tx0.clone(), tx1.clone(), tx2.clone()])
+            .await?;
+        assert_eq!(seeded, 3);
+        let probe_off = prod_off.speculative_state_probe_for_test().await?;
+        assert!(!probe_off.keeps_speculative_writes);
+        assert!(!probe_off.has_speculative_block);
+        assert_eq!(probe_off.undo_depth, 0);
+
+        let blk_head = prod_head_active
+            .produce_block_for_slot(Some(target_slot))
+            .await?
+            .context("prod_head_active must produce slot 1001")?;
+        let blk_spec = prod_spec_active
+            .produce_block_for_slot(Some(target_slot))
+            .await?
+            .context("prod_spec_active must produce slot 1001")?;
+        let blk_off = prod_off
+            .produce_block_for_slot(Some(target_slot))
+            .await?
+            .context("prod_off must produce slot 1001")?;
+
+        assert_eq!(blk_off.signed_block.transactions.len(), 3);
+        assert_eq!(
+            blk_head.signed_block.transactions, blk_off.signed_block.transactions,
+            "active-window head producer must pack identical tx order and receipts"
+        );
+        assert_eq!(
+            blk_spec.signed_block.transactions, blk_off.signed_block.transactions,
+            "active-window speculative producer must pack identical tx order and receipts"
+        );
+        assert_eq!(
+            blk_head.detailed.outcome.block_id,
+            blk_off.detailed.outcome.block_id
+        );
+        assert_eq!(
+            blk_head.detailed.outcome.action_mroot,
+            blk_off.detailed.outcome.action_mroot
+        );
+        assert_eq!(
+            blk_head.raw_signed_block, blk_off.raw_signed_block,
+            "active-window head producer must emit byte-identical signed block"
+        );
+        assert_eq!(
+            blk_spec.raw_signed_block, blk_off.raw_signed_block,
+            "active-window speculative producer must emit byte-identical signed block"
+        );
+
+        for (label, node) in [
+            ("head-active", &prod_head_active),
+            ("spec-active", &prod_spec_active),
+            ("off", &prod_off),
+        ] {
+            let post = node.speculative_state_probe_for_test().await?;
+            assert!(
+                !post.has_speculative_block,
+                "{label} must have no open pending block immediately after producing"
+            );
+            assert_eq!(post.undo_depth, 0, "{label} undo_depth must be 0");
+        }
+
+        let snap_head = prod_head_active
+            .export_snapshot_now(Some(tmp.path().join("byte_eq_head.bin")))
+            .await?;
+        let snap_spec = prod_spec_active
+            .export_snapshot_now(Some(tmp.path().join("byte_eq_spec.bin")))
+            .await?;
+        let snap_off = prod_off
+            .export_snapshot_now(Some(tmp.path().join("byte_eq_off.bin")))
+            .await?;
+        assert_eq!(snap_head.uncompressed_sha256, snap_off.uncompressed_sha256);
+        assert_eq!(snap_spec.uncompressed_sha256, snap_off.uncompressed_sha256);
+
+        for node in [prod_head_active, prod_spec_active, prod_off] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Production-deadline-first: neither a push-triggered rebuild due right at the start of the
+    /// production window nor an idle post-block rebuild armed right before a production slot may
+    /// execute rebuild candidates ahead of the scheduled production slot. Production fires on
+    /// time with zero rebuild attempts ahead of the slot and packs the full pool canonically.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_deadline_first_skips_push_and_idle_rebuilds_ahead_of_slot()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        // Two-producer schedule: `prodb` owns slots 996..=1007, `proda` owns slots 1008..=1019.
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda", "prodb"],
+            100,
+            false,
+            "prod-deadline-first-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let slot_1007 = BlockSlot::new(1_007);
+        let slot_1008 = BlockSlot::new(1_008);
+        let slot_1009 = BlockSlot::new(1_009);
+        let start_1008_us = production_round_block_start_time_us(&timing, effort_us, slot_1008)?;
+        let start_1009_us = production_round_block_start_time_us(&timing, effort_us, slot_1009)?;
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let prodb_helper = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prodb-helper"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("prodb")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        let blk_1007 = prodb_helper
+            .produce_block_for_slot(Some(slot_1007))
+            .await?
+            .context("prodb must produce slot 1007")?;
+
+        // 1. Push-triggered rebuild due right before slot 1008 on a `head`-mode producer.
+        let (clock_head_us, clock_head) = make_atomic_clock(boot_us);
+        let proda_head = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("proda-head-deadline"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("proda")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        proda_head
+            .apply_raw_block(blk_1007.raw_signed_block.clone())
+            .await?;
+
+        let head_1007 = proda_head.head_state().await?;
+        let mut seeded_trxs = Vec::new();
+        for i in 0..16u32 {
+            let acct = format!("pda{}", (b'a' + (i as u8)) as char);
+            seeded_trxs.push(sign_newaccount_trx(
+                &fx, &sk, &head_1007, "eosio", &acct, 60,
+            )?);
+        }
+        assert_eq!(
+            proda_head
+                .seed_mempool_for_test(seeded_trxs.clone())
+                .await?,
+            16
+        );
+
+        // Move clock to 10 ms before slot 1008's start (inside PRODUCTION_REBUILD_GUARD_US).
+        clock_head_us.store(start_1008_us - 10_000, Ordering::SeqCst);
+
+        let client = reqwest::Client::new();
+        let head_base = format!("http://{}/v1/chain", proda_head.http_local_addr().unwrap());
+        let extra_tx = sign_newaccount_trx(&fx, &sk, &head_1007, "eosio", "pdextra", 60)?;
+        let (status, body) = post_chain_api(
+            &client,
+            &head_base,
+            "send_transaction",
+            packed_json(&extra_tx)?,
+        )
+        .await?;
+        assert_eq!(
+            status, 202,
+            "extra_tx must still validate and queue: {body}"
+        );
+
+        let probe_before_prod = proda_head.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            probe_before_prod.speculative_rebuild_attempts, 0,
+            "push-triggered rebuild must not run ahead of an imminent production slot"
+        );
+        assert!(
+            !probe_before_prod.has_speculative_block,
+            "must not open a partial pending block missing skipped pool predecessors"
+        );
+        assert_eq!(probe_before_prod.undo_depth, 0);
+
+        // Fire slot 1008 right at its scheduled start time and verify it produces on time.
+        clock_head_us.store(start_1008_us, Ordering::SeqCst);
+        let prod_started = Instant::now();
+        let produced_1008 = loop {
+            let head = proda_head.head_state().await?;
+            if head.slot >= slot_1008 {
+                break head;
+            }
+            assert!(
+                prod_started.elapsed() < Duration::from_secs(2),
+                "timed out waiting for scheduled slot 1008 production"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(produced_1008.slot, slot_1008);
+        let probe_after_prod = proda_head.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            probe_after_prod.produced_blocks_past_deadline_total, 0,
+            "scheduled slot 1008 must not be delayed past its deadline"
+        );
+        assert_eq!(probe_after_prod.speculative_rebuild_attempts, 0);
+        assert_eq!(probe_after_prod.undo_depth, 0);
+        let (status, _) = post_chain_api(
+            &client,
+            &head_base,
+            "get_account",
+            serde_json::json!({ "account_name": "pdextra" }),
+        )
+        .await?;
+        assert_eq!(
+            status, 200,
+            "extra_tx must be canonically included in slot 1008"
+        );
+
+        // 2. Idle post-block rebuild on a `read_mode = "speculative"` producer must ALSO be
+        //    skipped when a local production slot is imminent/due (both when armed right before
+        //    the slot AND when armed earlier and the clock enters the guard window before idle).
+        let (clock_spec_us, clock_spec) = make_atomic_clock(boot_us);
+        let proda_spec = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("proda-spec-deadline"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("proda")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Speculative,
+                wall_clock: clock_spec,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        assert_eq!(proda_spec.seed_mempool_for_test(seeded_trxs).await?, 16);
+
+        // Hold the writer deterministically via `BlockForTest` while queuing `ApplyRawBlock` at
+        // T - 200ms, then advance the manual clock to T - 10ms (imminent!) before releasing so
+        // idle rebuild sees the 50 ms guard with zero wall-clock sleeps.
+        clock_spec_us.store(start_1008_us - 200_000, Ordering::SeqCst);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (hold_tx, hold_rx) = std_mpsc::channel::<()>();
+        proda_spec
+            .writer
+            .send_cmd_async(WriterCommand::BlockForTest {
+                entered: entered_tx,
+                release: hold_rx,
+            })
+            .await?;
+        entered_rx.await.context("writer entered BlockForTest")?;
+        let apply_fut = {
+            let raw = blk_1007.raw_signed_block.clone();
+            let writer = proda_spec.writer.clone();
+            tokio::spawn(async move { writer.apply_raw_block(raw).await })
+        };
+        clock_spec_us.store(start_1008_us - 10_000, Ordering::SeqCst);
+        drop(hold_tx);
+        apply_fut.await??;
+        // Round-trip a benign command so any idle turn in `ApiSchedule::next_command` has run.
+        let _ = proda_spec.head_state().await?;
+
+        let spec_probe = proda_spec.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            spec_probe.speculative_rebuild_attempts, 0,
+            "idle post-block rebuild must not execute ahead of an imminent production slot"
+        );
+        assert!(!spec_probe.has_speculative_block);
+        assert_eq!(spec_probe.undo_depth, 0);
+
+        // Advance to slot 1008 start time: production fires on time with zero past-deadline blocks.
+        clock_spec_us.store(start_1008_us, Ordering::SeqCst);
+        let started_spec = Instant::now();
+        loop {
+            if proda_spec.head_state().await?.slot >= slot_1008 {
+                break;
+            }
+            assert!(
+                started_spec.elapsed() < Duration::from_secs(2),
+                "timed out waiting for speculative producer slot 1008"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            proda_spec
+                .speculative_state_probe_for_test()
+                .await?
+                .produced_blocks_past_deadline_total,
+            0
+        );
+
+        // Verify that well outside the 50 ms guard (200 ms before slot 1009), kept writes and
+        // dependent pushes DO succeed cleanly inside the production window.
+        clock_spec_us.store(start_1009_us - 200_000, Ordering::SeqCst);
+        let head_1008 = proda_spec.head_state().await?;
+        let spec_base = format!("http://{}/v1/chain", proda_spec.http_local_addr().unwrap());
+        let dep1 = sign_newaccount_trx(&fx, &sk, &head_1008, "eosio", "pddepa", 60)?;
+        let dep2 = sign_newaccount_trx(&fx, &sk, &head_1008, "pddepa", "pddepb", 60)?;
+        let (s1, b1) =
+            post_chain_api(&client, &spec_base, "send_transaction", packed_json(&dep1)?).await?;
+        assert_eq!(s1, 202, "{b1}");
+        let (s2, b2) =
+            post_chain_api(&client, &spec_base, "send_transaction", packed_json(&dep2)?).await?;
+        assert_eq!(s2, 202, "{b2}");
+
+        for node in [prodb_helper, proda_head, proda_spec] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Standby / HA handoff, monotonic lease expiry, and operator pause with an open speculative
+    /// pending block MUST immediately abort the pending block, restore `undo_depth == 0`, leak
+    /// zero speculative writes to subsequent reads, and roll back subsequent pushes cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_ha_standby_demotion_lease_expiry_and_pause_abort_immediately()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+
+        let node = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("ha-prod"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                enable_producer_api: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let ha_clock = Arc::new(ManualClock::new(1_000));
+        let ha_gate = HaSigningGate::new_managed_standby_with_clock(
+            Arc::clone(&ha_clock) as Arc<dyn crate::ha_mesh::HaClock>
+        );
+        node.install_ha_gate_for_test(ha_gate.clone(), 0).await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+        let head0 = node.head_state().await?;
+
+        // 1. Standby HA node in default `head` mode: kept writes OFF, dependent tx2 rejected.
+        let start_1002_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_002))?;
+        clock_us.store(start_1002_us - 200_000, Ordering::SeqCst);
+        let probe_standby = node.speculative_state_probe_for_test().await?;
+        assert!(!probe_standby.in_active_production_window);
+        assert!(!probe_standby.keeps_speculative_writes);
+        assert!(!probe_standby.has_speculative_block);
+        assert_eq!(probe_standby.undo_depth, 0);
+
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "standa", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "standa", "standb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "standa" }),
+        )
+        .await?;
+        assert_ne!(
+            s, 200,
+            "standby producer must not expose speculative writes"
+        );
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(s, 202, "standby producer must reject dependent tx2: {b}");
+
+        // 2. Promote to HA active leader (epoch 1), pass the epoch-1 HA production floor, and
+        //    open a speculative pending block inside the active production window.
+        let floor_latch_us = timing.slot_to_timestamp_us(BlockSlot::new(1_000))?;
+        clock_us.store(floor_latch_us, Ordering::SeqCst);
+        ha_gate.grant_lease(1, 10_000);
+        node.ha_apply_role_for_test(true, "promoted to active".to_owned())
+            .await?;
+        // Latch HA floor for epoch 1 at T(1000) -> min_slot = 1001, then produce slot 1002 so
+        // head_slot = 1002 and pending_slot = 1003 (> min_slot) sits parked in WaitUntil.
+        let _ = node.produce_block_for_slot(None).await?;
+        let blk_1002 = node
+            .produce_block_for_slot(Some(BlockSlot::new(1_002)))
+            .await?
+            .context("active HA producer must produce slot 1002")?;
+        assert_eq!(blk_1002.detailed.outcome.slot, BlockSlot::new(1_002));
+        let start_1003_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_003))?;
+        clock_us.store(start_1003_us - 200_000, Ordering::SeqCst);
+        let head_1002 = node.head_state().await?;
+
+        let tx3 = sign_newaccount_trx(&fx, &sk, &head_1002, "eosio", "actva", 120)?;
+        let tx4 = sign_newaccount_trx(&fx, &sk, &head_1002, "actva", "actvb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx3)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open = node.speculative_state_probe_for_test().await?;
+        assert!(probe_open.in_active_production_window);
+        assert!(probe_open.keeps_speculative_writes);
+        assert!(probe_open.has_speculative_block);
+        assert_eq!(probe_open.undo_depth, 1);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "actva" }),
+        )
+        .await?;
+        assert_eq!(s, 200);
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_eq!(s, 202, "active HA producer must accept dependent tx4: {b}");
+
+        // 3. HA demotion to standby while pending block is open -> IMMEDIATE abort.
+        ha_gate.revoke();
+        node.ha_apply_role_for_test(false, "demoted to standby".to_owned())
+            .await?;
+        let probe_demoted = node.speculative_state_probe_for_test().await?;
+        assert!(
+            !probe_demoted.has_speculative_block,
+            "HA demotion must immediately abort open pending block"
+        );
+        assert_eq!(probe_demoted.undo_depth, 0);
+        assert!(!probe_demoted.keeps_speculative_writes);
+        assert!(!probe_demoted.in_active_production_window);
+
+        for acct in ["actva", "actvb"] {
+            let (s, _) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_ne!(s, 200, "demoted standby must leak zero writes for {acct}");
+        }
+        let tx5 = sign_newaccount_trx(&fx, &sk, &head_1002, "eosio", "demota", 120)?;
+        let tx6 = sign_newaccount_trx(&fx, &sk, &head_1002, "demota", "demotb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx5)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx6)?).await?;
+        assert_ne!(s, 202, "demoted standby must reject dependent tx6: {b}");
+
+        // 4. Monotonic HA lease expiry WITHOUT `HaApplyRole` -> immediate abort before next read.
+        clock_us.store(
+            timing.slot_to_timestamp_us(BlockSlot::new(1_002))?,
+            Ordering::SeqCst,
+        );
+        ha_gate.grant_lease(2, 20_000);
+        node.ha_apply_role_for_test(true, "re-promoted epoch 2".to_owned())
+            .await?;
+        // Latch HA floor for epoch 2 at T(1002) -> min_slot = 1003, then produce slot 1004 so
+        // head_slot = 1004 and pending_slot = 1005 (> min_slot) sits parked in WaitUntil.
+        let _ = node.produce_block_for_slot(None).await?;
+        let blk_1004 = node
+            .produce_block_for_slot(Some(BlockSlot::new(1_004)))
+            .await?
+            .context("re-promoted HA producer must produce slot 1004")?;
+        assert_eq!(blk_1004.detailed.outcome.slot, BlockSlot::new(1_004));
+        let start_1005_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_005))?;
+        clock_us.store(start_1005_us - 200_000, Ordering::SeqCst);
+        let head_1004 = node.head_state().await?;
+
+        let tx7 = sign_newaccount_trx(&fx, &sk, &head_1004, "eosio", "leasea", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx7)?).await?;
+        assert_eq!(s, 202, "{b}");
+        assert!(
+            node.speculative_state_probe_for_test()
+                .await?
+                .has_speculative_block
+        );
+
+        // Expire the monotonic lease without delivering HaApplyRole.
+        ha_clock.set(25_000);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "leasea" }),
+        )
+        .await?;
+        assert_ne!(
+            s, 200,
+            "expired HA lease must abort pending block before serving reads"
+        );
+        let probe_expired = node.speculative_state_probe_for_test().await?;
+        assert!(!probe_expired.has_speculative_block);
+        assert_eq!(probe_expired.undo_depth, 0);
+        assert!(!probe_expired.keeps_speculative_writes);
+
+        // 5. Operator pause with open pending block -> immediate abort, then clean resume.
+        ha_gate.grant_lease(2, 50_000);
+        let tx8 = sign_newaccount_trx(&fx, &sk, &head_1004, "eosio", "pausa", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx8)?).await?;
+        assert_eq!(s, 202, "{b}");
+        assert!(
+            node.speculative_state_probe_for_test()
+                .await?
+                .has_speculative_block
+        );
+
+        node.pause_production().await?;
+        let probe_paused = node.speculative_state_probe_for_test().await?;
+        assert!(!probe_paused.has_speculative_block);
+        assert_eq!(probe_paused.undo_depth, 0);
+        assert!(!probe_paused.keeps_speculative_writes);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "pausa" }),
+        )
+        .await?;
+        assert_ne!(s, 200, "paused producer must not leak pending writes");
+        let tx9 = sign_newaccount_trx(&fx, &sk, &head_1004, "pausa", "pausb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx9)?).await?;
+        assert_ne!(s, 202, "paused producer must reject dependent tx9: {b}");
+
+        node.resume_production().await?;
+        let tx10 = sign_newaccount_trx(&fx, &sk, &head_1004, "eosio", "resuma", 120)?;
+        let tx11 = sign_newaccount_trx(&fx, &sk, &head_1004, "resuma", "resumb", 120)?;
+        let (s, b) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx10)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx11)?).await?;
+        assert_eq!(
+            s, 202,
+            "resumed producer in window must accept dependent tx11: {b}"
+        );
+
+        node.shutdown();
+        node.wait_stopped().await?;
+        Ok(())
+    }
+
+    /// Two-producer schedule gating in default `read_mode = "head"`: kept pending writes are OFF
+    /// while another producer owns the schedule, activate cleanly upon entering the local
+    /// producer's window (accepting dependent transactions), and abort immediately upon leaving
+    /// the local production window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_two_producer_schedule_gating() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda", "prodb"],
+            100,
+            false,
+            "prod-two-bp-window-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+
+        let proda = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("proda-2bp"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("proda")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let prodb = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prodb-2bp"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("prodb")?],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", proda.http_local_addr().unwrap());
+
+        // 1. Outside proda's window (`prodb` owns slots 996..=1007): dependent tx2 rejected.
+        clock_us.store(
+            timing.slot_to_timestamp_us(BlockSlot::new(1_000))? + 100_000,
+            Ordering::SeqCst,
+        );
+        let head0 = proda.head_state().await?;
+        let probe_out = proda.speculative_state_probe_for_test().await?;
+        assert!(!probe_out.in_active_production_window);
+        assert!(!probe_out.keeps_speculative_writes);
+        assert!(!probe_out.has_speculative_block);
+        assert_eq!(probe_out.undo_depth, 0);
+
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "outa", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "outa", "outb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "outa" }),
+        )
+        .await?;
+        assert_ne!(s, 200, "outside production window must roll back tx1");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(
+            s, 202,
+            "outside production window must reject dependent tx2: {b}"
+        );
+
+        // 2. Enter proda's active production window (`prodb` finishes slot 1007 -> pending slot
+        //    1008 belongs to `proda`).
+        let blk_1007 = prodb
+            .produce_block_for_slot(Some(BlockSlot::new(1_007)))
+            .await?
+            .context("prodb must produce slot 1007")?;
+        let start_1008_us =
+            production_round_block_start_time_us(&timing, effort_us, BlockSlot::new(1_008))?;
+        clock_us.store(start_1008_us - 200_000, Ordering::SeqCst);
+        proda.apply_raw_block(blk_1007.raw_signed_block).await?;
+
+        let head_1007 = proda.head_state().await?;
+        let probe_in = proda.speculative_state_probe_for_test().await?;
+        assert!(probe_in.in_active_production_window);
+        assert!(probe_in.keeps_speculative_writes);
+
+        let tx3 = sign_newaccount_trx(&fx, &sk, &head_1007, "eosio", "inwina", 120)?;
+        let tx4 = sign_newaccount_trx(&fx, &sk, &head_1007, "inwina", "inwinb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx3)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open = proda.speculative_state_probe_for_test().await?;
+        assert!(probe_open.has_speculative_block);
+        assert_eq!(probe_open.undo_depth, 1);
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "inwina" }),
+        )
+        .await?;
+        assert_eq!(s, 200);
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_eq!(
+            s, 202,
+            "inside active production window must accept dependent tx4: {b}"
+        );
+
+        // 3. Leave proda's window (clock advances into prodb's next round 1020..=1031):
+        //    pending block is immediately aborted and zero writes leak.
+        clock_us.store(
+            timing.slot_to_timestamp_us(BlockSlot::new(1_019))? + 100_000,
+            Ordering::SeqCst,
+        );
+        let (s, _) = post_chain_api(
+            &client,
+            &base,
+            "get_account",
+            serde_json::json!({ "account_name": "inwina" }),
+        )
+        .await?;
+        assert_ne!(
+            s, 200,
+            "leaving production window must abort pending block before serving reads"
+        );
+        let probe_left = proda.speculative_state_probe_for_test().await?;
+        assert!(!probe_left.in_active_production_window);
+        assert!(!probe_left.keeps_speculative_writes);
+        assert!(!probe_left.has_speculative_block);
+        assert_eq!(probe_left.undo_depth, 0);
+
+        let tx5 = sign_newaccount_trx(&fx, &sk, &head_1007, "eosio", "lefta", 120)?;
+        let tx6 = sign_newaccount_trx(&fx, &sk, &head_1007, "lefta", "leftb", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx5)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx6)?).await?;
+        assert_ne!(
+            s, 202,
+            "after leaving window must reject dependent tx6: {b}"
+        );
+
+        for node in [proda, prodb] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    fn write_uleb128(mut v: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_sleb128_i64(mut v: i64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && byte & 0x40 == 0) || (v == -1 && byte & 0x40 != 0);
+            out.push(if done { byte } else { byte | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_wasm_section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        write_uleb128(body.len(), out);
+        out.extend_from_slice(body);
+    }
+
+    fn push_i64_const(val: i64, out: &mut Vec<u8>) {
+        out.push(0x42);
+        write_sleb128_i64(val, out);
+    }
+
+    fn push_i32_const(val: i32, out: &mut Vec<u8>) {
+        out.push(0x41);
+        write_sleb128_i64(i64::from(val), out);
+    }
+
+    /// Minimal self-contained WASM contract used by the hostile-pool and push-in-flight tests:
+    /// - `store`: stores an 8-byte row at primary key 1 paid by `eosio`.
+    /// - `repay`: finds row 1 (asserting `itr >= 0`), updates it to 16 bytes, and changes its
+    ///   RAM payer from `eosio` to `dave`.
+    /// - `sched`: notifies `erin` via `require_recipient` and schedules a deferred transaction
+    ///   whose serialized `Transaction` bytes are carried in the action data (`payer = eosio`,
+    ///   `sender_id = 42`, `replace_existing = 1`).
+    /// - `spin`: writes an 8-byte row at primary key 99 paid by `eosio`, then spins forever until
+    ///   the execution deadline aborts and rolls it back.
+    /// - `noop` (or any notification where `receiver != code`): returns immediately.
+    fn hostile_contract_wasm() -> Vec<u8> {
+        const I32: u8 = 0x7f;
+        const I64: u8 = 0x7e;
+        let name_i64 = |s: &str| Name::from_str(s).expect("valid name").as_u64() as i64;
+
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+
+        // Section 1: Types (9 types, indices 0..=8).
+        let types: &[u8] = &[
+            9, // 0: apply(i64, i64, i64) -> ()
+            0x60, 3, I64, I64, I64, 0,
+            // 1: db_store_i64(i64, i64, i64, i64, i32, i32) -> i32
+            0x60, 6, I64, I64, I64, I64, I32, I32, 1, I32,
+            // 2: db_find_i64(i64, i64, i64, i64) -> i32
+            0x60, 4, I64, I64, I64, I64, 1, I32,
+            // 3: db_update_i64(i32, i64, i32, i32) -> ()
+            0x60, 4, I32, I64, I32, I32, 0, // 4: require_recipient(i64) -> ()
+            0x60, 1, I64, 0, // 5: action_data_size() -> i32
+            0x60, 0, 1, I32, // 6: read_action_data(i32, i32) -> i32
+            0x60, 2, I32, I32, 1, I32, // 7: send_deferred(i32, i64, i32, i32, i32) -> ()
+            0x60, 5, I32, I64, I32, I32, I32, 0, // 8: eosio_assert(i32, i32) -> ()
+            0x60, 2, I32, I32, 0,
+        ];
+        push_wasm_section(1, types, &mut module);
+
+        // Section 2: Imports (funcs 0..=7).
+        let import_defs: &[(&str, u8)] = &[
+            ("db_store_i64", 1),
+            ("db_find_i64", 2),
+            ("db_update_i64", 3),
+            ("require_recipient", 4),
+            ("action_data_size", 5),
+            ("read_action_data", 6),
+            ("send_deferred", 7),
+            ("eosio_assert", 8),
+        ];
+        let mut imports = vec![import_defs.len() as u8];
+        for &(func_name, type_idx) in import_defs {
+            imports.push(3);
+            imports.extend_from_slice(b"env");
+            write_uleb128(func_name.len(), &mut imports);
+            imports.extend_from_slice(func_name.as_bytes());
+            imports.push(0); // func import
+            imports.push(type_idx);
+        }
+        push_wasm_section(2, &imports, &mut module);
+
+        // Section 3: Function 8 = apply (type 0).
+        push_wasm_section(3, &[1, 0], &mut module);
+        // Section 5: 1 page linear memory.
+        push_wasm_section(5, &[1, 0, 1], &mut module);
+        // Section 7: Exports ("memory" = mem 0, "apply" = func 8).
+        let mut exports = vec![2, 6];
+        exports.extend_from_slice(b"memory");
+        exports.extend_from_slice(&[2, 0, 5]);
+        exports.extend_from_slice(b"apply");
+        exports.extend_from_slice(&[0, 8]);
+        push_wasm_section(7, &exports, &mut module);
+
+        // Section 10: Code for `apply` (locals: 1 x i32 at index 3).
+        let mut body = vec![1, 1, I32];
+
+        // if receiver != code { return; }
+        body.extend_from_slice(&[0x20, 0, 0x20, 1, 0x52, 0x04, 0x40, 0x0f, 0x0b]);
+
+        // if action == "store" { db_store_i64(code, code, eosio, 1, 16, 8); return; }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("store"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40, 0x20, 1, 0x20, 1]);
+        push_i64_const(name_i64("eosio"), &mut body);
+        push_i64_const(1, &mut body);
+        push_i32_const(16, &mut body);
+        push_i32_const(8, &mut body);
+        body.extend_from_slice(&[0x10, 0, 0x1a, 0x0f, 0x0b]);
+
+        // if action == "repay" {
+        //   let itr = db_find_i64(code, code, code, 1);
+        //   eosio_assert(itr >= 0, 512);
+        //   db_update_i64(itr, dave, 16, 16);
+        //   return;
+        // }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("repay"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40, 0x20, 1, 0x20, 1, 0x20, 1]);
+        push_i64_const(1, &mut body);
+        body.extend_from_slice(&[0x10, 1, 0x22, 3]);
+        push_i32_const(0, &mut body);
+        body.push(0x4e); // i32.ge_s
+        push_i32_const(512, &mut body);
+        body.extend_from_slice(&[0x10, 7, 0x20, 3]);
+        push_i64_const(name_i64("dave"), &mut body);
+        push_i32_const(16, &mut body);
+        push_i32_const(16, &mut body);
+        body.extend_from_slice(&[0x10, 2, 0x0f, 0x0b]);
+
+        // if action == "sched" {
+        //   require_recipient(erin);
+        //   mem[16..24] = 42u64;
+        //   let n = action_data_size();
+        //   read_action_data(32, n);
+        //   send_deferred(16, eosio, 32, n, 1);
+        //   return;
+        // }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("sched"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40]);
+        push_i64_const(name_i64("erin"), &mut body);
+        body.extend_from_slice(&[0x10, 3]);
+        push_i32_const(16, &mut body);
+        push_i64_const(42, &mut body);
+        body.extend_from_slice(&[0x37, 0x00, 0x00, 0x10, 4, 0x21, 3]);
+        push_i32_const(32, &mut body);
+        body.extend_from_slice(&[0x20, 3, 0x10, 5, 0x1a]);
+        push_i32_const(16, &mut body);
+        push_i64_const(name_i64("eosio"), &mut body);
+        push_i32_const(32, &mut body);
+        body.extend_from_slice(&[0x20, 3]);
+        push_i32_const(1, &mut body);
+        body.extend_from_slice(&[0x10, 6, 0x0f, 0x0b]);
+
+        // if action == "spin" { db_store_i64(code, code, eosio, 99, 16, 8); loop {} }
+        body.extend_from_slice(&[0x20, 2]);
+        push_i64_const(name_i64("spin"), &mut body);
+        body.extend_from_slice(&[0x51, 0x04, 0x40, 0x20, 1, 0x20, 1]);
+        push_i64_const(name_i64("eosio"), &mut body);
+        push_i64_const(99, &mut body);
+        push_i32_const(16, &mut body);
+        push_i32_const(8, &mut body);
+        body.extend_from_slice(&[0x10, 0, 0x1a, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b]);
+
+        body.push(0x0b); // end apply
+
+        let mut code_sec = vec![1];
+        write_uleb128(body.len(), &mut code_sec);
+        code_sec.extend_from_slice(&body);
+        push_wasm_section(10, &code_sec, &mut module);
+        module
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_action_trx(
+        fx: &producing_fixture::Fixture,
+        sk: &PrivateKey,
+        head: &HeadState,
+        account: &str,
+        action_name: &str,
+        actor: &str,
+        data: Vec<u8>,
+        exp_offset_sec: i64,
+    ) -> Result<PackedTransaction> {
+        let head_time_sec = fx.spec.timing.slot_to_timestamp_us(head.slot)? / 1_000_000;
+        let ref_prefix = u32::from_le_bytes(head.block_id.as_bytes()[8..12].try_into().unwrap());
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: (head_time_sec + exp_offset_sec) as u32,
+                ref_block_num: (head.block_num & 0xffff) as u16,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str(account)?,
+                name: Name::from_str(action_name)?,
+                authorization: vec![PermissionLevel {
+                    actor: Name::from_str(actor)?,
+                    permission: Name::from_str("active")?,
+                }],
+                data,
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&fx.spec.network.chain_id, &[])?;
+        let sig = sk.sign_digest(&digest)?;
+        Ok(PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: vec![sig],
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )?)
+    }
+
+    /// Hostile-pool byte-identical block production test:
+    /// Exercises a pool combining:
+    /// 1. Default-OFF switch verification (`speculative_pending_writes: false` keeps an active
+    ///    producer inside its window on per-tx rollback, rejecting `tx2` without `tx1`).
+    /// 2. Dependent account-creation pair (`tx1: eosio->dave`, `tx2: dave->erin`), where `tx2`
+    ///    is explicitly verified to fail without `tx1`.
+    /// 3. Contract row creation (`tx3: hostile::store`, payer `eosio`) followed by a RAM-payer
+    ///    change + payload growth (`tx4: hostile::repay`, changing payer `eosio -> dave`, which
+    ///    fails without both `tx1` and `tx3`).
+    /// 4. Inline notification (`require_recipient(erin)`) + real deferred transaction scheduling
+    ///    (`send_deferred` in `tx5: hostile::sched`, storing a generated transaction object and
+    ///    billing `eosio` RAM in block #102).
+    /// 5. Full-block CPU cap boundary (`min_transaction_cpu_usage = 30_000`, `max_block_cpu_usage
+    ///    = 200_000`): `tx1..tx5` fill block #102 alongside `onblock`, while `tx6` and `tx7`
+    ///    spill cleanly (and `tx7` also exercises speculative full-block fallback) into block #103.
+    ///
+    /// Asserts exact byte-for-byte identity of `raw_signed_block`, transaction receipts, block
+    /// IDs, action Merkle roots, RAM-payer account usage, and exported v8 snapshot SHA-256 across
+    /// BOTH block #102 and block #103 vs `speculative_pending_writes = false`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_hostile_pool_byte_identical_produced_block() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        // 30 ms min tx CPU vs 200 ms block CPU cap -> onblock (30ms) + 5 txs (150ms) = 180ms
+        // fit in one block; 6th+ txs spill cleanly to the next block with deterministic receipt CPU.
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda"],
+            30_000,
+            true,
+            "prod-hostile-pool-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let (clock_on_us, clock_on) = make_atomic_clock(boot_us);
+        let (clock_default_off_us, clock_default_off) = make_atomic_clock(boot_us);
+
+        let prod_on = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("hostile-on"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_on,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Active producer with default `speculative_pending_writes: false`: proves the switch
+        // defaults OFF even inside the active production window, and produces the reference
+        // blocks from the exact same seeded pool.
+        let prod_off = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("hostile-off"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: clock_default_off,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Setup block #101 (slot 1001): create `hostile`, grant `hostile@eosio.code` on its
+        // `active` permission (so `send_deferred` can authorize `hostile@active`), and deploy
+        // `hostile_contract_wasm` identically on both nodes.
+        let head0 = prod_on.head_state().await?;
+        let create_hostile = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "hostile", 120)?;
+        let hostile_active_auth = antelope_chain::Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: sk.public_key(),
+                weight: 1,
+            }],
+            accounts: vec![antelope_chain::PermissionLevelWeight {
+                permission: PermissionLevel {
+                    actor: Name::from_str("hostile")?,
+                    permission: Name::from_str("eosio.code")?,
+                },
+                weight: 1,
+            }],
+            waits: Vec::new(),
+        };
+        let mut updateauth_data = Name::from_str("hostile")?.to_fc_bytes()?;
+        updateauth_data.extend(Name::from_str("active")?.to_fc_bytes()?);
+        updateauth_data.extend(Name::from_str("owner")?.to_fc_bytes()?);
+        updateauth_data.extend(hostile_active_auth.to_fc_bytes()?);
+        let grant_code_auth = sign_action_trx(
+            &fx,
+            &sk,
+            &head0,
+            "eosio",
+            "updateauth",
+            "hostile",
+            updateauth_data,
+            120,
+        )?;
+        let wasm = hostile_contract_wasm();
+        let mut setcode_data = Name::from_str("hostile")?.to_fc_bytes()?;
+        setcode_data.extend_from_slice(&[0u8, 0u8]);
+        setcode_data.extend(VarUint32(wasm.len() as u32).to_fc_bytes()?);
+        setcode_data.extend(wasm);
+        let deploy_hostile = sign_action_trx(
+            &fx,
+            &sk,
+            &head0,
+            "eosio",
+            "setcode",
+            "hostile",
+            setcode_data,
+            120,
+        )?;
+        assert_eq!(
+            prod_on
+                .seed_mempool_for_test(vec![create_hostile, grant_code_auth, deploy_hostile])
+                .await?,
+            3
+        );
+        let setup_blk = prod_on
+            .produce_block_for_slot(Some(BlockSlot::new(1_001)))
+            .await?
+            .context("setup block #101")?;
+        assert_eq!(setup_blk.signed_block.transactions.len(), 3);
+        prod_off.apply_raw_block(setup_blk.raw_signed_block).await?;
+
+        // Park both nodes inside slot 1002's production window (200 ms before start time).
+        let slot_1002 = BlockSlot::new(1_002);
+        let slot_1003 = BlockSlot::new(1_003);
+        let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
+        clock_on_us.store(start_1002_us - 200_000, Ordering::SeqCst);
+        clock_default_off_us.store(start_1002_us - 200_000, Ordering::SeqCst);
+
+        let head101 = prod_on.head_state().await?;
+        let head101_sec = timing.slot_to_timestamp_us(head101.slot)? / 1_000_000;
+        let ref_prefix = u32::from_le_bytes(head101.block_id.as_bytes()[8..12].try_into().unwrap());
+
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "dave", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head101, "dave", "erin", 120)?;
+        let tx3 = sign_action_trx(&fx, &sk, &head101, "hostile", "store", "eosio", vec![], 120)?;
+        let tx4 = sign_action_trx(&fx, &sk, &head101, "hostile", "repay", "dave", vec![], 120)?;
+        let deferred_inner = Transaction {
+            header: TransactionHeader {
+                expiration: (head101_sec + 120) as u32,
+                ref_block_num: (head101.block_num & 0xffff) as u16,
+                ref_block_prefix: ref_prefix,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: Name::from_str("hostile")?,
+                name: Name::from_str("noop")?,
+                authorization: vec![PermissionLevel {
+                    actor: Name::from_str("hostile")?,
+                    permission: Name::from_str("active")?,
+                }],
+                data: Vec::new(),
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let tx5 = sign_action_trx(
+            &fx,
+            &sk,
+            &head101,
+            "hostile",
+            "sched",
+            "eosio",
+            deferred_inner.to_fc_bytes()?,
+            120,
+        )?;
+        let tx6 = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "spilla", 120)?;
+        let tx7 = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "spillb", 120)?;
+
+        let client = reqwest::Client::new();
+        let on_base = format!("http://{}/v1/chain", prod_on.http_local_addr().unwrap());
+        let off_base = format!("http://{}/v1/chain", prod_off.http_local_addr().unwrap());
+
+        // Verify failure-only-without-predecessor: both `tx2` and `tx4` fail on `prod_off`
+        // (default `speculative_pending_writes: false`) without their predecessors.
+        let (s_tx2_no_pred, _) =
+            post_chain_api(&client, &off_base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_ne!(s_tx2_no_pred, 202, "tx2 must fail without predecessor tx1");
+        let (s_tx4_no_pred, _) =
+            post_chain_api(&client, &off_base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_ne!(
+            s_tx4_no_pred, 202,
+            "tx4 must fail without predecessors tx1+tx3"
+        );
+        let probe_off_before = prod_off.speculative_state_probe_for_test().await?;
+        assert!(
+            !probe_off_before.keeps_speculative_writes && !probe_off_before.has_speculative_block,
+            "default speculative_pending_writes = false must keep writes off even inside window"
+        );
+
+        // Push the entire hostile pool [tx1..=tx7] over HTTP to `prod_on`:
+        // - tx1..tx6 keep writes in the speculative pending block (6 * 30ms = 180ms <= 200ms)
+        // - tx7 hits speculative full-block CPU exhaustion (210ms > 200ms) and queues via
+        //   rolled-back fallback!
+        let hostile_pool = vec![
+            tx1.clone(),
+            tx2.clone(),
+            tx3.clone(),
+            tx4.clone(),
+            tx5.clone(),
+            tx6.clone(),
+            tx7.clone(),
+        ];
+        for (idx, tx) in hostile_pool.iter().enumerate() {
+            let (status, body) =
+                post_chain_api(&client, &on_base, "send_transaction", packed_json(tx)?).await?;
+            assert_eq!(status, 202, "prod_on tx{} rejected: {body}", idx + 1);
+        }
+        let probe_on_open = prod_on.speculative_state_probe_for_test().await?;
+        assert!(probe_on_open.has_speculative_block);
+        assert_eq!(probe_on_open.undo_depth, 1);
+
+        // Seed the exact same hostile pool into `prod_off` (switch OFF, no pending block open).
+        assert_eq!(prod_off.seed_mempool_for_test(hostile_pool).await?, 7);
+        let probe_off_seeded = prod_off.speculative_state_probe_for_test().await?;
+        assert!(!probe_off_seeded.has_speculative_block);
+        assert_eq!(probe_off_seeded.undo_depth, 0);
+
+        // Produce block #102 (slot 1002): onblock (30ms) + tx1..tx5 (150ms) = 180ms fit;
+        // tx6 and tx7 hit the full-block CPU boundary and spill cleanly.
+        let blk102_on = prod_on
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("prod_on block #102")?;
+        let blk102_off = prod_off
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("prod_off block #102")?;
+
+        assert_eq!(
+            blk102_on.signed_block.transactions.len(),
+            5,
+            "block #102 must pack tx1..tx5 and spill tx6+tx7 at the block CPU boundary"
+        );
+        assert_eq!(
+            blk102_on.signed_block.transactions,
+            blk102_off.signed_block.transactions
+        );
+        assert_eq!(
+            blk102_on.detailed.outcome.block_id,
+            blk102_off.detailed.outcome.block_id
+        );
+        assert_eq!(
+            blk102_on.detailed.outcome.action_mroot,
+            blk102_off.detailed.outcome.action_mroot
+        );
+        assert_eq!(
+            blk102_on.raw_signed_block, blk102_off.raw_signed_block,
+            "hostile-pool block #102 must be byte-identical with switch ON vs OFF"
+        );
+
+        // Verify RAM-payer change (`eosio -> dave`) matches identically across both nodes.
+        for acct in ["eosio", "dave"] {
+            let (s_on, b_on) = post_chain_api(
+                &client,
+                &on_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            let (s_off, b_off) = post_chain_api(
+                &client,
+                &off_base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(s_on, 200);
+            assert_eq!(s_off, 200);
+            assert_eq!(
+                b_on["ram_usage"], b_off["ram_usage"],
+                "RAM usage for {acct} after RAM-payer change must match identically"
+            );
+            if acct == "dave" {
+                let ram = b_on["ram_usage"].as_u64().unwrap_or(0);
+                assert!(
+                    ram > 0,
+                    "dave must be billed RAM for the updated row after RAM-payer change"
+                );
+            }
+        }
+
+        let snap102_on = prod_on
+            .export_snapshot_now(Some(tmp.path().join("hostile_102_on.bin")))
+            .await?;
+        let snap102_off = prod_off
+            .export_snapshot_now(Some(tmp.path().join("hostile_102_off.bin")))
+            .await?;
+        assert_eq!(
+            snap102_on.uncompressed_sha256,
+            snap102_off.uncompressed_sha256
+        );
+
+        // Produce block #103 (slot 1003): executes the spilled `tx6` and `tx7` cleanly.
+        let blk103_on = prod_on
+            .produce_block_for_slot(Some(slot_1003))
+            .await?
+            .context("prod_on block #103")?;
+        let blk103_off = prod_off
+            .produce_block_for_slot(Some(slot_1003))
+            .await?
+            .context("prod_off block #103")?;
+
+        assert_eq!(
+            blk103_on.signed_block.transactions.len(),
+            2,
+            "block #103 must include spilled tx6 + tx7"
+        );
+        assert_eq!(
+            blk103_on.signed_block.transactions,
+            blk103_off.signed_block.transactions
+        );
+        assert_eq!(
+            blk103_on.raw_signed_block, blk103_off.raw_signed_block,
+            "spill block #103 must be byte-identical with switch ON vs OFF"
+        );
+
+        let snap103_on = prod_on
+            .export_snapshot_now(Some(tmp.path().join("hostile_103_on.bin")))
+            .await?;
+        let snap103_off = prod_off
+            .export_snapshot_now(Some(tmp.path().join("hostile_103_off.bin")))
+            .await?;
+        assert_eq!(
+            snap103_on.uncompressed_sha256,
+            snap103_off.uncompressed_sha256
+        );
+
+        for node in [&prod_on, &prod_off] {
+            let post = node.speculative_state_probe_for_test().await?;
+            assert!(!post.has_speculative_block);
+            assert_eq!(post.undo_depth, 0);
+        }
+
+        for node in [prod_on, prod_off] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Push-in-flight when a production slot is due or coming due:
+    /// 1. A default-config producer (`speculative_pending_writes = false`) MUST still accept and
+    ///    queue (`202`) incoming pushes even when its production slot is already due (matching
+    ///    canonical `main` behavior — never shedding incoming pushes at a due slot).
+    /// 2. An active producer with `speculative_pending_writes = true` receiving a push inside the
+    ///    50 ms guard window concurrently with the slot becoming due runs zero rebuild candidates,
+    ///    accepts and queues (`202`) the push cleanly, and produces on time with zero deadline
+    ///    overrun and exact `undo_depth` invariant.
+    /// 3. A spinning WASM transaction (`hostile::spin`, which writes row 99 via `db_store_i64`
+    ///    before spinning until its normal `max_transaction_time`) arriving near slot 1003 rolls
+    ///    back its dirty write cleanly at its timeout, leaks zero rows, leaves `undo_depth == 0`,
+    ///    and lets slot 1003 produce on time with zero deadline overrun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_push_in_flight_when_slot_comes_due() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build_with_options(
+            tmp.path(),
+            &["proda"],
+            100,
+            false,
+            "prod-push-inflight-v8.bin",
+        );
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+        let (clock_default_us, wall_clock_default) = make_atomic_clock(boot_us);
+
+        let runtime_options = ProducerRuntimeOptions {
+            max_transaction_time: 20,
+            ..ProducerRuntimeOptions::default()
+        };
+
+        let prod_default = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("push-inflight-default"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: false,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: wall_clock_default,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        // Suppress periodic background ticks on `prod_default` while keeping
+        // `production_loop_enabled = true` and `paused = false` on the writer, so step 1
+        // deterministically executes `defdue` while slot 1002 is already due and unproduced.
+        prod_default.set_suppress_production_ticks_for_test(true);
+
+        let prod = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("push-inflight"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                runtime_options,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // Setup block #101 (slot 1001): create `hostile` and deploy `hostile_contract_wasm`.
+        let head0 = prod.head_state().await?;
+        let create_hostile = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "hostile", 120)?;
+        let wasm = hostile_contract_wasm();
+        let mut setcode_data = Name::from_str("hostile")?.to_fc_bytes()?;
+        setcode_data.extend_from_slice(&[0u8, 0u8]);
+        setcode_data.extend(VarUint32(wasm.len() as u32).to_fc_bytes()?);
+        setcode_data.extend(wasm);
+        let deploy_hostile = sign_action_trx(
+            &fx,
+            &sk,
+            &head0,
+            "eosio",
+            "setcode",
+            "hostile",
+            setcode_data,
+            120,
+        )?;
+        assert_eq!(
+            prod.seed_mempool_for_test(vec![create_hostile, deploy_hostile])
+                .await?,
+            2
+        );
+        let setup_blk = prod
+            .produce_block_for_slot(Some(BlockSlot::new(1_001)))
+            .await?
+            .context("setup block #101")?;
+        assert_eq!(setup_blk.signed_block.transactions.len(), 2);
+        prod_default
+            .apply_raw_block(setup_blk.raw_signed_block)
+            .await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", prod.http_local_addr().unwrap());
+        let default_base = format!(
+            "http://{}/v1/chain",
+            prod_default.http_local_addr().unwrap()
+        );
+
+        let slot_1002 = BlockSlot::new(1_002);
+        let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
+        let head101 = prod.head_state().await?;
+
+        // 1. Default-config producer (`speculative_pending_writes = false`,
+        //    `production_loop_enabled = true`, unpaused): even when its production slot 1002 is
+        //    already due (`now_us >= start_1002_us`) and STILL unproduced (`head_block_num ==
+        //    101`, `head_slot == 1001`), an incoming push is accepted and queued (`202`), never
+        //    shed by a pushed-tx production cutoff, and then lands in block #102.
+        clock_default_us.store(start_1002_us + 50_000, Ordering::SeqCst);
+        let head_def_before = prod_default.head_state().await?;
+        assert_eq!(head_def_before.block_num, 101);
+        assert_eq!(head_def_before.slot, BlockSlot::new(1_001));
+        let default_due_tx = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "defdue", 120)?;
+        let (def_status, def_body) = post_chain_api(
+            &client,
+            &default_base,
+            "send_transaction",
+            packed_json(&default_due_tx)?,
+        )
+        .await?;
+        assert_eq!(
+            def_status, 202,
+            "default-config producer must accept and queue push when slot is already due: {def_body}"
+        );
+        // Confirm slot 1002 was STILL unproduced when `defdue` executed (zero race with
+        // background production and no fallback to slot 1003).
+        let head_def_after_push = prod_default.head_state().await?;
+        assert_eq!(
+            head_def_after_push.block_num, 101,
+            "slot 1002 must still be unproduced immediately after defdue returns 202"
+        );
+        assert_eq!(head_def_after_push.slot, BlockSlot::new(1_001));
+        let blk102_def = prod_default
+            .produce_block_for_slot(Some(slot_1002))
+            .await?
+            .context("default producer slot 1002")?;
+        assert_eq!(blk102_def.detailed.outcome.block_num, 102);
+        assert_eq!(
+            blk102_def.signed_block.transactions.len(),
+            1,
+            "defdue must be canonically included in block #102"
+        );
+        let (s_def_acct, def_acct_body) = post_chain_api(
+            &client,
+            &default_base,
+            "get_account",
+            serde_json::json!({ "account_name": "defdue" }),
+        )
+        .await?;
+        assert_eq!(
+            s_def_acct, 200,
+            "defdue must exist canonically after block #102: {def_acct_body}"
+        );
+        let def_probe = prod_default.speculative_state_probe_for_test().await?;
+        assert!(!def_probe.has_speculative_block);
+        assert_eq!(def_probe.undo_depth, 0);
+
+        // 2. Active producer (`speculative_pending_writes = true`): concurrent valid push arriving
+        //    inside the 50 ms guard window right as slot 1002 comes due runs zero rebuild
+        //    candidates, is accepted and queued (`202`), and slot 1002 produces cleanly.
+        let mut seeded = Vec::new();
+        for i in 0..12u32 {
+            let acct = format!("infl{}", (b'a' + (i as u8)) as char);
+            seeded.push(sign_newaccount_trx(
+                &fx, &sk, &head101, "eosio", &acct, 120,
+            )?);
+        }
+        assert_eq!(prod.seed_mempool_for_test(seeded).await?, 12);
+
+        clock_us.store(start_1002_us - 5_000, Ordering::SeqCst);
+        let inflight_tx = sign_newaccount_trx(&fx, &sk, &head101, "eosio", "inflok", 120)?;
+        let push_task = {
+            let client = client.clone();
+            let base = base.clone();
+            let payload = packed_json(&inflight_tx)?;
+            tokio::spawn(async move {
+                post_chain_api(&client, &base, "send_transaction", payload).await
+            })
+        };
+        // Immediately fire slot 1002 while the HTTP push is in flight.
+        clock_us.store(start_1002_us, Ordering::SeqCst);
+        let (push_status, push_body) = push_task.await??;
+        assert_eq!(
+            push_status, 202,
+            "concurrent valid push inside guard window must be accepted and queued: {push_body}"
+        );
+
+        let started_1002 = Instant::now();
+        loop {
+            if prod.head_state().await?.slot >= slot_1002 {
+                break;
+            }
+            assert!(
+                started_1002.elapsed() < Duration::from_secs(2),
+                "timed out waiting for slot 1002 production"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let probe_1002 = prod.speculative_state_probe_for_test().await?;
+        assert_eq!(probe_1002.speculative_rebuild_attempts, 0);
+        assert_eq!(probe_1002.produced_blocks_past_deadline_total, 0);
+        assert_eq!(
+            probe_1002.undo_depth,
+            usize::from(probe_1002.has_speculative_block),
+            "exact undo_depth invariant must hold regardless of push/slot race order"
+        );
+
+        // 3. Spinning WASM push arriving inside the guard window before slot 1003 (normal
+        //    `max_transaction_time = 20 ms`): aborts and rolls back its dirty `db_store_i64` write
+        //    at its normal transaction timeout, leaks zero state, and slot 1003 produces cleanly
+        //    with `undo_depth == 0`, zero deadline overrun, and `inflok` + `aftersp` included.
+        let slot_1003 = BlockSlot::new(1_003);
+        let start_1003_us = production_round_block_start_time_us(&timing, effort_us, slot_1003)?;
+        let head102 = prod.head_state().await?;
+        let good_tx = sign_newaccount_trx(&fx, &sk, &head102, "eosio", "aftersp", 120)?;
+        assert_eq!(prod.seed_mempool_for_test(vec![good_tx]).await?, 1);
+
+        clock_us.store(start_1003_us - 15_000, Ordering::SeqCst);
+        let spin_tx = sign_action_trx(&fx, &sk, &head102, "hostile", "spin", "eosio", vec![], 120)?;
+        let (spin_status, spin_body) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&spin_tx)?).await?;
+        assert_ne!(
+            spin_status, 202,
+            "spinning tx must abort at its transaction time limit: {spin_body}"
+        );
+        clock_us.store(start_1003_us, Ordering::SeqCst);
+
+        let started_1003 = Instant::now();
+        loop {
+            if prod.head_state().await?.slot >= slot_1003 {
+                break;
+            }
+            assert!(
+                started_1003.elapsed() < Duration::from_secs(2),
+                "timed out waiting for slot 1003 production after spinning push"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let probe_1003 = prod.speculative_state_probe_for_test().await?;
+        assert_eq!(
+            probe_1003.produced_blocks_past_deadline_total, 0,
+            "spinning push must not cause block production to miss its deadline"
+        );
+        assert!(!probe_1003.has_speculative_block);
+        assert_eq!(probe_1003.undo_depth, 0);
+
+        // Verify both `inflok` (queued during step 2) and `aftersp` were canonically produced,
+        // and the rolled-back `spin` row 99 never leaked.
+        for acct in ["inflok", "aftersp"] {
+            let (s_acct, acct_body) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(
+                s_acct, 200,
+                "{acct} must be canonically included: {acct_body}"
+            );
+        }
+        let (s_rows, rows_body) = post_chain_api(
+            &client,
+            &base,
+            "get_table_rows",
+            serde_json::json!({
+                "code": "hostile",
+                "scope": "hostile",
+                "table": "hostile",
+                "json": false,
+                "limit": 10
+            }),
+        )
+        .await?;
+        assert_eq!(s_rows, 200, "{rows_body}");
+        assert_eq!(
+            rows_body["rows"].as_array().map(Vec::len),
+            Some(0),
+            "rolled-back spin write must never leak into state: {rows_body}"
+        );
+
+        for node in [prod_default, prod] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Verifies:
+    /// 1. Live timer-driven production (without manual explicit-slot calls) with an open
+    ///    speculative pending block aborts cleanly and includes dependent transactions.
+    /// 2. Consecutive blocks in one round (`slot 1001` -> `slot 1002`) keep pending writes
+    ///    between blocks so dependent pairs pushed mid-round land cleanly in the consecutive block.
+    /// 3. Host-abort regression check: `produce_block_in_writer` clears host-side
+    ///    `pending_block_rebuild_cursor` / `pending_block_rebuild_backoff` /
+    ///    `speculative_rebuild_pending` (which the controller's own abort alone does not clear).
+    /// 4. `read_mode = "irreversible"` NEVER opens a speculative pending block even on an active
+    ///    producer with `[producer].speculative_pending_writes = true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_production_window_timer_driven_consecutive_blocks_host_abort_and_irreversible_exclusion()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+        let effort_us = crate::producer::default_produce_block_cpu_effort_us(&timing);
+        let boot_us = timing.slot_to_timestamp_us(BlockSlot::new(996))?;
+
+        let (clock_us, wall_clock) = make_atomic_clock(boot_us);
+        let prod = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("timer-consec"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Head,
+                wall_clock,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        // `read_mode = "irreversible"` producer with `speculative_pending_writes: true` must
+        // NEVER keep speculative writes or open a pending block.
+        let (clock_irr_us, clock_irr) = make_atomic_clock(boot_us);
+        let prod_irr = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("prod-irreversible"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: true,
+                speculative_pending_writes: true,
+                vote_only_when_live: false,
+                http_read_mode: HttpReadMode::Irreversible,
+                wall_clock: clock_irr,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let slot_1001 = BlockSlot::new(1_001);
+        let slot_1002 = BlockSlot::new(1_002);
+        let slot_1003 = BlockSlot::new(1_003);
+        let start_1001_us = production_round_block_start_time_us(&timing, effort_us, slot_1001)?;
+        let start_1002_us = production_round_block_start_time_us(&timing, effort_us, slot_1002)?;
+        let start_1003_us = production_round_block_start_time_us(&timing, effort_us, slot_1003)?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", prod.http_local_addr().unwrap());
+        let irr_base = format!("http://{}/v1/chain", prod_irr.http_local_addr().unwrap());
+
+        // Check irreversible exclusion inside the active slot 1001 window.
+        clock_irr_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+        let head_irr = prod_irr.head_state().await?;
+        let irr_tx1 = sign_newaccount_trx(&fx, &sk, &head_irr, "eosio", "irra", 120)?;
+        let irr_tx2 = sign_newaccount_trx(&fx, &sk, &head_irr, "irra", "irrb", 120)?;
+        let (s1, b1) = post_chain_api(
+            &client,
+            &irr_base,
+            "send_transaction",
+            packed_json(&irr_tx1)?,
+        )
+        .await?;
+        assert_eq!(s1, 202, "{b1}");
+        let (s2, b2) = post_chain_api(
+            &client,
+            &irr_base,
+            "send_transaction",
+            packed_json(&irr_tx2)?,
+        )
+        .await?;
+        assert_ne!(
+            s2, 202,
+            "irreversible read_mode must never keep pending writes: {b2}"
+        );
+        let probe_irr = prod_irr.speculative_state_probe_for_test().await?;
+        assert!(!probe_irr.in_active_production_window);
+        assert!(!probe_irr.keeps_speculative_writes);
+        assert!(!probe_irr.has_speculative_block);
+        assert_eq!(probe_irr.undo_depth, 0);
+
+        // 1. Timer-driven block 1001 with an open pending block (dependent pair consec1 -> consec2).
+        clock_us.store(start_1001_us - 200_000, Ordering::SeqCst);
+        let head0 = prod.head_state().await?;
+        let tx1 = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "consec1", 120)?;
+        let tx2 = sign_newaccount_trx(&fx, &sk, &head0, "consec1", "consec2", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx1)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx2)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open_1 = prod.speculative_state_probe_for_test().await?;
+        assert!(probe_open_1.has_speculative_block);
+        assert_eq!(probe_open_1.undo_depth, 1);
+
+        // Advance clock to slot 1001 start time -> live production timer fires automatically.
+        clock_us.store(start_1001_us, Ordering::SeqCst);
+        let deadline_1 = Instant::now() + Duration::from_secs(2);
+        while prod.head_state().await?.slot < slot_1001 {
+            assert!(
+                Instant::now() < deadline_1,
+                "timer did not produce slot 1001"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(prod.head_state().await?.slot, slot_1001);
+        let probe_after_1 = prod.speculative_state_probe_for_test().await?;
+        assert!(!probe_after_1.has_speculative_block);
+        assert_eq!(probe_after_1.undo_depth, 0);
+        assert!(
+            probe_after_1.keeps_speculative_writes,
+            "producer stays in active production window for consecutive slot 1002"
+        );
+        for acct in ["consec1", "consec2"] {
+            let (s, _) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(s, 200, "{acct} must be canonically included in slot 1001");
+        }
+
+        // 2. Consecutive block 1002 in the same round: push dependent pair (consec2 -> consec3
+        //    -> consec4) while parked between slot 1001 and slot 1002, then let timer produce 1002.
+        let head1 = prod.head_state().await?;
+        let tx3 = sign_newaccount_trx(&fx, &sk, &head1, "consec2", "consec3", 120)?;
+        let tx4 = sign_newaccount_trx(&fx, &sk, &head1, "consec3", "consec4", 120)?;
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx3)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post_chain_api(&client, &base, "send_transaction", packed_json(&tx4)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_open_2 = prod.speculative_state_probe_for_test().await?;
+        assert!(probe_open_2.has_speculative_block);
+        assert_eq!(probe_open_2.undo_depth, 1);
+
+        clock_us.store(start_1002_us, Ordering::SeqCst);
+        let deadline_2 = Instant::now() + Duration::from_secs(2);
+        while prod.head_state().await?.slot < slot_1002 {
+            assert!(
+                Instant::now() < deadline_2,
+                "timer did not produce slot 1002"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(prod.head_state().await?.slot, slot_1002);
+        for acct in ["consec3", "consec4"] {
+            let (s, _) = post_chain_api(
+                &client,
+                &base,
+                "get_account",
+                serde_json::json!({ "account_name": acct }),
+            )
+            .await?;
+            assert_eq!(s, 200, "{acct} must be canonically included in slot 1002");
+        }
+
+        // 3. Host-abort regression check: leave a live `pending_block_rebuild_cursor` on the
+        //    writer before slot 1003 fires, then assert `produce_block_in_writer` clears host-side
+        //    cursor & backoff state (controller abort alone would leave `has_rebuild_cursor == true`).
+        let head2 = prod.head_state().await?;
+        let seed_a = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcura", 120)?;
+        let seed_b = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcurb", 120)?;
+        let seed_c = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcurc", 120)?;
+        assert_eq!(
+            prod.seed_mempool_for_test(vec![seed_a, seed_b, seed_c])
+                .await?,
+            3
+        );
+        prod.set_rebuild_pass_budget_for_test(Some(Duration::from_nanos(1)))
+            .await?;
+        let trig = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "hcurd", 120)?;
+        let (s, b) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&trig)?).await?;
+        assert_eq!(s, 202, "{b}");
+        let probe_with_cursor = prod.speculative_state_probe_for_test().await?;
+        assert!(
+            probe_with_cursor.has_rebuild_cursor,
+            "1ns pass budget must arm host-side pending_block_rebuild_cursor before production"
+        );
+        assert!(probe_with_cursor.has_speculative_block);
+
+        // Fire slot 1003 via the live timer: host abort must clear cursor, backoff, and pending block.
+        prod.set_rebuild_pass_budget_for_test(None).await?;
+        clock_us.store(start_1003_us, Ordering::SeqCst);
+        let deadline_3 = Instant::now() + Duration::from_secs(2);
+        while prod.head_state().await?.slot < slot_1003 {
+            assert!(
+                Instant::now() < deadline_3,
+                "timer did not produce slot 1003"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let probe_after_3 = prod.speculative_state_probe_for_test().await?;
+        assert!(
+            !probe_after_3.has_rebuild_cursor,
+            "produce_block_in_writer host abort must clear pending_block_rebuild_cursor"
+        );
+        assert!(
+            !probe_after_3.has_rebuild_backoff,
+            "produce_block_in_writer host abort must clear pending_block_rebuild_backoff"
+        );
+        assert!(!probe_after_3.speculative_rebuild_pending);
+        assert!(!probe_after_3.has_speculative_block);
+        assert_eq!(probe_after_3.undo_depth, 0);
+        assert_eq!(probe_after_3.produced_blocks_past_deadline_total, 0);
+
+        for node in [prod, prod_irr] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// End-to-end HTTP + `NodeRuntime` verification of Spring-compatible
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`):
+    /// - Refuses producer and `read_mode = "irreversible"` configurations at startup.
+    /// - Rejects `expiration > now + max_expiration` with `3040006` (`tx_exp_too_far_exception`).
+    /// - Holds `retry_trx_num_blocks = 0` until block B is applied and resolves `202` with the
+    ///   in-block trace (rejecting concurrent duplicate `tx_id` with `409` `tx_duplicate`).
+    /// - Holds `retry_trx_num_blocks = 2` through blocks B and B+1, resolving `202` at B+2.
+    /// - Holds `retry_trx_num_blocks = null` (LIB mode) across reversible blocks and resolves
+    ///   `202` once LIB reaches the inclusion block.
+    /// - Expires an unseen transaction via wall-clock LIB-stall sweep (`3040005`
+    ///   `expired_tx_exception`) even with no further blocks arriving.
+    /// - Exports accurate `antelope_trx_retry_*` Prometheus metrics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_trx_end_to_end_http_and_runtime() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+
+        let bls_pub = antelope_crypto::bls_public_key_to_str(&fx.finalizer_key.public_key());
+        let bls_priv = antelope_crypto::bls_secret_key_to_str(fx.finalizer_key.as_bytes());
+        let bls_provider = format!("{bls_pub}=KEY:{bls_priv}");
+
+        let retry_cfg = crate::trx_retry::TrxRetryConfig {
+            max_storage_bytes: 64 * 1024 * 1024,
+            retry_interval: Duration::from_secs(20),
+            max_expiration: Duration::from_secs(120),
+            max_tracked_transactions: 16,
+            wall_clock_expiry_grace: Duration::from_secs(2),
+            ..crate::trx_retry::TrxRetryConfig::default()
+        };
+
+        // 1. Startup validation rejects producer and irreversible nodes with retry enabled.
+        let prod_reject = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("retry-prod-reject"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                trx_retry: retry_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await;
+        assert!(
+            prod_reject.is_err(),
+            "producer node with trx_retry enabled must fail startup"
+        );
+
+        let irr_reject = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("retry-irr-reject"), &fx, true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Irreversible,
+                trx_retry: retry_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await;
+        assert!(
+            irr_reject.is_err(),
+            "irreversible node with trx_retry enabled must fail startup"
+        );
+
+        // 2. Start producer+finalizer node (steps blocks explicitly) + non-producer HTTP API node
+        //    with `trx_retry` enabled and monitor listener attached.
+        let prod = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("retry-prod"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone(), bls_provider],
+                safety_file: Some(tmp.path().join("retry-prod-safety.dat")),
+                allow_non_durable_safety_store: true,
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let head0 = prod.head_state().await?;
+        let head0_time_us = timing.slot_to_timestamp_us(head0.slot)?;
+        let (api_clock_us, api_wall_clock) = make_atomic_clock(head0_time_us);
+
+        let mut api_cfg = make_runtime_cfg(tmp.path().join("retry-api"), &fx, true);
+        api_cfg.monitor_listen = Some("127.0.0.1:0".parse()?);
+        let api_node = NodeRuntime::start_with_producer(
+            api_cfg,
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Head,
+                wall_clock: api_wall_clock,
+                trx_retry: retry_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1/chain", api_node.http_local_addr().unwrap());
+        let monitor_addr = api_node.monitor_local_addr().unwrap();
+
+        // 3. Expiration > now + max_expiration (120s) rejected with 3040006 before execution.
+        let tx_far = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "rtryfar", 200)?;
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction2",
+            serde_json::json!({
+                "retry_trx": true,
+                "retry_trx_num_blocks": 0,
+                "transaction": packed_json(&tx_far)?,
+            }),
+        )
+        .await?;
+        assert_eq!(st, 500, "{body}");
+        assert_eq!(body["error"]["code"], 3_040_006, "{body}");
+        assert_eq!(body["error"]["name"], "tx_exp_too_far_exception", "{body}");
+
+        // 4. `retry_trx_num_blocks = 0`: holds open until included in block B, rejects duplicate.
+        let tx_a = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "rtrya", 60)?;
+        let tx_a_json = packed_json(&tx_a)?;
+        let c_a = client.clone();
+        let b_a = base.clone();
+        let payload_a = serde_json::json!({
+            "retry_trx": true,
+            "retry_trx_num_blocks": 0,
+            "transaction": tx_a_json,
+        });
+        let req_a = tokio::spawn(async move {
+            post_chain_api(&c_a, &b_a, "send_transaction2", payload_a).await
+        });
+
+        // Wait until `api_node` tracks `tx_a` in its mempool/retry tracker.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_a not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !req_a.is_finished(),
+            "retry_trx_num_blocks=0 must hold until block inclusion"
+        );
+
+        // Concurrent duplicate `tx_a` is rejected immediately (never hangs!).
+        let (dup_st, dup_body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction2",
+            serde_json::json!({
+                "retry_trx": true,
+                "retry_trx_num_blocks": 0,
+                "transaction": packed_json(&tx_a)?,
+            }),
+        )
+        .await?;
+        assert_eq!(dup_st, 409, "{dup_body}");
+        assert_eq!(dup_body["error"]["code"], 3_040_008, "{dup_body}");
+        assert_eq!(dup_body["error"]["name"], "tx_duplicate", "{dup_body}");
+
+        // Include `tx_a` in a produced block and apply to `api_node`.
+        let mut next_slot = head0.slot.as_u32() + 1;
+        let _ = prod.push_transaction(tx_a.clone(), false).await?;
+        let blk_a = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block containing tx_a")?;
+        next_slot += 1;
+        let blk_a_num = blk_a.signed_block.block_num();
+        api_node.apply_raw_block(blk_a.raw_signed_block).await?;
+
+        let (st_a, body_a) = tokio::time::timeout(Duration::from_secs(5), req_a)
+            .await
+            .context("tx_a waiter timed out")???;
+        assert_eq!(st_a, 202, "{body_a}");
+        assert_eq!(
+            body_a["processed"]["block_num"].as_u64(),
+            Some(u64::from(blk_a_num)),
+            "must return in-block trace for block {blk_a_num}: {body_a}"
+        );
+
+        // 5. `retry_trx_num_blocks = 2`: stays held at B and B+1, resolves 202 at B+2.
+        let head1 = api_node.head_state().await?;
+        let tx_b = sign_newaccount_trx(&fx, &sk, &head1, "eosio", "rtryb", 60)?;
+        let c_b = client.clone();
+        let b_b = base.clone();
+        let payload_b = serde_json::json!({
+            "retry_trx": true,
+            "retry_trx_num_blocks": 2,
+            "transaction": packed_json(&tx_b)?,
+        });
+        let req_b = tokio::spawn(async move {
+            post_chain_api(&c_b, &b_b, "send_transaction2", payload_b).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_b not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = prod.push_transaction(tx_b.clone(), false).await?;
+        let blk_b = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block containing tx_b")?;
+        next_slot += 1;
+        let blk_b_num = blk_b.signed_block.block_num();
+        api_node.apply_raw_block(blk_b.raw_signed_block).await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!req_b.is_finished(), "num_blocks=2 must still hold at B");
+
+        let blk_b1 = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block B+1")?;
+        next_slot += 1;
+        api_node.apply_raw_block(blk_b1.raw_signed_block).await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!req_b.is_finished(), "num_blocks=2 must still hold at B+1");
+
+        let blk_b2 = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block B+2")?;
+        next_slot += 1;
+        api_node.apply_raw_block(blk_b2.raw_signed_block).await?;
+
+        let (st_b, body_b) = tokio::time::timeout(Duration::from_secs(5), req_b)
+            .await
+            .context("tx_b waiter timed out")???;
+        assert_eq!(st_b, 202, "{body_b}");
+        assert_eq!(
+            body_b["processed"]["block_num"].as_u64(),
+            Some(u64::from(blk_b_num)),
+            "{body_b}"
+        );
+
+        // 6. `retry_trx_num_blocks = null` (LIB mode): holds across reversible blocks, resolves
+        //    once LIB reaches block C.
+        let head2 = api_node.head_state().await?;
+        let tx_c = sign_newaccount_trx(&fx, &sk, &head2, "eosio", "rtryc", 60)?;
+        let c_c = client.clone();
+        let b_c = base.clone();
+        let payload_c = serde_json::json!({
+            "retry_trx": true,
+            "transaction": packed_json(&tx_c)?,
+        });
+        let req_c = tokio::spawn(async move {
+            post_chain_api(&c_c, &b_c, "send_transaction2", payload_c).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_c not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = prod.push_transaction(tx_c.clone(), false).await?;
+        let blk_c = prod
+            .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+            .await?
+            .context("expected block containing tx_c")?;
+        next_slot += 1;
+        let blk_c_num = blk_c.signed_block.block_num();
+        api_node.apply_raw_block(blk_c.raw_signed_block).await?;
+        assert!(
+            api_node.head_state().await?.last_irreversible_block_num < blk_c_num,
+            "block C should initially be reversible"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !req_c.is_finished(),
+            "LIB mode must hold while block C is reversible"
+        );
+
+        // Advance blocks + Savanna votes until LIB reaches blk_c_num.
+        let mut steps = 0u32;
+        while api_node.head_state().await?.last_irreversible_block_num < blk_c_num {
+            assert!(
+                steps < 20,
+                "LIB did not advance to block C within 20 blocks"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let blk = prod
+                .produce_block_for_slot(Some(BlockSlot::new(next_slot)))
+                .await?
+                .context("expected follow-up block")?;
+            next_slot += 1;
+            api_node.apply_raw_block(blk.raw_signed_block).await?;
+            steps += 1;
+        }
+        let (st_c, body_c) = tokio::time::timeout(Duration::from_secs(5), req_c)
+            .await
+            .context("tx_c LIB waiter timed out")???;
+        assert_eq!(st_c, 202, "{body_c}");
+        assert_eq!(
+            body_c["processed"]["block_num"].as_u64(),
+            Some(u64::from(blk_c_num)),
+            "{body_c}"
+        );
+
+        // 7. Wall-clock LIB-stall expiry: submit unseen tx, advance api_clock_us past expiration +
+        //    grace with zero blocks arriving -> resolves 500 `expired_tx_exception` (3040005).
+        let head3 = api_node.head_state().await?;
+        let head3_time_us = timing.slot_to_timestamp_us(head3.slot)?;
+        api_clock_us.store(head3_time_us, Ordering::SeqCst);
+        let tx_exp = sign_newaccount_trx(&fx, &sk, &head3, "eosio", "rtryexp", 30)?;
+        let c_exp = client.clone();
+        let b_exp = base.clone();
+        let payload_exp = serde_json::json!({
+            "retry_trx": true,
+            "transaction": packed_json(&tx_exp)?,
+        });
+        let req_exp = tokio::spawn(async move {
+            post_chain_api(&c_exp, &b_exp, "send_transaction2", payload_exp).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while api_node.mempool_len().await? == 0 {
+            assert!(Instant::now() < wait_deadline, "tx_exp not queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Advance wall clock by 40s (> 30s expiration + 2s grace) without applying any blocks.
+        api_clock_us.store(head3_time_us + 40_000_000, Ordering::SeqCst);
+        let (st_exp, body_exp) = tokio::time::timeout(Duration::from_secs(5), req_exp)
+            .await
+            .context("wall-clock stall expiry waiter timed out")???;
+        assert_eq!(st_exp, 500, "{body_exp}");
+        assert_eq!(body_exp["error"]["code"], 3_040_005, "{body_exp}");
+        assert_eq!(
+            body_exp["error"]["name"], "expired_tx_exception",
+            "{body_exp}"
+        );
+
+        // 8. Client disconnect / aborted request mid-wait immediately untracks the entry via
+        //    PendingRetryTransaction::Drop -> WriterCommand::UntrackRetryTrx.
+        let head4 = api_node.head_state().await?;
+        let head4_time_us = timing.slot_to_timestamp_us(head4.slot)?;
+        api_clock_us.store(head4_time_us, Ordering::SeqCst);
+        let tx_drop = sign_newaccount_trx(&fx, &sk, &head4, "eosio", "rtrydrp", 60)?;
+        let c_drop = reqwest::Client::new();
+        let b_drop = base.clone();
+        let payload_drop = serde_json::json!({
+            "retry_trx": true,
+            "transaction": packed_json(&tx_drop)?,
+        });
+        let req_drop = tokio::spawn(async move {
+            post_chain_api(&c_drop, &b_drop, "send_transaction2", payload_drop).await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = client
+                .get(format!("http://{monitor_addr}/metrics"))
+                .send()
+                .await?
+                .text()
+                .await?;
+            if m.contains("antelope_trx_retry_tracked 1") {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "tx_drop was never tracked");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Abort the client HTTP task (closing the TCP connection mid-wait).
+        req_drop.abort();
+        let _ = req_drop.await;
+        // Wait briefly for TCP FIN -> `PendingRetryTransaction` Drop -> `UntrackRetryTrx`.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = client
+                .get(format!("http://{monitor_addr}/metrics"))
+                .send()
+                .await?
+                .text()
+                .await?;
+            if m.contains("antelope_trx_retry_tracked 0") {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "client disconnect did not untrack tx_drop promptly: {m}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 9. Verify Prometheus `/metrics` series on the monitor listener.
+        let metrics_text = client
+            .get(format!("http://{monitor_addr}/metrics"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert!(
+            metrics_text.contains("antelope_trx_retry_tracked 0"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("antelope_trx_retry_acked_total 3"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("antelope_trx_retry_expired_total 1"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("antelope_trx_retry_rejected_total 2"),
+            "{metrics_text}"
+        );
+
+        for node in [api_node, prod] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// End-to-end Savanna HTTP + runtime coverage for `POST /v1/chain/get_transaction_status`:
+    /// - Disabled by default: omitted from `/v1/node/get_supported_apis` and returns `404`
+    ///   `invalid_http_request` (`3200006`).
+    /// - Permitted on BOTH producer nodes and `read_mode = "irreversible"` nodes (unlike
+    ///   `trx_retry`).
+    /// - Startup seeds `head_*` and `irreversible_*` immediately before the first new block.
+    /// - Tracks full Spring lifecycle off-writer: `UNKNOWN` -> `LOCALLY_APPLIED` -> `IN_BLOCK`
+    ///   -> `IRREVERSIBLE`, speculative expiry `LOCALLY_APPLIED` -> `FAILED` (omitting `block_*`,
+    ///   retaining `expiration`), and Savanna fork switch `IN_BLOCK` -> `FORKED_OUT` -> `FAILED`
+    ///   (preserving prior `block_number`, `block_id`, `block_timestamp`, and `expiration`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_transaction_status_savanna_end_to_end_http_and_runtime() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+
+        let bls_pub = antelope_crypto::bls_public_key_to_str(&fx.finalizer_key.public_key());
+        let bls_priv = antelope_crypto::bls_secret_key_to_str(fx.finalizer_key.as_bytes());
+        let bls_provider = format!("{bls_pub}=KEY:{bls_priv}");
+
+        let status_cfg = crate::trx_finality_status::TrxFinalityStatusConfig {
+            max_storage_bytes: 64 * 1024 * 1024,
+            success_duration: Duration::from_secs(180),
+            failure_duration: Duration::from_secs(180),
+        };
+
+        let client = reqwest::Client::new();
+
+        // 1. Disabled node (default): route is omitted from get_supported_apis and returns 404.
+        let disabled_node = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-disabled"), &fx, true),
+            ProducerNodeConfig::default(),
+        )
+        .await?;
+        let disabled_root = format!("http://{}", disabled_node.http_local_addr().unwrap());
+        let apis: serde_json::Value = client
+            .get(format!("{disabled_root}/v1/node/get_supported_apis"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let api_list = apis["apis"].as_array().context("apis array")?;
+        assert!(
+            !api_list
+                .iter()
+                .any(|v| v.as_str() == Some("/v1/chain/get_transaction_status")),
+            "disabled node must omit get_transaction_status: {apis}"
+        );
+        let (st_404, body_404) = post_chain_api(
+            &client,
+            &format!("{disabled_root}/v1/chain"),
+            "get_transaction_status",
+            serde_json::json!({
+                "id": "1111111111111111111111111111111111111111111111111111111111111111"
+            }),
+        )
+        .await?;
+        assert_eq!(st_404, 404, "{body_404}");
+        assert_eq!(body_404["error"]["code"], 3_200_006, "{body_404}");
+        disabled_node.shutdown();
+        disabled_node.wait_stopped().await?;
+
+        // 2. Permitted on BOTH a producer node AND an `irreversible` read_mode node.
+        let prod_a = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-prod-a"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                trx_finality_status: status_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        let prod_b = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-prod-b"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone(), bls_provider],
+                safety_file: Some(tmp.path().join("tfs-prod-b-safety.dat")),
+                allow_non_durable_safety_store: true,
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let head0 = prod_a.head_state().await?;
+        let head0_time_us = timing.slot_to_timestamp_us(head0.slot)?;
+        let (api_clock_us, api_wall_clock) = make_atomic_clock(head0_time_us);
+
+        let irr_node = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-irr"), &fx, true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Irreversible,
+                wall_clock: api_wall_clock,
+                trx_finality_status: status_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let root = format!("http://{}", irr_node.http_local_addr().unwrap());
+        let base = format!("{root}/v1/chain");
+        let prod_base = format!("http://{}/v1/chain", prod_a.http_local_addr().unwrap());
+
+        // Advertised in sorted order in `/v1/node/get_supported_apis`.
+        let apis: serde_json::Value = client
+            .get(format!("{root}/v1/node/get_supported_apis"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let api_list: Vec<&str> = apis["apis"]
+            .as_array()
+            .context("apis")?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(api_list.contains(&"/v1/chain/get_transaction_status"));
+
+        // 3. Startup seeding: UNKNOWN query before any new block already has non-zero head/irr!
+        let unknown_id = "2222222222222222222222222222222222222222222222222222222222222222";
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": unknown_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "UNKNOWN", "{body}");
+        assert!(body.get("block_number").is_none(), "{body}");
+        assert!(body.get("block_id").is_none(), "{body}");
+        assert!(body.get("block_timestamp").is_none(), "{body}");
+        assert!(body.get("expiration").is_none(), "{body}");
+        assert_eq!(body["head_number"], head0.block_num, "{body}");
+        assert_eq!(body["head_id"], head0.block_id.to_string(), "{body}");
+        assert_eq!(
+            body["irreversible_number"], head0.last_irreversible_block_num,
+            "{body}"
+        );
+        assert_eq!(body["earliest_tracked_block_number"], 0, "{body}");
+
+        // 4. Speculative tx pushed via HTTP -> LOCALLY_APPLIED (omits block_*, keeps expiration).
+        let tx_fork = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "tfsfrk", 30)?;
+        let tx_fork_id = tx_fork.id()?.to_string();
+        let (st, push_body) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx_fork)?).await?;
+        assert_eq!(st, 202, "{push_body}");
+
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "LOCALLY_APPLIED", "{body}");
+        assert!(body.get("block_number").is_none(), "{body}");
+        assert!(body.get("block_id").is_none(), "{body}");
+        assert!(body.get("block_timestamp").is_none(), "{body}");
+        assert!(body.get("expiration").is_some(), "{body}");
+
+        // 5. Also push a speculative tx that will NEVER be included -> expires to FAILED
+        //    with block_* omitted and expiration present.
+        let tx_spec_fail = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "tfsfls", 10)?;
+        let tx_spec_fail_id = tx_spec_fail.id()?.to_string();
+        let (st, push_body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction",
+            packed_json(&tx_spec_fail)?,
+        )
+        .await?;
+        assert_eq!(st, 202, "{push_body}");
+
+        // 6. Include `tx_fork` on branch A (`prod_a` without BLS votes) -> IN_BLOCK on BOTH
+        //    `prod_a` (producer node!) and `irr_node` (`read_mode = "irreversible"`!).
+        let slot_a1 = head0.slot.as_u32() + 1;
+        let _ = prod_a.push_transaction(tx_fork.clone(), false).await?;
+        let blk_a1 = prod_a
+            .produce_block_for_slot(Some(BlockSlot::new(slot_a1)))
+            .await?
+            .context("blk_a1")?;
+        let blk_a1_num = blk_a1.signed_block.block_num();
+        let blk_a1_id = blk_a1.signed_block.block_id()?.to_string();
+        irr_node.apply_raw_block(blk_a1.raw_signed_block).await?;
+
+        for (label, ep) in [("producer", &prod_base), ("irreversible", &base)] {
+            let (st, body) = post_chain_api(
+                &client,
+                ep,
+                "get_transaction_status",
+                serde_json::json!({ "id": tx_fork_id }),
+            )
+            .await?;
+            assert_eq!(st, 200, "{label}: {body}");
+            assert_eq!(body["state"], "IN_BLOCK", "{label}: {body}");
+            assert_eq!(body["block_number"], blk_a1_num, "{label}: {body}");
+            assert_eq!(body["block_id"], blk_a1_id, "{label}: {body}");
+            assert!(body.get("block_timestamp").is_some(), "{label}: {body}");
+            assert!(body.get("expiration").is_some(), "{label}: {body}");
+            assert_eq!(
+                body["earliest_tracked_block_number"], blk_a1_num,
+                "{label}: {body}"
+            );
+        }
+
+        // 7. Build a competing Savanna branch B on `prod_b` (with BLS votes forming a QC)
+        //    that omits `tx_fork` and includes `tx_win` -> fork switch on `irr_node`!
+        let tx_win = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "tfswin", 60)?;
+        let tx_win_id = tx_win.id()?.to_string();
+        let _ = prod_b.push_transaction(tx_win.clone(), false).await?;
+        let mut next_b_slot = head0.slot.as_u32() + 2;
+        let blk_b1 = prod_b
+            .produce_block_for_slot(Some(BlockSlot::new(next_b_slot)))
+            .await?
+            .context("blk_b1")?;
+        next_b_slot += 1;
+        let blk_b1_num = blk_b1.signed_block.block_num();
+        let blk_b1_id = blk_b1.signed_block.block_id()?.to_string();
+        // Give `prod_b`'s async finalizer worker a moment to cast its BLS vote on `blk_b1`
+        // so `blk_b2` carries a strong QC strictly beating `blk_a1`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let blk_b2 = prod_b
+            .produce_block_for_slot(Some(BlockSlot::new(next_b_slot)))
+            .await?
+            .context("blk_b2")?;
+        next_b_slot += 1;
+
+        irr_node.apply_raw_block(blk_b1.raw_signed_block).await?;
+        irr_node.apply_raw_block(blk_b2.raw_signed_block).await?;
+        assert_eq!(
+            irr_node.head_state().await?.block_num,
+            blk_b1_num + 1,
+            "irr_node must have switched to winning branch B"
+        );
+
+        // `tx_fork` is now FORKED_OUT and retains original `blk_a1` metadata!
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "FORKED_OUT", "{body}");
+        assert_eq!(body["block_number"], blk_a1_num, "{body}");
+        assert_eq!(body["block_id"], blk_a1_id, "{body}");
+        assert!(body.get("block_timestamp").is_some(), "{body}");
+        assert!(body.get("expiration").is_some(), "{body}");
+
+        // `tx_win` is IN_BLOCK on branch B, and earliest_tracked_block_id moved to `blk_b1_id`!
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_win_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "IN_BLOCK", "{body}");
+        assert_eq!(body["block_number"], blk_b1_num, "{body}");
+        assert_eq!(body["block_id"], blk_b1_id, "{body}");
+        assert_eq!(body["earliest_tracked_block_id"], blk_b1_id, "{body}");
+
+        // 8. Advance `prod_b` until LIB reaches `blk_b1_num` -> `tx_win` becomes IRREVERSIBLE!
+        let mut steps = 0u32;
+        while irr_node.head_state().await?.last_irreversible_block_num < blk_b1_num {
+            assert!(steps < 20, "Savanna LIB did not reach blk_b1_num");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let blk = prod_b
+                .produce_block_for_slot(Some(BlockSlot::new(next_b_slot)))
+                .await?
+                .context("follow-up block")?;
+            next_b_slot += 1;
+            irr_node.apply_raw_block(blk.raw_signed_block).await?;
+            steps += 1;
+        }
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_win_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "IRREVERSIBLE", "{body}");
+        assert_eq!(body["block_number"], blk_b1_num, "{body}");
+        assert!(
+            body["irreversible_number"].as_u64().unwrap() >= u64::from(blk_b1_num),
+            "{body}"
+        );
+
+        // 9. Advance wall clock past both expirations (35s):
+        //    - `tx_spec_fail` (never in block) -> FAILED with block_* OMITTED, expiration PRESENT.
+        //    - `tx_fork` (forked out) -> FAILED with original block_* AND expiration PRESENT!
+        api_clock_us.store(head0_time_us + 35_000_000, Ordering::SeqCst);
+        let (st, spec_body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_spec_fail_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{spec_body}");
+        assert_eq!(spec_body["state"], "FAILED", "{spec_body}");
+        assert!(spec_body.get("block_number").is_none(), "{spec_body}");
+        assert!(spec_body.get("block_id").is_none(), "{spec_body}");
+        assert!(spec_body.get("block_timestamp").is_none(), "{spec_body}");
+        assert!(spec_body.get("expiration").is_some(), "{spec_body}");
+
+        let (st, fork_fail_body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{fork_fail_body}");
+        assert_eq!(fork_fail_body["state"], "FAILED", "{fork_fail_body}");
+        assert_eq!(
+            fork_fail_body["block_number"], blk_a1_num,
+            "{fork_fail_body}"
+        );
+        assert_eq!(fork_fail_body["block_id"], blk_a1_id, "{fork_fail_body}");
+        assert!(
+            fork_fail_body.get("block_timestamp").is_some(),
+            "{fork_fail_body}"
+        );
+        assert!(
+            fork_fail_body.get("expiration").is_some(),
+            "{fork_fail_body}"
+        );
+
+        for node in [irr_node, prod_a, prod_b] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
     }
 }

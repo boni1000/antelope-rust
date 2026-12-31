@@ -36,8 +36,11 @@ genesis activation of the entire feature requires the custom feature gate.
 Each buffer in the table expands to two Wasm `i32` arguments, pointer then
 length **in bytes**. Every function returns `i32`. Success is `0`, and
 invalid encodings, lengths, sums, signatures or limits return `-1`.
-Out-of-bounds memory, missing memory, an overlapping output and input, or a
-transaction deadline cause a trap. Read-only inputs can share a buffer.
+Out-of-bounds memory, missing memory, two overlapping buffers, or a
+transaction deadline cause a trap. No two non-empty buffers of one call may
+overlap, inputs included; this is the rule Spring applies to its own host
+functions, and it is checked before any length rule. An empty buffer overlaps
+nothing. To double a point, pass two copies of it.
 Failures leave the output unchanged.
 
 | Symbol | Buffers in order | Result |

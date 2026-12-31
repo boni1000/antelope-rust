@@ -647,33 +647,61 @@ addCase({
   source: "observed",
 });
 
-// Read-only inputs in ModernCryptoV2 permit aliasing (no writable out_span).
-// Sign the public key bytes themselves so msg and pub share the exact same [ptr, ptr+32) span!
+// No two non-empty spans of a call may overlap, read-only or not (Spring core_precondition).
+// Sign the public key bytes themselves, so that msg and pub can be the same 32 bytes and the
+// call would return 0 if the overlap were allowed.
 const selfMsgSig = bip340Sign(signerSk, signerPk, auxFor("self-alias"));
 check(bip340Verify(signerPk, signerPk, selfMsgSig), "self-aliased signature is valid");
-addCase({
-  id: "memory/msg-aliases-pub-valid",
-  description: "read-only msg and pub spans share the exact same 32-byte address; valid signature returns 0 (no aliasing trap)",
-  tags: ["memory", "accept"],
-  inputs: {
+const overlapCase = (id, description, inputs) =>
+  addCase({ id, description, tags: ["memory"], inputs, expect: { trap: "aliasing" }, source: "spring-precondition" });
+overlapCase(
+  "memory/msg-aliases-pub-valid",
+  "msg and pub are the same 32 bytes; the signature is valid for that message, and the overlap still traps. The id is kept from the revision that expected no trap.",
+  {
     msg: { ptr: 256, len: 32 },
     sig: { ptr: 512, data: { hex: hex(selfMsgSig) } },
     pub: { ptr: 256, data: { hex: hex(signerPk) } },
   },
-  expect: { return: 0 },
-  source: "observed",
+);
+overlapCase("memory/sig-overlaps-pub-no-trap", "the second half of sig is pub. The id is kept from the revision that expected no trap.", {
+  msg: { ptr: 0, len: 0 },
+  sig: { ptr: 256, data: { hex: hex(emptySig) } },
+  pub: { ptr: 288, len: 32 },
 });
+overlapCase("memory/msg-overlaps-sig-by-one-byte", "the last byte of msg is the first byte of sig", {
+  msg: { ptr: 511, len: 2 },
+  sig: { ptr: 512, data: { hex: hex(selfMsgSig) } },
+  pub: { ptr: 256, data: { hex: hex(signerPk) } },
+});
+overlapCase(
+  "memory/overlap-precedes-size-rule",
+  "a 63-byte sig would return -1 on its own; it overlaps pub, so the call traps first",
+  { msg: { ptr: 0, len: 0 }, sig: { ptr: 256, len: 63 }, pub: { ptr: 256, len: 32 } },
+);
 addCase({
-  id: "memory/sig-overlaps-pub-no-trap",
-  description: "overlapping read-only sig and pub spans do not trap; invalid bytes return -1",
-  tags: ["memory", "reject"],
+  id: "memory/adjacent-spans-do-not-overlap",
+  description: "msg, sig and pub are back to back with no gap; the signature is valid, so the call returns 0",
+  tags: ["memory", "accept"],
   inputs: {
-    msg: { ptr: 0, len: 0 },
-    sig: { ptr: 256, data: { hex: hex(emptySig) } },
-    pub: { ptr: 288, len: 32 },
+    msg: { ptr: 256, data: { hex: hex(signerPk) } },
+    sig: { ptr: 288, data: { hex: hex(selfMsgSig) } },
+    pub: { ptr: 352, data: { hex: hex(signerPk) } },
   },
-  expect: { return: -1 },
-  source: "observed",
+  expect: { return: 0 },
+  source: "spring-precondition",
+});
+check(bip340Verify(signerPk, Buffer.alloc(0), emptySig), "empty-message signature is valid");
+addCase({
+  id: "memory/empty-msg-inside-sig",
+  description: "an empty msg whose address lies inside sig overlaps nothing; the signature is valid, so the call returns 0",
+  tags: ["memory", "accept"],
+  inputs: {
+    msg: { ptr: 300, len: 0 },
+    sig: { ptr: 256, data: { hex: hex(emptySig) } },
+    pub: { ptr: 4096, data: { hex: hex(signerPk) } },
+  },
+  expect: { return: 0 },
+  source: "spring-precondition",
 });
 
 const file = {
@@ -710,7 +738,11 @@ const file = {
     },
     observed: {
       kind: "observed",
-      ref: "antelope-rust ModernCryptoV2 host boundary (read-only spans allow aliasing; OOB and no-memory trap access_violation); to be confirmed against a second node implementation",
+      ref: "antelope-rust ModernCryptoV2 host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation",
+    },
+    "spring-precondition": {
+      kind: "rule",
+      ref: "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, read-only or not, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node.",
     },
   },
   cases,

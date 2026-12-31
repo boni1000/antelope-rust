@@ -47,8 +47,9 @@ use crate::producer::{
 use crate::profile_registry::{NodeProfileConfigView, ProfileModule, ProfileRegistry};
 use crate::progress::{DEFAULT_PROGRESS_INTERVAL, ProgressReporter};
 use crate::repack::{
-    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions,
-    repack_blocks_with_progress, repack_ship_with_progress,
+    DEFAULT_REPACK_ZSTD_LEVEL, RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions,
+    RepackVerifyMode, repack_blocks_with_progress, repack_blocks_with_progress_and_jobs,
+    repack_ship_with_progress, repack_ship_with_progress_and_jobs,
 };
 use crate::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use crate::shadow::{self, ShadowConfig, ShadowTableCheck};
@@ -58,6 +59,7 @@ use crate::ship_diff::{
     run_ship_diff,
 };
 use crate::ship_store::{ShipRepairOptions, ShipStorageFormat, ShipStreamMask, repair_ship_store};
+use crate::zstd_segment::DEFAULT_FRAME_BLOCKS;
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_crypto::{
     FnDsa512SecretKey, FnDsa1024SecretKey, LmotsParam, LmsParamSet, LmsSecretState, LmsTreeParam,
@@ -446,9 +448,45 @@ pub struct BlocksRepackArgs {
     #[arg(long, value_name = "HEX")]
     pub chain_id: Option<String>,
 
-    /// Re-open destination read-only and verify every retained block's ID and SHA-256 digest.
+    /// Zstd compression level (`0..=19`, default: `3`) for `native-v2` output (`0` = uncompressed
+    /// RFC 8878 frame, `1` = fastest, `3` = balanced default, `6..=9` = higher compression).
+    #[arg(long, value_name = "0..19", default_value_t = DEFAULT_REPACK_ZSTD_LEVEL)]
+    pub zstd_level: u8,
+
+    /// Blocks grouped per columnar Zstd chunk (`1..=1024`, power of 2, default: `64`) for
+    /// `native-v2` output. Larger values (e.g. `256` or `512`) improve compression ratio with
+    /// slightly coarser random-access granularity.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAME_BLOCKS)]
+    pub frame_blocks: u32,
+
+    /// Post-repack check.
+    ///
+    /// Bare `--verify` (or `--verify=digest`) hashes the bytes read during conversion into
+    /// stride-clipped windows and phase 2 reads only `--dst`. `--verify=full` re-reads `--src`
+    /// and `--dst` independently. Digest checks the destination against what was read; full also
+    /// re-checks the source.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "digest",
+        require_equals = true
+    )]
+    pub verify: Option<RepackVerifyArg>,
+
+    /// Resume an interrupted repack whose `.antelope.repack.incomplete` v2 marker matches this
+    /// source and configuration, truncating strictly to the last durable watermark and verifying
+    /// the tail segment before appending.
     #[arg(long, default_value_t = false)]
-    pub verify: bool,
+    pub resume: bool,
+
+    /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
+    /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
+    /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
+    /// the bulk write path and worker pipeline.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub jobs: u32,
 
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
@@ -744,9 +782,46 @@ pub struct ShipRepackArgs {
     #[arg(long, default_value_t = false)]
     pub no_raw_block: bool,
 
-    /// Re-open destination read-only and verify every retained block's ID and per-stream SHA-256.
+    /// Zstd compression level (`0..=19`, default: `3`) for `native-v2` output (`0` = uncompressed
+    /// RFC 8878 frame, `1` = fastest, `3` = balanced default, `6..=9` = higher compression).
+    #[arg(long, value_name = "0..19", default_value_t = DEFAULT_REPACK_ZSTD_LEVEL)]
+    pub zstd_level: u8,
+
+    /// Blocks grouped per columnar Zstd chunk (`1..=1024`, power of 2, default: `64`) for
+    /// `native-v2` output. Larger values (e.g. `256` or `512`) improve compression ratio with
+    /// slightly coarser random-access granularity.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAME_BLOCKS)]
+    pub frame_blocks: u32,
+
+    /// Post-repack check.
+    ///
+    /// Bare `--verify` (or `--verify=digest`) hashes the bytes read during conversion into
+    /// stride-clipped windows and phase 2 reads only `--dst`. `--verify=full` re-reads `--src`
+    /// and `--dst` independently. Digest checks the destination against what was read; full also
+    /// re-checks the source. SHiP records are not self-verifying, so a bad source read is only
+    /// caught by `--verify=full`.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "digest",
+        require_equals = true
+    )]
+    pub verify: Option<RepackVerifyArg>,
+
+    /// Resume an interrupted repack whose `.antelope.repack.incomplete` v2 marker matches this
+    /// source and configuration, truncating strictly to the last durable watermark and verifying
+    /// the tail segment before appending.
     #[arg(long, default_value_t = false)]
-    pub verify: bool,
+    pub resume: bool,
+
+    /// Worker threads for offline conversion and verification (`0` = auto; clamped to 64).
+    /// Memory is bounded by a byte budget (512 MiB to 2 GiB for records) plus compressed chunks
+    /// (roughly the same budget again, not multiplied by N). NativeV2 destinations always use
+    /// the bulk write path and worker pipeline.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub jobs: u32,
 
     /// Emit machine-readable JSON summary on stdout.
     #[arg(long, default_value_t = false)]
@@ -1206,6 +1281,16 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "PATH")]
     pub tx_access_log: Option<PathBuf>,
 
+    /// Optional explicit output file path for Stage 1 `native-mldsa` shadow disagreement
+    /// reproducer samples (JSONL, created only on disagreement; refuses paths inside
+    /// `--mdbx-path`, `--temp-dir`, or staging scratch dirs, and collisions with replay
+    /// input/output paths). An existing regular file at this path is kept and appended to
+    /// (never truncated), unlike `--tx-access-log` which refuses existing files. When omitted,
+    /// falls back to `<dir>/mldsa_shadow_disagreements.jsonl` under `--temp-dir`, `--mdbx-path`,
+    /// or `--redb-path`'s parent if configured.
+    #[arg(long, value_name = "FILE")]
+    pub mldsa_shadow_capture: Option<PathBuf>,
+
     /// Optional expected Layer 4 SHiP delta fixture path (NDJSON or JSON array; exits non-zero on any diff).
     #[arg(long, value_name = "PATH")]
     pub verify_ship_deltas: Option<PathBuf>,
@@ -1512,6 +1597,14 @@ pub struct RunNodeArgs {
     #[arg(long = "p2p-keepalive-interval-ms", value_name = "MS")]
     pub p2p_keepalive_interval_ms: Option<u64>,
 
+    /// Inbound per-peer P2P message rate limit in messages per second (default: 500). Solicited
+    /// sync blocks are exempt; every other message counts. Over the limit a peer stays connected:
+    /// its transactions are dropped and its other messages are delayed. Raise on busy chains;
+    /// `0` disables the limit for all inbound peers (use only on private or trusted peering
+    /// links).
+    #[arg(long = "p2p-max-messages-per-sec-per-peer", value_name = "N")]
+    pub p2p_max_messages_per_sec_per_peer: Option<u32>,
+
     /// Threads verifying peer Savanna votes (Spring `vote-threads`; default: 4 on producers and
     /// finalizers, 0 on pure followers). `0` disables vote processing: peer votes are dropped on
     /// arrival and never relayed.
@@ -1648,6 +1741,17 @@ pub struct RunNodeArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub enable_stale_production: Option<bool>,
 
+    /// Keep accepted signed pending transaction writes strictly inside an active local production
+    /// window so dependent pending transactions enter the pool even in default `read_mode = "head"`
+    /// (default: false).
+    #[arg(
+        long = "producer-speculative-pending-writes",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub producer_speculative_pending_writes: Option<bool>,
+
     /// Maximum pending transactions retained in the mempool.
     #[arg(long, value_name = "N")]
     pub max_mempool_trxs: Option<usize>,
@@ -1717,16 +1821,74 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "ROWS")]
     pub http_max_scanned_rows: Option<u64>,
 
-    /// Where HTTP chain reads come from: `head` (default, on the chain writer) or
+    /// Where HTTP chain reads come from and whether accepted pending transaction writes stay
+    /// applied: `head` (default, head state on the chain writer; rolls back speculative writes),
+    /// `speculative` (strictly opt-in Spring `read-mode = speculative`: keeps accepted pending
+    /// writes applied for dependent transactions and serves HTTP reads from the pending block), or
     /// `irreversible` (finalized state off the chain writer, as Spring's
     /// `read-mode = irreversible` reports it; needs the mdbx or redb backend).
     #[arg(long, value_name = "MODE")]
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
 
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
-    /// action-proof cache (default: 18000; valid range 1..=100000).
+    /// action-proof cache (default: 18000; valid range 0..=100000; 0 disables the cache).
     #[arg(long, value_name = "BLOCKS")]
     pub light_proof_cache_blocks: Option<usize>,
+
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/send_transaction2`
+    /// (`retry_trx = true`; Spring `transaction-retry-max-storage-size-gb`; default: 0 = off).
+    /// Not allowed on producer nodes or with `--http-read-mode irreversible`.
+    #[arg(long, value_name = "GB")]
+    pub transaction_retry_max_storage_size_gb: Option<u64>,
+
+    /// Minimum interval in seconds between P2P re-broadcasts of unseen retry transactions
+    /// (Spring `transaction-retry-interval-sec`; default: 20; must be >= 20).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_retry_interval_sec: Option<u32>,
+
+    /// Maximum transaction expiration horizon in seconds accepted by `retry_trx = true`
+    /// (Spring `transaction-retry-max-expiration-sec`; default: 120; must be > retry interval
+    /// when retry is enabled).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_retry_max_expiration_sec: Option<u32>,
+
+    /// Finality-stall timeout in seconds for already-included retry transactions awaiting LIB or
+    /// `retry_trx_num_blocks` confirmation (default: 300; must be >= 30 when retry is enabled;
+    /// returns HTTP 408 `deadline_exception`, never `3040005 expired_tx_exception`).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_retry_included_stall_timeout_sec: Option<u32>,
+
+    /// Maximum concurrently held HTTP retry waiters / tracked retry transactions (default: 1024;
+    /// must be >= 1 when retry is enabled).
+    #[arg(long, value_name = "N")]
+    pub transaction_retry_max_waiters: Option<usize>,
+
+    /// Maximum concurrently held HTTP retry waiters per canonical socket client IP address
+    /// (default: 0 = disabled / bounded by `--transaction-retry-max-waiters`; leave 0 behind a
+    /// reverse proxy and set a positive value only when clients connect directly).
+    #[arg(long, value_name = "N")]
+    pub transaction_retry_max_waiters_per_ip: Option<usize>,
+
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/get_transaction_status`
+    /// (Spring `transaction-finality-status-max-storage-size-gb`; default: 0 = disabled;
+    /// > 0 enables on any node role and read mode).
+    #[arg(long, value_name = "GB")]
+    pub transaction_finality_status_max_storage_size_gb: Option<u64>,
+
+    /// Retention duration in seconds for tracked in-block transactions
+    /// (Spring `transaction-finality-status-success-duration-sec`; default: 180).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_finality_status_success_duration_sec: Option<u64>,
+
+    /// Retention duration in seconds for tracked non-in-block transactions
+    /// (Spring `transaction-finality-status-failure-duration-sec`; default: 180).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_finality_status_failure_duration_sec: Option<u64>,
+
+    /// Opt-in off-writer Linux/glibc `malloc_trim(0)` maintenance task after 60s post-burst quiet
+    /// dwell (default: false; off by default on producers).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub allocator_trim_enabled: Option<bool>,
 
     /// Operator log format (`compact`, `json`, or `spring`; default: `compact`).
     #[arg(long, value_name = "FORMAT")]
@@ -1902,6 +2064,7 @@ impl RunNodeArgs {
             max_frame_bytes: self.max_frame_bytes,
             sync_batch_size: self.sync_batch_size,
             p2p_keepalive_interval_ms: self.p2p_keepalive_interval_ms,
+            p2p_max_messages_per_sec_per_peer: self.p2p_max_messages_per_sec_per_peer,
             vote_threads: self.vote_threads,
             contracts_console: self.contracts_console,
             producer_names: self.producer_names,
@@ -1914,6 +2077,7 @@ impl RunNodeArgs {
             producer_api_token: std::env::var(crate::config::PRODUCER_API_TOKEN_ENV).ok(),
             start_paused: self.start_paused,
             enable_stale_production: self.enable_stale_production,
+            producer_speculative_pending_writes: self.producer_speculative_pending_writes,
             max_mempool_trxs: self.max_mempool_trxs,
             produce_block_offset_ms: self.produce_block_offset_ms,
             production_pause_vote_timeout_ms: self.production_pause_vote_timeout_ms,
@@ -1947,6 +2111,20 @@ impl RunNodeArgs {
             http_max_scanned_rows: self.http_max_scanned_rows,
             http_read_mode: self.http_read_mode,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            transaction_retry_max_storage_size_gb: self.transaction_retry_max_storage_size_gb,
+            transaction_retry_interval_sec: self.transaction_retry_interval_sec,
+            transaction_retry_max_expiration_sec: self.transaction_retry_max_expiration_sec,
+            transaction_retry_included_stall_timeout_sec: self
+                .transaction_retry_included_stall_timeout_sec,
+            transaction_retry_max_waiters: self.transaction_retry_max_waiters,
+            transaction_retry_max_waiters_per_ip: self.transaction_retry_max_waiters_per_ip,
+            transaction_finality_status_max_storage_size_gb: self
+                .transaction_finality_status_max_storage_size_gb,
+            transaction_finality_status_success_duration_sec: self
+                .transaction_finality_status_success_duration_sec,
+            transaction_finality_status_failure_duration_sec: self
+                .transaction_finality_status_failure_duration_sec,
+            allocator_trim_enabled: self.allocator_trim_enabled,
             log_format: self.log_format,
             log_filter: self.log_filter,
             log_file: self.log_file,
@@ -2076,6 +2254,10 @@ impl std::fmt::Debug for RunNodeArgs {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "producer_speculative_pending_writes",
+                &self.producer_speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -2104,6 +2286,43 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field(
+                "transaction_retry_max_storage_size_gb",
+                &self.transaction_retry_max_storage_size_gb,
+            )
+            .field(
+                "transaction_retry_interval_sec",
+                &self.transaction_retry_interval_sec,
+            )
+            .field(
+                "transaction_retry_max_expiration_sec",
+                &self.transaction_retry_max_expiration_sec,
+            )
+            .field(
+                "transaction_retry_included_stall_timeout_sec",
+                &self.transaction_retry_included_stall_timeout_sec,
+            )
+            .field(
+                "transaction_retry_max_waiters",
+                &self.transaction_retry_max_waiters,
+            )
+            .field(
+                "transaction_retry_max_waiters_per_ip",
+                &self.transaction_retry_max_waiters_per_ip,
+            )
+            .field(
+                "transaction_finality_status_max_storage_size_gb",
+                &self.transaction_finality_status_max_storage_size_gb,
+            )
+            .field(
+                "transaction_finality_status_success_duration_sec",
+                &self.transaction_finality_status_success_duration_sec,
+            )
+            .field(
+                "transaction_finality_status_failure_duration_sec",
+                &self.transaction_finality_status_failure_duration_sec,
+            )
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
             .field("log_file", &self.log_file)
@@ -2225,6 +2444,16 @@ pub struct ShadowArgs {
     #[arg(long, value_name = "PATH")]
     pub json_report: Option<PathBuf>,
 
+    /// Optional explicit output file path for Stage 1 `native-mldsa` shadow disagreement
+    /// reproducer samples (JSONL, created only on disagreement; refuses paths inside
+    /// `--mdbx-path`, `--temp-dir`, or staging scratch dirs, and collisions with shadow
+    /// input/output paths). An existing regular file at this path is kept and appended to
+    /// (never truncated), unlike `--tx-access-log` which refuses existing files. When omitted,
+    /// falls back to `<dir>/mldsa_shadow_disagreements.jsonl` under `--temp-dir`, `--mdbx-path`,
+    /// or `--redb-path`'s parent if configured.
+    #[arg(long, value_name = "FILE")]
+    pub mldsa_shadow_capture: Option<PathBuf>,
+
     /// Per-socket / HTTP request timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_IO_TIMEOUT_SECS)]
     pub timeout_secs: u64,
@@ -2335,9 +2564,264 @@ pub struct Cli {
     pub validate_only: bool,
 }
 
+#[cfg(any(feature = "fast-mldsa", feature = "native-mldsa"))]
+fn log_mldsa_verifier_startup_banner() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let status = antelope_crypto::mldsa_verifier_status();
+        let decider_mode = if status.fast_mldsa_compiled {
+            "experimental opt-in"
+        } else {
+            "default"
+        };
+        if status.native_compiled {
+            let shadow_state = if status.native_shadow_active {
+                if status.native_avx2_available {
+                    "active (avx2)"
+                } else {
+                    "active (portable-c)"
+                }
+            } else {
+                "inactive (unsupported target or worker unavailable)"
+            };
+            tracing::info!(
+                target: "node",
+                decider = status.decider,
+                fast_mldsa_compiled = status.fast_mldsa_compiled,
+                native_mldsa_compiled = status.native_compiled,
+                native_mldsa_shadow = shadow_state,
+                "ML-DSA verifier: decider={} ({}), native-mldsa shadow={}",
+                status.decider,
+                decider_mode,
+                shadow_state,
+            );
+        } else {
+            tracing::info!(
+                target: "node",
+                decider = status.decider,
+                fast_mldsa_compiled = status.fast_mldsa_compiled,
+                "ML-DSA verifier: decider={} ({})",
+                status.decider,
+                decider_mode,
+            );
+        }
+    });
+}
+
+#[cfg(not(any(feature = "fast-mldsa", feature = "native-mldsa")))]
+fn log_mldsa_verifier_startup_banner() {}
+
+impl ReplayArgs {
+    /// Validates `--mldsa-shadow-capture <FILE>` (when explicitly provided) against replay
+    /// input/output path collisions and state/staging directories without touching disk.
+    fn validate_mldsa_shadow_capture(&self) -> Result<()> {
+        let Some(path) = self.mldsa_shadow_capture.as_deref() else {
+            return Ok(());
+        };
+        let mut peer_paths: Vec<(&'static str, &std::path::Path)> =
+            vec![("--spec", self.spec.as_path())];
+        if !replay::is_http_url(&self.snapshot) {
+            peer_paths.push(("--snapshot", std::path::Path::new(&self.snapshot)));
+        }
+        if let Some(p) = self.blocks_file.as_deref() {
+            peer_paths.push(("--blocks-file", p));
+        }
+        if let Some(p) = self.compare_snapshot.as_deref() {
+            peer_paths.push(("--compare-snapshot", p));
+        }
+        if let Some(p) = self.verify_ship_deltas.as_deref() {
+            peer_paths.push(("--verify-ship-deltas", p));
+        }
+        if let Some(p) = self.deltas_out.as_deref() {
+            peer_paths.push(("--deltas-out", p));
+        }
+        if let Some(p) = self.tx_access_log.as_deref() {
+            peer_paths.push(("--tx-access-log", p));
+        }
+        if let Some(p) = self.export_snapshot.as_deref() {
+            peer_paths.push(("--export-snapshot", p));
+        }
+        if let Some(p) = self.json_report.as_deref() {
+            peer_paths.push(("--json-report", p));
+        }
+        if let Some(p) = self.redb_path.as_deref() {
+            peer_paths.push(("--redb-path", p));
+        }
+
+        let mut forbidden_dirs: Vec<(&'static str, &std::path::Path)> = Vec::new();
+        if let Some(d) = self.mdbx_path.as_deref() {
+            forbidden_dirs.push(("--mdbx-path", d));
+        }
+        if let Some(d) = self.temp_dir.as_deref() {
+            forbidden_dirs.push(("--temp-dir", d));
+        }
+
+        let mut scratch_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(redb) = self.redb_path.as_deref() {
+            let redb_parent = replay::parent_dir_or_dot(redb);
+            scratch_dirs.push(redb_parent.join(replay::SNAPSHOT_SORT_TMP_DIR_NAME));
+            scratch_dirs.push(redb_parent.join(replay::REPLAY_TMP_DIR_NAME));
+        }
+        if let Some(compare) = self.compare_snapshot.as_deref() {
+            scratch_dirs.push(replay::parent_dir_or_dot(compare).join(replay::REPLAY_TMP_DIR_NAME));
+        }
+
+        replay::validate_mldsa_shadow_capture_path(
+            path,
+            &replay::MldsaShadowCaptureValidationContext {
+                peer_paths: &peer_paths,
+                forbidden_dirs: &forbidden_dirs,
+                scratch_dirs: &scratch_dirs,
+            },
+        )
+    }
+}
+
+impl ShadowArgs {
+    /// Validates `--mldsa-shadow-capture <FILE>` (when explicitly provided) against shadow
+    /// input/output path collisions and state/staging directories without touching disk.
+    fn validate_mldsa_shadow_capture(&self) -> Result<()> {
+        let Some(path) = self.mldsa_shadow_capture.as_deref() else {
+            return Ok(());
+        };
+        let mut peer_paths: Vec<(&'static str, &std::path::Path)> =
+            vec![("--spec", self.spec.as_path())];
+        if !replay::is_http_url(&self.snapshot) {
+            peer_paths.push(("--snapshot", std::path::Path::new(&self.snapshot)));
+        }
+        if let Some(p) = self.export_snapshot.as_deref() {
+            peer_paths.push(("--export-snapshot", p));
+        }
+        if let Some(p) = self.json_report.as_deref() {
+            peer_paths.push(("--json-report", p));
+        }
+        if let Some(p) = self.redb_path.as_deref() {
+            peer_paths.push(("--redb-path", p));
+        }
+
+        let mut forbidden_dirs: Vec<(&'static str, &std::path::Path)> = Vec::new();
+        if let Some(d) = self.mdbx_path.as_deref() {
+            forbidden_dirs.push(("--mdbx-path", d));
+        }
+        if let Some(d) = self.temp_dir.as_deref() {
+            forbidden_dirs.push(("--temp-dir", d));
+        }
+
+        let mut scratch_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(redb) = self.redb_path.as_deref() {
+            let redb_parent = replay::parent_dir_or_dot(redb);
+            scratch_dirs.push(redb_parent.join(replay::SNAPSHOT_SORT_TMP_DIR_NAME));
+            scratch_dirs.push(redb_parent.join(shadow::SHADOW_DOWNLOAD_DIR_NAME));
+        }
+
+        replay::validate_mldsa_shadow_capture_path(
+            path,
+            &replay::MldsaShadowCaptureValidationContext {
+                peer_paths: &peer_paths,
+                forbidden_dirs: &forbidden_dirs,
+                scratch_dirs: &scratch_dirs,
+            },
+        )
+    }
+}
+
+#[cfg(any(feature = "native-mldsa", test))]
+fn resolve_mldsa_shadow_disagreement_path(
+    explicit_file: Option<&std::path::Path>,
+    temp_dir: Option<&std::path::Path>,
+    mdbx_path: Option<&std::path::Path>,
+    redb_path: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(file) = explicit_file {
+        return Some(file.to_path_buf());
+    }
+    let dir = temp_dir.or(mdbx_path).or_else(|| {
+        redb_path
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+    });
+    dir.map(|d| d.join("mldsa_shadow_disagreements.jsonl"))
+}
+
+#[cfg(feature = "native-mldsa")]
+fn configure_mldsa_shadow_disagreement_file(data_dir: &std::path::Path) {
+    antelope_crypto::set_mldsa_shadow_disagreement_file(
+        data_dir.join("mldsa_shadow_disagreements.jsonl"),
+    );
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn configure_mldsa_shadow_disagreement_file(_data_dir: &std::path::Path) {}
+
+#[cfg(feature = "native-mldsa")]
+fn configure_mldsa_shadow_disagreement_opt(
+    explicit_file: Option<&std::path::Path>,
+    temp_dir: Option<&std::path::Path>,
+    mdbx_path: Option<&std::path::Path>,
+    redb_path: Option<&std::path::Path>,
+) {
+    if let Some(path) =
+        resolve_mldsa_shadow_disagreement_path(explicit_file, temp_dir, mdbx_path, redb_path)
+    {
+        antelope_crypto::set_mldsa_shadow_disagreement_file(path);
+    }
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn configure_mldsa_shadow_disagreement_opt(
+    explicit_file: Option<&std::path::Path>,
+    _temp_dir: Option<&std::path::Path>,
+    _mdbx_path: Option<&std::path::Path>,
+    _redb_path: Option<&std::path::Path>,
+) {
+    if let Some(path) = explicit_file {
+        tracing::warn!(
+            target: "node",
+            path = %path.display(),
+            "--mldsa-shadow-capture was specified, but this binary was built without the `native-mldsa` feature; no shadow capture file will be written"
+        );
+    }
+}
+
+#[cfg(feature = "native-mldsa")]
+fn log_mldsa_shadow_shutdown_summary() {
+    let status = antelope_crypto::mldsa_verifier_status();
+    if status.native_shadow_active {
+        antelope_crypto::mldsa::mldsa_native_shadow_flush();
+    }
+    antelope_crypto::flush_mldsa_shadow_disagreements_to_disk();
+    let checked = antelope_crypto::mldsa_native_shadow_checked();
+    let disagreements = antelope_crypto::mldsa_native_shadow_disagreements();
+    let dropped = antelope_crypto::mldsa_native_shadow_dropped();
+    let disconnected = antelope_crypto::mldsa_native_shadow_disconnected();
+    if !status.native_shadow_active
+        && checked == 0
+        && disagreements == 0
+        && dropped == 0
+        && disconnected == 0
+    {
+        return;
+    }
+    tracing::info!(
+        target: "node",
+        decider = status.decider,
+        worker_active = status.native_shadow_active,
+        checked,
+        disagreements,
+        dropped,
+        disconnected,
+        "ML-DSA native shadow shutdown summary: worker_active={} checked={checked} disagreements={disagreements} dropped={dropped} disconnected={disconnected}",
+        status.native_shadow_active,
+    );
+}
+
+#[cfg(not(feature = "native-mldsa"))]
+fn log_mldsa_shadow_shutdown_summary() {}
+
 async fn run_light_client(args: LightClientArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.chain_spec)?;
     registry.log_startup_banner(resolved_profile);
+    log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2434,10 +2918,18 @@ fn run_scaffold(cli: Cli, registry: &ProfileRegistry<'_>) -> Result<()> {
 }
 
 async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
+    args.validate_mldsa_shadow_capture()?;
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
+    configure_mldsa_shadow_disagreement_opt(
+        args.mldsa_shadow_capture.as_deref(),
+        args.temp_dir.as_deref(),
+        args.mdbx_path.as_deref(),
+        args.redb_path.as_deref(),
+    );
+    log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2506,6 +2998,7 @@ async fn run_replay_cmd(args: ReplayArgs, registry: &ProfileRegistry<'_>) -> Res
         snapshot_registry,
     )
     .await?;
+    log_mldsa_shadow_shutdown_summary();
     Ok(())
 }
 
@@ -2530,10 +3023,18 @@ fn parse_shadow_table_spec(raw: &str) -> Result<ShadowTableCheck> {
 }
 
 async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Result<()> {
+    args.validate_mldsa_shadow_capture()?;
     let (spec, resolved_profile) = registry.load_and_resolve_spec(&args.spec)?;
     let feature_registry = registry.build_feature_registry(resolved_profile, &spec)?;
     let snapshot_registry = registry.snapshot_registry(resolved_profile)?;
     registry.log_startup_banner(resolved_profile);
+    configure_mldsa_shadow_disagreement_opt(
+        args.mldsa_shadow_capture.as_deref(),
+        args.temp_dir.as_deref(),
+        args.mdbx_path.as_deref(),
+        args.redb_path.as_deref(),
+    );
+    log_mldsa_verifier_startup_banner();
     let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
@@ -2603,6 +3104,7 @@ async fn run_shadow_cmd(args: ShadowArgs, registry: &ProfileRegistry<'_>) -> Res
         snapshot_registry,
     )
     .await?;
+    log_mldsa_shadow_shutdown_summary();
     Ok(())
 }
 
@@ -2650,6 +3152,8 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
     )?;
     registry.log_startup_banner(resolved_profile);
     http_route_registry.log_startup_banner();
+    configure_mldsa_shadow_disagreement_file(&opts.data_dir);
+    log_mldsa_verifier_startup_banner();
     if let Some(path) = &config_path {
         tracing::info!(
             target: "node",
@@ -2723,6 +3227,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         sync_batch_size: opts.sync_batch_size,
         contracts_console: opts.contracts_console,
         p2p_keepalive_interval: Duration::from_millis(opts.p2p_keepalive_interval_ms),
+        p2p_max_messages_per_sec_per_peer: opts.p2p_max_messages_per_sec_per_peer,
         p2p_inbound_admission: opts.p2p_inbound_admission,
         vote_threads: usize::from(opts.vote_threads),
     };
@@ -2767,12 +3272,15 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         subjective_billing: opts.subjective_billing,
         start_paused: opts.start_paused,
         enable_stale_production: opts.enable_stale_production,
+        speculative_pending_writes: opts.producer_speculative_pending_writes,
         enable_production_loop: true,
         vote_only_when_live: true,
         max_mempool_trxs: opts.max_mempool_trxs,
         runtime_options,
         ha_mesh: opts.ha_mesh,
         max_reversible_blocks: opts.max_reversible_blocks,
+        block_exhausted_thresholds: opts.block_exhausted_thresholds,
+        priority_lane: opts.priority_lane,
         production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
         enable_account_queries: opts.enable_account_queries,
         abi_serializer_max_time_ms: opts.abi_serializer_max_time_ms,
@@ -2782,6 +3290,8 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         light_webtransport: opts.light_webtransport,
         light_stream_allowed_origin: opts.light_stream_allowed_origin,
         http_read_view_concurrency: opts.http_read_view_concurrency,
+        trx_retry: opts.trx_retry,
+        trx_finality_status: opts.trx_finality_status,
         read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),
             write_window_time_us: opts.read_only_trx.write_window_time_us,
@@ -2918,6 +3428,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         "STOP received {signal_name}, flushing fork_db, BlockLog & finalized state..."
     );
     handle.wait_stopped().await?;
+    log_mldsa_shadow_shutdown_summary();
     if let Some(h) = final_head {
         tracing::info!(
             target: "node",
@@ -3452,6 +3963,23 @@ pub async fn run_with_registry(cli: Cli, registry: &ProfileRegistry<'_>) -> Resu
     }
 }
 
+/// `blocks repack` / `ship repack` verification mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RepackVerifyArg {
+    /// Hash source bytes during conversion; phase 2 reads only the destination.
+    Digest,
+    /// Re-read source and destination independently.
+    Full,
+}
+
+fn repack_verify_mode(flag: Option<RepackVerifyArg>) -> RepackVerifyMode {
+    match flag {
+        None => RepackVerifyMode::Off,
+        Some(RepackVerifyArg::Digest) => RepackVerifyMode::Digest,
+        Some(RepackVerifyArg::Full) => RepackVerifyMode::Full,
+    }
+}
+
 fn format_repack_summary(
     kind: &str,
     from: RepackFormat,
@@ -3535,13 +4063,24 @@ async fn run_blocks_cmd(args: BlocksArgs, registry: &ProfileRegistry<'_>) -> Res
                 max_retained_files: repack_args.max_retained_files,
                 archive_dir: repack_args.archive_dir,
                 chain_id,
-                verify_after: repack_args.verify,
+                zstd_level: repack_args.zstd_level,
+                frame_blocks: repack_args.frame_blocks,
+                verify: repack_verify_mode(repack_args.verify),
+                resume: repack_args.resume,
                 disk_guard,
             };
-            let report = repack_blocks_with_progress(
-                &opts,
-                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
-            )
+            let report = if repack_args.jobs == 1 {
+                repack_blocks_with_progress(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                )
+            } else {
+                repack_blocks_with_progress_and_jobs(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                    repack_args.jobs,
+                )
+            }
             .context("blocks repack failed")?;
             if repack_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3664,13 +4203,24 @@ async fn run_ship_cmd(args: ShipArgs, registry: &ProfileRegistry<'_>) -> Result<
                 archive_dir: repack_args.archive_dir,
                 zlib_level: repack_args.zlib_level,
                 include_raw_block: !repack_args.no_raw_block,
-                verify_after: repack_args.verify,
+                zstd_level: repack_args.zstd_level,
+                frame_blocks: repack_args.frame_blocks,
+                verify: repack_verify_mode(repack_args.verify),
+                resume: repack_args.resume,
                 disk_guard,
             };
-            let report = repack_ship_with_progress(
-                &opts,
-                ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
-            )
+            let report = if repack_args.jobs == 1 {
+                repack_ship_with_progress(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                )
+            } else {
+                repack_ship_with_progress_and_jobs(
+                    &opts,
+                    ProgressReporter::stderr(DEFAULT_PROGRESS_INTERVAL),
+                    repack_args.jobs,
+                )
+            }
             .context("ship repack failed")?;
             if repack_args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -4679,6 +5229,8 @@ mod tests {
             "deltas.ndjson",
             "--tx-access-log",
             "tx_access.ndjson",
+            "--mldsa-shadow-capture",
+            "mldsa_capture.jsonl",
             "--verify-ship-deltas",
             "expected_deltas.ndjson",
             "--json-report",
@@ -4701,6 +5253,10 @@ mod tests {
                 assert!(args.strict_code_meta);
                 assert_eq!(args.deltas_out, Some(PathBuf::from("deltas.ndjson")));
                 assert_eq!(args.tx_access_log, Some(PathBuf::from("tx_access.ndjson")));
+                assert_eq!(
+                    args.mldsa_shadow_capture,
+                    Some(PathBuf::from("mldsa_capture.jsonl"))
+                );
                 assert_eq!(
                     args.verify_ship_deltas,
                     Some(PathBuf::from("expected_deltas.ndjson"))
@@ -4825,12 +5381,83 @@ mod tests {
             mode.http_read_mode,
             Some(crate::read_view::HttpReadMode::Irreversible)
         );
-        assert!(parse(&["--http-read-mode", "speculative"]).is_err());
+        let spec_mode = parse(&["--http-read-mode", "speculative"]).expect("speculative read mode");
+        assert_eq!(
+            spec_mode.http_read_mode,
+            Some(crate::read_view::HttpReadMode::Speculative)
+        );
+        assert_eq!(none.producer_speculative_pending_writes, None);
+        let prod_spec_on =
+            parse(&["--producer-speculative-pending-writes"]).expect("bare producer spec flag");
+        assert_eq!(prod_spec_on.producer_speculative_pending_writes, Some(true));
+        let prod_spec_off = parse(&["--producer-speculative-pending-writes=false"])
+            .expect("explicit false producer spec flag");
+        assert_eq!(
+            prod_spec_off.producer_speculative_pending_writes,
+            Some(false)
+        );
+        assert!(parse(&["--http-read-mode", "unknown"]).is_err());
 
         assert_eq!(none.light_proof_cache_blocks, None);
         let cache_flag =
             parse(&["--light-proof-cache-blocks", "24000"]).expect("light proof cache flag");
         assert_eq!(cache_flag.light_proof_cache_blocks, Some(24_000));
+
+        assert_eq!(none.transaction_retry_max_storage_size_gb, None);
+        assert_eq!(none.transaction_retry_interval_sec, None);
+        assert_eq!(none.transaction_retry_max_expiration_sec, None);
+        assert_eq!(none.transaction_retry_included_stall_timeout_sec, None);
+        assert_eq!(none.transaction_retry_max_waiters, None);
+        assert_eq!(none.transaction_retry_max_waiters_per_ip, None);
+        let retry_flags = parse(&[
+            "--transaction-retry-max-storage-size-gb",
+            "2",
+            "--transaction-retry-interval-sec",
+            "25",
+            "--transaction-retry-max-expiration-sec",
+            "180",
+            "--transaction-retry-included-stall-timeout-sec",
+            "420",
+            "--transaction-retry-max-waiters",
+            "2048",
+            "--transaction-retry-max-waiters-per-ip",
+            "32",
+        ])
+        .expect("transaction retry flags");
+        assert_eq!(retry_flags.transaction_retry_max_storage_size_gb, Some(2));
+        assert_eq!(retry_flags.transaction_retry_interval_sec, Some(25));
+        assert_eq!(retry_flags.transaction_retry_max_expiration_sec, Some(180));
+        assert_eq!(
+            retry_flags.transaction_retry_included_stall_timeout_sec,
+            Some(420)
+        );
+        assert_eq!(retry_flags.transaction_retry_max_waiters, Some(2_048));
+        assert_eq!(retry_flags.transaction_retry_max_waiters_per_ip, Some(32));
+
+        assert_eq!(none.transaction_finality_status_max_storage_size_gb, None);
+        assert_eq!(none.transaction_finality_status_success_duration_sec, None);
+        assert_eq!(none.transaction_finality_status_failure_duration_sec, None);
+        let finality_flags = parse(&[
+            "--transaction-finality-status-max-storage-size-gb",
+            "2",
+            "--transaction-finality-status-success-duration-sec",
+            "240",
+            "--transaction-finality-status-failure-duration-sec",
+            "90",
+        ])
+        .expect("transaction finality status flags");
+        assert_eq!(
+            finality_flags.transaction_finality_status_max_storage_size_gb,
+            Some(2)
+        );
+        assert_eq!(
+            finality_flags.transaction_finality_status_success_duration_sec,
+            Some(240)
+        );
+        assert_eq!(
+            finality_flags.transaction_finality_status_failure_duration_sec,
+            Some(90)
+        );
 
         // Bare flag means true, even when followed by another flag.
         let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])
@@ -4892,6 +5519,8 @@ mod tests {
             "500",
             "--p2p-keepalive-interval-ms",
             "30000",
+            "--p2p-max-messages-per-sec-per-peer",
+            "5000",
             "--vote-threads",
             "2",
         ])
@@ -4900,6 +5529,7 @@ mod tests {
             Some(Commands::Run(args)) => {
                 let (_, resolved) = (*args).resolve().expect("run flags should resolve");
                 assert_eq!(resolved.p2p_keepalive_interval_ms, 30_000);
+                assert_eq!(resolved.p2p_max_messages_per_sec_per_peer, 5_000);
                 assert_eq!(resolved.vote_threads, 2);
                 assert_eq!(resolved.backend, ConfigBackend::Mdbx);
                 assert_eq!(resolved.engine, ConfigEngine::Winch);
@@ -6209,5 +6839,802 @@ default_key_prefix = "EOS"
         )
         .expect("disabled disk guard must bypass full mock disk");
         assert!(default_manifest.is_file());
+    }
+
+    #[test]
+    fn repack_verify_flag_defaults_digest_and_full() {
+        let absent = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = absent.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, None);
+        assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Off);
+
+        let bare = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--verify",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = bare.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Digest));
+
+        let digest = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--verify=digest",
+        ])
+        .unwrap();
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Repack(args),
+        })) = digest.command
+        else {
+            panic!("expected ship repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Digest));
+        assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Digest);
+
+        let full = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "spring",
+            "--verify=full",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = full.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Full));
+        assert_eq!(repack_verify_mode(args.verify), RepackVerifyMode::Full);
+
+        let with_jobs = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--verify",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = with_jobs.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.verify, Some(RepackVerifyArg::Digest));
+        assert_eq!(args.jobs, 4);
+
+        assert!(
+            Cli::try_parse_from([
+                "antelope-node",
+                "blocks",
+                "repack",
+                "--src",
+                "src",
+                "--dst",
+                "dst",
+                "--to",
+                "native-v2",
+                "--verify=bogus",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn repack_jobs_flag_defaults_and_parses() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = cli.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.jobs, 1);
+
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--jobs",
+            "0",
+        ])
+        .unwrap();
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Repack(args),
+        })) = cli.command
+        else {
+            panic!("expected ship repack");
+        };
+        assert_eq!(args.jobs, 0);
+
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = cli.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert_eq!(args.jobs, 4);
+    }
+
+    #[test]
+    fn repack_resume_flag_parses_for_blocks_and_ship() {
+        let blk_default = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = blk_default.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert!(!args.resume);
+
+        let blk_resume = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--resume",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        let Some(Commands::Blocks(BlocksArgs {
+            command: BlocksCommands::Repack(args),
+        })) = blk_resume.command
+        else {
+            panic!("expected blocks repack");
+        };
+        assert!(args.resume);
+        assert_eq!(args.jobs, 4);
+
+        let ship_resume = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            "src",
+            "--dst",
+            "dst",
+            "--to",
+            "native-v2",
+            "--resume",
+        ])
+        .unwrap();
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Repack(args),
+        })) = ship_resume.command
+        else {
+            panic!("expected ship repack");
+        };
+        assert!(args.resume);
+    }
+
+    #[tokio::test]
+    async fn repack_resume_cli_recovers_interrupted_blocks_and_ship_repack() {
+        use std::str::FromStr;
+
+        use antelope_primitives::{
+            BlockHeader, BlockSlot, FcEncode, Name, SignedBlock, SignedBlockHeader, WireSignature,
+        };
+
+        use crate::block_log::BlockLog;
+        use crate::ship_server::{BlockPosition, ShipBlockRecord};
+        use crate::ship_store::ShipDiskStore;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocks_src = tmp.path().join("blocks-src");
+        let blocks_dst = tmp.path().join("blocks-dst");
+        {
+            let mut log = BlockLog::open(&blocks_src).expect("open v1 blocks");
+            let mut prev = Checksum256::ZERO;
+            for bn in 1u32..=20 {
+                let sb = SignedBlock {
+                    signed_header: SignedBlockHeader {
+                        header: BlockHeader {
+                            timestamp: BlockSlot::new(1000 + bn),
+                            producer: Name::from_str("proda").unwrap(),
+                            confirmed: 0,
+                            previous: prev,
+                            transaction_mroot: Checksum256::ZERO,
+                            action_mroot: Checksum256::ZERO,
+                            schedule_version: 1,
+                            new_producers: None,
+                            header_extensions: Vec::new(),
+                        },
+                        producer_signature: WireSignature::K1([0u8; 65]),
+                    },
+                    transactions: Vec::new(),
+                    block_extensions: Vec::new(),
+                };
+                let raw = sb.to_fc_bytes().unwrap();
+                let id = sb.block_id().unwrap();
+                log.append_raw(bn, id, &raw).unwrap();
+                prev = id;
+            }
+            log.sync_all().unwrap();
+        }
+
+        // First run aborts mid-way via test failpoint, leaving `.antelope.repack.incomplete`.
+        crate::repack::set_abort_after_block_for_test(Some(10));
+        let first_cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blocks_src.to_str().unwrap(),
+            "--dst",
+            blocks_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+        ])
+        .unwrap();
+        let err = match first_cli.command {
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .unwrap_err()
+            }
+            _ => panic!("expected blocks"),
+        };
+        crate::repack::set_abort_after_block_for_test(None);
+        assert!(
+            format!("{err:#}").contains("injected repack crash"),
+            "{err:#}"
+        );
+        assert!(
+            blocks_dst.join(".antelope.repack.incomplete").is_file(),
+            "interrupted CLI blocks repack must leave marker"
+        );
+
+        // Second run with `--resume` recovers cleanly, verifies, and removes the marker.
+        let resume_cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blocks_src.to_str().unwrap(),
+            "--dst",
+            blocks_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+            "--resume",
+        ])
+        .unwrap();
+        match resume_cli.command {
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .expect("resumed CLI blocks repack must succeed");
+            }
+            _ => panic!("expected blocks"),
+        }
+        assert!(!blocks_dst.join(".antelope.repack.incomplete").exists());
+
+        // Re-running `--resume` on a completed destination (no marker) must fail closed.
+        let again_cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blocks_src.to_str().unwrap(),
+            "--dst",
+            blocks_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--resume",
+        ])
+        .unwrap();
+        let err = match again_cli.command {
+            Some(Commands::Blocks(args)) => {
+                run_blocks_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .unwrap_err()
+            }
+            _ => panic!("expected blocks"),
+        };
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("no incomplete repack marker")
+                && err_msg.contains("already completed")
+                && err_msg.contains("--verify"),
+            "{err_msg}"
+        );
+
+        // Also exercise `ship repack --resume` end-to-end.
+        let ship_src = tmp.path().join("ship-src");
+        let ship_dst = tmp.path().join("ship-dst");
+        {
+            let mut store = ShipDiskStore::open(&ship_src).unwrap();
+            for bn in 10u32..=25 {
+                let mut id_bytes = [0x44u8; 32];
+                id_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let mut prev_bytes = [0x44u8; 32];
+                prev_bytes[0..4].copy_from_slice(&(bn - 1).to_be_bytes());
+                let id = Checksum256::from_bytes(id_bytes);
+                let rec = ShipBlockRecord {
+                    block_num: bn,
+                    block_id: id,
+                    prev_block_id: Some(Checksum256::from_bytes(prev_bytes)),
+                    raw_block: Some(vec![0x11; 64]),
+                    traces: Some(vec![0x22; 128]),
+                    deltas: Some(vec![0x33; 128]),
+                    finality_data: Some(vec![0x44; 48]),
+                };
+                store
+                    .replace_or_append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn,
+                            block_id: id,
+                        },
+                    )
+                    .unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        crate::repack::set_abort_after_block_for_test(Some(18));
+        let ship_first = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            ship_src.to_str().unwrap(),
+            "--dst",
+            ship_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+        ])
+        .unwrap();
+        let err = match ship_first.command {
+            Some(Commands::Ship(args)) => {
+                run_ship_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .unwrap_err()
+            }
+            _ => panic!("expected ship"),
+        };
+        crate::repack::set_abort_after_block_for_test(None);
+        assert!(
+            format!("{err:#}").contains("injected repack crash"),
+            "{err:#}"
+        );
+        assert!(ship_dst.join(".antelope.repack.incomplete").is_file());
+
+        let ship_resume = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            ship_src.to_str().unwrap(),
+            "--dst",
+            ship_dst.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--stride",
+            "0",
+            "--verify",
+            "--resume",
+        ])
+        .unwrap();
+        match ship_resume.command {
+            Some(Commands::Ship(args)) => {
+                run_ship_cmd(args, &ProfileRegistry::builtin_spring_only())
+                    .await
+                    .expect("resumed CLI ship repack must succeed");
+            }
+            _ => panic!("expected ship"),
+        }
+        assert!(!ship_dst.join(".antelope.repack.incomplete").exists());
+    }
+
+    #[test]
+    fn mldsa_shadow_capture_flag_validates_guards_and_falls_back_on_replay_and_shadow() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let spec = root.path().join("chain.toml");
+        let snap = root.path().join("snap.bin");
+        let blocks = root.path().join("blocks.bin");
+        let redb = root.path().join("state.redb");
+        let mdbx_dir = root.path().join("state-mdbx");
+        let temp_dir = root.path().join("staging-tmp");
+        let tx_log = root.path().join("tx_access.ndjson");
+        let clean_capture = root.path().join("external").join("mldsa_capture.jsonl");
+
+        std::fs::write(&spec, b"").unwrap();
+        std::fs::write(&snap, b"snap").unwrap();
+        std::fs::write(&blocks, b"blocks").unwrap();
+        std::fs::write(&redb, b"redb").unwrap();
+        std::fs::create_dir_all(&mdbx_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let parse_replay = |capture: &std::path::Path| -> ReplayArgs {
+            let cli = Cli::try_parse_from([
+                "antelope-node",
+                "replay",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--snapshot",
+                snap.to_str().unwrap(),
+                "--backend",
+                "mdbx",
+                "--mdbx-path",
+                mdbx_dir.to_str().unwrap(),
+                "--temp-dir",
+                temp_dir.to_str().unwrap(),
+                "--blocks-file",
+                blocks.to_str().unwrap(),
+                "--tx-access-log",
+                tx_log.to_str().unwrap(),
+                "--mldsa-shadow-capture",
+                capture.to_str().unwrap(),
+            ])
+            .expect("valid replay CLI parse");
+            match cli.command {
+                Some(Commands::Replay(args)) => args,
+                _ => panic!("expected Replay subcommand"),
+            }
+        };
+
+        // 1. Reject path inside --mdbx-path (including `..` traversal).
+        let err = parse_replay(&mdbx_dir.join("sub").join("..").join("cap.jsonl"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("path inside --mdbx-path must be rejected");
+        assert!(
+            err.to_string().contains("--mdbx-path"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Reject path inside --temp-dir (including `..` traversal).
+        let err = parse_replay(&temp_dir.join("nested").join("..").join("cap.jsonl"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("path inside --temp-dir must be rejected");
+        assert!(
+            err.to_string().contains("--temp-dir"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Reject collision with --tx-access-log (including `..` spelling).
+        let err = parse_replay(&root.path().join("x").join("..").join("tx_access.ndjson"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --tx-access-log must be rejected");
+        assert!(
+            err.to_string().contains("--tx-access-log"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4. Reject collisions with --spec, --snapshot, and --blocks-file.
+        let err = parse_replay(&spec)
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --spec must be rejected");
+        assert!(
+            err.to_string().contains("--spec"),
+            "unexpected error: {err:#}"
+        );
+        let err = parse_replay(&root.path().join(".").join("snap.bin"))
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --snapshot must be rejected");
+        assert!(
+            err.to_string().contains("--snapshot"),
+            "unexpected error: {err:#}"
+        );
+        let err = parse_replay(&blocks)
+            .validate_mldsa_shadow_capture()
+            .expect_err("collision with --blocks-file must be rejected");
+        assert!(
+            err.to_string().contains("--blocks-file"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4b. Reject replay internal staging scratch directory (`.replay-tmp`).
+        let replay_redb_cli = Cli::try_parse_from([
+            "antelope-node",
+            "replay",
+            "--spec",
+            spec.to_str().unwrap(),
+            "--snapshot",
+            snap.to_str().unwrap(),
+            "--backend",
+            "redb",
+            "--redb-path",
+            redb.to_str().unwrap(),
+            "--mldsa-shadow-capture",
+            root.path()
+                .join(replay::REPLAY_TMP_DIR_NAME)
+                .join("cap.jsonl")
+                .to_str()
+                .unwrap(),
+        ])
+        .expect("valid replay redb CLI parse");
+        match replay_redb_cli.command {
+            Some(Commands::Replay(args)) => {
+                let err = args
+                    .validate_mldsa_shadow_capture()
+                    .expect_err("path inside .replay-tmp scratch dir must be rejected");
+                assert!(
+                    err.to_string().contains("staging scratch directory"),
+                    "unexpected error: {err:#}"
+                );
+            }
+            _ => panic!("expected Replay subcommand"),
+        }
+
+        // 5. Reject an existing directory, non-directory ancestor, or symlink at capture path.
+        let existing_dir = root.path().join("existing-dir");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let err = parse_replay(&existing_dir)
+            .validate_mldsa_shadow_capture()
+            .expect_err("existing directory must be rejected");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected error: {err:#}"
+        );
+
+        let blocking_file = root.path().join("not-a-directory.txt");
+        std::fs::write(&blocking_file, b"sentinel").unwrap();
+        for bad_path in [
+            blocking_file.join("cap.jsonl"),
+            blocking_file.join("nested").join("cap.jsonl"),
+        ] {
+            let err = parse_replay(&bad_path)
+                .validate_mldsa_shadow_capture()
+                .expect_err("path under a regular-file ancestor must be rejected");
+            assert!(
+                err.to_string().contains("non-directory ancestor"),
+                "unexpected error for {}: {err:#}",
+                bad_path.display()
+            );
+        }
+        assert_eq!(std::fs::read(&blocking_file).unwrap(), b"sentinel");
+
+        #[cfg(unix)]
+        {
+            let existing_regular = root.path().join("existing-capture.jsonl");
+            std::fs::write(&existing_regular, b"prior-line\n").unwrap();
+            let link_to_file = root.path().join("capture-symlink.jsonl");
+            std::os::unix::fs::symlink(&existing_regular, &link_to_file).unwrap();
+            let err = parse_replay(&link_to_file)
+                .validate_mldsa_shadow_capture()
+                .expect_err("symlink to regular file must be rejected");
+            assert!(
+                err.to_string().contains("regular file"),
+                "unexpected error: {err:#}"
+            );
+
+            let dangling_link = root.path().join("dangling-symlink.jsonl");
+            std::os::unix::fs::symlink(root.path().join("missing-target.jsonl"), &dangling_link)
+                .unwrap();
+            let err = parse_replay(&dangling_link)
+                .validate_mldsa_shadow_capture()
+                .expect_err("dangling symlink must be rejected");
+            assert!(
+                err.to_string().contains("regular file"),
+                "unexpected error: {err:#}"
+            );
+
+            let err = parse_replay(&dangling_link.join("cap.jsonl"))
+                .validate_mldsa_shadow_capture()
+                .expect_err("dangling symlink ancestor must be rejected");
+            assert!(
+                err.to_string().contains("non-directory ancestor"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // 6. Accept a clean external path without creating the file on disk.
+        let clean_args = parse_replay(&clean_capture);
+        clean_args
+            .validate_mldsa_shadow_capture()
+            .expect("clean external path must be accepted");
+        assert!(
+            !clean_capture.exists(),
+            "validation must not create the capture file before a disagreement occurs"
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(
+                clean_args.mldsa_shadow_capture.as_deref(),
+                clean_args.temp_dir.as_deref(),
+                clean_args.mdbx_path.as_deref(),
+                clean_args.redb_path.as_deref(),
+            ),
+            Some(clean_capture.clone()),
+            "explicit --mldsa-shadow-capture must take precedence over implicit fallback dirs"
+        );
+
+        // 7. When omitted, implicit fallback uses --temp-dir > --mdbx-path > --redb-path parent.
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(
+                None,
+                Some(temp_dir.as_path()),
+                Some(mdbx_dir.as_path()),
+                Some(redb.as_path()),
+            ),
+            Some(temp_dir.join("mldsa_shadow_disagreements.jsonl"))
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(None, None, Some(mdbx_dir.as_path()), None),
+            Some(mdbx_dir.join("mldsa_shadow_disagreements.jsonl"))
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(None, None, None, Some(redb.as_path())),
+            Some(root.path().join("mldsa_shadow_disagreements.jsonl"))
+        );
+        assert_eq!(
+            resolve_mldsa_shadow_disagreement_path(None, None, None, None),
+            None
+        );
+
+        // 8. `shadow` subcommand parses and enforces the same guards (mdbx/temp/redb/scratch).
+        let parse_shadow = |capture: &std::path::Path| -> ShadowArgs {
+            let cli = Cli::try_parse_from([
+                "antelope-node",
+                "shadow",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--snapshot",
+                snap.to_str().unwrap(),
+                "--p2p-peer",
+                "127.0.0.1:9876",
+                "--reference-rpc",
+                "https://rpc.example.invalid",
+                "--backend",
+                "redb",
+                "--redb-path",
+                redb.to_str().unwrap(),
+                "--mdbx-path",
+                mdbx_dir.to_str().unwrap(),
+                "--temp-dir",
+                temp_dir.to_str().unwrap(),
+                "--mldsa-shadow-capture",
+                capture.to_str().unwrap(),
+            ])
+            .expect("valid shadow CLI parse");
+            match cli.command {
+                Some(Commands::Shadow(args)) => args,
+                _ => panic!("expected Shadow subcommand"),
+            }
+        };
+
+        assert!(
+            parse_shadow(&mdbx_dir.join("shadow_cap.jsonl"))
+                .validate_mldsa_shadow_capture()
+                .unwrap_err()
+                .to_string()
+                .contains("--mdbx-path")
+        );
+        assert!(
+            parse_shadow(&temp_dir.join("shadow_cap.jsonl"))
+                .validate_mldsa_shadow_capture()
+                .unwrap_err()
+                .to_string()
+                .contains("--temp-dir")
+        );
+        assert!(
+            parse_shadow(&redb)
+                .validate_mldsa_shadow_capture()
+                .unwrap_err()
+                .to_string()
+                .contains("--redb-path")
+        );
+        assert!(
+            parse_shadow(
+                &root
+                    .path()
+                    .join(shadow::SHADOW_DOWNLOAD_DIR_NAME)
+                    .join("cap.jsonl")
+            )
+            .validate_mldsa_shadow_capture()
+            .unwrap_err()
+            .to_string()
+            .contains("staging scratch directory")
+        );
+        parse_shadow(&clean_capture)
+            .validate_mldsa_shadow_capture()
+            .expect("clean external path must be accepted on shadow");
     }
 }

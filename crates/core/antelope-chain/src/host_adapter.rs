@@ -9,9 +9,9 @@ use std::sync::Arc;
 use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
 use antelope_host::{CodeHashInfo, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError};
 use antelope_primitives::{
-    Action, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, FcDecode,
-    FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority, TimingSpec,
-    Transaction, WireBlsPublicKey, WirePublicKey,
+    Action, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, BlsCountSizeCheck,
+    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel,
+    ProducerAuthority, TimingSpec, Transaction, WireBlsPublicKey, WirePublicKey,
 };
 use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
@@ -573,11 +573,13 @@ pub(crate) struct TransactionHostContext<'a> {
     pub(crate) max_transaction_delay_sec: u32,
     pub(crate) contracts_console: bool,
     pub(crate) is_speculative_block: bool,
-    pub(crate) execution_deadline: Option<std::time::Instant>,
-    pub(crate) cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     pub(crate) cached_num_supported_key_types: Option<u32>,
+    /// Key types the chain spec enables, one bit per wire tag (`None`: Spring's count rule only).
+    pub(crate) spec_key_types_mask: Option<u16>,
     pub(crate) ed25519_verify_enabled: bool,
     pub(crate) custom_intrinsics: &'a [String],
+    /// `[extensions].bls_count_size_check` of the chain spec.
+    pub(crate) bls_count_size_check: BlsCountSizeCheck,
     pub(crate) remaining_net: u64,
     pub(crate) auth_cache: Option<&'a BlockAuthCache>,
     pub(crate) block_pending_limits: BlockPendingLimits<'a>,
@@ -730,6 +732,7 @@ pub enum FrameOutcome {
 #[must_use = "FrameSavepoint must be explicitly committed or rolled back"]
 pub(crate) struct FrameSavepoint {
     active: bool,
+    opened_depth: usize,
     saved_tx_pending: Option<BTreeMap<u64, ResourceLimitsRow>>,
     saved_iter_caches: Option<Box<ActionIteratorCaches>>,
 }
@@ -751,6 +754,7 @@ impl FrameSavepoint {
     pub(crate) const fn none() -> Self {
         Self {
             active: false,
+            opened_depth: 0,
             saved_tx_pending: None,
             saved_iter_caches: None,
         }
@@ -763,9 +767,10 @@ impl FrameSavepoint {
         tx_pending_limits: Option<&BTreeMap<u64, ResourceLimitsRow>>,
         iter_caches: Option<&ActionIteratorCaches>,
     ) -> Self {
-        state.start_session(antelope_state::UndoLevel::Transaction);
+        let opened_depth = state.start_session(antelope_state::UndoLevel::Transaction);
         Self {
             active: true,
+            opened_depth,
             saved_tx_pending: tx_pending_limits.cloned(),
             saved_iter_caches: iter_caches.map(|c| Box::new(c.clone())),
         }
@@ -784,7 +789,17 @@ impl FrameSavepoint {
     ) -> Result<(), StateError> {
         if self.active {
             self.active = false;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth,
+                "inner undo frame leaked before FrameSavepoint::commit"
+            );
             state.squash_session()?;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth.saturating_sub(1),
+                "FrameSavepoint::commit did not restore parent undo depth"
+            );
         }
         Ok(())
     }
@@ -802,6 +817,11 @@ impl FrameSavepoint {
     ) -> Result<(), StateError> {
         if self.active {
             self.active = false;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth,
+                "inner undo frame leaked before FrameSavepoint::rollback"
+            );
             let undo_res = state.undo_session();
             if let (Some(dst), Some(prev)) = (tx_pending_limits, self.saved_tx_pending.take()) {
                 *dst = prev;
@@ -810,6 +830,11 @@ impl FrameSavepoint {
                 *dst = *prev;
             }
             undo_res?;
+            debug_assert_eq!(
+                state.undo_depth(),
+                self.opened_depth.saturating_sub(1),
+                "FrameSavepoint::rollback did not restore parent undo depth"
+            );
         }
         Ok(())
     }
@@ -821,6 +846,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     state: &'a mut ChainState<B>,
     tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
     access_log: Option<&'a mut TxAccessCollector>,
+    tx_deadline: Option<&'a mut crate::exec::TxDeadline>,
     tx: TransactionHostContext<'a>,
     action: Option<ActionHostContext<'a>>,
     frame: ExecutionFrame<'a>,
@@ -989,19 +1015,12 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
-    /// Attaches an absolute per-transaction execution deadline checked by `checktime` and
-    /// long-running host intrinsics like interruptible `mod_exp` (`PRR-012` / `PRR-039` / `PRR-040`).
+    /// Attaches a mutable reference to the enclosing transaction's [`crate::exec::TxDeadline`] so
+    /// both `check_deadline` and [`HostBackend::pause_billing_for`] observe and update the same
+    /// pause-adjusted deadline in place.
     #[must_use]
-    pub const fn with_execution_deadline(mut self, deadline: std::time::Instant) -> Self {
-        self.tx.execution_deadline = Some(deadline);
-        self
-    }
-
-    /// Attaches an optional cooperative cancellation flag checked alongside `execution_deadline`
-    /// in [`HostBackend::check_deadline`] (`PRR-012`).
-    #[must_use]
-    pub const fn with_cancel_flag(mut self, cancel: &'a std::sync::atomic::AtomicBool) -> Self {
-        self.tx.cancel_flag = Some(cancel);
+    pub(crate) fn with_tx_deadline(mut self, tx_deadline: &'a mut crate::exec::TxDeadline) -> Self {
+        self.tx_deadline = Some(tx_deadline);
         self
     }
 
@@ -1053,10 +1072,25 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Requires a key type that a contract passes to the host to be named by the chain spec as
+    /// well as counted by `protocol_state.num_supported_key_types`
+    /// (see [`HostBackend::is_key_type_enabled`]). `mask` has one bit per wire tag.
+    pub(crate) const fn with_spec_key_types_mask(mut self, mask: u16) -> Self {
+        self.tx.spec_key_types_mask = Some(mask);
+        self
+    }
+
     /// Borrow the chain's explicit per-symbol allowlist for runtime dispatch, including
     /// previously cached modules. No V2 symbol is enabled by the VM version alone.
     pub(crate) const fn with_custom_intrinsics(mut self, names: &'a [String]) -> Self {
         self.tx.custom_intrinsics = names;
+        self
+    }
+
+    /// Sets the size check the three BLS functions that take a count apply to it, from the
+    /// chain spec (`[extensions].bls_count_size_check`). Nested frames inherit it.
+    pub(crate) const fn with_bls_count_size_check(mut self, size_check: BlsCountSizeCheck) -> Self {
+        self.tx.bls_count_size_check = size_check;
         self
     }
 
@@ -1093,6 +1127,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             state,
             tx_pending_limits,
             access_log: None,
+            tx_deadline: None,
             tx,
             action: None,
             frame: ExecutionFrame {
@@ -1246,6 +1281,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             state,
             tx_pending_limits: None,
             access_log: None,
+            tx_deadline: None,
             tx: TransactionHostContext {
                 features: params.features,
                 rule_flags: params.features.rule_flags(),
@@ -1267,11 +1303,11 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
                 max_transaction_delay_sec: params.max_transaction_delay_sec,
                 contracts_console: params.contracts_console,
                 is_speculative_block: params.is_speculative_block,
-                execution_deadline: None,
-                cancel_flag: None,
                 cached_num_supported_key_types: None,
+                spec_key_types_mask: None,
                 ed25519_verify_enabled: false,
                 custom_intrinsics: &[],
+                bls_count_size_check: BlsCountSizeCheck::CheckedU64,
                 remaining_net: u64::MAX,
                 auth_cache: None,
                 block_pending_limits: BlockPendingLimits::None,
@@ -1573,6 +1609,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         self.tx.is_speculative_block
     }
 
+    fn bls_count_size_check(&self) -> BlsCountSizeCheck {
+        self.tx.bls_count_size_check
+    }
+
     fn is_privileged_receiver(&self) -> bool {
         self.frame.privileged
     }
@@ -1588,6 +1628,14 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .map_or(3, |ps| ps.num_supported_key_types)
     }
 
+    fn is_key_type_enabled(&self, tag: u32) -> bool {
+        tag < self.num_supported_key_types()
+            && self
+                .tx
+                .spec_key_types_mask
+                .is_none_or(|mask| tag < u16::BITS && mask & (1 << tag) != 0)
+    }
+
     fn is_ed25519_verify_active(&self) -> bool {
         self.tx.ed25519_verify_enabled
             || self.is_modern_crypto_v1_active()
@@ -1596,6 +1644,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .custom_intrinsics
                 .iter()
                 .any(|name| name == "ed25519_verify")
+    }
+
+    fn is_p256_verify_active(&self) -> bool {
+        self.is_modern_crypto_v1_active()
+            || self
+                .tx
+                .custom_intrinsics
+                .iter()
+                .any(|name| name == "p256_verify")
     }
 
     fn is_rsa_sha256_verify_active(&self) -> bool {
@@ -1615,17 +1672,18 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {
-        if let Some(cancel) = self.tx.cancel_flag
-            && cancel.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
-        }
-        if let Some(deadline) = self.tx.execution_deadline
-            && std::time::Instant::now() >= deadline
+        if let Some(tx_deadline) = self.tx_deadline.as_deref()
+            && tx_deadline.is_expired()
         {
             return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
         }
         Ok(())
+    }
+
+    fn pause_billing_for(&mut self, duration: std::time::Duration) -> Option<u64> {
+        let tx_deadline = self.tx_deadline.as_deref_mut()?;
+        tx_deadline.pause_for(duration);
+        Some(tx_deadline.remaining_engine_us())
     }
 
     fn contracts_console(&self) -> bool {
@@ -1711,7 +1769,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let trx = Transaction::fc_decode(&mut tr).map_err(|e| HostError::Execution {
             reason: format!("unpack transaction in check_transaction_authorization: {e}"),
         })?;
-        let num_supported_keys = self.num_supported_key_types();
         let provided_keys: BTreeSet<WirePublicKey> = if pubkeys_bytes.is_empty() {
             BTreeSet::new()
         } else {
@@ -1721,10 +1778,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     reason: format!("unpack provided_keys: {e}"),
                 })?;
             for pk in &keys {
-                if pk.key_type_tag() >= num_supported_keys {
+                if !self.is_key_type_enabled(pk.key_type_tag()) {
                     return Err(HostError::Execution {
                         reason: format!(
-                            "unsupported public key type tag {} in check_transaction_authorization (max < {num_supported_keys})",
+                            "unsupported public key type tag {} in check_transaction_authorization",
                             pk.key_type_tag()
                         ),
                     });
@@ -1780,7 +1837,6 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         let delay_i64 = i64::try_from(delay_us).map_err(|_| HostError::Execution {
             reason: "provided delay is too large".into(),
         })?;
-        let num_supported_keys = self.num_supported_key_types();
         let provided_keys: BTreeSet<WirePublicKey> = if pubkeys_bytes.is_empty() {
             BTreeSet::new()
         } else {
@@ -1790,10 +1846,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     reason: format!("unpack provided_keys: {e}"),
                 })?;
             for pk in &keys {
-                if pk.key_type_tag() >= num_supported_keys {
+                if !self.is_key_type_enabled(pk.key_type_tag()) {
                     return Err(HostError::Execution {
                         reason: format!(
-                            "unsupported public key type tag {} in check_permission_authorization (max < {num_supported_keys})",
+                            "unsupported public key type tag {} in check_permission_authorization",
                             pk.key_type_tag()
                         ),
                     });
@@ -3762,7 +3818,6 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 ),
             });
         }
-        let num_supported_key_types = self.num_supported_key_types();
         let mut seen = BTreeSet::new();
         for p in &producers {
             if !self.is_account(p.producer_name) {
@@ -3779,7 +3834,10 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
             let mut seen_keys = BTreeSet::new();
             let mut sum_weights = 0u32;
             for kw in &auth_v0.keys {
-                if matches!(kw.key, WirePublicKey::Em(_) | WirePublicKey::Ed(_)) {
+                if matches!(
+                    kw.key,
+                    WirePublicKey::Em(_) | WirePublicKey::Ed(_) | WirePublicKey::Tr(_)
+                ) {
                     return Err(HostError::Execution {
                         reason: format!(
                             "producer {} cannot use wallet-only key type '{}' for block signing",
@@ -3788,7 +3846,7 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                         ),
                     });
                 }
-                if kw.key.key_type_tag() >= num_supported_key_types {
+                if !self.is_key_type_enabled(kw.key.key_type_tag()) {
                     return Err(HostError::Execution {
                         reason: format!(
                             "producer {} uses an unactivated key type '{}'",
@@ -4272,6 +4330,87 @@ mod tests {
                 .is_none()
         );
         assert_eq!(propose(&mut state, 3).unwrap(), 1);
+    }
+
+    #[test]
+    fn key_types_need_the_count_and_the_spec() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        let features = FeatureSet::empty();
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let k1_r1_wa_tr = 0b111 | 1 << 10;
+
+        let count_only =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+                .with_num_supported_key_types(11);
+        assert!((0..=10).all(|tag| count_only.is_key_type_enabled(tag)));
+        assert!(!count_only.is_key_type_enabled(11));
+
+        // `TR` (tag 10) raises the count to 11; the tags below it the spec leaves out stay closed.
+        let with_spec =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+                .with_num_supported_key_types(11)
+                .with_spec_key_types_mask(k1_r1_wa_tr);
+        let enabled: Vec<u32> = (0..32)
+            .filter(|&tag| with_spec.is_key_type_enabled(tag))
+            .collect();
+        assert_eq!(enabled, [0, 1, 2, 10]);
+
+        // The spec cannot open a tag the protocol state does not count.
+        let short_count =
+            ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+                .with_num_supported_key_types(3)
+                .with_spec_key_types_mask(k1_r1_wa_tr);
+        assert!(!short_count.is_key_type_enabled(10));
+    }
+
+    #[test]
+    fn wallet_keys_cannot_produce_blocks() {
+        use antelope_state::types::{AccountRow, GlobalPropertyRow};
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        state
+            .put_account(&AccountRow {
+                name: alice.as_u64(),
+                creation_date: 0,
+                abi: vec![],
+            })
+            .unwrap();
+        state
+            .put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: Default::default(),
+                chain_id: [0; 32],
+                wasm_configuration: Default::default(),
+            })
+            .unwrap();
+        let features = FeatureSet::empty();
+        let trx = dummy_trx();
+        let act = Action {
+            account: alice,
+            name: well_known_name("noop"),
+            authorization: vec![],
+            data: vec![],
+        };
+        let tr_key = WirePublicKey::Tr([0x02; 33]);
+        let schedule = vec![(alice, tr_key)].to_fc_bytes().unwrap();
+        let result = ApplyHostBackend::new(&mut state, dummy_params(&features, &act, &trx, alice))
+            .with_legacy_producer_proposals(Some(false))
+            .with_num_supported_key_types(11)
+            .with_spec_key_types_mask(0b111 | 1 << 10)
+            .set_proposed_producers(&schedule);
+        assert!(
+            matches!(&result, Err(HostError::Execution { reason }) if reason.contains("wallet-only key type 'TR'")),
+            "{result:?}"
+        );
     }
 
     #[test]

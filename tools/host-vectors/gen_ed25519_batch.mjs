@@ -897,22 +897,71 @@ addCase({
   source: "observed",
 });
 
-// Read-only inputs allow aliasing: sign signer0.pub itself so msgs and pubs share [256, 288).
+// No two non-empty spans of a call may overlap, read-only or not (Spring core_precondition).
+// Sign signer0.pub itself, so that msgs and pubs can be the same 32 bytes and the call would
+// return 0 if the overlap were allowed.
 const selfSig = validSig(signer0, signer0.pub);
 check(strictVerifySingle(signer0.pub, signer0.pub, selfSig), "self-aliased batch item valid");
-addCase({
-  id: "memory/msgs-aliases-pubs-valid",
-  description: "read-only msgs and pubs spans share the exact same 32-byte address; valid batch returns 0 (no aliasing trap)",
-  tags: ["memory", "accept"],
-  inputs: {
+const overlapCase = (id, description, inputs) =>
+  addCase({ id, description, tags: ["memory"], inputs, expect: { trap: "aliasing" }, source: "spring-precondition" });
+const zeroLen = { hex: hex(u32le(0)) };
+overlapCase(
+  "memory/msgs-aliases-pubs-valid",
+  "msgs and pubs are the same 32 bytes; the signature is valid for that message, and the overlap still traps. The id is kept from the revision that expected no trap.",
+  {
     msgs: { ptr: 256, len: 32 },
     lens: { ptr: 512, data: { hex: hex(u32le(32)) } },
     sigs: { ptr: 640, data: { hex: hex(selfSig) } },
     pubs: { ptr: 256, data: { blob: "signer0_pub" } },
   },
-  expect: { return: 0 },
-  source: "observed",
+);
+overlapCase("memory/msgs-overlaps-lens-by-one-byte", "the last byte of msgs is the first byte of lens", {
+  msgs: { ptr: 511, len: 2 },
+  lens: { ptr: 512, data: { hex: hex(u32le(2)) } },
+  sigs: { ptr: 640, data: { blob: "rfc1_sig" } },
+  pubs: { ptr: 1024, data: { blob: "rfc1_pub" } },
 });
+overlapCase("memory/lens-overlaps-sigs-by-one-byte", "the last byte of lens is the first byte of sigs", {
+  msgs: { ptr: 0, len: 0 },
+  lens: { ptr: 637, len: 4 },
+  sigs: { ptr: 640, data: { blob: "rfc1_sig" } },
+  pubs: { ptr: 1024, data: { blob: "rfc1_pub" } },
+});
+overlapCase("memory/sigs-last-byte-overlaps-pubs", "the last byte of sigs is the first byte of pubs", {
+  msgs: { ptr: 0, len: 0 },
+  lens: { ptr: 512, data: zeroLen },
+  sigs: { ptr: 640, data: { blob: "rfc1_sig" } },
+  pubs: { ptr: 703, len: 32 },
+});
+overlapCase(
+  "memory/overlap-precedes-size-rule",
+  "a 3-byte lens would return -1 on its own; it overlaps sigs, so the call traps first",
+  {
+    msgs: { ptr: 0, len: 0 },
+    lens: { ptr: 640, len: 3 },
+    sigs: { ptr: 640, data: { blob: "rfc1_sig" } },
+    pubs: { ptr: 1024, data: { blob: "rfc1_pub" } },
+  },
+);
+check(strictVerifySingle(RFC[0].pub, Buffer.alloc(0), RFC[0].sig), "RFC 8032 test 1 is valid");
+for (const [id, description, msgsPtr] of [
+  ["memory/adjacent-spans-do-not-overlap", "lens, sigs and pubs are back to back with no gap and msgs is empty; the batch is valid, so the call returns 0", 0],
+  ["memory/empty-msgs-inside-sigs", "an empty msgs whose address lies inside sigs overlaps nothing; the batch is valid, so the call returns 0", 300],
+]) {
+  addCase({
+    id,
+    description,
+    tags: ["memory", "accept"],
+    inputs: {
+      msgs: { ptr: msgsPtr, len: 0 },
+      lens: { ptr: 256, data: zeroLen },
+      sigs: { ptr: 260, data: { blob: "rfc1_sig" } },
+      pubs: { ptr: 324, data: { blob: "rfc1_pub" } },
+    },
+    expect: { return: 0 },
+    source: "spring-precondition",
+  });
+}
 
 const file = {
   $schema: "host-vectors.schema.json",
@@ -954,7 +1003,11 @@ const file = {
     },
     observed: {
       kind: "observed",
-      ref: "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, logical AND of strict single-item verification, read-only spans allow aliasing, OOB/no-memory traps access_violation); to be confirmed against a second node implementation",
+      ref: "antelope-rust ModernCryptoV2 batch verifier (canonical point decode, strict fallback for mixed-order points, logical AND of strict single-item verification, OOB/no-memory traps access_violation); to be confirmed against a second node implementation",
+    },
+    "spring-precondition": {
+      kind: "rule",
+      ref: "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, read-only or not, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node.",
     },
   },
   cases,

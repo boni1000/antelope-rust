@@ -60,10 +60,27 @@ const BUILTIN_ABI_TYPES: &[&str] = &[
 ];
 
 /// Insertion anchors inside [`SHIP_ABI_JSON`] (end of the `structs`, `variants`, and `tables`
-/// arrays).
+/// arrays, plus the `action_receipt` variant entry).
 const STRUCTS_END_ANCHOR: &str = "\n    ],\n    \"types\": [";
 const VARIANTS_END_ANCHOR: &str = "\n    ],\n    \"tables\": [";
 const TABLES_END_ANCHOR: &str = "\n    ]\n}";
+const ACTION_RECEIPT_VARIANT_ANCHOR: &str =
+    "{ \"name\": \"action_receipt\", \"types\": [\"action_receipt_v0\"] }";
+const ACTION_RECEIPT_VARIANT_EXTENDED: &str =
+    "{ \"name\": \"action_receipt\", \"types\": [\"action_receipt_v0\", \"action_receipt_v1\"] }";
+const ACTION_RECEIPT_EXTENSION_STRUCTS: &str = concat!(
+    ",\n        {\n",
+    "            \"name\": \"action_receipt_extension_v0\", \"fields\": [\n",
+    "                { \"name\": \"domain\", \"type\": \"string\" },\n",
+    "                { \"name\": \"payload\", \"type\": \"bytes\" }\n",
+    "            ]\n",
+    "        },\n",
+    "        {\n",
+    "            \"name\": \"action_receipt_v1\", \"base\": \"action_receipt_v0\", \"fields\": [\n",
+    "                { \"name\": \"extension\", \"type\": \"action_receipt_extension_v0\" }\n",
+    "            ]\n",
+    "        }"
+);
 
 /// Struct, variant, and type names defined by the core Spring SHiP ABI.
 fn core_abi_names() -> &'static BTreeSet<String> {
@@ -110,11 +127,27 @@ impl ShipRegistry {
         slot_map: &SlotMap,
         declared: ProfileShipTables,
     ) -> Result<Self, ShipRegistryError> {
+        Self::build_with_receipt_extension(slot_map, declared, false)
+    }
+
+    /// Builds and validates a profile's SHiP registry, optionally appending `action_receipt_v1`
+    /// (`action_receipt_extension_v0`) when the active profile registers a receipt extension hook.
+    ///
+    /// Built-in `"spring"` (and any profile with zero module SHiP tables and no receipt extension
+    /// hook) returns the exact verbatim [`SHIP_ABI_JSON`].
+    pub fn build_with_receipt_extension(
+        slot_map: &SlotMap,
+        declared: ProfileShipTables,
+        has_receipt_extension: bool,
+    ) -> Result<Self, ShipRegistryError> {
         let tables = ShipTableRegistry::build(slot_map, declared)?;
-        let abi = if declared.is_empty() {
+        let abi = if declared.is_empty() && !has_receipt_extension {
             ShipAbiText::SPRING
         } else {
-            ShipAbiText::shared(Arc::from(compose_ship_abi(declared.tables)?))
+            ShipAbiText::shared(Arc::from(compose_ship_abi(
+                declared.tables,
+                has_receipt_extension,
+            )?))
         };
         Ok(Self {
             tables: Arc::new(tables),
@@ -164,7 +197,10 @@ fn abi_base_type(ty: &str) -> &str {
 }
 
 /// Validates every module ABI definition and returns the composed SHiP ABI JSON text.
-fn compose_ship_abi(tables: &[ModuleShipTable]) -> Result<String, ShipRegistryError> {
+fn compose_ship_abi(
+    tables: &[ModuleShipTable],
+    has_receipt_extension: bool,
+) -> Result<String, ShipRegistryError> {
     let core = core_abi_names();
 
     // Pass 1: names (module variants = table names, module structs = row struct names).
@@ -235,6 +271,9 @@ fn compose_ship_abi(tables: &[ModuleShipTable]) -> Result<String, ShipRegistryEr
     let mut structs = String::new();
     let mut variants = String::new();
     let mut abi_tables = String::new();
+    if has_receipt_extension {
+        structs.push_str(ACTION_RECEIPT_EXTENSION_STRUCTS);
+    }
     for table in tables {
         let row = table.row_struct;
         let _ = write!(
@@ -281,23 +320,37 @@ fn compose_ship_abi(tables: &[ModuleShipTable]) -> Result<String, ShipRegistryEr
     debug_assert!(structs_at < variants_at && variants_at < tables_at);
 
     let mut out = String::with_capacity(
-        SHIP_ABI_JSON.len() + structs.len() + variants.len() + abi_tables.len(),
+        SHIP_ABI_JSON.len() + structs.len() + variants.len() + abi_tables.len() + 32,
     );
     out.push_str(&SHIP_ABI_JSON[..structs_at]);
     out.push_str(&structs);
-    out.push_str(&SHIP_ABI_JSON[structs_at..variants_at]);
+    if has_receipt_extension {
+        let middle = &SHIP_ABI_JSON[structs_at..variants_at];
+        let replaced = middle.replacen(
+            ACTION_RECEIPT_VARIANT_ANCHOR,
+            ACTION_RECEIPT_VARIANT_EXTENDED,
+            1,
+        );
+        debug_assert_ne!(
+            replaced, middle,
+            "SHIP_ABI_JSON must contain action_receipt variant anchor"
+        );
+        out.push_str(&replaced);
+    } else {
+        out.push_str(&SHIP_ABI_JSON[structs_at..variants_at]);
+    }
     out.push_str(&variants);
     out.push_str(&SHIP_ABI_JSON[variants_at..tables_at]);
     out.push_str(&abi_tables);
     out.push_str(&SHIP_ABI_JSON[tables_at..]);
 
     // The composed ABI must remain valid JSON with core tables first, module tables appended.
-    let parsed: serde_json::Value = serde_json::from_str(&out).map_err(|e| {
-        invalid_abi(
-            &tables[0],
-            format!("composed SHiP ABI is not valid JSON: {e}"),
-        )
-    })?;
+    let err_table_name = tables.first().map_or("action_receipt_v1", |t| t.name);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).map_err(|e| ShipRegistryError::InvalidAbi {
+            name: err_table_name.to_owned(),
+            reason: format!("composed SHiP ABI is not valid JSON: {e}"),
+        })?;
     let served: Vec<&str> = parsed["tables"]
         .as_array()
         .into_iter()
@@ -310,10 +363,12 @@ fn compose_ship_abi(tables: &[ModuleShipTable]) -> Result<String, ShipRegistryEr
         .chain(tables.iter().map(|t| t.name))
         .collect();
     if served != expected {
-        return Err(invalid_abi(
-            &tables[0],
-            format!("composed SHiP ABI table order {served:?} != registry order {expected:?}"),
-        ));
+        return Err(ShipRegistryError::InvalidAbi {
+            name: err_table_name.to_owned(),
+            reason: format!(
+                "composed SHiP ABI table order {served:?} != registry order {expected:?}"
+            ),
+        });
     }
     Ok(out)
 }

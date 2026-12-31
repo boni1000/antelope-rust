@@ -195,6 +195,10 @@ impl ProfileModule for DummyModule {
     fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
         antelope_node::ProfileNativeActionOverrides::NONE
     }
+
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        antelope_node::ProfileActionHooks::NONE
+    }
 }
 
 #[test]
@@ -936,6 +940,8 @@ fn minimal_runtime_config(
         sync_batch_size: 16,
         contracts_console: false,
         p2p_keepalive_interval: Duration::from_secs(30),
+        p2p_max_messages_per_sec_per_peer:
+            antelope_node::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
         p2p_inbound_admission: Default::default(),
         vote_threads: 0,
     }

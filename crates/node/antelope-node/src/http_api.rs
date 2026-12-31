@@ -15,12 +15,13 @@
 //! worker pool via `tokio::task::spawn_blocking` — **never** on the single-threaded
 //! consensus/state-writer thread.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Deref;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
@@ -45,8 +46,9 @@ use antelope_primitives::{
     FinalityLeafNode, FinalizerAuthority, FinalizerPolicy, FinalizerPolicyDiff, HeaderExtension,
     IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
     ProducerAuthoritySchedule, ProposerPolicyDiff, Qc, QcSig, SignedBlock, SignedBlockHeader,
-    TimingSpec, Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptTrx,
-    TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey, WireSignature,
+    SignedTransaction, TimingSpec, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey,
+    WireSignature,
 };
 use antelope_state::keys::Key256;
 use antelope_state::{ChainbaseTable, StateError};
@@ -54,11 +56,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rs_abieos::{AbiHandle, Abieos, CodecOptions};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::abi_codec::{self, AbiEntry, RequestAbis, spring_i64_json, spring_u64_json};
@@ -90,6 +93,11 @@ pub const DEFAULT_HTTP_REQUEST_TIMEOUT_MS: u64 = 500;
 
 /// Default idle Keep-Alive connection timeout in seconds (`15 s`).
 pub const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 15;
+
+/// Longest [`HttpApiHandle::wait_stopped`] waits for connection tasks and blocking
+/// workers to drop server state after shutdown. Holders that outlive this grace
+/// period are logged and shutdown returns rather than hanging.
+const HTTP_SHUTDOWN_HOLDER_GRACE: Duration = Duration::from_secs(10);
 
 /// Default maximum concurrent in-flight HTTP requests.
 pub const DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS: usize = 128;
@@ -140,6 +148,13 @@ pub struct HttpApiConfig {
     pub keep_alive_timeout: Duration,
     /// Bounded concurrency ceiling enforced via [`Semaphore`].
     pub max_concurrent_requests: usize,
+    /// Dedicated bounded concurrency ceiling for asynchronously held
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`) connections (separate from
+    /// [`Self::max_concurrent_requests`] so held retry waiters never starve normal RPCs).
+    pub max_retry_waiters: usize,
+    /// Per-canonical-IP concurrency ceiling for asynchronously held
+    /// `POST /v1/chain/send_transaction2` (`retry_trx = true`) connections (`0` = unlimited).
+    pub max_retry_waiters_per_ip: usize,
     /// Server-side upper bound on `/v1/chain/get_table_rows` `limit` (clamped to [`MAX_TABLE_ROWS_LIMIT`]).
     pub max_table_rows_limit: u32,
     /// Enables `POST /v1/producer/create_snapshot` (`201 Created`). Disabled (`false` -> `403`) by default.
@@ -159,6 +174,10 @@ pub struct HttpApiConfig {
     /// Disabled by default: the route is then an unknown endpoint (`404`) and is not listed in
     /// `/v1/node/get_supported_apis` (PRR-044).
     pub enable_account_queries: bool,
+    /// Serves `POST /v1/chain/get_transaction_status` (Spring
+    /// `transaction-finality-status-max-storage-size-gb > 0`). Disabled by default: the route is
+    /// then an unknown endpoint (`404`) and is not listed in `/v1/node/get_supported_apis`.
+    pub transaction_finality_status_enabled: bool,
     /// Executes `POST /v1/chain/send_read_only_transaction` (Spring `read-only-threads > 0`).
     /// When `false` the route stays listed and fails with `unsupported_feature` (`3100008`,
     /// PRR-012). Enabled by default, as on a Spring API node.
@@ -225,12 +244,15 @@ impl HttpApiConfig {
             request_timeout: Duration::from_millis(DEFAULT_HTTP_REQUEST_TIMEOUT_MS),
             keep_alive_timeout: Duration::from_secs(DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS),
             max_concurrent_requests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+            max_retry_waiters: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS,
+            max_retry_waiters_per_ip: crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP,
             max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
             enable_admin_snapshot_api: false,
             enable_producer_api: false,
             allow_remote_producer_api: false,
             producer_api_token: None,
             enable_account_queries: false,
+            transaction_finality_status_enabled: false,
             read_only_trx_enabled: true,
             abi_serializer_max_time_ms: Some(DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
             max_response_time: http_max_response_time(DEFAULT_HTTP_MAX_RESPONSE_TIME_MS),
@@ -271,6 +293,11 @@ impl HttpApiConfig {
         if self.max_concurrent_requests == 0 {
             return Err(HttpApiError::InvalidConfig(
                 "max_concurrent_requests must be > 0".into(),
+            ));
+        }
+        if self.max_retry_waiters == 0 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_retry_waiters must be > 0".into(),
             ));
         }
         if self.max_table_rows_limit == 0 {
@@ -324,6 +351,8 @@ impl fmt::Debug for HttpApiConfig {
             .field("request_timeout", &self.request_timeout)
             .field("keep_alive_timeout", &self.keep_alive_timeout)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_retry_waiters", &self.max_retry_waiters)
+            .field("max_retry_waiters_per_ip", &self.max_retry_waiters_per_ip)
             .field("max_table_rows_limit", &self.max_table_rows_limit)
             .field("enable_admin_snapshot_api", &self.enable_admin_snapshot_api)
             .field("enable_producer_api", &self.enable_producer_api)
@@ -333,6 +362,10 @@ impl fmt::Debug for HttpApiConfig {
                 &self.producer_api_token.as_ref().map(|_| "<redacted>"),
             )
             .field("enable_account_queries", &self.enable_account_queries)
+            .field(
+                "transaction_finality_status_enabled",
+                &self.transaction_finality_status_enabled,
+            )
             .field("read_only_trx_enabled", &self.read_only_trx_enabled)
             .field(
                 "abi_serializer_max_time_ms",
@@ -584,18 +617,25 @@ pub enum SpringRpcError {
     ContractTableQueryException(String),
     /// `3070000` (`wasm_exception`, HTTP `500`) — WASM validation, compilation, instantiation, or runtime trap.
     WasmException(String),
+    /// `3080000` (`tx_resource_exhaustion`, HTTP `500`) — node transaction retry storage or
+    /// tracked-count resource limit reached.
+    TxResourceExhaustion(String),
     /// `3080001` (`ram_usage_exceeded`, HTTP `500`) — account exceeded allotted RAM usage quota.
     RamUsageExceeded(String),
     /// `3080002` (`tx_net_usage_exceeded`, HTTP `500`) — transaction exceeded current NET usage limit.
     TxNetUsageExceeded(String),
     /// `3080004` (`tx_cpu_usage_exceeded`, HTTP `500`) — transaction exceeded current CPU usage limit.
     TxCpuUsageExceeded(String),
-    /// `3080006` (`deadline_exception`, HTTP `408`) — HTTP request or transaction execution deadline exceeded.
+    /// `3080005` (`block_cpu_usage_exceeded`, HTTP `500`) — transaction CPU usage exceeded remaining block CPU.
+    BlockCpuUsageExceeded(String),
+    /// `3080006` (`deadline_exception`, HTTP `408`) — HTTP request or node-imposed execution deadline exceeded.
     DeadlineException(String),
     /// `3080007` (`greylist_net_usage_exceeded`, HTTP `500`) — transaction NET usage exceeded greylisted account limit.
     GreylistNetUsageExceeded(String),
     /// `3080008` (`greylist_cpu_usage_exceeded`, HTTP `500`) — transaction CPU usage exceeded greylisted account limit.
     GreylistCpuUsageExceeded(String),
+    /// `3081001` (`leeway_deadline_exception`, HTTP `500`) — transaction reached the deadline set due to leeway on account CPU limits.
+    LeewayDeadlineException(String),
     /// `3090001` (`tx_duplicate_sig`, HTTP `500`) — duplicate signature included in transaction.
     TxDuplicateSig(String),
     /// `3090002` (`tx_irrelevant_sig`, HTTP `500`) — irrelevant unused signature included in transaction.
@@ -604,6 +644,8 @@ pub enum SpringRpcError {
     UnsatisfiedAuthorization(String),
     /// `3090005` (`irrelevant_auth_exception`, HTTP `500`) — irrelevant authority declared on action.
     IrrelevantAuthException(String),
+    /// `3090007` (`invalid_permission`, HTTP `500`) — an empty actor or permission name.
+    InvalidPermission(String),
     /// `3100002` (`unknown_block_exception`, HTTP `400`) — requested block height or ID does not exist.
     UnknownBlockException(String),
     /// `3100008` (`unsupported_feature`, HTTP `500`) — feature not enabled on this node (e.g.
@@ -671,16 +713,20 @@ impl SpringRpcError {
             Self::AccountQueryException(_) => 3_060_002,
             Self::ContractTableQueryException(_) => 3_060_003,
             Self::WasmException(_) => 3_070_000,
+            Self::TxResourceExhaustion(_) => 3_080_000,
             Self::RamUsageExceeded(_) => 3_080_001,
             Self::TxNetUsageExceeded(_) => 3_080_002,
             Self::TxCpuUsageExceeded(_) => 3_080_004,
+            Self::BlockCpuUsageExceeded(_) => 3_080_005,
             Self::DeadlineException(_) => 3_080_006,
             Self::GreylistNetUsageExceeded(_) => 3_080_007,
             Self::GreylistCpuUsageExceeded(_) => 3_080_008,
+            Self::LeewayDeadlineException(_) => 3_081_001,
             Self::TxDuplicateSig(_) => 3_090_001,
             Self::TxIrrelevantSig(_) => 3_090_002,
             Self::UnsatisfiedAuthorization(_) => 3_090_003,
             Self::IrrelevantAuthException(_) => 3_090_005,
+            Self::InvalidPermission(_) => 3_090_007,
             Self::UnknownBlockException(_) => 3_100_002,
             Self::UnsupportedFeature(_) => 3_100_008,
             Self::PluginException(_) => 3_110_000,
@@ -730,16 +776,20 @@ impl SpringRpcError {
             Self::AccountQueryException(_) => "account_query_exception",
             Self::ContractTableQueryException(_) => "contract_table_query_exception",
             Self::WasmException(_) => "wasm_exception",
+            Self::TxResourceExhaustion(_) => "tx_resource_exhaustion",
             Self::RamUsageExceeded(_) => "ram_usage_exceeded",
             Self::TxNetUsageExceeded(_) => "tx_net_usage_exceeded",
             Self::TxCpuUsageExceeded(_) => "tx_cpu_usage_exceeded",
+            Self::BlockCpuUsageExceeded(_) => "block_cpu_usage_exceeded",
             Self::DeadlineException(_) => "deadline_exception",
             Self::GreylistNetUsageExceeded(_) => "greylist_net_usage_exceeded",
             Self::GreylistCpuUsageExceeded(_) => "greylist_cpu_usage_exceeded",
+            Self::LeewayDeadlineException(_) => "leeway_deadline_exception",
             Self::TxDuplicateSig(_) => "tx_duplicate_sig",
             Self::TxIrrelevantSig(_) => "tx_irrelevant_sig",
             Self::UnsatisfiedAuthorization(_) => "unsatisfied_authorization",
             Self::IrrelevantAuthException(_) => "irrelevant_auth_exception",
+            Self::InvalidPermission(_) => "invalid_permission",
             Self::UnknownBlockException(_) => "unknown_block_exception",
             Self::UnsupportedFeature(_) => "unsupported_feature",
             Self::PluginException(_) => "plugin_exception",
@@ -793,12 +843,16 @@ impl SpringRpcError {
             Self::AccountQueryException(_) => "Account Query Exception",
             Self::ContractTableQueryException(_) => "Contract Table Query Exception",
             Self::WasmException(_) => "WASM Exception",
+            Self::TxResourceExhaustion(_) => "Resource exhausted exception",
             Self::RamUsageExceeded(_) => "Account using more than allotted RAM usage",
             Self::TxNetUsageExceeded(_) => {
                 "Transaction exceeded the current network usage limit imposed on the transaction"
             }
             Self::TxCpuUsageExceeded(_) => {
                 "Transaction exceeded the current CPU usage limit imposed on the transaction"
+            }
+            Self::BlockCpuUsageExceeded(_) => {
+                "Transaction CPU usage is too much for the remaining allowable usage of the current block"
             }
             Self::DeadlineException(_) => "Transaction took too long",
             Self::GreylistNetUsageExceeded(_) => {
@@ -807,12 +861,16 @@ impl SpringRpcError {
             Self::GreylistCpuUsageExceeded(_) => {
                 "Transaction cpu usage is too high for greylisted account"
             }
+            Self::LeewayDeadlineException(_) => {
+                "Transaction reached the deadline set due to leeway on account CPU limits"
+            }
             Self::TxDuplicateSig(_) => "Duplicate signature included",
             Self::TxIrrelevantSig(_) => "Irrelevant signature included",
             Self::UnsatisfiedAuthorization(_) => {
                 "Provided keys, permissions, and delays do not satisfy declared authorizations"
             }
             Self::IrrelevantAuthException(_) => "Irrelevant authority included",
+            Self::InvalidPermission(_) => "Invalid Permission",
             Self::UnknownBlockException(_) => "Unknown block",
             Self::UnsupportedFeature(_) => "Feature is currently unsupported",
             Self::PluginException(_) => "Plugin exception",
@@ -872,14 +930,18 @@ impl SpringRpcError {
             | Self::UnauthorizedRamUsageIncrease(_)
             | Self::ContractTableQueryException(_)
             | Self::WasmException(_)
+            | Self::TxResourceExhaustion(_)
             | Self::RamUsageExceeded(_)
             | Self::TxNetUsageExceeded(_)
             | Self::TxCpuUsageExceeded(_)
+            | Self::BlockCpuUsageExceeded(_)
             | Self::GreylistNetUsageExceeded(_)
             | Self::GreylistCpuUsageExceeded(_)
+            | Self::LeewayDeadlineException(_)
             | Self::TxDuplicateSig(_)
             | Self::TxIrrelevantSig(_)
             | Self::IrrelevantAuthException(_)
+            | Self::InvalidPermission(_)
             | Self::UnsupportedFeature(_)
             | Self::ActorWhitelistException(_)
             | Self::ActorBlacklistException(_)
@@ -932,16 +994,20 @@ impl SpringRpcError {
             | Self::AccountQueryException(m)
             | Self::ContractTableQueryException(m)
             | Self::WasmException(m)
+            | Self::TxResourceExhaustion(m)
             | Self::RamUsageExceeded(m)
             | Self::TxNetUsageExceeded(m)
             | Self::TxCpuUsageExceeded(m)
+            | Self::BlockCpuUsageExceeded(m)
             | Self::DeadlineException(m)
             | Self::GreylistNetUsageExceeded(m)
             | Self::GreylistCpuUsageExceeded(m)
+            | Self::LeewayDeadlineException(m)
             | Self::TxDuplicateSig(m)
             | Self::TxIrrelevantSig(m)
             | Self::UnsatisfiedAuthorization(m)
             | Self::IrrelevantAuthException(m)
+            | Self::InvalidPermission(m)
             | Self::UnknownBlockException(m)
             | Self::UnsupportedFeature(m)
             | Self::PluginException(m)
@@ -985,6 +1051,24 @@ impl SpringRpcError {
                 crate::http_routes::classify_assertion_code_with_active_profile(reason)
                     .unwrap_or_else(|| classify_chain_validation_error(reason))
             }
+            ChainError::ActionAdmissionRefused { code, reason, .. } => {
+                let detail = format!("action admission refused (code {code}): {reason}");
+                crate::http_routes::classify_assertion_code_with_active_profile(&detail)
+                    .unwrap_or(Self::ActionValidateException(detail))
+            }
+            ChainError::ActionReceiptExtensionTooLarge {
+                code,
+                profile_id,
+                actual_bytes,
+                max_bytes,
+                ..
+            } => {
+                let detail = format!(
+                    "action receipt extension too large (code {code}, profile '{profile_id}'): {actual_bytes} bytes exceeds maximum {max_bytes}"
+                );
+                crate::http_routes::classify_assertion_code_with_active_profile(&detail)
+                    .unwrap_or(Self::ActionValidateException(detail))
+            }
             ChainError::FilterListRejected { kind, detail, .. } => match kind {
                 FilterListViolation::ActorWhitelist => {
                     Self::ActorWhitelistException(detail.clone())
@@ -1011,6 +1095,13 @@ impl SpringRpcError {
             }
             ChainError::TxCpuUsageExceeded { reason, .. } => {
                 Self::TxCpuUsageExceeded(reason.clone())
+            }
+            ChainError::BlockCpuUsageExceeded { reason, .. } => {
+                Self::BlockCpuUsageExceeded(reason.clone())
+            }
+            ChainError::DeadlineExceeded { reason, .. } => Self::DeadlineException(reason.clone()),
+            ChainError::LeewayDeadlineExceeded { reason, .. } => {
+                Self::LeewayDeadlineException(reason.clone())
             }
             ChainError::UnknownParent {
                 block_num,
@@ -1241,6 +1332,12 @@ fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
     {
         return SpringRpcError::TxNetUsageExceeded(owned);
     }
+    if lower.contains("block_cpu_usage_exceeded") {
+        return SpringRpcError::BlockCpuUsageExceeded(owned);
+    }
+    if lower.contains("leeway_deadline_exception") {
+        return SpringRpcError::LeewayDeadlineException(owned);
+    }
     if (lower.contains("billed cpu time") && lower.contains("exceeds"))
         || lower.contains("exceeds remaining block cpu")
         || lower.contains("exceeded remaining block cpu")
@@ -1267,6 +1364,11 @@ fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
         || lower.contains("irrelevant_auth_exception")
     {
         return SpringRpcError::IrrelevantAuthException(owned);
+    }
+    // Spring `find_permission` / `get_permission` reject an empty actor or permission name
+    // with `invalid_permission` before any lookup (`authorization_manager.cpp:266-277`).
+    if lower.contains("invalid permission") || lower.contains("invalid_permission") {
+        return SpringRpcError::InvalidPermission(owned);
     }
     if lower.contains("missing authority")
         || lower.contains("unsatisfied authorization")
@@ -1525,7 +1627,7 @@ pub struct ActionProofResponse {
     pub finality_leaf: FinalityLeafNode,
     /// Cumulative `validation_tree` frontier immediately prior to appending `finality_leaf`.
     pub pre_validation_tree: IncrementalMerkleTree,
-    /// Proven action receipt digest (`SHA-256(fc::raw::pack(action_receipt))`).
+    /// Proven Savanna action leaf digest (Spring `action_trace::digest_savanna`).
     pub receipt_digest: Checksum256,
     /// Zero-based index of the proven action inside the block's receipt tree.
     pub leaf_index: usize,
@@ -1720,6 +1822,13 @@ pub trait ChainApiService: Send + Sync + 'static {
     /// reactor before a WebSocket upgrade, so this must not block.
     fn supports_light_stream(&self) -> bool {
         false
+    }
+
+    /// Whether the in-memory Savanna light-client proof cache is enabled (`light_proof_cache_blocks > 0`).
+    /// When `false`, `/v1/chain/get_light_bootstrap` and `/v1/chain/get_action_proof` are omitted
+    /// from `/v1/node/get_supported_apis` and return `unsupported_feature`.
+    fn supports_light_proofs(&self) -> bool {
+        true
     }
 
     /// Current finalized height and notifications after subsequent finalized headers are readable.
@@ -1936,6 +2045,19 @@ pub trait ChainApiService: Send + Sync + 'static {
         Ok(AccountsByAuthorizersResult::default())
     }
 
+    /// Queries tracked transaction finality status for `POST /v1/chain/get_transaction_status`.
+    ///
+    /// Default implementation returns `unsupported_feature` (`3100008`), matching a node with
+    /// `transaction_finality_status_max_storage_size_gb = 0`.
+    fn get_transaction_status(
+        &self,
+        _tx_id: Checksum256,
+    ) -> Result<crate::trx_finality_status::TransactionStatusResponse, ApiError> {
+        Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            crate::trx_finality_status::TRX_FINALITY_STATUS_DISABLED_MESSAGE.to_owned(),
+        )))
+    }
+
     /// Executes `packed_trx` (`read_only == true` for `/v1/chain/send_read_only_transaction`,
     /// `read_only == false` for `/v1/chain/push_transaction` and `/v1/chain/send_transaction`).
     fn push_transaction(
@@ -1943,6 +2065,22 @@ pub trait ChainApiService: Send + Sync + 'static {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError>;
+
+    /// Executes `packed_trx` speculatively and atomically registers it for block/LIB retry
+    /// confirmation (`POST /v1/chain/send_transaction2` with `retry_trx = true`).
+    ///
+    /// Default implementation returns `unsupported_feature` (`3100008`), matching a node with
+    /// `transaction_retry_max_storage_size_gb = 0`.
+    fn push_transaction_with_retry(
+        &self,
+        _packed_trx: &PackedTransaction,
+        _retry_trx_num_blocks: Option<u16>,
+    ) -> Result<PendingRetryTransaction, ApiError> {
+        Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
+                .into(),
+        )))
+    }
 
     /// Executes `packed_trx` as a Spring `compute_transaction` dry run
     /// (`/v1/chain/compute_transaction`): authorization is checked without failing on missing
@@ -2140,12 +2278,25 @@ impl HttpApiServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests));
-        let state = Arc::new(ServerState {
+        let retry_waiters =
+            RetryWaiterPool::new(config.max_retry_waiters, config.max_retry_waiters_per_ip);
+        let state = SharedServerState::new(ServerState {
             stream_slots: Semaphore::new(config.max_concurrent_requests.min(32)),
             config,
             service,
             semaphore,
+            retry_waiters,
             in_flight: Arc::clone(&in_flight),
+            holders: AtomicUsize::new(1),
+            released: Notify::new(),
+            next_holder_id: AtomicU64::new(1),
+            live_holders: Mutex::new(BTreeMap::from([(
+                0,
+                HolderRecord {
+                    kind: "accept loop",
+                    peer: None,
+                },
+            )])),
         });
 
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
@@ -2184,7 +2335,8 @@ impl HttpApiHandle {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// Signals shutdown and awaits clean termination of the accept loop.
+    /// Signals shutdown and awaits the accept loop plus every connection task and
+    /// blocking worker that still holds the chain service, up to a fixed grace period.
     pub async fn wait_stopped(mut self) -> Result<(), HttpApiError> {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.accept_task.take() {
@@ -2200,12 +2352,88 @@ impl Drop for HttpApiHandle {
     }
 }
 
+struct HolderRecord {
+    kind: &'static str,
+    peer: Option<SocketAddr>,
+}
+
 struct ServerState {
     stream_slots: Semaphore,
     config: HttpApiConfig,
     service: Arc<dyn ChainApiService>,
     semaphore: Arc<Semaphore>,
+    retry_waiters: Arc<RetryWaiterPool>,
     in_flight: Arc<AtomicUsize>,
+    /// Live [`SharedServerState`] clones, including the accept loop.
+    holders: AtomicUsize,
+    released: Notify,
+    next_holder_id: AtomicU64,
+    live_holders: Mutex<BTreeMap<u64, HolderRecord>>,
+}
+
+/// Reference-counted server state. Dropping a clone wakes shutdown so
+/// [`HttpApiHandle::wait_stopped`] can wait until the chain service (and any
+/// database handle it holds) is released.
+struct SharedServerState {
+    inner: Arc<ServerState>,
+    id: u64,
+}
+
+impl SharedServerState {
+    fn new(state: ServerState) -> Self {
+        Self {
+            inner: Arc::new(state),
+            id: 0,
+        }
+    }
+
+    fn share(&self, kind: &'static str, peer: Option<SocketAddr>) -> Self {
+        let id = self.inner.next_holder_id.fetch_add(1, Ordering::Relaxed);
+        self.inner.holders.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .live_holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, HolderRecord { kind, peer });
+        Self {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    fn remaining_holder_labels(&self) -> Vec<String> {
+        self.inner
+            .live_holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|holder| holder.kind != "accept loop")
+            .map(|holder| match holder.peer {
+                Some(peer) => format!("{} {peer}", holder.kind),
+                None => holder.kind.to_string(),
+            })
+            .collect()
+    }
+}
+
+impl Drop for SharedServerState {
+    fn drop(&mut self) {
+        self.inner
+            .live_holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+        self.inner.holders.fetch_sub(1, Ordering::Release);
+        self.inner.released.notify_waiters();
+    }
+}
+
+impl Deref for SharedServerState {
+    type Target = ServerState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -2225,7 +2453,7 @@ impl Drop for InFlightGuard {
 
 async fn run_accept_loop(
     listener: TcpListener,
-    state: Arc<ServerState>,
+    state: SharedServerState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -2242,7 +2470,7 @@ async fn run_accept_loop(
                 match accepted {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
-                        let conn_state = Arc::clone(&state);
+                        let conn_state = state.share("connection", Some(peer_addr));
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             handle_connection(stream, peer_addr, conn_state, conn_shutdown).await;
@@ -2256,11 +2484,42 @@ async fn run_accept_loop(
             }
         }
     }
-    // Keep wait_stopped from returning while streaming connections still retain the service.
-    let slots = state.config.max_concurrent_requests.min(32) as u32;
-    if let Ok(_all) = state.stream_slots.acquire_many(slots).await {
-        state.stream_slots.close();
+    // Keep wait_stopped from returning while connection tasks or blocking workers still
+    // retain the chain service. Streaming slots only cover upgraded sessions; ordinary
+    // keep-alive connections and timed-out `spawn_blocking` workers also hold `ServerState`.
+    // A remote client must not be able to pin this wait forever: after a fixed grace
+    // period, log the holders that remain and return.
+    let grace_deadline = Instant::now() + HTTP_SHUTDOWN_HOLDER_GRACE;
+    loop {
+        let notified = state.released.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if state.holders.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let leftover = state.remaining_holder_labels();
+            tracing::error!(
+                remaining = leftover.len(),
+                holders = ?leftover,
+                grace = ?HTTP_SHUTDOWN_HOLDER_GRACE,
+                "HTTP shutdown grace expired with live connection or worker holders"
+            );
+            break;
+        }
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            let leftover = state.remaining_holder_labels();
+            tracing::error!(
+                remaining = leftover.len(),
+                holders = ?leftover,
+                grace = ?HTTP_SHUTDOWN_HOLDER_GRACE,
+                "HTTP shutdown grace expired with live connection or worker holders"
+            );
+            break;
+        }
     }
+    state.stream_slots.close();
 }
 
 // ============================================================================
@@ -2291,15 +2550,21 @@ struct ConnReader {
     stream: TcpStream,
     buf: Vec<u8>,
     pos: usize,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl ConnReader {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: TcpStream, shutdown: watch::Receiver<bool>) -> Self {
         Self {
             stream,
             buf: Vec::with_capacity(4096),
             pos: 0,
+            shutdown,
         }
+    }
+
+    fn shutdown_signalled(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     fn buffered(&self) -> &[u8] {
@@ -2322,31 +2587,43 @@ impl ConnReader {
         deadline: Instant,
         max_chunk: usize,
     ) -> Result<usize, ReadRequestError> {
+        if self.shutdown_signalled() {
+            return Err(ReadRequestError::Eof);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(ReadRequestError::RequestTimeout);
         }
         let rem = deadline.saturating_duration_since(now);
         let mut tmp = vec![0u8; max_chunk.clamp(1, SOCKET_READ_CHUNK_BYTES)];
-        let n = tokio::time::timeout(rem, self.stream.read(&mut tmp))
-            .await
-            .map_err(|_| ReadRequestError::RequestTimeout)?
-            .map_err(|_| ReadRequestError::Io)?;
-        if n > 0 {
-            self.buf.extend_from_slice(&tmp[..n]);
+        tokio::select! {
+            changed = self.shutdown.changed() => {
+                if changed.is_err() || self.shutdown_signalled() {
+                    Err(ReadRequestError::Eof)
+                } else {
+                    Err(ReadRequestError::IdleTimeout)
+                }
+            }
+            res = tokio::time::timeout(rem, self.stream.read(&mut tmp)) => {
+                let n = res
+                    .map_err(|_| ReadRequestError::RequestTimeout)?
+                    .map_err(|_| ReadRequestError::Io)?;
+                if n > 0 {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                }
+                Ok(n)
+            }
         }
-        Ok(n)
     }
 
-    async fn read_more_idle(
-        &mut self,
-        timeout: Duration,
-        shutdown_rx: &mut watch::Receiver<bool>,
-    ) -> Result<usize, ReadRequestError> {
+    async fn read_more_idle(&mut self, timeout: Duration) -> Result<usize, ReadRequestError> {
+        if self.shutdown_signalled() {
+            return Err(ReadRequestError::Eof);
+        }
         let mut tmp = [0u8; 4096];
         tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+            changed = self.shutdown.changed() => {
+                if changed.is_err() || self.shutdown_signalled() {
                     return Err(ReadRequestError::Eof);
                 }
                 Err(ReadRequestError::IdleTimeout)
@@ -2360,6 +2637,35 @@ impl ConnReader {
                     }
                     Ok(Err(_)) => Err(ReadRequestError::Io),
                     Err(_) => Err(ReadRequestError::IdleTimeout),
+                }
+            }
+        }
+    }
+
+    async fn write_continue(&mut self, deadline: Instant) -> Result<(), ReadRequestError> {
+        if self.shutdown_signalled() {
+            return Err(ReadRequestError::Eof);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ReadRequestError::RequestTimeout);
+        }
+        tokio::select! {
+            changed = self.shutdown.changed() => {
+                if changed.is_err() || self.shutdown_signalled() {
+                    Err(ReadRequestError::Eof)
+                } else {
+                    Err(ReadRequestError::IdleTimeout)
+                }
+            }
+            res = tokio::time::timeout(
+                remaining,
+                self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+            ) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(ReadRequestError::Io),
+                    Err(_) => Err(ReadRequestError::RequestTimeout),
                 }
             }
         }
@@ -2455,13 +2761,11 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 async fn read_http_request(
     conn: &mut ConnReader,
     state: &ServerState,
-    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(HttpRequest, Instant), ReadRequestError> {
     let config = &state.config;
     // Wait for first byte of request (respecting keep-alive idle timeout and shutdown).
     if conn.buffered().is_empty() {
-        conn.read_more_idle(config.keep_alive_timeout, shutdown_rx)
-            .await?;
+        conn.read_more_idle(config.keep_alive_timeout).await?;
     }
 
     // Request timer starts once request bytes begin arriving.
@@ -2614,10 +2918,7 @@ async fn read_http_request(
     }
 
     if expect_continue {
-        let _ = conn
-            .stream
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await;
+        conn.write_continue(deadline).await?;
     }
 
     // 2. Read bounded request body.
@@ -2813,10 +3114,10 @@ const fn http_reason_phrase(status: u16) -> &'static str {
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
-    state: Arc<ServerState>,
+    state: SharedServerState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut conn = ConnReader::new(stream);
+    let mut conn = ConnReader::new(stream, shutdown_rx.clone());
     let cors = state.config.cors_origin.clone();
 
     loop {
@@ -2824,7 +3125,7 @@ async fn handle_connection(
             break;
         }
 
-        let (req, deadline) = match read_http_request(&mut conn, &state, &mut shutdown_rx).await {
+        let (req, deadline) = match read_http_request(&mut conn, &state).await {
             Ok(pair) => pair,
             Err(ReadRequestError::Eof | ReadRequestError::IdleTimeout | ReadRequestError::Io) => {
                 break;
@@ -2994,47 +3295,58 @@ async fn handle_connection(
         }
 
         // Enforce bounded concurrency via semaphore within remaining request deadline.
-        let permit =
-            match tokio::time::timeout(remaining, Arc::clone(&state.semaphore).acquire_owned())
-                .await
-            {
-                Ok(Ok(p)) => p,
-                Ok(Err(_)) => {
-                    let (status, err) = SpringRpcError::ServiceUnavailable(
-                        "HTTP API server is shutting down".into(),
-                    )
-                    .to_spring_response(&req.path);
-                    let bytes = encode_json_bytes(&err);
-                    let _ = write_http_response(
-                        &mut conn.stream,
-                        status,
-                        &bytes,
-                        false,
-                        cors.as_deref(),
-                        false,
-                    )
-                    .await;
-                    break;
+        // Shutdown also ends the wait so a saturated pool cannot pin the connection.
+        let permit = {
+            let acquire =
+                tokio::time::timeout(remaining, Arc::clone(&state.semaphore).acquire_owned());
+            tokio::pin!(acquire);
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    acquire.await
                 }
-                Err(_) => {
-                    let (status, err) = SpringRpcError::DeadlineException(format!(
-                        "concurrency limit ({}) saturated past {:?}",
-                        state.config.max_concurrent_requests, state.config.request_timeout
-                    ))
-                    .to_spring_response(&req.path);
-                    let bytes = encode_json_bytes(&err);
-                    let _ = write_http_response(
-                        &mut conn.stream,
-                        status,
-                        &bytes,
-                        false,
-                        cors.as_deref(),
-                        false,
-                    )
-                    .await;
-                    break;
-                }
-            };
+                result = &mut acquire => result,
+            }
+        };
+        let permit = match permit {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                let (status, err) =
+                    SpringRpcError::ServiceUnavailable("HTTP API server is shutting down".into())
+                        .to_spring_response(&req.path);
+                let bytes = encode_json_bytes(&err);
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
+                break;
+            }
+            Err(_) => {
+                let (status, err) = SpringRpcError::DeadlineException(format!(
+                    "concurrency limit ({}) saturated past {:?}",
+                    state.config.max_concurrent_requests, state.config.request_timeout
+                ))
+                .to_spring_response(&req.path);
+                let bytes = encode_json_bytes(&err);
+                let _ = write_http_response(
+                    &mut conn.stream,
+                    status,
+                    &bytes,
+                    false,
+                    cors.as_deref(),
+                    false,
+                )
+                .await;
+                break;
+            }
+        };
 
         let in_flight_guard = InFlightGuard::acquire(&state.in_flight);
 
@@ -3043,7 +3355,7 @@ async fn handle_connection(
         // Move both `permit` and `in_flight_guard` into the blocking task so timed-out
         // requests cannot release their concurrency slot until the worker thread finishes,
         // preventing slow-request timeout floods from bypassing `max_concurrent_requests`.
-        let dispatch_state = Arc::clone(&state);
+        let dispatch_state = state.share("blocking worker", Some(peer_addr));
         let method = req.method;
         let path = req.path;
         let authorization = req.authorization;
@@ -3055,6 +3367,7 @@ async fn handle_connection(
         // Set once the request times out, so a worker still decoding stops early (PRR-064).
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let worker_shutdown = shutdown_rx.clone();
         let blocking_fut = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _in_flight_guard = in_flight_guard;
@@ -3073,29 +3386,108 @@ async fn handle_connection(
                 &path,
                 &body,
                 &worker_cancel,
+                Some(AsyncRetryContext {
+                    peer_ip: peer_addr.ip(),
+                    pool: &dispatch_state.retry_waiters,
+                    shutdown_rx: &worker_shutdown,
+                }),
             )
         });
 
-        let (status, resp_bytes, force_close) =
-            match tokio::time::timeout(rem_exec, blocking_fut).await {
-                Ok(Ok((status, bytes))) => (status, bytes, false),
-                Ok(Err(join_err)) => {
-                    let (status, err) = SpringRpcError::ChainException(format!(
-                        "HTTP worker task panicked: {join_err}"
-                    ))
-                    .to_spring_response(&path_for_err);
-                    (status, encode_json_bytes(&err), true)
+        let (status, resp_bytes, force_close) = match tokio::time::timeout(rem_exec, blocking_fut)
+            .await
+        {
+            Ok(Ok(DispatchOutcome::Ready { status, body })) => (status, body, false),
+            Ok(Ok(DispatchOutcome::PendingRetry {
+                path,
+                mut pending,
+                _retry_guard,
+            })) => {
+                // Blocking worker, `max_concurrent_requests` permit, and `in_flight_guard`
+                // have already been released; `_retry_guard` already holds the global + per-IP
+                // retry waiter slots acquired BEFORE speculative execution.
+                let sleep = tokio::time::sleep(pending.wait_timeout);
+                tokio::pin!(sleep);
+                let mut detect_disconnect = true;
+                let mut peek_buf = [0u8; 1];
+                let outcome = loop {
+                    tokio::select! {
+                        res = &mut pending.receiver => {
+                            pending.disarm_abandon();
+                            break match res {
+                                Ok(Ok(val)) => Some((202, encode_json_bytes(&val), false)),
+                                Ok(Err(api_err)) => {
+                                    let (st, spring_err) = api_err.to_spring_response(&path);
+                                    Some((st, encode_json_bytes(&spring_err), false))
+                                }
+                                Err(_) => {
+                                    let (st, spring_err) = SpringRpcError::ServiceUnavailable(
+                                        "transaction retry waiter closed before completion".into(),
+                                    )
+                                    .to_spring_response(&path);
+                                    Some((st, encode_json_bytes(&spring_err), true))
+                                }
+                            };
+                        }
+                        _ = &mut sleep => {
+                            // Last-resort HTTP safety ceiling: emit HTTP 408 deadline_exception
+                            // (never 3040005 expired_tx_exception, which belongs exclusively to
+                            // TrxRetryDb for unseen expired transactions). Dropping `pending`
+                            // invokes `on_abandon` to untrack the entry immediately.
+                            let (st, spring_err) = SpringRpcError::DeadlineException(
+                                "Timed out waiting for transaction retry confirmation".into(),
+                            )
+                            .to_spring_response(&path);
+                            break Some((st, encode_json_bytes(&spring_err), false));
+                        }
+                        changed = shutdown_rx.changed() => {
+                            let _ = changed;
+                            let (st, spring_err) = SpringRpcError::ServiceUnavailable(
+                                "HTTP API server is shutting down".into(),
+                            )
+                            .to_spring_response(&path);
+                            break Some((st, encode_json_bytes(&spring_err), true));
+                        }
+                        peek_res = conn.stream.peek(&mut peek_buf), if detect_disconnect => {
+                            match peek_res {
+                                Ok(0) | Err(_) => {
+                                    // Client disconnected mid-wait: drop `pending` (untracking
+                                    // the entry) and `_retry_guard` (freeing global + per-IP
+                                    // slots), then close the connection cleanly.
+                                    break None;
+                                }
+                                Ok(_) => {
+                                    // Pipelined bytes are buffered; disable peek to avoid spinning.
+                                    detect_disconnect = false;
+                                }
+                            }
+                        }
+                    }
+                };
+                drop(pending);
+                drop(_retry_guard);
+                match outcome {
+                    Some(triple) => triple,
+                    None => break,
                 }
-                Err(_) => {
-                    cancel.store(true, Ordering::Relaxed);
-                    let (status, err) = SpringRpcError::DeadlineException(format!(
-                        "request {} exceeded deadline of {:?}",
-                        path_for_err, state.config.request_timeout
-                    ))
-                    .to_spring_response(&path_for_err);
-                    (status, encode_json_bytes(&err), true)
-                }
-            };
+            }
+            Ok(Err(join_err)) => {
+                let (status, err) = SpringRpcError::ChainException(format!(
+                    "HTTP worker task panicked: {join_err}"
+                ))
+                .to_spring_response(&path_for_err);
+                (status, encode_json_bytes(&err), true)
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Relaxed);
+                let (status, err) = SpringRpcError::DeadlineException(format!(
+                    "request {} exceeded deadline of {:?}",
+                    path_for_err, state.config.request_timeout
+                ))
+                .to_spring_response(&path_for_err);
+                (status, encode_json_bytes(&err), true)
+            }
+        };
 
         let keep = keep_alive && !force_close;
         let ok = write_http_response(
@@ -3117,6 +3509,164 @@ async fn handle_connection(
 // Route dispatch & Spring endpoint implementations (blocking worker pool)
 // ============================================================================
 
+/// Bounded global + per-canonical-IP admission pool for asynchronously held
+/// `POST /v1/chain/send_transaction2` (`retry_trx = true`) requests.
+struct RetryWaiterPool {
+    global: Arc<Semaphore>,
+    max_global: usize,
+    max_per_ip: usize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl RetryWaiterPool {
+    fn new(max_global: usize, max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            global: Arc::new(Semaphore::new(max_global)),
+            max_global,
+            max_per_ip,
+            per_ip: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Result<RetryWaiterGuard, ApiError> {
+        let global_permit = Arc::clone(&self.global).try_acquire_owned().map_err(|_| {
+            ApiError::Spring(SpringRpcError::TxResourceExhaustion(format!(
+                "HTTP retry waiter limit ({}) reached",
+                self.max_global
+            )))
+        })?;
+        let ip = if self.max_per_ip > 0 {
+            let canonical = peer_ip.to_canonical();
+            let mut counts = self
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = counts.entry(canonical).or_insert(0);
+            if *entry >= self.max_per_ip {
+                return Err(ApiError::Spring(SpringRpcError::TxResourceExhaustion(
+                    format!(
+                        "HTTP per-IP retry waiter limit ({}) reached",
+                        self.max_per_ip
+                    ),
+                )));
+            }
+            *entry += 1;
+            Some(canonical)
+        } else {
+            None
+        };
+        Ok(RetryWaiterGuard {
+            _global_permit: global_permit,
+            pool: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// RAII guard holding both the global semaphore permit and the per-canonical-IP slot for an
+/// active async retry waiter.
+struct RetryWaiterGuard {
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
+    pool: Arc<RetryWaiterPool>,
+    ip: Option<IpAddr>,
+}
+
+impl Drop for RetryWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(ip) = self.ip {
+            let mut counts = self
+                .pool
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = counts.get_mut(&ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Context passed from the async HTTP connection handler to `handle_send_transaction2` so
+/// shutdown and global/per-IP retry waiter limits are checked BEFORE calling
+/// [`ChainApiService::push_transaction_with_retry`].
+struct AsyncRetryContext<'a> {
+    peer_ip: IpAddr,
+    pool: &'a Arc<RetryWaiterPool>,
+    shutdown_rx: &'a watch::Receiver<bool>,
+}
+
+/// Pending asynchronous `POST /v1/chain/send_transaction2` (`retry_trx = true`) completion
+/// returned by [`ChainApiService::push_transaction_with_retry`].
+pub struct PendingRetryTransaction {
+    /// Resolves with `{transaction_id, processed}` once confirmed, or with an [`ApiError`] on
+    /// expiration, finality stall, or shutdown.
+    pub receiver: tokio::sync::oneshot::Receiver<Result<Value, ApiError>>,
+    /// Safety wait ceiling enforced on the async HTTP connection task.
+    pub wait_timeout: Duration,
+    on_abandon: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PendingRetryTransaction {
+    /// Builds a [`PendingRetryTransaction`] without an abandon callback.
+    #[must_use]
+    pub fn new(
+        receiver: tokio::sync::oneshot::Receiver<Result<Value, ApiError>>,
+        wait_timeout: Duration,
+    ) -> Self {
+        Self {
+            receiver,
+            wait_timeout,
+            on_abandon: None,
+        }
+    }
+
+    /// Registers a non-blocking callback invoked when this handle is dropped without first
+    /// receiving a terminal result from `TrxRetryDb` (client disconnect, HTTP wait timeout,
+    /// shutdown, or late-reply abandonment).
+    pub fn set_on_abandon(&mut self, on_abandon: impl FnOnce() + Send + 'static) {
+        self.on_abandon = Some(Box::new(on_abandon));
+    }
+
+    /// Disarms the abandon callback once `receiver` has already yielded a terminal outcome.
+    pub fn disarm_abandon(&mut self) {
+        self.on_abandon = None;
+    }
+}
+
+impl Drop for PendingRetryTransaction {
+    fn drop(&mut self) {
+        // Mark the receiver closed BEFORE running `on_abandon` so `TrxRetryDb::untrack` on
+        // the writer thread always observes `waiter.is_closed() == true`.
+        self.receiver.close();
+        if let Some(cb) = self.on_abandon.take() {
+            cb();
+        }
+    }
+}
+
+enum DispatchOutcome {
+    Ready {
+        status: u16,
+        body: Vec<u8>,
+    },
+    PendingRetry {
+        path: String,
+        pending: PendingRetryTransaction,
+        _retry_guard: RetryWaiterGuard,
+    },
+}
+
+enum CoreRouteOutcome {
+    Ready(u16, Value),
+    PendingRetry {
+        pending: PendingRetryTransaction,
+        guard: RetryWaiterGuard,
+    },
+}
+
 #[cfg(test)]
 fn dispatch_http_request(
     config: &HttpApiConfig,
@@ -3137,7 +3687,7 @@ fn dispatch_http_request_with_cancel(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> (u16, Vec<u8>) {
-    dispatch_http_request_with_context(
+    match dispatch_http_request_with_context(
         config,
         service,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -3146,7 +3696,13 @@ fn dispatch_http_request_with_cancel(
         path,
         body,
         cancel,
-    )
+        None,
+    ) {
+        DispatchOutcome::Ready { status, body } => (status, body),
+        DispatchOutcome::PendingRetry { path, .. } => {
+            panic!("unexpected PendingRetry outcome for synchronous test dispatch on {path}")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3159,7 +3715,7 @@ fn dispatch_http_request_with_peer(
     path: &str,
     body: &[u8],
 ) -> (u16, Vec<u8>) {
-    dispatch_http_request_with_context(
+    match dispatch_http_request_with_context(
         config,
         service,
         peer_addr,
@@ -3168,7 +3724,13 @@ fn dispatch_http_request_with_peer(
         path,
         body,
         &AtomicBool::new(false),
-    )
+        None,
+    ) {
+        DispatchOutcome::Ready { status, body } => (status, body),
+        DispatchOutcome::PendingRetry { path, .. } => {
+            panic!("unexpected PendingRetry outcome for synchronous test dispatch on {path}")
+        }
+    }
 }
 
 /// Returns `true` for privileged control-plane routes gated behind loopback / Bearer auth.
@@ -3240,7 +3802,8 @@ fn dispatch_http_request_with_context(
     path: &str,
     body: &[u8],
     cancel: &AtomicBool,
-) -> (u16, Vec<u8>) {
+    async_retry: Option<AsyncRetryContext<'_>>,
+) -> DispatchOutcome {
     let normalized = path.trim_end_matches('/');
     let method_tag = if normalized.is_empty() {
         "/"
@@ -3256,14 +3819,20 @@ fn dispatch_http_request_with_context(
             detail: format!("HTTP method '{method}' is not supported for '{method_tag}'"),
         }
         .to_spring_response(method_tag);
-        return (status, encode_json_bytes(&err));
+        return DispatchOutcome::Ready {
+            status,
+            body: encode_json_bytes(&err),
+        };
     }
 
     if is_producer_or_ha_route(normalized)
         && let Err(err) = enforce_producer_api_access(config, peer_addr, authorization, normalized)
     {
         let (status, spring_err) = err.to_spring_response(method_tag);
-        return (status, encode_json_bytes(&spring_err));
+        return DispatchOutcome::Ready {
+            status,
+            body: encode_json_bytes(&spring_err),
+        };
     }
 
     // Core access checks above (verb validation, producer/HA loopback and Bearer checks) and
@@ -3280,10 +3849,10 @@ fn dispatch_http_request_with_context(
         body,
         cancel,
     };
-    let result: Result<(u16, Value), ApiError> = match routes.lookup(normalized) {
-        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route(spec, &ctx),
+    let result: Result<CoreRouteOutcome, ApiError> = match routes.lookup(normalized) {
+        Some(RouteTarget::Core(spec)) => dispatch_core_chain_route_outcome(spec, &ctx, async_retry),
         Some(RouteTarget::Module(entry)) => {
-            return match crate::http_routes::run_module_route(entry, &ctx) {
+            let (status, body) = match crate::http_routes::run_module_route(entry, &ctx) {
                 Ok((status, val)) => encode_bounded_module_response(
                     status,
                     &val,
@@ -3297,6 +3866,7 @@ fn dispatch_http_request_with_context(
                     (status, encode_json_bytes(&spring_err))
                 }
             };
+            return DispatchOutcome::Ready { status, body };
         }
         None => match normalized {
             "/v1/producer/create_snapshot" => {
@@ -3306,9 +3876,10 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    handle_create_snapshot(service)
+                    handle_create_snapshot(service).map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/pause" => {
@@ -3317,11 +3888,12 @@ fn dispatch_http_request_with_context(
                         "/v1/producer/pause is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     service
                         .producer_pause()
-                        .map(|()| (201, json!({ "result": "ok" })))
+                        .map(|()| CoreRouteOutcome::Ready(201, json!({ "result": "ok" })))
                 }
             }
             "/v1/producer/resume" => {
@@ -3330,11 +3902,12 @@ fn dispatch_http_request_with_context(
                         "/v1/producer/resume is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     service
                         .producer_resume()
-                        .map(|()| (201, json!({ "result": "ok" })))
+                        .map(|()| CoreRouteOutcome::Ready(201, json!({ "result": "ok" })))
                 }
             }
             "/v1/producer/paused" => {
@@ -3345,7 +3918,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service
                         .producer_paused()
-                        .map(|paused| (200, Value::Bool(paused)))
+                        .map(|paused| CoreRouteOutcome::Ready(200, Value::Bool(paused)))
                 }
             }
             "/v1/producer/get_runtime_options" => {
@@ -3357,7 +3930,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service.producer_get_runtime_options().and_then(|opts| {
                         serde_json::to_value(opts)
-                            .map(|v| (200, v))
+                            .map(|v| CoreRouteOutcome::Ready(200, v))
                             .map_err(|e| ApiError::Internal(e.to_string()))
                     })
                 }
@@ -3369,9 +3942,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_update_runtime_options(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/schedule_protocol_feature_activations" => {
@@ -3381,9 +3956,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_schedule_protocol_feature_activations(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/pause_finalizer" => {
@@ -3393,11 +3970,15 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    service
-                        .producer_pause_finalizer()
-                        .map(|()| (201, json!({ "result": "ok", "finalizer_paused": true })))
+                    service.producer_pause_finalizer().map(|()| {
+                        CoreRouteOutcome::Ready(
+                            201,
+                            json!({ "result": "ok", "finalizer_paused": true }),
+                        )
+                    })
                 }
             }
             "/v1/producer/resume_finalizer" => {
@@ -3407,11 +3988,15 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    service
-                        .producer_resume_finalizer()
-                        .map(|()| (201, json!({ "result": "ok", "finalizer_paused": false })))
+                    service.producer_resume_finalizer().map(|()| {
+                        CoreRouteOutcome::Ready(
+                            201,
+                            json!({ "result": "ok", "finalizer_paused": false }),
+                        )
+                    })
                 }
             }
             "/v1/producer/drain" => {
@@ -3420,9 +4005,10 @@ fn dispatch_http_request_with_context(
                         "/v1/producer/drain is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
-                    handle_producer_drain(service, body)
+                    handle_producer_drain(service, body).map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/drain_status" => {
@@ -3434,7 +4020,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service.producer_drain_status().and_then(|st| {
                         serde_json::to_value(st)
-                            .map(|v| (200, v))
+                            .map(|v| CoreRouteOutcome::Ready(200, v))
                             .map_err(|e| ApiError::Internal(e.to_string()))
                     })
                 }
@@ -3447,6 +4033,7 @@ fn dispatch_http_request_with_context(
                     ))
                 } else {
                     handle_get_whitelist_blacklist(service)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/set_whitelist_blacklist" => {
@@ -3456,9 +4043,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_set_whitelist_blacklist(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/get_greylist" => {
@@ -3468,7 +4057,7 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else {
-                    handle_get_greylist(service)
+                    handle_get_greylist(service).map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/add_greylist_accounts" => {
@@ -3478,9 +4067,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_add_greylist_accounts(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/remove_greylist_accounts" => {
@@ -3490,9 +4081,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_remove_greylist_accounts(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/get_subjective_billing" => {
@@ -3503,6 +4096,7 @@ fn dispatch_http_request_with_context(
                     ))
                 } else {
                     handle_get_subjective_billing(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/producer/set_subjective_billing" => {
@@ -3512,9 +4106,11 @@ fn dispatch_http_request_with_context(
                             .into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     handle_set_subjective_billing(service, body)
+                        .map(|(s, v)| CoreRouteOutcome::Ready(s, v))
                 }
             }
             "/v1/ha/status" => {
@@ -3525,7 +4121,7 @@ fn dispatch_http_request_with_context(
                 } else {
                     service.ha_status().and_then(|st| {
                         serde_json::to_value(st)
-                            .map(|v| (200, v))
+                            .map(|v| CoreRouteOutcome::Ready(200, v))
                             .map_err(|e| ApiError::Internal(e.to_string()))
                     })
                 }
@@ -3536,7 +4132,8 @@ fn dispatch_http_request_with_context(
                         "/v1/ha/handoff is disabled (enable_producer_api = false)".into(),
                     ))
                 } else if !is_post {
-                    return method_not_allowed(method, normalized);
+                    let (status, body) = method_not_allowed(method, normalized);
+                    return DispatchOutcome::Ready { status, body };
                 } else {
                     serde_json::from_slice::<HaHandoffRequest>(body)
                         .map_err(|e| {
@@ -3545,7 +4142,7 @@ fn dispatch_http_request_with_context(
                         .and_then(|req| service.ha_handoff(&req))
                         .and_then(|resp| {
                             serde_json::to_value(resp)
-                                .map(|v| (200, v))
+                                .map(|v| CoreRouteOutcome::Ready(200, v))
                                 .map_err(|e| ApiError::Internal(e.to_string()))
                         })
                 }
@@ -3555,20 +4152,47 @@ fn dispatch_http_request_with_context(
     };
 
     match result {
-        Ok((status, val)) => (status, encode_json_bytes(&val)),
+        Ok(CoreRouteOutcome::Ready(status, val)) => DispatchOutcome::Ready {
+            status,
+            body: encode_json_bytes(&val),
+        },
+        Ok(CoreRouteOutcome::PendingRetry { pending, guard }) => DispatchOutcome::PendingRetry {
+            path: method_tag.to_owned(),
+            pending,
+            _retry_guard: guard,
+        },
         Err(err) => {
             let (status, spring_err) = err.to_spring_response(method_tag);
-            (status, encode_json_bytes(&spring_err))
+            DispatchOutcome::Ready {
+                status,
+                body: encode_json_bytes(&spring_err),
+            }
         }
     }
 }
 
-/// Runs one core chain route exactly as the former hard-coded router did: config gates first
-/// (unknown route `404`), then the method check (`405`), then the core handler.
+/// Synchronous core chain route dispatch used by module route delegation (`http_routes.rs`).
 pub(crate) fn dispatch_core_chain_route(
     spec: &CoreChainRouteSpec,
     ctx: &CoreDispatch<'_>,
 ) -> Result<(u16, Value), ApiError> {
+    match dispatch_core_chain_route_outcome(spec, ctx, None)? {
+        CoreRouteOutcome::Ready(status, val) => Ok((status, val)),
+        CoreRouteOutcome::PendingRetry { .. } => {
+            Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                "retry_trx is not supported via delegated module routes".into(),
+            )))
+        }
+    }
+}
+
+/// Runs one core chain route, returning either a synchronous JSON response or a non-blocking
+/// [`PendingRetryTransaction`] hold for `send_transaction2` (`retry_trx = true`).
+fn dispatch_core_chain_route_outcome(
+    spec: &CoreChainRouteSpec,
+    ctx: &CoreDispatch<'_>,
+    async_retry: Option<AsyncRetryContext<'_>>,
+) -> Result<CoreRouteOutcome, ApiError> {
     let CoreDispatch {
         config,
         service,
@@ -3583,6 +4207,7 @@ pub(crate) fn dispatch_core_chain_route(
         CoreRouteGate::Always => false,
         CoreRouteGate::LightStream => !service.supports_light_stream(),
         CoreRouteGate::AccountQueries => !config.enable_account_queries,
+        CoreRouteGate::TransactionFinalityStatus => !config.transaction_finality_status_enabled,
     };
     if gated_off {
         return Err(ApiError::NotFound(format!("unknown API route '{path}'")));
@@ -3590,11 +4215,18 @@ pub(crate) fn dispatch_core_chain_route(
     if !spec.methods.allows(is_post) {
         require_post(is_post, method, method_tag)?;
     }
-    match spec.route {
+    if spec.route == CoreChainRoute::SendTransaction2 {
+        return handle_send_transaction2(config, service, body, cancel, async_retry);
+    }
+    let ready = match spec.route {
         CoreChainRoute::GetInfo => handle_get_info(config, service).map(|v| (200, v)),
         CoreChainRoute::NodeGetSupportedApis => Ok((
             200,
-            handle_get_supported_apis(config, service.supports_light_stream()),
+            handle_get_supported_apis(
+                config,
+                service.supports_light_stream(),
+                service.supports_light_proofs(),
+            ),
         )),
         CoreChainRoute::GetBlock => handle_get_block(config, service, body, false, cancel),
         CoreChainRoute::GetRawBlock => handle_get_block(config, service, body, true, cancel),
@@ -3630,6 +4262,7 @@ pub(crate) fn dispatch_core_chain_route(
         CoreChainRoute::GetTransactionId => {
             handle_get_transaction_id(config, service, body, cancel)
         }
+        CoreChainRoute::GetTransactionStatus => handle_get_transaction_status(service, body),
         CoreChainRoute::GetRawCodeAndAbi => handle_get_raw_code_and_abi(service, body),
         CoreChainRoute::AbiJsonToBin => handle_abi_json_to_bin(config, service, body, cancel),
         CoreChainRoute::AbiBinToJson => handle_abi_bin_to_json(config, service, body, cancel),
@@ -3645,7 +4278,7 @@ pub(crate) fn dispatch_core_chain_route(
             handle_push_transaction(config, service, body, false, 202, cancel)
         }
         CoreChainRoute::PushTransactions => handle_push_transactions(config, service, body, cancel),
-        CoreChainRoute::SendTransaction2 => handle_send_transaction2(config, service, body, cancel),
+        CoreChainRoute::SendTransaction2 => unreachable!("handled above"),
         // Spring registers it unconditionally and runs it as a `dry_run` transaction
         // (`chain_plugin.cpp:2602`, PRR-012).
         CoreChainRoute::ComputeTransaction => {
@@ -3653,21 +4286,11 @@ pub(crate) fn dispatch_core_chain_route(
             handle_compute_transaction(config, service, body, cancel)
         }
         CoreChainRoute::SendReadOnlyTransaction => {
-            // Spring `CALL_ASYNC` parses the (required) params before the handler checks
-            // the read-only gate, so body errors win over `unsupported_feature`.
             require_params_body(body)?;
-            parse_json_object(body)?;
-            // Spring `chain_plugin.cpp:2614`: the route stays registered, and fails with
-            // `unsupported_feature` when read-only execution is disabled (PRR-012).
-            if config.read_only_trx_enabled {
-                handle_push_transaction(config, service, body, true, 200, cancel)
-            } else {
-                Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
-                    crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
-                )))
-            }
+            handle_push_transaction(config, service, body, true, 200, cancel)
         }
-    }
+    }?;
+    Ok(CoreRouteOutcome::Ready(ready.0, ready.1))
 }
 
 fn require_post(is_post: bool, method: &str, route: &str) -> Result<(), ApiError> {
@@ -3719,6 +4342,22 @@ fn require_params_body(body: &[u8]) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn invalid_http_params() -> ApiError {
+    ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+        http_code: 400,
+        detail: "Unable to parse valid input from POST body".into(),
+    })
+}
+
+fn require_fc_object_body(body: &[u8]) -> Result<(), ApiError> {
+    require_params_body(body)?;
+    // Serde also accepts positional arrays for structs; fc reflects objects only.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid_http_params());
+    }
+    Ok(())
+}
+
 fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     if body.is_empty() {
         return Ok(Map::new());
@@ -3732,6 +4371,26 @@ fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
         ApiError::Spring(SpringRpcError::ChainTypeException(
             "expected JSON object request body".into(),
         ))
+    })
+}
+
+/// Spring v1.2.2 `fc::variant::as_bool` (`libfc/src/variant.cpp:439`), for flags
+/// that default to false. Numbers use a zero test; strings must be exactly "true" or "false".
+fn parse_bool_param(params: &Map<String, Value>, field: &str) -> Result<bool, ApiError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) => n.as_f64().map(|v| v != 0.0),
+        Some(Value::String(s)) => s.parse::<bool>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: format!(
+                "Unable to parse valid input from POST body: invalid boolean '{field}'"
+            ),
+        })
     })
 }
 
@@ -3760,6 +4419,57 @@ fn parse_optional_name(obj: &Map<String, Value>, field: &str) -> Result<Option<N
         Some(_) => Err(ApiError::Spring(SpringRpcError::ChainTypeException(
             format!("expected string for field '{field}'"),
         ))),
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonStr<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+/// Spring v1.2.2 `fc::variant::as_uint64` (variant.cpp:398). Keep the token:
+/// fc's legacy JSON reader rejects overflowing integers and treats exponent
+/// notation as a string, whereas serde_json::Value turns both into doubles.
+fn fc_as_uint64(value: &RawValue) -> Option<u64> {
+    match value.get() {
+        "null" | "false" => Some(0),
+        "true" => Some(1),
+        raw if raw.starts_with('"') => {
+            // boost::lexical_cast<uint64_t> accepts one sign, checks the
+            // unsigned magnitude for overflow, then negates modulo 2^64.
+            let JsonStr(text) = serde_json::from_str(raw).ok()?;
+            let n = text.parse::<i128>().ok()?;
+            (n.unsigned_abs() <= u128::from(u64::MAX)).then_some(n as u64)
+        }
+        raw if raw.starts_with(['[', '{']) || raw.contains(['e', 'E']) => None,
+        raw if raw.contains('.') => {
+            // C++ [conv.fpint] is undefined outside this range after truncation.
+            const TWO_TO_64: f64 = (1_u128 << 64) as f64;
+            let n = raw.parse::<f64>().ok()?.trunc();
+            (0.0..TWO_TO_64).contains(&n).then_some(n as u64)
+        }
+        raw if raw.starts_with('-') => raw.parse::<i64>().ok().map(|n| n as u64),
+        raw => raw.parse().ok(),
+    }
+}
+
+/// Spring v1.2.2 `fc::variant::as_int64` (variant.cpp:377). Positive integer
+/// tokens are read as uint64 before casting, but strings must fit int64.
+fn fc_as_int64(value: &RawValue) -> Option<i64> {
+    match value.get() {
+        raw if raw.starts_with('"') => {
+            let JsonStr(text) = serde_json::from_str(raw).ok()?;
+            text.parse().ok()
+        }
+        raw if raw.starts_with(['[', '{']) => None,
+        raw if raw.contains('.') => {
+            if raw.contains(['e', 'E']) {
+                return None;
+            }
+            // As for uint64, reject undefined C++ floating-to-integer casts.
+            const TWO_TO_63: f64 = (1_u64 << 63) as f64;
+            let n = raw.parse::<f64>().ok()?.trunc();
+            (-TWO_TO_63..TWO_TO_63).contains(&n).then_some(n as i64)
+        }
+        _ => fc_as_uint64(value).map(|n| n as i64),
     }
 }
 
@@ -3876,11 +4586,20 @@ fn handle_get_info(
     Ok(Value::Object(obj))
 }
 
-fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool) -> Value {
+fn handle_get_supported_apis(
+    config: &HttpApiConfig,
+    supports_light_stream: bool,
+    supports_light_proofs: bool,
+) -> Value {
     // The registry's base listing is kept strictly sorted (unit-tested) for the `binary_search`.
     let mut apis: Vec<&str> = config.route_registry.base_supported_apis().to_vec();
     if !supports_light_stream {
         apis.retain(|&api| api != LIGHT_STREAM_INFO_PATH);
+    }
+    if !supports_light_proofs {
+        apis.retain(|&api| {
+            api != "/v1/chain/get_light_bootstrap" && api != "/v1/chain/get_action_proof"
+        });
     }
     if config.enable_account_queries {
         const ACCOUNT_QUERIES_API: &str = "/v1/chain/get_accounts_by_authorizers";
@@ -3888,6 +4607,13 @@ fn handle_get_supported_apis(config: &HttpApiConfig, supports_light_stream: bool
             .binary_search(&ACCOUNT_QUERIES_API)
             .unwrap_or_else(|pos| pos);
         apis.insert(pos, ACCOUNT_QUERIES_API);
+    }
+    if config.transaction_finality_status_enabled {
+        const TRX_STATUS_API: &str = "/v1/chain/get_transaction_status";
+        let pos = apis
+            .binary_search(&TRX_STATUS_API)
+            .unwrap_or_else(|pos| pos);
+        apis.insert(pos, TRX_STATUS_API);
     }
     if config.enable_admin_snapshot_api {
         apis.push("/v1/producer/create_snapshot");
@@ -3973,10 +4699,7 @@ fn handle_get_block_header(
         .or_else(|| params.get("block_num"))
         .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
     let lookup = parse_block_lookup(val, "block_num_or_id")?;
-    let include_extensions = params
-        .get("include_extensions")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let include_extensions = parse_bool_param(&params, "include_extensions")?;
     Ok((200, block_header_json(service, lookup, include_extensions)?))
 }
 
@@ -4201,13 +4924,21 @@ fn handle_get_block_info(
     service: &dyn ChainApiService,
     body: &[u8],
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
-    let val = params
-        .get("block_num")
-        .or_else(|| params.get("block_num_or_id"))
-        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num'".into()))?;
-    let lookup = parse_block_lookup(val, "block_num")?;
-    let block = service.get_signed_block(lookup)?;
+    #[derive(Deserialize)]
+    struct GetBlockInfoParams<'a> {
+        #[serde(borrow)]
+        block_num: Option<&'a RawValue>,
+    }
+
+    require_fc_object_body(body)?;
+    let params: GetBlockInfoParams<'_> =
+        serde_json::from_slice(body).map_err(|_| invalid_http_params())?;
+    // Unlike get_block, Spring reflects only uint32_t block_num = 0 here.
+    let height = match params.block_num {
+        Some(value) => fc_as_uint64(value).ok_or_else(invalid_http_params)? as u32,
+        None => 0,
+    };
+    let block = service.get_signed_block(BlockLookup::Num(height))?;
     let timing = service.timing_spec();
     let id = block
         .block_id()
@@ -4667,7 +5398,7 @@ fn handle_get_table_rows(
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
-    let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let want_json = parse_bool_param(&params, "json")?;
     let code = parse_required_name(&params, "code")?;
     let scope_val = params
         .get("scope")
@@ -4728,15 +5459,14 @@ fn handle_get_table_rows(
         Some(Value::Number(n)) => n
             .as_u64()
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+            .or_else(|| spring_wrapped_negative_u32(n))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be an integer".into()))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'limit' must be a non-negative integer".into(),
-            ));
+            return Err(ApiError::BadRequest("'limit' must be an integer".into()));
         }
     };
     let effective_cap = config.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
@@ -4745,14 +5475,8 @@ fn handle_get_table_rows(
     } else {
         raw_limit.min(effective_cap)
     };
-    let reverse = params
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let show_payer = params
-        .get("show_payer")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let reverse = parse_bool_param(&params, "reverse")?;
+    let show_payer = parse_bool_param(&params, "show_payer")?;
 
     let time_limit = row_walk_time_limit(config, &params)?;
 
@@ -4853,15 +5577,14 @@ fn handle_get_table_by_scope(
         Some(Value::Number(n)) => n
             .as_u64()
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+            .or_else(|| spring_wrapped_negative_u32(n))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be an integer".into()))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'limit' must be a non-negative integer".into(),
-            ));
+            return Err(ApiError::BadRequest("'limit' must be an integer".into()));
         }
     };
     let effective_cap = config.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
@@ -4870,10 +5593,7 @@ fn handle_get_table_by_scope(
     } else {
         raw_limit.min(effective_cap)
     };
-    let reverse = params
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let reverse = parse_bool_param(&params, "reverse")?;
     let show_payer = params
         .get("show_payer")
         .and_then(Value::as_bool)
@@ -4976,6 +5696,15 @@ fn handle_get_finalizer_info(service: &dyn ChainApiService) -> Result<(u16, Valu
     ))
 }
 
+/// Spring reads `uint32_t` request fields with fc's `static_cast<uint32_t>(variant.as_uint64())`,
+/// and `as_uint64` casts a negative JSON integer to `uint64_t` instead of rejecting it
+/// (`libfc/src/variant.cpp`). So `"limit": -1` reaches Spring as `0xFFFFFFFF`, "no client limit"
+/// (the server cap still applies), and clients send it. Returns that value for a negative JSON
+/// integer and `None` for anything else.
+fn spring_wrapped_negative_u32(n: &serde_json::Number) -> Option<u32> {
+    n.as_i64().filter(|v| *v < 0).map(|v| v as u64 as u32)
+}
+
 fn parse_optional_u32_param(
     params: &Map<String, Value>,
     field: &str,
@@ -4985,6 +5714,7 @@ fn parse_optional_u32_param(
         Some(Value::Number(n)) => n
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| spring_wrapped_negative_u32(n))
             .map(Some)
             .ok_or_else(|| {
                 ApiError::BadRequest(format!("'{field}' must be an unsigned 32-bit integer"))
@@ -5009,14 +5739,8 @@ fn handle_get_activated_protocol_features(
     let lower_bound = parse_optional_u32_param(&params, "lower_bound")?;
     let upper_bound = parse_optional_u32_param(&params, "upper_bound")?;
     let limit = parse_optional_u32_param(&params, "limit")?.unwrap_or(u32::MAX);
-    let search_by_block_num = params
-        .get("search_by_block_num")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let reverse = params
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let search_by_block_num = parse_bool_param(&params, "search_by_block_num")?;
+    let reverse = parse_bool_param(&params, "reverse")?;
 
     let req = ActivatedProtocolFeaturesRequest {
         lower_bound,
@@ -5063,23 +5787,29 @@ fn row_walk_time_limit(
     config: &HttpApiConfig,
     params: &Map<String, Value>,
 ) -> Result<Option<Duration>, ApiError> {
-    let requested = match params.get("time_limit_ms") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(
-            || ApiError::BadRequest("'time_limit_ms' must be an unsigned 32-bit integer".into()),
-        )?),
-        Some(Value::String(s)) => {
-            Some(s.trim().parse::<u32>().map_err(|_| {
+    let requested =
+        match params.get("time_limit_ms") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(
+                n.as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| spring_wrapped_negative_u32(n))
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+                        )
+                    })?,
+            ),
+            Some(Value::String(s)) => Some(s.trim().parse::<u32>().map_err(|_| {
                 ApiError::BadRequest(format!("invalid integer 'time_limit_ms' '{s}'"))
-            })?)
+            })?),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+                ));
+            }
         }
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'time_limit_ms' must be an unsigned 32-bit integer".into(),
-            ));
-        }
-    }
-    .map(|ms| Duration::from_millis(u64::from(ms)));
+        .map(|ms| Duration::from_millis(u64::from(ms)));
     Ok(match (config.max_response_time, requested) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -5143,22 +5873,21 @@ fn handle_get_producers(
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
     let params = parse_json_object(body)?;
-    let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let want_json = parse_bool_param(&params, "json")?;
     let lower_bound = parse_optional_name(&params, "lower_bound")?.unwrap_or(Name::EMPTY);
     let limit = match params.get("limit") {
         None | Some(Value::Null) => 50u32,
         Some(Value::Number(n)) => n
             .as_u64()
             .map(|v| u32::try_from(v).unwrap_or(MAX_PRODUCERS_LIMIT))
-            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+            .or_else(|| spring_wrapped_negative_u32(n))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be an integer".into()))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'limit' must be a non-negative integer".into(),
-            ));
+            return Err(ApiError::BadRequest("'limit' must be an integer".into()));
         }
     }
     .min(MAX_PRODUCERS_LIMIT);
@@ -5227,25 +5956,25 @@ fn handle_get_required_keys(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     let trx_val = params
         .get("transaction")
         .ok_or_else(|| ApiError::BadRequest("missing required field 'transaction'".into()))?;
-    let keys_arr = params
+    let keys_arr: Vec<JsonStr<'_>> = params
         .get("available_keys")
-        .and_then(Value::as_array)
+        .and_then(|v| serde_json::from_str(v.get()).ok())
         .ok_or_else(|| {
-            ApiError::BadRequest("missing required array field 'available_keys'".into())
+            ApiError::BadRequest("'available_keys' must be an array of strings".into())
         })?;
 
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let trx = parse_transaction_json(trx_val, &mut abi_cache)?;
+    let trx = parse_transaction_json(
+        &parse_transaction_params(trx_val.get().as_bytes())?,
+        &mut abi_cache,
+    )?;
     let mut available_keys = Vec::with_capacity(keys_arr.len());
-    for k in keys_arr {
-        let ks = k.as_str().ok_or_else(|| {
-            ApiError::BadRequest("'available_keys' entries must be strings".into())
-        })?;
-        available_keys.push(parse_wire_public_key(ks)?);
+    for JsonStr(key) in keys_arr {
+        available_keys.push(parse_wire_public_key(&key)?);
     }
 
     let required = service.get_required_keys(&trx, &available_keys)?;
@@ -5484,8 +6213,14 @@ fn handle_push_transaction(
     success_status: u16,
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
-    let result = push_transaction_result(config, service, &params, read_only, cancel)?;
+    // Spring parses the body before checking the read-only gate (PRR-012).
+    let params = parse_transaction_params(body)?;
+    if read_only && !config.read_only_trx_enabled {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
+        )));
+    }
+    let result = push_transaction_result(config, service, params, read_only, cancel)?;
     Ok((success_status, result))
 }
 
@@ -5503,13 +6238,13 @@ fn ensure_submission_active(cancel: &AtomicBool) -> Result<(), ApiError> {
 fn push_transaction_result(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
-    params: &Map<String, Value>,
+    params: TransactionParams<'_>,
     read_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Value, ApiError> {
     ensure_submission_active(cancel)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let packed = parse_packed_transaction_params(params, read_only, &mut abi_cache)?;
+    let packed = parse_packed_transaction_params(params, &mut abi_cache)?;
     // Packed or hex-only input bypasses the ABI codec's cancellation checks.
     ensure_submission_active(cancel)?;
     let trace = service
@@ -5538,7 +6273,7 @@ fn handle_push_transactions(
 ) -> Result<(u16, Value), ApiError> {
     ensure_submission_active(cancel)?;
     require_params_body(body)?;
-    let items: Vec<Value> = serde_json::from_slice(body).map_err(|e| {
+    let items: Vec<&RawValue> = serde_json::from_slice(body).map_err(|e| {
         ApiError::BadRequest(format!("push_transactions expects a JSON array: {e}"))
     })?;
     if items.len() > MAX_PUSH_TRANSACTIONS {
@@ -5547,13 +6282,10 @@ fn handle_push_transactions(
         )));
     }
     let mut results = Vec::with_capacity(items.len());
-    for item in &items {
-        let result = item
-            .as_object()
-            .ok_or_else(|| {
-                ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
-                    "each push_transactions entry must be a JSON object".into(),
-                ))
+    for item in items {
+        let result = serde_json::from_str(item.get())
+            .map_err(|_| {
+                packed_transaction_error("each push_transactions entry must be a JSON object")
             })
             .and_then(|params| push_transaction_result(config, service, params, false, cancel));
         // Cancellation belongs to the entire request. Ordinary per-transaction errors
@@ -5569,40 +6301,97 @@ fn handle_push_transactions(
     Ok((202, Value::Array(results)))
 }
 
+/// Parses optional `retry_trx_num_blocks` (`uint16_t` in `0..=65535`, or `null`/omitted = LIB).
+fn parse_retry_trx_num_blocks(val: Option<&RawValue>) -> Result<Option<u16>, ApiError> {
+    let Some(raw) = val.map(RawValue::get) else {
+        return Ok(None);
+    };
+    if raw == "null" {
+        return Ok(None);
+    }
+    if raw.starts_with('"') {
+        let parsed: String = serde_json::from_str(raw).map_err(|_| {
+            ApiError::BadRequest("'retry_trx_num_blocks' must be an integer in 0..=65535".into())
+        })?;
+        let trimmed = parsed.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::BadRequest(
+                "'retry_trx_num_blocks' must be an integer in 0..=65535".into(),
+            ));
+        }
+        let n = trimmed.parse::<u16>().map_err(|_| {
+            ApiError::BadRequest("'retry_trx_num_blocks' must be an integer in 0..=65535".into())
+        })?;
+        return Ok(Some(n));
+    }
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::BadRequest(
+            "'retry_trx_num_blocks' must be an integer in 0..=65535".into(),
+        ));
+    }
+    let n = raw.parse::<u16>().map_err(|_| {
+        ApiError::BadRequest("'retry_trx_num_blocks' must be an integer in 0..=65535".into())
+    })?;
+    Ok(Some(n))
+}
+
 /// `/v1/chain/send_transaction2` (Spring `read_write::send_transaction2`):
-/// `{return_failure_trace, retry_trx, retry_trx_num_blocks, transaction}`. This node keeps no
-/// transaction retry queue, so `retry_trx = true` fails as on a Spring node with
-/// `transaction-retry-max-storage-size-gb = 0`. As with `compute_transaction`, a failed
-/// transaction answers the error rather than a failure trace.
+/// `{return_failure_trace, retry_trx, retry_trx_num_blocks, transaction}`.
+///
+/// When `retry_trx = true`, executes speculatively and atomically registers the transaction in
+/// the node's [`crate::trx_retry::TrxRetryDb`] (returning a non-blocking async hold until
+/// confirmed or expired; returns `unsupported_feature` when `transaction_retry_max_storage_size_gb`
+/// is `0`). As with `compute_transaction`, a failed transaction answers an HTTP error rather than
+/// a failure trace.
 fn handle_send_transaction2(
     config: &HttpApiConfig,
     service: &dyn ChainApiService,
     body: &[u8],
     cancel: &AtomicBool,
-) -> Result<(u16, Value), ApiError> {
+    async_retry: Option<AsyncRetryContext<'_>>,
+) -> Result<CoreRouteOutcome, ApiError> {
     require_params_body(body)?;
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     for flag in ["return_failure_trace", "retry_trx"] {
-        if !matches!(params.get(flag), None | Some(Value::Null | Value::Bool(_))) {
+        if !matches!(
+            params.get(flag).map(|v| v.get()),
+            None | Some("null" | "true" | "false")
+        ) {
             return Err(ApiError::BadRequest(format!("'{flag}' must be a boolean")));
         }
     }
-    if params.get("retry_trx").and_then(Value::as_bool) == Some(true) {
-        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
-            "Transaction retry not enabled on node. transaction-retry-max-storage-size-gb is 0"
-                .into(),
-        )));
-    }
+    let retry_trx = params.get("retry_trx").is_some_and(|v| v.get() == "true");
+    let retry_trx_num_blocks =
+        parse_retry_trx_num_blocks(params.get("retry_trx_num_blocks").copied())?;
     let transaction = params
         .get("transaction")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
-                "missing object field 'transaction'".into(),
-            ))
-        })?;
-    let result = push_transaction_result(config, service, transaction, false, cancel)?;
-    Ok((202, result))
+        .and_then(|v| serde_json::from_str(v.get()).ok())
+        .ok_or_else(|| packed_transaction_error("missing object field 'transaction'"))?;
+    if !retry_trx {
+        let result = push_transaction_result(config, service, transaction, false, cancel)?;
+        return Ok(CoreRouteOutcome::Ready(202, result));
+    }
+    let Some(retry_ctx) = async_retry else {
+        return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "retry_trx is not supported on synchronous or delegated module routes".into(),
+        )));
+    };
+    if *retry_ctx.shutdown_rx.borrow() {
+        return Err(ApiError::Spring(SpringRpcError::ServiceUnavailable(
+            "HTTP API server is shutting down".into(),
+        )));
+    }
+    // Acquire both global and per-IP retry waiter permits BEFORE ABI parsing, speculative
+    // execution, tracking, or P2P gossip so saturated nodes reject cleanly with zero side effects.
+    let guard = retry_ctx.pool.try_acquire(retry_ctx.peer_ip)?;
+    ensure_submission_active(cancel)?;
+    let mut abi_cache = AbiCache::new(service, config, cancel);
+    let packed = parse_packed_transaction_params(transaction, &mut abi_cache)?;
+    ensure_submission_active(cancel)?;
+    let pending = service
+        .push_transaction_with_retry(&packed, retry_trx_num_blocks)
+        .map_err(ApiError::into_transaction_failure)?;
+    Ok(CoreRouteOutcome::PendingRetry { pending, guard })
 }
 
 /// `/v1/chain/get_transaction_id` (Spring `read_only::get_transaction_id`): the body is a
@@ -5614,13 +6403,46 @@ fn handle_get_transaction_id(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let trx = parse_transaction_json(&Value::Object(params), &mut abi_cache)?;
+    let trx = parse_transaction_json(&params, &mut abi_cache)?;
     let id = trx
         .id()
         .map_err(|e| ApiError::Internal(format!("compute transaction id failed: {e}")))?;
     Ok((200, json!(id.to_string())))
+}
+
+fn invalid_transaction_id_error() -> ApiError {
+    ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+        http_code: 400,
+        detail: "Invalid transaction id".into(),
+    })
+}
+
+/// `/v1/chain/get_transaction_status` (Spring `chain_api_plugin` + `chain_plugin.cpp`):
+/// strict Spring `parse_params<get_transaction_status_params>` validation followed by
+/// off-writer status lookup on `service.get_transaction_status(tx_id)`.
+fn handle_get_transaction_status(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    require_params_body(body)?;
+    let val: Value = serde_json::from_slice(body).map_err(|_| invalid_transaction_id_error())?;
+    let obj = val.as_object().ok_or_else(invalid_transaction_id_error)?;
+    let raw_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_transaction_id_error)?;
+    if raw_id.len() != 64 || !raw_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid_transaction_id_error());
+    }
+    let tx_id = Checksum256::from_str(raw_id).map_err(|_| invalid_transaction_id_error())?;
+    if tx_id.is_zero() {
+        return Err(invalid_transaction_id_error());
+    }
+    let resp = service.get_transaction_status(tx_id)?;
+    let json_val = serde_json::to_value(resp).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok((200, json_val))
 }
 
 /// `/v1/chain/compute_transaction` (Spring `read_only::compute_transaction`): the same
@@ -5633,9 +6455,9 @@ fn handle_compute_transaction(
     body: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(u16, Value), ApiError> {
-    let params = parse_json_object(body)?;
+    let params = parse_transaction_params(body)?;
     let mut abi_cache = AbiCache::new(service, config, cancel);
-    let packed = parse_packed_transaction_params(&params, true, &mut abi_cache)?;
+    let packed = parse_packed_transaction_params(params, &mut abi_cache)?;
     let trace = service.compute_transaction(&packed)?;
     let timing = service.timing_spec();
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
@@ -5666,11 +6488,66 @@ fn handle_update_runtime_options(
     service: &dyn ChainApiService,
     body: &[u8],
 ) -> Result<(u16, Value), ApiError> {
-    let update: ProducerRuntimeOptionsUpdate = if body.is_empty() {
-        ProducerRuntimeOptionsUpdate::default()
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|e| ApiError::BadRequest(format!("invalid runtime options JSON: {e}")))?
+    // Only the five fields reflected by Spring's producer_plugin::runtime_options
+    // use FC conversion. Keep the node's other keys strictly typed.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RuntimeOptionsParams<'a> {
+        #[serde(borrow)]
+        max_transaction_time: Option<&'a RawValue>,
+        #[serde(borrow)]
+        max_irreversible_block_age: Option<&'a RawValue>,
+        #[serde(borrow)]
+        produce_block_offset_ms: Option<&'a RawValue>,
+        #[serde(borrow)]
+        subjective_cpu_leeway_us: Option<&'a RawValue>,
+        #[serde(borrow)]
+        greylist_limit: Option<&'a RawValue>,
+        produce_time_offset_us: Option<i32>,
+        last_block_time_offset_us: Option<i32>,
+        max_scheduled_transaction_time_per_block_ms: Option<i32>,
+        cpu_effort_percent: Option<u32>,
+        last_block_cpu_effort_percent: Option<u32>,
+    }
+
+    require_fc_object_body(body)?;
+    // Keep the offending key in the operator's error for typos and duplicates.
+    let params: RuntimeOptionsParams<'_> = serde_json::from_slice(body).map_err(|e| {
+        ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: format!("invalid runtime options JSON: {e}"),
+        })
+    })?;
+    // Missing and null optionals both leave the live value alone. Narrow
+    // before the writer validates the whole update against the chain timing.
+    let int32 = |value: Option<&RawValue>| {
+        value
+            .map(|v| {
+                fc_as_int64(v)
+                    .map(|n| n as i32)
+                    .ok_or_else(invalid_http_params)
+            })
+            .transpose()
+    };
+    let update = ProducerRuntimeOptionsUpdate {
+        max_transaction_time: int32(params.max_transaction_time)?,
+        max_irreversible_block_age: int32(params.max_irreversible_block_age)?,
+        produce_block_offset_ms: int32(params.produce_block_offset_ms)?,
+        subjective_cpu_leeway_us: int32(params.subjective_cpu_leeway_us)?,
+        greylist_limit: params
+            .greylist_limit
+            .map(|v| {
+                fc_as_uint64(v)
+                    .map(|n| n as u32)
+                    .ok_or_else(invalid_http_params)
+            })
+            .transpose()?,
+        produce_time_offset_us: params.produce_time_offset_us,
+        last_block_time_offset_us: params.last_block_time_offset_us,
+        max_scheduled_transaction_time_per_block_ms: params
+            .max_scheduled_transaction_time_per_block_ms,
+        cpu_effort_percent: params.cpu_effort_percent,
+        last_block_cpu_effort_percent: params.last_block_cpu_effort_percent,
     };
     service.producer_update_runtime_options(&update)?;
     Ok((201, json!({ "result": "ok" })))
@@ -5956,6 +6833,7 @@ fn handle_get_subjective_billing(
                 "decayed_failure_cpu_us": acct.decayed_failure_cpu_us,
                 "failures_in_window": acct.failures_in_window,
                 "throttled": acct.throttled,
+                "leeway_debt_us": acct.leeway_debt_us,
             }),
         );
     }
@@ -6626,10 +7504,15 @@ fn deferred_transaction_generation_json(exts: &[Extension]) -> Option<Value> {
 }
 
 fn format_action_json(act: &Action, abi_cache: &mut AbiCache<'_>) -> Value {
+    format_action_json_with_decoder(act, &mut |a| abi_cache.decode_action_data(a))
+}
+
+fn format_action_json_with_decoder(
+    act: &Action,
+    decode_action: &mut impl FnMut(&Action) -> Option<Value>,
+) -> Value {
     let hex_data = hex::encode(&act.data);
-    let data_val = abi_cache
-        .decode_action_data(act)
-        .unwrap_or_else(|| Value::String(hex_data.clone()));
+    let data_val = decode_action(act).unwrap_or_else(|| Value::String(hex_data.clone()));
     let auth: Vec<Value> = act
         .authorization
         .iter()
@@ -6654,6 +7537,44 @@ fn format_transaction_trace(
     timing: &TimingSpec,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Value, ApiError> {
+    format_transaction_trace_with_decoder(trace, timing, &mut |act| {
+        abi_cache.decode_action_data(act)
+    })
+}
+
+/// Formats `{transaction_id, processed}` for `trace` using a caller-supplied ABI lookup closure
+/// (used by [`crate::trx_retry::TrxRetryDb`] at block-apply time while the block's live ABI state
+/// is current).
+pub(crate) fn format_transaction_response_with_abi_lookup<F>(
+    trace: &TransactionTrace,
+    timing: &TimingSpec,
+    abi_serializer_max_time_ms: Option<u64>,
+    mut get_abi: F,
+) -> Result<Value, ApiError>
+where
+    F: FnMut(Name) -> Option<Vec<u8>>,
+{
+    let never_cancel = AtomicBool::new(false);
+    let mut abis = RequestAbis::new(abi_serializer_max_time_ms, *timing, &never_cancel);
+    let processed = format_transaction_trace_with_decoder(trace, timing, &mut |act| {
+        let entry = abis
+            .handle(act.account, || get_abi(act.account))
+            .ok()
+            .flatten()?;
+        let ty = entry.type_for_action(act.name.as_u64())?.to_owned();
+        abi_codec::bin_to_json_value(entry, &ty, &act.data, &never_cancel).ok()
+    })?;
+    Ok(json!({
+        "transaction_id": trace.id.to_string(),
+        "processed": processed,
+    }))
+}
+
+fn format_transaction_trace_with_decoder(
+    trace: &TransactionTrace,
+    timing: &TimingSpec,
+    decode_action: &mut impl FnMut(&Action) -> Option<Value>,
+) -> Result<Value, ApiError> {
     let block_time_us = timing.slot_to_timestamp_us(trace.block_time).unwrap_or(0);
     let receipt_val = match &trace.receipt {
         Some(r) => json!({
@@ -6665,7 +7586,7 @@ fn format_transaction_trace(
     };
     let mut actions = Vec::with_capacity(trace.action_traces.len());
     for at in &trace.action_traces {
-        actions.push(format_action_trace(at, timing, abi_cache));
+        actions.push(format_action_trace_with_decoder(at, timing, decode_action));
     }
     Ok(json!({
         "id": trace.id.to_string(),
@@ -6683,10 +7604,10 @@ fn format_transaction_trace(
     }))
 }
 
-fn format_action_trace(
+fn format_action_trace_with_decoder(
     at: &ActionTrace,
     timing: &TimingSpec,
-    abi_cache: &mut AbiCache<'_>,
+    decode_action: &mut impl FnMut(&Action) -> Option<Value>,
 ) -> Value {
     let block_time_us = timing.slot_to_timestamp_us(at.block_time).unwrap_or(0);
     let receipt_val = match &at.receipt {
@@ -6731,7 +7652,10 @@ fn format_action_trace(
     );
     obj.insert("receipt".into(), receipt_val);
     obj.insert("receiver".into(), json!(at.receiver.to_string()));
-    obj.insert("act".into(), format_action_json(&at.act, abi_cache));
+    obj.insert(
+        "act".into(),
+        format_action_json_with_decoder(&at.act, decode_action),
+    );
     obj.insert("context_free".into(), json!(at.context_free));
     obj.insert("elapsed".into(), json!(0));
     obj.insert("console".into(), json!(at.console));
@@ -7050,89 +7974,115 @@ fn parse_table_bound_key(
     }
 }
 
+// Keep FC scalars as tokens through wrappers and batches. As with Map<String, Value>,
+// the last occurrence of a repeated field wins. Only action data needs a Value tree.
+type TransactionParams<'a> = BTreeMap<String, &'a RawValue>;
+
+fn parse_transaction_params(body: &[u8]) -> Result<TransactionParams<'_>, ApiError> {
+    if body.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        ApiError::Spring(SpringRpcError::ChainTypeException(format!(
+            "expected JSON object request body: {e}"
+        )))
+    })
+}
+
+fn packed_transaction_error(message: impl Into<String>) -> ApiError {
+    ApiError::Spring(SpringRpcError::PackedTransactionTypeException(
+        message.into(),
+    ))
+}
+
+// Spring's reflected compression_type accepts names or signed decimal strings.
+// Unlike its int-backed enum cast, do not alias unrelated integers to 0 or 1.
+fn parse_compression(value: &RawValue) -> Result<CompressionType, ApiError> {
+    let tag = if value.get().starts_with('"') {
+        let JsonStr(text) = serde_json::from_str(value.get())
+            .map_err(|_| packed_transaction_error("invalid compression string"))?;
+        match text.as_ref() {
+            "none" => Some(0),
+            "zlib" => Some(1),
+            s => s.parse::<i64>().ok().map(|v| v as u64),
+        }
+    } else {
+        // On the accepted range, as_int64 and as_uint64 truncate identically.
+        fc_as_uint64(value)
+    };
+    match tag {
+        Some(0) => Ok(CompressionType::None),
+        Some(1) => Ok(CompressionType::Zlib),
+        _ => Err(packed_transaction_error(
+            "unsupported packed_transaction compression",
+        )),
+    }
+}
+
 fn parse_packed_transaction_params(
-    params: &Map<String, Value>,
-    read_only: bool,
+    mut params: TransactionParams<'_>,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<PackedTransaction, ApiError> {
-    let packed_err =
-        |msg: String| ApiError::Spring(SpringRpcError::PackedTransactionTypeException(msg));
-    // Support both bare `packed_transaction` and Spring `send_transaction` / `send_read_only_transaction`
-    // wrapper `{ "transaction": { ... } }`.
-    let target = if params.contains_key("packed_trx") {
-        params
-    } else if let Some(inner) = params.get("transaction").and_then(Value::as_object) {
-        if inner.contains_key("packed_trx") {
-            inner
+    // Accept a bare envelope, a wrapped envelope, or our unpacked JSON shorthand.
+    let mut unpacked = None;
+    if !params.contains_key("packed_trx")
+        && let Some(raw) = params.get("transaction")
+    {
+        let inner = parse_transaction_params(raw.get().as_bytes())?;
+        if inner.contains_key("packed_trx") || inner.contains_key("transaction") {
+            params = inner;
         } else {
-            // Unpacked JSON transaction nested inside `{ "signatures": [...], "transaction": { actions: ... } }`.
-            let trx = parse_transaction_json(&Value::Object(inner.clone()), abi_cache)?;
-            let packed_trx = trx
-                .to_fc_bytes()
-                .map_err(|e| packed_err(format!("failed packing JSON transaction: {e}")))?;
-            let signatures = parse_signatures_field(params, read_only)?;
-            return Ok(PackedTransaction {
-                signatures,
-                compression: CompressionType::None,
-                packed_context_free_data: Vec::new(),
-                packed_trx,
-            });
+            unpacked = Some(inner);
         }
-    } else if params.contains_key("actions") {
-        // Bare unpacked JSON transaction.
-        let trx = parse_transaction_json(&Value::Object(params.clone()), abi_cache)?;
-        let packed_trx = trx
-            .to_fc_bytes()
-            .map_err(|e| packed_err(format!("failed packing JSON transaction: {e}")))?;
-        let signatures = parse_signatures_field(params, read_only)?;
-        return Ok(PackedTransaction {
-            signatures,
-            compression: CompressionType::None,
-            packed_context_free_data: Vec::new(),
-            packed_trx,
-        });
+    }
+
+    let compression = match params.get("compression") {
+        Some(raw) => parse_compression(raw)?,
+        None if params.contains_key("packed_trx") => {
+            return Err(packed_transaction_error("missing 'compression'"));
+        }
+        None => CompressionType::None,
+    };
+    let signatures = parse_signatures_field(&params)?;
+    let packed_context_free_data = match params.get("packed_context_free_data") {
+        Some(raw) if raw.get().starts_with('"') => {
+            let JsonStr(s) = serde_json::from_str(raw.get())
+                .map_err(|_| packed_transaction_error("invalid 'packed_context_free_data'"))?;
+            hex::decode(s.trim()).map_err(|e| {
+                packed_transaction_error(format!("invalid hex in 'packed_context_free_data': {e}"))
+            })?
+        }
+        _ => Vec::new(),
+    };
+
+    // abi_serializer.hpp:882 uses wire bytes only for a nonempty string.
+    let packed_trx = if let Some(raw) = params.get("packed_trx")
+        && raw.get().starts_with('"')
+        && raw.get() != r#""""# {
+        let JsonStr(s) = serde_json::from_str(raw.get())
+            .map_err(|_| packed_transaction_error("invalid 'packed_trx'"))?;
+        hex::decode(s.trim())
+            .map_err(|e| packed_transaction_error(format!("invalid hex in 'packed_trx': {e}")))?
     } else {
-        return Err(packed_err(
-            "expected 'packed_trx' or 'transaction' in request body".into(),
-        ));
+        let obj = if let Some(obj) = unpacked {
+            obj
+        } else if let Some(raw) = params.get("transaction") {
+            parse_transaction_params(raw.get().as_bytes())?
+        } else if params.contains_key("actions") && !params.contains_key("packed_trx") {
+            params
+        } else {
+            return Err(packed_transaction_error(
+                "expected 'packed_trx' or 'transaction' in request body",
+            ));
+        };
+        let signed = SignedTransaction {
+            transaction: parse_transaction_json(&obj, abi_cache)?,
+            ..Default::default()
+        };
+        PackedTransaction::from_signed_transaction(&signed, compression)
+            .map_err(|e| packed_transaction_error(format!("failed packing JSON transaction: {e}")))?
+            .packed_trx
     };
-
-    let signatures = parse_signatures_field(target, read_only)?;
-    let compression = match target.get("compression") {
-        None | Some(Value::Null) => CompressionType::None,
-        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "" | "none" | "0" => CompressionType::None,
-            "zlib" | "1" => CompressionType::Zlib,
-            other => {
-                return Err(packed_err(format!(
-                    "unsupported packed_transaction compression '{other}'"
-                )));
-            }
-        },
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(0) => CompressionType::None,
-            Some(1) => CompressionType::Zlib,
-            _ => {
-                return Err(packed_err(format!("unsupported numeric compression '{n}'")));
-            }
-        },
-        Some(_) => {
-            return Err(packed_err("'compression' must be string or integer".into()));
-        }
-    };
-    let cfd_hex = target
-        .get("packed_context_free_data")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let packed_context_free_data = hex::decode(cfd_hex.trim())
-        .map_err(|e| packed_err(format!("invalid hex in 'packed_context_free_data': {e}")))?;
-    let trx_hex = target
-        .get("packed_trx")
-        .and_then(Value::as_str)
-        .ok_or_else(|| packed_err("missing string field 'packed_trx'".into()))?;
-    let packed_trx = hex::decode(trx_hex.trim())
-        .map_err(|e| packed_err(format!("invalid hex in 'packed_trx': {e}")))?;
-
     Ok(PackedTransaction {
         signatures,
         compression,
@@ -7141,106 +8091,72 @@ fn parse_packed_transaction_params(
     })
 }
 
-fn parse_signatures_field(
-    obj: &Map<String, Value>,
-    allow_missing: bool,
-) -> Result<Vec<WireSignature>, ApiError> {
-    let packed_err =
-        |msg: String| ApiError::Spring(SpringRpcError::PackedTransactionTypeException(msg));
-    match obj.get("signatures") {
-        None | Some(Value::Null) if allow_missing => Ok(Vec::new()),
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| packed_err("signature entry must be a string".into()))?;
-                let sig = parse_antelope_signature_str(s)
-                    .map_err(|e| packed_err(format!("invalid signature '{s}': {e}")))?;
-                out.push(sig);
-            }
-            Ok(out)
-        }
-        Some(_) => Err(packed_err("'signatures' must be an array".into())),
-    }
-}
-
-/// Only an omitted header field defaults to zero. Coercing a malformed value to zero
-/// would silently change both the signed bytes and the transaction ID.
-fn transaction_header_uint<T: TryFrom<u64>>(
-    obj: &Map<String, Value>,
-    field: &str,
-) -> Result<T, ApiError> {
-    let value = match obj.get(field) {
-        None => Some(0),
-        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
-        Some(v) => v.as_u64(),
+fn parse_signatures_field(obj: &TransactionParams<'_>) -> Result<Vec<WireSignature>, ApiError> {
+    let Some(raw) = obj.get("signatures").filter(|v| v.get() != "null") else {
+        return Ok(Vec::new());
     };
-    value.and_then(|v| T::try_from(v).ok()).ok_or_else(|| {
-        ApiError::BadRequest(format!(
-            "'{field}' must be an unsigned decimal integer in range for {}",
-            std::any::type_name::<T>()
-        ))
-    })
+    let entries: Vec<JsonStr<'_>> = serde_json::from_str(raw.get())
+        .map_err(|_| packed_transaction_error("'signatures' must be an array of strings"))?;
+    entries
+        .into_iter()
+        .map(|JsonStr(s)| {
+            parse_antelope_signature_str(&s)
+                .map_err(|e| packed_transaction_error(format!("invalid signature '{s}': {e}")))
+        })
+        .collect()
 }
 
 fn parse_transaction_json(
-    val: &Value,
+    obj: &TransactionParams<'_>,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Transaction, ApiError> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("'transaction' must be a JSON object".into()))?;
     let expiration = match obj.get("expiration") {
-        None | Some(Value::Null) => 0u32,
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| ApiError::BadRequest("invalid numeric 'expiration'".into()))?,
-        Some(Value::String(s)) => parse_iso8601_to_sec(s)?,
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'expiration' must be ISO-8601 string or unix timestamp".into(),
-            ));
+        None => 0,
+        Some(raw) => {
+            let JsonStr(s) = serde_json::from_str(raw.get()).map_err(|_| {
+                ApiError::BadRequest("'expiration' must be an ISO-8601 string".into())
+            })?;
+            parse_iso8601_to_sec(&s)?
         }
+    };
+
+    // FC narrows as_uint64 to the field width, including unsigned_int (varuint32).
+    let uint = |field: &str| match obj.get(field) {
+        None => Ok(0),
+        Some(raw) => fc_as_uint64(raw)
+            .ok_or_else(|| ApiError::BadRequest(format!("invalid unsigned integer '{field}'"))),
     };
     let header = TransactionHeader {
         expiration,
-        ref_block_num: transaction_header_uint(obj, "ref_block_num")?,
-        ref_block_prefix: transaction_header_uint(obj, "ref_block_prefix")?,
-        max_net_usage_words: VarUint32(transaction_header_uint(obj, "max_net_usage_words")?),
-        max_cpu_usage_ms: transaction_header_uint(obj, "max_cpu_usage_ms")?,
-        delay_sec: VarUint32(transaction_header_uint(obj, "delay_sec")?),
+        ref_block_num: uint("ref_block_num")? as u16,
+        ref_block_prefix: uint("ref_block_prefix")? as u32,
+        max_net_usage_words: VarUint32(uint("max_net_usage_words")? as u32),
+        max_cpu_usage_ms: uint("max_cpu_usage_ms")? as u8,
+        delay_sec: VarUint32(uint("delay_sec")? as u32),
     };
-
-    let context_free_actions = parse_actions_array(obj.get("context_free_actions"), abi_cache)?;
-    let actions = parse_actions_array(obj.get("actions"), abi_cache)?;
-    let transaction_extensions = parse_extensions_opt(obj.get("transaction_extensions"))?;
 
     Ok(Transaction {
         header,
-        context_free_actions,
-        actions,
-        transaction_extensions,
+        context_free_actions: parse_actions_array(
+            obj.get("context_free_actions").copied(),
+            abi_cache,
+        )?,
+        actions: parse_actions_array(obj.get("actions").copied(), abi_cache)?,
+        transaction_extensions: parse_extensions_opt(obj.get("transaction_extensions").copied())?,
     })
 }
 
 fn parse_actions_array(
-    val: Option<&Value>,
+    val: Option<&RawValue>,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<Vec<Action>, ApiError> {
-    let Some(v) = val else {
+    let Some(v) = val.filter(|v| v.get() != "null") else {
         return Ok(Vec::new());
     };
-    if v.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = v
-        .as_array()
-        .ok_or_else(|| ApiError::BadRequest("actions field must be a JSON array".into()))?;
+    let arr: Vec<Value> = serde_json::from_str(v.get())
+        .map_err(|_| ApiError::BadRequest("actions field must be a JSON array".into()))?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for item in &arr {
         let obj = item
             .as_object()
             .ok_or_else(|| ApiError::BadRequest("action entry must be a JSON object".into()))?;
@@ -7276,48 +8192,35 @@ fn parse_actions_array(
     Ok(out)
 }
 
-fn parse_extensions_opt(val: Option<&Value>) -> Result<Vec<Extension>, ApiError> {
-    let Some(v) = val else {
+fn parse_extensions_opt(val: Option<&RawValue>) -> Result<Vec<Extension>, ApiError> {
+    let Some(v) = val.filter(|v| v.get() != "null") else {
         return Ok(Vec::new());
     };
-    if v.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = v
-        .as_array()
-        .ok_or_else(|| ApiError::BadRequest("extensions field must be an array".into()))?;
+    let arr: Vec<&RawValue> = serde_json::from_str(v.get())
+        .map_err(|_| ApiError::BadRequest("extensions field must be an array".into()))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let (kind_u64, hex_s) = if let Some(pair) = item.as_array() {
-            if pair.len() != 2 {
-                return Err(ApiError::BadRequest(
-                    "extension tuple must have 2 elements".into(),
-                ));
-            }
-            let id = pair[0]
-                .as_u64()
-                .ok_or_else(|| ApiError::BadRequest("extension id must be integer".into()))?;
-            let data = pair[1]
-                .as_str()
-                .ok_or_else(|| ApiError::BadRequest("extension data must be hex string".into()))?;
-            (id, data)
-        } else if let Some(obj) = item.as_object() {
+        let (id, data) = if item.get().starts_with('[') {
+            serde_json::from_str::<(&RawValue, &RawValue)>(item.get())
+                .map_err(|_| ApiError::BadRequest("extension tuple must have 2 elements".into()))?
+        } else {
+            // Preserve the node's object aliases for Spring's [type, hex] pair.
+            let obj = parse_transaction_params(item.get().as_bytes())?;
             let id = obj
                 .get("type")
                 .or_else(|| obj.get("first"))
-                .and_then(Value::as_u64)
-                .ok_or_else(|| ApiError::BadRequest("extension missing numeric 'type'".into()))?;
+                .ok_or_else(|| ApiError::BadRequest("extension missing 'type'".into()))?;
             let data = obj
                 .get("data")
                 .or_else(|| obj.get("second"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| ApiError::BadRequest("extension missing hex 'data'".into()))?;
-            (id, data)
-        } else {
-            return Err(ApiError::BadRequest("invalid extension entry".into()));
+                .ok_or_else(|| ApiError::BadRequest("extension missing 'data'".into()))?;
+            (*id, *data)
         };
-        let kind = u16::try_from(kind_u64)
-            .map_err(|_| ApiError::BadRequest("extension id overflows u16".into()))?;
+        let kind = fc_as_uint64(id)
+            .ok_or_else(|| ApiError::BadRequest("invalid transaction_extensions type".into()))?
+            as u16;
+        let JsonStr(hex_s) = serde_json::from_str(data.get())
+            .map_err(|_| ApiError::BadRequest("extension data must be hex string".into()))?;
         let data = hex::decode(hex_s.trim())
             .map_err(|e| ApiError::BadRequest(format!("invalid extension hex: {e}")))?;
         out.push(Extension { kind, data });
@@ -7373,64 +8276,37 @@ const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let d = day as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 fn parse_iso8601_to_sec(ts: &str) -> Result<u32, ApiError> {
-    let s = ts.trim().trim_end_matches('Z');
-    let (date_part, time_part) = s
-        .split_once('T')
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid ISO-8601 timestamp '{ts}'")))?;
-    let mut d_it = date_part.split('-');
-    let year: i64 = d_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid year in '{ts}'")))?;
-    let month: u32 = d_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid month in '{ts}'")))?;
-    let day: u32 = d_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid day in '{ts}'")))?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(ApiError::BadRequest(format!("out-of-range date in '{ts}'")));
-    }
-
-    let hms_part = time_part.split('.').next().unwrap_or(time_part);
-    let mut t_it = hms_part.split(':');
-    let hour: i64 = t_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid hour in '{ts}'")))?;
-    let minute: i64 = t_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid minute in '{ts}'")))?;
-    let second: i64 = t_it
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid second in '{ts}'")))?;
-    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
-        return Err(ApiError::BadRequest(format!("out-of-range time in '{ts}'")));
-    }
-
-    let days = days_from_civil(year, month, day);
-    let unix_sec = days
-        .checked_mul(86_400)
-        .and_then(|v| v.checked_add(hour * 3_600 + minute * 60 + second))
-        .ok_or_else(|| ApiError::BadRequest(format!("timestamp overflow for '{ts}'")))?;
-    u32::try_from(unix_sec)
-        .map_err(|_| ApiError::BadRequest(format!("timestamp '{ts}' out of u32 range")))
+    let invalid = || ApiError::BadRequest("invalid ISO-8601 'expiration'".into());
+    // time_point_sec discards subsecond precision. Validate the entire suffix first.
+    let s = ts.strip_suffix('Z').unwrap_or(ts);
+    let whole = match s.split_once(['.', ',']) {
+        Some((whole, frac)) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => {
+            whole
+        }
+        Some(_) => return Err(invalid()),
+        None => s,
+    };
+    // Spring time.cpp:38-41 accepts both basic and extended ISO timestamps.
+    let extended;
+    let iso = match whole.len() {
+        19 => whole,
+        15 if whole.is_ascii() && whole.as_bytes()[8] == b'T' => {
+            extended = format!(
+                "{}-{}-{}T{}:{}:{}",
+                &whole[..4],
+                &whole[4..6],
+                &whole[6..8],
+                &whole[9..11],
+                &whole[11..13],
+                &whole[13..]
+            );
+            &extended
+        }
+        _ => return Err(invalid()),
+    };
+    let us = crate::genesis::parse_iso8601_to_us(iso).map_err(|_| invalid())?;
+    u32::try_from(us / 1_000_000).map_err(|_| invalid())
 }
 
 /// Formats a [`WirePublicKey`] into canonical Spring v1.2.2 notation (`EOS...` for K1,
@@ -7455,6 +8331,10 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
             alcor_strings::em_public_key_body(bytes)
         )),
         WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", alcor_strings::ed_body(bytes))),
+        WirePublicKey::Tr(bytes) => Ok(format!(
+            "PUB_TR_{}",
+            alcor_strings::em_public_key_body(bytes)
+        )),
         WirePublicKey::MlDsa(bytes) => {
             Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
         }
@@ -7478,7 +8358,7 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
 pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
     let key_err = |msg: String| ApiError::Spring(SpringRpcError::PublicKeyTypeException(msg));
     let trimmed = s.trim();
-    // Alcor `EM` / `ED` keys in alcor-chain's Spring form (see `antelope_crypto::alcor_strings`).
+    // `EM` / `ED` / `TR` wallet keys in their Spring string form (see `antelope_crypto::alcor_strings`).
     if let Some(body) = trimmed.strip_prefix("PUB_EM_") {
         let key = alcor_strings::parse_em_public_key_body(body)
             .map_err(|e| key_err(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
@@ -7488,6 +8368,11 @@ pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
         let key = alcor_strings::parse_ed_body(body, "ED public key")
             .map_err(|e| key_err(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
         return Ok(WirePublicKey::Ed(key));
+    }
+    if let Some(body) = trimmed.strip_prefix("PUB_TR_") {
+        let key = alcor_strings::parse_em_public_key_body(body)
+            .map_err(|e| key_err(format!("invalid PUB_TR key '{trimmed}': {e}")))?;
+        return Ok(WirePublicKey::Tr(key));
     }
 
     let quoted = serde_json::to_string(trimmed)
@@ -7503,8 +8388,8 @@ pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
         .map_err(|e| key_err(format!("failed decoding WirePublicKey '{trimmed}': {e}")))
 }
 
-/// Formats a [`WireSignature`] into canonical Spring `SIG_K1_`/`SIG_R1_`/`SIG_WA_` notation
-/// using `rs_abieos::AbiHandle::builtin_only()`.
+/// Formats a [`WireSignature`] into canonical Spring `SIG_K1_`/`SIG_R1_`/`SIG_WA_`,
+/// `SIG_EM_`/`SIG_ED_`/`SIG_TR_`, or wire post-quantum (`key_hint || signature`) notation.
 pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
     match sig {
         WireSignature::K1(_) | WireSignature::R1(_) | WireSignature::WebAuthn(_) => {
@@ -7523,20 +8408,34 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
             alcor_strings::em_signature_body(bytes)
         )),
         WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", alcor_strings::ed_body(bytes))),
-        WireSignature::MlDsa { sig, .. } => {
-            Ok(antelope_crypto::MlDsaSignature::from_bytes(**sig).to_sig_string())
+        WireSignature::Tr(bytes) => Ok(format!(
+            "SIG_TR_{}",
+            alcor_strings::em_signature_body(bytes)
+        )),
+        WireSignature::MlDsa { key_hint, sig } => Ok(antelope_crypto::mldsa_wire_signature_to_str(
+            key_hint,
+            &antelope_crypto::MlDsaSignature::from_bytes(**sig),
+        )),
+        WireSignature::MlDsa65 { key_hint, sig } => {
+            Ok(antelope_crypto::mldsa65_wire_signature_to_str(
+                key_hint,
+                &antelope_crypto::MlDsa65Signature::from_bytes(**sig),
+            ))
         }
-        WireSignature::MlDsa65 { sig, .. } => {
-            Ok(antelope_crypto::MlDsa65Signature::from_bytes(**sig).to_sig_string())
+        WireSignature::FnDsa512 { key_hint, sig } => {
+            Ok(antelope_crypto::fndsa512_wire_signature_to_str(
+                key_hint,
+                &antelope_crypto::FnDsa512Signature::from_bytes(**sig),
+            ))
         }
-        WireSignature::FnDsa512 { sig, .. } => {
-            Ok(antelope_crypto::FnDsa512Signature::from_bytes(**sig).to_sig_string())
+        WireSignature::FnDsa1024 { key_hint, sig } => {
+            Ok(antelope_crypto::fndsa1024_wire_signature_to_str(
+                key_hint,
+                &antelope_crypto::FnDsa1024Signature::from_bytes(**sig),
+            ))
         }
-        WireSignature::FnDsa1024 { sig, .. } => {
-            Ok(antelope_crypto::FnDsa1024Signature::from_bytes(**sig).to_sig_string())
-        }
-        WireSignature::Lms { sig, .. } => antelope_crypto::LmsSignature::from_bytes(sig)
-            .map(|s| s.to_sig_string())
+        WireSignature::Lms { key_hint, sig } => antelope_crypto::LmsSignature::from_bytes(sig)
+            .map(|s| antelope_crypto::lms_wire_signature_to_str(key_hint, &s))
             .map_err(|e| ApiError::Internal(format!("format SIG_LMS signature failed: {e}"))),
     }
 }
@@ -7549,8 +8448,209 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tron_key_and_signature_strings_round_trip() {
+        let compressed: [u8; 33] =
+            hex::decode("038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let key = WirePublicKey::Tr(compressed);
+        let text = format_wire_public_key(&key).unwrap();
+        assert!(text.starts_with("PUB_TR_04"), "{text}");
+        assert_eq!(parse_wire_public_key(&text).unwrap(), key);
+        assert!(parse_wire_public_key(&format!("PUB_TR_04{}", "ff".repeat(64))).is_err());
+
+        let sig = WireSignature::Tr([0x07; 65]);
+        let sig_text = format_wire_signature(&sig).unwrap();
+        assert_eq!(sig_text, format!("SIG_TR_0x{}", "07".repeat(65)));
+        assert_eq!(
+            crate::rpc::parse_antelope_signature_str(&sig_text).unwrap(),
+            sig
+        );
+    }
+
+    #[test]
+    fn pq_wire_signatures_round_trip_and_work_over_http_api() {
+        let mut lms_state = antelope_crypto::LmsSecretState::from_seed(
+            &[0x55u8; 32],
+            [0x66u8; 16],
+            antelope_crypto::LmsParamSet::H5_W8,
+        )
+        .expect("build LMS H5_W8 tree");
+        let lms_hint = lms_state.public_key().key_hint();
+        let lms_sig = lms_state.sign_next(b"http-api-pq-test").expect("sign LMS");
+
+        let cases: Vec<(&str, WireSignature, String)> = vec![
+            (
+                "SIG_MLDSA_",
+                WireSignature::MlDsa {
+                    key_hint: [0x11; 32],
+                    sig: Box::new([0x21; 4627]),
+                },
+                antelope_crypto::MlDsaSignature::from_bytes([0x21; 4627]).to_sig_string(),
+            ),
+            (
+                "SIG_MLDSA65_",
+                WireSignature::MlDsa65 {
+                    key_hint: [0x12; 32],
+                    sig: Box::new([0x22; 3309]),
+                },
+                antelope_crypto::MlDsa65Signature::from_bytes([0x22; 3309]).to_sig_string(),
+            ),
+            (
+                "SIG_FNDSA512_",
+                WireSignature::FnDsa512 {
+                    key_hint: [0x13; 32],
+                    sig: Box::new([0x23; 666]),
+                },
+                antelope_crypto::FnDsa512Signature::from_bytes([0x23; 666]).to_sig_string(),
+            ),
+            (
+                "SIG_FNDSA1024_",
+                WireSignature::FnDsa1024 {
+                    key_hint: [0x14; 32],
+                    sig: Box::new([0x24; 1280]),
+                },
+                antelope_crypto::FnDsa1024Signature::from_bytes([0x24; 1280]).to_sig_string(),
+            ),
+            (
+                "SIG_LMS_",
+                WireSignature::Lms {
+                    key_hint: lms_hint,
+                    sig: lms_sig.to_bytes(),
+                },
+                lms_sig.to_sig_string(),
+            ),
+        ];
+
+        let mut svc = MockChainService::new();
+        for (prefix, wire_sig, raw_sig_str) in &cases {
+            let formatted = format_wire_signature(wire_sig).expect("format PQ wire signature");
+            assert!(
+                formatted.starts_with(prefix),
+                "expected prefix {prefix}, got {formatted}"
+            );
+            assert_ne!(
+                formatted, *raw_sig_str,
+                "wire PQ signature must include 32-byte key_hint"
+            );
+            assert_eq!(
+                crate::rpc::parse_antelope_signature_str(&formatted)
+                    .expect("parse formatted PQ wire signature"),
+                *wire_sig
+            );
+
+            // Push via push_transaction, send_transaction, and send_transaction2.
+            let trx = json!({
+                "signatures": [formatted],
+                "transaction": sample_transfer_trx()
+            });
+            for (route, payload) in [
+                ("/v1/chain/push_transaction", trx.clone()),
+                ("/v1/chain/send_transaction", trx.clone()),
+                (
+                    "/v1/chain/send_transaction2",
+                    json!({"retry_trx": false, "transaction": trx}),
+                ),
+            ] {
+                let (status, body) = post_json(&svc, route, &payload);
+                assert_eq!(status, 202, "{route} rejected {prefix}: {body}");
+                assert_eq!(
+                    *svc.last_push_signatures.lock().unwrap(),
+                    vec![wire_sig.clone()],
+                    "{route} decoded wrong WireSignature for {prefix}"
+                );
+            }
+
+            // Raw hintless PQ string must still be rejected with 400 / 3010010.
+            let raw_trx = json!({
+                "signatures": [raw_sig_str],
+                "transaction": sample_transfer_trx()
+            });
+            for route in ["/v1/chain/push_transaction", "/v1/chain/send_transaction"] {
+                let (status, body) = post_json(&svc, route, &raw_trx);
+                assert_eq!(status, 400, "{route} must reject raw {prefix}: {body}");
+                assert_eq!(body["error"]["code"], 3_010_010);
+                assert_eq!(body["error"]["name"], "packed_transaction_type_exception");
+            }
+        }
+
+        // get_block returns wire-form PQ signatures (with key_hint) that round-trip straight back
+        // into push_transaction.
+        let pq_tx_sig = cases[1].1.clone();
+        let pq_prod_sig = cases[0].1.clone();
+        svc.sample_block.signed_header.producer_signature = pq_prod_sig.clone();
+        if let TransactionReceiptTrx::Packed(packed) = &mut svc.sample_block.transactions[0].trx {
+            packed.signatures = vec![pq_tx_sig.clone()];
+        }
+        let (status, block_body) = post_json(
+            &svc,
+            "/v1/chain/get_block",
+            &json!({"block_num_or_id": "100"}),
+        );
+        assert_eq!(status, 200, "{block_body}");
+        let block_prod_sig = block_body["producer_signature"]
+            .as_str()
+            .expect("get_block producer_signature string");
+        assert_eq!(
+            crate::rpc::parse_antelope_signature_str(block_prod_sig).unwrap(),
+            pq_prod_sig
+        );
+        let block_tx_sig = block_body["transactions"][0]["trx"]["transaction"]["signatures"][0]
+            .as_str()
+            .or_else(|| block_body["transactions"][0]["trx"]["signatures"][0].as_str())
+            .expect("get_block transaction signature string");
+        assert_eq!(
+            crate::rpc::parse_antelope_signature_str(block_tx_sig).unwrap(),
+            pq_tx_sig
+        );
+        let (status, resend_body) = post_json(
+            &svc,
+            "/v1/chain/push_transaction",
+            &json!({
+                "signatures": [block_tx_sig],
+                "transaction": sample_transfer_trx()
+            }),
+        );
+        assert_eq!(
+            status, 202,
+            "re-submitting get_block PQ sig failed: {resend_body}"
+        );
+    }
+
     /// A contract that is not compiled yet says nothing about the transaction, so the
     /// client must get the retryable deadline error and not an action failure.
+    /// Spring's `find_permission` throws `invalid_permission` (`3090007`, HTTP `500`) for an
+    /// empty actor or permission name. A well-formed permission that does not exist is
+    /// `unsatisfied_authorization` (`3090003`, HTTP `401`).
+    #[test]
+    fn invalid_and_missing_permissions_get_springs_codes() {
+        for (reason, code, status) in [
+            (
+                "block validation failed at height 10: Invalid permission alice@",
+                3_090_007,
+                500,
+            ),
+            (
+                "block validation failed at height 10: non-existent permission alice@nosuchperm",
+                3_090_003,
+                401,
+            ),
+        ] {
+            let err = classify_chain_validation_error(reason);
+            assert_eq!(
+                (err.fc_code(), err.http_status()),
+                (code, status),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            classify_chain_validation_error("Invalid permission @active").name(),
+            "invalid_permission"
+        );
+    }
+
     #[test]
     fn a_busy_compiler_is_reported_as_a_deadline_and_not_as_an_action_failure() {
         for reason in [
@@ -7650,6 +8750,7 @@ mod tests {
         /// `get_account_details` waits for a message (or a hang-up) here first (PRR-064).
         details_gate: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
         last_push_read_only: AtomicBool,
+        last_push_signatures: std::sync::Mutex<Vec<WireSignature>>,
         snapshot_called: AtomicBool,
     }
 
@@ -7751,6 +8852,7 @@ mod tests {
                 account_details: None,
                 details_gate: None,
                 last_push_read_only: AtomicBool::new(false),
+                last_push_signatures: std::sync::Mutex::new(Vec::new()),
                 snapshot_called: AtomicBool::new(false),
             }
         }
@@ -7824,6 +8926,49 @@ mod tests {
         let apis = listing["apis"].as_array().unwrap();
         assert!(!apis.iter().any(|api| api == LIGHT_STREAM_INFO_PATH));
         server.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_stopped_releases_service_held_by_keep_alive_connections() {
+        let service = Arc::new(MockChainService::new());
+        let config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let server = HttpApiServer::bind(config, service.clone()).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{}/v1/chain/get_info", server.local_addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let _: Value = response.json().await.unwrap();
+        // Keep the client alive so the HTTP/1.1 connection stays pooled across shutdown.
+        server.wait_stopped().await.unwrap();
+        assert_eq!(
+            Arc::strong_count(&service),
+            1,
+            "HTTP shutdown returned while a keep-alive connection still held the chain service"
+        );
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn wait_stopped_returns_when_client_stalls_mid_request() {
+        let service = Arc::new(MockChainService::new());
+        let mut config = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        config.request_timeout = Duration::from_millis(400);
+        let read_deadline = config.request_timeout;
+        let server = HttpApiServer::bind(config, service).await.unwrap();
+        let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
+        client
+            .write_all(b"GET /v1/chain/get_info HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(read_deadline, server.wait_stopped())
+            .await
+            .expect("wait_stopped must return within the request read deadline")
+            .unwrap();
+        drop(client);
     }
 
     #[tokio::test]
@@ -8334,6 +9479,7 @@ mod tests {
             read_only: bool,
         ) -> Result<TransactionTrace, ApiError> {
             self.last_push_read_only.store(read_only, Ordering::SeqCst);
+            *self.last_push_signatures.lock().unwrap() = packed_trx.signatures.clone();
             let trx = packed_trx
                 .unpack_transaction()
                 .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -8363,6 +9509,7 @@ mod tests {
                         code_sequence: VarUint32(1),
                         abi_sequence: VarUint32(1),
                     }),
+                    receipt_extension: None,
                     receiver: act.account,
                     act,
                     context_free: false,
@@ -8836,7 +9983,7 @@ mod tests {
     }
 
     fn supported_apis(cfg: &HttpApiConfig) -> Vec<String> {
-        handle_get_supported_apis(cfg, true)["apis"]
+        handle_get_supported_apis(cfg, true, true)["apis"]
             .as_array()
             .expect("apis array")
             .iter()
@@ -9012,6 +10159,240 @@ mod tests {
         );
     }
 
+    #[test]
+    fn get_transaction_status_gating_strict_params_and_schema() {
+        const ROUTE: &str = "/v1/chain/get_transaction_status";
+        let svc = MockChainService::new();
+        let valid_id = "1111111111111111111111111111111111111111111111111111111111111111";
+        let valid_body = format!(r#"{{"id":"{valid_id}"}}"#);
+
+        // 1. Default disabled: 404 invalid_http_request (3200006) and omitted from supported APIs.
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        assert!(!cfg.transaction_finality_status_enabled);
+        let (status, bytes) =
+            dispatch_http_request(&cfg, &svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(status, 404, "{}", String::from_utf8_lossy(&bytes));
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.code, 3_200_006);
+        assert_eq!(err.error.name, "invalid_http_request");
+        assert!(!supported_apis(&cfg).iter().any(|api| api == ROUTE));
+
+        // 2. Enabled: advertised in exact sorted order among /v1/chain/* routes.
+        let mut enabled = cfg.clone();
+        enabled.transaction_finality_status_enabled = true;
+        let apis = supported_apis(&enabled);
+        assert!(apis.iter().any(|api| api == ROUTE));
+        let chain_apis: Vec<&String> = apis
+            .iter()
+            .filter(|api| api.starts_with("/v1/chain/"))
+            .collect();
+        let mut sorted = chain_apis.clone();
+        sorted.sort();
+        assert_eq!(chain_apis, sorted);
+
+        // GET is rejected with 405 Method Not Allowed.
+        let (status, bytes) = dispatch_http_request(&enabled, &svc, "GET", ROUTE, b"");
+        assert_eq!(status, 405, "{}", String::from_utf8_lossy(&bytes));
+
+        // 3. Empty body and `{}` -> 400 invalid_http_request (3200006) "A Request body is required".
+        for empty in [&b""[..], b"   ", b"{}", b"{ \t }"] {
+            let (status, bytes) = dispatch_http_request(&enabled, &svc, "POST", ROUTE, empty);
+            assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+            let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.code, 3_200_006);
+            assert_eq!(err.error.name, "invalid_http_request");
+            assert_eq!(err.error.details[0].message, "A Request body is required");
+        }
+
+        // 4. Malformed JSON, non-object, missing/non-string/non-64-hex, or all-zero id ->
+        //    400 invalid_http_request (3200006) "Invalid transaction id".
+        let zero_id = "0000000000000000000000000000000000000000000000000000000000000000";
+        let short_id = "111111111111111111111111111111111111111111111111111111111111111";
+        let non_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        for bad in [
+            "{not json".to_owned(),
+            "[]".to_owned(),
+            "123".to_owned(),
+            r#"{"other":"x"}"#.to_owned(),
+            r#"{"id":123}"#.to_owned(),
+            r#"{"id":null}"#.to_owned(),
+            r#"{"id":""}"#.to_owned(),
+            format!(r#"{{"id":"{short_id}"}}"#),
+            format!(r#"{{"id":"{non_hex}"}}"#),
+            format!(r#"{{"id":"{zero_id}"}}"#),
+        ] {
+            let (status, bytes) =
+                dispatch_http_request(&enabled, &svc, "POST", ROUTE, bad.as_bytes());
+            assert_eq!(status, 400, "{bad}: {}", String::from_utf8_lossy(&bytes));
+            let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.code, 3_200_006, "{bad}");
+            assert_eq!(err.error.name, "invalid_http_request", "{bad}");
+            assert_eq!(
+                err.error.details[0].message, "Invalid transaction id",
+                "{bad}"
+            );
+        }
+
+        // 5. Default ChainApiService trait impl returns 500 unsupported_feature (3100008).
+        let (status, bytes) =
+            dispatch_http_request(&enabled, &svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(status, 500, "{}", String::from_utf8_lossy(&bytes));
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.code, 3_100_008);
+        assert_eq!(err.error.name, "unsupported_feature");
+        assert_eq!(
+            err.error.details[0].message,
+            crate::trx_finality_status::TRX_FINALITY_STATUS_DISABLED_MESSAGE
+        );
+
+        // 6. Backed by TrxFinalityStatusTracker: returns 200 with exact Spring JSON schema.
+        struct StatusService {
+            inner: MockChainService,
+            tracker: Arc<crate::trx_finality_status::TrxFinalityStatusTracker>,
+        }
+        impl ChainApiService for StatusService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn get_transaction_status(
+                &self,
+                tx_id: Checksum256,
+            ) -> Result<crate::trx_finality_status::TransactionStatusResponse, ApiError>
+            {
+                Ok(self.tracker.get_transaction_status(tx_id))
+            }
+        }
+
+        let t0 = 1_700_000_000_000_000i64;
+        let tracker = Arc::new(
+            crate::trx_finality_status::TrxFinalityStatusTracker::with_max_storage_bytes(
+                crate::trx_finality_status::ESTIMATED_ENTRY_BYTES * 16,
+                Duration::from_secs(180),
+                Duration::from_secs(180),
+                Arc::new(move || t0),
+            ),
+        );
+        let mut head_bytes = [0xAA; 32];
+        head_bytes[..4].copy_from_slice(&42u32.to_be_bytes());
+        let head_id = Checksum256(head_bytes);
+        let mut irr_bytes = [0xBB; 32];
+        irr_bytes[..4].copy_from_slice(&40u32.to_be_bytes());
+        let irr_id = Checksum256(irr_bytes);
+        tracker.seed_chain_state(head_id, t0, irr_id, t0 - 1_000_000);
+
+        let tx_id = Checksum256::from_str(valid_id).unwrap();
+        let status_svc = StatusService {
+            inner: MockChainService::new(),
+            tracker: Arc::clone(&tracker),
+        };
+
+        // UNKNOWN omits optional fields.
+        let (st, bytes) =
+            dispatch_http_request(&enabled, &status_svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&bytes));
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["state"], "UNKNOWN");
+        assert!(val.get("block_number").is_none());
+        assert!(val.get("block_id").is_none());
+        assert!(val.get("block_timestamp").is_none());
+        assert!(val.get("expiration").is_none());
+        assert_eq!(val["head_number"], 42);
+        assert_eq!(val["head_id"], head_id.to_string());
+        assert_eq!(val["head_timestamp"], format_time_point_us(t0));
+        assert_eq!(val["irreversible_number"], 40);
+        assert_eq!(val["irreversible_id"], irr_id.to_string());
+        assert_eq!(
+            val["irreversible_timestamp"],
+            format_time_point_us(t0 - 1_000_000)
+        );
+        assert_eq!(
+            val["earliest_tracked_block_id"],
+            Checksum256::ZERO.to_string()
+        );
+        assert_eq!(val["earliest_tracked_block_number"], 0);
+
+        // IN_BLOCK includes all 4 optional fields and updates earliest_tracked_block_*.
+        tracker.on_applied_transaction(
+            tx_id,
+            t0 + 60_000_000,
+            Some((head_id, t0)),
+            true,
+            false,
+            false,
+        );
+        let (st, bytes) =
+            dispatch_http_request(&enabled, &status_svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&bytes));
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["state"], "IN_BLOCK");
+        assert_eq!(val["block_number"], 42);
+        assert_eq!(val["block_id"], head_id.to_string());
+        assert_eq!(val["block_timestamp"], format_time_point_us(t0));
+        assert_eq!(val["expiration"], format_time_point_us(t0 + 60_000_000));
+        assert_eq!(val["earliest_tracked_block_id"], head_id.to_string());
+        assert_eq!(val["earliest_tracked_block_number"], 42);
+    }
+
     fn post_json(svc: &MockChainService, route: &str, body: &Value) -> (u16, Value) {
         let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
         let body = serde_json::to_vec(body).unwrap();
@@ -9019,6 +10400,139 @@ mod tests {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|e| panic!("{route}: {e}: {}", String::from_utf8_lossy(&bytes)));
         (status, value)
+    }
+
+    #[test]
+    fn block_info_looks_up_spring_uint32_heights() {
+        let mut svc = MockChainService::new();
+        svc.available_blocks = 1..=u32::MAX;
+        let path = "/v1/chain/get_block_info";
+        for (value, height) in [
+            (json!(true), 1),
+            (json!(1.5), 1),
+            (json!("+1"), 1),
+            (json!(format!("{:064}", 1)), 1),
+            (json!(4_294_967_396_u64), 100),
+            (json!(4_294_967_396.75), 100),
+            (json!("4294967396"), 100),
+            (json!(-4_294_967_196_i64), 100),
+            (json!(-1), u32::MAX),
+            (json!("-1"), u32::MAX),
+            (json!(u64::MAX), u32::MAX),
+            (json!("18446744073709551615"), u32::MAX),
+            (json!("-18446744073709551615"), 1),
+        ] {
+            let req = json!({ "block_num": value });
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 200, "{req}: {body}");
+            assert_eq!(body["block_num"], height, "{req}: {body}");
+        }
+
+        // The only missing height in this service is zero. A miss is not a parse failure.
+        for req in [
+            json!({ "block_num": null }),
+            json!({ "block_num": false }),
+            json!({ "block_num": -0.5 }),
+            json!({ "block_num": "-0" }),
+            json!({ "block_num": i64::MIN }),
+            json!({ "block_num": 4_294_967_296_u64 }),
+            json!({ "block_num": "4294967296" }),
+            json!({ "block_num_or_id": 100 }),
+        ] {
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_100_002, "{req}: {body}");
+            assert_eq!(body["error"]["name"], "unknown_block_exception", "{req}");
+        }
+    }
+
+    #[test]
+    fn block_info_rejects_invalid_fc_inputs_before_lookup() {
+        let svc = MockChainService::new();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        // Send literal tokens: round-tripping through Value loses exponent and overflow cases.
+        let reject = |req: &str| {
+            let (status, bytes) = dispatch_http_request(
+                &cfg,
+                &svc,
+                "POST",
+                "/v1/chain/get_block_info",
+                req.as_bytes(),
+            );
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_200_006, "{req}: {body}");
+            assert_eq!(body["error"]["name"], "invalid_http_request", "{req}");
+        };
+        for req in ["", "{}", " { \t } ", "[100]", "null", "{"] {
+            reject(req);
+        }
+        for token in [
+            r#""""#,
+            r#""abc""#,
+            r#"" 100""#,
+            r#""100 ""#,
+            r#""-+1""#,
+            r#""1.5""#,
+            r#""0x10""#,
+            r#""18446744073709551616""#,
+            r#""-18446744073709551616""#,
+            "18446744073709551616",
+            "-9223372036854775809",
+            "18446744073709551616.0",
+            "-1.0",
+            "1e2",
+            "1.0E+2",
+            "[]",
+            "{}",
+        ] {
+            reject(&format!(r#"{{"block_num":{token}}}"#));
+        }
+        let id = svc.sample_block.block_id().unwrap();
+        reject(&format!(r#"{{"block_num":"{id}"}}"#));
+    }
+
+    #[test]
+    fn block_header_boolean_coercion_matches_spring() {
+        let svc = MockChainService::new();
+        let path = "/v1/chain/get_block_header";
+        for (flag, include) in [
+            (json!(true), true),
+            (json!("true"), true),
+            (json!(1), true),
+            (json!(-1), true),
+            (json!(u64::MAX), true),
+            (json!(-0.25), true),
+            (json!(false), false),
+            (json!("false"), false),
+            (json!(0), false),
+            (json!(-0.0), false),
+            (Value::Null, false),
+        ] {
+            let req = json!({ "block_num_or_id": 100, "include_extensions": flag });
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 200, "{req}: {body}");
+            assert_eq!(body.get("block_extensions").is_some(), include, "{req}");
+        }
+
+        for bad in [
+            json!("1"),
+            json!("0"),
+            json!("TRUE"),
+            json!(" true "),
+            json!(""),
+            json!([]),
+            json!({}),
+        ] {
+            let req = json!({ "block_num_or_id": 100, "include_extensions": bad });
+            let (status, body) = post_json(&svc, path, &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_200_006, "{req}: {body}");
+            assert_eq!(
+                body["error"]["name"], "invalid_http_request",
+                "{req}: {body}"
+            );
+        }
     }
 
     fn sample_transfer_trx() -> Value {
@@ -9151,46 +10665,280 @@ mod tests {
     }
 
     #[test]
-    fn get_transaction_id_rejects_invalid_header_integers() {
+    fn get_transaction_id_narrows_fc_unsigned_fields_before_hashing() {
         let svc = MockChainService::new();
-        for (field, invalid) in [
-            (
-                "ref_block_num",
-                json!([
-                    "",
-                    "abc",
-                    "-1",
-                    "1.5",
-                    1.5,
-                    -1,
-                    null,
-                    false,
-                    [],
-                    {},
-                    "65536",
-                    65536
-                ]),
-            ),
-            ("ref_block_prefix", json!(["4294967296"])),
-            ("max_net_usage_words", json!([-1])),
-            ("max_cpu_usage_ms", json!(["256"])),
-            ("delay_sec", json!(["18446744073709551616"])),
+        for (input, wide) in [
+            (json!(-1), u64::MAX),
+            (json!("-1"), u64::MAX),
+            (json!("+4294967297"), 4_294_967_297),
+            (json!(65536), 65536),
+            (json!("256"), 256),
+            (json!(null), 0),
+            (json!(false), 0),
+            (json!(true), 1),
+            (json!(1.5), 1),
+            (json!(-0.5), 0),
+            (json!("18446744073709551615"), u64::MAX),
+            (json!("-18446744073709551615"), 1),
         ] {
-            for value in invalid.as_array().unwrap() {
-                let (status, body) = post_json(
+            let req = json!({
+                "ref_block_num": input, "ref_block_prefix": input, "max_net_usage_words": input,
+                "max_cpu_usage_ms": input, "delay_sec": input,
+                "transaction_extensions": [[input, "a1"], {"type":input,"data":"b2"}, {"first":input,"second":"c3"}]
+            });
+            let expected = Transaction {
+                header: TransactionHeader {
+                    ref_block_num: wide as u16,
+                    ref_block_prefix: wide as u32,
+                    max_net_usage_words: VarUint32(wide as u32),
+                    max_cpu_usage_ms: wide as u8,
+                    delay_sec: VarUint32(wide as u32),
+                    ..Default::default()
+                },
+                transaction_extensions: [0xa1, 0xb2, 0xc3]
+                    .into_iter()
+                    .map(|b| Extension {
+                        kind: wide as u16,
+                        data: vec![b],
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let (status, id) = post_json(&svc, "/v1/chain/get_transaction_id", &req);
+            assert_eq!(status, 200, "{req}: {id}");
+            assert_eq!(id, expected.id().unwrap().to_string(), "{req}");
+        }
+    }
+
+    #[test]
+    fn get_transaction_id_rejects_invalid_fc_integers() {
+        let svc = MockChainService::new();
+        let cfg = HttpApiConfig::default();
+        for field in [
+            "ref_block_num",
+            "ref_block_prefix",
+            "max_net_usage_words",
+            "max_cpu_usage_ms",
+            "delay_sec",
+            "transaction_extensions",
+        ] {
+            // Preserve literal exponents and oversized integers that Value converts to f64.
+            for token in [
+                r#""""#,
+                r#""abc""#,
+                r#""1.5""#,
+                r#"" 1""#,
+                r#""-+1""#,
+                r#""18446744073709551616""#,
+                "[]",
+                "{}",
+                "18446744073709551616",
+                "-9223372036854775809",
+                "1e0",
+                "-1.0",
+                "18446744073709551616.0",
+            ] {
+                let req = if field == "transaction_extensions" {
+                    format!(r#"{{"{field}":[[{token},"ab"]]}}"#)
+                } else {
+                    format!(r#"{{"{field}":{token}}}"#)
+                };
+                let (status, bytes) = dispatch_http_request(
+                    &cfg,
                     &svc,
+                    "POST",
                     "/v1/chain/get_transaction_id",
-                    &json!({(field): value}),
+                    req.as_bytes(),
                 );
-                assert_eq!(status, 400, "{field} = {value}: {body}");
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, 400, "{req}: {body}");
                 assert!(
                     body["error"]["details"][0]["message"]
                         .as_str()
                         .unwrap()
-                        .contains(field)
+                        .contains(field),
+                    "{req}: {body}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn transaction_expiration_uses_iso_seconds_not_unix_numbers() {
+        let svc = MockChainService::new();
+        let route = "/v1/chain/get_transaction_id";
+        for (expiration, seconds) in [
+            ("1970-01-01T00:00:00", 0),
+            ("20000229T123456", 951_827_696),
+            ("2000-02-29T12:34:56.1234567Z", 951_827_696),
+            ("20000229T123456,5", 951_827_696),
+            ("2106-02-07T06:28:15", u32::MAX),
+        ] {
+            let expected = Transaction {
+                header: TransactionHeader {
+                    expiration: seconds,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                post_json(&svc, route, &json!({"expiration":expiration})),
+                (200, json!(expected.id().unwrap().to_string())),
+                "{expiration}"
+            );
+        }
+        for expiration in [
+            json!(null),
+            json!(false),
+            json!(true),
+            json!(0),
+            json!(1600000000),
+            json!(20261220),
+            json!(1.5),
+            json!("20261220"),
+            json!("2026-12-20"),
+            json!("2001-02-29T00:00:00"),
+            json!("20261220T240000"),
+            json!("2026-12-20T00:00:00.bad"),
+            json!("2026-12-20T00:00:00:01"),
+            json!("1969-12-31T23:59:59"),
+            json!("2106-02-07T06:28:16"),
+            json!("2026-12-20T00:00:00ZZ"),
+            json!("2026年12月20"),
+            json!([]),
+            json!({}),
+        ] {
+            let (status, body) = post_json(&svc, route, &json!({"expiration":expiration}));
+            assert_eq!(status, 400, "{expiration}: {body}");
+        }
+    }
+
+    #[test]
+    fn packed_compression_selects_the_wire_decoder() {
+        let svc = MockChainService::new();
+        let signed = SignedTransaction::default();
+        let id = signed.transaction.id().unwrap().to_string();
+        let route = "/v1/chain/push_transaction";
+        for (compression, tags) in [
+            (
+                CompressionType::None,
+                json!([false, null, 0, "0", "-0", "none", -0.5, 0.5]),
+            ),
+            (
+                CompressionType::Zlib,
+                json!([true, 1, "1", "+1", "zlib", 1.5, 1.9]),
+            ),
+        ] {
+            let packed = PackedTransaction::from_signed_transaction(&signed, compression).unwrap();
+            let mut req = json!({"signatures":[], "packed_trx":hex::encode(packed.packed_trx)});
+            assert_eq!(post_json(&svc, route, &req).0, 400);
+            for tag in tags.as_array().unwrap() {
+                req["compression"] = tag.clone();
+                let (status, body) = post_json(&svc, route, &req);
+                assert_eq!(status, 202, "{req}: {body}");
+                assert_eq!(body["transaction_id"], id, "{req}");
+            }
+        }
+
+        let raw = hex::encode(signed.transaction.to_fc_bytes().unwrap());
+        for tag in json!([
+            "",
+            "NONE",
+            "ZLIB",
+            " none ",
+            " 1",
+            "1.5",
+            -1,
+            2,
+            4294967296_u64,
+            4294967297_u64,
+            -4294967295_i64,
+            "4294967297",
+            [],
+            {}
+        ])
+        .as_array()
+        .unwrap()
+        {
+            let req = json!({"compression":tag,"packed_trx":raw});
+            let (status, body) = post_json(&svc, route, &req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(body["error"]["code"], 3_010_010, "{req}");
+        }
+    }
+
+    #[test]
+    fn transaction_wrappers_preserve_fc_tokens_and_batch_failures() {
+        let svc = MockChainService::new();
+        let cfg = HttpApiConfig::default();
+        let trx =
+            json!({"ref_block_num":"-1", "transaction_extensions":[[65537,"ab"]], "actions":[]});
+        let expected = Transaction {
+            header: TransactionHeader {
+                ref_block_num: u16::MAX,
+                ..Default::default()
+            },
+            transaction_extensions: vec![Extension {
+                kind: 1,
+                data: vec![0xab],
+            }],
+            ..Default::default()
+        };
+        let id = expected.id().unwrap().to_string();
+        let input =
+            json!({"signatures":[], "compression":true, "packed_trx":"", "transaction":trx});
+        let (status, body) = post_json(
+            &svc,
+            "/v1/chain/send_transaction2",
+            &json!({"transaction":input}),
+        );
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["transaction_id"], id);
+        let (status, body) = post_json(&svc, "/v1/chain/send_transaction", &trx);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["transaction_id"], id);
+
+        let overflow = r#"{"transaction":{"ref_block_num":18446744073709551616}}"#;
+        for (route, req) in [
+            (
+                "get_required_keys",
+                r#"{"transaction":{"delay_sec":1e0},"available_keys":[]}"#,
+            ),
+            ("compute_transaction", overflow),
+            ("send_read_only_transaction", overflow),
+            ("push_transaction", overflow),
+            ("send_transaction", overflow),
+            (
+                "send_transaction2",
+                r#"{"transaction":{"transaction":{"max_cpu_usage_ms":1e0}}}"#,
+            ),
+        ] {
+            let (status, bytes) = dispatch_http_request(
+                &cfg,
+                &svc,
+                "POST",
+                &format!("/v1/chain/{route}"),
+                req.as_bytes(),
+            );
+            assert_eq!(status, 400, "{route}: {}", String::from_utf8_lossy(&bytes));
+        }
+        let req =
+            format!(r#"[{input},{overflow},{{"transaction":{{"expiration":null}}}},{input}]"#);
+        let (status, bytes) = dispatch_http_request(
+            &cfg,
+            &svc,
+            "POST",
+            "/v1/chain/push_transactions",
+            req.as_bytes(),
+        );
+        let batch: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 202, "{batch}");
+        assert_eq!(batch[0]["transaction_id"], id);
+        for i in [1, 2] {
+            assert_eq!(batch[i]["transaction_id"], Checksum256::ZERO.to_string());
+            assert!(batch[i]["processed"]["error"].is_string());
+        }
+        assert_eq!(batch[3]["transaction_id"], id);
     }
 
     #[test]
@@ -9254,6 +11002,496 @@ mod tests {
         );
         assert_eq!(status, 400, "{body}");
         assert_eq!(body["error"]["name"], "packed_transaction_type_exception");
+    }
+
+    #[test]
+    fn send_transaction2_validates_retry_trx_num_blocks() {
+        let svc = MockChainService::new();
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        for bad in [
+            json!(-1),
+            json!(65_536),
+            json!(1.5),
+            json!("abc"),
+            json!("-1"),
+            json!("65536"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let (status, body) = post_json(
+                &svc,
+                "/v1/chain/send_transaction2",
+                &json!({"retry_trx": false, "retry_trx_num_blocks": bad, "transaction": trx}),
+            );
+            assert_eq!(status, 400, "bad retry_trx_num_blocks={bad}: {body}");
+        }
+        for good in [json!(null), json!(0), json!(2), json!("2"), json!(65_535)] {
+            let (status, body) = post_json(
+                &svc,
+                "/v1/chain/send_transaction2",
+                &json!({"retry_trx": false, "retry_trx_num_blocks": good, "transaction": trx}),
+            );
+            assert_eq!(status, 202, "good retry_trx_num_blocks={good}: {body}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_hold_is_non_blocking_and_bounded() {
+        use std::collections::VecDeque;
+        use tokio::sync::oneshot;
+
+        struct RetryMockService {
+            inner: MockChainService,
+            waiters: Mutex<VecDeque<oneshot::Sender<Result<Value, ApiError>>>>,
+            recorded_num_blocks: Mutex<Vec<Option<u16>>>,
+        }
+
+        impl ChainApiService for RetryMockService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn push_transaction_with_retry(
+                &self,
+                _packed_trx: &PackedTransaction,
+                retry_trx_num_blocks: Option<u16>,
+            ) -> Result<PendingRetryTransaction, ApiError> {
+                self.recorded_num_blocks
+                    .lock()
+                    .unwrap()
+                    .push(retry_trx_num_blocks);
+                let (tx, rx) = oneshot::channel();
+                self.waiters.lock().unwrap().push_back(tx);
+                Ok(PendingRetryTransaction::new(rx, Duration::from_secs(10)))
+            }
+        }
+
+        let svc = Arc::new(RetryMockService {
+            inner: MockChainService::new(),
+            waiters: Mutex::new(VecDeque::new()),
+            recorded_num_blocks: Mutex::new(Vec::new()),
+        });
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        // Strict 1-slot regular concurrency cap proves held retry requests release their permit!
+        cfg.max_concurrent_requests = 1;
+        cfg.max_retry_waiters = 2;
+        cfg.max_retry_waiters_per_ip = 2;
+        cfg.request_timeout = Duration::from_secs(2);
+        let server = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let client = reqwest::Client::new();
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+
+        // Launch two concurrent retry_trx: true requests (exceeding max_concurrent_requests=1).
+        let c1 = client.clone();
+        let b1 = json!({"retry_trx": true, "retry_trx_num_blocks": 0, "transaction": trx});
+        let h1 = tokio::spawn(async move {
+            c1.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b1)
+                .send()
+                .await
+                .unwrap()
+        });
+        let c2 = client.clone();
+        let b2 = json!({"retry_trx": true, "retry_trx_num_blocks": 2, "transaction": trx});
+        let h2 = tokio::spawn(async move {
+            c2.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b2)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Wait until both requests are parked in async retry wait.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.waiters.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "retry waiters did not park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Regular concurrency slot must be free: `get_info` completes immediately!
+        assert_eq!(server.in_flight_requests(), 0);
+        let info_resp = client
+            .get(format!("http://{addr}/v1/chain/get_info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(info_resp.status().as_u16(), 200);
+
+        // A third retry_trx request exceeds `max_retry_waiters = 2` -> 500 tx_resource_exhaustion
+        // BEFORE invoking `push_transaction_with_retry` (zero execution/gossip side effects).
+        assert_eq!(svc.recorded_num_blocks.lock().unwrap().len(), 2);
+        let over_resp = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_resp.status().as_u16(), 500);
+        let over_body: Value = over_resp.json().await.unwrap();
+        assert_eq!(over_body["error"]["code"], 3_080_000);
+        assert_eq!(over_body["error"]["name"], "tx_resource_exhaustion");
+        assert_eq!(
+            svc.recorded_num_blocks.lock().unwrap().len(),
+            2,
+            "capacity rejection must happen before push_transaction_with_retry"
+        );
+
+        // Resolve waiter 1 with 202 in-block trace and waiter 2 with ExpiredTxException.
+        let tx1 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let tx2 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let _ = tx1.send(Ok(json!({
+            "transaction_id": Checksum256::ZERO.to_string(),
+            "processed": { "block_num": 500 }
+        })));
+        let _ = tx2.send(Err(ApiError::Spring(SpringRpcError::ExpiredTxException(
+            "expired".into(),
+        ))));
+
+        let r1 = h1.await.unwrap();
+        let r2 = h2.await.unwrap();
+        let s1 = r1.status().as_u16();
+        let v1: Value = r1.json().await.unwrap();
+        let s2 = r2.status().as_u16();
+        let v2: Value = r2.json().await.unwrap();
+        let mut pairs = [(s1, v1), (s2, v2)];
+        pairs.sort_by_key(|(s, _)| *s);
+        assert_eq!(pairs[0].0, 202, "{:?}", pairs[0].1);
+        assert_eq!(pairs[0].1["processed"]["block_num"], 500);
+        assert_eq!(pairs[1].0, 500, "{:?}", pairs[1].1);
+        assert_eq!(pairs[1].1["error"]["code"], 3_040_005);
+        assert_eq!(pairs[1].1["error"]["name"], "expired_tx_exception");
+
+        // Verify server shutdown cleanly unblocks a held retry request with HTTP 503.
+        let c3 = client.clone();
+        let b3 = json!({"retry_trx": true, "transaction": trx});
+        let h3 = tokio::spawn(async move {
+            c3.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b3)
+                .send()
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.waiters.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.wait_stopped().await.unwrap();
+        let resp3 = h3
+            .await
+            .unwrap()
+            .expect("shutdown must write clean 503 response to held retry waiter");
+        assert_eq!(resp3.status().as_u16(), 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_transaction2_retry_per_ip_cap_timeout_and_abandon_callbacks() {
+        use std::collections::VecDeque;
+        use std::net::Ipv6Addr;
+        use tokio::sync::oneshot;
+
+        struct CountingRetryService {
+            inner: MockChainService,
+            calls: AtomicUsize,
+            abandoned: Arc<AtomicUsize>,
+            wait_timeout_ms: AtomicU64,
+            waiters: Mutex<VecDeque<oneshot::Sender<Result<Value, ApiError>>>>,
+        }
+
+        impl ChainApiService for CountingRetryService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn push_transaction_with_retry(
+                &self,
+                _packed_trx: &PackedTransaction,
+                _retry_trx_num_blocks: Option<u16>,
+            ) -> Result<PendingRetryTransaction, ApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = oneshot::channel();
+                self.waiters.lock().unwrap().push_back(tx);
+                let mut pending = PendingRetryTransaction::new(
+                    rx,
+                    Duration::from_millis(self.wait_timeout_ms.load(Ordering::SeqCst)),
+                );
+                let abandoned = Arc::clone(&self.abandoned);
+                pending.set_on_abandon(move || {
+                    abandoned.fetch_add(1, Ordering::SeqCst);
+                });
+                Ok(pending)
+            }
+        }
+
+        // 1. Direct RetryWaiterPool check: per-IP canonicalization (IPv4 + IPv4-mapped IPv6),
+        //    independent second IP allowed, and map entry removed on guard Drop.
+        let pool = RetryWaiterPool::new(4, 1);
+        let ip1_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip1_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201));
+        let ip2_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let g1 = pool.try_acquire(ip1_v4).unwrap();
+        let err_same = pool.try_acquire(ip1_mapped).err().unwrap();
+        assert_eq!(err_same.to_spring_rpc_error().fc_code(), 3_080_000);
+        let g2 = pool.try_acquire(ip2_v4).unwrap();
+        assert_eq!(pool.per_ip.lock().unwrap().len(), 2);
+        drop(g1);
+        assert_eq!(pool.per_ip.lock().unwrap().len(), 1);
+        drop(g2);
+        assert!(pool.per_ip.lock().unwrap().is_empty());
+
+        // 2. Delegated module route `dispatch_core_chain_route` refuses retry_trx: true BEFORE
+        //    calling `push_transaction_with_retry` (0 backend calls).
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let svc = Arc::new(CountingRetryService {
+            inner: MockChainService::new(),
+            calls: AtomicUsize::new(0),
+            abandoned: Arc::clone(&abandoned),
+            wait_timeout_ms: AtomicU64::new(30_000),
+            waiters: Mutex::new(VecDeque::new()),
+        });
+        let trx = json!({"signatures": [], "transaction": sample_transfer_trx()});
+        let delegated_body =
+            serde_json::to_vec(&json!({"retry_trx": true, "transaction": trx})).unwrap();
+        let delegated_cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let spec = match delegated_cfg
+            .route_registry
+            .lookup("/v1/chain/send_transaction2")
+            .unwrap()
+        {
+            RouteTarget::Core(spec) => spec,
+            RouteTarget::Module(_) => panic!("expected core route"),
+        };
+        let cancel = AtomicBool::new(false);
+        let delegated_ctx = CoreDispatch {
+            config: &delegated_cfg,
+            service: svc.as_ref(),
+            is_post: true,
+            method: "POST",
+            method_tag: "/v1/chain/send_transaction2",
+            path: "/v1/chain/send_transaction2",
+            body: &delegated_body,
+            cancel: &cancel,
+        };
+        let err = dispatch_core_chain_route(spec, &delegated_ctx).unwrap_err();
+        assert_eq!(err.to_spring_rpc_error().fc_code(), 3_100_008);
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            0,
+            "delegated route must refuse retry_trx before backend call"
+        );
+
+        // 3a. HTTP server with max_retry_waiters = 4, max_retry_waiters_per_ip = 1:
+        //     request 1 holds with a generous 30s timeout (race-free under loaded CI) while
+        //     request 2 from 127.0.0.1 hits the per-IP cap with 0 backend calls.
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.max_retry_waiters = 4;
+        cfg.max_retry_waiters_per_ip = 1;
+        let server = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let client = reqwest::Client::new();
+
+        let c1 = client.clone();
+        let b1 = json!({"retry_trx": true, "transaction": trx});
+        let h1 = tokio::spawn(async move {
+            c1.post(format!("http://{addr}/v1/chain/send_transaction2"))
+                .json(&b1)
+                .send()
+                .await
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.calls.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Second request from same IP rejected BEFORE backend call!
+        let over_ip = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_ip.status().as_u16(), 500);
+        let over_ip_body: Value = over_ip.json().await.unwrap();
+        assert_eq!(over_ip_body["error"]["code"], 3_080_000);
+        assert_eq!(over_ip_body["error"]["name"], "tx_resource_exhaustion");
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            1,
+            "per-IP cap must reject before push_transaction_with_retry"
+        );
+
+        // Complete request 1 cleanly -> 202 and `on_abandon` is disarmed (0 abandon calls).
+        let tx1 = svc.waiters.lock().unwrap().pop_front().unwrap();
+        let _ = tx1.send(Ok(json!({
+            "transaction_id": Checksum256::ZERO.to_string(),
+            "processed": { "block_num": 600 }
+        })));
+        let r1 = h1.await.unwrap();
+        assert_eq!(r1.status().as_u16(), 202);
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+
+        // 3b. Dedicated short-timeout subcase: HTTP wait_timeout safety net -> HTTP 408
+        //     deadline_exception (never 3040005) AND triggers `on_abandon` callback.
+        svc.wait_timeout_ms.store(80, Ordering::SeqCst);
+        let r_timeout = client
+            .post(format!("http://{addr}/v1/chain/send_transaction2"))
+            .json(&json!({"retry_trx": true, "transaction": trx}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_timeout.status().as_u16(), 408);
+        let r_timeout_body: Value = r_timeout.json().await.unwrap();
+        assert_eq!(r_timeout_body["error"]["code"], 3_080_006);
+        assert_eq!(r_timeout_body["error"]["name"], "deadline_exception");
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+
+        server.wait_stopped().await.unwrap();
+
+        // 4. Direct drop vs disarmed drop check on PendingRetryTransaction.
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let (_tx, rx) = oneshot::channel();
+            let mut p = PendingRetryTransaction::new(rx, Duration::from_secs(1));
+            let hits = Arc::clone(&drop_hits);
+            p.set_on_abandon(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        {
+            let (_tx, rx) = oneshot::channel();
+            let mut p = PendingRetryTransaction::new(rx, Duration::from_secs(1));
+            let hits = Arc::clone(&drop_hits);
+            p.set_on_abandon(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+            p.disarm_abandon();
+        }
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -10137,6 +12375,20 @@ mod prr045_abi_codec_tests {
     }
 
     #[test]
+    fn get_producers_numeric_json_flag_selects_decoded_rows() {
+        let svc = AbiTestService::new(Vec::new());
+        let (status, body) = call(
+            &config(None),
+            &svc,
+            "/v1/chain/get_producers",
+            json!({ "json": 1 }),
+            false,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"][0]["owner"], "alice");
+    }
+
+    #[test]
     fn prr045_get_producers_honors_abi_serializer_max_time_ms() {
         let svc = AbiTestService::new(Vec::new());
         let req = json!({ "json": true, "limit": 10 });
@@ -10224,6 +12476,10 @@ mod prr012_prr045_request_context_tests {
         wait_for_cancel: bool,
         saw_cancel: Mutex<Option<bool>>,
         saw_context: Mutex<Option<Duration>>,
+        /// `(endpoint, limit)` as each row walk received it.
+        limits: Mutex<Vec<(&'static str, u32)>>,
+        /// `(lower_bound, upper_bound)` `get_activated_protocol_features` received.
+        feature_bounds: Mutex<Vec<(Option<u32>, Option<u32>)>>,
     }
 
     fn unsupported<T>() -> Result<T, ApiError> {
@@ -10276,10 +12532,14 @@ mod prr012_prr045_request_context_tests {
         }
         fn get_table_rows_raw_with_time_limit(
             &self,
-            _req: &TableRowsRequest,
+            req: &TableRowsRequest,
             time_limit: Option<Duration>,
         ) -> Result<TableRowsRawResult, ApiError> {
             self.time_limits.lock().unwrap().push(time_limit);
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_table_rows", req.limit));
             if self.wait_for_cancel {
                 let ctx = current_request_context().expect("request context installed");
                 *self.saw_context.lock().unwrap() =
@@ -10315,15 +12575,45 @@ mod prr012_prr045_request_context_tests {
         }
         fn get_producers_raw_with_time_limit(
             &self,
-            _req: &ProducersQueryRequest,
+            req: &ProducersQueryRequest,
             time_limit: Option<Duration>,
         ) -> Result<ProducersQueryResult, ApiError> {
             self.time_limits.lock().unwrap().push(time_limit);
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_producers", req.limit));
             Ok(ProducersQueryResult {
                 rows: Vec::new(),
                 more: None,
                 global_row_bytes: None,
             })
+        }
+        fn get_table_by_scope_with_time_limit(
+            &self,
+            req: &TableByScopeRequest,
+            time_limit: Option<Duration>,
+        ) -> Result<TableByScopeResult, ApiError> {
+            self.time_limits.lock().unwrap().push(time_limit);
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_table_by_scope", req.limit));
+            Ok(TableByScopeResult::default())
+        }
+        fn get_activated_protocol_features(
+            &self,
+            req: &ActivatedProtocolFeaturesRequest,
+        ) -> Result<ActivatedProtocolFeaturesResult, ApiError> {
+            self.limits
+                .lock()
+                .unwrap()
+                .push(("get_activated_protocol_features", req.limit));
+            self.feature_bounds
+                .lock()
+                .unwrap()
+                .push((req.lower_bound, req.upper_bound));
+            Ok(ActivatedProtocolFeaturesResult::default())
         }
         fn get_required_keys(
             &self,
@@ -10359,6 +12649,71 @@ mod prr012_prr045_request_context_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// Spring reads these `uint32_t` fields with `static_cast<uint32_t>(variant.as_uint64())`, so
+    /// a negative JSON integer wraps instead of failing: `"limit": -1` means no client limit.
+    /// Block explorers send exactly that (`code: eosio, table: global, limit: -1`), and this node
+    /// answered 400. The server caps still apply to the wrapped value.
+    #[test]
+    fn negative_uint32_request_fields_wrap_like_spring() {
+        let svc = RecordingService::default();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let table_cap = cfg.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
+
+        let explorer_global = json!({
+            "code": "eosio", "scope": "eosio", "table": "global",
+            "lower_bound": "", "upper_bound": "", "index_position": 1, "key_type": "i64",
+            "limit": -1, "reverse": false, "json": true, "show_payer": false
+        });
+        let (status, body) = post(&cfg, &svc, "/v1/chain/get_table_rows", &explorer_global);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_by_scope",
+            &json!({ "code": "eosio", "limit": -1 }),
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_producers",
+            &json!({ "json": false, "limit": -1 }),
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_activated_protocol_features",
+            &json!({ "lower_bound": -1, "upper_bound": -2, "limit": -1 }),
+        );
+        assert_eq!(status, 200, "{body}");
+
+        assert_eq!(
+            *svc.limits.lock().unwrap(),
+            vec![
+                ("get_table_rows", table_cap),
+                ("get_table_by_scope", table_cap),
+                ("get_producers", MAX_PRODUCERS_LIMIT),
+                ("get_activated_protocol_features", u32::MAX),
+            ]
+        );
+        assert_eq!(
+            *svc.feature_bounds.lock().unwrap(),
+            vec![(Some(u32::MAX), Some(u32::MAX - 1))]
+        );
+
+        // Fractions and other types are still refused.
+        for bad in [json!(-1.5), json!(2.5), json!(true), json!([1])] {
+            let (status, _) = post(
+                &cfg,
+                &svc,
+                "/v1/chain/get_table_rows",
+                &json!({ "code": "eosio", "scope": "eosio", "table": "global", "limit": bad }),
+            );
+            assert_eq!(status, 400, "limit {bad} should be refused");
+        }
     }
 
     /// Spring `http-max-response-time-ms` (default 15 ms) bounds the table and producer row
@@ -10416,14 +12771,28 @@ mod prr012_prr045_request_context_tests {
             vec![ms(15), ms(5), ms(15), ms(0), None, ms(40)]
         );
 
+        // `optional<uint32_t>` in Spring: `-1` wraps to `0xFFFFFFFF` ms and Spring takes
+        // `min(now + time_limit_ms, deadline)`, so with no server limit the walk gets ~49.7 days.
         let (status, body) = post(
             &cfg,
             &svc,
             "/v1/chain/get_table_rows",
             &rows(json!({ "time_limit_ms": -1 })),
         );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            svc.time_limits.lock().unwrap().last().copied().flatten(),
+            ms(u64::from(u32::MAX))
+        );
+        // Fractions are still refused.
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": 1.5 })),
+        );
         assert_eq!(status, 400, "{body}");
-        assert_eq!(svc.time_limits.lock().unwrap().len(), 6);
+        assert_eq!(svc.time_limits.lock().unwrap().len(), 7);
     }
 
     #[test]
@@ -10569,7 +12938,11 @@ mod prr012_prr045_request_context_tests {
             dispatch_http_request(&cfg, &svc, "GET", "/v1/chain/compute_transaction", b"{}");
         assert_eq!(status, 405);
 
-        let apis = handle_get_supported_apis(&cfg, svc.supports_light_stream());
+        let apis = handle_get_supported_apis(
+            &cfg,
+            svc.supports_light_stream(),
+            svc.supports_light_proofs(),
+        );
         assert!(
             apis["apis"]
                 .as_array()
@@ -10973,13 +13346,198 @@ mod prr012_prr045_request_context_tests {
     }
 
     #[test]
+    fn runtime_options_narrow_spring_fields_before_atomic_validation() {
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+        let update = |req: &Value| post_any(&cfg, &svc, "/v1/producer/update_runtime_options", req);
+        let options = || svc.producer_get_runtime_options().unwrap();
+
+        let (status, body) = update(&json!({
+            "max_transaction_time": 4_294_967_295_u64,
+            "max_irreversible_block_age": "+42",
+            "produce_block_offset_ms": "4294973295",
+            "subjective_cpu_leeway_us": false,
+            "greylist_limit": 4_294_967_297_u64,
+            "cpu_effort_percent": 65,
+        }));
+        assert_eq!((status, body), (201, json!({"result":"ok"})));
+        assert_eq!(
+            options(),
+            ProducerRuntimeOptions {
+                max_transaction_time: -1,
+                max_irreversible_block_age: 42,
+                produce_block_offset_ms: 5_999,
+                subjective_cpu_leeway_us: Some(0),
+                greylist_limit: 1,
+                cpu_effort_percent: 65,
+                ..Default::default()
+            }
+        );
+
+        for (input, expected) in [
+            (json!(true), 1),
+            (json!(-2.9), -2),
+            (json!(u64::MAX), -1),
+            (json!("9223372036854775807"), -1),
+            (json!("-9223372036854775808"), 0),
+            (json!("2147483648"), i32::MIN),
+        ] {
+            let (status, body) = update(&json!({"max_irreversible_block_age": input}));
+            assert_eq!(status, 201, "{input}: {body}");
+            assert_eq!(options().max_irreversible_block_age, expected, "{input}");
+        }
+        for (input, expected) in [
+            (json!(999.9), 999),
+            (json!(true), 1),
+            (json!("9223372036854775810"), 2),
+            (json!(-4_294_967_293_i64), 3),
+        ] {
+            let (status, body) = update(&json!({"greylist_limit": input}));
+            assert_eq!(status, 201, "{input}: {body}");
+            assert_eq!(options().greylist_limit, expected, "{input}");
+        }
+
+        let (status, body) = update(&json!({
+            "max_transaction_time": "+25", "produce_block_offset_ms": 12.9,
+            "subjective_cpu_leeway_us": "100", "greylist_limit": "-4294967294"
+        }));
+        assert_eq!(status, 201, "{body}");
+        let before = options();
+        assert_eq!(before.max_transaction_time, 25);
+        assert_eq!(before.produce_block_offset_ms, 12);
+        assert_eq!(before.subjective_cpu_leeway_us, Some(100));
+        assert_eq!(before.greylist_limit, 2);
+        for mut req in [
+            json!({"max_transaction_time": 4_294_967_296_u64}),
+            json!({"subjective_cpu_leeway_us": 2_147_483_648_u64}),
+            json!({"produce_block_offset_ms": "4294973296"}),
+            json!({"produce_block_offset_ms": -1.5}),
+            json!({"greylist_limit": 4_294_967_296_u64}),
+            json!({"greylist_limit": -1}),
+        ] {
+            req["max_irreversible_block_age"] = json!(77);
+            let (status, body) = update(&req);
+            assert_eq!(status, 400, "{req}: {body}");
+            assert_eq!(
+                body["error"]["name"], "chain_type_exception",
+                "{req}: {body}"
+            );
+            assert_eq!(options(), before, "{req}");
+        }
+    }
+
+    #[test]
+    fn runtime_options_distinguish_null_updates_from_invalid_requests() {
+        let svc = FilterAndGreylistService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
+        cfg.enable_producer_api = true;
+        let route = "/v1/producer/update_runtime_options";
+        let post = |body: &str| dispatch_http_request(&cfg, &svc, "POST", route, body.as_bytes());
+        assert_eq!(
+            post(r#"{"max_transaction_time":55,"subjective_cpu_leeway_us":5}"#).0,
+            201
+        );
+        let before = svc.producer_get_runtime_options().unwrap();
+        for noop in [
+            "{\n}",
+            "\n{}\n",
+            r#"{"max_transaction_time":null}"#,
+            r#"{"max_transaction_time":null,"max_irreversible_block_age":null,"produce_block_offset_ms":null,"subjective_cpu_leeway_us":null,"greylist_limit":null}"#,
+        ] {
+            assert_eq!(post(noop).0, 201, "{noop:?}");
+            assert_eq!(
+                svc.producer_get_runtime_options().unwrap(),
+                before,
+                "{noop:?}"
+            );
+        }
+
+        let reject = |req: &str| {
+            let (status, bytes) = post(req);
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, 400, "{req:?}: {body}");
+            assert_eq!(body["error"]["code"], 3_200_006, "{req:?}: {body}");
+            assert_eq!(
+                body["error"]["name"], "invalid_http_request",
+                "{req:?}: {body}"
+            );
+            assert_eq!(
+                svc.producer_get_runtime_options().unwrap(),
+                before,
+                "{req:?}"
+            );
+            body
+        };
+        for (req, key) in [
+            (
+                r#"{"max_transaction_time":10,"max_transaction_time":20}"#,
+                "max_transaction_time",
+            ),
+            (
+                r#"{"max_transaction_time":10,"produce_blok_offset_ms":5}"#,
+                "produce_blok_offset_ms",
+            ),
+        ] {
+            let body = reject(req);
+            assert!(
+                body["error"]["details"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(key),
+                "{req}: {body}"
+            );
+        }
+        for req in [
+            "",
+            "   ",
+            "{}",
+            " { } ",
+            "{\t}",
+            "{",
+            "null",
+            "[]",
+            "[25,null,null,null,null,null,null,null,null,null]",
+            r#"{"cpu_effort_percent":"65"}"#,
+            r#"{"produce_time_offset_us":true}"#,
+            r#"{"greylist_limit":18446744073709551616}"#,
+            r#"{"greylist_limit":"-18446744073709551616"}"#,
+            r#"{"greylist_limit":-1.0}"#,
+        ] {
+            reject(req);
+        }
+        for token in [
+            r#""""#,
+            r#"" 5""#,
+            r#""5 ""#,
+            r#""+""#,
+            r#""5.0""#,
+            r#""true""#,
+            "[]",
+            "{}",
+            "1e2",
+            "1.0E2",
+            "18446744073709551616",
+            "-9223372036854775809",
+            r#""9223372036854775808""#,
+            r#""-9223372036854775809""#,
+            "9223372036854775808.0",
+            "-9223372036854777856.0",
+        ] {
+            reject(&format!(
+                r#"{{"max_transaction_time":12,"max_irreversible_block_age":{token}}}"#
+            ));
+        }
+    }
+
+    #[test]
     fn live_whitelist_blacklist_greylist_and_runtime_options_atomic_updates() {
         let svc = FilterAndGreylistService::default();
         let mut cfg = HttpApiConfig::new("127.0.0.1:8888".parse().unwrap());
         cfg.enable_producer_api = true;
 
         // Supported APIs include all 5 new endpoints.
-        let apis = handle_get_supported_apis(&cfg, false);
+        let apis = handle_get_supported_apis(&cfg, false, true);
         let list = apis["apis"].as_array().unwrap();
         for ep in [
             "/v1/producer/get_whitelist_blacklist",
@@ -11329,15 +13887,13 @@ mod prr012_prr045_request_context_tests {
 
         // 1. PR #95 security gate: non-loopback peer receives 403 on both new endpoints.
         let remote: SocketAddr = "203.0.113.42:55555".parse().unwrap();
-        let no_cancel = std::sync::atomic::AtomicBool::new(false);
         for (method, path) in [
             ("GET", "/v1/producer/get_subjective_billing"),
             ("POST", "/v1/producer/get_subjective_billing"),
             ("POST", "/v1/producer/set_subjective_billing"),
         ] {
-            let (st, _) = dispatch_http_request_with_context(
-                &cfg, &svc, remote, None, method, path, b"{}", &no_cancel,
-            );
+            let (st, _) =
+                dispatch_http_request_with_peer(&cfg, &svc, remote, None, method, path, b"{}");
             assert_eq!(st, 403, "remote peer must get 403 on {method} {path}");
         }
 
@@ -11357,11 +13913,10 @@ mod prr012_prr045_request_context_tests {
                 br#"{"disable_subjective_api_billing":false}"#.as_slice(),
             ),
         ] {
-            let (st, _) = dispatch_http_request_with_context(
-                &auth_cfg, &svc, local, None, method, path, body, &no_cancel,
-            );
+            let (st, _) =
+                dispatch_http_request_with_peer(&auth_cfg, &svc, local, None, method, path, body);
             assert_eq!(st, 401, "missing token must return 401 on {path}");
-            let (st, _) = dispatch_http_request_with_context(
+            let (st, _) = dispatch_http_request_with_peer(
                 &auth_cfg,
                 &svc,
                 local,
@@ -11369,7 +13924,6 @@ mod prr012_prr045_request_context_tests {
                 method,
                 path,
                 body,
-                &no_cancel,
             );
             assert_eq!(st, 403, "wrong token must return 403 on {path}");
         }
@@ -11515,7 +14069,7 @@ mod prr012_prr045_request_context_tests {
         );
         assert_eq!(st, 400);
 
-        // 8. ChainError::TxCpuUsageExceeded maps cleanly to Spring 3080004 (`tx_cpu_usage_exceeded`).
+        // 8. ChainError CPU/deadline variants map cleanly to canonical Spring codes & HTTP statuses.
         let mapped = SpringRpcError::from_chain_error(&ChainError::TxCpuUsageExceeded {
             block_num: 10,
             reason: "subjective throttle".into(),
@@ -11523,5 +14077,38 @@ mod prr012_prr045_request_context_tests {
         assert_eq!(mapped.fc_code(), 3_080_004);
         assert_eq!(mapped.name(), "tx_cpu_usage_exceeded");
         assert_eq!(mapped.http_status(), 500);
+
+        let block_cpu = SpringRpcError::from_chain_error(&ChainError::BlockCpuUsageExceeded {
+            block_num: 10,
+            reason: "not enough time left in block to complete executing transaction 5000us (limit 4000us)".into(),
+        });
+        assert_eq!(block_cpu.fc_code(), 3_080_005);
+        assert_eq!(block_cpu.name(), "block_cpu_usage_exceeded");
+        assert_eq!(
+            block_cpu.what(),
+            "Transaction CPU usage is too much for the remaining allowable usage of the current block"
+        );
+        assert_eq!(block_cpu.http_status(), 500);
+
+        let node_deadline = SpringRpcError::from_chain_error(&ChainError::DeadlineExceeded {
+            block_num: 10,
+            reason: "deadline exceeded 5000us (limit 4000us)".into(),
+        });
+        assert_eq!(node_deadline.fc_code(), 3_080_006);
+        assert_eq!(node_deadline.name(), "deadline_exception");
+        assert_eq!(node_deadline.what(), "Transaction took too long");
+        assert_eq!(node_deadline.http_status(), 408);
+
+        let leeway = SpringRpcError::from_chain_error(&ChainError::LeewayDeadlineExceeded {
+            block_num: 10,
+            reason: "the transaction was unable to complete by deadline, but it is possible it could have succeeded if it were allowed to run to completion 15000us (limit 12000us)".into(),
+        });
+        assert_eq!(leeway.fc_code(), 3_081_001);
+        assert_eq!(leeway.name(), "leeway_deadline_exception");
+        assert_eq!(
+            leeway.what(),
+            "Transaction reached the deadline set due to leeway on account CPU limits"
+        );
+        assert_eq!(leeway.http_status(), 500);
     }
 }

@@ -10,6 +10,7 @@
 //!   `eosio_exit`, Fork #2 `IndirectCallTypeMismatch`, epoch `DeadlineExceeded`).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use antelope_wasm_engine::{
     ApplyInvocation, EngineError, ExecutionOutcome, HostContext, IntrinsicId, TrapKind,
@@ -18,10 +19,10 @@ use antelope_wasm_frontend::InternalExportNames;
 use wasmtime::{
     Caller, Engine, Error as WasmtimeError, Extern, FuncType, Global, Instance, InstancePre,
     Linker, Memory, Module, ModuleExport, PoolConcurrencyLimitError, ResourceLimiter, Store, Trap,
-    TypedFunc, Val, ValType,
+    TypedFunc, UpdateDeadline, Val, ValType,
 };
 
-use crate::epoch::EpochDriver;
+use crate::epoch::{EpochDriver, EpochGuard, ticks_left};
 use crate::scoped_host::{HasScopedHostSlot, ScopedHostSlot, with_scoped_host};
 use crate::softfloat_host::{InjectedWasmtimeState, register_injected_import};
 
@@ -91,6 +92,8 @@ pub(crate) struct CachedStoreState {
     pub recorded_trap: Option<TrapKind>,
     pub exited_code: Option<i32>,
     pub host_slot: ScopedHostSlot,
+    /// When the running invocation must end, if it is held to the clock.
+    deadline: Option<Instant>,
     limiter: DynamicMemoryLimiter,
 }
 
@@ -334,6 +337,9 @@ fn record_inline_trap(caller: &mut Caller<'_, CachedStoreState>, trap: TrapKind)
     WasmtimeError::from(Trap::UnreachableCodeReached)
 }
 
+/// Longest memory builtin call (bytes) that runs without its own deadline check.
+const INLINE_MEM_DEADLINE_FREE_LEN: u32 = 4096;
+
 #[derive(Copy, Clone)]
 enum InlineMemBuiltin {
     Memcpy,
@@ -370,7 +376,16 @@ fn dispatch_inline_mem_builtin(
 
     check_q7_env_depth(caller)?;
 
-    match caller.data().host_slot.check_deadline_if_active() {
+    // A clock read costs more than a short copy, and contracts make thousands of them per block.
+    // Epoch interruption already bounds the contract at every loop back-edge and function entry,
+    // so only a call long enough to matter on its own reads the clock here.
+    let len = a2 as u32;
+    let deadline = if len <= INLINE_MEM_DEADLINE_FREE_LEN {
+        caller.data().host_slot.is_callable().then_some(Ok(()))
+    } else {
+        caller.data().host_slot.check_deadline_if_active()
+    };
+    match deadline {
         Some(Ok(())) => {}
         Some(Err(trap)) => return Err(record_inline_trap(caller, trap)),
         None => {
@@ -1708,6 +1723,18 @@ pub(crate) fn build_module_linker(
     Ok(linker)
 }
 
+/// Starts the deadline of an invocation on `store`. It ends when the guard is dropped.
+fn arm_deadline<'a>(
+    store: &mut Store<CachedStoreState>,
+    epoch_driver: &'a EpochDriver,
+    deadline_us: u64,
+) -> EpochGuard<'a> {
+    let (guard, ticks, deadline) = epoch_driver.arm(deadline_us);
+    store.data_mut().deadline = deadline;
+    store.set_epoch_deadline(ticks);
+    guard
+}
+
 /// Instantiates a fresh [`CachedInstance`] using pre-resolved `instance_pre` and `exports`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn instantiate_fresh(
@@ -1740,20 +1767,25 @@ pub(crate) fn instantiate_fresh(
         recorded_trap: None,
         exited_code: None,
         host_slot: ScopedHostSlot::default(),
+        deadline: None,
         limiter: DynamicMemoryLimiter { max_memory_bytes },
     };
 
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limiter);
-    store.epoch_deadline_trap();
+    store.epoch_deadline_callback(|state| {
+        Ok(match state.data().deadline.and_then(ticks_left) {
+            Some(ticks) => UpdateDeadline::Continue(ticks),
+            None => UpdateDeadline::Interrupt,
+        })
+    });
 
     // Rewritten modules expose their start function as `exports.start` (PRR-033) and strip
     // `section 8` so instantiation only initializes memory/tables/elems/data, while `start`
     // runs inside `execute_on_instance` AFTER dynamic `max_call_depth` is configured. Keep the
     // legacy scoped-host instantiation path only for unrewritten modules with raw `section 8`.
     let instance_res = if has_start && exports.start.is_none() {
-        let (_epoch_guard, ticks) = epoch_driver.arm(invocation.deadline_us);
-        store.set_epoch_deadline(ticks);
+        let _epoch_guard = arm_deadline(&mut store, epoch_driver, invocation.deadline_us);
         with_scoped_host(&mut store, host, |s| instance_pre.instantiate(s))
     } else {
         store.set_epoch_deadline(SETUP_EPOCH_TICKS);
@@ -2021,8 +2053,7 @@ pub(crate) fn execute_on_instance(
         invocation.action.as_u64() as i64,
     );
 
-    let (_epoch_guard, ticks) = epoch_driver.arm(invocation.deadline_us);
-    inst.store.set_epoch_deadline(ticks);
+    let _epoch_guard = arm_deadline(&mut inst.store, epoch_driver, invocation.deadline_us);
 
     // PRR-033: Run rewritten `start` export (if any) AFTER dynamic `max_call_depth` has been
     // installed above and under the SAME armed epoch deadline as `apply`.

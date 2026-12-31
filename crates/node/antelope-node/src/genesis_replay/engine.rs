@@ -45,6 +45,7 @@ pub(super) struct Engine {
     phase: Phase,
     ship_table_registry: Arc<ShipTableRegistry>,
     native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+    action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
 }
 
 pub(super) struct BlockHistory {
@@ -68,6 +69,7 @@ impl Engine {
             code_binding,
             ShipTableRegistry::spring_shared(),
             antelope_chain::NativeActionRegistry::spring_shared(),
+            antelope_chain::ActionAdmissionRegistry::spring_shared(),
         )
     }
 
@@ -78,6 +80,7 @@ impl Engine {
         code_binding: CodeCacheBinding,
         ship_table_registry: Arc<ShipTableRegistry>,
         native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+        action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
     ) -> Result<Self> {
         let mut db =
             ChainState::with_backend(Arc::new(MemBackend::new()), ReversibleLimits::default());
@@ -94,6 +97,7 @@ impl Engine {
         let mut executor = LegacyBlockExecutor::new(tier, &WasmConfig::SPRING_DEFAULT, None)?;
         executor.set_code_cache_binding(code_binding.clone())?;
         executor.set_native_action_registry(Arc::clone(&native_action_registry));
+        executor.set_action_admission_registry(Arc::clone(&action_admission_registry));
         Ok(Self {
             phase: Phase::Legacy(Box::new(Legacy {
                 replay,
@@ -104,6 +108,7 @@ impl Engine {
             })),
             ship_table_registry,
             native_action_registry,
+            action_admission_registry,
         })
     }
 
@@ -187,6 +192,9 @@ impl Engine {
         controller
             .set_native_action_registry(Arc::clone(&self.native_action_registry))
             .context("failed configuring native action registry after genesis replay handoff")?;
+        controller
+            .set_action_admission_registry(Arc::clone(&self.action_admission_registry))
+            .context("failed configuring action admission registry after genesis replay handoff")?;
         controller.set_code_cache_binding(legacy.code_binding)?;
         self.phase = Phase::Savanna {
             controller: Box::new(controller),

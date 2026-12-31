@@ -6,6 +6,7 @@
 //! It registers no consensus, execution, or storage hooks — only its constant descriptor and
 //! read-only spec/node-config validation hooks.
 
+pub mod action_admission;
 pub mod features;
 pub mod host_registry;
 pub mod native_actions;
@@ -158,6 +159,10 @@ impl ProfileModule for TestV0ProfileModule {
 
     fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
         native_actions::TEST_V0_NATIVE_ACTION_OVERRIDES
+    }
+
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        action_admission::TEST_V0_ACTION_HOOKS
     }
 
     fn http_routes(&self) -> antelope_node::http_routes::ProfileHttpRoutes {

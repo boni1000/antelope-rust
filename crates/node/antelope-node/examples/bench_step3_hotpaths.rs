@@ -60,13 +60,17 @@ use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 use antelope_chain::{
-    ACCOUNT_FLAG_PRIVILEGED, ApplyActionParams, ApplyHostBackend, Authority, ChainPermissionRow,
-    EOSIO_ACCOUNT, ExecutionTier, FeatureSet, ProduceBlockRequest, ProtocolFeature, RuleFlags,
-    SHIP_TABLE_ORDER, SavannaChainController, build_ship_block_deltas_ordered, eos_percent,
-    put_chain_permission, well_known_name as n,
+    ACCOUNT_FLAG_PRIVILEGED, ActionAdmissionContext, ActionAdmissionError, ActionAdmissionRegistry,
+    ActionReceiptExtensionContext, ActionReceiptExtensionError, ApplyActionParams,
+    ApplyHostBackend, Authority, ChainPermissionRow, CodeCacheBinding, EOSIO_ACCOUNT,
+    ExecutionTier, FeatureSet, NativeActionRegistry, ProduceBlockRequest, ProfileActionHooks,
+    ProfileNativeActionOverrides, ProfileShipTables, ProtocolFeature, ProtocolFeatureRegistry,
+    RuleFlags, SHIP_TABLE_ORDER, SavannaChainController, ShipTableRegistry,
+    build_ship_block_deltas_ordered, eos_percent, put_chain_permission, well_known_name as n,
 };
 use antelope_crypto::{
     LocalKeyStore, PrivateKey, bls_public_key_from_secret, bls_secret_key_from_seed, sha256,
@@ -85,7 +89,7 @@ use antelope_primitives::{
 };
 use antelope_state::{
     ChainState, Float64Key, Float128Key, Key256, MemBackend, OrderedTableDiff, ReversibleLimits,
-    SnapshotInput,
+    SlotMap, SnapshotInput,
     types::{
         AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
         CodeRow, DynamicGlobalPropertyRow, ElasticLimitParameters, GeneratedTransactionRow,
@@ -95,7 +99,7 @@ use antelope_state::{
     },
 };
 use antelope_wasm_engine::TrapKind;
-use antelope_wasm_frontend::{FEAT_ALL, whitelisted_intrinsics_for_mask};
+use antelope_wasm_frontend::{FEAT_ALL, HostFunctionRegistry, whitelisted_intrinsics_for_mask};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -433,6 +437,13 @@ const BENCH_CATALOG: &[BenchMeta] = &[
         description: "ChainState::export_to_v8_snapshot_writer across populated multi-table state (25 sections)",
         ops_per_trial: 25,
         max_regression_pct: GATE_STANDARD_PCT,
+        report_only: false,
+    },
+    BenchMeta {
+        name: "per_tx_apply_noop_admission_hook",
+        description: "Full test_v0 tx apply with no-op pre-dispatch admission + receipt extension hooks registered (800 txs/trial)",
+        ops_per_trial: 800,
+        max_regression_pct: GATE_STRICT_PCT,
         report_only: false,
     },
 ];
@@ -870,6 +881,9 @@ fn build_workload(name: &str) -> Result<Box<dyn BenchWorkload>> {
         "state_point_lookup" => Box::new(StatePointLookupWorkload::new(meta)),
         "ship_delta_build" => Box::new(ShipDeltaBuildWorkload::new(meta)),
         "snapshot_export" => Box::new(SnapshotExportWorkload::new(meta)),
+        "per_tx_apply_noop_admission_hook" => {
+            Box::new(PerTxApplyWorkload::new_with_noop_hooks(meta))
+        }
         _ => bail!("unhandled benchmark '{name}'"),
     };
     Ok(w)
@@ -2291,17 +2305,116 @@ fn build_savanna_bench_state(spec: &ChainSpec, wasm_code: &[u8]) -> ChainState<M
 // Workload 7: `per_tx_apply`
 // =============================================================================
 
+fn noop_admission_hook(_ctx: &ActionAdmissionContext<'_>) -> Result<(), ActionAdmissionError> {
+    Ok(())
+}
+
+fn noop_receipt_extension_hook(
+    _ctx: &ActionReceiptExtensionContext<'_>,
+) -> Result<Option<Vec<u8>>, ActionReceiptExtensionError> {
+    Ok(None)
+}
+
+struct PerTxApplyHookConfig {
+    feature_registry: Arc<ProtocolFeatureRegistry>,
+    native_action_registry: Arc<NativeActionRegistry>,
+    action_admission_registry: Arc<ActionAdmissionRegistry>,
+    ship_table_registry: Arc<ShipTableRegistry>,
+    code_cache_binding: CodeCacheBinding,
+}
+
 struct PerTxApplyWorkload {
     meta: BenchMeta,
     spec: ChainSpec,
     base_snap: Vec<u8>,
     prime_block: Vec<u8>,
     timed_blocks: Vec<Vec<u8>>,
+    hook_cfg: Option<PerTxApplyHookConfig>,
 }
 
 impl PerTxApplyWorkload {
     fn new(meta: BenchMeta) -> Self {
-        let spec = bench_spec();
+        Self::build(meta, false)
+    }
+
+    fn new_with_noop_hooks(meta: BenchMeta) -> Self {
+        Self::build(meta, true)
+    }
+
+    fn build(meta: BenchMeta, with_noop_hooks: bool) -> Self {
+        let mut spec = bench_spec();
+        let hook_cfg = if with_noop_hooks {
+            spec.extensions.profile = "test_v0".parse().expect("valid test_v0 profile id");
+            let feature_registry = ProtocolFeatureRegistry::spring_shared();
+            let native_action_registry = Arc::new(
+                NativeActionRegistry::from_profile_overrides(
+                    "test_v0",
+                    "0.1.0",
+                    ProfileNativeActionOverrides::NONE,
+                )
+                .expect("test_v0 native registry"),
+            );
+            let action_admission_registry = Arc::new(
+                ActionAdmissionRegistry::from_profile_hooks(
+                    "test_v0",
+                    "0.1.0",
+                    SlotMap::spring(),
+                    ProfileActionHooks {
+                        admission: Some(noop_admission_hook),
+                        receipt_extension: Some(noop_receipt_extension_hook),
+                    },
+                )
+                .expect("test_v0 action admission registry"),
+            );
+            let ship_table_registry = Arc::new(
+                ShipTableRegistry::build(&SlotMap::spring(), ProfileShipTables::NONE)
+                    .expect("test_v0 ship table registry"),
+            );
+            let code_cache_binding = CodeCacheBinding::new(
+                "test_v0",
+                "antelope-profile-test-v0",
+                "0.1.0",
+                HostFunctionRegistry::builtin().fingerprint(),
+            )
+            .expect("test_v0 code cache binding");
+            Some(PerTxApplyHookConfig {
+                feature_registry,
+                native_action_registry,
+                action_admission_registry,
+                ship_table_registry,
+                code_cache_binding,
+            })
+        } else {
+            None
+        };
+        let make_ctrl = |state: ChainState<MemBackend>| -> SavannaChainController<MemBackend> {
+            if let Some(cfg) = &hook_cfg {
+                let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
+                    spec.clone(),
+                    state,
+                    ExecutionTier::Wasmi,
+                    None,
+                    Arc::clone(&cfg.feature_registry),
+                )
+                .unwrap();
+                ctrl.set_native_action_registry(Arc::clone(&cfg.native_action_registry))
+                    .unwrap();
+                ctrl.set_action_admission_registry(Arc::clone(&cfg.action_admission_registry))
+                    .unwrap();
+                ctrl.set_ship_table_registry(Arc::clone(&cfg.ship_table_registry))
+                    .unwrap();
+                ctrl.set_code_cache_binding(cfg.code_cache_binding.clone())
+                    .unwrap();
+                ctrl
+            } else {
+                SavannaChainController::from_chain_state_with_tier(
+                    spec.clone(),
+                    state,
+                    ExecutionTier::Wasmi,
+                )
+                .unwrap()
+            }
+        };
         let wasm = build_kv_upsert_wasm();
         let init_state = build_savanna_bench_state(&spec, &wasm);
 
@@ -2318,8 +2431,7 @@ impl PerTxApplyWorkload {
         let mut signer = LocalKeyStore::new();
         signer.insert_block_key(key.clone());
 
-        let mut sync_ctrl =
-            SavannaChainController::from_chain_state(spec.clone(), init_state).unwrap();
+        let mut sync_ctrl = make_ctrl(init_state);
         let mut all_raw_blocks: Vec<Vec<u8>> = Vec::with_capacity(TIMED_BLOCKS + 1);
 
         for (slot, blk_idx) in (2_000_001u32..).zip(0..=TIMED_BLOCKS) {
@@ -2382,8 +2494,7 @@ impl PerTxApplyWorkload {
             scratch_state
                 .load_from_v8_snapshot(SnapshotInput::Bytes(&scratch_snap))
                 .unwrap();
-            let mut scratch_ctrl =
-                SavannaChainController::from_chain_state(spec.clone(), scratch_state).unwrap();
+            let mut scratch_ctrl = make_ctrl(scratch_state);
 
             let produced = scratch_ctrl
                 .produce_block(
@@ -2428,6 +2539,7 @@ impl PerTxApplyWorkload {
             base_snap,
             prime_block,
             timed_blocks: all_raw_blocks,
+            hook_cfg,
         }
     }
 }
@@ -2441,12 +2553,32 @@ impl BenchWorkload for PerTxApplyWorkload {
         let mut st = ChainState::new_in_memory(ReversibleLimits::default());
         st.load_from_v8_snapshot(SnapshotInput::Bytes(&self.base_snap))
             .unwrap();
-        let mut ctrl = SavannaChainController::from_chain_state_with_tier(
-            self.spec.clone(),
-            st,
-            ExecutionTier::Wasmi,
-        )
-        .unwrap();
+        let mut ctrl = if let Some(cfg) = &self.hook_cfg {
+            let mut c = SavannaChainController::from_chain_state_with_feature_registry(
+                self.spec.clone(),
+                st,
+                ExecutionTier::Wasmi,
+                None,
+                Arc::clone(&cfg.feature_registry),
+            )
+            .unwrap();
+            c.set_native_action_registry(Arc::clone(&cfg.native_action_registry))
+                .unwrap();
+            c.set_action_admission_registry(Arc::clone(&cfg.action_admission_registry))
+                .unwrap();
+            c.set_ship_table_registry(Arc::clone(&cfg.ship_table_registry))
+                .unwrap();
+            c.set_code_cache_binding(cfg.code_cache_binding.clone())
+                .unwrap();
+            c
+        } else {
+            SavannaChainController::from_chain_state_with_tier(
+                self.spec.clone(),
+                st,
+                ExecutionTier::Wasmi,
+            )
+            .unwrap()
+        };
         ctrl.apply_block_detailed(&self.prime_block).unwrap();
 
         let t0 = Instant::now();

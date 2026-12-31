@@ -926,6 +926,15 @@ fn core_authorization_runs_before_override_and_refuses_without_reaching_override
         .expect("build registry"),
     );
 
+    let tv0_admission = Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    );
     let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
         state,
@@ -935,7 +944,9 @@ fn core_authorization_runs_before_override_and_refuses_without_reaching_override
     )
     .expect("build controller")
     .with_native_action_registry(registry)
-    .expect("attach test_v0 registry");
+    .expect("attach test_v0 registry")
+    .with_action_admission_registry(tv0_admission)
+    .expect("attach test_v0 action admission registry");
     ctrl.set_emit_ship_deltas(false);
 
     // 1. Unauthorized `setabi` (signed by wrong key) on speculative path -> refused by authority.rs;
@@ -1092,6 +1103,15 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
         }
     }
 
+    let tv0_admission = Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    );
     // 2. Speculative & dry-run paths surface `ChainError::LocalFault` (not `ValidationFailed`).
     let (state, genesis_id) = build_savanna_state(&spec, false);
     let mut ctrl = SavannaChainController::from_chain_state_with_feature_registry(
@@ -1103,6 +1123,8 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
     )
     .unwrap()
     .with_native_action_registry(Arc::clone(&panic_registry))
+    .unwrap()
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
     .unwrap();
     ctrl.set_emit_ship_deltas(false);
     let setabi_tx = sign_tx(
@@ -1176,6 +1198,8 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
     )
     .unwrap()
     .with_native_action_registry(clean_registry)
+    .unwrap()
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
     .unwrap();
     clean_prod.set_emit_ship_deltas(false);
     let valid_block = clean_prod
@@ -1253,6 +1277,8 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
         None,
         ProtocolFeatureRegistry::spring_shared(),
     )
+    .unwrap()
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
     .unwrap();
     dummy_prod_ctrl.set_emit_ship_deltas(false);
     let empty_blk = dummy_prod_ctrl
@@ -1297,6 +1323,8 @@ fn panicking_override_caught_as_local_fault_across_all_execution_paths() {
     )
     .unwrap()
     .with_native_action_registry(panic_registry)
+    .unwrap()
+    .with_action_admission_registry(tv0_admission)
     .unwrap();
     sched_ctrl.set_emit_ship_deltas(false);
     let sched_err = sched_ctrl
@@ -1346,6 +1374,16 @@ fn override_error_fails_action_identically_to_core_and_ram_accounting_uses_core_
     )
     .unwrap()
     .with_native_action_registry(registry)
+    .unwrap()
+    .with_action_admission_registry(Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    ))
     .unwrap();
     ctrl.set_emit_ship_deltas(false);
 
@@ -1493,6 +1531,15 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
     // 3. `SavannaChainController` built for `test_v0` WITHOUT calling `set_native_action_registry`
     //    (still holding the default Spring registry) MUST fail closed with `ChainError::LocalFault`
     //    on speculative, produce, and apply paths when a native action is dispatched.
+    let tv0_admission = Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    );
     let mut unbound_ctrl = SavannaChainController::from_chain_state_with_feature_registry(
         spec.clone(),
         state,
@@ -1500,7 +1547,9 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
         None,
         ProtocolFeatureRegistry::spring_shared(),
     )
-    .expect("construct controller");
+    .expect("construct controller")
+    .with_action_admission_registry(Arc::clone(&tv0_admission))
+    .expect("attach test_v0 action admission registry");
     unbound_ctrl.set_emit_ship_deltas(false);
     let tx = sign_tx(
         &spec,
@@ -1569,6 +1618,8 @@ fn uninstalled_spring_registry_fails_closed_on_non_spring_spec() {
     )
     .unwrap()
     .with_native_action_registry(empty_tv0_registry)
+    .unwrap()
+    .with_action_admission_registry(tv0_admission)
     .unwrap();
     bound_ctrl.set_emit_ship_deltas(false);
     let valid_block = bound_ctrl
@@ -1709,6 +1760,16 @@ fn core_enforces_actor_auth_before_any_override_on_newaccount_setcode_setabi() {
     )
     .unwrap()
     .with_native_action_registry(Arc::clone(&registry))
+    .unwrap()
+    .with_action_admission_registry(Arc::new(
+        antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+            "test_v0",
+            "0.1.0",
+            antelope_state::SlotMap::spring(),
+            antelope_chain::ProfileActionHooks::NONE,
+        )
+        .unwrap(),
+    ))
     .unwrap();
     ctrl.set_emit_ship_deltas(false);
 
@@ -1915,6 +1976,16 @@ fn override_ram_deltas_validated_for_auth_cap_and_checked_arithmetic() {
         )
         .unwrap()
         .with_native_action_registry(registry)
+        .unwrap()
+        .with_action_admission_registry(Arc::new(
+            antelope_chain::ActionAdmissionRegistry::from_profile_hooks(
+                "test_v0",
+                "0.1.0",
+                antelope_state::SlotMap::spring(),
+                antelope_chain::ProfileActionHooks::NONE,
+            )
+            .unwrap(),
+        ))
         .unwrap();
         ctrl.set_emit_ship_deltas(false);
         (ctrl, genesis_id)

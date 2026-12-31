@@ -210,7 +210,8 @@ where
         BlockLogConfig::default()
             .with_retained_dir(blocks_retained_dir)
             .with_read_only(true)
-            .with_expected_identity(expected_identity.clone()),
+            .with_expected_identity(expected_identity.clone())
+            .with_page_cache(crate::page_cache::SealedPageCachePolicy::disabled()),
     )
     .with_context(|| format!("opening finalized block log at {}", blocks_dir.display()))?;
     ensure!(
@@ -234,6 +235,7 @@ where
         code_binding,
         std::sync::Arc::clone(resolved_profile.ship_registry().tables()),
         resolved_profile.native_action_registry(),
+        resolved_profile.action_admission_registry(),
     )?;
     disk_guard.check()?;
     std::fs::create_dir(&ship_dir).with_context(|| {
@@ -251,6 +253,7 @@ where
             chain_id: Some(genesis.chain_id),
             streams,
             expected_identity: Some(expected_identity),
+            page_cache: crate::page_cache::SealedPageCachePolicy::disabled(),
             ..Default::default()
         },
     )?;

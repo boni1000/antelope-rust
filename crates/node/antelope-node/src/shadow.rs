@@ -292,6 +292,8 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
     ctrl: &mut SavannaChainController<B>,
     output_path: &Path,
 ) -> Result<(Checksum256, u64)> {
+    ctrl.abort_pending_speculative_block()
+        .context("failed aborting pending speculative block prior to snapshot export")?;
     // When reversible blocks are pending, `apply_block_detailed` / `produce_block` already
     // staged `BlockState(head)` in `live_overlay` while preserving finalized `BlockState(lib)`
     // in the durable backend; only write `BlockState` directly to the backend when `head == lib`.
@@ -1301,7 +1303,7 @@ async fn cross_check_table_rows_with_moving_head(
     }))
 }
 
-const SHADOW_DOWNLOAD_DIR_NAME: &str = ".shadow-downloads";
+pub(crate) const SHADOW_DOWNLOAD_DIR_NAME: &str = ".shadow-downloads";
 const SHADOW_DOWNLOAD_PREFIX: &str = "antelope-shadow-snap-";
 
 struct TempDownloadGuard(#[allow(dead_code)] tempfile::TempPath);
@@ -1933,6 +1935,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
                 resolved_profile.native_action_registry(),
+                resolved_profile.action_admission_registry(),
                 code_binding,
                 &rpc_client,
                 max_rpc_bytes,
@@ -1983,6 +1986,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
                 resolved_profile.native_action_registry(),
+                resolved_profile.action_admission_registry(),
                 code_binding,
                 &rpc_client,
                 max_rpc_bytes,
@@ -2041,6 +2045,7 @@ pub(crate) async fn run_shadow_tuned_with_profile(
                 feature_registry,
                 Arc::clone(resolved_profile.ship_registry().tables()),
                 resolved_profile.native_action_registry(),
+                resolved_profile.action_admission_registry(),
                 code_binding,
                 &rpc_client,
                 max_rpc_bytes,
@@ -2067,6 +2072,7 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
     feature_registry: Arc<ProtocolFeatureRegistry>,
     ship_table_registry: Arc<antelope_chain::ShipTableRegistry>,
     native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+    action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
     code_binding: antelope_chain::CodeCacheBinding,
     rpc_client: &Client,
     max_rpc_bytes: usize,
@@ -2136,6 +2142,8 @@ async fn run_shadow_with_state_tuned<B: FinalizedBackend + Send>(
         .context("failed configuring SHiP table registry on shadow controller")?;
     ctrl.set_native_action_registry(native_action_registry)
         .context("failed configuring native action registry on shadow controller")?;
+    ctrl.set_action_admission_registry(action_admission_registry)
+        .context("failed configuring action admission registry on shadow controller")?;
     ctrl.set_code_cache_binding(code_binding)
         .context("failed binding shadow controller compiled-code cache")?;
     ctrl.set_contracts_console(cfg.contracts_console);

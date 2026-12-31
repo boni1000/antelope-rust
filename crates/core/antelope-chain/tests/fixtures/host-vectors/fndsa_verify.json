@@ -1374,9 +1374,9 @@
       ]
     },
     {
-      "description": "read-only msg and pk spans share the exact same 897-byte address; valid FN-DSA-512 signature returns 1 (no aliasing trap)",
+      "description": "msg and pk are the same 897 bytes; the signature is valid for that message, and the overlap still traps. The id is kept from the revision that expected no trap.",
       "expect": {
-        "return": 1
+        "trap": "aliasing"
       },
       "id": "memory/msg-aliases-pk512-valid",
       "inputs": {
@@ -1397,7 +1397,149 @@
           "ptr": 2048
         }
       },
-      "source": "observed",
+      "source": "spring-precondition",
+      "tags": [
+        "memory"
+      ]
+    },
+    {
+      "description": "the last byte of msg is the first byte of sig",
+      "expect": {
+        "trap": "aliasing"
+      },
+      "id": "memory/msg-overlaps-sig-by-one-byte",
+      "inputs": {
+        "msg": {
+          "len": 2,
+          "ptr": 2047
+        },
+        "pk": {
+          "data": {
+            "blob": "pk512"
+          },
+          "ptr": 256
+        },
+        "sig": {
+          "data": {
+            "blob": "sig512_hello"
+          },
+          "ptr": 2048
+        }
+      },
+      "source": "spring-precondition",
+      "tags": [
+        "memory"
+      ]
+    },
+    {
+      "description": "the last byte of sig is the first byte of pk",
+      "expect": {
+        "trap": "aliasing"
+      },
+      "id": "memory/sig-last-byte-overlaps-pk",
+      "inputs": {
+        "msg": {
+          "len": 0,
+          "ptr": 0
+        },
+        "pk": {
+          "len": 897,
+          "ptr": 2713
+        },
+        "sig": {
+          "data": {
+            "blob": "sig512_hello"
+          },
+          "ptr": 2048
+        }
+      },
+      "source": "spring-precondition",
+      "tags": [
+        "memory"
+      ]
+    },
+    {
+      "description": "a 665-byte sig would return 0 on its own; it overlaps pk, so the call traps first",
+      "expect": {
+        "trap": "aliasing"
+      },
+      "id": "memory/overlap-precedes-size-rule",
+      "inputs": {
+        "msg": {
+          "len": 0,
+          "ptr": 0
+        },
+        "pk": {
+          "len": 897,
+          "ptr": 2048
+        },
+        "sig": {
+          "len": 665,
+          "ptr": 2048
+        }
+      },
+      "source": "spring-precondition",
+      "tags": [
+        "memory"
+      ]
+    },
+    {
+      "description": "msg, sig and pk are back to back with no gap. The data is that of case `512/short-msg`, so the call returns 1",
+      "expect": {
+        "return": 1
+      },
+      "id": "memory/adjacent-spans-do-not-overlap",
+      "inputs": {
+        "msg": {
+          "data": {
+            "hex": "68656c6c6f"
+          },
+          "ptr": 256
+        },
+        "pk": {
+          "data": {
+            "blob": "pk512"
+          },
+          "ptr": 927
+        },
+        "sig": {
+          "data": {
+            "blob": "sig512_hello"
+          },
+          "ptr": 261
+        }
+      },
+      "source": "spring-precondition",
+      "tags": [
+        "memory",
+        "accept"
+      ]
+    },
+    {
+      "description": "an empty msg whose address lies inside sig overlaps nothing. The data is that of case `512/empty-msg`, so the call returns 1",
+      "expect": {
+        "return": 1
+      },
+      "id": "memory/empty-msg-inside-sig",
+      "inputs": {
+        "msg": {
+          "len": 0,
+          "ptr": 2100
+        },
+        "pk": {
+          "data": {
+            "blob": "pk512"
+          },
+          "ptr": 4096
+        },
+        "sig": {
+          "data": {
+            "blob": "sig512_empty"
+          },
+          "ptr": 2048
+        }
+      },
+      "source": "spring-precondition",
       "tags": [
         "memory",
         "accept"
@@ -1435,7 +1577,11 @@
     },
     "observed": {
       "kind": "observed",
-      "ref": "antelope-rust host boundary (OOB and no-memory trap access_violation; read-only spans allow aliasing); to be confirmed against a second node implementation"
+      "ref": "antelope-rust host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+    },
+    "spring-precondition": {
+      "kind": "rule",
+      "ref": "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, read-only or not, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node."
     }
   }
 }

@@ -36,6 +36,7 @@
 //!   (with cross-filesystem `EXDEV` copy+sync+rename+unlink fallback) or unlinking when
 //!   exceeding `max_retained_files`, and bounding open sealed-segment FDs via an LRU pool.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -51,11 +52,18 @@ thread_local! {
     /// compress-outside-the-lock path ran instead of the inline fallback.
     pub(crate) static PREFRAMED_APPENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+#[cfg(test)]
 use flate2::Compression;
+#[cfg(test)]
 use flate2::bufread::ZlibDecoder;
+#[cfg(test)]
 use flate2::write::ZlibEncoder;
 use thiserror::Error;
 
+use crate::page_cache::{
+    ActivePrefixEvictor, SealedPageCachePolicy, SealedSegmentEvictor, advise_dontneed_file,
+    advise_remaining_file, advise_remaining_path, record_durable_sync_for_test,
+};
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store::{SHIP_REPAIR_HINT, ShipStoreError};
 use crate::tail_recovery::{
@@ -521,6 +529,8 @@ pub struct SpringShipCatalogConfig {
     /// [`SpringShipError::EntryTooLargeForInline`] and served through
     /// [`SpringShipCatalog::open_entry_reader`] (PRR-061). Must be `>= 1`.
     pub max_inline_payload_bytes: usize,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed segments.
+    pub page_cache: SealedPageCachePolicy,
 }
 
 impl Default for SpringShipCatalogConfig {
@@ -536,6 +546,7 @@ impl Default for SpringShipCatalogConfig {
             max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
             tail_recovery: TailRecoveryMode::Bounded,
             max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 }
@@ -596,6 +607,29 @@ impl Default for SpringShipStoreConfig {
             store_traces: true,
             store_deltas: true,
             store_finality_data: true,
+        }
+    }
+}
+
+/// Exact durable on-disk layout snapshot for one Spring SHiP catalog during offline repack
+/// `--resume` checkpointing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpringShipCatalogWatermarkSnapshot {
+    pub(crate) active_first_block: u32,
+    pub(crate) active_last_block: u32,
+    pub(crate) active_log_bytes: u64,
+    pub(crate) active_index_bytes: u64,
+    pub(crate) retained_segments: Vec<(u32, u32, u64, u64)>,
+}
+
+impl SpringShipCatalogWatermarkSnapshot {
+    pub(crate) fn empty() -> Self {
+        Self {
+            active_first_block: 0,
+            active_last_block: 0,
+            active_log_bytes: 0,
+            active_index_bytes: 0,
+            retained_segments: Vec::new(),
         }
     }
 }
@@ -734,10 +768,37 @@ impl DirectoryLock {
 /// Handles never escape the pool mutex, guaranteeing synchronous OS handle closure
 /// on [`Self::evict_path`] before any Windows `rename` or `remove_file`.
 #[derive(Debug)]
+struct SharedFd {
+    file: File,
+    #[cfg(not(unix))]
+    read_lock: Mutex<()>,
+}
+
+impl SharedFd {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(not(unix))]
+            read_lock: Mutex::new(()),
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SpringShipError> {
+        read_exact_at_shared(
+            &self.file,
+            #[cfg(not(unix))]
+            &self.read_lock,
+            offset,
+            buf,
+        )
+    }
+}
+
+#[derive(Debug)]
 struct SegmentFdPool {
     max_handles: usize,
     /// Ordered from least-recently-used (front) to most-recently-used (back).
-    entries: VecDeque<(PathBuf, File)>,
+    entries: VecDeque<(PathBuf, Arc<SharedFd>)>,
 }
 
 impl SegmentFdPool {
@@ -764,25 +825,22 @@ impl SegmentFdPool {
         self.evict_path(&seg.index_path);
     }
 
-    fn read_exact_at(
-        &mut self,
-        path: &Path,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), SpringShipError> {
+    /// Returns a cloned `Arc<SharedFd>` for `path` so callers release the pool mutex before
+    /// performing blocking disk `pread` syscalls.
+    fn get_or_open(&mut self, path: &Path) -> Result<Arc<SharedFd>, SpringShipError> {
         if let Some(pos) = self.entries.iter().position(|(p, _)| p == path) {
             let entry = self.entries.remove(pos).expect("valid index");
+            let handle = Arc::clone(&entry.1);
             self.entries.push_back(entry);
-        } else {
-            if self.entries.len() >= self.max_handles {
-                let _ = self.entries.pop_front();
-            }
-            let file = File::open(path)?;
-            self.entries.push_back((path.to_path_buf(), file));
+            return Ok(handle);
         }
-
-        let (_, file) = self.entries.back_mut().expect("just inserted");
-        read_exact_at_mut(file, offset, buf)
+        if self.entries.len() >= self.max_handles {
+            let _ = self.entries.pop_front();
+        }
+        let handle = Arc::new(SharedFd::new(File::open(path)?));
+        self.entries
+            .push_back((path.to_path_buf(), Arc::clone(&handle)));
+        Ok(handle)
     }
 }
 
@@ -893,7 +951,14 @@ fn is_cross_device_error(err: &io::Error) -> bool {
 /// Moves `src` to `dst` atomically via `fs::rename`, falling back on `EXDEV` /
 /// `CrossesDevices` to copy-to-`<dst_dir>/.tmp` -> `sync_all()` -> atomic `rename()`
 /// -> `remove_file(src)`.
-fn move_file_with_cross_fs_fallback(src: &Path, dst: &Path) -> Result<(), SpringShipError> {
+///
+/// Returns `Ok(true)` when the cross-filesystem copy fallback executed, or `Ok(false)` on a
+/// same-filesystem rename.
+fn move_file_with_cross_fs_fallback(
+    src: &Path,
+    dst: &Path,
+    advise_on_cross_fs: bool,
+) -> Result<bool, SpringShipError> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -907,16 +972,28 @@ fn move_file_with_cross_fs_fallback(src: &Path, dst: &Path) -> Result<(), Spring
             {
                 sync_dir(src_parent)?;
             }
-            Ok(())
+            Ok(false)
         }
-        Err(err) if is_cross_device_error(&err) => move_file_cross_fs_copy(src, dst),
+        Err(err) if is_cross_device_error(&err) => {
+            move_file_cross_fs_copy_with_advice(src, dst, advise_on_cross_fs)?;
+            Ok(true)
+        }
         Err(err) => Err(SpringShipError::Io(err)),
     }
 }
 
 /// Cross-filesystem safe move: stream-copy `src` -> `<dst_dir>/<name>.antelope.tmp.*`
 /// -> `sync_all()` -> atomic `rename()` -> `remove_file(src)`.
+#[cfg(test)]
 fn move_file_cross_fs_copy(src: &Path, dst: &Path) -> Result<(), SpringShipError> {
+    move_file_cross_fs_copy_with_advice(src, dst, false)
+}
+
+fn move_file_cross_fs_copy_with_advice(
+    src: &Path,
+    dst: &Path,
+    advise_dontneed: bool,
+) -> Result<(), SpringShipError> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -936,6 +1013,11 @@ fn move_file_cross_fs_copy(src: &Path, dst: &Path) -> Result<(), SpringShipError
             writer.write_all(&buf[..n])?;
         }
         writer.sync_all()?;
+        record_durable_sync_for_test(&writer);
+        if advise_dontneed {
+            advise_dontneed_file(&writer, 0, 0, Some(dst));
+            advise_dontneed_file(&reader, 0, 0, Some(src));
+        }
         drop(writer);
         drop(reader);
         fs::rename(&tmp_path, dst)?;
@@ -1019,6 +1101,39 @@ fn format_segment_filename(prefix: &str, start: u32, end: u32, ext: &str) -> Str
 
 /// Encodes `raw_payload` in canonical Leap 4.0+ / Spring payload format:
 /// `[u32 LE tag=1][u64 LE uncompressed_size][RFC 1950 zlib stream]`.
+struct ZlibDeflatePool {
+    encoders: [Option<zlib_rs::Deflate>; 10],
+    scratch: Vec<u8>,
+}
+
+impl ZlibDeflatePool {
+    fn new() -> Self {
+        Self {
+            encoders: [const { None }; 10],
+            scratch: vec![0u8; 64 * 1024],
+        }
+    }
+}
+
+struct ZlibInflatePool {
+    inflate: zlib_rs::Inflate,
+    scratch: Vec<u8>,
+}
+
+impl ZlibInflatePool {
+    fn new() -> Self {
+        Self {
+            inflate: zlib_rs::Inflate::new(true, 15),
+            scratch: vec![0u8; 64 * 1024],
+        }
+    }
+}
+
+thread_local! {
+    static ZLIB_DEFLATE_POOL: RefCell<ZlibDeflatePool> = RefCell::new(ZlibDeflatePool::new());
+    static ZLIB_INFLATE_POOL: RefCell<ZlibInflatePool> = RefCell::new(ZlibInflatePool::new());
+}
+
 pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, SpringShipError> {
     if level > MAX_SPRING_ZLIB_LEVEL {
         return Err(SpringShipError::InvalidConfig(format!(
@@ -1031,15 +1146,140 @@ pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, S
             raw_payload.len()
         )));
     }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(level)));
-    encoder.write_all(raw_payload)?;
-    let compressed = encoder.finish()?;
-
-    let mut framed = Vec::with_capacity(12 + compressed.len());
+    let mut framed = Vec::with_capacity(12 + (raw_payload.len() / 2).max(64));
     framed.extend_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
     framed.extend_from_slice(&(raw_payload.len() as u64).to_le_bytes());
-    framed.extend_from_slice(&compressed);
+
+    ZLIB_DEFLATE_POOL.with(|cell| -> Result<(), SpringShipError> {
+        let mut pool = cell.borrow_mut();
+        let ZlibDeflatePool { encoders, scratch } = &mut *pool;
+        let deflater = encoders[usize::from(level)]
+            .get_or_insert_with(|| zlib_rs::Deflate::new(i32::from(level), true, 15));
+        deflater.reset();
+        let mut in_pos = 0usize;
+        while in_pos < raw_payload.len() {
+            let before_in = deflater.total_in();
+            let before_out = deflater.total_out();
+            let status = deflater
+                .compress(
+                    &raw_payload[in_pos..],
+                    scratch,
+                    zlib_rs::DeflateFlush::NoFlush,
+                )
+                .map_err(|err| {
+                    SpringShipError::Io(io::Error::other(format!(
+                        "zlib-rs deflate failed: {}",
+                        err.as_str()
+                    )))
+                })?;
+            let consumed = (deflater.total_in() - before_in) as usize;
+            let produced = (deflater.total_out() - before_out) as usize;
+            in_pos += consumed;
+            framed.extend_from_slice(&scratch[..produced]);
+            if consumed == 0 && produced == 0 && status != zlib_rs::Status::StreamEnd {
+                return Err(SpringShipError::Io(io::Error::other(
+                    "zlib-rs deflate stalled before input end",
+                )));
+            }
+        }
+        loop {
+            let before_out = deflater.total_out();
+            let status = deflater
+                .compress(&[], scratch, zlib_rs::DeflateFlush::Finish)
+                .map_err(|err| {
+                    SpringShipError::Io(io::Error::other(format!(
+                        "zlib-rs deflate finish failed: {}",
+                        err.as_str()
+                    )))
+                })?;
+            let produced = (deflater.total_out() - before_out) as usize;
+            framed.extend_from_slice(&scratch[..produced]);
+            match status {
+                zlib_rs::Status::StreamEnd => break,
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
+                    if produced == 0 {
+                        return Err(SpringShipError::Io(io::Error::other(
+                            "zlib-rs deflate stalled before stream end",
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
     Ok(framed)
+}
+
+/// Streaming `zlib-rs` RFC 1950 `Write` adapter used by [`SpringShipCatalog::append_streaming`]
+/// so streamed initial-state entries match [`encode_spring_payload`] byte-for-byte.
+struct ZlibRsStreamWriter<W: Write> {
+    inner: W,
+    deflater: zlib_rs::Deflate,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> ZlibRsStreamWriter<W> {
+    fn new(inner: W, level: u8) -> Self {
+        Self {
+            inner,
+            deflater: zlib_rs::Deflate::new(i32::from(level.min(9)), true, 15),
+            buf: vec![0u8; 64 * 1024],
+        }
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        loop {
+            let before_out = self.deflater.total_out();
+            let status = self
+                .deflater
+                .compress(&[], &mut self.buf, zlib_rs::DeflateFlush::Finish)
+                .map_err(|err| {
+                    io::Error::other(format!("zlib-rs deflate finish failed: {}", err.as_str()))
+                })?;
+            let produced = (self.deflater.total_out() - before_out) as usize;
+            if produced > 0 {
+                self.inner.write_all(&self.buf[..produced])?;
+            }
+            match status {
+                zlib_rs::Status::StreamEnd => return Ok(self.inner),
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
+                    if produced == 0 {
+                        return Err(io::Error::other("zlib-rs deflate stalled during finish"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<W: Write> Write for ZlibRsStreamWriter<W> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let total = buf.len();
+        while !buf.is_empty() {
+            let before_in = self.deflater.total_in();
+            let before_out = self.deflater.total_out();
+            let status = self
+                .deflater
+                .compress(buf, &mut self.buf, zlib_rs::DeflateFlush::NoFlush)
+                .map_err(|err| {
+                    io::Error::other(format!("zlib-rs deflate write failed: {}", err.as_str()))
+                })?;
+            let consumed = (self.deflater.total_in() - before_in) as usize;
+            let produced = (self.deflater.total_out() - before_out) as usize;
+            if produced > 0 {
+                self.inner.write_all(&self.buf[..produced])?;
+            }
+            buf = &buf[consumed..];
+            if consumed == 0 && produced == 0 && status != zlib_rs::Status::StreamEnd {
+                return Err(io::Error::other("zlib-rs deflate stalled during write"));
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// `Write` adapter counting the bytes accepted by `inner` (PRR-061 streaming appends).
@@ -1140,7 +1380,118 @@ fn decode_spring_payload_with_limit(
     }
 }
 
-fn zlib_inflate_bounded(
+pub(crate) fn zlib_inflate_bounded(
+    compressed: &[u8],
+    expected_len: Option<usize>,
+    max_uncompressed: usize,
+    block_num: u32,
+) -> Result<Vec<u8>, SpringShipError> {
+    if compressed.is_empty() {
+        return Err(SpringShipError::Corrupt(format!(
+            "empty zlib stream in Spring SHiP entry at block {block_num}"
+        )));
+    }
+    let effective_cap = match expected_len {
+        Some(expected) if expected <= max_uncompressed => expected,
+        Some(expected) => {
+            return Err(SpringShipError::Corrupt(format!(
+                "expected uncompressed size {expected} exceeds ceiling {max_uncompressed} at block {block_num}"
+            )));
+        }
+        None => max_uncompressed,
+    };
+
+    ZLIB_INFLATE_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let ZlibInflatePool { inflate, scratch } = &mut *pool;
+        inflate.reset(true);
+
+        let initial_cap = expected_len.unwrap_or(4096).min(64 * 1024);
+        let mut out = Vec::with_capacity(initial_cap);
+        let mut in_pos = 0usize;
+
+        loop {
+            let before_in = inflate.total_in();
+            let before_out = inflate.total_out();
+            let status = inflate
+                .decompress(
+                    &compressed[in_pos..],
+                    scratch,
+                    zlib_rs::InflateFlush::NoFlush,
+                )
+                .map_err(|err| {
+                    SpringShipError::Corrupt(format!(
+                        "zlib decompression failed at block {block_num}: {}",
+                        err.as_str()
+                    ))
+                })?;
+            let consumed = (inflate.total_in() - before_in) as usize;
+            let produced = (inflate.total_out() - before_out) as usize;
+            in_pos += consumed;
+
+            if out.len().saturating_add(produced) > effective_cap {
+                if expected_len.is_none() {
+                    // Leap 3 / EOSIO 2.0 record no uncompressed size: an entry above the inline
+                    // limit is not materialized (a decompression bomb is rejected the same way)
+                    // and has to be streamed (PRR-061).
+                    return Err(SpringShipError::EntryTooLargeForInline {
+                        block_num,
+                        len: (out.len().saturating_add(produced)) as u64,
+                        limit: effective_cap as u64,
+                    });
+                }
+                return Err(SpringShipError::Corrupt(format!(
+                    "zlib decompression bomb rejected at block {block_num}: output exceeded {effective_cap} byte limit"
+                )));
+            }
+            out.extend_from_slice(&scratch[..produced]);
+
+            match status {
+                zlib_rs::Status::StreamEnd => break,
+                zlib_rs::Status::Ok => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(SpringShipError::Corrupt(format!(
+                            "zlib decompression failed at block {block_num}: truncated zlib stream"
+                        )));
+                    }
+                }
+                zlib_rs::Status::BufError => {
+                    if in_pos >= compressed.len() {
+                        return Err(SpringShipError::Corrupt(format!(
+                            "zlib decompression failed at block {block_num}: truncated zlib stream"
+                        )));
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return Err(SpringShipError::Corrupt(format!(
+                            "zlib decompression failed at block {block_num}: stalled zlib stream"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(expected) = expected_len
+            && out.len() != expected
+        {
+            return Err(SpringShipError::Corrupt(format!(
+                "zlib decompressed length mismatch at block {block_num}: expected {expected}, got {}",
+                out.len()
+            )));
+        }
+        if inflate.total_in() != compressed.len() as u64 {
+            return Err(SpringShipError::Corrupt(format!(
+                "trailing bytes after zlib stream at block {block_num}: consumed {} of {} bytes",
+                inflate.total_in(),
+                compressed.len()
+            )));
+        }
+        Ok(out)
+    })
+}
+
+/// Reference `flate2` (`miniz_oxide`) bounded inflater retained for backend-parity tests.
+#[cfg(test)]
+fn zlib_inflate_bounded_flate2(
     compressed: &[u8],
     expected_len: Option<usize>,
     max_uncompressed: usize,
@@ -1179,9 +1530,6 @@ fn zlib_inflate_bounded(
 
     if out.len() > effective_cap {
         if expected_len.is_none() {
-            // Leap 3 / EOSIO 2.0 record no uncompressed size: an entry above the inline limit
-            // is not materialized (a decompression bomb is rejected the same way) and has to
-            // be streamed (PRR-061).
             return Err(SpringShipError::EntryTooLargeForInline {
                 block_num,
                 len: out.len() as u64,
@@ -1817,6 +2165,10 @@ pub struct SpringShipCatalog {
     max_inline_payload_bytes: usize,
     /// Counted uncompressed lengths of Leap 3 / EOSIO 2.0 entries (PRR-061).
     entry_len_cache: Arc<Mutex<EntryLenCache>>,
+    /// Lock-free incremental synced-prefix tracker for active `<stream>.log`.
+    active_prefix_evictor: ActivePrefixEvictor,
+    /// Per-catalog bounded FIFO advising `POSIX_FADV_DONTNEED` on sealed segments past recency.
+    page_cache_evictor: SealedSegmentEvictor,
     /// Test-only failpoint: the next append of this block number fails before writing.
     #[cfg(test)]
     fail_append_at: Option<u32>,
@@ -1915,6 +2267,17 @@ impl SpringShipCatalog {
             }
         }
 
+        let active_prefix_evictor = ActivePrefixEvictor::new(config.page_cache, 0);
+        let mut page_cache_evictor = SealedSegmentEvictor::new(config.page_cache);
+        if !read_only {
+            page_cache_evictor.seed_existing(
+                sealed
+                    .iter()
+                    .map(|seg| (seg.log_path.clone(), seg.log_bytes)),
+                0,
+            );
+        }
+
         let mut catalog = Self {
             stream,
             dir,
@@ -1944,6 +2307,8 @@ impl SpringShipCatalog {
             index_rebuilt,
             max_inline_payload_bytes: config.max_inline_payload_bytes,
             entry_len_cache: Arc::new(Mutex::new(EntryLenCache::default())),
+            active_prefix_evictor,
+            page_cache_evictor,
             #[cfg(test)]
             fail_append_at: None,
         };
@@ -2220,13 +2585,26 @@ impl SpringShipCatalog {
         record_buf.extend_from_slice(&entry_start_offset.to_le_bytes());
 
         // Single buffered write to `.log`, optional sync_data, then 8B `.index` write.
+        let new_log_end = entry_start_offset + (total_entry_len as u64);
         {
             let log_file = self.active_log_mut()?;
             log_file.seek(SeekFrom::Start(entry_start_offset))?;
             log_file.write_all(&record_buf)?;
             if sync {
                 log_file.sync_data()?;
+                record_durable_sync_for_test(log_file);
             }
+        }
+        if sync
+            && self.active_prefix_evictor.is_enabled()
+            && let Some(log_file) = self.active_log.as_ref()
+        {
+            let active_log_path = self.dir.join(self.stream.active_log_filename());
+            self.active_prefix_evictor.advise_synced_prefix(
+                log_file,
+                new_log_end,
+                Some(&active_log_path),
+            );
         }
         self.commit_written_entry(block_num, entry_start_offset, total_entry_len as u64, sync)
     }
@@ -2272,7 +2650,7 @@ impl SpringShipCatalog {
             sub_header[0..4].copy_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
             log_file.write_all(&sub_header)?;
             let compressed = CountingWriter::new(BufWriter::with_capacity(1 << 20, &mut *log_file));
-            let mut encoder = ZlibEncoder::new(compressed, Compression::new(u32::from(level)));
+            let mut encoder = ZlibRsStreamWriter::new(compressed, level);
             let uncompressed = {
                 let mut raw = CountingWriter::new(&mut encoder);
                 write_payload(&mut raw)?;
@@ -2298,6 +2676,7 @@ impl SpringShipCatalog {
             log_file.write_all(&entry_start_offset.to_le_bytes())?;
             if sync {
                 log_file.sync_data()?;
+                record_durable_sync_for_test(log_file);
             }
             Ok((uncompressed, payload_size))
         })();
@@ -2310,6 +2689,21 @@ impl SpringShipCatalog {
                 return Err(err);
             }
         };
+        if sync
+            && self.active_prefix_evictor.is_enabled()
+            && let Some(log_file) = self.active_log.as_ref()
+        {
+            let new_log_end = entry_start_offset
+                + (SPRING_LOG_HEADER_BYTES as u64)
+                + payload_size
+                + (SPRING_ENTRY_TRAILER_BYTES as u64);
+            let active_log_path = self.dir.join(self.stream.active_log_filename());
+            self.active_prefix_evictor.advise_synced_prefix(
+                log_file,
+                new_log_end,
+                Some(&active_log_path),
+            );
+        }
         let entry_len =
             SPRING_LOG_HEADER_BYTES as u64 + payload_size + SPRING_ENTRY_TRAILER_BYTES as u64;
         self.commit_written_entry(block_num, entry_start_offset, entry_len, sync)?;
@@ -2484,13 +2878,57 @@ impl SpringShipCatalog {
         Ok(removed)
     }
 
+    /// Returns exact durable on-disk file sizes for offline repack `--resume` checkpointing.
+    #[must_use]
+    pub(crate) fn watermark_snapshot(&self) -> SpringShipCatalogWatermarkSnapshot {
+        let (active_first_block, active_last_block, active_log_bytes, active_index_bytes) =
+            if self.active_begin > 0 && self.active_end > self.active_begin {
+                (
+                    self.active_begin,
+                    self.active_end - 1,
+                    self.active_log_bytes,
+                    self.active_index_bytes,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+        let retained_segments = self
+            .sealed
+            .iter()
+            .map(|seg| {
+                (
+                    seg.start_block,
+                    seg.end_block,
+                    seg.log_bytes,
+                    seg.index_bytes,
+                )
+            })
+            .collect();
+        SpringShipCatalogWatermarkSnapshot {
+            active_first_block,
+            active_last_block,
+            active_log_bytes,
+            active_index_bytes,
+            retained_segments,
+        }
+    }
+
     /// Durably flushes active `.log` and `.index` to disk.
     pub fn sync_all(&self) -> Result<(), SpringShipError> {
         if let Some(log) = self.active_log.as_ref() {
-            log.sync_data()?;
+            log.sync_all()?;
+            record_durable_sync_for_test(log);
+            if self.active_prefix_evictor.is_enabled() {
+                let active_log_path = self.dir.join(self.stream.active_log_filename());
+                self.active_prefix_evictor.advise_synced_prefix(
+                    log,
+                    self.active_log_bytes,
+                    Some(&active_log_path),
+                );
+            }
         }
         if let Some(idx) = self.active_index.as_ref() {
-            idx.sync_data()?;
+            idx.sync_all()?;
         }
         Ok(())
     }
@@ -2699,6 +3137,307 @@ impl SpringShipCatalog {
         Ok(Some((hdr.block_id, framed_and_trailer)))
     }
 
+    /// Reads up to `count` contiguous still-compressed framed payloads starting at `first_bn`
+    /// using batched index + contiguous log slab `pread`s (1 index read + 1 log read per segment
+    /// run when entries are laid out sequentially within 16 MiB), falling back transparently to
+    /// `read_entry_framed` for non-contiguous or oversized runs.
+    #[allow(clippy::type_complexity)]
+    pub fn read_entries_batch_framed(
+        &self,
+        first_bn: u32,
+        count: u32,
+    ) -> Result<Vec<Option<(Checksum256, Vec<u8>)>>, SpringShipError> {
+        const MAX_SLAB_BYTES: u64 = 16 * 1024 * 1024;
+        let mut results = Vec::with_capacity(count as usize);
+        if count == 0 {
+            return Ok(results);
+        }
+        let begin = self.begin_block();
+        let end = self.end_block();
+        if begin == 0 {
+            results.resize(count as usize, None);
+            return Ok(results);
+        }
+
+        let mut remaining = count;
+        let mut cur = first_bn;
+        while remaining > 0 {
+            if cur < begin || cur >= end {
+                results.push(None);
+                cur = cur.saturating_add(1);
+                remaining -= 1;
+                continue;
+            }
+
+            // Identify a contiguous run within either the active segment or a single sealed segment.
+            let in_active =
+                self.active_begin > 0 && cur >= self.active_begin && cur < self.active_end;
+            if in_active {
+                let run_len = remaining.min(self.active_end - cur);
+                let effective_end = if self.active_pruned {
+                    self.active_log_bytes
+                        .saturating_sub(SPRING_PRUNED_FILE_TRAILER_BYTES as u64)
+                } else {
+                    self.active_log_bytes
+                };
+                let has_next_in_seg = cur.saturating_add(run_len) < self.active_end;
+                let idx_count = (run_len as usize) + usize::from(has_next_in_seg);
+                let mut idx_bytes = vec![0u8; idx_count * SPRING_INDEX_ENTRY_BYTES];
+                let slot0 = u64::from(cur - self.active_index_begin);
+                let idx_ok = read_exact_at_shared(
+                    self.active_index_ref()?,
+                    #[cfg(not(unix))]
+                    &self.active_read_lock,
+                    slot0 * (SPRING_INDEX_ENTRY_BYTES as u64),
+                    &mut idx_bytes,
+                )
+                .is_ok();
+                if idx_ok {
+                    let offsets: Vec<u64> = idx_bytes
+                        .as_chunks::<SPRING_INDEX_ENTRY_BYTES>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from_le_bytes(*c))
+                        .collect();
+                    let slab_end = if has_next_in_seg {
+                        offsets[run_len as usize]
+                    } else {
+                        effective_end
+                    };
+                    if let Some(parsed) = self.try_read_slab_entries(
+                        cur,
+                        &offsets[..run_len as usize],
+                        slab_end,
+                        effective_end,
+                        MAX_SLAB_BYTES,
+                        |off, buf| {
+                            read_exact_at_shared(
+                                self.active_log_ref()?,
+                                #[cfg(not(unix))]
+                                &self.active_read_lock,
+                                off,
+                                buf,
+                            )
+                        },
+                    )? {
+                        results.extend(parsed.into_iter().map(Some));
+                        cur = cur.saturating_add(run_len);
+                        remaining -= run_len;
+                        continue;
+                    }
+                }
+                for offset in 0..run_len {
+                    results.push(self.read_entry_framed(cur.saturating_add(offset))?);
+                }
+                cur = cur.saturating_add(run_len);
+                remaining -= run_len;
+                continue;
+            }
+
+            let seg_idx = self
+                .sealed
+                .binary_search_by(|seg| {
+                    if cur < seg.start_block {
+                        std::cmp::Ordering::Greater
+                    } else if cur > seg.end_block {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .ok();
+            let Some(seg_idx) = seg_idx else {
+                results.push(None);
+                cur = cur.saturating_add(1);
+                remaining -= 1;
+                continue;
+            };
+            let seg = &self.sealed[seg_idx];
+            let seg_run_avail = seg.end_block - cur + 1;
+            let run_len = remaining.min(seg_run_avail);
+            let effective_end = if seg.is_pruned {
+                seg.log_bytes
+                    .saturating_sub(SPRING_PRUNED_FILE_TRAILER_BYTES as u64)
+            } else {
+                seg.log_bytes
+            };
+            let has_next_in_seg = cur.saturating_add(run_len) <= seg.end_block;
+
+            let offsets_opt: Option<Vec<u64>> =
+                if let Some(fallback) = seg.fallback_offsets.as_ref() {
+                    let rel0 = (cur - seg.start_block) as usize;
+                    let need = (run_len as usize) + usize::from(has_next_in_seg);
+                    fallback.get(rel0..rel0 + need).map(|s| s.to_vec())
+                } else {
+                    let slot0 = u64::from(cur - seg.index_begin_block);
+                    let idx_count = (run_len as usize) + usize::from(has_next_in_seg);
+                    let mut idx_bytes = vec![0u8; idx_count * SPRING_INDEX_ENTRY_BYTES];
+                    let idx_fd = {
+                        let mut pool = self
+                            .fd_pool
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        pool.get_or_open(&seg.index_path)?
+                    };
+                    if idx_fd
+                        .read_exact_at(slot0 * (SPRING_INDEX_ENTRY_BYTES as u64), &mut idx_bytes)
+                        .is_ok()
+                    {
+                        Some(
+                            idx_bytes
+                                .as_chunks::<SPRING_INDEX_ENTRY_BYTES>()
+                                .0
+                                .iter()
+                                .map(|c| u64::from_le_bytes(*c))
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+
+            if let Some(offsets) = offsets_opt {
+                let slab_end = if has_next_in_seg {
+                    offsets[run_len as usize]
+                } else {
+                    effective_end
+                };
+                let log_fd = {
+                    let mut pool = self
+                        .fd_pool
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pool.get_or_open(&seg.log_path)?
+                };
+                if let Some(parsed) = self.try_read_slab_entries(
+                    cur,
+                    &offsets[..run_len as usize],
+                    slab_end,
+                    effective_end,
+                    MAX_SLAB_BYTES,
+                    |off, buf| log_fd.read_exact_at(off, buf),
+                )? {
+                    results.extend(parsed.into_iter().map(Some));
+                    cur = cur.saturating_add(run_len);
+                    remaining -= run_len;
+                    continue;
+                }
+            }
+
+            for offset in 0..run_len {
+                results.push(self.read_entry_framed(cur.saturating_add(offset))?);
+            }
+            cur = cur.saturating_add(run_len);
+            remaining -= run_len;
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn try_read_slab_entries<F>(
+        &self,
+        first_bn: u32,
+        offsets: &[u64],
+        slab_end: u64,
+        effective_log_end: u64,
+        max_slab_bytes: u64,
+        read_log: F,
+    ) -> Result<Option<Vec<(Checksum256, Vec<u8>)>>, SpringShipError>
+    where
+        F: Fn(u64, &mut [u8]) -> Result<(), SpringShipError>,
+    {
+        if offsets.is_empty() || slab_end > effective_log_end {
+            return Ok(None);
+        }
+        let base = offsets[0];
+        if slab_end <= base || slab_end - base > max_slab_bytes {
+            return Ok(None);
+        }
+        for i in 0..offsets.len() {
+            let next = if i + 1 < offsets.len() {
+                offsets[i + 1]
+            } else {
+                slab_end
+            };
+            if offsets[i] < base
+                || next <= offsets[i]
+                || next - offsets[i] < (SPRING_LOG_HEADER_BYTES + SPRING_ENTRY_TRAILER_BYTES) as u64
+            {
+                return Ok(None);
+            }
+        }
+        let slab_len = (slab_end - base) as usize;
+        let mut slab = vec![0u8; slab_len];
+        read_log(base, &mut slab)?;
+
+        let mut out = Vec::with_capacity(offsets.len());
+        for (i, &off) in offsets.iter().enumerate() {
+            let block_num = first_bn.saturating_add(i as u32);
+            let rel = (off - base) as usize;
+            let hdr_slice: [u8; SPRING_LOG_HEADER_BYTES] = slab[rel..rel + SPRING_LOG_HEADER_BYTES]
+                .try_into()
+                .expect("56 bytes");
+            let hdr = SpringLogHeader::decode(&hdr_slice);
+            let actual_bn = hdr.validate_in_log(off, effective_log_end, off == 0)?;
+            if actual_bn != block_num {
+                return Err(SpringShipError::Corrupt(format!(
+                    "{}: header block_num {actual_bn} != requested {block_num}",
+                    self.stream.name()
+                )));
+            }
+            if hdr.payload_size > self.max_inline_payload_bytes as u64 {
+                return Err(SpringShipError::EntryTooLargeForInline {
+                    block_num,
+                    len: hdr.payload_size,
+                    limit: self.max_inline_payload_bytes as u64,
+                });
+            }
+            let total = hdr.total_entry_bytes().ok_or_else(|| {
+                SpringShipError::Corrupt(format!(
+                    "{}: entry length overflow at block {block_num}",
+                    self.stream.name()
+                ))
+            })?;
+            let end = off.checked_add(total).ok_or_else(|| {
+                SpringShipError::Corrupt(format!(
+                    "{}: entry end offset overflow at block {block_num}",
+                    self.stream.name()
+                ))
+            })?;
+            if end > effective_log_end {
+                return Err(SpringShipError::Corrupt(format!(
+                    "{}: entry at block {block_num} extends past log end ({end} > {effective_log_end})",
+                    self.stream.name(),
+                )));
+            }
+            if end > slab_end {
+                // Non-contiguous index entry whose payload extends past the slab; fall back.
+                return Ok(None);
+            }
+            let payload_len = usize::try_from(hdr.payload_size).map_err(|_| {
+                SpringShipError::Corrupt(format!(
+                    "{}: payload_size exceeds usize at block {block_num}",
+                    self.stream.name()
+                ))
+            })?;
+            let payload_start = rel + SPRING_LOG_HEADER_BYTES;
+            let payload_end = payload_start + payload_len;
+            let trailing_pos = u64::from_le_bytes(
+                slab[payload_end..payload_end + SPRING_ENTRY_TRAILER_BYTES]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
+            if trailing_pos != off {
+                return Err(SpringShipError::Corrupt(format!(
+                    "{}: trailing offset {trailing_pos} != entry start {off} at block {block_num}",
+                    self.stream.name(),
+                )));
+            }
+            out.push((hdr.block_id, slab[payload_start..payload_end].to_vec()));
+        }
+        Ok(Some(out))
+    }
+
     // ---- Internal helpers ----
 
     fn ensure_writable(&self) -> Result<(), SpringShipError> {
@@ -2826,15 +3565,14 @@ impl SpringShipCatalog {
         } else {
             let slot = u64::from(block_num - seg.index_begin_block);
             let mut buf = [0u8; SPRING_INDEX_ENTRY_BYTES];
-            let mut pool = self
-                .fd_pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pool.read_exact_at(
-                &seg.index_path,
-                slot * (SPRING_INDEX_ENTRY_BYTES as u64),
-                &mut buf,
-            )?;
+            let fd = {
+                let mut pool = self
+                    .fd_pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pool.get_or_open(&seg.index_path)?
+            };
+            fd.read_exact_at(slot * (SPRING_INDEX_ENTRY_BYTES as u64), &mut buf)?;
             u64::from_le_bytes(buf)
         };
         let effective_end = if seg.is_pruned {
@@ -2883,11 +3621,14 @@ impl SpringShipCatalog {
                 buf,
             ),
             BlockSource::Sealed(path) => {
-                let mut pool = self
-                    .fd_pool
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                pool.read_exact_at(path, offset, buf)
+                let fd = {
+                    let mut pool = self
+                        .fd_pool
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pool.get_or_open(path)?
+                };
+                fd.read_exact_at(offset, buf)
             }
         }
     }
@@ -2906,18 +3647,6 @@ impl SpringShipCatalog {
 
         fs::create_dir_all(&self.retained_dir)?;
 
-        // Durable flush before closing handles.
-        if let Some(log) = self.active_log.as_ref() {
-            log.sync_all()?;
-        }
-        if let Some(idx) = self.active_index.as_ref() {
-            idx.sync_all()?;
-        }
-
-        // CRITICAL (Windows): drop active handles BEFORE renaming.
-        self.active_log = None;
-        self.active_index = None;
-
         let active_log_path = self.dir.join(self.stream.active_log_filename());
         let active_index_path = self.dir.join(self.stream.active_index_filename());
         let dst_log_path = self.retained_dir.join(format_segment_filename(
@@ -2932,10 +3661,28 @@ impl SpringShipCatalog {
             end,
             "index",
         ));
+        let advise_now = self.page_cache_evictor.advises_immediately();
+        let remaining_seal = self.active_prefix_evictor.remaining_range_for_seal();
+
+        // Durable flush before closing handles.
+        if let Some(log) = self.active_log.as_ref() {
+            log.sync_all()?;
+            record_durable_sync_for_test(log);
+            if advise_now {
+                advise_remaining_file(log, remaining_seal, Some(&dst_log_path));
+            }
+        }
+        if let Some(idx) = self.active_index.as_ref() {
+            idx.sync_all()?;
+        }
+
+        // CRITICAL (Windows): drop active handles BEFORE renaming.
+        self.active_log = None;
+        self.active_index = None;
 
         // Crash-safe rename order: `.log` first, then `.index`.
-        move_file_with_cross_fs_fallback(&active_log_path, &dst_log_path)?;
-        move_file_with_cross_fs_fallback(&active_index_path, &dst_index_path)?;
+        move_file_with_cross_fs_fallback(&active_log_path, &dst_log_path, advise_now)?;
+        move_file_with_cross_fs_fallback(&active_index_path, &dst_index_path, false)?;
 
         // Open fresh empty active handles.
         let new_log = open_rw_file(&active_log_path)?;
@@ -2948,11 +3695,12 @@ impl SpringShipCatalog {
         self.active_log_bytes = 0;
         self.active_index_bytes = 0;
         self.active_fallback_offsets = None;
+        self.active_prefix_evictor.reset();
 
         self.sealed.push(SealedSegmentMeta {
             start_block: start,
             end_block: end,
-            log_path: dst_log_path,
+            log_path: dst_log_path.clone(),
             index_path: dst_index_path,
             log_bytes,
             index_bytes,
@@ -2960,6 +3708,10 @@ impl SpringShipCatalog {
             index_begin_block,
             fallback_offsets: None,
         });
+        if !advise_now {
+            self.page_cache_evictor
+                .record_sealed_file(dst_log_path, remaining_seal);
+        }
         Ok(())
     }
 
@@ -2986,7 +3738,8 @@ impl SpringShipCatalog {
         Ok(())
     }
 
-    fn evict_sealed_segment(&self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
+    fn evict_sealed_segment(&mut self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
+        let remaining_warm = self.page_cache_evictor.remove_path(&seg.log_path);
         {
             let mut pool = self
                 .fd_pool
@@ -3008,9 +3761,17 @@ impl SpringShipCatalog {
                 seg.end_block,
                 "index",
             ));
-            move_file_with_cross_fs_fallback(&seg.log_path, &dst_log)?;
+            let advise_archive = self.page_cache_evictor.is_enabled();
+            let log_copied =
+                move_file_with_cross_fs_fallback(&seg.log_path, &dst_log, advise_archive)?;
+            if advise_archive
+                && !log_copied
+                && let Some(remaining) = remaining_warm
+            {
+                advise_remaining_path(&dst_log, remaining);
+            }
             if seg.index_path.exists() {
-                move_file_with_cross_fs_fallback(&seg.index_path, &dst_index)?;
+                let _ = move_file_with_cross_fs_fallback(&seg.index_path, &dst_index, false)?;
             }
         } else {
             remove_file_if_exists(&seg.log_path)?;
@@ -3020,7 +3781,8 @@ impl SpringShipCatalog {
         Ok(())
     }
 
-    fn evict_and_delete_sealed(&self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
+    fn evict_and_delete_sealed(&mut self, seg: &SealedSegmentMeta) -> Result<(), SpringShipError> {
+        let _ = self.page_cache_evictor.remove_path(&seg.log_path);
         {
             let mut pool = self
                 .fd_pool
@@ -3038,11 +3800,13 @@ impl SpringShipCatalog {
         &mut self,
         seg: SealedSegmentMeta,
     ) -> Result<(), SpringShipError> {
+        let _ = self.page_cache_evictor.remove_path(&seg.log_path);
         if seg.is_pruned {
             return Err(SpringShipError::ReadOnly(
                 "cannot un-rotate a pruned sealed segment into writable active log",
             ));
         }
+        self.active_prefix_evictor.reset();
         {
             let mut pool = self
                 .fd_pool
@@ -3060,8 +3824,8 @@ impl SpringShipCatalog {
         remove_file_if_exists(&active_log_path)?;
         remove_file_if_exists(&active_index_path)?;
 
-        move_file_with_cross_fs_fallback(&seg.log_path, &active_log_path)?;
-        move_file_with_cross_fs_fallback(&seg.index_path, &active_index_path)?;
+        move_file_with_cross_fs_fallback(&seg.log_path, &active_log_path, false)?;
+        move_file_with_cross_fs_fallback(&seg.index_path, &active_index_path, false)?;
 
         self.active_log = Some(open_rw_file(&active_log_path)?);
         self.active_index = Some(open_rw_file(&active_index_path)?);
@@ -3092,6 +3856,7 @@ impl SpringShipCatalog {
         self.active_log_bytes = 0;
         self.active_index_bytes = 0;
         self.active_fallback_offsets = None;
+        self.active_prefix_evictor.reset();
         Ok(())
     }
 
@@ -3156,6 +3921,7 @@ impl SpringShipCatalog {
                 idx.sync_all()?;
             }
             self.active_log_bytes = new_last_end;
+            self.active_prefix_evictor.clamp_on_truncate(new_last_end);
         } else {
             // Non-monotonic Spring fork log fallback: resize `.index` only; dead fork bytes remain.
             let idx = self.active_index_mut()?;
@@ -4840,6 +5606,115 @@ impl SpringShipStore {
         }))
     }
 
+    /// Reads up to `count` contiguous still-compressed blocks starting at `first_bn` using
+    /// batched sequential slab I/O per catalog, avoiding per-block `get_prev_block_id` syscalls
+    /// inside the batch.
+    pub fn read_block_streams_batch_framed(
+        &self,
+        first_bn: u32,
+        count: u32,
+        mask: SpringStreamMask,
+        resolve_first_prev_id: bool,
+    ) -> Result<Vec<Option<SpringFramedBlock>>, SpringShipError> {
+        let traces_batch = if mask.contains(SpringStreamMask::TRACES)
+            && let Some(cat) = self.traces.as_ref()
+        {
+            Some(cat.read_entries_batch_framed(first_bn, count)?)
+        } else {
+            None
+        };
+        let deltas_batch = if mask.contains(SpringStreamMask::DELTAS)
+            && let Some(cat) = self.deltas.as_ref()
+        {
+            Some(cat.read_entries_batch_framed(first_bn, count)?)
+        } else {
+            None
+        };
+        let finality_batch = if mask.contains(SpringStreamMask::FINALITY_DATA)
+            && let Some(cat) = self.finality.as_ref()
+        {
+            Some(cat.read_entries_batch_framed(first_bn, count)?)
+        } else {
+            None
+        };
+
+        let mut traces_iter = traces_batch.map(Vec::into_iter);
+        let mut deltas_iter = deltas_batch.map(Vec::into_iter);
+        let mut finality_iter = finality_batch.map(Vec::into_iter);
+
+        let mut out = Vec::with_capacity(count as usize);
+        let mut prev_id_in_batch: Option<Checksum256> = None;
+
+        for i in 0..count {
+            let block_num = first_bn.saturating_add(i);
+            let mut block_id: Option<Checksum256> = None;
+            let mut traces = None;
+            let mut deltas = None;
+            let mut finality_data = None;
+
+            let mut merge_id = |id: Checksum256| -> Result<(), SpringShipError> {
+                if let Some(prev) = block_id {
+                    if prev != id {
+                        return Err(SpringShipError::BlockIdMismatch {
+                            block_num,
+                            expected: prev,
+                            actual: id,
+                        });
+                    }
+                } else {
+                    block_id = Some(id);
+                }
+                Ok(())
+            };
+
+            if let Some(Some((id, bytes))) = traces_iter.as_mut().and_then(Iterator::next) {
+                merge_id(id)?;
+                traces = Some(bytes);
+            }
+            if let Some(Some((id, bytes))) = deltas_iter.as_mut().and_then(Iterator::next) {
+                merge_id(id)?;
+                deltas = Some(bytes);
+            }
+            if let Some(Some((id, bytes))) = finality_iter.as_mut().and_then(Iterator::next) {
+                merge_id(id)?;
+                finality_data = Some(bytes);
+            }
+
+            let Some(block_id) = (match block_id {
+                Some(id) => Some(id),
+                None => self.get_block_id(block_num)?,
+            }) else {
+                prev_id_in_batch = None;
+                out.push(None);
+                continue;
+            };
+
+            let prev_block_id = if i == 0 {
+                if resolve_first_prev_id {
+                    self.get_prev_block_id(block_num)?
+                } else {
+                    None
+                }
+            } else if prev_id_in_batch.is_some() {
+                prev_id_in_batch
+            } else {
+                self.get_prev_block_id(block_num)?
+            };
+            prev_id_in_batch = Some(block_id);
+            out.push(Some(SpringFramedBlock {
+                block_num,
+                block_id,
+                prev_block_id,
+                traces,
+                deltas,
+                finality_data,
+                max_inline: self.max_inline_payload_bytes,
+            }));
+        }
+
+        Ok(out)
+    }
+
     /// Opens dedicated-handle [`SpringEntrySource`]s for the streams in `mask` of `block_num`
     /// without reading payloads (PRR-061), checking that every catalog agrees on the block id.
     /// Used for entries above the inline limit: the caller releases its lock, then counts,
@@ -5049,6 +5924,39 @@ impl SpringShipStore {
             cat.validate_truncate_from(from_block_num)?;
         }
         Ok(())
+    }
+
+    /// Returns exact durable on-disk file sizes across all three catalogs (`[traces, deltas,
+    /// finality]`) for offline repack `--resume` checkpointing.
+    #[must_use]
+    pub(crate) fn watermark_snapshot(&self) -> [SpringShipCatalogWatermarkSnapshot; 3] {
+        [
+            self.traces.as_ref().map_or_else(
+                SpringShipCatalogWatermarkSnapshot::empty,
+                SpringShipCatalog::watermark_snapshot,
+            ),
+            self.deltas.as_ref().map_or_else(
+                SpringShipCatalogWatermarkSnapshot::empty,
+                SpringShipCatalog::watermark_snapshot,
+            ),
+            self.finality.as_ref().map_or_else(
+                SpringShipCatalogWatermarkSnapshot::empty,
+                SpringShipCatalog::watermark_snapshot,
+            ),
+        ]
+    }
+
+    /// Returns `(total_truncated_tail_bytes, any_index_rebuilt)` observed when opening catalogs.
+    #[must_use]
+    pub(crate) fn recovery_counts(&self) -> (u64, bool) {
+        let mut truncated = 0u64;
+        let mut rebuilt = false;
+        for cat in self.all_catalogs() {
+            let st = cat.stats();
+            truncated = truncated.saturating_add(st.truncated_tail_bytes);
+            rebuilt |= st.index_rebuilt;
+        }
+        (truncated, rebuilt)
     }
 
     /// Durably flushes all open catalogs to disk.
@@ -5897,6 +6805,7 @@ mod tests {
             max_open_segment_handles: 8,
             tail_recovery: TailRecoveryMode::Bounded,
             max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
+            page_cache: SealedPageCachePolicy::default(),
         };
 
         {
@@ -7972,5 +8881,449 @@ mod prr061_reader_tests {
         ));
         let source = cat.open_entry_source(1).unwrap().expect("present");
         assert_eq!(source.uncompressed_len().unwrap(), total as u64);
+    }
+
+    #[test]
+    fn zlib_rs_and_flate2_agree_on_valid_and_adversarial_corpus() {
+        let random_64k: Vec<u8> = (0u32..65_536)
+            .map(|i| ((i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)) >> 24) as u8)
+            .collect();
+        let structured_128k: Vec<u8> = (0u32..131_072)
+            .map(|i| b"eosio.token:transfer:accounts:balance:"[(i % 38) as usize])
+            .collect();
+        let inputs: Vec<&[u8]> = vec![
+            b"",
+            b"a",
+            b"spring-ship-zlib-parity",
+            &[0x42u8; 4096],
+            &random_64k,
+            &structured_128k,
+        ];
+
+        // 1. Valid corpus across levels 0..=9 compressed by both zlib-rs and flate2.
+        for input in &inputs {
+            for level in 0u8..=9 {
+                let framed_rs = encode_spring_payload(input, level).expect("zlib-rs encode");
+                let comp_rs = &framed_rs[12..];
+                let dec_rs = zlib_inflate_bounded(comp_rs, Some(input.len()), 256 * 1024, 1)
+                    .expect("zlib-rs decode");
+                let dec_flate2 =
+                    zlib_inflate_bounded_flate2(comp_rs, Some(input.len()), 256 * 1024, 1)
+                        .expect("flate2 decode");
+                assert_eq!(dec_rs, *input);
+                assert_eq!(dec_flate2, *input);
+
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(level)));
+                enc.write_all(input).unwrap();
+                let comp_flate2 = enc.finish().unwrap();
+                let dec_rs2 = zlib_inflate_bounded(&comp_flate2, Some(input.len()), 256 * 1024, 1)
+                    .expect("zlib-rs decode of flate2 stream");
+                let dec_flate2_2 =
+                    zlib_inflate_bounded_flate2(&comp_flate2, Some(input.len()), 256 * 1024, 1)
+                        .expect("flate2 decode of flate2 stream");
+                assert_eq!(dec_rs2, *input);
+                assert_eq!(dec_flate2_2, *input);
+            }
+        }
+
+        // 2. Shared adversarial corpus — zlib-rs and flate2 MUST both reject every invalid input.
+        let sample = b"spring-ship-zlib-adversarial-sample-0123456789";
+        let valid_comp = encode_spring_payload(sample, 6).unwrap()[12..].to_vec();
+
+        // Empty
+        assert!(zlib_inflate_bounded(&[], None, 4096, 1).is_err());
+        assert!(zlib_inflate_bounded_flate2(&[], None, 4096, 1).is_err());
+
+        // Every truncated prefix
+        for cut in 1..valid_comp.len() {
+            assert!(
+                zlib_inflate_bounded(&valid_comp[..cut], None, 4096, 1).is_err(),
+                "zlib-rs must reject truncated prefix cut={cut}"
+            );
+            assert!(
+                zlib_inflate_bounded_flate2(&valid_comp[..cut], None, 4096, 1).is_err(),
+                "flate2 must reject truncated prefix cut={cut}"
+            );
+        }
+
+        // Corrupt header, corrupt body, bad Adler-32, trailing byte, concatenated streams
+        let mut bad_hdr = valid_comp.clone();
+        bad_hdr[0] ^= 0xFF;
+        let mut bad_adler = valid_comp.clone();
+        *bad_adler.last_mut().unwrap() ^= 0x01;
+        let mut trailing = valid_comp.clone();
+        trailing.push(0xAA);
+        let mut concat = valid_comp.clone();
+        concat.extend_from_slice(&valid_comp);
+
+        for bad in [&bad_hdr[..], &bad_adler[..], &trailing[..], &concat[..]] {
+            assert!(zlib_inflate_bounded(bad, None, 4096, 1).is_err());
+            assert!(zlib_inflate_bounded_flate2(bad, None, 4096, 1).is_err());
+        }
+
+        // Length mismatches
+        for exp in [Some(sample.len() - 1), Some(sample.len() + 1), Some(8192)] {
+            assert!(zlib_inflate_bounded(&valid_comp, exp, 4096, 1).is_err());
+            assert!(zlib_inflate_bounded_flate2(&valid_comp, exp, 4096, 1).is_err());
+        }
+
+        // Bomb: expected_len = Some -> Corrupt; expected_len = None -> EntryTooLargeForInline.
+        let bomb_comp = encode_spring_payload(&vec![0u8; 256 * 1024], 1).unwrap()[12..].to_vec();
+        assert!(matches!(
+            zlib_inflate_bounded(&bomb_comp, Some(1024), 4096, 7),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert!(matches!(
+            zlib_inflate_bounded_flate2(&bomb_comp, Some(1024), 4096, 7),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert!(matches!(
+            zlib_inflate_bounded(&bomb_comp, None, 4096, 7),
+            Err(SpringShipError::EntryTooLargeForInline { block_num: 7, .. })
+        ));
+        assert!(matches!(
+            zlib_inflate_bounded_flate2(&bomb_comp, None, 4096, 7),
+            Err(SpringShipError::EntryTooLargeForInline { block_num: 7, .. })
+        ));
+    }
+
+    #[test]
+    fn batched_slab_reader_matches_single_block_reads_across_segments_and_missing_ranges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SpringShipStoreConfig {
+            catalog: SpringShipCatalogConfig {
+                stride: 10,
+                compression_level: 1,
+                ..SpringShipCatalogConfig::default()
+            },
+            store_traces: true,
+            store_deltas: true,
+            store_finality_data: true,
+        };
+        {
+            let mut store = SpringShipStore::open_rw(tmp.path(), cfg.clone()).unwrap();
+            let mut prev = None;
+            for bn in 1u32..=25 {
+                let mut bid_bytes = [bn as u8; 32];
+                bid_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let bid = Checksum256::from_bytes(bid_bytes);
+                let rec = ShipBlockRecord {
+                    block_num: bn,
+                    block_id: bid,
+                    prev_block_id: prev,
+                    raw_block: None,
+                    traces: Some(vec![bn as u8; 128 + (bn as usize * 7)]),
+                    deltas: Some(vec![(bn.wrapping_mul(3)) as u8; 256 + (bn as usize * 11)]),
+                    finality_data: Some(vec![0xF0; 48]),
+                };
+                store
+                    .append_with_sync(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn,
+                            block_id: bid,
+                        },
+                        false,
+                    )
+                    .unwrap();
+                prev = Some(bid);
+            }
+            store.sync_all().unwrap();
+        }
+
+        let ro = SpringShipStore::open_ro(tmp.path(), cfg).unwrap();
+        // Batch spanning 2 rotated segments [1..=10], [11..=20], active [21..=25], and missing 26..=28.
+        let batch = ro
+            .read_block_streams_batch_framed(1, 28, SpringStreamMask::ALL, true)
+            .unwrap();
+        assert_eq!(batch.len(), 28);
+        for (i, item) in batch.into_iter().enumerate() {
+            let bn = (i as u32) + 1;
+            let expected = ro.get_block(bn).unwrap();
+            let got = item.map(|f| f.decode()).transpose().unwrap();
+            assert_eq!(got, expected, "mismatch at block {bn}");
+        }
+    }
+
+    #[test]
+    fn spring_ship_page_cache_advice_respects_recency_window_and_cross_fs_copy() {
+        use crate::page_cache::{
+            PAGE_CACHE_ALIGN_BYTES, durable_sync_count_for_path_for_test, file_identity_of_path,
+            reset_advice_log_for_test, take_advice_log_for_test,
+        };
+
+        let append_range = |cat: &mut SpringShipCatalog, start: u32, end: u32| {
+            for bn in start..=end {
+                let mut bid_bytes = [bn as u8; 32];
+                bid_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let bid = Checksum256::from_bytes(bid_bytes);
+                cat.append_with_sync(bn, bid, &[bn as u8; 64], true)
+                    .unwrap();
+            }
+        };
+
+        // 0. Default config is disabled: zero advice calls.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 4,
+                ..SpringShipCatalogConfig::default()
+            };
+            assert!(!cfg.page_cache.evict_sealed_page_cache);
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::FinalityDataHistory, cfg)
+                    .unwrap();
+
+            reset_advice_log_for_test();
+            append_range(&mut cat, 1, 16);
+            assert!(take_advice_log_for_test().is_empty());
+        }
+
+        // 1. N = 0: advises first sealed segment data file immediately post-sync (tiny .index skipped).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 4,
+                page_cache: SealedPageCachePolicy::immediate(),
+                ..SpringShipCatalogConfig::default()
+            };
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg)
+                    .unwrap();
+
+            reset_advice_log_for_test();
+            append_range(&mut cat, 1, 3);
+            assert!(take_advice_log_for_test().is_empty());
+
+            let active_log_path = tmp.path().join("trace_history.log");
+            let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
+            append_range(&mut cat, 4, 4);
+            let log = take_advice_log_for_test();
+            assert_eq!(log.len(), 1);
+            assert_eq!(
+                log[0].file_id,
+                file_identity_of_path(&tmp.path().join("retained").join("trace_history-1-4.log"))
+            );
+            assert!(log[0].file_sync_count > syncs_before);
+        }
+
+        // 2. N = 2: holds 2 newest sealed segments warm and advises seg 1 when seg 3 rotates.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 4,
+                page_cache: SealedPageCachePolicy::enabled(),
+                ..SpringShipCatalogConfig::default()
+            };
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::ChainStateHistory, cfg)
+                    .unwrap();
+
+            reset_advice_log_for_test();
+            append_range(&mut cat, 1, 8);
+            assert!(take_advice_log_for_test().is_empty());
+
+            append_range(&mut cat, 9, 12);
+            let log = take_advice_log_for_test();
+            assert_eq!(log.len(), 1);
+            assert_eq!(
+                log[0].file_id,
+                file_identity_of_path(
+                    &tmp.path()
+                        .join("retained")
+                        .join("chain_state_history-1-4.log")
+                )
+            );
+
+            // Unrotate seg 3 via truncate_from: active files must never be advised.
+            cat.truncate_from(10).unwrap();
+            assert!(take_advice_log_for_test().is_empty());
+        }
+
+        // 3. Active synced-prefix incremental advice + tail window + truncate clamp + bounded
+        //    rotation suffix on headerless Spring SHiP `.log`.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 10,
+                compression_level: 0, // stored uncompressed for predictable entry sizes
+                page_cache: SealedPageCachePolicy::enabled_with_tail_for_test(0, 8 * 1024),
+                ..SpringShipCatalogConfig::default()
+            };
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg)
+                    .unwrap();
+
+            let active_log_path = tmp.path().join("trace_history.log");
+            reset_advice_log_for_test();
+            let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
+            // Unsynced appends (`sync = false`) must emit ZERO advice before `sync_all()`.
+            for bn in 1u32..=6 {
+                let mut bid_bytes = [bn as u8; 32];
+                bid_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let bid = Checksum256::from_bytes(bid_bytes);
+                cat.append_with_sync(bn, bid, &vec![bn as u8; 4 * 1024], false)
+                    .unwrap();
+            }
+            assert!(take_advice_log_for_test().is_empty());
+            assert_eq!(
+                durable_sync_count_for_path_for_test(&active_log_path),
+                syncs_before
+            );
+
+            cat.sync_all().unwrap();
+            let sync_log = take_advice_log_for_test();
+            assert_eq!(sync_log.len(), 1);
+            assert_eq!(sync_log[0].file_id, file_identity_of_path(&active_log_path));
+            assert_eq!(sync_log[0].offset, 0);
+            assert_eq!(sync_log[0].len % PAGE_CACHE_ALIGN_BYTES, 0);
+            assert!(sync_log[0].len >= 12 * 1024);
+            assert!(sync_log[0].len <= cat.active_log_bytes.saturating_sub(8 * 1024));
+            assert_eq!(sync_log[0].file_sync_count, syncs_before + 1);
+            let advised_end = sync_log[0].len;
+
+            // Truncate back to block 3 clamps `advised_end` cleanly without advising.
+            cat.truncate_from(3).unwrap();
+            assert!(take_advice_log_for_test().is_empty());
+            assert!(
+                cat.active_prefix_evictor
+                    .remaining_range_for_seal()
+                    .suffix_offset
+                    < advised_end
+            );
+        }
+
+        // 4. Cross-FS copy helper with advice enabled advises destination and source post-sync.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("trace_history-1-4.log");
+            let dst = tmp.path().join("archive").join("trace_history-1-4.log");
+            fs::write(&src, b"cross-fs-ship-archive").unwrap();
+            let src_id = file_identity_of_path(&src);
+
+            reset_advice_log_for_test();
+            move_file_cross_fs_copy_with_advice(&src, &dst, true).unwrap();
+            let log = take_advice_log_for_test();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0].file_id, file_identity_of_path(&dst));
+            assert_eq!(log[1].file_id, src_id);
+            assert_eq!(
+                log[0].file_sync_count, 1,
+                "destination temp file must be durably synced before advising"
+            );
+        }
+    }
+
+    #[test]
+    fn spring_ship_live_append_and_streaming_advise_synced_active_prefix_per_file_sync() {
+        use crate::page_cache::{
+            PAGE_CACHE_ALIGN_BYTES, durable_sync_count_for_path_for_test, file_identity_of_path,
+            reset_advice_log_for_test, take_advice_log_for_test,
+        };
+
+        const TAIL: u64 = 8 * 1024;
+        let make_bid = |bn: u32| -> Checksum256 {
+            let mut bid_bytes = [bn as u8; 32];
+            bid_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+            Checksum256::from_bytes(bid_bytes)
+        };
+
+        // 1. Live `append_with_sync(..., sync = true)` path.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 32,
+                compression_level: 0,
+                page_cache: SealedPageCachePolicy::enabled_with_tail_for_test(2, TAIL),
+                ..SpringShipCatalogConfig::default()
+            };
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::TraceHistory, cfg)
+                    .unwrap();
+            let active_log_path = tmp.path().join("trace_history.log");
+            let mut expected_offset = 0u64;
+            let mut advice_events = 0usize;
+
+            reset_advice_log_for_test();
+            for bn in 1u32..=6 {
+                let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
+                let payload = vec![bn as u8; 5 * 1024];
+                cat.append_with_sync(bn, make_bid(bn), &payload, true)
+                    .unwrap();
+                let syncs_after = durable_sync_count_for_path_for_test(&active_log_path);
+                assert_eq!(syncs_after, syncs_before + 1);
+                let active_id = file_identity_of_path(&active_log_path);
+
+                for entry in take_advice_log_for_test() {
+                    assert_eq!(entry.file_id, active_id);
+                    assert_eq!(entry.offset, expected_offset);
+                    assert!(entry.len >= PAGE_CACHE_ALIGN_BYTES);
+                    assert_eq!(entry.len % PAGE_CACHE_ALIGN_BYTES, 0);
+                    assert!(
+                        entry.offset + entry.len <= cat.active_log_bytes.saturating_sub(TAIL),
+                        "advised end {} must stay <= synced_len {} - tail {}",
+                        entry.offset + entry.len,
+                        cat.active_log_bytes,
+                        TAIL
+                    );
+                    assert_eq!(entry.file_sync_count, syncs_before + 1);
+                    expected_offset += entry.len;
+                    advice_events += 1;
+                }
+            }
+            assert!(
+                advice_events >= 4,
+                "live strict appends must emit incremental advice, got {advice_events}"
+            );
+        }
+
+        // 2. Live `append_streaming(..., sync = true)` path.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = SpringShipCatalogConfig {
+                stride: 32,
+                compression_level: 0,
+                page_cache: SealedPageCachePolicy::enabled_with_tail_for_test(2, TAIL),
+                ..SpringShipCatalogConfig::default()
+            };
+            let mut cat =
+                SpringShipCatalog::open_rw(tmp.path(), SpringShipStream::ChainStateHistory, cfg)
+                    .unwrap();
+            let active_log_path = tmp.path().join("chain_state_history.log");
+            let mut expected_offset = 0u64;
+            let mut advice_events = 0usize;
+
+            reset_advice_log_for_test();
+            for bn in 1u32..=6 {
+                let syncs_before = durable_sync_count_for_path_for_test(&active_log_path);
+                let payload = vec![(bn as u8) ^ 0x5A; 5 * 1024];
+                cat.append_streaming(bn, make_bid(bn), true, &mut |w| w.write_all(&payload))
+                    .unwrap();
+                let syncs_after = durable_sync_count_for_path_for_test(&active_log_path);
+                assert_eq!(syncs_after, syncs_before + 1);
+                let active_id = file_identity_of_path(&active_log_path);
+
+                for entry in take_advice_log_for_test() {
+                    assert_eq!(entry.file_id, active_id);
+                    assert_eq!(entry.offset, expected_offset);
+                    assert!(entry.len >= PAGE_CACHE_ALIGN_BYTES);
+                    assert_eq!(entry.len % PAGE_CACHE_ALIGN_BYTES, 0);
+                    assert!(
+                        entry.offset + entry.len <= cat.active_log_bytes.saturating_sub(TAIL),
+                        "streaming advised end {} must stay <= synced_len {} - tail {}",
+                        entry.offset + entry.len,
+                        cat.active_log_bytes,
+                        TAIL
+                    );
+                    assert_eq!(entry.file_sync_count, syncs_before + 1);
+                    expected_offset += entry.len;
+                    advice_events += 1;
+                }
+            }
+            assert!(
+                advice_events >= 4,
+                "live strict streaming appends must emit incremental advice, got {advice_events}"
+            );
+        }
     }
 }

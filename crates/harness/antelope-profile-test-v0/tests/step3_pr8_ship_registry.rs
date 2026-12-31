@@ -166,6 +166,10 @@ impl ProfileModule for ShipProbeModule {
     fn native_action_overrides(&self) -> antelope_node::ProfileNativeActionOverrides {
         antelope_node::ProfileNativeActionOverrides::NONE
     }
+
+    fn action_hooks(&self) -> antelope_node::ProfileActionHooks {
+        antelope_node::ProfileActionHooks::NONE
+    }
 }
 
 const PROBE_STORAGE_TABLES: &[ModuleTableDeclaration] = &[
@@ -1513,6 +1517,9 @@ fn controller_enforces_ship_registry_slot_map_and_full_state_stream_fails_closed
     tv0_ctrl
         .set_code_cache_binding(tv0_handle.default_code_cache_binding().unwrap())
         .expect("matching test_v0 code cache binding must install cleanly");
+    tv0_ctrl
+        .set_action_admission_registry(tv0_handle.action_admission_registry())
+        .expect("matching test_v0 action admission registry must install cleanly");
     let err_tv0_set = tv0_ctrl
         .set_ship_table_registry(ShipTableRegistry::spring_shared())
         .expect_err("test_v0 controller must reject Spring ShipTableRegistry");

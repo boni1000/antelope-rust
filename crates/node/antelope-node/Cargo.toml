@@ -10,7 +10,13 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
+default = ["libzstd"]
+# Use bundled libzstd (pinned zstd-sys 2.2.0+zstd.1.6.0) for ZSEG columnar Zstd frames.
+# Disable via `--no-default-features` to fall back to 100% pure-Rust `ruzstd`.
+libzstd = ["dep:zstd-safe", "dep:zstd-sys"]
+fast-mldsa = ["antelope-crypto/fast-mldsa"]
 native-blst = ["antelope-finality/native-blst"]
+native-mldsa = ["antelope-crypto/native-mldsa"]
 
 [[bin]]
 name = "antelope-node"
@@ -39,7 +45,7 @@ rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1", features = ["std"] }
 ruzstd = "0.9.1"
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 tempfile = "3"
@@ -51,6 +57,10 @@ tracing-subscriber.workspace = true
 wtransport = { version = "0.7.2", default-features = false, features = ["ring", "self-signed"] }
 zeroize = "1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
+zlib-rs = "0.6.9"
+zstd-safe = { version = "7.4.2", default-features = false, features = ["std"], optional = true }
+# Pinned bundled C source (no pkg-config); Cargo.lock pins exact bundled zstd release `2.2.0+zstd.1.6.0`.
+zstd-sys = { version = "=2.2.0", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "fs"] }
@@ -63,6 +73,7 @@ antelope-host.workspace = true
 antelope-wasm-engine.workspace = true
 antelope-wasm-wasmtime.workspace = true
 antelope-light-wasm = { path = "../../tools/antelope-light-wasm" }
+wat.workspace = true
 
 [lints]
 workspace = true

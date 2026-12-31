@@ -212,6 +212,78 @@ pub struct HostRuntime<B: HostBackend> {
     exit_code: Option<i32>,
     modern_crypto_v1_override: Option<bool>,
     dispatch_table: Option<Arc<HostDispatchTable>>,
+    /// Cheap calls made so far, see [`CHEAP_CALLS_PER_DEADLINE_CHECK`].
+    cheap_calls: u8,
+}
+
+/// Cheap calls share one deadline check: contracts make them by the hundred, and the engine
+/// already interrupts the contract's own code at the deadline.
+const CHEAP_CALLS_PER_DEADLINE_CHECK: u8 = 16;
+
+/// Table reads, action data, time, assertions and authorization checks.
+///
+/// Listed by name on purpose: a call that writes state or notifies an account does more work and
+/// checks the deadline every time, and so does any host function added later.
+#[inline(always)]
+const fn is_cheap_call(id: IntrinsicId) -> bool {
+    use IntrinsicId as I;
+    matches!(
+        id,
+        I::DbGetI64
+            | I::DbNextI64
+            | I::DbPreviousI64
+            | I::DbFindI64
+            | I::DbLowerboundI64
+            | I::DbUpperboundI64
+            | I::DbEndI64
+            | I::DbIdx64FindPrimary
+            | I::DbIdx64FindSecondary
+            | I::DbIdx64Lowerbound
+            | I::DbIdx64Upperbound
+            | I::DbIdx64End
+            | I::DbIdx64Next
+            | I::DbIdx64Previous
+            | I::DbIdx128FindPrimary
+            | I::DbIdx128FindSecondary
+            | I::DbIdx128Lowerbound
+            | I::DbIdx128Upperbound
+            | I::DbIdx128End
+            | I::DbIdx128Next
+            | I::DbIdx128Previous
+            | I::DbIdx256FindPrimary
+            | I::DbIdx256FindSecondary
+            | I::DbIdx256Lowerbound
+            | I::DbIdx256Upperbound
+            | I::DbIdx256End
+            | I::DbIdx256Next
+            | I::DbIdx256Previous
+            | I::DbIdxDoubleFindPrimary
+            | I::DbIdxDoubleFindSecondary
+            | I::DbIdxDoubleLowerbound
+            | I::DbIdxDoubleUpperbound
+            | I::DbIdxDoubleEnd
+            | I::DbIdxDoubleNext
+            | I::DbIdxDoublePrevious
+            | I::DbIdxLongDoubleFindPrimary
+            | I::DbIdxLongDoubleFindSecondary
+            | I::DbIdxLongDoubleLowerbound
+            | I::DbIdxLongDoubleUpperbound
+            | I::DbIdxLongDoubleEnd
+            | I::DbIdxLongDoubleNext
+            | I::DbIdxLongDoublePrevious
+            | I::ReadActionData
+            | I::ActionDataSize
+            | I::CurrentReceiver
+            | I::CurrentTime
+            | I::PublicationTime
+            | I::EosioAssert
+            | I::EosioAssertMessage
+            | I::EosioAssertCode
+            | I::RequireAuth
+            | I::RequireAuth2
+            | I::HasAuth
+            | I::IsAccount
+    )
 }
 
 impl<B: HostBackend> HostRuntime<B> {
@@ -223,6 +295,7 @@ impl<B: HostBackend> HostRuntime<B> {
             exit_code: None,
             modern_crypto_v1_override: None,
             dispatch_table: None,
+            cheap_calls: 0,
         }
     }
 
@@ -473,7 +546,10 @@ impl<B: HostBackend> HostRuntime<B> {
                 dispatch_schnorr_bip340_verify(args, mem, view, &self.backend)
             }
             BuiltinExtensionId::P256Verify => {
-                if !self.is_modern_crypto_v1_active() {
+                let active = self
+                    .modern_crypto_v1_override
+                    .unwrap_or_else(|| self.backend.is_p256_verify_active());
+                if !active {
                     return Err(HostError::FeatureGateInactive {
                         gate: ActivationGate::ModernCryptoV1,
                         name: ext_id.name(),
@@ -523,9 +599,20 @@ impl<B: HostBackend> HostRuntime<B> {
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
         // Precondition 1: check wall-clock transaction deadline
-        self.backend
-            .check_deadline()
-            .map_err(|_| HostError::DeadlineExceeded)?;
+        let check_deadline = if is_cheap_call(id) {
+            let due = self
+                .cheap_calls
+                .is_multiple_of(CHEAP_CALLS_PER_DEADLINE_CHECK);
+            self.cheap_calls = self.cheap_calls.wrapping_add(1);
+            due
+        } else {
+            true
+        };
+        if check_deadline {
+            self.backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
 
         let flags = INTRINSIC_FLAGS[id.as_usize()];
 
@@ -1733,6 +1820,11 @@ impl<B: HostBackend> HostContext for HostRuntime<B> {
     }
 
     #[inline]
+    fn pause_billing_for(&mut self, duration: std::time::Duration) -> Option<u64> {
+        self.backend.pause_billing_for(duration)
+    }
+
+    #[inline]
     fn call_host(
         &mut self,
         symbol: &str,
@@ -2109,6 +2201,53 @@ mod tests {
 
     use super::*;
     use crate::backend::InMemoryHostBackend;
+
+    #[test]
+    fn cheap_calls_share_a_deadline_check_and_other_calls_do_not() {
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(Name::from_str("alice").unwrap()));
+        rt.backend_mut().deadline_exceeded = true;
+        // The first call of an action always checks.
+        assert_eq!(
+            rt.dispatch("current_receiver", &[], None),
+            Err(HostError::DeadlineExceeded)
+        );
+        for _ in 1..CHEAP_CALLS_PER_DEADLINE_CHECK {
+            assert!(rt.dispatch("current_receiver", &[], None).is_ok());
+        }
+        assert_eq!(
+            rt.dispatch("current_receiver", &[], None),
+            Err(HostError::DeadlineExceeded)
+        );
+        // The next cheap call would skip the check; everything else still makes it.
+        let mut mem = vec![0u8; 256];
+        for _ in 0..3 {
+            assert_eq!(
+                rt.dispatch("sha256", &[0, 8, 64], Some(&mut mem)),
+                Err(HostError::DeadlineExceeded)
+            );
+        }
+    }
+
+    #[test]
+    fn calls_that_write_or_notify_are_not_cheap() {
+        for id in crate::registry::ALL_INTRINSIC_IDS {
+            let name = id.name();
+            let writes = ["_store", "_update", "_remove"]
+                .iter()
+                .any(|verb| name.contains(verb));
+            if writes || name == "require_recipient" {
+                assert!(!is_cheap_call(id), "{name}");
+            }
+        }
+        for id in [
+            IntrinsicId::DbFindI64,
+            IntrinsicId::DbIdx128Lowerbound,
+            IntrinsicId::ReadActionData,
+            IntrinsicId::RequireAuth,
+        ] {
+            assert!(is_cheap_call(id), "{}", id.name());
+        }
+    }
 
     #[test]
     fn memory_ops_and_guard_page_edge_cases() {
@@ -3054,7 +3193,7 @@ mod tests {
             Err(TrapKind::MemoryOutOfBounds { .. })
         ));
 
-        // 2c. NIST P-256 ECDSA (RFC 6979 Appendix A.2.5: 33B compressed & 65B uncompressed + high-S reject)
+        // 2c. NIST P-256 ECDSA (RFC 6979 Appendix A.2.5: 33B compressed & 65B uncompressed, both s; 0 = valid, -1 = invalid)
         let p256_pub_uncomp = hex::decode(
             "04\
              60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
@@ -3083,7 +3222,7 @@ mod tests {
         mem[1312..1344].copy_from_slice(p256_digest_sample.as_bytes());
         mem[1344..1408].copy_from_slice(&p256_sig_high_s);
 
-        // 33-byte compressed pubkey -> 1
+        // 33-byte compressed pubkey -> 0
         assert_eq!(
             rt.call_host_id(
                 UNKNOWN_INTRINSIC_ID,
@@ -3092,9 +3231,9 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(1)
+            Some(0)
         );
-        // 65-byte uncompressed pubkey -> 1
+        // 65-byte uncompressed pubkey -> 0
         assert_eq!(
             rt.call_host_id(
                 UNKNOWN_INTRINSIC_ID,
@@ -3103,9 +3242,9 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(1)
+            Some(0)
         );
-        // High-S malleable signature -> 0 (fail-closed)
+        // High-S signature (WebAuthn authenticators do not normalize s) -> 0
         assert_eq!(
             rt.dispatch(
                 "p256_verify",
@@ -3115,7 +3254,7 @@ mod tests {
             .unwrap(),
             Some(0)
         );
-        // Tampered digest -> 0
+        // Tampered digest -> -1
         mem[1024] ^= 0x01;
         assert_eq!(
             rt.dispatch(
@@ -3124,10 +3263,10 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(0)
+            Some(u64::from((-1i32) as u32))
         );
         mem[1024] ^= 0x01;
-        // Wrong digest / pub lengths -> 0
+        // Wrong digest / pub lengths -> -1
         assert_eq!(
             rt.dispatch(
                 "p256_verify",
@@ -3135,7 +3274,7 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(0)
+            Some(u64::from((-1i32) as u32))
         );
         assert_eq!(
             rt.dispatch(
@@ -3144,7 +3283,7 @@ mod tests {
                 Some(&mut mem),
             )
             .unwrap(),
-            Some(0)
+            Some(u64::from((-1i32) as u32))
         );
         // OOB pointer -> clean TrapKind::MemoryOutOfBounds
         assert!(matches!(
@@ -3180,11 +3319,46 @@ mod tests {
         assert!(matches!(
             rt.dispatch(
                 "schnorr_bip340_verify",
-                &[0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                &[
+                    0,
+                    (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64,
+                    70_000,
+                    64,
+                    70_128,
+                    32
+                ],
                 Some(&mut big_mem),
             ),
             Err(HostError::Crypto { .. })
         ));
+        // Overlapping spans trap before any length rule, for each of the three functions
+        // and for each pair of arguments.
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            for args in [
+                [0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                [0, 32, 16, 64, 1000, 32],
+                [0, 32, 1000, 64, 1063, 32],
+                [1031, 32, 2000, 64, 1000, 32],
+            ] {
+                assert!(
+                    matches!(
+                        rt.dispatch(name, &args, Some(&mut big_mem)),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} {args:?}"
+                );
+            }
+            // Adjacent spans and empty spans do not overlap.
+            for args in [[0, 32, 32, 64, 96, 32], [0, 0, 0, 64, 64, 32]] {
+                assert!(
+                    !matches!(
+                        rt.dispatch(name, &args, Some(&mut big_mem)),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} {args:?}"
+                );
+            }
+        }
 
         // 4. Empty-message vectors (RFC 8032 TEST 1 & BIP-340 Vector 15), u32::MAX wraparound
         //    OOB traps, deadline trap, short args slice, and runtime override toggle.
@@ -3283,7 +3457,7 @@ mod tests {
                     Some(&mut mem)
                 )
                 .unwrap(),
-            Some(1)
+            Some(0)
         );
     }
 

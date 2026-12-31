@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -394,6 +394,28 @@ pub struct FinalizerVoteFailuresView {
     pub io: u64,
 }
 
+/// Producer priority lane activity (`[producer.priority_lane]`), once the producer has produced a
+/// block with the lane configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PriorityLaneTelemetry {
+    /// Rows of the rules table at the last produced block, or `None` while the table is
+    /// unusable and blocks are produced in FIFO order.
+    pub rules: Option<usize>,
+    /// Produced blocks that had a non-empty lane.
+    pub blocks_total: u64,
+    /// Lane transactions included in produced blocks.
+    pub included_total: u64,
+    /// Lane transactions sent back to FIFO.
+    pub demoted_total: u64,
+    /// Lane transactions the block itself turned away before the lane looked at them.
+    pub deferred_total: u64,
+    /// Lane transactions never lifted again: their lane attempt hit the per-transaction cap or
+    /// failed, or they need more NET than the whole lane share.
+    pub stopped_total: u64,
+    /// CPU the lane used, undone attempts included.
+    pub cpu_us_total: u64,
+}
+
 /// Complete read-only monitoring & profiling snapshot served at `/api/snapshot` & `/api/stream`.
 #[derive(Debug, Clone, Serialize)]
 pub struct MonitorSnapshot {
@@ -441,6 +463,9 @@ pub struct MonitorSnapshot {
     /// Spring `_production_enabled`: `true` once a live block from the network was applied (or
     /// `[producer].enable_stale_production` is set). Never cleared while the node runs.
     pub production_enabled: bool,
+    /// Producer priority lane activity; absent on a node without `[producer.priority_lane]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_lane: Option<PriorityLaneTelemetry>,
     /// Locally produced blocks whose implicit `eosio::onblock` was rejected and rolled back
     /// (PRR-087); the blocks were still produced, as in Spring.
     pub producer_onblock_failures_total: u64,
@@ -490,6 +515,14 @@ pub struct MonitorSnapshot {
     pub recent_block_borrowed_bytes: usize,
     #[serde(skip_serializing)]
     pub missing_reversible_backing: usize,
+    #[serde(skip_serializing)]
+    pub allocator_trim_runs_total: u64,
+    #[serde(skip_serializing)]
+    pub allocator_trim_last_duration_us: u64,
+    #[serde(skip_serializing)]
+    pub allocator_trim_max_duration_us: u64,
+    #[serde(skip_serializing)]
+    pub allocator_trim_slow_total: u64,
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
     pub savanna_votes: SavannaVotesView,
@@ -519,6 +552,10 @@ pub struct MonitorSnapshot {
     /// on Prometheus `/metrics` when that mode is on.
     #[serde(skip_serializing)]
     pub read_view: Option<crate::read_view::ReadViewStatsSnapshot>,
+    /// Transaction retry tracker counters (`[http] transaction_retry_max_storage_size_gb > 0`),
+    /// exported on Prometheus `/metrics` when enabled.
+    #[serde(skip_serializing)]
+    pub trx_retry: Option<crate::trx_retry::TrxRetryMetricsSnapshot>,
     /// Finalized-state L1 hot-row cache telemetry (`[storage].hot_row_cache_mb > 0`), exported on
     /// both `/api/snapshot` and Prometheus `/metrics`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,6 +675,7 @@ struct TelemetryInner {
     production_paused_max_reversible: bool,
     production_gate: Option<&'static str>,
     production_enabled: bool,
+    priority_lane: Option<PriorityLaneTelemetry>,
     producer_onblock_failures_total: u64,
     producer_writer_queue_wait_us: u64,
     producer_writer_queue_wait_max_us: u64,
@@ -691,6 +729,7 @@ struct TelemetryInner {
     api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
     account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
     read_view: Option<Arc<crate::read_view::ReadViewMetrics>>,
+    trx_retry: Option<Arc<crate::trx_retry::TrxRetryMetrics>>,
     l1_cache: Option<antelope_state::L1CacheStatsHandle>,
     disk_guard: Option<Arc<DiskGuardMetrics>>,
     critical_failure: Option<CriticalFailureView>,
@@ -708,6 +747,15 @@ pub struct TelemetryHub {
     recent_block_cache_bytes: AtomicUsize,
     recent_block_borrowed_bytes: AtomicUsize,
     missing_reversible_backing: AtomicUsize,
+    /// Lock-free monotonic transaction/admission activity counter sampled by the off-writer
+    /// periodic allocator-trim maintenance task.
+    tx_activity_total: AtomicU64,
+    /// Lock-free mirror of the latest observed mempool length for off-writer idle detection.
+    mempool_len_atomic: AtomicUsize,
+    allocator_trim_runs_total: AtomicU64,
+    allocator_trim_last_duration_us: AtomicU64,
+    allocator_trim_max_duration_us: AtomicU64,
+    allocator_trim_slow_total: AtomicU64,
 }
 
 impl TelemetryHub {
@@ -762,6 +810,12 @@ impl TelemetryHub {
             recent_block_cache_bytes: AtomicUsize::new(0),
             recent_block_borrowed_bytes: AtomicUsize::new(0),
             missing_reversible_backing: AtomicUsize::new(0),
+            tx_activity_total: AtomicU64::new(0),
+            mempool_len_atomic: AtomicUsize::new(0),
+            allocator_trim_runs_total: AtomicU64::new(0),
+            allocator_trim_last_duration_us: AtomicU64::new(0),
+            allocator_trim_max_duration_us: AtomicU64::new(0),
+            allocator_trim_slow_total: AtomicU64::new(0),
             inner: Mutex::new(TelemetryInner {
                 started_at: now,
                 boot_mode_label: init_boot_label,
@@ -780,6 +834,7 @@ impl TelemetryHub {
                 production_paused_max_reversible: false,
                 production_gate: None,
                 production_enabled: false,
+                priority_lane: None,
                 producer_onblock_failures_total: 0,
                 producer_writer_queue_wait_us: 0,
                 producer_writer_queue_wait_max_us: 0,
@@ -833,6 +888,7 @@ impl TelemetryHub {
                 api_queue: None,
                 account_query_index: None,
                 read_view: None,
+                trx_retry: None,
                 l1_cache: None,
                 disk_guard: None,
                 critical_failure: None,
@@ -895,6 +951,34 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.production_enabled = enabled;
+    }
+
+    /// Records the priority lane rules the last produced block was ordered by: their row count,
+    /// or `None` while the table is unusable. Exported as `antelope_priority_lane_rules`.
+    pub fn set_priority_lane_rules(&self, rows: Option<usize>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.priority_lane.get_or_insert_default().rules = rows;
+    }
+
+    /// Adds what the priority lane of one produced block did to the
+    /// `antelope_priority_lane_*_total` counters.
+    pub fn record_priority_lane(&self, lane: &antelope_chain::PriorityLaneOutcome) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = g.priority_lane.get_or_insert_default();
+        t.blocks_total = t.blocks_total.saturating_add(1);
+        t.included_total = t.included_total.saturating_add(u64::from(lane.included));
+        t.demoted_total = t.demoted_total.saturating_add(u64::from(lane.demoted));
+        t.deferred_total = t.deferred_total.saturating_add(u64::from(lane.deferred));
+        t.stopped_total = t
+            .stopped_total
+            .saturating_add(lane.stopped_trx_ids.len() as u64);
+        t.cpu_us_total = t.cpu_us_total.saturating_add(lane.cpu_us);
     }
 
     /// Counts a locally produced block whose implicit `eosio::onblock` was rejected (PRR-087);
@@ -1105,6 +1189,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.read_view = Some(metrics);
+    }
+
+    /// Attaches the transaction retry tracker counters so Prometheus `/metrics` exports them
+    /// (`[http] transaction_retry_max_storage_size_gb > 0`).
+    pub fn attach_trx_retry_metrics(&self, metrics: Arc<crate::trx_retry::TrxRetryMetrics>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.trx_retry = Some(metrics);
     }
 
     /// Attaches the finalized-state L1 hot-row cache telemetry handle so `/api/snapshot` and
@@ -1318,11 +1412,48 @@ impl TelemetryHub {
         self.record_block_with_billing(input, None);
     }
 
+    /// Lock-free activity snapshot `(tx_activity_total, mempool_len)` used by the off-writer
+    /// periodic allocator-trim maintenance task.
+    #[must_use]
+    pub(crate) fn allocator_trim_activity(&self) -> (u64, usize) {
+        (
+            self.tx_activity_total.load(Ordering::Relaxed),
+            self.mempool_len_atomic.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Records non-block transaction intake activity (e.g. HTTP/P2P transaction push) so bursts
+    /// of transactions that do not enter canonical blocks still schedule an off-writer idle trim.
+    pub(crate) fn record_tx_intake_activity(&self) {
+        self.tx_activity_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one completed off-writer allocator arena trim (`malloc_trim(0)`) duration in
+    /// microseconds, incrementing the slow-trim counter when `duration_us > warn_threshold_us`.
+    pub(crate) fn record_allocator_trim(&self, duration_us: u64, warn_threshold_us: u64) {
+        self.allocator_trim_runs_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.allocator_trim_last_duration_us
+            .store(duration_us, Ordering::Relaxed);
+        self.allocator_trim_max_duration_us
+            .fetch_max(duration_us, Ordering::Relaxed);
+        if duration_us > warn_threshold_us {
+            self.allocator_trim_slow_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn record_block_with_billing(
         &self,
         input: BlockTelemetryInput,
         billed_cpu_us: Option<u64>,
     ) {
+        if input.transactions > 0 {
+            self.tx_activity_total
+                .fetch_add(u64::from(input.transactions), Ordering::Relaxed);
+        }
+        self.mempool_len_atomic
+            .store(input.mempool_len, Ordering::Relaxed);
         if let Some(topology) = self.topology.get() {
             topology.record_apply(input.profile.total_us, billed_cpu_us);
         }
@@ -1970,6 +2101,12 @@ impl TelemetryHub {
         let recent_block_cache_bytes = self.recent_block_cache_bytes.load(Ordering::Relaxed);
         let recent_block_borrowed_bytes = self.recent_block_borrowed_bytes.load(Ordering::Relaxed);
         let missing_reversible_backing = self.missing_reversible_backing.load(Ordering::Relaxed);
+        let allocator_trim_runs_total = self.allocator_trim_runs_total.load(Ordering::Relaxed);
+        let allocator_trim_last_duration_us =
+            self.allocator_trim_last_duration_us.load(Ordering::Relaxed);
+        let allocator_trim_max_duration_us =
+            self.allocator_trim_max_duration_us.load(Ordering::Relaxed);
+        let allocator_trim_slow_total = self.allocator_trim_slow_total.load(Ordering::Relaxed);
         let g = self
             .inner
             .lock()
@@ -2101,6 +2238,7 @@ impl TelemetryHub {
             production_paused_max_reversible: g.production_paused_max_reversible,
             production_gate: g.production_gate,
             production_enabled: g.production_enabled,
+            priority_lane: g.priority_lane,
             producer_onblock_failures_total: g.producer_onblock_failures_total,
             producer_writer_queue_wait_us: g.producer_writer_queue_wait_us,
             producer_writer_queue_wait_max_us: g.producer_writer_queue_wait_max_us,
@@ -2135,6 +2273,10 @@ impl TelemetryHub {
             recent_block_cache_bytes,
             recent_block_borrowed_bytes,
             missing_reversible_backing,
+            allocator_trim_runs_total,
+            allocator_trim_last_duration_us,
+            allocator_trim_max_duration_us,
+            allocator_trim_slow_total,
             storage: StorageView {
                 backend: self.init.backend.to_owned(),
                 state_bytes: g.disk_sizes.state_bytes,
@@ -2162,6 +2304,7 @@ impl TelemetryHub {
             api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
             account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
             read_view: g.read_view.as_ref().map(|m| m.snapshot()),
+            trx_retry: g.trx_retry.as_ref().map(|m| m.snapshot()),
             l1_cache: g.l1_cache.as_ref().map(|h| h.stats()),
             disk_guard: g.disk_guard.as_ref().map(|m| m.snapshot()),
             ship_trace_partial_unavailable_total:
@@ -2361,7 +2504,7 @@ fn render_bp_peering_metrics(out: &mut String, snapshot: &serde_json::Value) {
 /// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
 /// off-writer vote verification).
 fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
-    let series: [(&str, &str, &str, u64); 42] = [
+    let series: [(&str, &str, &str, u64); 44] = [
         (
             "antelope_p2p_inbound_queued_bytes",
             "gauge",
@@ -2439,6 +2582,18 @@ fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
             "counter",
             "Gossiped transactions from inbound peers dropped without being executed because their host, or the hosts with no queued transaction together, had used up the budget for transactions that are not queued.",
             g.inbound_trx_dropped_failure_budget,
+        ),
+        (
+            "antelope_p2p_inbound_trx_dropped_rate_limit_total",
+            "counter",
+            "Transactions from inbound P2P peers dropped without being executed because the peer was over max_messages_per_sec_per_peer; the peer stays connected.",
+            g.inbound_trx_dropped_rate_limit,
+        ),
+        (
+            "antelope_p2p_inbound_rate_limit_waits_total",
+            "counter",
+            "Messages other than transactions from inbound P2P peers that waited for the peer's max_messages_per_sec_per_peer limit before being handled.",
+            g.inbound_rate_limit_waits,
         ),
         (
             "antelope_p2p_inbound_block_decodes_total",
@@ -2731,6 +2886,53 @@ fn render_read_view_metrics(
     let _ = writeln!(out, "{name}{{result=\"ok\"}} {}", s.served);
     let _ = writeln!(out, "{name}{{result=\"unavailable\"}} {}", s.unavailable);
     let _ = writeln!(out, "{name}{{result=\"deadline\"}} {}", s.deadline);
+}
+
+/// Renders the transaction retry tracker series (`[http] transaction_retry_max_storage_size_gb > 0`).
+fn render_trx_retry_metrics(out: &mut String, s: &crate::trx_retry::TrxRetryMetricsSnapshot) {
+    let series: [(&str, &str, &str, u64); 6] = [
+        (
+            "antelope_trx_retry_tracked",
+            "gauge",
+            "Transactions currently tracked for retry_trx confirmation or finality.",
+            s.tracked as u64,
+        ),
+        (
+            "antelope_trx_retry_estimated_bytes",
+            "gauge",
+            "Estimated in-memory footprint in bytes of tracked retry_trx transactions.",
+            s.estimated_bytes as u64,
+        ),
+        (
+            "antelope_trx_retry_acked_total",
+            "counter",
+            "Tracked retry_trx transactions confirmed and acknowledged.",
+            s.acked_total,
+        ),
+        (
+            "antelope_trx_retry_expired_total",
+            "counter",
+            "Tracked retry_trx transactions expired by LIB timestamp or wall-clock stall guard.",
+            s.expired_total,
+        ),
+        (
+            "antelope_trx_retry_rebroadcasts_total",
+            "counter",
+            "P2P transaction re-broadcasts issued for unseen retry_trx transactions.",
+            s.rebroadcasts_total,
+        ),
+        (
+            "antelope_trx_retry_rejected_total",
+            "counter",
+            "retry_trx submissions rejected before tracking (expiration too far, duplicate, or resource limit).",
+            s.rejected_total,
+        ),
+    ];
+    for (name, kind, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 /// Renders proactive disk free-space shutdown guard metrics (`antelope_storage_disk_*`).
@@ -3081,6 +3283,64 @@ fn render_account_query_index_metrics(
     );
 }
 
+/// Appends the `antelope_priority_lane_*` metrics.
+fn render_priority_lane_metrics(out: &mut String, lane: &PriorityLaneTelemetry) {
+    let _ = writeln!(
+        out,
+        "# HELP antelope_priority_lane_rules Rows of the priority lane rules table at the last produced block; -1 while the table is unusable and blocks are produced in FIFO order."
+    );
+    let _ = writeln!(out, "# TYPE antelope_priority_lane_rules gauge");
+    let rules = lane
+        .rules
+        .map_or(-1, |rows| i64::try_from(rows).unwrap_or(i64::MAX));
+    let _ = writeln!(out, "antelope_priority_lane_rules {rules}");
+    let _ = writeln!(
+        out,
+        "# HELP antelope_priority_lane_blocks_total Produced blocks that had a non-empty priority lane."
+    );
+    let _ = writeln!(out, "# TYPE antelope_priority_lane_blocks_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_priority_lane_blocks_total {}",
+        lane.blocks_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_priority_lane_trxs_total Priority lane transactions by outcome: included from the lane, demoted back to FIFO, or deferred by the block before the lane saw them."
+    );
+    let _ = writeln!(out, "# TYPE antelope_priority_lane_trxs_total counter");
+    for (outcome, total) in [
+        ("included", lane.included_total),
+        ("demoted", lane.demoted_total),
+        ("deferred", lane.deferred_total),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_priority_lane_trxs_total{{outcome=\"{outcome}\"}} {total}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_priority_lane_stopped_total Priority lane transactions never lifted again: their lane attempt hit the per-transaction cap or failed, or they need more NET than the whole lane share."
+    );
+    let _ = writeln!(out, "# TYPE antelope_priority_lane_stopped_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_priority_lane_stopped_total {}",
+        lane.stopped_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_priority_lane_cpu_us_total CPU microseconds the priority lane used, undone attempts included."
+    );
+    let _ = writeln!(out, "# TYPE antelope_priority_lane_cpu_us_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_priority_lane_cpu_us_total {}",
+        lane.cpu_us_total
+    );
+}
+
 /// Renders a [`MonitorSnapshot`] into standard Prometheus text exposition format (`0.0.4`).
 #[must_use]
 pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
@@ -3286,6 +3546,31 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP antelope_wasm_lockstep_unverified_total Cumulative lockstep block-validation actions accepted unverified after secondary engine timeout."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_wasm_lockstep_unverified_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_wasm_lockstep_unverified_total {}",
+        s.wasm_cache.lockstep_unverified_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wasm_winch_fallbacks_total Cumulative modules prepared on Winch because the out-of-process Cranelift compiler was missing, mismatched, or failed."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wasm_winch_fallbacks_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wasm_winch_fallbacks_total {}",
+        s.wasm_cache.winch_fallbacks
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP antelope_p2p_connected_peers Connected P2P peers by direction."
     );
     let _ = writeln!(out, "# TYPE antelope_p2p_connected_peers gauge");
@@ -3311,6 +3596,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(view) = s.read_view {
         render_read_view_metrics(&mut out, &view, s.head_block_num);
+    }
+    if let Some(retry) = s.trx_retry {
+        render_trx_retry_metrics(&mut out, &retry);
     }
     if let Some(ref l1) = s.l1_cache {
         render_l1_cache_metrics(&mut out, l1);
@@ -3463,6 +3751,10 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_production_enabled {}",
         u8::from(s.production_enabled)
     );
+
+    if let Some(lane) = &s.priority_lane {
+        render_priority_lane_metrics(&mut out, lane);
+    }
 
     let _ = writeln!(
         out,
@@ -3704,6 +3996,47 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
             "antelope_cache_payload_cap_bytes{{cache=\"{cache}\"}} {cap}"
         );
     }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_runs_total Total off-writer allocator arena trim invocations."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_runs_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_runs_total {}",
+        s.allocator_trim_runs_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_last_duration_us Duration in microseconds of the most recent off-writer allocator arena trim."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_last_duration_us gauge");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_last_duration_us {}",
+        s.allocator_trim_last_duration_us
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_max_duration_us Maximum observed duration in microseconds of an off-writer allocator arena trim."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_max_duration_us gauge");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_max_duration_us {}",
+        s.allocator_trim_max_duration_us
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_allocator_trim_slow_total Total off-writer allocator arena trims exceeding the warning duration threshold."
+    );
+    let _ = writeln!(out, "# TYPE antelope_allocator_trim_slow_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_allocator_trim_slow_total {}",
+        s.allocator_trim_slow_total
+    );
 
     let _ = writeln!(
         out,
@@ -4359,7 +4692,82 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         write_ha_cosign_metrics(&mut out, &ha);
     }
 
+    #[cfg(feature = "native-mldsa")]
+    {
+        let status = antelope_crypto::mldsa_verifier_status();
+        write_mldsa_shadow_metrics(
+            &mut out,
+            status.native_shadow_active,
+            antelope_crypto::mldsa_native_shadow_checked(),
+            antelope_crypto::mldsa_native_shadow_disagreements(),
+            antelope_crypto::mldsa_native_shadow_dropped(),
+            antelope_crypto::mldsa_native_shadow_disconnected(),
+        );
+    }
+
     out
+}
+
+/// Renders Stage 1 `native-mldsa` off-thread shadow verification worker status and counters.
+#[cfg(any(feature = "native-mldsa", test))]
+fn write_mldsa_shadow_metrics(
+    out: &mut String,
+    worker_active: bool,
+    checked: u64,
+    disagreements: u64,
+    dropped: u64,
+    disconnected: u64,
+) {
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_worker_active 1 while the Stage 1 native-mldsa shadow worker thread is alive, 0 if unsupported or exited."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_worker_active gauge");
+    let _ = writeln!(
+        out,
+        "antelope_mldsa_shadow_worker_active {}",
+        u8::from(worker_active)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_checked_total Stage 1 native-mldsa off-thread shadow verifications completed."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_checked_total counter");
+    let _ = writeln!(out, "antelope_mldsa_shadow_checked_total {checked}");
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_disagreements_total Stage 1 native-mldsa shadow verifications that disagreed with the deciding verifier."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_mldsa_shadow_disagreements_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_mldsa_shadow_disagreements_total {disagreements}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_dropped_total Stage 1 native-mldsa shadow verification jobs dropped due to bounded queue backpressure."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mldsa_shadow_dropped_total counter");
+    let _ = writeln!(out, "antelope_mldsa_shadow_dropped_total {dropped}");
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mldsa_shadow_disconnected_total Stage 1 native-mldsa shadow verification jobs skipped because the worker thread exited or disconnected."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_mldsa_shadow_disconnected_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_mldsa_shadow_disconnected_total {disconnected}"
+    );
 }
 
 /// `[ha_mesh]` threshold cosign and replicated-FSI admission metrics (PRR-068).
@@ -5323,6 +5731,8 @@ mod tests {
                 exec_us_total: 8_000,
                 stack_fallbacks: 0,
                 pool_fallbacks: 0,
+                lockstep_unverified_total: 3,
+                winch_fallbacks: 7,
             },
             live_overlay_bytes: 4096,
             peak_live_overlay_bytes: 8192,
@@ -5381,12 +5791,15 @@ mod tests {
         assert_eq!(parsed["latency"]["p50_us"], 1250);
         assert_eq!(parsed["top_actions"][0]["contract"], "eosio.token");
         assert_eq!(parsed["peers"][0]["state"], "connected");
+        assert_eq!(parsed["wasm_cache"]["lockstep_unverified_total"], 3);
 
         // 3. Prometheus metrics
         let prom_resp = http_raw(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(prom_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(prom_resp.contains("antelope_head_block_num 101"));
         assert!(prom_resp.contains("antelope_block_apply_microseconds{quantile=\"0.5\"} 1250"));
+        assert!(prom_resp.contains("antelope_wasm_lockstep_unverified_total 3"));
+        assert!(prom_resp.contains("antelope_wasm_winch_fallbacks_total 7"));
 
         // 4. SSE live stream emits valid snapshot frame and terminates cleanly on shutdown
         let mut sse = TcpStream::connect(addr).await.expect("connect sse");
@@ -5478,6 +5891,14 @@ mod tests {
                 "antelope_cache_payload_cap_bytes{{cache=\"{cache}\"}} {cap}\n"
             )));
         }
+
+        hub.record_allocator_trim(1_200, 5_000);
+        hub.record_allocator_trim(7_500, 5_000);
+        let prom_trim = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom_trim.contains("antelope_allocator_trim_runs_total 2\n"));
+        assert!(prom_trim.contains("antelope_allocator_trim_last_duration_us 7500\n"));
+        assert!(prom_trim.contains("antelope_allocator_trim_max_duration_us 7500\n"));
+        assert!(prom_trim.contains("antelope_allocator_trim_slow_total 1\n"));
     }
 
     #[test]
@@ -5956,6 +6377,43 @@ mod tests {
         let prom = render_prometheus_metrics(&snap);
         assert!(prom.contains("# TYPE antelope_producer_onblock_failures_total counter"));
         assert!(prom.contains("antelope_producer_onblock_failures_total 2"));
+    }
+
+    #[test]
+    fn priority_lane_metrics_appear_once_enabled_and_count_outcomes() {
+        let hub = TelemetryHub::new(test_init());
+        let off = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(off.priority_lane, None);
+        assert!(!render_prometheus_metrics(&off).contains("antelope_priority_lane_"));
+        let off_json = serde_json::to_value(&off).unwrap();
+        assert!(off_json.get("priority_lane").is_none(), "{off_json}");
+
+        hub.set_priority_lane_rules(None);
+        let unusable = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(unusable.contains("antelope_priority_lane_rules -1"));
+
+        hub.set_priority_lane_rules(Some(3));
+        let lane = antelope_chain::PriorityLaneOutcome {
+            candidates: 6,
+            included: 3,
+            demoted: 2,
+            deferred: 1,
+            cpu_us: 1_500,
+            stopped_trx_ids: vec![antelope_primitives::Checksum256::ZERO],
+            ..Default::default()
+        };
+        hub.record_priority_lane(&lane);
+        hub.record_priority_lane(&lane);
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(snap.priority_lane.map(|l| l.included_total), Some(6));
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_priority_lane_rules 3"));
+        assert!(prom.contains("antelope_priority_lane_blocks_total 2"));
+        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"included\"} 6"));
+        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"demoted\"} 4"));
+        assert!(prom.contains("antelope_priority_lane_trxs_total{outcome=\"deferred\"} 2"));
+        assert!(prom.contains("antelope_priority_lane_stopped_total 2"));
+        assert!(prom.contains("antelope_priority_lane_cpu_us_total 3000"));
     }
 
     #[test]
@@ -6702,6 +7160,46 @@ mod prr045_read_view_metrics_tests {
     }
 
     #[test]
+    fn prometheus_exports_trx_retry_series() {
+        let hub = TelemetryHub::new(test_init());
+        let without = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(!without.contains("antelope_trx_retry"));
+
+        let metrics = Arc::new(crate::trx_retry::TrxRetryMetrics::default());
+        hub.attach_trx_retry_metrics(metrics);
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom.contains("# TYPE antelope_trx_retry_tracked gauge"),
+            "{prom}"
+        );
+        assert!(prom.contains("antelope_trx_retry_tracked 0"));
+        assert!(prom.contains("antelope_trx_retry_estimated_bytes 0"));
+        assert!(prom.contains("antelope_trx_retry_acked_total 0"));
+        assert!(prom.contains("antelope_trx_retry_expired_total 0"));
+        assert!(prom.contains("antelope_trx_retry_rebroadcasts_total 0"));
+        assert!(prom.contains("antelope_trx_retry_rejected_total 0"));
+
+        let mut out = String::new();
+        render_trx_retry_metrics(
+            &mut out,
+            &crate::trx_retry::TrxRetryMetricsSnapshot {
+                tracked: 3,
+                estimated_bytes: 4096,
+                acked_total: 10,
+                expired_total: 2,
+                rebroadcasts_total: 5,
+                rejected_total: 1,
+            },
+        );
+        assert!(out.contains("antelope_trx_retry_tracked 3"), "{out}");
+        assert!(out.contains("antelope_trx_retry_estimated_bytes 4096"));
+        assert!(out.contains("antelope_trx_retry_acked_total 10"));
+        assert!(out.contains("antelope_trx_retry_expired_total 2"));
+        assert!(out.contains("antelope_trx_retry_rebroadcasts_total 5"));
+        assert!(out.contains("antelope_trx_retry_rejected_total 1"));
+    }
+
+    #[test]
     fn phase1_l1_hot_row_cache_metrics_and_snapshot_export() {
         use antelope_state::{
             CachedFinalizedBackend, FinalizedBackend, L1CacheConfig, MemBackend, StorageSlot,
@@ -7069,5 +7567,26 @@ mod prr045_read_view_metrics_tests {
         assert_eq!(parsed["critical_failure"]["thread"], "disk-space-guard");
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn mldsa_shadow_prometheus_metrics_format() {
+        let mut out = String::new();
+        write_mldsa_shadow_metrics(&mut out, true, 42, 0, 3, 0);
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_worker_active gauge\n"));
+        assert!(out.contains("antelope_mldsa_shadow_worker_active 1\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_checked_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_checked_total 42\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_disagreements_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_disagreements_total 0\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_dropped_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_dropped_total 3\n"));
+        assert!(out.contains("# TYPE antelope_mldsa_shadow_disconnected_total counter\n"));
+        assert!(out.contains("antelope_mldsa_shadow_disconnected_total 0\n"));
+
+        let mut inactive = String::new();
+        write_mldsa_shadow_metrics(&mut inactive, false, 42, 1, 5, 7);
+        assert!(inactive.contains("antelope_mldsa_shadow_worker_active 0\n"));
+        assert!(inactive.contains("antelope_mldsa_shadow_disconnected_total 7\n"));
     }
 }

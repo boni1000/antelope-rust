@@ -5,7 +5,9 @@
 //! - **`SB-06`** strict incoming frame size ceiling (`max_frame_bytes`, default `8 MiB`) checked
 //!   before allocating any buffer,
 //! - Bounded concurrent peer connections (`max_peers`),
-//! - Per-peer token-bucket rate limiting (`max_messages_per_sec_per_peer`),
+//! - Per-peer token-bucket rate limiting (`max_messages_per_sec_per_peer`): a handshaked peer
+//!   over the limit is slowed down, not disconnected. Its transactions are dropped and its other
+//!   messages wait for the bucket, so it is not read from meanwhile (TCP backpressure),
 //! - Explicit handshake / payload read / write timeouts (`io_timeout`),
 //! - Exact `chain_id`, self-connection, and duplicate `node_id` deduplication via shared
 //!   [`PeerRegistry`], sending `go_away_message` (`WrongChain`, `SelfConnect`, `Duplicate`),
@@ -614,6 +616,9 @@ impl BlockProvider for InMemoryBlockProvider {
     }
 }
 
+/// Default per-peer inbound token-bucket message rate limit (`msg/s`). `0` disables the limit.
+pub const DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER: u32 = 500;
+
 /// Configuration for [`P2pServer`].
 #[derive(Debug, Clone)]
 pub struct P2pServerConfig {
@@ -635,7 +640,10 @@ pub struct P2pServerConfig {
     pub max_frame_bytes: usize,
     /// Per-operation handshake, frame-body read, and write timeout.
     pub io_timeout: Duration,
-    /// Per-peer token-bucket rate limit in messages per second.
+    /// Per-peer inbound token-bucket rate limit in messages per second (`0` = disabled / no cap).
+    /// Solicited sync blocks are exempt; every other message counts. A handshaked peer over the
+    /// limit stays connected: its transactions are dropped unexecuted, and its other messages
+    /// wait for the bucket. A connection over the limit before its handshake is closed.
     pub max_messages_per_sec_per_peer: u32,
     /// Maximum blocks streamed per `sync_request_message`.
     pub max_sync_batch_blocks: u32,
@@ -706,7 +714,7 @@ impl P2pServerConfig {
             max_peers: 64,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             io_timeout: Duration::from_secs(crate::config::DEFAULT_IO_TIMEOUT_SECS),
-            max_messages_per_sec_per_peer: 500,
+            max_messages_per_sec_per_peer: DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
             max_sync_batch_blocks: 500,
             consensus_outbound_queue: DEFAULT_PEER_CONSENSUS_QUEUE,
             consensus_outbound_queue_bytes: DEFAULT_PEER_CONSENSUS_QUEUE_BYTES,
@@ -1764,6 +1772,12 @@ pub struct P2pServerStats {
     /// host, or the hosts with no queued transaction together, had used up the budget for
     /// transactions that are not queued.
     pub inbound_trx_dropped_failure_budget: u64,
+    /// Transactions from handshaked inbound peers dropped unexecuted because the peer was over
+    /// `max_messages_per_sec_per_peer`. The peer stays connected.
+    pub inbound_trx_dropped_rate_limit: u64,
+    /// Messages other than transactions from handshaked inbound peers that waited for the
+    /// per-peer rate limit before being handled. The peer is not read from while one waits.
+    pub inbound_rate_limit_waits: u64,
     /// Inbound `signed_block` frames decoded by the listener. Every such decode runs only after
     /// the handshake, under a byte reservation and a listener-wide decode slot (PRR-050).
     pub inbound_block_decodes: u64,
@@ -2098,6 +2112,8 @@ pub struct PeerRegistry {
     /// host authenticated.
     bp_known_hosts: Arc<bp::KnownHosts>,
     inbound_trx_dropped_failure_budget: AtomicU64,
+    inbound_trx_dropped_rate_limit: AtomicU64,
+    inbound_rate_limit_waits: AtomicU64,
     inbound_block_decodes: AtomicU64,
     peer_blocks_duplicate_skipped: AtomicU64,
     peer_blocks_unlinkable_dropped: AtomicU64,
@@ -2203,6 +2219,8 @@ impl PeerRegistry {
             bp_preauth_refused: AtomicU64::new(0),
             bp_known_hosts: Arc::default(),
             inbound_trx_dropped_failure_budget: AtomicU64::new(0),
+            inbound_trx_dropped_rate_limit: AtomicU64::new(0),
+            inbound_rate_limit_waits: AtomicU64::new(0),
             inbound_block_decodes: AtomicU64::new(0),
             peer_blocks_duplicate_skipped: AtomicU64::new(0),
             peer_blocks_unlinkable_dropped: AtomicU64::new(0),
@@ -2704,6 +2722,10 @@ impl PeerRegistry {
             inbound_trx_dropped_failure_budget: self
                 .inbound_trx_dropped_failure_budget
                 .load(Ordering::Relaxed),
+            inbound_trx_dropped_rate_limit: self
+                .inbound_trx_dropped_rate_limit
+                .load(Ordering::Relaxed),
+            inbound_rate_limit_waits: self.inbound_rate_limit_waits.load(Ordering::Relaxed),
             inbound_block_decodes: self.inbound_block_decodes.load(Ordering::Relaxed),
             peer_blocks_duplicate_skipped: self
                 .peer_blocks_duplicate_skipped
@@ -2802,6 +2824,18 @@ impl PeerRegistry {
     /// transactions was used up.
     pub(crate) fn record_inbound_trx_dropped_failure_budget(&self) {
         self.inbound_trx_dropped_failure_budget
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one transaction dropped unexecuted because its peer was over the per-peer limit.
+    fn record_inbound_trx_dropped_rate_limit(&self) {
+        self.inbound_trx_dropped_rate_limit
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one message that waited for its peer's rate limit before being handled.
+    fn record_inbound_rate_limit_wait(&self) {
+        self.inbound_rate_limit_waits
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3077,18 +3111,42 @@ impl TokenBucket {
         }
     }
 
-    fn allow(&mut self) -> bool {
+    fn refill(&mut self) {
         let now = Instant::now();
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+    }
+
+    fn allow(&mut self) -> bool {
+        self.refill();
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
         } else {
             false
+        }
+    }
+
+    /// Time until the next token, zero if one is available. At most one refill interval
+    /// (`1 / rate`), since the bucket refills continuously.
+    fn time_to_next_token(&mut self) -> Duration {
+        self.refill();
+        if self.tokens >= 1.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((1.0 - self.tokens) / self.refill_per_sec)
+        }
+    }
+
+    /// Waits until a token is available and takes it.
+    async fn take(&mut self) {
+        while !self.allow() {
+            // Never a zero-length sleep, so rounding cannot turn this into a busy loop.
+            let wait = self.time_to_next_token().max(Duration::from_micros(100));
+            tokio::time::sleep(wait).await;
         }
     }
 }
@@ -4861,7 +4919,8 @@ async fn handle_peer_connection(
         }
     });
 
-    let mut bucket = TokenBucket::new(config.max_messages_per_sec_per_peer);
+    let mut bucket = (config.max_messages_per_sec_per_peer > 0)
+        .then(|| TokenBucket::new(config.max_messages_per_sec_per_peer));
     // Highest solicited sync block exempted from `bucket` so far.
     let mut last_solicited_block: u32 = 0;
     let mut peer_id: Option<u64> = None;
@@ -4998,8 +5057,11 @@ async fn handle_peer_connection(
         // The body starts after the tag as it was actually encoded (a non-canonical tag is
         // longer than one byte), never at a fixed offset.
         let tag_len = peeked.map_or(0, |(_, len)| len);
-        let receipt_us = (matches!(tag, Some(7 | 9)) && registry.topology_transport().is_some())
-            .then(|| now_ns() / 1_000);
+        let receipt_us = if matches!(tag, Some(7 | 9)) && registry.topology_transport().is_some() {
+            Some(now_ns() / 1_000)
+        } else {
+            None
+        };
 
         // Blocks of the sync range we asked this peer for are not rate limited (Spring has no
         // per-peer message limit, and our own apply rate may exceed it while syncing); each
@@ -5013,16 +5075,32 @@ async fn handle_peer_connection(
             last_solicited_block = num;
             // Spring `sync_recv_block`: a block of the range arriving resets the stall timer.
             peer_control.note_sync_block_received(num);
-        } else if !bucket.allow() {
-            send_go_away_best_effort(
-                &consensus_tx,
-                GoAwayReason::BenignOther,
-                config.node_id,
-                config.max_frame_bytes,
-                config.io_timeout,
-            )
-            .await;
-            break;
+        } else if let Some(b) = bucket.as_mut()
+            && !b.allow()
+        {
+            // Spring has no per-peer message limit, so an honest peer relaying a busy chain can
+            // exceed this one. Closing it made it redial at once and loop. Slow it down instead:
+            // drop its transactions unexecuted, as Spring drops transactions it has no room for,
+            // and make its other messages wait for the bucket. While one waits, nothing more is
+            // read from this peer (TCP backpressure); the wait is at most one refill interval.
+            // A connection that has not completed its handshake is still closed.
+            if peer_id.is_none() {
+                send_go_away_best_effort(
+                    &consensus_tx,
+                    GoAwayReason::BenignOther,
+                    config.node_id,
+                    config.max_frame_bytes,
+                    config.io_timeout,
+                )
+                .await;
+                break;
+            }
+            if tag == Some(8) {
+                registry.record_inbound_trx_dropped_rate_limit();
+                continue;
+            }
+            registry.record_inbound_rate_limit_wait();
+            b.take().await;
         }
 
         // Before a valid handshake only `handshake` (0), `go_away` (2) and `time` (3) are
@@ -10069,22 +10147,136 @@ mod prr048_prr049_tests {
             }
         }
 
-        // Unsolicited traffic is still limited.
-        for _ in 0..20 {
-            if tx.send_time_ping(IO).await.is_err() {
-                break;
+        // Unsolicited traffic is still limited: over the limit it is slowed down, not closed.
+        // The bucket holds at most 5 tokens, so 12 pings take at least (12 - 5) / 5 s to answer.
+        const PINGS: usize = 12;
+        let started = tokio::time::Instant::now();
+        for _ in 0..PINGS {
+            tx.send_time_ping(IO)
+                .await
+                .expect("send ping without disconnect");
+        }
+        let mut pongs = 0usize;
+        let deadline = tokio::time::Instant::now() + IO;
+        while pongs < PINGS {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match rx.recv_message_with_raw(left).await {
+                Ok((NetMessage::Time(tm), _)) if tm.org != 0 => pongs += 1,
+                Ok((NetMessage::GoAway(ga), _)) => panic!("rate limit must not close: {ga:?}"),
+                Ok(_) => {}
+                Err(e) => panic!("pong {pongs} of {PINGS} expected: {e:?}"),
             }
         }
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "over-limit pings were not slowed down: {:?}",
+            started.elapsed()
+        );
+        assert!(handle.stats().inbound_rate_limit_waits >= 5);
+        handle.shutdown();
+    }
+
+    /// Over the limit, a handshaked peer's transactions are dropped without being decoded or
+    /// executed, and the peer stays connected: Spring has no per-peer limit, so an honest peer
+    /// relaying a busy chain can exceed it, and closing it only made it redial at once (#194).
+    #[tokio::test]
+    async fn over_limit_transactions_are_dropped_and_the_peer_stays_connected() {
+        let chain_id = Checksum256::from_bytes([0x6C; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        cfg.max_messages_per_sec_per_peer = 5;
+        let (handle, mut events) = P2pServer::bind(cfg, provider).await.expect("bind server");
+        let (mut rx, mut tx) = handshake_as(
+            handle.local_addr(),
+            chain_id,
+            Checksum256::from_bytes([0x6D; 32]),
+            1,
+        )
+        .await
+        .expect("peer");
+
+        const SENT: u8 = 30;
+        for i in 0..SENT {
+            let packed = antelope_primitives::PackedTransaction {
+                signatures: Vec::new(),
+                compression: antelope_primitives::CompressionType::None,
+                packed_context_free_data: Vec::new(),
+                packed_trx: vec![i; 40],
+            };
+            let frame = encode_raw_variant_frame(
+                8,
+                &packed.to_fc_bytes().unwrap(),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .expect("frame");
+            tx.send_raw_frame(&frame, IO)
+                .await
+                .expect("send transaction");
+        }
+        // The connection is still served after the burst.
+        tx.send_time_ping(IO).await.expect("send ping");
         let deadline = tokio::time::Instant::now() + IO;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match rx.recv_message_with_raw(left).await {
-                Ok((NetMessage::GoAway(ga), _)) => {
-                    assert_eq!(ga.reason, GoAwayReason::BenignOther);
-                    break;
-                }
+                Ok((NetMessage::Time(tm), _)) if tm.org != 0 => break,
+                Ok((NetMessage::GoAway(ga), _)) => panic!("rate limit must not close: {ga:?}"),
                 Ok(_) => {}
-                Err(e) => panic!("rate limit go_away expected: {e:?}"),
+                Err(e) => panic!("pong expected after the burst: {e:?}"),
+            }
+        }
+
+        let mut delivered = 0u64;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            if matches!(ev, InboundP2pEvent::PackedTransaction { .. }) {
+                delivered += 1;
+            }
+        }
+        let dropped = handle.stats().inbound_trx_dropped_rate_limit;
+        assert_eq!(
+            delivered + dropped,
+            u64::from(SENT),
+            "delivered {delivered}"
+        );
+        assert!(dropped >= u64::from(SENT) - 10, "dropped only {dropped}");
+        assert!(delivered >= 1, "a peer within its tokens is still served");
+        handle.shutdown();
+    }
+
+    /// A connection that floods before completing its handshake is still closed.
+    #[tokio::test]
+    async fn over_limit_before_the_handshake_is_closed() {
+        let chain_id = Checksum256::from_bytes([0x6E; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        cfg.max_messages_per_sec_per_peer = 5;
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind server");
+
+        let mut raw = TcpStream::connect(handle.local_addr()).await.unwrap();
+        // `time_message` (tag 3): four zero timestamps.
+        let mut payload = vec![3u8];
+        payload.extend_from_slice(&[0u8; 32]);
+        let mut frame = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        for _ in 0..20 {
+            if raw.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = raw.flush().await;
+        loop {
+            let mut hdr = [0u8; 4];
+            tokio::time::timeout(IO, raw.read_exact(&mut hdr))
+                .await
+                .expect("reply in time")
+                .expect("go_away before the connection closes");
+            let mut body = vec![0u8; u32::from_le_bytes(hdr) as usize];
+            raw.read_exact(&mut body).await.unwrap();
+            if let NetMessage::GoAway(ga) = NetMessage::decode_payload(&body).unwrap() {
+                assert_eq!(ga.reason, GoAwayReason::BenignOther);
+                break;
             }
         }
         handle.shutdown();
@@ -10096,5 +10288,54 @@ mod prr048_prr049_tests {
         payload.extend(raw_block_numbered(1234));
         assert_eq!(signed_block_frame_num(&payload, 1), Some(1234));
         assert_eq!(signed_block_frame_num(&payload[..10], 1), None);
+    }
+
+    /// Setting `max_messages_per_sec_per_peer = 0` disables the inbound per-peer token bucket so
+    /// busy-chain peers relaying bursts above the default 500 msg/s are not disconnected.
+    #[tokio::test]
+    async fn max_messages_per_sec_zero_disables_inbound_rate_limit() {
+        let chain_id = Checksum256::from_bytes([0x6A; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        cfg.max_messages_per_sec_per_peer = 0;
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind server");
+        let (mut rx, mut tx) = handshake_as(
+            handle.local_addr(),
+            chain_id,
+            Checksum256::from_bytes([0x6B; 32]),
+            1,
+        )
+        .await
+        .expect("peer");
+
+        // Send > DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER unsolicited frames in a single burst;
+        // none should trigger GoAway(BenignOther) and every ping must still receive a pong.
+        const BURST: usize = 700;
+        let sender = tokio::spawn(async move {
+            for _ in 0..BURST {
+                tx.send_time_ping(IO)
+                    .await
+                    .expect("send ping without disconnect");
+            }
+            tx
+        });
+        let mut replies = 0usize;
+        let deadline = tokio::time::Instant::now() + IO;
+        while replies < BURST {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match rx.recv_message_with_raw(left).await {
+                Ok((NetMessage::Time(tm), _)) if tm.org != 0 => replies += 1,
+                Ok((NetMessage::GoAway(ga), _)) => {
+                    panic!(
+                        "rate limit disabled (=0) must not send GoAway({:?})",
+                        ga.reason
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => panic!("expected {BURST} time replies, got {replies} before {e:?}"),
+            }
+        }
+        let _tx = sender.await.expect("sender task");
+        handle.shutdown();
     }
 }

@@ -935,20 +935,64 @@ addCase({
   source: "observed",
 });
 
-// Read-only inputs allow aliasing in lms_verify: sign treeW8.pk itself so msg & pk share [256, 312).
+// No two non-empty spans of a call may overlap, read-only or not (Spring core_precondition).
+// Sign treeW8.pk itself, so that msg and pk can be the same 56 bytes and the call would
+// return 1 if the overlap were allowed.
 const sigSelfPk = lmsSign(treeW8, 5, treeW8.pk);
 check(lmsVerifyRaw(treeW8.pk, treeW8.pk, sigSelfPk), "self-aliased LMS sig valid");
-addCase({
-  id: "memory/msg-aliases-pk-valid",
-  description: "read-only msg and pk spans share the exact same 56-byte address; valid LMS signature returns 1 (no aliasing trap)",
-  tags: ["memory", "accept"],
-  inputs: {
+const overlapCase = (id, description, inputs) =>
+  addCase({ id, description, tags: ["memory"], inputs, expect: { trap: "aliasing" }, source: "spring-precondition" });
+const helloSig = { blob: "sig_h5_w8_hello" };
+const w8Pk = { blob: "pk_h5_w8" };
+overlapCase(
+  "memory/msg-aliases-pk-valid",
+  "msg and pk are the same 56 bytes; the signature is valid for that message, and the overlap still traps. The id is kept from the revision that expected no trap.",
+  {
     msg: { ptr: 256, len: 56 },
     sig: { ptr: 512, data: { hex: hex(sigSelfPk) } },
-    pk: { ptr: 256, data: { blob: "pk_h5_w8" } },
+    pk: { ptr: 256, data: w8Pk },
+  },
+);
+overlapCase("memory/msg-overlaps-sig-by-one-byte", "the last byte of msg is the first byte of sig", {
+  msg: { ptr: 511, len: 2 },
+  sig: { ptr: 512, data: helloSig },
+  pk: { ptr: 256, data: w8Pk },
+});
+overlapCase("memory/sig-last-byte-overlaps-pk", "the last byte of sig is the first byte of pk", {
+  msg: { ptr: 0, len: 0 },
+  sig: { ptr: 512, data: helloSig },
+  pk: { ptr: 512 + sigW8Hello.length - 1, len: 56 },
+});
+overlapCase(
+  "memory/overlap-precedes-size-rule",
+  "a sig one byte short would return 0 on its own; it overlaps pk, so the call traps first",
+  { msg: { ptr: 0, len: 0 }, sig: { ptr: 512, len: sigW8Hello.length - 1 }, pk: { ptr: 512, len: 56 } },
+);
+check(lmsVerifyRaw(treeW8.pk, msgHello, sigW8Hello), "hello LMS sig valid");
+addCase({
+  id: "memory/adjacent-spans-do-not-overlap",
+  description: "msg, sig and pk are back to back with no gap; the signature is valid, so the call returns 1",
+  tags: ["memory", "accept"],
+  inputs: {
+    msg: { ptr: 256, data: { hex: hex(msgHello) } },
+    sig: { ptr: 256 + msgHello.length, data: helloSig },
+    pk: { ptr: 256 + msgHello.length + sigW8Hello.length, data: w8Pk },
   },
   expect: { return: 1 },
-  source: "observed",
+  source: "spring-precondition",
+});
+check(lmsVerifyRaw(treeW8.pk, Buffer.alloc(0), sigW8Empty), "empty-message LMS sig valid");
+addCase({
+  id: "memory/empty-msg-inside-sig",
+  description: "an empty msg whose address lies inside sig overlaps nothing; the signature is valid, so the call returns 1",
+  tags: ["memory", "accept"],
+  inputs: {
+    msg: { ptr: 600, len: 0 },
+    sig: { ptr: 512, data: { blob: "sig_h5_w8_empty" } },
+    pk: { ptr: 4096, data: w8Pk },
+  },
+  expect: { return: 1 },
+  source: "spring-precondition",
 });
 
 const file = {
@@ -992,7 +1036,11 @@ const file = {
     },
     observed: {
       kind: "observed",
-      ref: "antelope-rust host boundary (OOB and no-memory trap access_violation; read-only spans allow aliasing); to be confirmed against a second node implementation",
+      ref: "antelope-rust host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation",
+    },
+    "spring-precondition": {
+      kind: "rule",
+      ref: "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, read-only or not, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node.",
     },
   },
   cases,

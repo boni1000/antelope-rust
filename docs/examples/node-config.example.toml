@@ -40,6 +40,8 @@ timeout_secs = 30
 contracts_console = false
 # Enable opt-in Layer-2 rolling SHA-256 finalized state commitments at LIB (default: false):
 # state_commitment_hook = false
+# Opt-in off-writer Linux/glibc `malloc_trim(0)` after 60s post-burst quiet dwell (>= 60s cadence; off by default):
+# allocator_trim_enabled = false
 # Reversible-block WAL spillover (always active so finality stalls never halt validation):
 # reversible_wal_dir = "data/node-run/reversible-wal"
 # reversible_max_in_memory_blocks = 3600    # Hot reversible blocks in RAM before spilling (>= 1)
@@ -72,6 +74,11 @@ peers = [
 # sync_batch_size = 50
 # Interval in ms for P2P `time_message` keepalive pings (Spring `p2p-keepalive-interval-ms`, > 0; timeout = 2x):
 # keepalive_interval_ms = 10000
+# Inbound per-peer P2P token-bucket message rate limit in msg/s (solicited sync blocks exempt).
+# Over it, a peer stays connected: its transactions are dropped and its other messages are delayed.
+# Raise on busy chains where honest peers relay bursts above 500 msg/s; 0 disables flood protection
+# for all inbound peers and should only be used on private or trusted peering (e.g. sentry <-> producer):
+# max_messages_per_sec_per_peer = 500
 # Inbound connections allowed at once from one host (IPv4 address or IPv6 /64; 0 = no cap).
 # Raise it when inbound peers arrive through a proxy or NAT on another host:
 # max_peers_per_host = 8
@@ -143,12 +150,26 @@ enable_producer_api = false
 # max_response_time_ms = 15
 # Row cap for `get_currency_balance` and `get_currency_stats` (>= 1):
 # max_scanned_rows = 100000
-# HTTP chain read source: "head" (default, writer query lane) or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
+# HTTP chain read source & pending-block mode: "head" (default, writer query lane; rolls back speculative runs
+# unless [producer].speculative_pending_writes = true inside an active local production window),
+# "speculative" (writer query lane, keeps accepted pending writes applied for dependent transactions),
+# or "irreversible" (off-writer pinned LIB snapshots; requires mdbx/redb):
 # read_mode = "head"
 # Max concurrent pinned finalized snapshots in `read_mode = "irreversible"` (1..=31):
 # read_view_concurrency = 8
-# Recent canonical blocks retained in the in-memory Savanna light-client bootstrap & action-proof cache (1..=100000):
+# Recent canonical blocks retained in the in-memory Savanna light-client bootstrap & action-proof cache (0..=100000; 0 disables the cache):
 # light_proof_cache_blocks = 18000
+# Spring `send_transaction2` transaction retry (`retry_trx = true`; 0 = off; refused on producers and `read_mode = "irreversible"` when > 0):
+# transaction_retry_max_storage_size_gb = 0
+# transaction_retry_interval_sec = 20               # Validated when storage > 0: must be >= 20 (2x default Spring 10s P2P dedup window)
+# transaction_retry_max_expiration_sec = 120        # Validated when storage > 0: must be > transaction_retry_interval_sec
+# transaction_retry_included_stall_timeout_sec = 300 # Validated when storage > 0: must be >= 30 (408 deadline_exception for included txs if finality stalls)
+# transaction_retry_max_waiters = 1024              # Validated when storage > 0: must be >= 1 (global held async retry waiter & tracker cap)
+# transaction_retry_max_waiters_per_ip = 0          # Optional per-socket-IP cap (0 = disabled, recommended behind reverse proxies; set > 0 only for direct client connections; X-Forwarded-For is never trusted)
+# Spring `POST /v1/chain/get_transaction_status` tracker (0 = disabled/404; > 0 enables on any node role including producers and `read_mode = "irreversible"`):
+# transaction_finality_status_max_storage_size_gb = 0
+# transaction_finality_status_success_duration_sec = 180
+# transaction_finality_status_failure_duration_sec = 180
 
 # [storage]
 # Opt-in scan-resistant 64-shard S3-FIFO L1 hot-row cache over finalized state (Phase 1, read-tier only;
@@ -163,6 +184,12 @@ enable_producer_api = false
 # max_disk_usage_pct = 98.0               # Max filesystem Use% matching GNU df incl. ext4 root reserve (0.0..<100.0; 0 disables)
 # min_free_disk_gb = 4.0                  # Minimum free GiB floor (2x MDBX bulk growth step; >= 0.0; 0 disables)
 # disk_check_interval_secs = 10           # Background probe interval in seconds (1..=3600)
+# Opt-in Linux POSIX_FADV_DONTNEED eviction for durably synced block-log & SHiP data files
+# (incrementally evicts synced active prefix behind tip tail window and sealed suffixes past N;
+# never touches WAL, index files, state DB, or snapshots; compiled zero-syscall no-op off Linux):
+# evict_sealed_page_cache = false         # Opt-in Linux page-cache eviction (default: false)
+# keep_recent_page_cache_bytes = 67108864 # Warm active tip tail window in bytes (default: 64 MiB, min: 1 MiB)
+# keep_recent_sealed_segments = 2         # Newest sealed segments per store kept warm (0 = immediate on seal)
 
 # [blocks]
 # Multi-TB block log storage (`docs/storage.md`).
@@ -260,6 +287,14 @@ listen = "127.0.0.1:9090"
 # max_mempool_trxs = 4096
 # Pause local production (never validation) while `head - LIB` exceeds this count (0 disables):
 # max_reversible_blocks = 3600
+# Spring `max-block-cpu-usage-threshold-us` / `max-block-net-usage-threshold-bytes`: once a
+# transaction could not fit in the block being produced and less block CPU or NET than this is
+# left, no further transaction is started in that block (0 disables):
+# max_block_cpu_usage_threshold_us = 5000
+# max_block_net_usage_threshold_bytes = 1024
+# Keep accepted signed pending transaction writes strictly inside an active local production window
+# (default false; even in read_mode = "head" when enabled, never on idle/paused/HA-standby producers):
+# speculative_pending_writes = false
 # Speculative transaction time limit in ms (Spring `max-transaction-time`; negative = unlimited; 0 rejected):
 # max_transaction_time_ms = 30
 # Spring `produce-block-offset-ms`: release the last block of a round this many ms before its timestamp:
@@ -290,6 +325,16 @@ listen = "127.0.0.1:9090"
 # subjective_account_max_failures = 3                # Verified failures per window before throttling (0 disables)
 # subjective_account_max_failures_window_size = 1    # Failure throttle window in blocks (>= 1)
 # subjective_account_decay_time_minutes = 1440       # Subjective bill decay horizon in minutes (>= 1, default 24h)
+
+# [producer.priority_lane]
+# Opt-in producer priority lane (docs/priority-lane.md): this producer puts the transactions the
+# contract's `priorules` table lifts at the front of its blocks. Local policy only, never consensus.
+# contract = "prio.rules"                            # Required when the section is present
+# max_rules = 256                                    # Rows allowed in the table (1..=1000)
+# cpu_share_pct = 25                                 # Lane share of each block's CPU budget (1..=50)
+# net_share_pct = 25                                 # Lane share of each block's NET limit (1..=50)
+# max_trx_cpu_us = 5000                              # CPU cap of one lane transaction (>= 500)
+# max_trxs_per_account = 16                          # Lane transactions per account per block (>= 1)
 
 # [deep_api]
 # Opt-in generic ADEP v1 binary TCP server for pinned-LIB MVCC bulk scanning + gapless live delta streaming.

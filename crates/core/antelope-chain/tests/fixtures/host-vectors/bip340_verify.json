@@ -57,7 +57,11 @@
   },
   "observed": {
    "kind": "observed",
-   "ref": "antelope-rust ModernCryptoV2 host boundary (read-only spans allow aliasing; OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+   "ref": "antelope-rust ModernCryptoV2 host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+  },
+  "spring-precondition": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, read-only or not, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node."
   }
  },
  "cases": [
@@ -1555,10 +1559,9 @@
   },
   {
    "id": "memory/msg-aliases-pub-valid",
-   "description": "read-only msg and pub spans share the exact same 32-byte address; valid signature returns 0 (no aliasing trap)",
+   "description": "msg and pub are the same 32 bytes; the signature is valid for that message, and the overlap still traps. The id is kept from the revision that expected no trap.",
    "tags": [
-    "memory",
-    "accept"
+    "memory"
    ],
    "inputs": {
     "msg": {
@@ -1579,16 +1582,15 @@
     }
    },
    "expect": {
-    "return": 0
+    "trap": "aliasing"
    },
-   "source": "observed"
+   "source": "spring-precondition"
   },
   {
    "id": "memory/sig-overlaps-pub-no-trap",
-   "description": "overlapping read-only sig and pub spans do not trap; invalid bytes return -1",
+   "description": "the second half of sig is pub. The id is kept from the revision that expected no trap.",
    "tags": [
-    "memory",
-    "reject"
+    "memory"
    ],
    "inputs": {
     "msg": {
@@ -1607,9 +1609,125 @@
     }
    },
    "expect": {
-    "return": -1
+    "trap": "aliasing"
    },
-   "source": "observed"
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/msg-overlaps-sig-by-one-byte",
+   "description": "the last byte of msg is the first byte of sig",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 511,
+     "len": 2
+    },
+    "sig": {
+     "ptr": 512,
+     "data": {
+      "hex": "b7185b93e3c04d38ef76da15ffba278ef56cab5cccd0775cca7bc4e0ad65f7025c7c358f51422cd3ee54f8627b165c8b85802cd9d44916f04032140bdedbd6fe"
+     }
+    },
+    "pub": {
+     "ptr": 256,
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/overlap-precedes-size-rule",
+   "description": "a 63-byte sig would return -1 on its own; it overlaps pub, so the call traps first",
+   "tags": [
+    "memory"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 0,
+     "len": 0
+    },
+    "sig": {
+     "ptr": 256,
+     "len": 63
+    },
+    "pub": {
+     "ptr": 256,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/adjacent-spans-do-not-overlap",
+   "description": "msg, sig and pub are back to back with no gap; the signature is valid, so the call returns 0",
+   "tags": [
+    "memory",
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 256,
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    },
+    "sig": {
+     "ptr": 288,
+     "data": {
+      "hex": "b7185b93e3c04d38ef76da15ffba278ef56cab5cccd0775cca7bc4e0ad65f7025c7c358f51422cd3ee54f8627b165c8b85802cd9d44916f04032140bdedbd6fe"
+     }
+    },
+    "pub": {
+     "ptr": 352,
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/empty-msg-inside-sig",
+   "description": "an empty msg whose address lies inside sig overlaps nothing; the signature is valid, so the call returns 0",
+   "tags": [
+    "memory",
+    "accept"
+   ],
+   "inputs": {
+    "msg": {
+     "ptr": 300,
+     "len": 0
+    },
+    "sig": {
+     "ptr": 256,
+     "data": {
+      "hex": "d8d4dcab5d1a28163411c557844ca482ce1b843d57cb7073c8772df794832826982ac155810adcbb45e161d41665033daf1e18016faaaac7c39ec960696cec80"
+     }
+    },
+    "pub": {
+     "ptr": 4096,
+     "data": {
+      "hex": "690b88ff5a5094236b5b5dab0e9450d01374f5ecf8008a1910c2ee86fb464cb6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0
+   },
+   "source": "spring-precondition"
   }
  ]
 }

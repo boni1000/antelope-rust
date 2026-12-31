@@ -29,7 +29,8 @@ use antelope_host::backend::DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST;
 use antelope_host::{HostError, HostRuntime, InMemoryHostBackend};
 use antelope_primitives::codec::FcEncode;
 use antelope_primitives::{
-    Action, Checksum256, Name, PermissionLevel, Transaction, TransactionHeader, VarUint32,
+    Action, BlsCountSizeCheck, Checksum256, Name, PermissionLevel, Transaction, TransactionHeader,
+    VarUint32,
 };
 
 const RETURN_SUCCESS: u64 = 0;
@@ -1152,5 +1153,114 @@ fn packed_parameters_wasm_parameters_and_preactivate_feature() {
             rt.dispatch("preactivate_feature", &[0], Some(&mut arena.mem)),
             Err(HostError::Pointer(_))
         ));
+    }
+}
+
+/// On a chain whose spec sets `bls_count_size_check = "wrapping_u32"`: Spring compares each span
+/// length with `n * element_size` computed in 32 bits. A count for which that product wraps passes the check with spans that do not hold `n` elements; Spring
+/// then reads the elements from linear memory, past the spans. The call returns `-1` at the first
+/// invalid point and is a memory access violation when a read leaves linear memory.
+#[test]
+fn bls_count_whose_size_check_wraps_follows_spring() {
+    const WRAPPING_COUNT: u64 = 1 << 27; // n*96, n*32 and n*192 are all 0 in 32 bits
+    let cases: &[(&str, usize)] = &[
+        ("bls_g1_weighted_sum", 96),
+        ("bls_g2_weighted_sum", 192),
+        ("bls_pairing", 576),
+    ];
+
+    for &(name, out_len) in cases {
+        // Result buffer first, so everything after the walked pointer is zero bytes: every
+        // element decodes as the point at infinity and the walk runs off the end of memory.
+        let mut rt = make_wrapping_runtime();
+        let mut arena = MemArena::new();
+        let (op, ol) = arena.alloc_out(out_len);
+        let at = arena.cursor as u64;
+        let args = [at, 0, at, 0, WRAPPING_COUNT, op, ol];
+        let result = rt.dispatch(name, &args, Some(&mut arena.mem));
+        assert!(
+            matches!(result, Err(HostError::Pointer(_))),
+            "{name}: expected a memory trap, got {result:?}"
+        );
+        assert!(
+            arena.slice(op, ol).iter().all(|&b| b == 0xAA),
+            "{name}: result buffer written"
+        );
+
+        // The same call with an invalid point further along returns -1.
+        let mut rt = make_wrapping_runtime();
+        let mut arena = MemArena::new();
+        let (op, ol) = arena.alloc_out(out_len);
+        let at = arena.cursor;
+        arena.mem[at + 3 * 192..at + 4 * 192].fill(0xFF);
+        let args = [at as u64, 0, at as u64, 0, WRAPPING_COUNT, op, ol];
+        let rc = rt
+            .dispatch(name, &args, Some(&mut arena.mem))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rc, RETURN_FAILURE, "{name}");
+        assert!(
+            arena.slice(op, ol).iter().all(|&b| b == 0xAA),
+            "{name}: result buffer written"
+        );
+
+        // A span length that does not match the 32-bit product is still a plain -1.
+        let mut rt = make_wrapping_runtime();
+        let mut arena = MemArena::new();
+        let (op, ol) = arena.alloc_out(out_len);
+        let at = arena.cursor as u64;
+        let args = [at, 96, at, 0, WRAPPING_COUNT, op, ol];
+        let rc = rt
+            .dispatch(name, &args, Some(&mut arena.mem))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rc, RETURN_FAILURE, "{name}");
+    }
+}
+
+/// A runtime for a chain whose spec sets `bls_count_size_check = "wrapping_u32"`.
+fn make_wrapping_runtime() -> HostRuntime<InMemoryHostBackend> {
+    let mut rt = make_runtime(false);
+    rt.backend_mut().bls_count_size_check = BlsCountSizeCheck::WrappingU32;
+    rt
+}
+
+/// The default, `bls_count_size_check = "checked_u64"`: a count whose 32-bit product wraps is
+/// refused with `-1` whatever linear memory holds, and nothing is read or written.
+#[test]
+fn bls_count_whose_size_check_wraps_is_refused_by_default() {
+    const WRAPPING_COUNT: u64 = 1 << 27;
+    let cases: &[(&str, usize)] = &[
+        ("bls_g1_weighted_sum", 96),
+        ("bls_g2_weighted_sum", 192),
+        ("bls_pairing", 576),
+    ];
+
+    for &(name, out_len) in cases {
+        assert_eq!(
+            make_runtime(false).backend().bls_count_size_check,
+            BlsCountSizeCheck::CheckedU64
+        );
+        // Zero bytes after the pointer (the wrapping form walks off the end of memory), then
+        // an invalid point further along (the wrapping form returns -1 there).
+        for poison in [false, true] {
+            for count in [WRAPPING_COUNT, 31 * WRAPPING_COUNT, 0x0800_0001] {
+                let mut rt = make_runtime(false);
+                let mut arena = MemArena::new();
+                let (op, ol) = arena.alloc_out(out_len);
+                let at = arena.cursor;
+                if poison {
+                    arena.mem[at + 3 * 192..at + 4 * 192].fill(0xFF);
+                }
+                let before = arena.mem.clone();
+                let args = [at as u64, 0, at as u64, 0, count, op, ol];
+                let rc = rt
+                    .dispatch(name, &args, Some(&mut arena.mem))
+                    .unwrap_or_else(|e| panic!("{name} count={count}: trapped: {e:?}"))
+                    .unwrap();
+                assert_eq!(rc, RETURN_FAILURE, "{name} count={count}");
+                assert_eq!(arena.mem, before, "{name} count={count}: memory written");
+            }
+        }
     }
 }

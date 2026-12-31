@@ -8,6 +8,7 @@ use std::sync::Arc;
 use antelope_crypto::{
     CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, FnDsa512PublicKey, FnDsa1024PublicKey,
     LmsPublicKey, MlDsa65PublicKey, PublicKey, Signature, sha256, validate_em_public_key,
+    validate_tr_public_key,
 };
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight,
@@ -671,16 +672,37 @@ fn require_permission(
 
 /// The `invalid_permission` assertion shared by Spring `find_permission` and
 /// `get_permission` (`authorization_manager.cpp:267-277`).
+/// Formats the canonical `invalid_permission` validation error for an empty actor or permission.
+#[must_use]
+pub fn format_invalid_permission_error(level: PermissionLevel, block_num: u32) -> ChainError {
+    ChainError::ValidationFailed {
+        block_num,
+        reason: format!("Invalid permission {}@{}", level.actor, level.permission),
+    }
+}
+
+/// Formats the canonical `unsatisfied_authorization` validation error for a declared permission.
+#[must_use]
+pub fn format_unsatisfied_authorization_error(
+    level: PermissionLevel,
+    block_num: u32,
+) -> ChainError {
+    ChainError::ValidationFailed {
+        block_num,
+        reason: format!(
+            "unsatisfied authorization {}@{}",
+            level.actor, level.permission
+        ),
+    }
+}
+
 fn ensure_valid_permission_level(
     level: PermissionLevel,
     block_num: u32,
 ) -> Result<(), AuthCheckError> {
     if level.actor.is_empty() || level.permission.is_empty() {
         return Err(AuthCheckError::Authorization(
-            ChainError::ValidationFailed {
-                block_num,
-                reason: format!("Invalid permission {}@{}", level.actor, level.permission),
-            },
+            format_invalid_permission_error(level, block_num),
         ));
     }
     Ok(())
@@ -1293,13 +1315,7 @@ fn check_actions_authorization_classified(
             && !checker.satisfied_permission_with_delay(declared, effective_delay_us)
         {
             return Err(AuthCheckError::Authorization(
-                ChainError::ValidationFailed {
-                    block_num: cfg.block_num,
-                    reason: format!(
-                        "unsatisfied authorization {}@{}",
-                        declared.actor, declared.permission
-                    ),
-                },
+                format_unsatisfied_authorization_error(declared, cfg.block_num),
             ));
         }
         if !check_but_dont_fail && !cfg.allow_unused_keys && !checker.all_keys_used() {
@@ -1412,13 +1428,7 @@ fn check_actions_authorization_classified(
     for (perm, delay_us) in permissions_to_satisfy {
         if !checker.satisfied_permission_with_delay(perm, delay_us) && !check_but_dont_fail {
             return Err(AuthCheckError::Authorization(
-                ChainError::ValidationFailed {
-                    block_num: cfg.block_num,
-                    reason: format!(
-                        "unsatisfied authorization {}@{}",
-                        perm.actor, perm.permission
-                    ),
-                },
+                format_unsatisfied_authorization_error(perm, cfg.block_num),
             ));
         }
     }
@@ -1930,6 +1940,12 @@ pub fn validate_authority_key_types_for_spec(
                     reason: format!("invalid EM public key in authority: {e}"),
                 })?;
             }
+            WirePublicKey::Tr(bytes) => {
+                validate_tr_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid TR public key in authority: {e}"),
+                })?;
+            }
             WirePublicKey::Lms(bytes) => {
                 LmsPublicKey::from_slice(bytes.as_slice()).map_err(|e| {
                     ChainError::ValidationFailed {
@@ -1963,7 +1979,8 @@ pub fn validate_authority_key_types_for_spec(
                 })?;
             }
             // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
-            // during authority storage applies only to `EM`, not `ED` (or `K1`).
+            // during authority storage applies only to `EM` (and `TR`, which has no Spring
+            // counterpart), not `ED` (or `K1`).
             WirePublicKey::Ed(_)
             | WirePublicKey::K1(_)
             | WirePublicKey::R1(_)
@@ -2026,6 +2043,18 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
                         actual: bytes.len(),
                     })?;
             Ok(WirePublicKey::Ed(arr))
+        }
+        PublicKey::Tr(bytes) => {
+            let arr: [u8; 33] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CodecError::InvalidFixedLength {
+                        kind: "WirePublicKey::Tr",
+                        expected: 33,
+                        actual: bytes.len(),
+                    })?;
+            Ok(WirePublicKey::Tr(arr))
         }
         PublicKey::Bls(_) => Err(CodecError::InvalidValue {
             reason: "BLS public key is not valid in transaction wire authorities",

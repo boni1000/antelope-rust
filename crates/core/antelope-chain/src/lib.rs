@@ -5,6 +5,7 @@
 //! Layer 2 (`antelope-state`, `antelope-snapshot`), and Layer 4 peer (`antelope-finality`).
 
 pub mod access_log;
+pub mod action_admission;
 pub mod authority;
 pub mod controller;
 pub mod deep_hooks;
@@ -15,6 +16,7 @@ pub mod host_adapter;
 pub mod legacy_dpos;
 pub mod native;
 pub mod prerecover;
+pub mod priority_lane;
 pub mod query;
 pub mod ship;
 pub mod ship_registry;
@@ -23,6 +25,12 @@ pub mod subjective_billing;
 pub mod trx;
 
 pub use access_log::{TxAccessCollector, TxAccessRecord, transaction_status_str};
+pub use action_admission::{
+    ActionAdmissionContext, ActionAdmissionError, ActionAdmissionHook, ActionAdmissionRefusal,
+    ActionAdmissionRegistry, ActionAdmissionRegistryError, ActionEntryKind,
+    ActionReceiptExtensionContext, ActionReceiptExtensionError, ActionReceiptExtensionHook,
+    ModuleTableReadView, ModuleTableRowVisitor, ProfileActionHooks, ScopedModuleTableView,
+};
 pub use antelope_wasm_wasmtime::{CodeCacheBinding, CodeCacheBindingError};
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
@@ -30,21 +38,27 @@ pub use authority::{
     SystemAccounts, WaitWeight, check_actions_authorization, check_actions_authorization_dry_run,
     check_actions_authorization_dry_run_for_system, check_actions_authorization_for_host,
     check_actions_authorization_for_host_for_system, check_actions_authorization_for_system,
-    check_permission_authorization, collect_candidate_pq_keys, lookup_linked_permission,
-    lookup_minimum_permission, lookup_minimum_permission_for_system, permission_satisfies,
-    pq_key_hint, recover_transaction_keys, recover_transaction_keys_for_spec,
-    resolve_transaction_keys_for_spec, validate_authority_key_types_for_spec, well_known_name,
+    check_permission_authorization, collect_candidate_pq_keys, format_invalid_permission_error,
+    format_unsatisfied_authorization_error, lookup_linked_permission, lookup_minimum_permission,
+    lookup_minimum_permission_for_system, permission_satisfies, pq_key_hint,
+    recover_transaction_keys, recover_transaction_keys_for_spec, resolve_transaction_keys_for_spec,
+    validate_authority_key_types_for_spec, well_known_name,
 };
-pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+pub use controller::{
+    ACTION_RECEIPT_EXTENSION_TOO_LARGE_CODE, BlockApplyOutcome, ChainController, ChainError,
+    HeadState,
+};
 pub use deep_hooks::{
     DeepActionEvent, DeepBlockEvent, DeepEventSink, action_trace_to_deep_event,
     extract_block_deep_actions, extract_deep_actions,
 };
 pub use exec::{
-    BlockExecutionProfile, DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
+    BlockExecutionProfile, BlockExhaustedThresholds, BlockExhaustedThresholdsError,
+    DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
     DEFAULT_SPECULATIVE_TRX_TIME_US, DetailedBlockOutcome, ExecutionTier,
     MAX_NATIVE_WASM_STACK_BYTES, ProduceBlockRequest, ProducedBlockOutcome,
-    RejectedMempoolTransaction, SavannaChainController, SpeculativeTrxOptions, WasmCacheStats,
+    RejectedMempoolTransaction, SavannaChainController, SpeculativeExecError,
+    SpeculativePendingBlockState, SpeculativeTrxOptions, SpeculativeTrxPolicy, WasmCacheStats,
     current_thread_stack_remaining_bytes, required_execution_thread_stack_bytes,
     verify_block_body_integrity,
 };
@@ -83,15 +97,19 @@ pub use prerecover::{
     DEFAULT_MAX_PRE_RECOVERY_WORKERS, MAX_PRE_RECOVERY_WORKERS, PreRecoveredBlock, PreRecoveredTx,
     PreRecoveryPool, packed_transaction_sha256, speculative_advance_header_state,
 };
+pub use priority_lane::{
+    MAX_PRIORITY_LANE_SHARE_PCT, MIN_PRIORITY_LANE_TRX_CPU_US, PriorityLane, PriorityLaneLimits,
+    PriorityLaneLimitsError, PriorityLaneOutcome,
+};
 pub use query::{
     AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, AccountsByAuthorizersCursor,
     AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset, AuthorizedAccountEntry,
     AuthorizerAccountFilter, AuthorizerKind, ChainInfoSnapshot, CurrencyBalanceBudgetedResult,
     CurrencyStats, CurrencyStatsBudgetedResult, DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT,
-    DEFAULT_TABLE_ROWS_LIMIT, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_PRODUCERS_LIMIT,
-    MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
-    RawTableRow, TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest,
-    format_spring_f64, get_abi_bytes, get_account_any_linked_actions,
+    DEFAULT_TABLE_ROWS_LIMIT, FixedSizeRows, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT,
+    MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult,
+    QueryBudget, RawCodeAndAbi, RawTableRow, TableBoundKey, TableIndexKind, TableRowsRawResult,
+    TableRowsRequest, format_spring_f64, get_abi_bytes, get_account_any_linked_actions,
     get_account_eosio_any_linked_actions, get_account_info, get_accounts_by_authorizers,
     get_accounts_by_authorizers_budgeted, get_code_hash, get_currency_balance,
     get_currency_balance_budgeted, get_currency_stats, get_currency_stats_budgeted,
@@ -117,7 +135,8 @@ pub use state_adapter::{
     add_pending_ram_usage, add_transaction_resource_usage, apply_blockchain_parameters_v0,
     apply_protocol_feature_activations, apply_protocol_feature_activations_checked,
     chain_authority_billable_size, chain_authority_to_state, chain_newaccount_ram_delta,
-    chain_permission_billable_size, compute_account_cpu_limit, compute_account_net_limit,
+    chain_permission_billable_size, check_transaction_expiration_not_too_far,
+    check_transaction_not_expired, compute_account_cpu_limit, compute_account_net_limit,
     encode_blockchain_parameters_v0, eos_percent, get_chain_permission, is_account_privileged,
     process_account_limit_updates, process_block_resource_usage, put_chain_permission,
     record_input_transaction, shared_public_key_billable_len, state_authority_to_chain,

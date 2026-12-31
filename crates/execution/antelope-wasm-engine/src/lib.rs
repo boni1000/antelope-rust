@@ -150,6 +150,25 @@ pub enum EngineError {
         /// Exact description of the mismatched outcome, host call, arguments, or memory state.
         detail: String,
     },
+    /// Lockstep verification could not complete because the secondary engine hit its wall-clock
+    /// deadline while replaying a primary execution that finished deterministically without any
+    /// divergence on the verified host-call prefix.
+    ///
+    /// Unlike [`Self::LockstepDivergence`], this is not proof of a semantic disagreement between
+    /// engines: wall-clock time is non-consensus. Block validation should accept
+    /// `primary_outcome` unverified (with a warning and counter), while speculative admission and
+    /// block production should treat it as a transient refusal rather than a permanent failure.
+    #[error("lockstep secondary engine `{secondary}` timed out verifying `{primary}`: {detail}")]
+    LockstepSecondaryTimeout {
+        /// Identifier of the primary reference engine.
+        primary: String,
+        /// Identifier of the secondary engine that hit its deadline during replay.
+        secondary: String,
+        /// Diagnostic description of replay progress when the secondary timed out.
+        detail: String,
+        /// Deterministic outcome produced by the primary engine before secondary replay timed out.
+        primary_outcome: ExecutionOutcome,
+    },
 }
 
 /// Host callback bridge invoked by an executing [`WasmEngine`].
@@ -210,6 +229,18 @@ pub trait HostContext {
 
     /// Returns `Some(code)` if the contract terminated cleanly via `env.eosio_exit(code)`.
     fn exit_code(&self) -> Option<i32> {
+        None
+    }
+
+    /// Pauses the enclosing transaction's billing timer and extends its execution deadline by
+    /// `duration` (for example, when an engine lazily compiles a fallback runtime during
+    /// [`WasmEngine::execute`]).
+    ///
+    /// Implementations that track a transaction deadline return `Some(remaining_deadline_us)`
+    /// with the updated remaining engine deadline in microseconds so the engine can refresh
+    /// [`ApplyInvocation::deadline_us`] before continuing execution. The default no-op returns
+    /// `None`.
+    fn pause_billing_for(&mut self, _duration: std::time::Duration) -> Option<u64> {
         None
     }
 }

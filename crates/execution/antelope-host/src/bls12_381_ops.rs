@@ -11,7 +11,12 @@
 
 #![forbid(unsafe_code)]
 
+use core::ops::Range;
+
+use antelope_primitives::BlsCountSizeCheck;
+
 use crate::backend::HostError;
+use crate::memory::PointerError;
 
 // =============================================================================
 // BLS12-381 Field & Curve Parameters
@@ -2436,6 +2441,287 @@ where
     Ok(0)
 }
 
+// =============================================================================
+// Count arguments: the size check, per chain
+// =============================================================================
+//
+// `bls_g1_weighted_sum`, `bls_g2_weighted_sum` and `bls_pairing` take a count `n` and compare
+// each span length with `n * element_size`. Chains differ in how wide that product is, so the
+// chain spec chooses (`[extensions].bls_count_size_check`, [`BlsCountSizeCheck`]):
+//
+// - `checked_u64`: the product is computed in 64 bits. A count the spans cannot hold returns
+//   `-1` and nothing is read.
+// - `wrapping_u32`: the product is computed in 32 bits, as Spring does (`uint32_t n` times an
+//   `int` constant, `crypto.cpp:288`, `:323`, `:358`). For a large `n` it wraps and the check
+//   can pass with spans far shorter than `n` elements. Spring then reads element `i` at
+//   `span.data() + i * element_size` (also 32-bit) straight from linear memory, past the end of
+//   the span:
+//     - an element that is not a valid point returns `-1`;
+//     - an element that reaches past the end of linear memory is a memory access violation,
+//       which fails the transaction.
+//   The loop cannot run to completion: `n * element_size` wrapped, so `n` elements do not fit
+//   in a 32-bit address space and one of the two outcomes above comes first. No result is ever
+//   written.
+//
+// The two forms agree whenever no product wraps. The `*_in_memory` entry points below apply
+// the chain's form. They never allocate in proportion to `n`.
+
+/// How the size check reads a count against its span lengths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountCheck {
+    /// `n` is zero, or a span length differs from the product: the call returns `-1`.
+    Mismatch,
+    /// Every span holds exactly `n` elements.
+    Exact,
+    /// [`BlsCountSizeCheck::WrappingU32`] only: every span length equals the 32-bit product,
+    /// and at least one product wrapped.
+    Wrapped,
+}
+
+/// Applies the chain's size check to `n` and `(span length, element size)` pairs.
+fn count_check(size_check: BlsCountSizeCheck, n: u32, spans: [(usize, u32); 2]) -> CountCheck {
+    if n == 0 {
+        return CountCheck::Mismatch;
+    }
+    match size_check {
+        BlsCountSizeCheck::CheckedU64 => {
+            let exact = spans
+                .iter()
+                .all(|&(len, elem)| len as u64 == u64::from(n) * u64::from(elem));
+            if exact {
+                CountCheck::Exact
+            } else {
+                CountCheck::Mismatch
+            }
+        }
+        BlsCountSizeCheck::WrappingU32 => {
+            let mut wrapped = false;
+            for (len, elem) in spans {
+                if len as u64 != u64::from(n.wrapping_mul(elem)) {
+                    return CountCheck::Mismatch;
+                }
+                wrapped |= n.checked_mul(elem).is_none();
+            }
+            if wrapped {
+                CountCheck::Wrapped
+            } else {
+                CountCheck::Exact
+            }
+        }
+    }
+}
+
+/// Returns `range` of `mem`, or the pointer error an out-of-bounds span raises.
+fn span_in_memory(mem: &[u8], range: Range<usize>) -> Result<&[u8], HostError> {
+    let (start, len) = (range.start, range.len());
+    mem.get(range)
+        .ok_or_else(|| out_of_bounds(mem, start, len as u64))
+}
+
+/// Element `i` of a walk that starts at `base`, read the way Spring reads it: the offset
+/// `i * elem` is computed in 32 bits and added to the span's data pointer.
+fn element_in_memory(mem: &[u8], base: usize, i: u32, elem: u32) -> Result<&[u8], HostError> {
+    let needed = u64::from(i.wrapping_mul(elem)) + u64::from(elem);
+    let end = (base as u64).saturating_add(needed);
+    if end > mem.len() as u64 {
+        return Err(out_of_bounds(mem, base, needed));
+    }
+    let end = end as usize;
+    Ok(&mem[end - elem as usize..end])
+}
+
+fn out_of_bounds(mem: &[u8], base: usize, byte_len: u64) -> HostError {
+    HostError::Pointer(PointerError::OutOfBounds {
+        ptr: u32::try_from(base).unwrap_or(u32::MAX),
+        byte_len,
+        mem_len: u32::try_from(mem.len()).unwrap_or(u32::MAX),
+    })
+}
+
+/// A walk that ran through all `n` elements. Not reachable while linear memory is addressed
+/// with 32 bits; refuses the call if it ever is.
+fn count_walk_completed(name: &'static str) -> HostError {
+    HostError::Execution {
+        reason: format!("{name}: count does not fit in linear memory"),
+    }
+}
+
+/// What differs between the G1 and G2 weighted-sum walks.
+struct WeightedSumWalk {
+    name: &'static str,
+    point_len: u32,
+    point_is_valid: fn(&[u8]) -> bool,
+    /// Spring calls `checktime` when `i % deadline_every == 0`.
+    deadline_every: u32,
+}
+
+const G1_WEIGHTED_SUM_WALK: WeightedSumWalk = WeightedSumWalk {
+    name: "bls_g1_weighted_sum",
+    point_len: 96,
+    point_is_valid: |bytes| G1Affine::from_le_bytes(bytes).is_some(),
+    deadline_every: 10,
+};
+
+const G2_WEIGHTED_SUM_WALK: WeightedSumWalk = WeightedSumWalk {
+    name: "bls_g2_weighted_sum",
+    point_len: 192,
+    point_is_valid: |bytes| G2Affine::from_le_bytes(bytes).is_some(),
+    deadline_every: 6,
+};
+
+/// The weighted-sum walk for a count whose size check passed only by wrapping.
+///
+/// Per element, in Spring's order: read and decode the point, return `-1` if it is not valid,
+/// then read the scalar.
+fn weighted_sum_wrapped_count<F>(
+    walk: &WeightedSumWalk,
+    mem: &[u8],
+    points_at: usize,
+    scalars_at: usize,
+    n: u32,
+    mut check_deadline: F,
+) -> Result<i32, HostError>
+where
+    F: FnMut() -> Result<(), HostError>,
+{
+    for i in 0..n {
+        if !(walk.point_is_valid)(element_in_memory(mem, points_at, i, walk.point_len)?) {
+            return Ok(-1);
+        }
+        element_in_memory(mem, scalars_at, i, 32)?;
+        if i % walk.deadline_every == 0 {
+            check_deadline()?;
+        }
+    }
+    Err(count_walk_completed(walk.name))
+}
+
+/// `env.bls_g1_weighted_sum` over linear memory, with the chain's size check for `n`.
+///
+/// `points` and `scalars` are the validated spans inside `mem`, the accessible linear memory.
+pub fn bls_g1_weighted_sum_in_memory<F>(
+    size_check: BlsCountSizeCheck,
+    mem: &[u8],
+    points: Range<usize>,
+    scalars: Range<usize>,
+    n: u32,
+    out: &mut [u8],
+    check_deadline: F,
+) -> Result<i32, HostError>
+where
+    F: FnMut() -> Result<(), HostError>,
+{
+    if out.len() != 96 {
+        return Ok(-1);
+    }
+    match count_check(size_check, n, [(points.len(), 96), (scalars.len(), 32)]) {
+        CountCheck::Mismatch => Ok(-1),
+        CountCheck::Exact => bls_g1_weighted_sum(
+            span_in_memory(mem, points)?,
+            span_in_memory(mem, scalars)?,
+            n,
+            out,
+            check_deadline,
+        ),
+        CountCheck::Wrapped => weighted_sum_wrapped_count(
+            &G1_WEIGHTED_SUM_WALK,
+            mem,
+            points.start,
+            scalars.start,
+            n,
+            check_deadline,
+        ),
+    }
+}
+
+/// `env.bls_g2_weighted_sum` over linear memory, with the chain's size check for `n`.
+///
+/// `points` and `scalars` are the validated spans inside `mem`, the accessible linear memory.
+pub fn bls_g2_weighted_sum_in_memory<F>(
+    size_check: BlsCountSizeCheck,
+    mem: &[u8],
+    points: Range<usize>,
+    scalars: Range<usize>,
+    n: u32,
+    out: &mut [u8],
+    check_deadline: F,
+) -> Result<i32, HostError>
+where
+    F: FnMut() -> Result<(), HostError>,
+{
+    if out.len() != 192 {
+        return Ok(-1);
+    }
+    match count_check(size_check, n, [(points.len(), 192), (scalars.len(), 32)]) {
+        CountCheck::Mismatch => Ok(-1),
+        CountCheck::Exact => bls_g2_weighted_sum(
+            span_in_memory(mem, points)?,
+            span_in_memory(mem, scalars)?,
+            n,
+            out,
+            check_deadline,
+        ),
+        CountCheck::Wrapped => weighted_sum_wrapped_count(
+            &G2_WEIGHTED_SUM_WALK,
+            mem,
+            points.start,
+            scalars.start,
+            n,
+            check_deadline,
+        ),
+    }
+}
+
+/// `env.bls_pairing` over linear memory, with the chain's size check for `n`.
+///
+/// `g1_points` and `g2_points` are the validated spans inside `mem`, the accessible linear
+/// memory.
+pub fn bls_pairing_in_memory<F>(
+    size_check: BlsCountSizeCheck,
+    mem: &[u8],
+    g1_points: Range<usize>,
+    g2_points: Range<usize>,
+    n: u32,
+    out: &mut [u8],
+    mut check_deadline: F,
+) -> Result<i32, HostError>
+where
+    F: FnMut() -> Result<(), HostError>,
+{
+    if out.len() != 576 {
+        return Ok(-1);
+    }
+    match count_check(
+        size_check,
+        n,
+        [(g1_points.len(), 96), (g2_points.len(), 192)],
+    ) {
+        CountCheck::Mismatch => Ok(-1),
+        CountCheck::Exact => bls_pairing(
+            span_in_memory(mem, g1_points)?,
+            span_in_memory(mem, g2_points)?,
+            n,
+            out,
+            check_deadline,
+        ),
+        CountCheck::Wrapped => {
+            // Spring reads and decodes both points of a pair before it tests either, so a
+            // G2 point past the end of memory fails the call even when the G1 point is invalid.
+            for i in 0..n {
+                let g1 = element_in_memory(mem, g1_points.start, i, 96)?;
+                let g2 = element_in_memory(mem, g2_points.start, i, 192)?;
+                if G1Affine::from_le_bytes(g1).is_none() || G2Affine::from_le_bytes(g2).is_none() {
+                    return Ok(-1);
+                }
+                if i % 4 == 0 {
+                    check_deadline()?;
+                }
+            }
+            Err(count_walk_completed("bls_pairing"))
+        }
+    }
+}
+
 /// `env.bls_g1_map(e: 48B, out: 96B) -> i32`
 pub fn bls_g1_map(e: &[u8], out: &mut [u8]) -> i32 {
     if e.len() != 48 || out.len() != 96 {
@@ -2601,5 +2887,657 @@ mod tests {
         p_plus_1_64[..48].copy_from_slice(&hex::decode("ACAAFFFFFFFFFEB9FFFF53B1FEFFAB1E24F6B0F6A0D23067BF1285F3844B7764D7AC4B43B6A71B4B9AE67F39EA11011A").unwrap());
         assert_eq!(bls_fp_mod(&p_plus_1_64, &mut out48), 0);
         assert_eq!(out48, one48);
+    }
+
+    // ---- count arguments: the size check, per chain ----
+
+    const WRAPPING: BlsCountSizeCheck = BlsCountSizeCheck::WrappingU32;
+    const CHECKED: BlsCountSizeCheck = BlsCountSizeCheck::CheckedU64;
+
+    /// `n * 96`, `n * 32` and `n * 192` are all zero in 32 bits.
+    const WRAPPING_COUNT: u32 = 1 << 27;
+
+    fn no_deadline() -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn is_memory_trap(result: &Result<i32, HostError>) -> bool {
+        matches!(
+            result,
+            Err(HostError::Pointer(PointerError::OutOfBounds { .. }))
+        )
+    }
+
+    /// A valid G1 point that is not the point at infinity.
+    fn some_g1() -> [u8; 96] {
+        let mut e = [0u8; 48];
+        e[0] = 7;
+        let mut out = [0u8; 96];
+        assert_eq!(bls_g1_map(&e, &mut out), 0);
+        assert_ne!(out, [0u8; 96]);
+        out
+    }
+
+    /// A valid G2 point that is not the point at infinity.
+    fn some_g2() -> [u8; 192] {
+        let mut e = [0u8; 96];
+        e[0] = 7;
+        let mut out = [0u8; 192];
+        assert_eq!(bls_g2_map(&e, &mut out), 0);
+        assert_ne!(out, [0u8; 192]);
+        out
+    }
+
+    #[test]
+    fn checked_count_check_never_reports_a_wrapped_count() {
+        use CountCheck::{Exact, Mismatch};
+        assert_eq!(count_check(CHECKED, 0, [(0, 96), (0, 32)]), Mismatch);
+        assert_eq!(count_check(CHECKED, 2, [(192, 96), (64, 32)]), Exact);
+        assert_eq!(count_check(CHECKED, 2, [(192, 96), (63, 32)]), Mismatch);
+        assert_eq!(count_check(CHECKED, 2, [(191, 96), (64, 32)]), Mismatch);
+        assert_eq!(count_check(CHECKED, 1, [(96, 96), (192, 192)]), Exact);
+
+        // Every shape the wrapping form accepts by wrapping is a mismatch here.
+        let n = WRAPPING_COUNT;
+        for spans in [[(0, 96), (0, 32)], [(0, 192), (0, 32)], [(0, 96), (0, 192)]] {
+            for k in [1, 2, 31] {
+                assert_eq!(
+                    count_check(CHECKED, k * n, spans),
+                    Mismatch,
+                    "{k} {spans:?}"
+                );
+                assert_eq!(
+                    count_check(WRAPPING, k * n, spans),
+                    CountCheck::Wrapped,
+                    "{k} {spans:?}"
+                );
+            }
+        }
+        assert_eq!(count_check(CHECKED, n + 2, [(192, 96), (64, 32)]), Mismatch);
+        assert_eq!(
+            count_check(CHECKED, 0x0800_0001, [(96, 96), (32, 32)]),
+            Mismatch
+        );
+        let n = 44_739_243u32;
+        assert_eq!(
+            count_check(CHECKED, n, [(32, 96), (n as usize * 32, 32)]),
+            Mismatch
+        );
+        assert_eq!(
+            count_check(CHECKED, 1 << 26, [(1 << 31, 96), (0, 192)]),
+            Mismatch
+        );
+        assert_eq!(count_check(CHECKED, u32::MAX, [(0, 96), (0, 32)]), Mismatch);
+    }
+
+    #[test]
+    fn the_two_forms_agree_when_no_product_wraps() {
+        // The largest count whose products all fit in 32 bits is far beyond any span a
+        // contract can pass; sample counts and span lengths around the exact sizes.
+        for n in [1u32, 2, 3, 7, 100, 1_000, 22_369_621] {
+            for (pe, se) in [(96u32, 32u32), (192, 32), (96, 192)] {
+                let (pl, sl) = (n as usize * pe as usize, n as usize * se as usize);
+                for (dp, ds) in [(0i64, 0i64), (1, 0), (-1, 0), (0, 1), (0, -1), (96, 0)] {
+                    let spans = [
+                        ((pl as i64 + dp) as usize, pe),
+                        ((sl as i64 + ds) as usize, se),
+                    ];
+                    assert_eq!(
+                        count_check(CHECKED, n, spans),
+                        count_check(WRAPPING, n, spans),
+                        "n={n} {spans:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_form_returns_failure_for_a_wrapped_count_without_reading_memory() {
+        // Memory that would end the wrapping walk three different ways: empty (a trap at the
+        // first read), all valid points (a trap at the end of memory), an invalid first point.
+        let empty: Vec<u8> = Vec::new();
+        let zeros = vec![0u8; 4096];
+        let invalid = vec![0xFFu8; 4096];
+        for mem in [&empty, &zeros, &invalid] {
+            for n in [
+                WRAPPING_COUNT,
+                2 * WRAPPING_COUNT,
+                31 * WRAPPING_COUNT,
+                1 << 31,
+            ] {
+                let mut calls = 0u32;
+                let mut out = [0xAAu8; 96];
+                let rc =
+                    bls_g1_weighted_sum_in_memory(CHECKED, mem, 0..0, 0..0, n, &mut out, || {
+                        calls += 1;
+                        Ok(())
+                    });
+                assert!(matches!(rc, Ok(-1)), "g1 n={n}: {rc:?}");
+                assert_eq!(out, [0xAAu8; 96]);
+
+                let mut out = [0xAAu8; 192];
+                let rc =
+                    bls_g2_weighted_sum_in_memory(CHECKED, mem, 0..0, 0..0, n, &mut out, || {
+                        calls += 1;
+                        Ok(())
+                    });
+                assert!(matches!(rc, Ok(-1)), "g2 n={n}: {rc:?}");
+                assert_eq!(out, [0xAAu8; 192]);
+
+                let mut out = [0xAAu8; 576];
+                let rc = bls_pairing_in_memory(CHECKED, mem, 0..0, 0..0, n, &mut out, || {
+                    calls += 1;
+                    Ok(())
+                });
+                assert!(matches!(rc, Ok(-1)), "pairing n={n}: {rc:?}");
+                assert_eq!(out, [0xAAu8; 576]);
+                assert_eq!(
+                    calls, 0,
+                    "a refused count must not reach the deadline check"
+                );
+            }
+        }
+
+        // The ledger's own shape (SB-03): one element's worth of bytes and a count of 2^27 + 1.
+        let mut mem = vec![0u8; 4096];
+        mem[100..196].copy_from_slice(&some_g1());
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            CHECKED,
+            &mem,
+            100..196,
+            1000..1032,
+            0x0800_0001,
+            &mut out,
+            no_deadline,
+        );
+        assert!(matches!(rc, Ok(-1)), "{rc:?}");
+        assert_eq!(out, [0xAAu8; 96]);
+    }
+
+    #[test]
+    fn exact_counts_give_the_same_result_under_both_forms() {
+        let (p, q) = (some_g1(), some_g2());
+        let mut mem = vec![0u8; 4096];
+        mem[100..196].copy_from_slice(&p);
+        mem[196..292].copy_from_slice(&p);
+        mem[1000] = 3;
+        mem[1032] = 5;
+        mem[2000..2192].copy_from_slice(&q);
+
+        let mut a = [0u8; 96];
+        let mut b = [0u8; 96];
+        let ra = bls_g1_weighted_sum_in_memory(
+            CHECKED,
+            &mem,
+            100..292,
+            1000..1064,
+            2,
+            &mut a,
+            no_deadline,
+        );
+        let rb = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            100..292,
+            1000..1064,
+            2,
+            &mut b,
+            no_deadline,
+        );
+        assert!(matches!((ra, rb), (Ok(0), Ok(0))));
+        assert_eq!(a, b);
+        assert_ne!(a, [0u8; 96]);
+
+        let mut a = [0u8; 192];
+        let mut b = [0u8; 192];
+        let ra = bls_g2_weighted_sum_in_memory(
+            CHECKED,
+            &mem,
+            2000..2192,
+            1000..1032,
+            1,
+            &mut a,
+            no_deadline,
+        );
+        let rb = bls_g2_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            2000..2192,
+            1000..1032,
+            1,
+            &mut b,
+            no_deadline,
+        );
+        assert!(matches!((ra, rb), (Ok(0), Ok(0))));
+        assert_eq!(a, b);
+
+        let mut a = [0u8; 576];
+        let mut b = [0u8; 576];
+        let ra = bls_pairing_in_memory(CHECKED, &mem, 100..196, 2000..2192, 1, &mut a, no_deadline);
+        let rb =
+            bls_pairing_in_memory(WRAPPING, &mem, 100..196, 2000..2192, 1, &mut b, no_deadline);
+        assert!(matches!((ra, rb), (Ok(0), Ok(0))));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn count_check_uses_32_bit_products() {
+        use CountCheck::{Exact, Mismatch, Wrapped};
+        assert_eq!(count_check(WRAPPING, 0, [(0, 96), (0, 32)]), Mismatch);
+        assert_eq!(count_check(WRAPPING, 2, [(192, 96), (64, 32)]), Exact);
+        assert_eq!(count_check(WRAPPING, 2, [(192, 96), (63, 32)]), Mismatch);
+        assert_eq!(count_check(WRAPPING, 2, [(191, 96), (64, 32)]), Mismatch);
+
+        let n = WRAPPING_COUNT;
+        assert_eq!(count_check(WRAPPING, n, [(0, 96), (0, 32)]), Wrapped);
+        assert_eq!(count_check(WRAPPING, n, [(0, 192), (0, 32)]), Wrapped);
+        assert_eq!(count_check(WRAPPING, n, [(0, 96), (0, 192)]), Wrapped);
+        assert_eq!(count_check(WRAPPING, n + 2, [(192, 96), (64, 32)]), Wrapped);
+        assert_eq!(count_check(WRAPPING, n + 2, [(192, 96), (0, 32)]), Mismatch);
+        assert_eq!(count_check(WRAPPING, 31 * n, [(0, 96), (0, 32)]), Wrapped);
+
+        // The first count whose `n * 96` wraps: `n * 32` does not, so the scalars span would
+        // have to hold all `n` scalars.
+        let n = 44_739_243u32;
+        assert_eq!(n.wrapping_mul(96), 32);
+        assert_eq!(count_check(WRAPPING, n, [(32, 96), (0, 32)]), Mismatch);
+        assert_eq!(
+            count_check(WRAPPING, n, [(32, 96), (n as usize * 32, 32)]),
+            Wrapped
+        );
+        assert_eq!(count_check(WRAPPING, n - 1, [(0, 96), (0, 32)]), Mismatch);
+
+        // Pairing: `2^26 * 96` is `2^31`, which does not wrap, while `2^26 * 192` wraps to 0.
+        let n = 1u32 << 26;
+        assert_eq!(count_check(WRAPPING, n, [(0, 96), (0, 192)]), Mismatch);
+        assert_eq!(count_check(WRAPPING, n, [(1 << 31, 96), (0, 192)]), Wrapped);
+    }
+
+    #[test]
+    fn exact_counts_behave_as_the_slice_functions_do() {
+        let (p, q) = (some_g1(), some_g2());
+        let mut scalar = [0u8; 32];
+        scalar[0] = 5;
+
+        // G1: [p, p] with scalars [5, 5]
+        let mut mem = vec![0u8; 4096];
+        mem[100..196].copy_from_slice(&p);
+        mem[196..292].copy_from_slice(&p);
+        mem[1000..1032].copy_from_slice(&scalar);
+        mem[1032..1064].copy_from_slice(&scalar);
+        let (mut direct, mut via_mem) = ([0u8; 96], [0u8; 96]);
+        let rc = bls_g1_weighted_sum(
+            &mem[100..292],
+            &mem[1000..1064],
+            2,
+            &mut direct,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), 0);
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            100..292,
+            1000..1064,
+            2,
+            &mut via_mem,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), 0);
+        assert_eq!(direct, via_mem);
+        assert_ne!(via_mem, [0u8; 96]);
+
+        // G2: [q] with scalar [5]
+        let mut mem = vec![0u8; 4096];
+        mem[100..292].copy_from_slice(&q);
+        mem[1000..1032].copy_from_slice(&scalar);
+        let (mut direct, mut via_mem) = ([0u8; 192], [0u8; 192]);
+        let rc = bls_g2_weighted_sum(
+            &mem[100..292],
+            &mem[1000..1032],
+            1,
+            &mut direct,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), 0);
+        let rc = bls_g2_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            100..292,
+            1000..1032,
+            1,
+            &mut via_mem,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), 0);
+        assert_eq!(direct, via_mem);
+
+        // Pairing: e(p, q)
+        let mut mem = vec![0u8; 4096];
+        mem[100..196].copy_from_slice(&p);
+        mem[1000..1192].copy_from_slice(&q);
+        let (mut direct, mut via_mem) = ([0u8; 576], [0u8; 576]);
+        let rc = bls_pairing(
+            &mem[100..196],
+            &mem[1000..1192],
+            1,
+            &mut direct,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), 0);
+        let rc = bls_pairing_in_memory(
+            WRAPPING,
+            &mem,
+            100..196,
+            1000..1192,
+            1,
+            &mut via_mem,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), 0);
+        assert_eq!(direct, via_mem);
+
+        // Mismatched lengths and a wrong result length still return -1.
+        let mut out = [0u8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            100..196,
+            1000..1031,
+            1,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            100..196,
+            1000..1032,
+            0,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+        let mut short = [0u8; 95];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            0..0,
+            WRAPPING_COUNT,
+            &mut short,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+    }
+
+    #[test]
+    fn wrapped_count_over_valid_points_ends_in_a_memory_trap() {
+        // Zero bytes decode as the point at infinity, so every element up to the end of memory
+        // is valid and the walk runs off the end.
+        let mem = vec![0u8; 4096];
+        for n in [
+            WRAPPING_COUNT,
+            2 * WRAPPING_COUNT,
+            31 * WRAPPING_COUNT,
+            1 << 31,
+        ] {
+            let mut out = [0xAAu8; 96];
+            let rc =
+                bls_g1_weighted_sum_in_memory(WRAPPING, &mem, 0..0, 0..0, n, &mut out, no_deadline);
+            assert!(is_memory_trap(&rc), "g1 n={n}: {rc:?}");
+            assert_eq!(out, [0xAAu8; 96]);
+
+            let mut out = [0xAAu8; 192];
+            let rc =
+                bls_g2_weighted_sum_in_memory(WRAPPING, &mem, 0..0, 0..0, n, &mut out, no_deadline);
+            assert!(is_memory_trap(&rc), "g2 n={n}: {rc:?}");
+            assert_eq!(out, [0xAAu8; 192]);
+
+            let mut out = [0xAAu8; 576];
+            let rc = bls_pairing_in_memory(WRAPPING, &mem, 0..0, 0..0, n, &mut out, no_deadline);
+            assert!(is_memory_trap(&rc), "pairing n={n}: {rc:?}");
+            assert_eq!(out, [0xAAu8; 576]);
+        }
+
+        // Real points instead of infinity make no difference.
+        let mut mem = vec![0u8; 4096];
+        mem[0..96].copy_from_slice(&some_g1());
+        mem[96..192].copy_from_slice(&some_g1());
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            2000..2000,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert!(is_memory_trap(&rc), "{rc:?}");
+        assert_eq!(out, [0xAAu8; 96]);
+    }
+
+    #[test]
+    fn wrapped_count_returns_failure_at_the_first_invalid_point() {
+        // The spans hold two elements (n = 2^27 + 2); the invalid point is element 5, well past
+        // the end of the points span.
+        let mut mem = vec![0u8; 4096];
+        let base = 160;
+        mem[base + 5 * 96..base + 6 * 96].fill(0xFF);
+        let n = WRAPPING_COUNT + 2;
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            base..base + 192,
+            3000..3064,
+            n,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+        assert_eq!(out, [0xAAu8; 96]);
+
+        // In range for the field but not on the curve: x = 1, y = 1.
+        let mut mem = vec![0u8; 4096];
+        mem[3 * 96] = 1;
+        mem[3 * 96 + 48] = 1;
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            0..0,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+
+        // G2, element 4.
+        let mut mem = vec![0u8; 4096];
+        mem[4 * 192..5 * 192].fill(0xFF);
+        let mut out = [0xAAu8; 192];
+        let rc = bls_g2_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            0..0,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+        assert_eq!(out, [0xAAu8; 192]);
+
+        // Pairing: either point of a pair being invalid is a failure.
+        for (g1_bad, g2_bad) in [(true, false), (false, true), (true, true)] {
+            let mut mem = vec![0u8; 8192];
+            if g1_bad {
+                mem[2 * 96..3 * 96].fill(0xFF);
+            }
+            if g2_bad {
+                mem[4096 + 2 * 192..4096 + 3 * 192].fill(0xFF);
+            }
+            let mut out = [0xAAu8; 576];
+            let rc = bls_pairing_in_memory(
+                WRAPPING,
+                &mem,
+                0..0,
+                4096..4096,
+                WRAPPING_COUNT,
+                &mut out,
+                no_deadline,
+            );
+            assert_eq!(rc.unwrap(), -1, "g1_bad={g1_bad} g2_bad={g2_bad}");
+            assert_eq!(out, [0xAAu8; 576]);
+        }
+    }
+
+    #[test]
+    fn wrapped_count_reads_a_whole_element_before_it_judges_it() {
+        // 4096 = 42 * 96 + 64: element 42 starts inside memory and ends outside it. Its bytes
+        // inside memory are not a valid field element, but the read fails first.
+        let mut mem = vec![0u8; 4096];
+        mem[42 * 96..].fill(0xFF);
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            0..0,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert!(is_memory_trap(&rc), "{rc:?}");
+
+        // One element earlier it is entirely inside memory, and invalid.
+        let mut mem = vec![0u8; 4096];
+        mem[41 * 96..].fill(0xFF);
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            0..0,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+    }
+
+    #[test]
+    fn wrapped_count_checks_the_point_before_it_reads_the_scalar() {
+        // Scalars start 40 bytes before the end of memory: scalar 0 fits, scalar 1 does not.
+        let mem = vec![0u8; 4096];
+        let scalars_at = 4096 - 40;
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            scalars_at..scalars_at,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert!(is_memory_trap(&rc), "{rc:?}");
+
+        // With point 1 invalid, the failure comes before scalar 1 is read.
+        let mut mem = vec![0u8; 4096];
+        mem[96..192].fill(0xFF);
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            scalars_at..scalars_at,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert_eq!(rc.unwrap(), -1);
+    }
+
+    #[test]
+    fn wrapped_pairing_reads_both_points_before_it_judges_either() {
+        // G1 element 0 is invalid; G2 starts 100 bytes before the end of memory, so G2 element 0
+        // does not fit. The read fails before the invalid G1 point is reported.
+        let mut mem = vec![0u8; 4096];
+        mem[0..96].fill(0xFF);
+        let g2_at = 4096 - 100;
+        let mut out = [0xAAu8; 576];
+        let rc = bls_pairing_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            g2_at..g2_at,
+            WRAPPING_COUNT,
+            &mut out,
+            no_deadline,
+        );
+        assert!(is_memory_trap(&rc), "{rc:?}");
+        assert_eq!(out, [0xAAu8; 576]);
+    }
+
+    #[test]
+    fn wrapped_count_walk_honours_the_deadline() {
+        let mem = vec![0u8; 65_536];
+        let mut calls = 0u32;
+        let mut out = [0xAAu8; 96];
+        let rc = bls_g1_weighted_sum_in_memory(
+            WRAPPING,
+            &mem,
+            0..0,
+            0..0,
+            WRAPPING_COUNT,
+            &mut out,
+            || {
+                calls += 1;
+                if calls == 3 {
+                    Err(HostError::DeadlineExceeded)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(rc, Err(HostError::DeadlineExceeded)), "{rc:?}");
+        assert_eq!(calls, 3);
+
+        let mut calls = 0u32;
+        let mut out = [0xAAu8; 576];
+        let rc =
+            bls_pairing_in_memory(WRAPPING, &mem, 0..0, 0..0, WRAPPING_COUNT, &mut out, || {
+                calls += 1;
+                Err(HostError::DeadlineExceeded)
+            });
+        assert!(matches!(rc, Err(HostError::DeadlineExceeded)), "{rc:?}");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn element_offsets_wrap_at_32_bits_like_springs() {
+        let mem = vec![0u8; 4096];
+        // In range.
+        assert_eq!(element_in_memory(&mem, 100, 3, 96).unwrap().len(), 96);
+        assert_eq!(
+            element_in_memory(&mem, 100, 3, 96).unwrap().as_ptr(),
+            mem[388..].as_ptr()
+        );
+        // `44_739_243 * 96` is 32 in 32 bits: the read lands back near the start of the span.
+        assert_eq!(
+            element_in_memory(&mem, 100, 44_739_243, 96)
+                .unwrap()
+                .as_ptr(),
+            mem[132..].as_ptr()
+        );
+        // Past the end.
+        assert!(element_in_memory(&mem, 4000, 1, 96).is_err());
+        assert!(element_in_memory(&mem, 4096, 0, 32).is_err());
+        assert!(element_in_memory(&mem, 4064, 0, 32).is_ok());
     }
 }

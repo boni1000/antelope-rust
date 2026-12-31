@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use antelope_primitives::{Checksum256, Name};
+use antelope_primitives::{BlsCountSizeCheck, Checksum256, Name};
 use antelope_softfloat::{F64Bits, F128Bits};
 use antelope_wasm_engine::TrapKind;
 use thiserror::Error;
@@ -242,6 +242,13 @@ pub trait HostBackend {
         false
     }
 
+    /// Size check `bls_g1_weighted_sum`, `bls_g2_weighted_sum` and `bls_pairing` apply to their
+    /// count argument (`[extensions].bls_count_size_check` of the chain spec). Defaults to the
+    /// chain spec's default, [`BlsCountSizeCheck::CheckedU64`].
+    fn bls_count_size_check(&self) -> BlsCountSizeCheck {
+        BlsCountSizeCheck::CheckedU64
+    }
+
     /// Returns `true` if `self.receiver()` is a privileged account (`privileged_check`).
     fn is_privileged_receiver(&self) -> bool {
         false
@@ -251,6 +258,17 @@ pub trait HostBackend {
     /// Defaults to `3` (`K1`, `R1`, `WebAuthn`).
     fn num_supported_key_types(&self) -> u32 {
         3
+    }
+
+    /// Returns `true` when a key or signature with wire variant `tag` may appear in a key or
+    /// signature a contract passes to the host (`recover_key`, `assert_recover_key`, the
+    /// authorization checks, `set_proposed_producers`).
+    ///
+    /// Defaults to Spring's rule, `tag < num_supported_key_types()`. A chain whose spec enables
+    /// key types with sparse tags (`TR` is tag `10`, past the post-quantum `5..=9`) also
+    /// requires the spec to name the type, so enabling one never enables the tags below it.
+    fn is_key_type_enabled(&self, tag: u32) -> bool {
+        tag < self.num_supported_key_types()
     }
 
     /// Returns `true` when Modern Execution Profile `(0, 1)` cross-chain cryptographic
@@ -280,9 +298,22 @@ pub trait HostBackend {
         self.is_modern_crypto_v1_active()
     }
 
+    /// Returns `true` when `env.p256_verify` is active for the current action (either via
+    /// [`Self::is_modern_crypto_v1_active`] OR via chain-spec genesis `custom_intrinsics`).
+    /// Defaults to [`Self::is_modern_crypto_v1_active`] so other chains remain strictly locked.
+    fn is_p256_verify_active(&self) -> bool {
+        self.is_modern_crypto_v1_active()
+    }
+
     /// Checks whether the transaction wall-clock deadline has been exceeded (`checktime`).
     fn check_deadline(&self) -> Result<(), TrapKind> {
         Ok(())
+    }
+
+    /// Pauses the transaction's billing timer and extends its execution deadline by `duration`,
+    /// returning the updated remaining engine deadline in microseconds when tracked.
+    fn pause_billing_for(&mut self, _duration: std::time::Duration) -> Option<u64> {
+        None
     }
 
     /// Returns `true` when contract console output capture is enabled.
@@ -787,6 +818,9 @@ pub struct InMemoryHostBackend {
     pub capture_console: bool,
     pub console: String,
     pub deadline_exceeded: bool,
+    /// Declared after the other one-byte fields so that adding it moved none of them: the
+    /// dispatch code loads those flags by offset on every host call.
+    pub bls_count_size_check: BlsCountSizeCheck,
     pub accounts: BTreeSet<Name>,
     pub auths: BTreeSet<(Name, Option<Name>)>,
     pub recipients: Vec<Name>,
@@ -824,6 +858,7 @@ impl InMemoryHostBackend {
             read_only: false,
             context_free: false,
             is_speculative_block: false,
+            bls_count_size_check: BlsCountSizeCheck::CheckedU64,
             modern_crypto_v1_active: false,
             modern_crypto_v2_active: false,
             rsa_sha256_verify_active: false,
@@ -902,6 +937,10 @@ impl HostBackend for InMemoryHostBackend {
 
     fn is_speculative_block(&self) -> bool {
         self.is_speculative_block
+    }
+
+    fn bls_count_size_check(&self) -> BlsCountSizeCheck {
+        self.bls_count_size_check
     }
 
     fn is_modern_crypto_v1_active(&self) -> bool {

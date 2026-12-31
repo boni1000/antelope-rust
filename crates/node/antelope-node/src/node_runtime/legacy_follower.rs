@@ -6,20 +6,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use antelope_chain::{
-    ChainError, CodeCacheBinding, ExecutionTier, SavannaChainController, ShipTableRegistry,
+    ChainError, CodeCacheBinding, ExecutionTier, PreRecoveredTx, SavannaChainController,
+    ShipTableRegistry, SpeculativeTrxOptions, SpeculativeTrxPolicy, TransactionTrace,
     exec::{LegacyBlockExecutor, LegacyBlockTraces},
     legacy_dpos::{LegacyDposState, LegacyReplayState},
     ship::ShipBlockDeltas,
     state_wasm_config_to_frontend,
 };
-use antelope_primitives::{BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, SignedBlock};
+use antelope_primitives::{
+    BlockHeader, ChainSpec, Checksum256, FcDecode, FcEncode, PackedTransaction,
+    ProducerAuthoritySchedule, SignedBlock, Transaction, WirePublicKey,
+};
 use antelope_state::{
-    ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
-    FinalizedBackend, StateError, StateStore,
+    BlockWriteSet, ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS,
+    DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, FinalizedBackend, StateError, StateStore,
 };
 use anyhow::{Context, Result, ensure};
 
 use super::{BlockGate, LocalApplyError, UnlinkableBlockError};
+use crate::account_query_index::AccountQueryIndex;
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
 use crate::ship_server::{BlockPosition, ShipArchive, ShipBlockRecord};
 use crate::ship_store::ShipStorageFormat;
@@ -40,7 +45,18 @@ pub(super) struct LegacyShipRecorder {
     cfg: LegacyShipConfig,
     spec: ChainSpec,
     ship_table_registry: Arc<ShipTableRegistry>,
+    // Records of the selected branch above LIB, oldest first.
     pending: VecDeque<ShipBlockRecord>,
+    // Like Spring, the selected branch is written at the head, not at LIB. These are the
+    // reversible records the archive holds from this run, oldest first. A fork rewrites
+    // them from the fork point, which is always above LIB.
+    published: VecDeque<BlockPosition>,
+    // The archive's tip when this recorder took over. Records up to it are history the
+    // archive already held: they are checked when final and never rewritten.
+    held_tip: u32,
+    // Spring-format logs don't persist LIB, so a restart could not tell this node's
+    // reversible records from history it was given. They keep LIB-time writes.
+    publishes_head: bool,
 }
 
 impl LegacyShipRecorder {
@@ -50,13 +66,73 @@ impl LegacyShipRecorder {
         spec: ChainSpec,
         ship_table_registry: Arc<ShipTableRegistry>,
     ) -> Self {
+        let held_tip = archive
+            .disk_stats()
+            .filter(|stats| stats.total_block_count > 0)
+            .map_or(0, |stats| stats.last_block_num);
+        let publishes_head = archive.disk_format() != Some(ShipStorageFormat::Spring);
         Self {
             archive,
             cfg,
             spec,
             ship_table_registry,
             pending: VecDeque::new(),
+            published: VecDeque::new(),
+            held_tip,
+            publishes_head,
         }
+    }
+
+    /// Opens the recorder after a restart. Records above every final height were written at
+    /// the head and may belong to a branch that the replay will not select. They are dropped
+    /// before anything is served, and the replay writes the selected branch again.
+    ///
+    /// `committed` is the state checkpoint. The archive's own stored LIB also counts: a
+    /// repack stores every record as final, so history the archive was given is never
+    /// dropped here.
+    pub(super) fn resume(
+        archive: ShipArchive,
+        cfg: LegacyShipConfig,
+        spec: ChainSpec,
+        ship_table_registry: Arc<ShipTableRegistry>,
+        committed: u32,
+        log: &BlockLog,
+    ) -> Result<Self> {
+        if archive.disk_format() != Some(ShipStorageFormat::Spring)
+            && let Some(stats) = archive.disk_stats()
+            && stats.total_block_count > 0
+        {
+            let stored_lib = archive.status_v1().base.last_irreversible.block_num;
+            let mut floor = committed
+                .max(stored_lib)
+                .max(cfg.hybrid_cutoff.unwrap_or(0));
+            let tip = stats.last_block_num.max(stats.max_catalog_last_block_num);
+            // `finalize` appends newly final blocks to the block log before it rewrites them
+            // in SHiP. A crash in between leaves a losing branch's record at a height the log
+            // already holds as final, so past the checkpoint the archive is kept only where
+            // it agrees with the log.
+            let log_end = log.last_block_num().unwrap_or(0).min(tip);
+            while floor < log_end {
+                let next = floor + 1;
+                let final_id = log.get_block_id_by_num(next)?;
+                if final_id.is_none() || archive.get_block_id(next) != final_id {
+                    break;
+                }
+                floor = next;
+            }
+            if tip > floor {
+                let removed = archive.truncate_from(floor + 1).with_context(|| {
+                    format!("trimming reversible legacy SHiP records above #{floor}")
+                })?;
+                tracing::info!(
+                    floor,
+                    tip,
+                    removed,
+                    "trimmed reversible legacy SHiP records left by the previous run"
+                );
+            }
+        }
+        Ok(Self::new(archive, cfg, spec, ship_table_registry))
     }
 
     pub(super) fn write_genesis<B: FinalizedBackend>(
@@ -108,7 +184,7 @@ impl LegacyShipRecorder {
         block: &SignedBlock,
         raw: &[u8],
         id: Checksum256,
-        traces: Option<LegacyBlockTraces>,
+        traces: Option<&LegacyBlockTraces>,
         deltas: Option<ShipBlockDeltas>,
     ) -> Result<ShipBlockRecord> {
         let header = &block.signed_header.header;
@@ -173,13 +249,16 @@ impl LegacyShipRecorder {
                 stored,
                 head.block_id
             );
+            self.archive.advance_validated_head(head, lib);
             return Ok(());
         }
         if let Some(stats) = self.archive.disk_stats()
             && stats.total_block_count > 0
             && head.block_num <= stats.last_block_num
+            && head.block_num <= self.held_tip
         {
             if self.cfg.allows_pruned_prefix && head.block_num < stats.begin_block_num {
+                self.archive.advance_validated_head(head, lib);
                 return Ok(());
             }
             let stored = self.archive.get_block_id(head.block_num);
@@ -190,6 +269,7 @@ impl LegacyShipRecorder {
                 && record.finality_data.is_none()
                 && head.block_num < stats.begin_block_num
             {
+                self.archive.advance_validated_head(head, lib);
                 return Ok(());
             }
             ensure!(
@@ -197,22 +277,33 @@ impl LegacyShipRecorder {
                 "existing SHiP history is missing block #{} or disagrees with legacy replay",
                 head.block_num
             );
-            if let Some(existing) = self.archive.get_block(head.block_num)
-                && (!self.cfg.emit_traces || existing.traces.is_some())
-                && (!self.cfg.emit_deltas || existing.deltas.is_some())
-                && (!self.cfg.store_raw_block || existing.raw_block.is_some())
-            {
-                return Ok(());
+            let require_raw_block = self.cfg.store_raw_block
+                && !self.archive.archive_omits_raw_block_at(head.block_num);
+            let mut missing = Vec::new();
+            match self.archive.get_block(head.block_num) {
+                Some(existing) => {
+                    if self.cfg.emit_traces && existing.traces.is_none() {
+                        missing.push("traces");
+                    }
+                    if self.cfg.emit_deltas && existing.deltas.is_none() {
+                        missing.push("deltas");
+                    }
+                    if require_raw_block && existing.raw_block.is_none() {
+                        missing.push("raw_block");
+                    }
+                }
+                None => {
+                    missing.push("record");
+                }
             }
             ensure!(
-                head.block_num == stats.last_block_num
-                    && self
-                        .cfg
-                        .hybrid_cutoff
-                        .is_none_or(|cutoff| head.block_num > cutoff),
-                "existing SHiP history has missing streams at block #{}",
+                missing.is_empty(),
+                "existing SHiP history has missing streams [{}] at block #{}",
+                missing.join(", "),
                 head.block_num
             );
+            self.archive.advance_validated_head(head, lib);
+            return Ok(());
         }
         self.archive
             .try_record_block(record, head, lib)
@@ -220,13 +311,97 @@ impl LegacyShipRecorder {
         Ok(())
     }
 
-    fn flush_prefix(&mut self, count: usize, lib: BlockPosition, sync: bool) -> Result<()> {
-        for _ in 0..count {
-            let record = self
-                .pending
-                .pop_front()
-                .context("missing staged legacy SHiP block at LIB advancement")?;
+    // Writes the oldest staged record unless the archive already holds it from the head.
+    // Returns whether it was already held.
+    fn write_front(&mut self, lib: BlockPosition) -> Result<bool> {
+        let record = self
+            .pending
+            .pop_front()
+            .context("missing staged legacy SHiP block at LIB advancement")?;
+        let pos = BlockPosition {
+            block_num: record.block_num,
+            block_id: record.block_id,
+        };
+        if self.published.front() == Some(&pos) {
+            self.published.pop_front();
+            return Ok(true);
+        }
+        if self
+            .published
+            .front()
+            .is_some_and(|front| front.block_num <= pos.block_num)
+        {
+            // The archive holds a losing branch from here on. Writing this record rewinds it.
+            self.published.clear();
+        }
+        self.record_block(record, lib)?;
+        Ok(false)
+    }
+
+    /// Writes the selected branch above LIB to the archive, rewriting a losing suffix
+    /// from the fork point.
+    fn publish_head(&mut self, lib: BlockPosition) -> Result<()> {
+        if !self.publishes_head {
+            return Ok(());
+        }
+        let base = lib.block_num + 1;
+        if let Some(front) = self.pending.front() {
+            ensure!(
+                front.block_num == base,
+                "staged legacy SHiP block #{} does not follow LIB #{}",
+                front.block_num,
+                lib.block_num
+            );
+        }
+        let at = |height: u32| -> Option<&ShipBlockRecord> {
+            self.pending.get(height.checked_sub(base)? as usize)
+        };
+        let kept = self
+            .published
+            .iter()
+            .take_while(|p| at(p.block_num).is_some_and(|r| r.block_id == p.block_id))
+            .count();
+        if let Some(stale) = self.published.get(kept).map(|p| p.block_num) {
+            ensure!(
+                stale > lib.block_num,
+                "legacy SHiP fork at #{stale} would rewrite final block (LIB #{})",
+                lib.block_num
+            );
+            if at(stale).is_none() {
+                // The selected head is below the losing suffix: nothing rewrites it.
+                self.archive
+                    .truncate_from(stale)
+                    .with_context(|| format!("dropping losing legacy SHiP blocks from #{stale}"))?;
+            }
+            self.published.truncate(kept);
+        }
+        let next = self
+            .published
+            .back()
+            .map_or(base.max(self.held_tip + 1), |p| p.block_num + 1);
+        let Some(first) = next.checked_sub(base) else {
+            return Ok(());
+        };
+        for index in first as usize..self.pending.len() {
+            let record = self.pending[index].clone();
+            let pos = BlockPosition {
+                block_num: record.block_num,
+                block_id: record.block_id,
+            };
             self.record_block(record, lib)?;
+            self.published.push_back(pos);
+        }
+        Ok(())
+    }
+
+    fn flush_prefix(&mut self, count: usize, lib: BlockPosition, sync: bool) -> Result<()> {
+        let mut held = false;
+        for _ in 0..count {
+            held |= self.write_front(lib)?;
+        }
+        if held {
+            // Records written at the head carry the LIB of their own time.
+            self.archive.advance_validated_head(lib, lib);
         }
         self.archive
             .flush_irreversible(lib.block_num)
@@ -240,8 +415,12 @@ impl LegacyShipRecorder {
     }
 
     fn flush_remaining_for_handoff(&mut self, lib: BlockPosition) -> Result<()> {
-        while let Some(record) = self.pending.pop_front() {
-            self.record_block(record, lib)?;
+        let mut held = false;
+        while !self.pending.is_empty() {
+            held |= self.write_front(lib)?;
+        }
+        if held {
+            self.archive.advance_validated_head(lib, lib);
         }
         self.archive
             .flush_irreversible(lib.block_num)
@@ -268,10 +447,45 @@ impl LegacyShipRecorder {
     }
 }
 
-type ExtendedLegacyState = (
-    LegacyReplayState,
-    Option<(LegacyBlockTraces, Option<ShipBlockDeltas>)>,
-);
+/// A block that joined the selected branch in the last successful push, with the transaction
+/// IDs it carries in receipt order, taken from its execution traces.
+pub(super) struct JoinedBlock {
+    pub(super) block_num: u32,
+    pub(super) block_id: Checksum256,
+    pub(super) slot: antelope_primitives::BlockSlot,
+    pub(super) included_trx_ids: Vec<Checksum256>,
+    pub(super) transaction_traces: Vec<TransactionTrace>,
+    pub(super) finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
+}
+
+/// The transaction IDs a block carries, in receipt order, from its execution traces: a packed
+/// transaction's ID is its trace's ID, and a transaction the block names by ID keeps that ID.
+/// Every transaction of the block must have its trace at the same position; a count mismatch
+/// is refused rather than truncated by `zip`.
+pub(super) fn included_trx_ids(
+    block: &SignedBlock,
+    traces: &LegacyBlockTraces,
+) -> Result<Vec<Checksum256>, ChainError> {
+    if traces.transaction_traces.len() != block.transactions.len() {
+        return Err(ChainError::ValidationFailed {
+            block_num: block.block_num(),
+            reason: format!(
+                "legacy block carries {} transaction traces for {} receipts",
+                traces.transaction_traces.len(),
+                block.transactions.len()
+            ),
+        });
+    }
+    Ok(block
+        .transactions
+        .iter()
+        .zip(&traces.transaction_traces)
+        .map(|(receipt, trace)| match &receipt.trx {
+            antelope_primitives::TransactionReceiptTrx::Id(id) => *id,
+            antelope_primitives::TransactionReceiptTrx::Packed(_) => trace.id,
+        })
+        .collect())
+}
 
 pub(super) struct LegacyFollower<B: FinalizedBackend> {
     state: ChainState<B>,
@@ -297,8 +511,38 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     ship: Option<LegacyShipRecorder>,
     ship_table_registry: Arc<ShipTableRegistry>,
     native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+    action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
     gate: Option<Arc<BlockGate>>,
     failed: bool,
+    /// Blocks that joined the selected branch in the last successful `push`, oldest first.
+    /// The writer settles the transaction pool from these without unpacking block
+    /// transactions again.
+    joined: Vec<JoinedBlock>,
+    /// Opt-in `[http] read_mode = "speculative"`: keep accepted signed non-dry-run speculative
+    /// transaction writes squashed into one pending speculative block (`undo_depth == 1`) until
+    /// [`Self::abort_pending_speculative_block`] runs. Defaults to `false` (`head` mode).
+    keep_speculative_writes: bool,
+    /// When `true`, populate [`JoinedBlock::finality_trx_metas`] with real signed transaction
+    /// expirations for [`crate::trx_finality_status::TrxFinalityStatusTracker`].
+    collect_finality_trx_metas: bool,
+    /// Pending-block tracking metadata for the currently open speculative pending block session.
+    speculative_pending: antelope_chain::SpeculativePendingBlockState,
+    /// PRR-044: optional `get_accounts_by_authorizers` authorizer index fed from finalized legacy
+    /// blocks.
+    account_query_index: Option<Arc<AccountQueryIndex>>,
+    /// Cap on reversible blocks tracked for `account_query_index` before failing closed during a
+    /// finality stall (`0` = unbounded).
+    account_query_hook_cap: usize,
+    /// Head block at the last finality-stall drop (`None` once LIB reaches or passes it).
+    account_query_hook_dropped_at: Option<u32>,
+}
+
+/// Ownership handoff returned by [`LegacyFollower::into_savanna`].
+pub(super) struct LegacyFollowerHandoff<B: FinalizedBackend> {
+    pub(super) controller: SavannaChainController<B>,
+    pub(super) forks: ForkDbStore,
+    pub(super) transition_write_sets: Vec<BlockWriteSet>,
+    pub(super) account_query_hook_dropped_at: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -410,6 +654,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             feature_registry,
             ShipTableRegistry::spring_shared(),
             antelope_chain::NativeActionRegistry::spring_shared(),
+            antelope_chain::ActionAdmissionRegistry::spring_shared(),
             CodeCacheBinding::spring_builtin(),
             tier,
             cache_dir,
@@ -427,6 +672,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         feature_registry: Arc<antelope_chain::ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
         native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+        action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
         code_binding: CodeCacheBinding,
         tier: ExecutionTier,
         cache_dir: Option<PathBuf>,
@@ -447,6 +693,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         let mut executor = LegacyBlockExecutor::new(tier, &wasm_config, cache_dir.clone())?;
         executor.set_code_cache_binding(code_binding.clone())?;
         executor.set_native_action_registry(Arc::clone(&native_action_registry));
+        executor.set_action_admission_registry(Arc::clone(&action_admission_registry));
 
         let mut follower = Self {
             state,
@@ -462,8 +709,16 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             ship,
             ship_table_registry,
             native_action_registry,
+            action_admission_registry,
             gate: None,
             failed: false,
+            joined: Vec::new(),
+            keep_speculative_writes: false,
+            collect_finality_trx_metas: false,
+            speculative_pending: antelope_chain::SpeculativePendingBlockState::default(),
+            account_query_index: None,
+            account_query_hook_cap: 0,
+            account_query_hook_dropped_at: None,
         };
         let inserted = match log.as_deref() {
             Some(block_log) => follower.replay_log(block_log)?,
@@ -476,6 +731,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if inserted || follower.fork_db.len() != count {
             follower.fork_db.persist()?;
         }
+        follower.publish_ship_head()?;
+        // Startup replay has no writer to settle: do not hold trace ids of the last block.
+        follower.joined.clear();
         Ok(follower)
     }
 
@@ -512,6 +770,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                         )?;
                     }
                 }
+                debug_assert!(
+                    follower.account_query_index.is_none(),
+                    "replay_log only runs during startup before attaching account_query_index"
+                );
                 follower
                     .state
                     .commit_irreversible_with_sync(commit_height, true)?;
@@ -642,14 +904,82 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.tip().is_ready_for_savanna()
     }
 
+    /// Attaches the optional PRR-044 `get_accounts_by_authorizers` index and its finality-stall
+    /// reversible buffer cap (`0` = unbounded), immediately bounding any reversible blocks left
+    /// over from startup replay.
+    pub(super) fn configure_account_query_index(
+        &mut self,
+        index: Option<Arc<AccountQueryIndex>>,
+        cap: usize,
+    ) {
+        self.account_query_index = index;
+        self.account_query_hook_cap = cap;
+        self.account_query_hook_dropped_at = None;
+        self.bound_account_query_hook_buffer();
+    }
+
+    #[cfg(test)]
+    pub(super) fn account_query_hook_dropped_at(&self) -> Option<u32> {
+        self.account_query_hook_dropped_at
+    }
+
+    /// PRR-044: matches Savanna's `bound_account_query_hook_buffer` fail-closed semantics during a
+    /// legacy finality stall. Once unfinalized blocks above the last drop exceed
+    /// `account_query_hook_cap`, marks the index invalidated through head (HTTP 503 until LIB
+    /// catches up and reseeds) so later finality recovery never replays an unbounded backlog.
+    fn bound_account_query_hook_buffer(&mut self) {
+        let Some(index) = self.account_query_index.as_ref() else {
+            return;
+        };
+        let head_block_num = self.head().block_num();
+        let lib_block_num = self.lib().0;
+        if self
+            .account_query_hook_dropped_at
+            .is_some_and(|at| lib_block_num >= at)
+        {
+            self.account_query_hook_dropped_at = None;
+        }
+        let floor = self
+            .account_query_hook_dropped_at
+            .map_or(lib_block_num, |at| at.max(lib_block_num));
+        let buffered = head_block_num.saturating_sub(floor) as usize;
+        if self.account_query_hook_cap > 0 && buffered > self.account_query_hook_cap {
+            index.invalidate_through(head_block_num);
+            index.record_hook_buffer_dropped();
+            if self.account_query_hook_dropped_at.is_none() {
+                tracing::warn!(
+                    head_block_num,
+                    lib_block_num,
+                    dropped_blocks = buffered,
+                    cap = self.account_query_hook_cap,
+                    "finality stalled: dropping the reversible write sets held for the account query index; get_accounts_by_authorizers answers 503 until LIB reaches this head block and a reseed from finalized state completes"
+                );
+            } else {
+                tracing::debug!(
+                    head_block_num,
+                    lib_block_num,
+                    dropped_blocks = buffered,
+                    "account query index: dropped the reversible write sets again"
+                );
+            }
+            self.account_query_hook_dropped_at = Some(head_block_num);
+            index.record_hook_buffer(0);
+        } else {
+            index.record_hook_buffer(buffered);
+        }
+    }
+
     pub(super) fn into_savanna(
         mut self,
         tier: ExecutionTier,
-    ) -> Result<(SavannaChainController<B>, ForkDbStore)> {
+        extract_transition_write_sets: bool,
+        permission_only_write_sets: bool,
+    ) -> Result<LegacyFollowerHandoff<B>> {
         ensure!(
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        self.abort_pending_speculative_block()?;
         if self.ship.is_some() {
             let tip_lib_num = self.tip().last_irreversible_block_num();
             let tip_lib_id = self
@@ -663,6 +993,19 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 })?;
             }
         }
+        let account_query_hook_dropped_at = self.account_query_hook_dropped_at;
+        let transition_write_sets = if extract_transition_write_sets {
+            let min_block_exclusive = if permission_only_write_sets {
+                account_query_hook_dropped_at.unwrap_or(0)
+            } else {
+                0
+            };
+            self.state
+                .peek_reversible_write_sets_above(min_block_exclusive, permission_only_write_sets)
+                .context("extracting legacy-to-Savanna transition write sets")?
+        } else {
+            Vec::new()
+        };
         let handoff = self
             .path
             .pop_back()
@@ -678,6 +1021,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         controller
             .set_native_action_registry(Arc::clone(&self.native_action_registry))
             .context("failed configuring native action registry after legacy handoff")?;
+        controller
+            .set_action_admission_registry(Arc::clone(&self.action_admission_registry))
+            .context("failed configuring action admission registry after legacy handoff")?;
         if let Some(dir) = self.cache_dir {
             controller.set_cranelift_cache_dir(dir)?;
         }
@@ -693,7 +1039,12 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             }
             self.fork_db.persist()?;
         }
-        Ok((controller, self.fork_db))
+        Ok(LegacyFollowerHandoff {
+            controller,
+            forks: self.fork_db,
+            transition_write_sets,
+            account_query_hook_dropped_at,
+        })
     }
 
     pub(super) fn set_gate(&mut self, gate: Arc<BlockGate>) {
@@ -703,12 +1054,17 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.gate = Some(gate);
     }
 
+    pub(super) fn set_collect_finality_trx_metas(&mut self, enabled: bool) {
+        self.collect_finality_trx_metas = enabled;
+    }
+
     pub(super) fn push(
         &mut self,
         block: &SignedBlock,
         raw: &[u8],
         before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
     ) -> Result<bool> {
+        self.joined.clear();
         ensure!(
             !self.failed,
             "legacy follower requires restart after storage failure"
@@ -756,6 +1112,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if changed {
             self.refused.clear();
             self.finalize(before_commit)?;
+            self.bound_account_query_hook_buffer();
         }
         if !self.trim_side_branches(Some(id)) {
             // Only a losing block is ever refused here, and only for local capacity:
@@ -767,6 +1124,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         // No admission may be published until *both* the selected and losing
         // branches can be reconstructed after an abrupt restart.
         self.fork_db.persist()?;
+        if changed {
+            self.publish_ship_head()?;
+        }
         self.failed = false;
         Ok(changed)
     }
@@ -783,6 +1143,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         raw: &[u8],
         before_commit: &mut impl FnMut(&ForkDbEntry, bool) -> Result<()>,
     ) -> Result<bool> {
+        self.joined.clear();
         ensure!(
             !self.failed,
             "legacy follower requires restart after storage failure"
@@ -832,6 +1193,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 self.finalize(before_commit)?;
                 self.fork_db.persist()?;
             }
+            self.bound_account_query_hook_buffer();
         }
         self.failed = false;
         Ok(changed)
@@ -847,11 +1209,29 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        self.abort_pending_speculative_block()?;
         self.failed = true;
         self.finalize(before_commit)?;
+        self.bound_account_query_hook_buffer();
         self.trim_side_branches(None);
         self.fork_db.persist()?;
+        self.publish_ship_head()?;
         self.failed = false;
+        Ok(())
+    }
+
+    // SHiP serves the selected head, as Spring does, once the branch survives a restart.
+    fn publish_ship_head(&mut self) -> Result<()> {
+        if self.ship.is_none() {
+            return Ok(());
+        }
+        let (block_num, block_id) = self.lib();
+        if let Some(ship) = &mut self.ship {
+            ship.publish_head(BlockPosition {
+                block_num,
+                block_id,
+            })?;
+        }
         Ok(())
     }
 
@@ -881,19 +1261,32 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                     head_block_num: self.head().block_num(),
                 })?;
             context.precheck_block(block)?;
+        } else if self.has_speculative_block() {
+            // When an opt-in speculative pending block is open, verify the linear child's header
+            // and producer signature before aborting pending writes so a forged block extending
+            // head cannot wipe the pending block.
+            self.tip().signing_context().precheck_block(block)?;
         }
+        // Abort any open speculative pending block only after stateless wire/budget/header
+        // checks succeed, immediately before mutating or switching `self.state`.
+        self.abort_pending_speculative_block()?;
         let old = rank(self.tip());
         self.failed = true;
-        self.switch_to(parent)?;
+        let mut joined = self.switch_to(parent)?;
         let result = self.extend_state(block);
         let packed = match result {
-            Ok((child, history)) => {
+            Ok((child, traces, deltas)) => {
+                let included_trx_ids = match included_trx_ids(block, &traces) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        let _ = self.state.pop_reversible_block();
+                        self.switch_to(old.2)?;
+                        self.failed = false;
+                        return Err(LocalApplyError(err.to_string()).into());
+                    }
+                };
                 let record = if let Some(ship) = &self.ship {
-                    let (traces, deltas) = match history {
-                        Some((traces, deltas)) => (Some(traces), deltas),
-                        None => (None, None),
-                    };
-                    match ship.build_record(block, raw, child.block_id(), traces, deltas) {
+                    match ship.build_record(block, raw, child.block_id(), Some(&traces), deltas) {
                         Ok(record) => Some(record),
                         Err(err) => {
                             let _ = self.state.pop_reversible_block();
@@ -909,16 +1302,34 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 } else {
                     None
                 };
+                let block_id = child.block_id();
+                let finality_trx_metas = if self.collect_finality_trx_metas {
+                    crate::trx_finality_status::collect_applied_block_trx_metas(
+                        block,
+                        &traces.transaction_traces,
+                    )
+                } else {
+                    Vec::new()
+                };
                 self.path.push_back(child);
                 if let (Some(ship), Some(record)) = (&mut self.ship, record) {
                     ship.pending.push_back(record);
                 }
+                joined.push(JoinedBlock {
+                    block_num: block.block_num(),
+                    block_id,
+                    slot: block.signed_header.header.timestamp,
+                    included_trx_ids,
+                    transaction_traces: traces.transaction_traces,
+                    finality_trx_metas,
+                });
                 Ok(())
             }
             Err(err) => Err(err),
         };
         if packed.is_ok() && rank(self.tip()) > old {
             self.failed = false;
+            self.joined = joined;
             return Ok(true);
         }
         // Failed execution leaves us at the candidate's parent. A valid losing child
@@ -940,48 +1351,69 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
     fn extend_state(
         &mut self,
         block: &SignedBlock,
-    ) -> std::result::Result<ExtendedLegacyState, ChainError> {
+    ) -> std::result::Result<
+        (
+            LegacyReplayState,
+            LegacyBlockTraces,
+            Option<ShipBlockDeltas>,
+        ),
+        ChainError,
+    > {
         let tip = self.path.back().expect("durable anchor");
-        if let Some(ship) = &self.ship
-            && ship.needs_execution_history()
-        {
-            let (child, traces, deltas) = tip.apply_block_with_history(
-                &mut self.state,
-                &mut self.executor,
-                block,
-                ship.cfg.emit_deltas,
-            )?;
-            return Ok((child, Some((traces, deltas))));
-        }
-        let child = tip.apply_block(&mut self.state, &mut self.executor, block)?;
-        Ok((child, None))
+        let emit_deltas = self
+            .ship
+            .as_ref()
+            .is_some_and(|ship| ship.needs_execution_history() && ship.cfg.emit_deltas);
+        tip.apply_block_with_history(&mut self.state, &mut self.executor, block, emit_deltas)
     }
 
-    fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<()> {
-        let (child, history) = self.extend_state(block)?;
+    fn extend(&mut self, block: &SignedBlock, raw: &[u8]) -> Result<JoinedBlock> {
+        let (child, traces, deltas) = self.extend_state(block)?;
+        let included_trx_ids = match included_trx_ids(block, &traces) {
+            Ok(ids) => ids,
+            Err(err) => {
+                let _ = self.state.pop_reversible_block();
+                return Err(err.into());
+            }
+        };
         if let Some(ship) = &mut self.ship {
-            let (traces, deltas) = match history {
-                Some((traces, deltas)) => (Some(traces), deltas),
-                None => (None, None),
-            };
-            let record = match ship.build_record(block, raw, child.block_id(), traces, deltas) {
-                Ok(record) => record,
-                Err(err) => {
-                    let _ = self.state.pop_reversible_block();
-                    return Err(err);
-                }
-            };
+            let record =
+                match ship.build_record(block, raw, child.block_id(), Some(&traces), deltas) {
+                    Ok(record) => record,
+                    Err(err) => {
+                        let _ = self.state.pop_reversible_block();
+                        return Err(err);
+                    }
+                };
             ship.pending.push_back(record);
         }
+        let block_id = child.block_id();
+        let finality_trx_metas = if self.collect_finality_trx_metas {
+            crate::trx_finality_status::collect_applied_block_trx_metas(
+                block,
+                &traces.transaction_traces,
+            )
+        } else {
+            Vec::new()
+        };
         self.path.push_back(child);
-        Ok(())
+        Ok(JoinedBlock {
+            block_num: block.block_num(),
+            block_id,
+            slot: block.signed_header.header.timestamp,
+            included_trx_ids,
+            transaction_traces: traces.transaction_traces,
+            finality_trx_metas,
+        })
     }
 
     // Move execution and the header/feature/vote history together. Only previously
     // authenticated blocks can be on this path; an inability to restore one is fatal.
-    fn switch_to(&mut self, mut id: Checksum256) -> Result<()> {
+    // Returns the blocks replayed onto the selected branch, oldest first.
+    fn switch_to(&mut self, mut id: Checksum256) -> Result<Vec<JoinedBlock>> {
+        let mut joined = Vec::new();
         if id == self.id() {
-            return Ok(());
+            return Ok(joined);
         }
         let mut suffix = Vec::new();
         while self
@@ -1016,10 +1448,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 .raw_signed_block
                 .clone();
             let block = SignedBlock::from_fc_bytes_exact(&raw, "legacy fork")?;
-            self.extend(&block, &raw)?;
+            joined.push(self.extend(&block, &raw)?);
             self.side_parents.remove(&child);
         }
-        Ok(())
+        Ok(joined)
     }
 
     fn finalize(
@@ -1052,7 +1484,25 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 )?;
             }
         }
-        self.state.commit_irreversible_with_sync(lib, true)?;
+        if let Some(index) = self.account_query_index.as_ref() {
+            let min_block_exclusive = self.account_query_hook_dropped_at.unwrap_or(0);
+            let write_sets = self.state.commit_irreversible_with_permission_write_sets(
+                lib,
+                true,
+                min_block_exclusive,
+            )?;
+            for ws in &write_sets {
+                index.on_irreversible_write_set(ws);
+            }
+            if self
+                .account_query_hook_dropped_at
+                .is_some_and(|at| lib >= at)
+            {
+                self.account_query_hook_dropped_at = None;
+            }
+        } else {
+            self.state.commit_irreversible_with_sync(lib, true)?;
+        }
         self.path.drain(..(lib - old) as usize);
         self.prune();
         Ok(())
@@ -1144,8 +1594,26 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         (root.header().block_num(), root.block_id())
     }
 
+    pub(super) fn lib_slot(&self) -> antelope_primitives::BlockSlot {
+        self.path[0].header().timestamp
+    }
+
     pub(super) fn state(&self) -> &ChainState<B> {
         &self.state
+    }
+
+    pub(super) fn producer_schedules(
+        &self,
+    ) -> (ProducerAuthoritySchedule, ProducerAuthoritySchedule) {
+        self.tip().producer_schedules()
+    }
+
+    pub(super) fn check_oop_compiler(&self) -> Result<(), String> {
+        self.executor.check_oop_compiler()
+    }
+
+    pub(super) fn wasm_cache_stats(&self) -> antelope_chain::WasmCacheStats {
+        self.executor.wasm_cache_stats()
     }
 
     pub(super) fn known(&self, id: &Checksum256) -> bool {
@@ -1156,6 +1624,18 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
 
     pub(super) fn len(&self) -> usize {
         self.path.len() - 1 + self.side_parents.len()
+    }
+
+    /// Takes the blocks that joined the selected branch in the last successful `push`,
+    /// oldest first, with the transaction IDs their traces carry.
+    pub(super) fn take_joined_blocks(&mut self) -> Vec<JoinedBlock> {
+        std::mem::take(&mut self.joined)
+    }
+
+    /// Drops the joined-block ids retained by an offline replay that has no writer to
+    /// settle them (startup log replay, archive replay).
+    pub(super) fn clear_joined_blocks(&mut self) {
+        self.joined.clear();
     }
 
     pub(super) fn ids(&self) -> impl Iterator<Item = Checksum256> + '_ {
@@ -1174,6 +1654,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             !self.failed,
             "legacy follower requires restart after storage failure"
         );
+        self.abort_pending_speculative_block()?;
         self.failed = true;
         if let Some(ship) = &self.ship {
             ship.flush_and_sync(self.lib().0)?;
@@ -1183,9 +1664,171 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         Ok(())
     }
 
+    pub(super) const fn keeps_speculative_writes(&self) -> bool {
+        self.keep_speculative_writes
+    }
+
+    pub(super) fn set_keep_speculative_writes(&mut self, enabled: bool) -> Result<()> {
+        self.keep_speculative_writes = enabled;
+        if !enabled && self.state.has_speculative_block() {
+            self.abort_pending_speculative_block()?;
+        }
+        Ok(())
+    }
+
+    pub(super) const fn has_speculative_block(&self) -> bool {
+        self.state.has_speculative_block()
+    }
+
+    pub(super) const fn speculative_block_generation(&self) -> u64 {
+        self.state.speculative_block_generation()
+    }
+
+    /// Single canonical abort entry point for any open speculative pending block session on
+    /// this legacy follower.
+    ///
+    /// Clears pending-block tracking metadata, rolls back the pending [`UndoLevel::Block`] undo
+    /// session on `self.state`, and enforces exact post-abort `undo_depth == 0` (marking
+    /// `self.failed = true` and fail-stopping on any violation).
+    ///
+    /// MUST be called before every block apply, fork switch, LIB commit, snapshot export,
+    /// Savanna switch handoff, or shutdown flush.
+    pub(super) fn abort_pending_speculative_block(&mut self) -> Result<()> {
+        self.speculative_pending.clear();
+        if let Err(err) = self.state.abort_speculative_block() {
+            self.failed = true;
+            anyhow::bail!("legacy follower failed aborting pending speculative block: {err}");
+        }
+        if self.state.has_speculative_block() || self.state.undo_depth() != 0 {
+            self.failed = true;
+            anyhow::bail!(
+                "legacy follower post-abort undo-depth invariant violated: expected 0, found {} (has_speculative_block={})",
+                self.state.undo_depth(),
+                self.state.has_speculative_block()
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_undo_depth_invariant(&mut self) -> std::result::Result<(), ChainError> {
+        let has_spec = self.state.has_speculative_block();
+        let expected = usize::from(has_spec);
+        let actual = self.state.undo_depth();
+        if actual != expected {
+            self.failed = true;
+            return Err(ChainError::LocalFault {
+                block_num: self.head().block_num(),
+                component: "legacy_speculative_pending_block".to_owned(),
+                reason: format!(
+                    "legacy follower undo-depth invariant violated: expected {expected} (has_speculative_block={has_spec}), found {actual}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.failed
     }
+
+    /// Stops the follower for good after a node-local fault outside block application.
+    pub(super) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// Executes a transaction speculatively on top of the selected head (or open speculative
+    /// pending block when `keep_speculative_writes` is enabled in `[http] read_mode =
+    /// "speculative"`).
+    ///
+    /// Enforces the exact undo-depth invariant after every run: `undo_depth == 1` iff a
+    /// speculative pending block session is open, `0` otherwise; any other depth marks the
+    /// follower failed and returns a fail-stop [`ChainError::LocalFault`].
+    #[cfg(test)]
+    pub(super) fn push_transaction_speculative(
+        &mut self,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> std::result::Result<TransactionTrace, ChainError> {
+        self.push_transaction_speculative_classified(policy, packed_trx, pre_recovered, opts)
+            .map_err(antelope_chain::SpeculativeExecError::into_chain_error)
+    }
+
+    /// Classified variant of [`Self::push_transaction_speculative`] that distinguishes permanent
+    /// rejection from transient capacity/deadline deferral and node-local faults.
+    pub(super) fn push_transaction_speculative_classified(
+        &mut self,
+        policy: &mut SpeculativeTrxPolicy,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> std::result::Result<TransactionTrace, antelope_chain::SpeculativeExecError> {
+        if self.failed {
+            return Err(antelope_chain::SpeculativeExecError::LocalFault(
+                ChainError::LocalFault {
+                    block_num: self.head().block_num(),
+                    component: "legacy_speculative_pending_block".to_owned(),
+                    reason: "legacy follower requires restart after storage failure".into(),
+                },
+            ));
+        }
+        let tip = self.path.back().expect("durable anchor");
+        let result = tip.push_transaction_speculative_classified(
+            &mut self.state,
+            &mut self.executor,
+            policy,
+            packed_trx,
+            pre_recovered,
+            opts,
+            self.keep_speculative_writes,
+            Some(&mut self.speculative_pending),
+        );
+        if let Err(err) = self.verify_undo_depth_invariant() {
+            return Err(antelope_chain::SpeculativeExecError::LocalFault(err));
+        }
+        result
+    }
+
+    /// The subset of `available_keys` that authorizes `trx` at the selected head.
+    pub(super) fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> std::result::Result<Vec<WirePublicKey>, ChainError> {
+        self.tip()
+            .get_required_keys(&self.state, trx, available_keys)
+    }
+
+    /// What selecting a block whose parent is `parent` would change on the selected branch:
+    /// the blocks it would drop, oldest first. Taken before the push, which may prune them.
+    pub(super) fn branch_switch(&self, parent: Checksum256) -> BranchSwitch {
+        let mut switch = BranchSwitch::default();
+        let mut id = parent;
+        let fork_point = loop {
+            if let Some(at) = self.path.iter().position(|state| state.block_id() == id) {
+                break at;
+            }
+            let Some(entry) = self.fork_db.shared_entry(&id) else {
+                // Not linked to the selected branch: nothing of it can be told apart.
+                return BranchSwitch::default();
+            };
+            id = entry.previous_id;
+        };
+        switch.dropped = self
+            .path
+            .iter()
+            .skip(fork_point + 1)
+            .filter_map(|state| self.fork_db.shared_entry(&state.block_id()).cloned())
+            .collect();
+        switch
+    }
+}
+
+/// The retained blocks a branch switch drops from the selected branch.
+#[derive(Default)]
+pub(super) struct BranchSwitch {
+    pub(super) dropped: Vec<Arc<ForkDbEntry>>,
 }
 
 #[cfg(test)]
@@ -1195,9 +1838,9 @@ mod tests {
         LegacyMerkle, MerkleTree, PrivateKey, format_ecdsa_public_key, sha256, sha256_pair,
     };
     use antelope_primitives::{
-        ActionReceipt, BlockSlot, Extension, FinalityExtension, LegacyProducerKey,
-        LegacyProducerSchedule, SignedBlockHeader, TransactionReceipt, TransactionReceiptTrx,
-        VarUint32,
+        Action, ActionReceipt, BlockSlot, Extension, FinalityExtension, LegacyProducerKey,
+        LegacyProducerSchedule, Name, PermissionLevel, SignedBlockHeader, TransactionReceipt,
+        TransactionReceiptHeader, TransactionReceiptTrx, VarUint32,
     };
     use antelope_state::{MemBackend, ReversibleLimits, types as storage};
     use antelope_wasm_frontend::WasmConfig;
@@ -1205,6 +1848,7 @@ mod tests {
     use super::*;
     use crate::block_log_spring::SpringGenesisState;
     use crate::genesis::{resolve_legacy_spring_genesis, seed_legacy_genesis_chain_state};
+    use crate::node_runtime::legacy_tests::{newaccount_actions, signed_trx};
 
     type Follower = LegacyFollower<Arc<MemBackend>>;
 
@@ -1218,6 +1862,8 @@ mod tests {
         history: Vec<Checksum256>,
         parent: BlockHeader,
         round: u32,
+        /// Actions executed so far besides one `onblock` per block.
+        user_actions: u64,
     }
 
     impl Branch {
@@ -1235,9 +1881,26 @@ mod tests {
         }
 
         fn next(&mut self, slot: u32, confirmed: u16) -> Result<SignedBlock> {
+            self.next_with(slot, confirmed, &[], &[])
+        }
+
+        /// The global sequence of the first action after `onblock` in the next block.
+        fn next_user_sequence(&self) -> u64 {
+            self.history.len() as u64 + self.user_actions + 1
+        }
+
+        /// As [`Self::next`], carrying `trxs` with the receipt headers their speculative
+        /// traces reported. `receipts` are those of their actions, in execution order.
+        fn next_with(
+            &mut self,
+            slot: u32,
+            confirmed: u16,
+            trxs: &[(&PackedTransaction, TransactionReceiptHeader)],
+            receipts: &[ActionReceipt],
+        ) -> Result<SignedBlock> {
             let previous = self.parent.block_id()?;
             let trx = build_onblock_transaction(&self.parent, false, 0, &previous)?;
-            let sequence = self.history.len() as u64;
+            let sequence = self.history.len() as u64 + self.user_actions;
             let receipt = ActionReceipt {
                 receiver: EOSIO_ACCOUNT,
                 act_digest: trx.actions[0].digest_legacy()?,
@@ -1247,12 +1910,16 @@ mod tests {
                 code_sequence: VarUint32(0),
                 abi_sequence: VarUint32(0),
             };
+            let mut action_digests = vec![receipt.digest_legacy()?];
+            for receipt in receipts {
+                action_digests.push(receipt.digest_legacy()?);
+            }
             let mut header = BlockHeader {
                 timestamp: BlockSlot(slot),
                 producer: EOSIO_ACCOUNT,
                 previous,
                 confirmed,
-                action_mroot: receipt.digest_legacy()?,
+                action_mroot: LegacyMerkle.root(&action_digests),
                 ..Default::default()
             };
             if header.block_num() == 3 {
@@ -1263,7 +1930,21 @@ mod tests {
                 header.producer =
                     self.schedule.producers[(slot / self.round % 3) as usize].producer_name;
             }
-            let block = self.sign(header.clone())?;
+            let mut block = self.sign(header.clone())?;
+            if !trxs.is_empty() {
+                block.transactions = trxs
+                    .iter()
+                    .map(|(packed, header)| TransactionReceipt {
+                        header: *header,
+                        trx: TransactionReceiptTrx::Packed(Box::new((*packed).clone())),
+                    })
+                    .collect();
+                header.transaction_mroot = block.compute_transaction_mroot()?;
+                let transactions = std::mem::take(&mut block.transactions);
+                block = self.sign(header.clone())?;
+                block.transactions = transactions;
+            }
+            self.user_actions += receipts.len() as u64;
             self.history.push(header.block_id()?);
             self.parent = header;
             Ok(block)
@@ -1343,6 +2024,7 @@ mod tests {
                 history: vec![genesis.genesis_block_id],
                 parent: genesis.header,
                 round: spec.timing.blocks_per_round,
+                user_actions: 0,
             };
             let mut executor =
                 LegacyBlockExecutor::new(ExecutionTier::Wasmi, &WasmConfig::SPRING_DEFAULT, None)?;
@@ -1382,10 +2064,648 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn open_with_ship(&mut self, ship: LegacyShipRecorder) -> Result<Follower> {
+            Follower::open_with_ship(
+                ChainState::with_backend(Arc::clone(&self.backend), ReversibleLimits::default()),
+                self.spec.clone(),
+                ExecutionTier::Wasmi,
+                None,
+                ForkDbStore::open(self.dir.path().join("fork_db.dat"))?,
+                Some(ship),
+                Some(&mut self.log),
+                &mut |log, entry, last| {
+                    if let Some(log) = log {
+                        log.append_raw_with_sync(
+                            entry.block_num,
+                            entry.block_id,
+                            &entry.raw_signed_block,
+                            last,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
+        }
+
+        fn ship_archive(&self, format: ShipStorageFormat) -> Result<ShipArchive> {
+            test_ship_archive(
+                &self.dir.path().join("ship"),
+                self.spec.network.chain_id,
+                format,
+            )
+        }
+
+        fn ship_recorder(&self, archive: &ShipArchive) -> LegacyShipRecorder {
+            LegacyShipRecorder::new(
+                archive.clone(),
+                test_ship_cfg(),
+                self.spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            )
+        }
+
+        fn resume_ship_recorder(&self, archive: &ShipArchive) -> Result<LegacyShipRecorder> {
+            LegacyShipRecorder::resume(
+                archive.clone(),
+                test_ship_cfg(),
+                self.spec.clone(),
+                ShipTableRegistry::spring_shared(),
+                self.backend_checkpoint(),
+                &self.log,
+            )
+        }
+
+        fn backend_checkpoint(&self) -> u32 {
+            ChainState::with_backend(Arc::clone(&self.backend), ReversibleLimits::default())
+                .get_finalized_checkpoint()
+                .ok()
+                .flatten()
+                .map_or(0, |checkpoint| checkpoint.block_num)
+        }
+
+        // Pushes a block that is expected to move LIB, appending the final blocks to the log.
+        fn push_final(&mut self, follower: &mut Follower, block: &SignedBlock) -> Result<bool> {
+            let log = &mut self.log;
+            follower.push(block, &block.to_fc_bytes()?, &mut |entry, last| {
+                log.append_raw_with_sync(
+                    entry.block_num,
+                    entry.block_id,
+                    &entry.raw_signed_block,
+                    last,
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    fn test_ship_cfg() -> LegacyShipConfig {
+        LegacyShipConfig {
+            emit_traces: true,
+            emit_deltas: true,
+            trace_debug_mode: false,
+            store_raw_block: true,
+            hybrid_cutoff: None,
+            allows_pruned_prefix: false,
+        }
+    }
+
+    fn test_ship_archive(
+        dir: &std::path::Path,
+        chain_id: Checksum256,
+        format: ShipStorageFormat,
+    ) -> Result<ShipArchive> {
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStreamMask};
+        let disk = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format,
+                stride: 8,
+                frame_blocks: 4,
+                sync_on_append: false,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            },
+        )?;
+        Ok(ShipArchive::with_disk_store(
+            chain_id, 0, true, true, false, disk,
+        ))
+    }
+
     fn reversible(follower: &mut Follower, block: &SignedBlock) -> Result<bool> {
         follower.push(block, &block.to_fc_bytes()?, &mut |_, _| {
             panic!("unexpected LIB")
         })
+    }
+
+    /// SHA-256 of a v8 snapshot of the follower's head state: every row of it.
+    fn state_digest(follower: &Follower, dir: &std::path::Path) -> Result<Checksum256> {
+        let (sha256, _) = crate::shadow::export_staged_snapshot_v8_atomic(
+            follower.state(),
+            &dir.join("state.bin"),
+        )?;
+        Ok(sha256)
+    }
+
+    /// Runs `packed` on the follower's head with the default local policy.
+    fn speculate(
+        follower: &mut Follower,
+        policy: &mut SpeculativeTrxPolicy,
+        packed: &PackedTransaction,
+    ) -> std::result::Result<TransactionTrace, ChainError> {
+        follower.push_transaction_speculative(
+            policy,
+            packed,
+            None,
+            &SpeculativeTrxOptions::default(),
+        )
+    }
+
+    /// Transactions run on the selected head and are rolled back. Two followers apply the
+    /// same blocks; one of them also runs transactions between the blocks, one that
+    /// succeeds and one that fails. Their head states are the same after every block, row
+    /// for row, and the account the successful transaction created exists in neither.
+    #[test]
+    fn speculative_transactions_never_reach_block_application() -> Result<()> {
+        use crate::node_runtime::legacy_tests::newaccount_trx;
+        let mut busy_fixture = Fixture::new()?;
+        let mut quiet_fixture = Fixture::new()?;
+        let mut busy = busy_fixture.open()?;
+        let mut quiet = quiet_fixture.open()?;
+        let mut branch = busy_fixture.base.clone();
+        let round = branch.round;
+        let key = Arc::clone(&branch.key);
+        let chain_id = busy_fixture.spec.network.chain_id;
+        let timing = busy_fixture.spec.timing;
+        let dave = "dave".parse::<antelope_primitives::Name>()?.as_u64();
+        let mut policy = SpeculativeTrxPolicy::default();
+        let scratch = tempfile::tempdir()?;
+
+        for slot in round..round + 3 {
+            let block = branch.next(slot, 0)?;
+            assert!(reversible(&mut busy, &block)?);
+            assert!(reversible(&mut quiet, &block)?);
+            assert_eq!(busy.id(), quiet.id());
+
+            let before = state_digest(&busy, scratch.path())?;
+            let head = busy.head().clone();
+            let good = newaccount_trx(chain_id, &timing, &head, &key, &key, &["dave"], 30)?;
+            let trace = speculate(&mut busy, &mut policy, &good).expect("valid transaction");
+            assert_eq!(
+                trace.block_num,
+                head.block_num() + 1,
+                "runs in the pending block"
+            );
+            assert_eq!(
+                trace.receipt.map(|r| r.status),
+                Some(antelope_primitives::TransactionStatus::Executed)
+            );
+            assert_eq!(trace.action_traces.len(), 1);
+            // The same transaction again: nothing of the first run is left to collide with.
+            speculate(&mut busy, &mut policy, &good).expect("first run was rolled back");
+
+            let stranger = PrivateKey::from_k1_bytes([9; 32])?;
+            let bad = newaccount_trx(chain_id, &timing, &head, &key, &stranger, &["erin"], 30)?;
+            speculate(&mut busy, &mut policy, &bad).expect_err("signed by the wrong key");
+            let expired = newaccount_trx(chain_id, &timing, &head, &key, &key, &["frank"], -1)?;
+            speculate(&mut busy, &mut policy, &expired).expect_err("already expired");
+
+            assert!(!busy.failed());
+            assert!(busy.state().get_account(dave)?.is_none());
+            assert_eq!(
+                state_digest(&busy, scratch.path())?,
+                before,
+                "transactions changed the head state at #{}",
+                head.block_num()
+            );
+            assert_eq!(
+                before,
+                state_digest(&quiet, scratch.path())?,
+                "block #{} applied differently after speculative transactions",
+                head.block_num()
+            );
+        }
+        // The restart replay of the same blocks agrees as well.
+        let (head, digest) = (busy.id(), state_digest(&busy, scratch.path())?);
+        drop(busy);
+        let busy = busy_fixture.open()?;
+        assert_eq!(busy.id(), head);
+        assert_eq!(state_digest(&busy, scratch.path())?, digest);
+        Ok(())
+    }
+
+    fn name(s: &str) -> Name {
+        s.parse().expect("valid name")
+    }
+
+    /// An action of `account` authorized by the `active` permission of each of `actors`.
+    fn action(account: &str, action: &str, actors: &[&str], data: Vec<u8>) -> Action {
+        Action {
+            account: name(account),
+            name: name(action),
+            authorization: actors
+                .iter()
+                .map(|actor| PermissionLevel {
+                    actor: name(actor),
+                    permission: name("active"),
+                })
+                .collect(),
+            data,
+        }
+    }
+
+    /// The receipt of `action` run by `receiver`, which has had its code set `code_sequence`
+    /// times.
+    fn receipt(
+        action: &Action,
+        receiver: Name,
+        global_sequence: u64,
+        recv_sequence: u64,
+        auth_sequence: &[(Name, u64)],
+        code_sequence: u32,
+    ) -> Result<ActionReceipt> {
+        Ok(ActionReceipt {
+            receiver,
+            act_digest: action.digest_legacy()?,
+            global_sequence,
+            recv_sequence,
+            auth_sequence: auth_sequence.iter().copied().collect(),
+            code_sequence: VarUint32(code_sequence),
+            abi_sequence: VarUint32(0),
+        })
+    }
+
+    /// A contract assembled by hand, as this crate has no WAT parser. `apply` stores one
+    /// 8-byte row under primary key 1, with the receiver as scope, table and payer, and then
+    /// loops forever when the action is `spin`:
+    ///
+    /// ```wat
+    /// (module
+    ///   (import "env" "db_store_i64" (func (param i64 i64 i64 i64 i32 i32) (result i32)))
+    ///   (memory (export "memory") 1)
+    ///   (func (export "apply") (param i64 i64 i64)
+    ///     (drop (call 0 (local.get 0) (local.get 0) (local.get 0)
+    ///                   (i64.const 1) (i32.const 0) (i32.const 8)))
+    ///     (if (i64.eq (local.get 2) (i64.const <spin>))
+    ///       (then (loop (br 0))))))
+    /// ```
+    fn store_then_spin_wasm() -> Vec<u8> {
+        fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+            assert!(body.len() < 0x80, "one-byte LEB128 length");
+            out.push(id);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+        }
+        const I32: u8 = 0x7f;
+        const I64: u8 = 0x7e;
+
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        // Types: 0 = apply, 1 = db_store_i64.
+        section(
+            1,
+            &[
+                2, 0x60, 3, I64, I64, I64, 0, 0x60, 6, I64, I64, I64, I64, I32, I32, 1, I32,
+            ],
+            &mut module,
+        );
+        let mut imports = vec![1, 3];
+        imports.extend_from_slice(b"env");
+        imports.push(12);
+        imports.extend_from_slice(b"db_store_i64");
+        imports.extend_from_slice(&[0, 1]); // a function of type 1
+        section(2, &imports, &mut module);
+        section(3, &[1, 0], &mut module); // function 1 = apply, of type 0
+        section(5, &[1, 0, 1], &mut module); // one page of memory
+        let mut exports = vec![2, 6];
+        exports.extend_from_slice(b"memory");
+        exports.extend_from_slice(&[2, 0, 5]);
+        exports.extend_from_slice(b"apply");
+        exports.extend_from_slice(&[0, 1]);
+        section(7, &exports, &mut module);
+
+        let mut body = vec![
+            0, // no locals
+            0x20, 0, 0x20, 0, 0x20, 0, // scope, table, payer: the receiver
+            0x42, 1, // i64.const 1, the primary key
+            0x41, 0, 0x41, 8, // the first 8 bytes of memory
+            0x10, 0,    // call db_store_i64
+            0x1a, // drop
+            0x20, 2,    // the action name
+            0x42, // i64.const `spin`, as signed LEB128
+        ];
+        let mut spin = name("spin").as_u64() as i64;
+        loop {
+            let byte = (spin & 0x7f) as u8;
+            spin >>= 7;
+            let done = (spin == 0 && byte & 0x40 == 0) || (spin == -1 && byte & 0x40 != 0);
+            body.push(if done { byte } else { byte | 0x80 });
+            if done {
+                break;
+            }
+        }
+        body.extend_from_slice(&[
+            0x51, // i64.eq
+            0x04, 0x40, // if
+            0x03, 0x40, // loop
+            0x0c, 0, // br 0
+            0x0b, 0x0b, 0x0b, // end loop, if, function
+        ]);
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        section(10, &code, &mut module);
+        module
+    }
+
+    /// Two followers that apply the same blocks. Only `busy` runs transactions between them,
+    /// so `quiet` shows how each block applies to a state no transaction ever touched.
+    struct Pair {
+        busy_fixture: Fixture,
+        // Owns the directory the quiet follower writes to.
+        _quiet_fixture: Fixture,
+        busy: Follower,
+        quiet: Follower,
+        branch: Branch,
+        slot: u32,
+        scratch: tempfile::TempDir,
+    }
+
+    impl Pair {
+        fn new() -> Result<Self> {
+            let mut busy_fixture = Fixture::new()?;
+            let mut quiet_fixture = Fixture::new()?;
+            let busy = busy_fixture.open()?;
+            let quiet = quiet_fixture.open()?;
+            let branch = busy_fixture.base.clone();
+            let slot = branch.round;
+            Ok(Self {
+                busy_fixture,
+                _quiet_fixture: quiet_fixture,
+                busy,
+                quiet,
+                branch,
+                slot,
+                scratch: tempfile::tempdir()?,
+            })
+        }
+
+        /// A transaction of `actions` valid at the head, signed by the one key that every
+        /// account of this chain has.
+        fn trx(&self, actions: Vec<Action>) -> Result<PackedTransaction> {
+            let spec = &self.busy_fixture.spec;
+            signed_trx(
+                spec.network.chain_id,
+                &spec.timing,
+                self.busy.head(),
+                &self.branch.key,
+                actions,
+                30,
+            )
+        }
+
+        /// The digest of every row of the busy follower's head state.
+        fn digest(&self) -> Result<Checksum256> {
+            state_digest(&self.busy, self.scratch.path())
+        }
+
+        /// Applies the next block to both followers, carrying `trxs` whose actions have
+        /// `receipts`, and returns the digest of the head state they then share.
+        fn apply(
+            &mut self,
+            trxs: &[(&PackedTransaction, TransactionReceiptHeader)],
+            receipts: &[ActionReceipt],
+        ) -> Result<Checksum256> {
+            let block = self.branch.next_with(self.slot, 0, trxs, receipts)?;
+            self.slot += 1;
+            assert!(reversible(&mut self.busy, &block)?);
+            assert!(reversible(&mut self.quiet, &block)?);
+            assert_eq!(self.busy.id(), self.quiet.id());
+            let digest = self.digest()?;
+            assert_eq!(
+                digest,
+                state_digest(&self.quiet, self.scratch.path())?,
+                "block #{} applied differently after speculative transactions",
+                block.block_num()
+            );
+            Ok(digest)
+        }
+
+        /// A block that creates `dave` and a block that sets its code to
+        /// [`store_then_spin_wasm`].
+        fn deploy(&mut self, policy: &mut SpeculativeTrxPolicy) -> Result<()> {
+            let (eosio, dave) = (EOSIO_ACCOUNT, name("dave"));
+            let wasm = store_then_spin_wasm();
+            let mut data = dave.to_fc_bytes()?;
+            data.extend([0, 0]); // vmtype, vmversion
+            data.extend(VarUint32(wasm.len() as u32).to_fc_bytes()?);
+            data.extend(wasm);
+            let create = newaccount_actions(&self.branch.key, &["dave"])?.remove(0);
+            // `eosio` authorizes this one too: `Branch` counts on its authorization sequence
+            // keeping pace with the global one.
+            let setcode = action("eosio", "setcode", &["dave", "eosio"], data);
+            for (deployed, dave_sequence) in [(create, None), (setcode, Some((dave, 1)))] {
+                let trx = self.trx(vec![deployed.clone()])?;
+                let trace = speculate(&mut self.busy, policy, &trx).expect("valid deployment");
+                let sequence = self.branch.next_user_sequence();
+                let auth_sequence: Vec<_> = dave_sequence
+                    .into_iter()
+                    .chain([(eosio, sequence)])
+                    .collect();
+                let receipts = [receipt(
+                    &deployed,
+                    eosio,
+                    sequence,
+                    sequence,
+                    &auth_sequence,
+                    0,
+                )?];
+                self.apply(&[(&trx, trace.receipt.context("receipt")?)], &receipts)?;
+            }
+            Ok(())
+        }
+
+        /// Runs `dave::store` on the busy follower's head, where it must find no row of an
+        /// earlier run, then applies a block carrying that same transaction to both
+        /// followers. `dave` receives no other action in a block, and no block may follow:
+        /// `Branch` counts on `eosio` receiving every action.
+        fn store_in_block(&mut self, policy: &mut SpeculativeTrxPolicy) -> Result<()> {
+            let (eosio, dave) = (EOSIO_ACCOUNT, name("dave"));
+            let store = action("dave", "store", &["eosio"], Vec::new());
+            let before = self.digest()?;
+            let trx = self.trx(vec![store.clone()])?;
+            let trace = speculate(&mut self.busy, policy, &trx).expect("no row to collide with");
+            assert_eq!(self.digest()?, before);
+            let first = self.branch.next_user_sequence();
+            let receipts = [receipt(&store, dave, first, 1, &[(eosio, first)], 1)?];
+            let stored = self.apply(&[(&trx, trace.receipt.context("receipt")?)], &receipts)?;
+            assert_ne!(stored, before);
+            // In a block the row stays: the same action now collides with it.
+            let again = self.trx(vec![action("dave", "store", &["eosio"], vec![1])])?;
+            speculate(&mut self.busy, policy, &again).expect_err("the block stored the row");
+            assert_eq!(self.digest()?, stored);
+            Ok(())
+        }
+
+        /// The restart replay of the same blocks ends on the same head state.
+        fn restart_agrees(mut self) -> Result<()> {
+            let (head, digest) = (self.busy.id(), self.digest()?);
+            drop(self.busy);
+            let busy = self.busy_fixture.open()?;
+            assert_eq!(busy.id(), head);
+            assert_eq!(state_digest(&busy, self.scratch.path())?, digest);
+            assert!(!self.quiet.failed());
+            Ok(())
+        }
+    }
+
+    /// A transaction whose first action writes and whose second action fails leaves nothing
+    /// behind: not the account the first action created, and not the record of the
+    /// transaction itself, so the block that later carries a transaction creating that
+    /// account applies as on a follower that never ran any.
+    #[test]
+    fn speculative_transaction_that_writes_and_then_fails_is_rolled_back() -> Result<()> {
+        let mut pair = Pair::new()?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        let dave = name("dave").as_u64();
+        let create = newaccount_actions(&pair.branch.key, &["dave"])?;
+        let twice = [create.clone(), create.clone()].concat();
+        let mut included = None;
+
+        for _ in 0..2 {
+            pair.apply(&[], &[])?;
+            let before = pair.digest()?;
+            let failing = pair.trx(twice.clone())?;
+            for _ in 0..2 {
+                let error = speculate(&mut pair.busy, &mut policy, &failing)
+                    .expect_err("the second action creates the same account again");
+                assert!(
+                    error.to_string().contains("account dave already exists"),
+                    "{error}"
+                );
+                assert!(!pair.busy.failed());
+                assert!(pair.busy.state().get_account(dave)?.is_none());
+                assert_eq!(
+                    pair.digest()?,
+                    before,
+                    "a failed transaction changed the head state"
+                );
+            }
+            // The first action alone succeeds: the failed runs left no account behind.
+            let valid = pair.trx(create.clone())?;
+            let trace = speculate(&mut pair.busy, &mut policy, &valid).expect("no account yet");
+            assert_eq!(pair.digest()?, before);
+            included = Some((valid, trace.receipt.context("receipt")?));
+        }
+
+        let (valid, header) = included.context("ran")?;
+        let first = pair.branch.next_user_sequence();
+        let eosio = EOSIO_ACCOUNT;
+        let receipts = [receipt(
+            &create[0],
+            eosio,
+            first,
+            first,
+            &[(eosio, first)],
+            0,
+        )?];
+        pair.apply(&[(&valid, header)], &receipts)?;
+        assert!(pair.busy.state().get_account(dave)?.is_some());
+        assert!(pair.quiet.state().get_account(dave)?.is_some());
+        pair.restart_agrees()
+    }
+
+    /// A transaction that runs a WASM contract which stores a row is rolled back like a
+    /// native one. The row's primary key is fixed, so a second run, and then the block that
+    /// carries the transaction, would collide with a row the first run left behind.
+    #[test]
+    fn speculative_wasm_transaction_that_writes_is_rolled_back() -> Result<()> {
+        let mut pair = Pair::new()?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        pair.deploy(&mut policy)?;
+        let dave = name("dave");
+        let store = action("dave", "store", &["eosio"], Vec::new());
+
+        for _ in 0..2 {
+            let before = pair.digest()?;
+            let trx = pair.trx(vec![store.clone()])?;
+            for _ in 0..2 {
+                let trace = speculate(&mut pair.busy, &mut policy, &trx).expect("contract runs");
+                assert_eq!(
+                    trace.receipt.map(|r| r.status),
+                    Some(antelope_primitives::TransactionStatus::Executed)
+                );
+                assert_eq!(trace.action_traces.len(), 1);
+                assert_eq!(trace.action_traces[0].receiver, dave);
+                assert!(
+                    trace.action_traces[0].account_ram_deltas[&dave] > 0,
+                    "the contract stored a row"
+                );
+                assert!(!pair.busy.failed());
+                assert_eq!(
+                    pair.digest()?,
+                    before,
+                    "a WASM transaction changed the head state"
+                );
+            }
+            pair.apply(&[], &[])?;
+        }
+        pair.store_in_block(&mut policy)?;
+        pair.restart_agrees()
+    }
+
+    /// A WASM transaction that stores a row and then runs into its deadline is rolled back:
+    /// the head state is unchanged, `dave` keeps the RAM usage it had before the run, later
+    /// blocks apply as on a follower that never ran it, and the row it stored is not there
+    /// for the next transaction to collide with.
+    #[test]
+    fn speculative_wasm_transaction_past_its_deadline_is_rolled_back() -> Result<()> {
+        let mut pair = Pair::new()?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        pair.deploy(&mut policy)?;
+        let dave = name("dave");
+        let spin = action("dave", "spin", &["eosio"], Vec::new());
+
+        for _ in 0..2 {
+            let before = pair.digest()?;
+            let ram_before = pair
+                .busy
+                .state()
+                .get_resource_usage(dave.as_u64())?
+                .context("dave resource usage")?
+                .ram_usage;
+            let trx = pair.trx(vec![spin.clone()])?;
+            // A policy of its own each time: the failure is charged to `eosio` in it.
+            let mut hurried = SpeculativeTrxPolicy::default();
+            hurried.set_max_transaction_time_us(20_000);
+            let error = speculate(&mut pair.busy, &mut hurried, &trx)
+                .expect_err("the contract never returns");
+            assert!(
+                matches!(error, ChainError::TxCpuUsageExceeded { .. })
+                    && error
+                        .to_string()
+                        .contains("reached node configured max-transaction-time 20000us"),
+                "{error}"
+            );
+            assert!(!pair.busy.failed());
+            assert_eq!(
+                pair.busy
+                    .state()
+                    .get_resource_usage(dave.as_u64())?
+                    .context("dave resource usage")?
+                    .ram_usage,
+                ram_before,
+                "a transaction stopped at its deadline left a RAM charge"
+            );
+            assert_eq!(
+                pair.digest()?,
+                before,
+                "a transaction stopped at its deadline changed the head state"
+            );
+            pair.apply(&[], &[])?;
+        }
+        pair.store_in_block(&mut policy)?;
+        // Prove `dave::spin` executes `db_store_i64` before entering its spin loop: now that
+        // the block above stored primary key 1, `dave::spin` must collide with that row instead
+        // of spinning to its deadline.
+        let stored = pair.digest()?;
+        let mut hurried = SpeculativeTrxPolicy::default();
+        hurried.set_max_transaction_time_us(20_000);
+        let trx = pair.trx(vec![spin])?;
+        let error = speculate(&mut pair.busy, &mut hurried, &trx)
+            .expect_err("`dave::spin` must collide with the stored row before spinning");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate key in table KeyValue"),
+            "{error}"
+        );
+        assert!(
+            !matches!(error, ChainError::TxCpuUsageExceeded { .. })
+                && !error.to_string().contains("tx_cpu_usage_exceeded"),
+            "{error}"
+        );
+        assert!(!pair.busy.failed());
+        assert_eq!(pair.digest()?, stored);
+        pair.restart_agrees()
     }
 
     #[test]
@@ -1810,7 +3130,9 @@ mod tests {
             assert!(gate.is_known(&first) && gate.is_known(&critical));
             assert!(!gate.is_known(&proper));
             let pin = Arc::downgrade(follower.canonical(83).unwrap());
-            let (controller, forks) = follower.into_savanna(tier)?;
+            let LegacyFollowerHandoff {
+                controller, forks, ..
+            } = follower.into_savanna(tier, false, false)?;
             assert_eq!(controller.header_state().block_id(), critical);
             assert_eq!(controller.header_state().last_final_block_num(), 83);
             assert_eq!(controller.committed_lib_block_num(), 82);
@@ -2017,6 +3339,9 @@ mod tests {
             fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
                 antelope_chain::ProfileNativeActionOverrides::NONE
             }
+            fn action_hooks(&self) -> antelope_chain::ProfileActionHooks {
+                antelope_chain::ProfileActionHooks::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -2033,6 +3358,7 @@ mod tests {
             Arc::clone(&feature_registry),
             ShipTableRegistry::spring_shared(),
             resolved_profile.native_action_registry(),
+            resolved_profile.action_admission_registry(),
             CodeCacheBinding::spring_builtin(),
             ExecutionTier::Cranelift,
             Some(unbound_cache_dir.path().to_path_buf()),
@@ -2066,6 +3392,7 @@ mod tests {
             feature_registry,
             ShipTableRegistry::spring_shared(),
             resolved_profile.native_action_registry(),
+            resolved_profile.action_admission_registry(),
             tv0_binding.clone(),
             ExecutionTier::Cranelift,
             Some(bound_cache_dir.path().to_path_buf()),
@@ -2137,6 +3464,9 @@ mod tests {
             fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
                 antelope_chain::ProfileNativeActionOverrides::NONE
             }
+            fn action_hooks(&self) -> antelope_chain::ProfileActionHooks {
+                antelope_chain::ProfileActionHooks::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&fixture.spec)?;
@@ -2152,6 +3482,7 @@ mod tests {
             feature_registry,
             ShipTableRegistry::spring_shared(),
             antelope_chain::NativeActionRegistry::spring_shared(),
+            resolved_profile.action_admission_registry(),
             tv0_binding,
             ExecutionTier::Wasmi,
             None,
@@ -2189,6 +3520,1337 @@ mod tests {
             "unexpected flush error: {flush_err:#}"
         );
         assert!(follower.failed());
+        Ok(())
+    }
+
+    fn dir_sizes_and_sha256(
+        dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<PathBuf, (u64, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+
+        fn walk(
+            root: &std::path::Path,
+            cur: &std::path::Path,
+            out: &mut std::collections::BTreeMap<PathBuf, (u64, [u8; 32])>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if p.is_file() {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                    if rel.to_string_lossy().contains(".lock") {
+                        continue;
+                    }
+                    let bytes = std::fs::read(&p).expect("read archive file");
+                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                    out.insert(rel, (bytes.len() as u64, digest));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn issue199_signed_chain(
+        count: u32,
+        salt: u8,
+    ) -> Vec<(u32, Checksum256, Option<Checksum256>, Vec<u8>)> {
+        use antelope_primitives::{BlockSlot, Name, SignedBlockHeader, WireSignature};
+
+        let mut out = Vec::with_capacity(count as usize);
+        let mut prev = Checksum256::ZERO;
+        for bn in 1..=count {
+            let header = BlockHeader {
+                timestamp: BlockSlot(1_000 + bn),
+                producer: Name::from_raw(1),
+                confirmed: 0,
+                previous: prev,
+                transaction_mroot: Checksum256::from_bytes([salt; 32]),
+                action_mroot: Checksum256::from_bytes([salt.wrapping_add(1); 32]),
+                schedule_version: 1,
+                new_producers: None,
+                header_extensions: Vec::new(),
+            };
+            let block = SignedBlock {
+                signed_header: SignedBlockHeader {
+                    header,
+                    producer_signature: WireSignature::K1([salt; 65]),
+                },
+                transactions: Vec::new(),
+                block_extensions: Vec::new(),
+            };
+            let id = block.block_id().expect("block_id");
+            let raw = block.to_fc_bytes().expect("encode block");
+            out.push((bn, id, (bn > 1).then_some(prev), raw));
+            prev = id;
+        }
+        out
+    }
+
+    fn issue199_ship_record(
+        bn: u32,
+        id: Checksum256,
+        prev: Option<Checksum256>,
+        raw: Option<Vec<u8>>,
+        with_traces: bool,
+        with_deltas: bool,
+    ) -> ShipBlockRecord {
+        ShipBlockRecord {
+            block_num: bn,
+            block_id: id,
+            prev_block_id: prev,
+            raw_block: raw,
+            traces: with_traces.then(|| vec![0xAA; 64]),
+            deltas: with_deltas.then(|| vec![0xBB; 128]),
+            finality_data: None,
+        }
+    }
+
+    /// Issue #199 (Legacy DPoS):
+    /// 1. Snapshot replay over a Spring-repacked `NativeV2` archive (no `raw_block`) skips the
+    ///    existing suffix cleanly without modifying any file sizes or SHA-256 hashes, then
+    ///    appends new live blocks past the tip and continues skipping across the boundary.
+    /// 2. A `NativeV2` archive that kept `raw_block` and lost one (middle OR tip) fails closed
+    ///    without rewinding or modifying any files.
+    /// 3. A Spring-repacked `NativeV2` archive missing `deltas` still fails closed without
+    ///    rewinding or modifying any files.
+    #[test]
+    fn issue199_legacy_snapshot_replay_spring_repacked_native_v2_and_missing_stream_guards()
+    -> Result<()> {
+        use crate::repack::{RepackFormat, RepackShipOptions, RepackVerifyMode, repack_ship};
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStreamMask};
+
+        let tmp = tempfile::tempdir()?;
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+        let chain_id = spec.network.chain_id;
+        let chain = issue199_signed_chain(12, 0x33);
+
+        // 1. Seed a real Spring `state-history/` for blocks 1..=10 (no raw_block) and repack to NativeV2.
+        let spring_dir = tmp.path().join("ship-spring");
+        {
+            let mut spring = ShipDiskStore::open_with_options(
+                &spring_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 8,
+                    zlib_level: 1,
+                    sync_on_append: false,
+                    streams: ShipStreamMask {
+                        raw_block: false,
+                        traces: true,
+                        deltas: true,
+                        finality_data: false,
+                    },
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, _) in &chain[..10] {
+                let rec = issue199_ship_record(bn, id, prev, None, true, true);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: id,
+                };
+                spring.append_with_sync(&rec, lib, false)?;
+            }
+            spring.sync_all()?;
+        }
+
+        let v2_dir = tmp.path().join("ship-repacked-v2");
+        repack_ship(&RepackShipOptions {
+            src_dir: spring_dir.clone(),
+            dst_dir: v2_dir.clone(),
+            src_format: RepackFormat::Spring,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 8,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: true,
+            zstd_level: 3,
+            frame_blocks: 64,
+            verify: RepackVerifyMode::Full,
+            resume: false,
+            disk_guard: crate::disk_guard::DiskGuardConfig::disabled(),
+        })?;
+        let before_v2 = dir_sizes_and_sha256(&v2_dir);
+        assert!(!before_v2.is_empty());
+
+        // Replay overlapping suffix #6..=#10 in Legacy mode with `store_raw_block = true`.
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &v2_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(disk.archive_omits_raw_block_at(6));
+            assert!(disk.archive_omits_raw_block_at(10));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            // Non-resumed snapshot boot sets advertised head/LIB to snapshot #5 while keeping #6..=#10 on disk.
+            let snap5 = BlockPosition {
+                block_num: chain[4].0,
+                block_id: chain[4].1,
+            };
+            archive.set_initial_head(snap5, snap5);
+            let st_before = archive.status_v1().base;
+            assert_eq!(st_before.head.block_num, 5);
+            assert_eq!(st_before.last_irreversible.block_num, 5);
+            assert_eq!(st_before.trace_end_block, 6);
+            assert_eq!(st_before.chain_state_end_block, 6);
+
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            for &(bn, id, prev, ref raw) in &chain[5..10] {
+                let rec = issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true);
+                let lib = BlockPosition {
+                    block_num: bn,
+                    block_id: id,
+                };
+                recorder.record_block(rec, lib)?;
+                let st_step = archive.status_v1().base;
+                assert_eq!(st_step.head.block_num, bn);
+                assert_eq!(st_step.last_irreversible.block_num, bn);
+                assert_eq!(st_step.trace_end_block, bn + 1);
+            }
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&v2_dir),
+            before_v2,
+            "overlapping legacy replay over Spring-repacked NativeV2 must not rewrite any files"
+        );
+
+        // Append live block #11 WITH raw_block, then replay across the boundary (#9..=#11).
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &v2_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            let (bn11, id11, prev11, ref raw11) = chain[10];
+            recorder.record_block(
+                issue199_ship_record(bn11, id11, prev11, Some(raw11.clone()), true, true),
+                BlockPosition {
+                    block_num: bn11,
+                    block_id: id11,
+                },
+            )?;
+            archive.sync_disk()?;
+        }
+        let after_live11 = dir_sizes_and_sha256(&v2_dir);
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &v2_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(disk.archive_omits_raw_block_at(10));
+            assert!(!disk.archive_omits_raw_block_at(11));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            for &(bn, id, prev, ref raw) in &chain[8..11] {
+                recorder.record_block(
+                    issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                )?;
+            }
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&v2_dir),
+            after_live11,
+            "replaying across the Spring-repacked -> live raw_block boundary must not rewrite files"
+        );
+
+        // 2. NativeV2 archive that KEPT raw_block and lost it on block #8 (middle) and #10 (tip)
+        //    must fail closed on BOTH and leave every file unchanged (never rewind!).
+        let native_gap_dir = tmp.path().join("ship-native-raw-gap");
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &native_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::NativeV2,
+                    stride: 8,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, ref raw) in &chain[..10] {
+                let keep_raw = bn != 8 && bn != 10;
+                let rec =
+                    issue199_ship_record(bn, id, prev, keep_raw.then(|| raw.clone()), true, true);
+                store.append_with_sync(
+                    &rec,
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                    false,
+                )?;
+            }
+            store.sync_all()?;
+        }
+        let before_gap = dir_sizes_and_sha256(&native_gap_dir);
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &native_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(!disk.archive_omits_raw_block_at(8));
+            assert!(!disk.archive_omits_raw_block_at(10));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+            );
+            for missing_idx in [7usize, 9usize] {
+                let (bn, id, prev, ref raw) = chain[missing_idx];
+                let err = recorder
+                    .record_block(
+                        issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true),
+                        BlockPosition {
+                            block_num: bn,
+                            block_id: id,
+                        },
+                    )
+                    .expect_err("missing raw_block in native archive must fail closed");
+                assert!(
+                    err.to_string().contains("raw_block"),
+                    "error must name missing stream raw_block: {err:#}"
+                );
+            }
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&native_gap_dir),
+            before_gap,
+            "refused missing raw_block must not modify or rewind archive files"
+        );
+
+        // 3. Spring-repacked NativeV2 archive missing `deltas` at #7 must still fail closed.
+        let delta_gap_dir = tmp.path().join("ship-delta-gap");
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                &delta_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::NativeV2,
+                    stride: 8,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::SHIP_DEFAULT,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, _) in &chain[..10] {
+                let rec = issue199_ship_record(bn, id, prev, None, true, bn != 7);
+                store.append_with_sync(
+                    &rec,
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                    false,
+                )?;
+            }
+            store.sync_all()?;
+        }
+        let before_delta_gap = dir_sizes_and_sha256(&delta_gap_dir);
+        {
+            let disk = ShipDiskStore::open_with_options(
+                &delta_gap_dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: ShipStreamMask::ALL,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            assert!(disk.archive_omits_raw_block_at(7));
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            let recorder = LegacyShipRecorder::new(
+                archive.clone(),
+                LegacyShipConfig {
+                    emit_traces: true,
+                    emit_deltas: true,
+                    trace_debug_mode: false,
+                    store_raw_block: true,
+                    hybrid_cutoff: None,
+                    allows_pruned_prefix: false,
+                },
+                spec,
+                ShipTableRegistry::spring_shared(),
+            );
+            let (bn, id, prev, ref raw) = chain[6];
+            let err = recorder
+                .record_block(
+                    issue199_ship_record(bn, id, prev, Some(raw.clone()), true, true),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: id,
+                    },
+                )
+                .expect_err("missing deltas in Spring-repacked archive must fail closed");
+            assert!(
+                err.to_string().contains("deltas"),
+                "error must name missing stream deltas: {err:#}"
+            );
+            archive.sync_disk()?;
+        }
+        assert_eq!(
+            dir_sizes_and_sha256(&delta_gap_dir),
+            before_delta_gap,
+            "refused missing deltas must not modify or rewind archive files"
+        );
+        Ok(())
+    }
+
+    // Spring writes each accepted block to its state history at once. A legacy node used
+    // to write at LIB, which left SHiP consumers a whole DPoS confirmation window behind.
+    #[test]
+    fn legacy_ship_serves_the_head_and_rewrites_a_losing_branch() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let archive = fixture.ship_archive(ShipStorageFormat::NativeV2)?;
+        let mut follower = fixture.open_with_ship(fixture.ship_recorder(&archive))?;
+        let mut stalled = fixture.base.clone();
+        let mut voting = fixture.base.clone();
+        let round = voting.round;
+        for slot in round..round + 7 {
+            assert!(reversible(&mut follower, &stalled.next(slot, 0)?)?);
+            let status = archive.status_v1().base;
+            assert_eq!(status.head.block_num, follower.head().block_num());
+            assert_eq!(status.head.block_id, follower.id());
+            assert_eq!(status.last_irreversible.block_num, 4);
+        }
+        let old = follower.id();
+        assert_eq!(archive.get_block_id(11), Some(old));
+
+        // Losing candidates leave the archive alone.
+        let first = voting.next(round + 8, 1)?;
+        let second = voting.next(2 * round, 2)?;
+        assert!(!reversible(&mut follower, &first)?);
+        assert!(!reversible(&mut follower, &second)?);
+        assert_eq!(archive.status_v1().base.head.block_id, old);
+
+        // A shorter branch with more votes wins. The archive is rewritten from the fork
+        // point, and waiting sessions are woken there first.
+        let mut wakeups = archive.subscribe();
+        let third = voting.next(3 * round, 3)?;
+        assert!(reversible(&mut follower, &third)?);
+        assert_eq!(wakeups.try_recv()?, 5);
+        let status = archive.status_v1().base;
+        assert_eq!(
+            (status.head.block_num, status.head.block_id),
+            (7, third.block_id()?)
+        );
+        for block in [&first, &second, &third] {
+            let record = archive
+                .get_block(block.block_num())
+                .context("missing selected block")?;
+            assert_eq!(record.block_id, block.block_id()?);
+            assert_eq!(
+                record.prev_block_id,
+                Some(block.signed_header.header.previous)
+            );
+        }
+        for height in 8..=11 {
+            assert!(
+                archive.get_block_id(height).is_none(),
+                "losing block #{height} is still served"
+            );
+        }
+
+        // LIB passes the fork point. The records already written at the head stay as they are.
+        assert!(reversible(&mut follower, &voting.next(4 * round, 2)?)?);
+        assert!(reversible(&mut follower, &voting.next(5 * round, 2)?)?);
+        let tenth = voting.next(6 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &tenth)?);
+        assert_eq!(follower.lib(), (5, first.block_id()?));
+        let status = archive.status_v1().base;
+        assert_eq!(
+            (status.head.block_num, status.last_irreversible.block_num),
+            (10, 5)
+        );
+        assert_eq!(archive.get_block_id(5), Some(first.block_id()?));
+        assert_eq!(archive.get_block_id(10), Some(tenth.block_id()?));
+        Ok(())
+    }
+
+    // `finalize` appends newly final blocks to the block log before it rewrites them in SHiP.
+    // When one push both switches branches and moves LIB, a crash in between leaves the
+    // losing branch's records at heights the block log already holds as final.
+    #[test]
+    fn restart_replaces_losing_ship_records_the_block_log_already_finalized() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let archive = fixture.ship_archive(ShipStorageFormat::NativeV2)?;
+        let mut follower = fixture.open_with_ship(fixture.ship_recorder(&archive))?;
+        let mut stalled = fixture.base.clone();
+        let mut voting = fixture.base.clone();
+        let round = voting.round;
+        // Every producer takes part but nobody confirms, so this branch's DPoS LIB stays put.
+        for k in 1..=7 {
+            assert!(reversible(&mut follower, &stalled.next(k * round, 0)?)?);
+        }
+        let losing = archive.get_block_id(5).context("missing head record")?;
+        // The voting branch is shorter with the same DPoS LIB, so it loses until it moves LIB.
+        let mut winners = Vec::new();
+        for (k, confirmed) in [(1, 0), (2, 1), (3, 2), (4, 0), (5, 0)] {
+            let block = voting.next(k * round + 1, confirmed)?;
+            assert!(!reversible(&mut follower, &block)?);
+            winners.push(block);
+        }
+        // One push switches branches and moves LIB to #5. The process dies right after
+        // finalize appended #5 to the block log, before SHiP was rewritten.
+        let tenth = voting.next(6 * round + 1, 0)?;
+        let log = &mut fixture.log;
+        let crashed = follower.push(&tenth, &tenth.to_fc_bytes()?, &mut |entry, last| {
+            log.append_raw_with_sync(
+                entry.block_num,
+                entry.block_id,
+                &entry.raw_signed_block,
+                last,
+            )?;
+            anyhow::ensure!(!last, "simulated crash after the block log append");
+            Ok(())
+        });
+        assert!(crashed.is_err());
+        assert_eq!(archive.get_block_id(5), Some(losing));
+        archive.sync_disk()?;
+        drop(follower);
+        drop(archive);
+        // Reopen the block log from disk, as a restarted process would: the synced append
+        // must have reached it.
+        let blocks = fixture.dir.path().join("blocks");
+        fixture.log = BlockLog::open(fixture.dir.path().join("released-log"))?;
+        fixture.log = BlockLog::open(&blocks)?;
+        let first = winners[0].block_id()?;
+        assert_eq!(fixture.log.get_block_id_by_num(5)?, Some(first));
+
+        let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
+        let recorder = fixture.resume_ship_recorder(&archive)?;
+        assert!(
+            archive.get_block_id(5).is_none(),
+            "a record the block log contradicts must be dropped before serving"
+        );
+        let mut follower = fixture.open_with_ship(recorder)?;
+        assert_eq!(follower.lib(), (5, first));
+        for block in &winners {
+            assert_eq!(
+                archive.get_block_id(block.block_num()),
+                Some(block.block_id()?)
+            );
+        }
+        assert!(archive.get_block_id(10).is_none());
+        assert!(archive.get_block_id(11).is_none());
+
+        // The block that was lost in the crash arrives again and is served at the head.
+        assert!(fixture.push_final(&mut follower, &tenth).is_ok());
+        assert_eq!(archive.get_block_id(10), Some(tenth.block_id()?));
+        assert_eq!(archive.status_v1().base.head.block_id, tenth.block_id()?);
+        Ok(())
+    }
+
+    // A crash leaves the records written at the head on disk. After the restart, a fork the
+    // old process never saw must still be able to replace them before they become final.
+    #[test]
+    fn restart_drops_the_reversible_ship_tail_so_a_later_fork_can_replace_it() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        let archive = fixture.ship_archive(ShipStorageFormat::NativeV2)?;
+        let mut follower = fixture.open_with_ship(fixture.ship_recorder(&archive))?;
+        let mut stalled = fixture.base.clone();
+        let mut voting = fixture.base.clone();
+        let round = voting.round;
+        for slot in round..round + 7 {
+            assert!(reversible(&mut follower, &stalled.next(slot, 0)?)?);
+        }
+        let first = voting.next(round + 8, 1)?;
+        let second = voting.next(2 * round, 2)?;
+        assert!(!reversible(&mut follower, &first)?);
+        assert!(!reversible(&mut follower, &second)?);
+        let old = follower.id();
+        // Worst case for the restart: the reversible records even reached the disk.
+        archive.sync_disk()?;
+        drop(follower);
+        drop(archive);
+
+        let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
+        assert_eq!(archive.get_block_id(11), Some(old));
+        let recorder = fixture.resume_ship_recorder(&archive)?;
+        assert!(
+            archive.get_block_id(5).is_none(),
+            "records above the last final block must be dropped before serving"
+        );
+        let mut follower = fixture.open_with_ship(recorder)?;
+        // The replay selects the same branch and writes it again.
+        assert_eq!(follower.id(), old);
+        assert_eq!(archive.status_v1().base.head.block_id, old);
+
+        // The other branch wins after the restart and becomes final.
+        assert!(reversible(&mut follower, &voting.next(3 * round, 3)?)?);
+        assert!(reversible(&mut follower, &voting.next(4 * round, 2)?)?);
+        assert!(reversible(&mut follower, &voting.next(5 * round, 2)?)?);
+        let tenth = voting.next(6 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &tenth)?);
+        assert_eq!(follower.lib(), (5, first.block_id()?));
+        assert_eq!(archive.get_block_id(5), Some(first.block_id()?));
+        assert_eq!(archive.get_block_id(6), Some(second.block_id()?));
+        assert_eq!(archive.get_block_id(10), Some(tenth.block_id()?));
+        assert!(archive.get_block_id(11).is_none());
+
+        // A clean restart keeps every final record and serves the same head again.
+        follower.flush()?;
+        drop(follower);
+        drop(archive);
+        let archive = fixture.ship_archive(ShipStorageFormat::Auto)?;
+        let recorder = fixture.resume_ship_recorder(&archive)?;
+        assert_eq!(archive.get_block_id(5), Some(first.block_id()?));
+        let follower = fixture.open_with_ship(recorder)?;
+        assert_eq!(follower.id(), tenth.block_id()?);
+        let status = archive.status_v1().base;
+        assert_eq!(
+            (status.head.block_num, status.head.block_id),
+            (10, tenth.block_id()?)
+        );
+        Ok(())
+    }
+
+    // The restart trim must tell this node's own reversible records from history the archive
+    // was given. A repack stores every record as final, so its LIB covers the whole archive.
+    #[test]
+    fn resume_drops_only_records_written_above_their_lib() -> Result<()> {
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStreamMask};
+
+        let tmp = tempfile::tempdir()?;
+        let spec =
+            ChainSpec::from_toml_str(include_str!("../../../../../specs/alcor-testnet.toml"))?;
+        let chain_id = spec.network.chain_id;
+        let chain = issue199_signed_chain(10, 0x44);
+        let streams = |format: ShipStorageFormat| ShipStreamMask {
+            raw_block: format != ShipStorageFormat::Spring,
+            traces: true,
+            deltas: true,
+            finality_data: false,
+        };
+        let write = |dir: &std::path::Path,
+                     format: ShipStorageFormat,
+                     lib_of: fn(u32) -> u32|
+         -> Result<()> {
+            let spring = format == ShipStorageFormat::Spring;
+            let mut store = ShipDiskStore::open_with_options(
+                dir,
+                ShipDiskStoreOptions {
+                    format,
+                    stride: 8,
+                    frame_blocks: 4,
+                    sync_on_append: false,
+                    streams: streams(format),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            for &(bn, id, prev, ref raw) in &chain {
+                let lib = lib_of(bn);
+                let record =
+                    issue199_ship_record(bn, id, prev, (!spring).then(|| raw.clone()), true, true);
+                let lib = BlockPosition {
+                    block_num: lib,
+                    block_id: chain[lib as usize - 1].1,
+                };
+                store.append_with_sync(&record, lib, false)?;
+            }
+            store.sync_all()?;
+            Ok(())
+        };
+        // Reopen with the streams the archive was written with, so that only the trim
+        // could change its files. No block log: only the checkpoint and the archive's LIB
+        // decide here.
+        let no_log = BlockLog::open(tmp.path().join("no-log"))?;
+        let resume = |dir: &std::path::Path,
+                      format: ShipStorageFormat,
+                      committed: u32|
+         -> Result<ShipArchive> {
+            let disk = ShipDiskStore::open_with_options(
+                dir,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Auto,
+                    sync_on_append: false,
+                    streams: streams(format),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )?;
+            let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, false, disk);
+            LegacyShipRecorder::resume(
+                archive.clone(),
+                test_ship_cfg(),
+                spec.clone(),
+                ShipTableRegistry::spring_shared(),
+                committed,
+                &no_log,
+            )?;
+            Ok(archive)
+        };
+
+        // Given history (a repack ahead of this node) is never dropped.
+        let given = tmp.path().join("given");
+        write(&given, ShipStorageFormat::NativeV2, |bn| bn)?;
+        let before = dir_sizes_and_sha256(&given);
+        let archive = resume(&given, ShipStorageFormat::NativeV2, 3)?;
+        assert_eq!(archive.get_block_id(10), Some(chain[9].1));
+        drop(archive);
+        assert_eq!(dir_sizes_and_sha256(&given), before);
+
+        // Records written at the head carry an older LIB. Everything above it is dropped,
+        // and nothing at or below the node's own final floor is.
+        let own = tmp.path().join("own");
+        write(&own, ShipStorageFormat::NativeV2, |bn| {
+            bn.saturating_sub(4).max(1)
+        })?;
+        let archive = resume(&own, ShipStorageFormat::NativeV2, 3)?;
+        assert_eq!(archive.get_block_id(6), Some(chain[5].1));
+        assert!(archive.get_block_id(7).is_none());
+        drop(archive);
+        let archive = resume(&own, ShipStorageFormat::NativeV2, 6)?;
+        assert_eq!(archive.get_block_id(6), Some(chain[5].1));
+        drop(archive);
+
+        // Spring-format logs don't keep LIB, so nothing is dropped from them.
+        let spring = tmp.path().join("spring");
+        write(&spring, ShipStorageFormat::Spring, |bn| {
+            bn.saturating_sub(4).max(1)
+        })?;
+        let before = dir_sizes_and_sha256(&spring);
+        let archive = resume(&spring, ShipStorageFormat::Spring, 3)?;
+        assert_eq!(archive.get_block_id(10), Some(chain[9].1));
+        drop(archive);
+        assert_eq!(dir_sizes_and_sha256(&spring), before);
+        Ok(())
+    }
+
+    /// Issue #235 (extended #232 two-follower state-digest proof):
+    /// One follower runs with pending speculative writes enabled (`speculative` mode), accepts
+    /// dependent pending transaction pairs (`eosio` creates `dave`, then `dave` creates `erin`!)
+    /// plus `dry_run`, `read_only`, and failing transactions between blocks, across a real fork
+    /// switch, and across a restart. Post-block v8 snapshot SHA-256 state digests MUST remain
+    /// 100% identical to a quiet follower that never saw any pending transaction, and the exact
+    /// undo-depth invariant (`1` while open, `0` after every block/fork/flush) MUST hold.
+    #[test]
+    fn issue_235_speculative_pending_writes_two_follower_digest_fork_switch_and_restart()
+    -> Result<()> {
+        use crate::node_runtime::legacy_tests::signed_trx;
+        let mut busy_fixture = Fixture::new()?;
+        let mut quiet_fixture = Fixture::new()?;
+        let mut busy = busy_fixture.open()?;
+        busy.set_keep_speculative_writes(true)?;
+        let mut quiet = quiet_fixture.open()?;
+        assert!(!quiet.keeps_speculative_writes());
+
+        let mut branch_a = busy_fixture.base.clone();
+        let mut branch_b = busy_fixture.base.clone();
+        let round = branch_a.round;
+        let key = Arc::clone(&branch_a.key);
+        let chain_id = busy_fixture.spec.network.chain_id;
+        let timing = busy_fixture.spec.timing;
+        let dave = name("dave");
+        let erin = name("erin");
+        let frank = name("frank");
+        let mut policy = SpeculativeTrxPolicy::default();
+        let scratch = tempfile::tempdir()?;
+
+        let newaccount_by = |head: &BlockHeader,
+                             creator: Name,
+                             new_acct: Name,
+                             exp_offset: i64|
+         -> Result<PackedTransaction> {
+            let auth = antelope_chain::Authority {
+                threshold: 1,
+                keys: vec![antelope_primitives::KeyWeight {
+                    key: key.public_key(),
+                    weight: 1,
+                }],
+                accounts: Vec::new(),
+                waits: Vec::new(),
+            };
+            let mut data = creator.to_fc_bytes()?;
+            data.extend(new_acct.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            data.extend(auth.to_fc_bytes()?);
+            let act = Action {
+                account: EOSIO_ACCOUNT,
+                name: name("newaccount"),
+                authorization: vec![PermissionLevel {
+                    actor: creator,
+                    permission: name("active"),
+                }],
+                data,
+            };
+            signed_trx(chain_id, &timing, head, &key, vec![act], exp_offset)
+        };
+
+        let run_dependent_pair_and_non_squashing = |follower: &mut Follower,
+                                                    policy: &mut SpeculativeTrxPolicy|
+         -> Result<()> {
+            let head = follower.head().clone();
+            let tx1 = newaccount_by(&head, EOSIO_ACCOUNT, dave, 30)?;
+            let tx2 = newaccount_by(&head, dave, erin, 30)?;
+            let tx_dry = newaccount_by(&head, EOSIO_ACCOUNT, frank, 30)?;
+            let ro_action = Action {
+                account: EOSIO_ACCOUNT,
+                name: name("hello"),
+                authorization: Vec::new(),
+                data: Vec::new(),
+            };
+            let tx_ro = PackedTransaction::from_signed_transaction(
+                &antelope_primitives::SignedTransaction {
+                    transaction: antelope_primitives::Transaction {
+                        header: antelope_primitives::TransactionHeader {
+                            expiration: ((timing.slot_to_timestamp_us(head.timestamp)? / 1_000_000)
+                                + 30) as u32,
+                            ref_block_num: (head.block_num() & 0xffff) as u16,
+                            ref_block_prefix: u32::from_le_bytes(
+                                head.block_id()?.as_bytes()[8..12].try_into().unwrap(),
+                            ),
+                            max_net_usage_words: antelope_primitives::VarUint32(0),
+                            max_cpu_usage_ms: 0,
+                            delay_sec: antelope_primitives::VarUint32(0),
+                        },
+                        context_free_actions: Vec::new(),
+                        actions: vec![ro_action],
+                        transaction_extensions: Vec::new(),
+                    },
+                    signatures: Vec::new(),
+                    context_free_data: Vec::new(),
+                },
+                antelope_primitives::CompressionType::None,
+            )?;
+            let bad_expired = newaccount_by(&head, EOSIO_ACCOUNT, name("grace"), -1)?;
+
+            // tx1 creates `dave` and stays squashed in the speculative pending block.
+            speculate(follower, policy, &tx1).expect("tx1 newaccount dave");
+            assert!(follower.has_speculative_block());
+            assert_eq!(follower.state().undo_depth(), 1);
+            assert!(follower.state().get_account(dave.as_u64())?.is_some());
+
+            // Snapshot export MUST fail closed while a speculative pending block is open.
+            assert!(
+                state_digest(follower, scratch.path()).is_err(),
+                "snapshot export must fail closed while speculative block is open"
+            );
+
+            // dry_run, read_only, and failed txs MUST NOT squash into pending state.
+            follower
+                .push_transaction_speculative(
+                    policy,
+                    &tx_dry,
+                    None,
+                    &SpeculativeTrxOptions {
+                        dry_run: true,
+                        ..SpeculativeTrxOptions::default()
+                    },
+                )
+                .expect("dry_run succeeds");
+            assert!(
+                follower.state().get_account(frank.as_u64())?.is_none(),
+                "dry_run must never squash into pending block"
+            );
+            follower
+                .push_transaction_speculative(
+                    policy,
+                    &tx_ro,
+                    None,
+                    &SpeculativeTrxOptions {
+                        read_only: true,
+                        ..SpeculativeTrxOptions::default()
+                    },
+                )
+                .expect("read_only succeeds");
+            assert!(speculate(follower, policy, &bad_expired).is_err());
+            assert_eq!(follower.state().undo_depth(), 1);
+
+            // Dependent tx2 (`dave` creates `erin`) MUST succeed because `dave` is applied.
+            speculate(follower, policy, &tx2).expect("dependent tx2 succeeds on pending dave");
+            assert!(follower.has_speculative_block());
+            assert_eq!(follower.state().undo_depth(), 1);
+            assert!(follower.state().get_account(erin.as_u64())?.is_some());
+            Ok(())
+        };
+
+        // 1. Apply 3 linear blocks on branch A, accepting dependent pending pairs between each.
+        for slot in round..round + 3 {
+            let block = branch_a.next(slot, 0)?;
+            assert!(reversible(&mut busy, &block)?);
+            assert!(reversible(&mut quiet, &block)?);
+            assert!(!busy.has_speculative_block());
+            assert_eq!(busy.state().undo_depth(), 0);
+            assert_eq!(busy.id(), quiet.id());
+            assert!(busy.state().get_account(dave.as_u64())?.is_none());
+            assert!(busy.state().get_account(erin.as_u64())?.is_none());
+            assert_eq!(
+                state_digest(&busy, scratch.path())?,
+                state_digest(&quiet, scratch.path())?,
+                "post-block digest mismatch at #{} after speculative pending pairs",
+                block.block_num()
+            );
+
+            run_dependent_pair_and_non_squashing(&mut busy, &mut policy)?;
+        }
+
+        // 1b. A forged linear block (`previous == head`, invalid signature) MUST be rejected by
+        //     cheap header precheck WITHOUT aborting `busy`'s open speculative pending block.
+        {
+            let mut forged = branch_a.clone().next(round + 3, 0)?;
+            let wrong_key = PrivateKey::from_k1_bytes([0xee; 32])?;
+            forged.signed_header.producer_signature =
+                wrong_key.sign_digest(&Checksum256([0x33; 32]))?;
+            assert!(
+                reversible(&mut busy, &forged).is_err(),
+                "forged linear block must be rejected"
+            );
+            assert!(
+                busy.has_speculative_block(),
+                "forged linear block must NOT abort open speculative pending block"
+            );
+            assert_eq!(busy.state().undo_depth(), 1);
+            assert!(busy.state().get_account(erin.as_u64())?.is_some());
+        }
+
+        // 2. Fork switch while `busy` has an active pending speculative block (`dave` + `erin`)!
+        //    Branch B starts from the common ancestor with 4 blocks (longer than Branch A's 3).
+        for (i, slot) in (round + 10..round + 14).enumerate() {
+            let block = branch_b.next(slot, 0)?;
+            let changed_busy = reversible(&mut busy, &block)?;
+            let changed_quiet = reversible(&mut quiet, &block)?;
+            assert_eq!(
+                changed_busy, changed_quiet,
+                "fork-choice mismatch at B[{i}]"
+            );
+            assert!(!busy.has_speculative_block());
+            assert_eq!(busy.state().undo_depth(), 0);
+            assert_eq!(busy.id(), quiet.id());
+            assert!(busy.state().get_account(dave.as_u64())?.is_none());
+            assert!(busy.state().get_account(erin.as_u64())?.is_none());
+            assert_eq!(
+                state_digest(&busy, scratch.path())?,
+                state_digest(&quiet, scratch.path())?,
+                "post-fork-block digest mismatch at B[{i}]"
+            );
+            // Push another dependent pair mid-fork-sequence as well.
+            run_dependent_pair_and_non_squashing(&mut busy, &mut policy)?;
+        }
+
+        // 3. Abrupt crash-restart (NO `flush()`) while a dependent pending pair is open on
+        //    `busy` (`has_speculative_block() == true`, `undo_depth == 1`): dropping `busy`
+        //    unflushed MUST discard the in-memory pending writes, and reopening from disk MUST
+        //    recover the exact canonical head and state digest of `quiet` bit-for-bit.
+        assert!(busy.has_speculative_block());
+        assert_eq!(busy.state().undo_depth(), 1);
+        assert!(busy.state().get_account(dave.as_u64())?.is_some());
+        assert!(busy.state().get_account(erin.as_u64())?.is_some());
+        let expected_head = quiet.id();
+        let expected_digest = state_digest(&quiet, scratch.path())?;
+        drop(busy);
+
+        let mut busy_restarted = busy_fixture.open()?;
+        assert_eq!(busy_restarted.id(), expected_head);
+        assert!(!busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 0);
+        assert!(busy_restarted.state().get_account(dave.as_u64())?.is_none());
+        assert!(busy_restarted.state().get_account(erin.as_u64())?.is_none());
+        assert_eq!(
+            state_digest(&busy_restarted, scratch.path())?,
+            expected_digest,
+            "crash-restarted speculative follower must match quiet follower bit-for-bit"
+        );
+
+        // 4. Also verify graceful shutdown `flush()` aborts an open speculative pending block
+        //    cleanly (`undo_depth == 0`) and matches `quiet`'s state digest.
+        busy_restarted.set_keep_speculative_writes(true)?;
+        run_dependent_pair_and_non_squashing(&mut busy_restarted, &mut policy)?;
+        assert!(busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 1);
+        busy_restarted.flush()?;
+        assert!(!busy_restarted.has_speculative_block());
+        assert_eq!(busy_restarted.state().undo_depth(), 0);
+        assert_eq!(
+            state_digest(&busy_restarted, scratch.path())?,
+            expected_digest,
+            "gracefully flushed speculative follower must match quiet follower bit-for-bit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_follower_account_query_index_applies_winning_fork_and_ignores_abandoned_fork()
+    -> Result<()> {
+        use crate::account_query_index::SeedInstall;
+        use antelope_chain::{AccountsByAuthorizersRequest, get_accounts_by_authorizers};
+
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let index = Arc::new(AccountQueryIndex::new());
+        assert_eq!(
+            index.seed_once(fixture.backend.as_ref())?,
+            SeedInstall::Installed { block: 4 }
+        );
+        follower.configure_account_query_index(Some(Arc::clone(&index)), 360);
+
+        let key_a = PrivateKey::from_k1_bytes([11; 32])?;
+        let key_b = PrivateKey::from_k1_bytes([12; 32])?;
+        let mut policy = SpeculativeTrxPolicy::default();
+
+        // Build two competing newaccount transactions anchored at block #4:
+        // `dave` (key_a) on the losing fork, `erin` (key_b) on the winning fork.
+        let act_a = newaccount_actions(&key_a, &["dave"])?.remove(0);
+        let trx_a = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &fixture.base.parent,
+            &fixture.base.key,
+            vec![act_a.clone()],
+            300,
+        )?;
+        let hdr_a = speculate(&mut follower, &mut policy, &trx_a)?
+            .receipt
+            .context("receipt a")?;
+
+        let act_b = newaccount_actions(&key_b, &["erin"])?.remove(0);
+        let trx_b = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &fixture.base.parent,
+            &fixture.base.key,
+            vec![act_b.clone()],
+            300,
+        )?;
+        let hdr_b = speculate(&mut follower, &mut policy, &trx_b)?
+            .receipt
+            .context("receipt b")?;
+
+        let mut losing = fixture.base.clone();
+        let mut winning = fixture.base.clone();
+        let round = losing.round;
+
+        // Losing branch (#5..=#11) creates `dave` in #5 but never advances LIB past #4.
+        let seq_a = losing.next_user_sequence();
+        let rec_a = receipt(
+            &act_a,
+            EOSIO_ACCOUNT,
+            seq_a,
+            seq_a,
+            &[(EOSIO_ACCOUNT, seq_a)],
+            0,
+        )?;
+        let losing_5 = losing.next_with(round, 0, &[(&trx_a, hdr_a)], &[rec_a])?;
+        assert!(reversible(&mut follower, &losing_5)?);
+        for k in 2..=7 {
+            assert!(reversible(&mut follower, &losing.next(k * round, 0)?)?);
+        }
+        assert_eq!(follower.lib().0, 4);
+        assert_eq!(index.stats().block, 4);
+        assert_eq!(index.stats().hook_buffered_blocks, 7);
+        let req_a = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_a.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+        let req_b = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_b.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+        assert!(
+            index.query(&req_a).unwrap().accounts.is_empty(),
+            "reversible permission writes must not appear in finalized index"
+        );
+
+        // Winning branch (#5..=#10) creates `erin` in #5 and advances LIB to #5 on #10,
+        // switching away from the longer stalled branch.
+        let seq_b = winning.next_user_sequence();
+        let rec_b = receipt(
+            &act_b,
+            EOSIO_ACCOUNT,
+            seq_b,
+            seq_b,
+            &[(EOSIO_ACCOUNT, seq_b)],
+            0,
+        )?;
+        let winning_5 = winning.next_with(round + 1, 1, &[(&trx_b, hdr_b)], &[rec_b])?;
+        assert!(!reversible(&mut follower, &winning_5)?);
+        for (k, confirmed) in [(2, 2), (3, 3), (4, 2), (5, 2)] {
+            assert!(!reversible(
+                &mut follower,
+                &winning.next(k * round + 1, confirmed)?
+            )?);
+        }
+        let winning_10 = winning.next(6 * round + 1, 2)?;
+        assert!(fixture.push_final(&mut follower, &winning_10)?);
+        assert_eq!(follower.lib(), (5, winning_5.block_id()?));
+
+        let stats = index.stats();
+        assert!(stats.ready);
+        assert_eq!(stats.block, 5);
+        assert_eq!(stats.seeds_completed, 1);
+        assert_eq!(stats.hook_buffer_drops, 0);
+        assert_eq!(stats.hook_buffered_blocks, 5);
+
+        assert!(
+            index.query(&req_a).unwrap().accounts.is_empty(),
+            "abandoned fork permission writes must never leak into account query index"
+        );
+        let erin_rows = index.query(&req_b).unwrap();
+        let erin_perms: Vec<(Name, Name)> = erin_rows
+            .accounts
+            .iter()
+            .map(|e| (e.account_name, e.permission_name))
+            .collect();
+        assert_eq!(
+            erin_perms,
+            vec![
+                (name("erin"), name("active")),
+                (name("erin"), name("owner"))
+            ]
+        );
+        let finalized_state =
+            ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default());
+        assert_eq!(
+            erin_rows,
+            get_accounts_by_authorizers(&finalized_state, &req_b)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_follower_account_query_index_finality_stall_fails_closed_and_reseeds() -> Result<()> {
+        use crate::account_query_index::{AccountQueryUnavailable, SeedInstall};
+        use antelope_chain::AccountsByAuthorizersRequest;
+
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let index = Arc::new(AccountQueryIndex::new());
+        assert_eq!(
+            index.seed_once(fixture.backend.as_ref())?,
+            SeedInstall::Installed { block: 4 }
+        );
+        // Cap of 5 matches the 3-producer LIB lag so a single extra stalled block triggers one
+        // drop at #10, and recovery through LIB #10 completes without a second drop.
+        follower.configure_account_query_index(Some(Arc::clone(&index)), 5);
+
+        let key_dave = PrivateKey::from_k1_bytes([21; 32])?;
+        let key_erin = PrivateKey::from_k1_bytes([22; 32])?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        let mut branch = fixture.base.clone();
+        let round = branch.round;
+
+        let req_dave = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_dave.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+        let req_erin = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_erin.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+
+        // #5 (unconfirmed): buffered = 1 <= 5
+        assert!(reversible(&mut follower, &branch.next(round, 0)?)?);
+        assert!(index.is_ready());
+        assert_eq!(index.stats().hook_buffered_blocks, 1);
+
+        // #6: creates `dave`, buffered = 2 <= 5 (still reversible, not visible yet)
+        let act_dave = newaccount_actions(&key_dave, &["dave"])?.remove(0);
+        let trx_dave = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &branch.parent,
+            &branch.key,
+            vec![act_dave.clone()],
+            300,
+        )?;
+        let hdr_dave = speculate(&mut follower, &mut policy, &trx_dave)?
+            .receipt
+            .context("dave receipt")?;
+        let seq_dave = branch.next_user_sequence();
+        let rec_dave = receipt(
+            &act_dave,
+            EOSIO_ACCOUNT,
+            seq_dave,
+            seq_dave,
+            &[(EOSIO_ACCOUNT, seq_dave)],
+            0,
+        )?;
+        let b6 = branch.next_with(2 * round, 0, &[(&trx_dave, hdr_dave)], &[rec_dave])?;
+        assert!(reversible(&mut follower, &b6)?);
+        assert!(index.is_ready());
+        assert_eq!(index.stats().hook_buffered_blocks, 2);
+        assert!(index.query(&req_dave).unwrap().accounts.is_empty());
+
+        // #7..=#9: buffered grows 3, 4, 5 (all <= cap 5, stays Ready).
+        for (k, confirmed, expected_buf) in [(3, 0, 3u64), (4, 1, 4), (5, 2, 5)] {
+            assert!(reversible(
+                &mut follower,
+                &branch.next(k * round, confirmed)?
+            )?);
+            assert!(index.is_ready());
+            assert_eq!(index.stats().hook_buffered_blocks, expected_buf);
+        }
+
+        // #10: buffered = 6 > cap(5) -> fails closed (503) and records hook buffer drop!
+        assert!(reversible(&mut follower, &branch.next(6 * round, 2)?)?);
+        assert!(!index.is_ready());
+        assert_eq!(index.query(&req_dave), Err(AccountQueryUnavailable));
+        assert_eq!(index.stats().hook_buffer_drops, 1);
+        assert_eq!(index.stats().hook_buffered_blocks, 0);
+        assert_eq!(follower.account_query_hook_dropped_at(), Some(10));
+
+        // #11: creates `erin` above the drop height (#10); LIB is still #4 (5-block lag behind #7).
+        let act_erin = newaccount_actions(&key_erin, &["erin"])?.remove(0);
+        let trx_erin = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &branch.parent,
+            &branch.key,
+            vec![act_erin.clone()],
+            300,
+        )?;
+        let hdr_erin = speculate(&mut follower, &mut policy, &trx_erin)?
+            .receipt
+            .context("erin receipt")?;
+        let seq_erin = branch.next_user_sequence();
+        let rec_erin = receipt(
+            &act_erin,
+            EOSIO_ACCOUNT,
+            seq_erin,
+            seq_erin,
+            &[(EOSIO_ACCOUNT, seq_erin)],
+            0,
+        )?;
+        let b11 = branch.next_with(7 * round, 2, &[(&trx_erin, hdr_erin)], &[rec_erin])?;
+        assert!(reversible(&mut follower, &b11)?);
+        assert_eq!(follower.lib().0, 4);
+        assert!(!index.is_ready());
+        assert_eq!(index.stats().hook_buffered_blocks, 1);
+        assert_eq!(follower.account_query_hook_dropped_at(), Some(10));
+
+        // #12..=#14 advance LIB to #7, #8, #9 (all < 10): index MUST stay fail-closed (503)
+        // and reject seeds whose watermark is below dropped head #10.
+        for (k, expected_lib) in [(8, 7u32), (9, 8), (10, 9)] {
+            let blk = branch.next(k * round, 2)?;
+            assert!(fixture.push_final(&mut follower, &blk)?);
+            assert_eq!(follower.lib().0, expected_lib);
+            assert_eq!(follower.account_query_hook_dropped_at(), Some(10));
+            assert_eq!(
+                index.seed_once(fixture.backend.as_ref())?,
+                SeedInstall::WatermarkTooOld {
+                    watermark: expected_lib,
+                    required: 10,
+                }
+            );
+            assert!(!index.is_ready());
+        }
+
+        // #15 advances LIB to #10: clears drop watermark and allows reseed covering #6 (`dave`).
+        let b15 = branch.next(11 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &b15)?);
+        assert_eq!(follower.lib().0, 10);
+        assert_eq!(follower.account_query_hook_dropped_at(), None);
+        assert_eq!(index.stats().hook_buffer_drops, 1);
+        assert_eq!(
+            index.seed_once(fixture.backend.as_ref())?,
+            SeedInstall::Installed { block: 10 }
+        );
+        assert!(index.is_ready());
+        assert_eq!(index.stats().seeds_completed, 2);
+        assert_eq!(index.query(&req_dave).unwrap().accounts.len(), 2);
+        assert!(
+            index.query(&req_erin).unwrap().accounts.is_empty(),
+            "#11 is still reversible"
+        );
+
+        // #16 advances LIB to #11: delivered contiguously with no extra reseed (`erin` visible).
+        let b16 = branch.next(12 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &b16)?);
+        assert_eq!(follower.lib().0, 11);
+        assert!(index.is_ready());
+        assert_eq!(index.stats().block, 11);
+        assert_eq!(index.stats().seeds_completed, 2);
+        assert_eq!(index.query(&req_erin).unwrap().accounts.len(), 2);
         Ok(())
     }
 }

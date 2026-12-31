@@ -3,6 +3,328 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Upgrade & Operator Notes
+
+- **Opt-in `POST /v1/chain/get_transaction_status` & rollback (`#295`):**
+  - Enable on any node role (including block producers and `[http].read_mode = "irreversible"`) by setting `[http].transaction_finality_status_max_storage_size_gb = 1` (or higher; `0` disables the endpoint with `404` and omits it from `/v1/node/get_supported_apis`), with optional `transaction_finality_status_success_duration_sec` (default `180`) and `transaction_finality_status_failure_duration_sec` (default `180`).
+  - **Rollback:** `v0.2.0-beta.10` and earlier enforce `deny_unknown_fields` on `[http]`, so remove all `transaction_finality_status_*` keys from `node-config.toml` before rolling back to `v0.2.0-beta.10` or earlier.
+
+### Features
+
+- Legacy DPoS followers now support `[http].enable_account_queries = true` (`--enable-account-queries` / `POST /v1/chain/get_accounts_by_authorizers`), serving finalized (LIB) authorizer queries off-writer with fail-closed `503` seeding and finality-stall buffer bounds, live updates on legacy LIB advancement without leaking abandoned forks, and seamless handoff into Savanna with zero missed or double-applied finalized blocks (`#294`).
+- Spring-compatible `POST /v1/chain/get_transaction_status` and in-memory transaction finality status tracking (`#295`): opt-in via `[http].transaction_finality_status_max_storage_size_gb` (`--transaction-finality-status-max-storage-size-gb`, default `0` = off), `transaction_finality_status_success_duration_sec` (`--transaction-finality-status-success-duration-sec`, default `180`), and `transaction_finality_status_failure_duration_sec` (`--transaction-finality-status-failure-duration-sec`, default `180`), permitted on any node role and `[http].read_mode`. Serves status lookups off the chain writer (`RwLock`-backed `TrxFinalityStatusTracker`) across both Savanna and legacy DPoS (retaining tracked state seamlessly across the live Savanna handoff), derives exact Spring states (`LOCALLY_APPLIED`, `IN_BLOCK`, `IRREVERSIBLE`, `FORKED_OUT`, `FAILED`, `UNKNOWN`) and wire fields (preserving `block_*` on `FORKED_OUT` and expired-after-forked-out `FAILED` while omitting them on `LOCALLY_APPLIED`, expired-while-speculative `FAILED`, and `UNKNOWN`), enforces strict Spring request body/ID validation (`400` `3200006`), sweeps expired entries by success/failure duration, and evicts oldest block groups down to 90% under storage pressure.
+
+### Changed
+
+- Legacy DPoS startup validation (`ensure_legacy_follower_config`) now names the exact enabled offending configuration option(s) (such as `[producer].names`, `[http].enable_producer_api`, finalizer keys, `[ha_mesh]`, `[deep_api]`, `[wormdb]`, `[node].state_commitment_hook`, and `[light_webtransport]`) instead of emitting a generic rejection message (`#294`).
+
+## [0.2.0-beta.10] - 2026-12-30
+
+This release lowers per-action WASM and host-call overhead by executing short (1–64 byte) `memcpy`, `memmove`, and `memset` calls inside the contract module (`#282`) and reducing deadline clock reads on cheap host calls during local block production and speculative execution (`#287`), fixes HTTP API acceptance and block formatting for wire-form post-quantum signatures (`#290`, closes `#286`), and keeps the build clean on Rust 1.101 Clippy (`#289`).
+
+### Upgrade & Operator Notes
+
+- **Drop-in upgrade and clean rollback from `v0.2.0-beta.9`:** No new `node-config.toml` keys or storage format changes were introduced in this release.
+- **One-time compiled contract cache rebuild (`#282`):** Because the WASM frontend rewriter now inlines short (1–64 byte) `memcpy`, `memmove`, and `memset` calls inside contract modules, cached `.aclr` compiled contract artifacts are invalidated by the rewriter fingerprint and rebuilt automatically on first use after upgrading. No manual cache purge is required.
+- **Pre-release public-network replay gate (`#282`):** Verified with zero snapshot diffs (25/25 Spring v8 canonical sections matched, byte-identical exports across `winch`, `cranelift`, and `tiered`) against independent Spring v8 snapshots across both **Vaulta mainnet** (`538,637,628` → `538,659,250`: 21,622 blocks, 64,350 txs, 512,118 actions, plus 2,000-block `lockstep` `wasmi == Winch` with 0 divergences) and **WAX mainnet** (`474,301,039` → `474,322,603`: 21,564 blocks, 588,152 txs, 1,695,300 actions).
+
+### Fixed
+
+- HTTP API transaction submission and block formatting now accept and emit wire-form post-quantum signatures (`SIG_MLDSA_`, `SIG_MLDSA65_`, `SIG_FNDSA512_`, `SIG_FNDSA1024_`, `SIG_LMS_` carrying the 32-byte `key_hint`, `#290`, closes `#286`). Raw hintless PQ signature strings remain rejected with HTTP `400` / `3010010` (`packed_transaction_type_exception`), and PQ signatures returned by `get_block` now round-trip back through `push_transaction`, `send_transaction`, and `send_transaction2`.
+- Satisfied Rust 1.101 Clippy lints in the P2P peer read loop (`#289`).
+
+### Performance
+
+- Short `memcpy`, `memmove`, and `memset` calls (1 to 64 bytes, in bounds, not overlapping) now run inside the contract module instead of crossing into the host; every other call still goes to the host import (`#282`). Results and traps are unchanged. Cached compiled contracts are rebuilt once after the upgrade.
+- Host functions that read tables, action data or the time, assert, or check authorization now read the deadline clock on the first call of an action and then on every 16th; host functions that write state or notify accounts still read it on every call (`#287`). `memcpy`, `memmove`, `memset`, and `memcmp` calls of up to 4 KiB leave the deadline to the engine's epoch interruption. Local block production and speculative execution only: block validation is unchanged.
+
+## [0.2.0-beta.9] - 2026-12-24
+
+This release adds Spring-compatible opt-in `POST /v1/chain/send_transaction2` transaction retry (`retry_trx` / `retry_trx_num_blocks`) across both Savanna and legacy DPoS writers, ends full blocks early during block production once remaining CPU or NET drops below Spring's default thresholds, adds per-chain opt-in Tron `TR` wallet keys (`PUB_TR_` / `SIG_TR_`), and introduces an experimental opt-in pure-Rust `fast-mldsa` verification backend (`fast-ml-dsa 0.1.1`, compiled off by default). Block-exhaustion early termination applies to every producing node by default; transaction retry, `TR` keys, and `fast-mldsa` default to off.
+
+### Upgrade & Operator Notes
+
+- **Opt-in `send_transaction2` transaction retry & reverse-proxy timeouts (`#285`, closes `#284`):**
+  - Enable on **non-producing** API nodes (`read_mode` != `"irreversible"`) by setting `[http].transaction_retry_max_storage_size_gb = 1` (or higher; `0` disables the feature and is permitted on producers).
+  - **Reverse-proxy guidance:** Disconnecting or closing an HTTP retry request untracks the entry and stops further re-broadcasts so disconnected clients cannot pin waiter slots. Behind a reverse proxy, set upstream read/idle timeouts above `transaction_retry_max_expiration_sec + transaction_retry_included_stall_timeout_sec + 15 s` (**`> 435 s`** at default settings for wait-for-LIB holds) and leave `transaction_retry_max_waiters_per_ip = 0` so all proxied clients do not share a single proxy-IP bucket.
+  - **Rollback:** `v0.2.0-beta.8` and earlier enforce `deny_unknown_fields` on `[http]`, so remove all `transaction_retry_*` keys from `node-config.toml` before rolling back to `v0.2.0-beta.8`.
+- **Block-exhaustion early termination & rollback (`#283`, closes `#281`):** Every producing node now applies Spring's defaults (`max_block_cpu_usage_threshold_us = 5000`, `max_block_net_usage_threshold_bytes = 1024`; `0` disables either). Local production only; block validation and billing are unchanged. Because `v0.2.0-beta.8` and earlier reject unknown `[producer]` keys, remove both lines from `node-config.toml` before rolling back.
+- **Per-chain `TR` key type (`#276`):** No shipped spec enables `"TR"`. Adding `"TR"` to a running chain's `[extensions].key_types` enables `PUB_TR_` / `SIG_TR_` in authorities and transaction signatures; host functions that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) now require the chain spec to name the key type and remain genesis-only for `TR` unless `protocol_state.num_supported_key_types` is raised. See [`docs/tron-keys.md`](docs/tron-keys.md).
+- **Experimental opt-in `fast-mldsa` (`#280`, part of `#265`):** The Cargo feature `fast-mldsa` is **off by default**. Standard release binaries remain on pure-Rust `ml-dsa 0.1.2`. Operators testing `fast-mldsa` on Linux x86-64 can combine `--features fast-mldsa,native-mldsa` to run off-thread shadow comparison against `pq-code-package/mldsa-native`.
+
+### Known Limitations
+
+- **`send_transaction2` `retry_trx` deliberate differences from Spring (`#285`):** Duplicate tracked IDs return immediate `409` `tx_duplicate` (`3040008`) instead of dropping the first callback; `transaction_retry_max_storage_size_gb = 0` is allowed on producers; LIB and wall-clock `3040005` `expired_tx_exception` apply strictly to unseen entries (already-included entries use `transaction_retry_included_stall_timeout_sec` and return HTTP `408` `deadline_exception` naming the reversible block); client disconnects (including TCP write half-close `FIN`) untrack the entry; and multi-block apply batches format traces against post-batch state.
+- **Unmeasured opt-in runtime controls:** `[producer].speculative_pending_writes` (`#263`), `[storage].evict_sealed_page_cache` (`#261`, `#257`), and `[node].allocator_trim_enabled` (`#260`) remain opt-in (`default = false`) and unmeasured under live production load.
+- **ML-DSA verification backends (`#265`):** Default builds remain pure-Rust `ml-dsa 0.1.2`; `fast-mldsa` (`fast-ml-dsa 0.1.1`) and Stage 1 `native-mldsa` (`pq-code-package/mldsa-native` `v2.1.0`, Linux x86-64 GNU shadow-only) remain opt-in; ARM64 NEON is not yet exercised in CI.
+- **Chains still on legacy DPoS (before the Savanna switch):** The node does not produce legacy DPoS blocks.
+
+### Features
+
+- Spring-compatible `POST /v1/chain/send_transaction2` transaction retry (`retry_trx` / `retry_trx_num_blocks`, `#285`, closes `#284`): opt-in via `[http].transaction_retry_max_storage_size_gb` (`--transaction-retry-max-storage-size-gb`, default `0` = off), `transaction_retry_interval_sec` (`--transaction-retry-interval-sec`, default `20`, minimum `20` when enabled), `transaction_retry_max_expiration_sec` (`--transaction-retry-max-expiration-sec`, default `120`, must be `> interval` when enabled), `transaction_retry_included_stall_timeout_sec` (`--transaction-retry-included-stall-timeout-sec`, default `300`, minimum `30` when enabled), `transaction_retry_max_waiters` (`--transaction-retry-max-waiters`, default `1024`, minimum `1` when enabled), and `transaction_retry_max_waiters_per_ip` (`--transaction-retry-max-waiters-per-ip`, default `0` = disabled / bounded by `transaction_retry_max_waiters`; opt-in for direct non-proxied deployments). Companion bounds and producer / `[http].read_mode = "irreversible"` startup refusals apply only when `transaction_retry_max_storage_size_gb > 0` (`0` is treated as disabled and permitted on producer nodes). Acquires global and per-IP async waiter slots before speculative execution, tracking, or gossip (returning `500` `tx_resource_exhaustion` on saturation with zero side effects), holds `retry_trx = true` requests asynchronously off the blocking worker pool and outside `max_concurrent_requests`, formats `{ transaction_id, processed }` against live state ABIs on block application across both Savanna and legacy DPoS writers (post-batch state on multi-block apply batches), resets rolled-back entries on fork switches with Spring's 10 s settle grace, re-broadcasts unseen transactions over P2P after `transaction_retry_interval_sec`, expires **unseen** entries on LIB timestamp or a 30 s wall-clock grace (`3040005` `expired_tx_exception`) while timing out **already-included** entries only after `transaction_retry_included_stall_timeout_sec` with HTTP `408` `deadline_exception` naming the reversible block (never `3040005`), rejects duplicate tracked IDs immediately with `409` `tx_duplicate` (`3040008`) instead of hanging, automatically untracks abandoned waiters (client disconnect, timeout, shutdown, or late-reply, while still relaying late-accepted signed transactions), and exports `antelope_trx_retry_*` Prometheus metrics.
+- Experimental opt-in `fast-mldsa` verification backend (`fast-ml-dsa = "=0.1.1"`, off by default, `#280`, part of `#265`): pure Rust with zero C/assembly FFI, zero heap allocations, and runtime-dispatched AVX-512 / AVX2 / NEON / scalar verification across Linux, Windows, macOS, ARM64 (NEON is not yet exercised in CI), and `wasm32-unknown-unknown` (CI Linux x86-64 release benchmarks measure `7.63×–8.11×` faster verification on short valid messages and `1.96×–2.75×` on 64 KiB messages over `ml-dsa 0.1.2`). Default builds remain on `ml-dsa 0.1.2` (which also continues to back key generation and signing), and provisional `native-mldsa` remains intact and composable (`--features fast-mldsa,native-mldsa`, where `fast-mldsa` is the deciding verifier and `native-mldsa` runs off-thread shadow checks).
+- `TR` key type for Tron wallets (TronLink `signMessageV2`, `#276`): accounts can hold `PUB_TR_` keys and sign transactions with `SIG_TR_` signatures on chains that name `TR` in `[extensions].key_types`. Only genesis (`genesis.rs`) sets `protocol_state.num_supported_key_types = 11`: adding `"TR"` to a running chain's spec accepts `TR` keys in authorities and transaction signatures, whereas host functions (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) remain genesis-only unless `protocol_state.num_supported_key_types` is raised. No shipped spec names it. See [`docs/tron-keys.md`](docs/tron-keys.md).
+
+### Changed
+
+- Host functions that take keys (`recover_key`, `assert_recover_key`, `check_transaction_authorization`, `check_permission_authorization`, `set_proposed_producers`) now require the chain spec to name a key type, as well as its tag being below `num_supported_key_types` (`#276`). On `specs/pq-devnet.toml` they now refuse `EM` and `ED` keys, which its spec does not name.
+
+### Fixed
+
+- Block production now ends a full block early, as Spring does (`#283`, closes `#281`). When a transaction could not fit in the block being produced (stopped by the block CPU limit, or needing more NET than the block has left) and the block has less CPU or NET left than a threshold, no further transaction is started in it: the ones left stay in the mempool for the next block. Before, every waiting transaction was started and stopped in turn until the production deadline, so full blocks were finished only at their block time. Two new `[producer]` settings carry Spring's names and defaults: `max_block_cpu_usage_threshold_us` (default `5000`, must be below one block interval) and `max_block_net_usage_threshold_bytes` (default `1024`); `0` disables either. With more than both thresholds left a smaller transaction may still fit, so production goes on, and a priority lane attempt stopped by the lane's own cap never ends the block. Local production only: block validation, billing and subjective billing are unchanged.
+
+## [0.2.0-beta.8] - 2026-12-22
+
+This release fixes compiled-engine WASM deadline timing and CPU-limit classification during block production, adds the opt-in producer priority lane (Phase 1), enables per-chain opt-in `p256_verify` with WebAuthn high-`s` support, completes four Spring HTTP API JSON/integer parity updates, and adds opt-in Stage 1 `native-mldsa` differential shadow verification (compiled off by default). The priority lane, `p256_verify`, and `native-mldsa` are off by default. The HTTP parsing changes and the two CPU-limit fixes apply to every node; read the upgrade notes before updating API clients.
+
+### Upgrade & Operator Notes
+
+- **HTTP JSON client compatibility (`#268`, `#269`, `#271`, `#273`):**
+  - Transaction submission endpoints now use Spring integer conversions, require `expiration` as a UTC ISO-8601 string (not Unix seconds or `null`), and require `compression` alongside `packed_trx` (`#271`).
+  - `POST /v1/producer/update_runtime_options` now converts Spring fields to 32-bit integers before validation (for example, `max_transaction_time: 4294967295` wraps to `-1` / unlimited), preserves the offending unknown or duplicate key name in HTTP `400` / `3200006` details, and returns HTTP `400` for an empty body or `{}` instead of succeeding as a no-op (`#273`).
+  - Chain read endpoints honor Spring FC boolean conversions on eight query flags and reject malformed values with `invalid_http_request` instead of silently defaulting to `false` (`#268`); `POST /v1/chain/get_block_info` parses `block_num` as Spring `uint32_t` without accepting block IDs or `block_num_or_id` (`#269`).
+- **Opt-in producer priority lane & rollback (`#264`):** `[producer.priority_lane]` in `node-config.toml` defaults to off and affects local block production only (validation, P2P relay, and API admission are unchanged). Because `v0.2.0-beta.7` enforces `deny_unknown_fields` on `[producer]` and has no `priority_lane` section, remove `[producer.priority_lane]` before rolling back to `v0.2.0-beta.7` or earlier. See [`docs/priority-lane.md`](docs/priority-lane.md).
+- **Per-chain `p256_verify` rollout & rollback (`#275`):** Adding `"p256_verify"` to `[extensions].custom_intrinsics` is a consensus change. `v0.2.0-beta.7` and earlier refuse any contract that imports `p256_verify` on every spec, so every validating node must run `v0.2.0-beta.8` or later with the matching spec before any contract using `p256_verify` is deployed, and nodes must not roll back below `v0.2.0-beta.8` afterwards. See [`docs/p256-verify.md`](docs/p256-verify.md).
+- **Opt-in Stage 1 `native-mldsa` shadow verification (`#270`, `#274`, closes `#272`, part of `#265`):** The Cargo feature `native-mldsa` is **off by default** and compiles only on Linux x86-64 GNU (`gcc` + GNU `as`). In Stage 1, pure-Rust `ml-dsa 0.1.2` remains the sole deciding verifier while `pq-code-package/mldsa-native` `v2.1.0` runs off-thread for differential shadow comparison. Because shadow enqueue adds calling-thread overhead, Stage 1 shadow builds are intended strictly for **non-producing** Linux x86-64 nodes until production soak completes.
+- **Rollback note for `[http].light_proof_cache_blocks = 0`:** Setting `light_proof_cache_blocks = 0` (introduced in `v0.2.0-beta.7`) is rejected by `v0.2.0-beta.6` (which required `1..=100000`). Remove that line before rolling back to `v0.2.0-beta.6` or earlier.
+
+### Known Limitations
+
+- **Unmeasured opt-in runtime controls:** `[producer].speculative_pending_writes` (`#263`), `[storage].evict_sealed_page_cache` (`#261`, `#257`), and `[node].allocator_trim_enabled` (`#260`) remain opt-in (`default = false`) and unmeasured under live production load.
+- **Stage 1 `native-mldsa` (`#265`):** Opt-in shadow mode only (not yet deciding verifier); Linux x86-64 GNU only; default builds remain 100% pure-Rust `ml-dsa 0.1.2`.
+- **Producer runtime options (`#273`):** `max_transaction_time: 0` and negative `subjective_cpu_leeway_us` remain rejected at apply time (deliberate safer difference from Spring; open for review).
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - The node does not produce legacy DPoS blocks.
+- **Transactions, on every chain:**
+  - `[http].read_mode = "speculative"` remains not recommended on producing or HA standby nodes, and on producing nodes it keeps pending writes regardless of `[producer].speculative_pending_writes`. A dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (`#254`, `#263`).
+  - **Deliberate difference from Spring (`#250`, `#237`):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
+
+### Features
+
+- Opt-in producer priority lane, Phase 1 (`[producer.priority_lane]`, [`docs/priority-lane.md`](docs/priority-lane.md), `#264`): a producer orders the blocks it produces by `(contract, action)` rules read from one contract's `priorules` table. Lifted transactions go first within bounded CPU and NET shares (at most 50% each, also bounded by remaining wall time to the production deadline, undone attempts included) and a per-transaction CPU cap (`max_trx_cpu_us >= 500`). Any lane attempt that the lane cannot admit, that is stopped by the armed lane cap (`BlockCpuUsageExceeded`), or that fails is undone and demoted to FIFO at its arrival rank, where FIFO alone decides whether it fails, failure-bills, or evicts. Failed or lane-cap-stopped attempts record a decaying subjective CPU charge (zero failures counted) and are never lifted again; FIFO keeps its own candidate window apart from the lane's; every top-level action must match a rule; unauthorized transactions, context-free actions, `delay_sec`, and extensions are never lifted; an account lifts at most `max_trxs_per_account` transactions per block and never overtakes its own earlier transaction; and an unusable or oversized table falls back to plain FIFO via a byte-bounded scan. Local production policy only; default off.
+- Per-chain opt-in `p256_verify` (`#275`, [`docs/p256-verify.md`](docs/p256-verify.md)): the exact entry `"p256_verify"` in `[extensions].custom_intrinsics` enables `p256_verify` under the Legacy profile across deployment, apply, and dispatch, matching `"ed25519_verify"` (naming one never enables the other; no bundled spec enables it). Accepts high-`s` signatures (matching RIP-7212 / EIP-7951 for WebAuthn/Passkey authenticators) and returns `0` on a valid signature and `-1` otherwise, matching `ed25519_verify` and ModernCryptoV2. No chain could call it before, so no deployed contract sees a change, and `R1`/`WA` transaction signature recovery is unchanged.
+- Opt-in Stage 1 `native-mldsa` differential shadow verification (`#270`, `#274`, closes `#272`, part of `#265`): direct vendored Linux Foundation / PQCA `pq-code-package/mldsa-native` `v2.1.0` (`antelope-mldsa-native`, verify-only, off by default, Linux x86-64 GNU only, baseline `-march=x86-64` C with runtime-dispatched AVX2 assembly verified zero-SIGILL under `qemu-x86_64 -cpu qemu64`). Keeps `ml-dsa 0.1.2` as the sole deciding verifier in Stage 1 while running `mldsa-native` off-thread for differential shadow comparison (standalone AVX2 microbenchmarks measure ~`4.7×–7.5×` faster verification on short valid messages across ML-DSA-44/65/87 depending on CPU — e.g. `7.47×` ML-DSA-44, `6.71×` ML-DSA-65, `6.94×` ML-DSA-87 in `#265` — and ~`1.4×–2.0×` on 64 KiB messages). Includes Prometheus shadow metrics, owner-only no-symlink 2 MiB-capped JSONL disagreement capture with newline-safe appending, explicit `--mldsa-shadow-capture <FILE>` on `replay` and `shadow` (with collision, staging/scratch directory, symlink, and ancestor guards), and a one-time `tracing::warn!` logging the resolved `capture_path` after the first successful persist.
+
+### Changed
+
+- HTTP chain read endpoints now use Spring FC boolean conversion for eight query flags (including numeric inputs and exact lowercase boolean strings) and reject invalid values with `invalid_http_request` instead of silently treating them as `false` (`#268`).
+- `POST /v1/chain/get_block_info` now parses `block_num` through Spring FC `uint32_t` conversion without accepting block IDs or `block_num_or_id`, separating invalid requests from valid height lookups that miss (`#269`).
+- HTTP transaction JSON now uses Spring integer conversions for transaction headers and extension IDs; send `expiration` as a UTC ISO-8601 string (for example `"2026-12-20T12:00:00"`), not Unix seconds or `null`, and include `compression` with `packed_trx`. Invalid inputs return HTTP `400` or an item error in `push_transactions` (`#271`).
+- `POST /v1/producer/update_runtime_options` now converts Spring fields to 32 bits before validation (for example, `max_transaction_time: 4294967295` means unlimited), preserves the offending unknown or duplicate key name in HTTP `400` / `3200006` details, and returns HTTP `400` on an empty body or `{}` instead of succeeding without changes (`#273`).
+
+### Fixed
+
+- Block production now classifies CPU/time stops from the armed limit rather than elapsed wall-clock time, failing (and recording as failed) transactions stopped by a compiled WASM engine at the transaction's own CPU or time limit instead of misreporting them as deferred (`#277`).
+- Compiled WASM engines (Winch, Cranelift, and tiered) no longer stop a transaction before its armed time limit; the epoch callback now checks the monotonic deadline when ticks expire and interrupts at the first 1 ms tick at or after the limit (`#278`).
+
+## [0.2.0-beta.7] - 2026-12-20
+
+This release adds opt-in kept pending writes inside an active local production window, speculative pending-block rebuild fairness and error parity, opt-in Linux page-cache eviction for synced archive segments, steady-state anonymous RSS tightening with clean light-proof cache disable, and Linux producer host tuning documentation. All new runtime tuning switches default to `false` so existing node behavior is unchanged unless explicitly enabled.
+
+### Upgrade & Operator Notes
+
+- **Opt-in active production-window speculative writes (`#263`, closes `#255`):** `[producer].speculative_pending_writes` / `--producer-speculative-pending-writes[=true|false]` defaults to `false` and is untested under load on a live producer. When enabled, a producer in default `[http].read_mode = "head"` keeps accepted pending writes inside its active local production window so dependent pending transactions enter the pool, and chain-state API reads on that producer (`get_account`, `get_table_rows`, `get_currency_balance`, `get_abi`, `get_required_keys`, and similar) return **unconfirmed state** during that window while `/v1/chain/get_info` stays on canonical head. `read_mode = "irreversible"` is excluded and never opens a speculative pending block even when `[producer].speculative_pending_writes = true`. `[http].read_mode = "speculative"` on a producer keeps pending writes regardless of `[producer].speculative_pending_writes` and remains not recommended on producers.
+- **Opt-in Linux archive page-cache eviction (`#261`, part of `#257`):** `[storage].evict_sealed_page_cache` defaults to `false` (Linux-only; compiled zero-syscall no-op off Linux) and is unmeasured under live Linux load; `#257` stays open until Linux cgroup `file` memory and recent-history read latency numbers are observed. Even with incremental post-sync active-prefix advice, a larger `fadvise` call can still run under the write lock in three cases: relaxed sync modes that skip per-append `sync_data()` until rotation, the first durable sync after reopen or unrotating a sealed segment back to active, and cross-filesystem cold archive copies.
+- **Opt-in off-writer allocator trimming (`#260`, closes `#258`):** `[node].allocator_trim_enabled` / `--allocator-trim-enabled[=true|false]` defaults to `false`, is unmeasured on production-size heaps, and is **not recommended on producing nodes** until real `antelope_allocator_trim_max_duration_us` numbers are observed on non-producing nodes.
+- **Disabling the light-proof cache (`#260`):** setting `[http].light_proof_cache_blocks = 0` (`--light-proof-cache-blocks 0`) disables light-proof caching cleanly (saving up to 64 MiB of retained payload memory on nodes that do not serve light-client proofs): light-proof and light-stream routes are omitted from `get_supported_apis`, light-stream endpoints return `404`, light-proof endpoints return `unsupported_feature` (`3100008`), and enabling `[light_webtransport]` with `light_proof_cache_blocks = 0` is rejected at startup.
+
+### Known Limitations
+
+- **Unmeasured opt-in runtime controls:** `[producer].speculative_pending_writes` (`#263`), `[storage].evict_sealed_page_cache` (`#261`, `#257`), and `[node].allocator_trim_enabled` (`#260`) are opt-in (`default = false`) and have not yet been benchmarked under live production load. Keep them off on production nodes until validated in staging.
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - The node does not produce legacy DPoS blocks.
+- **Transactions, on every chain:**
+  - `[http].read_mode = "speculative"` remains not recommended on producing or HA standby nodes, and on producing nodes it keeps pending writes regardless of `[producer].speculative_pending_writes`. A dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (`#254`, `#263`).
+  - **Deliberate difference from Spring (`#250`, `#237`):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
+
+### Features
+
+- Active production-window kept pending writes (`[producer].speculative_pending_writes`, default `false`): strictly inside an active local production window (wall-clock production loop enabled, unpaused, valid HA signing lease, no production gate holding, and pending slot assigned to a local producer), accepted signed non-dry-run transactions stay in a single pending block session in `read_mode = "head"` (excluded in `read_mode = "irreversible"`). Aborts immediately on leaving the window, pause, HA demotion/lease expiry, block apply, local block production, fork switch, LIB/finalize commit, snapshot export, or shutdown; enforces a 50 ms `production_rebuild_headroom` guard on speculative rebuilds and preserves FIFO non-overtaking rollback while an incomplete rebuild is in progress (`#263`, closes `#255`).
+
+### Performance
+
+- Opt-in Linux `POSIX_FADV_DONTNEED` page-cache eviction for block-log and SHiP archive files (`[storage].evict_sealed_page_cache`, default `false`; `[storage].keep_recent_page_cache_bytes`, default `64 MiB`, minimum `1 MiB`; `[storage].keep_recent_sealed_segments`, default `2`): incrementally advises aged, durably synced active-file prefixes behind the warm tip window, advises only the bounded remaining suffix after sealing/recency eviction (skipping WALs, tiny index files, state DBs, and in-progress snapshots), and fails open on `fadvise` errors (`#261`, part of `#257`).
+- Steady-state anonymous RSS tightening (`#260`, closes `#258`): commit-only hysteresis shrinking of transient buffers across `ChainState`, `PendingTrxPool`, and `SubjectiveBillingEngine`; clean disable of light-proof caching via `[http].light_proof_cache_blocks = 0` (stopping light-stream advertisement and rejecting `[light_webtransport]` at startup); and opt-in off-writer Linux/glibc `malloc_trim(0)` (`[node].allocator_trim_enabled`, default `false`) after quiet dwell with Prometheus metrics `antelope_allocator_trim_{runs_total,last_duration_us,max_duration_us,slow_total}`.
+
+### Fixes
+
+- Speculative pending-block rebuild polish (`#262`, part of `#255`): fair FIFO rebuild cursor pinned to a pending-block generation counter so multi-pass rebuilds resume without starving tail entries; narrowed permanent eviction after a transient skip to state-independent failures (unpack failures, disallowed extensions, delay rules, malformed/invalid classical signatures, and past expiration), keeping duplicate, invalid TaPoS, and expiration-too-far-in-future failures as state-dependent; shared precheck error helpers with `exec.rs` for identical HTTP error payloads; and one bounded idle post-block rebuild pass gated on writer idleness.
+- Chain and node cleanup (`#259`): removed dead execution-deadline setters and propagated `ApiQueryHost::any_permission` lookup errors instead of falling back silently.
+
+### Documentation
+
+- Added Linux `performance` CPU frequency governor and deep C-state guidance in `docs/block-production.md`, and updated legacy DPoS and SHiP configuration notes in `docs/configuration.md` (`#259`).
+
+## [0.2.0-beta.6] - 2026-12-20
+
+This release closes most of the remaining chain-API and transaction-execution gaps listed in `v0.2.0-beta.5`. Legacy DPoS `head`-mode reads now answer from the canonical reversible head (including on the `mem` backend) and support speculative `--contracts-console`, nodes gain an opt-in `read_mode = "speculative"` pending block for dependent pending transactions, CPU-limit stops return Spring v1.2.2 error codes at HTTP `500`, and cold WASM code reads and `wasmi` fallback compiles pause billing consistently across success and failure paths.
+
+### Upgrade & Operator Notes
+
+- **Legacy DPoS `head`-mode reads moved to the writer query lane (#251):** `head`-mode chain-state reads before the Savanna switch now serve canonical reversible head (matching Savanna) through the chain writer's API query lane across `mdbx`, `redb`, and `mem`, instead of off-writer LIB snapshots. Operators needing off-writer finalized concurrency should configure `[http] read_mode = "irreversible"`.
+- **Opt-in `read_mode = "speculative"` (#254):** strictly opt-in via `[http] read_mode = "speculative"` or `--http-read-mode speculative` (supported on `mdbx`, `redb`, and `mem`, on both Savanna and legacy DPoS). Default `read_mode = "head"` is unchanged on all nodes, including producing and HA nodes. When enabled, chain-state reads on that node (`get_account`, `get_table_rows`, `get_currency_balance`, and similar) return unconfirmed pending state that may never reach a block, while `get_info` still reports the canonical head.
+- **CPU-limit HTTP status & error codes (#252):** transactions stopped by chain, account, leeway, greylist, or block CPU limits now answer HTTP `500` with Spring's exact codes (`3080004` `tx_cpu_usage_exceeded`, `3080005` `block_cpu_usage_exceeded`, `3080008` `greylist_cpu_usage_exceeded`, `3081001` `leeway_deadline_exception`) and billed execution time. HTTP `408` / `3080006` (`deadline_exception`) is now reserved for node deadlines, cooperative cancellation, HTTP timeouts, and compiler busy/wait.
+
+### Known Limitations
+
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - The node does not produce legacy DPoS blocks.
+- **Transactions, on every chain:**
+  - `read_mode = "speculative"` is new in `v0.2.0-beta.6`. Do not enable it on producing or HA standby nodes in this release; keep those nodes on default `read_mode = "head"`. The node does not refuse the combination at startup. Spring-like kept writes inside an active production window are tracked in #255. Producing nodes in default `read_mode = "head"` still roll back speculative transactions, and on non-producing/API nodes with `read_mode = "speculative"` enabled, a dependent of a transaction queued through full-block fallback is still rejected until its predecessor lands in a block (#254, #255).
+  - **Deliberate difference from Spring (#250, #237):** subjective CPU billing excludes paused cold-compile windows (whereas Spring bills raw `trace->elapsed` including cold compilation), so a contract's first uncached run after a restart or `setcode` does not lock out the first caller.
+
+### Features
+
+- Opt-in speculative pending block (`[http] read_mode = "speculative"` / `--http-read-mode speculative`): accepted signed non-dry-run transactions are kept in a single pending speculative block session across `mdbx`, `redb`, and `mem` on both Savanna and legacy DPoS, so dependent pending transactions succeed and writer-lane HTTP reads observe pending writes while `get_info` continues reporting canonical head. Includes bounded yielding pending-block rebuilds without subjective double-billing, rolled-back queueing and P2P relay when the pending block is full, and rollback-only `compute_transaction` / `send_read_only_transaction` execution (#254).
+- Legacy DPoS chain API parity before the Savanna switch: `head`-mode chain-state reads now serve canonical reversible head (with atomic fork-switch visibility and live decayed `subjective_cpu_bill_limit.used`), the `mem` storage backend serves all chain-state read endpoints without `503`, and `--contracts-console` captures console output on legacy speculative transactions without affecting block replay or SHiP traces (#251).
+
+### Fixes
+
+- CPU-limit and execution-deadline error classification now matches Spring v1.2.2 `transaction_context::checktime()`: chain/account/user/node transaction CPU limits report `3080004` (`tx_cpu_usage_exceeded`), upgrading to `3080008` (`greylist_cpu_usage_exceeded`) when `cpu_limit_due_to_greylist` applies; block CPU exhaustion reports `3080005` (`block_cpu_usage_exceeded`); and account or greylist-capped leeway cutoffs report `3081001` (`leeway_deadline_exception`), all at HTTP `500` with billed time, while `3080006` (`deadline_exception`, HTTP `408`) is reserved for node deadlines, cooperative cancellation, and compiler busy/wait (#252).
+- Cold WASM compile billing: cold `state.get_code` bytecode reads and Wasmtime `wasmi` fallback compiles (short-stack and nested pool-exhaustion fallbacks) now run inside the billing pause window with deadline refresh, and subjective failure billing plus leeway debt now use the same pause-excluded elapsed time as subjective success billing; the remaining difference from Spring is documented above as deliberate (#250).
+
+### Tests
+
+- Legacy DPoS / Savanna transition coverage: end-to-end test verifying that pending transactions and per-account subjective billing ledgers survive the Savanna switch and settle cleanly on the first post-switch Savanna block, plus a spin-loop ordering assertion proving `db_store_i64` executes before deadline rollback (closes #233) (#249).
+
+## [0.2.0-beta.5] - 2026-12-19
+
+Chains still on legacy DPoS (before the Savanna switch) now get a working chain API: state reads are served from the last irreversible block, and transactions are executed, answered and relayed as on a Savanna chain. An inbound peer that goes over the P2P message rate limit is now slowed down instead of disconnected, and a stopped node releases its data directory before it reports shutdown.
+
+### Upgrade & Operator Notes
+
+- **Legacy DPoS chains no longer need a Spring node for the chain API.** State reads, transaction pushes and P2P transaction relay work before the Savanna switch (#225, #232). Read the Known Limitations below before moving public traffic.
+- **`read_mode = "irreversible"`** is now accepted on legacy DPoS chains; the startup refusal is gone (#225).
+- **P2P rate limit behaviour changed.** A handshaken peer that goes over `[p2p].max_messages_per_sec_per_peer` stays connected: its transactions over the limit are dropped and its other messages wait for the next token. Two new Prometheus counters show this: `antelope_p2p_inbound_trx_dropped_rate_limit_total` and `antelope_p2p_inbound_rate_limit_waits_total`. A connection that goes over the limit before its handshake is still closed (#236).
+- **Shutdown can take up to 10 seconds longer.** The HTTP server now waits for open connections and in-flight requests to release the chain state before the node reports it has stopped. After a 10 second grace period it logs what is still held and stops anyway (#239).
+
+### Known Limitations
+
+- **Chains still on legacy DPoS (before the Savanna switch):**
+  - In `head` mode, chain-state reads (`get_account`, `get_abi`, `get_table_rows`, `get_currency_balance` and similar) answer from the last irreversible block, not from head, until the switch. `get_info` reports head.
+  - The node does not produce legacy DPoS blocks.
+  - The `mem` storage backend still answers `503` for chain-state reads.
+  - Speculative transaction traces carry no console output.
+  - A transaction still pending across the Savanna switch is not yet covered by a test (#233).
+- **Transactions, on every chain:**
+  - A transaction that depends on an earlier one that is accepted but not yet in a block is rejected, as on a Spring node in its default `read-mode = head` while that node is not producing. A Spring node running `read-mode = speculative`, and a Spring node while it is producing a block, accept it; there is no equivalent here yet. Send the second transaction once the first is in a block (#235).
+  - A transaction stopped by its CPU limit is answered with `408` `deadline_exception` (`3080006`); Spring answers `500` `tx_cpu_usage_exceeded` (`3080004`). Clients that tell the two apart will see the difference (#241).
+  - CPU billed for a contract's first, uncached run can differ from Spring: the subjective bill for a successful transaction and the time of a fallback compile are counted differently (#237).
+
+### Features
+
+- Chain-state reads on legacy DPoS chains: in `head` mode the 14 reads that `irreversible` mode serves (`get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, `get_raw_code_and_abi`, `get_table_rows`, `get_table_by_scope`, `get_currency_balance`, `get_currency_stats`, `get_producers`, `get_producer_schedule`, `get_finalizer_info`, `get_activated_protocol_features`, `get_consensus_parameters`) answer from the last irreversible block until a Savanna head is published, then from head. `get_producer_schedule` reports the legacy active, pending and proposed schedules, and `get_finalizer_info` is empty, as with Spring (#225).
+- Transactions on legacy DPoS chains: `push_transaction`, `send_transaction`, `send_transaction2`, `compute_transaction`, `send_read_only_transaction` and `get_required_keys` are served before the Savanna switch, with the same error codes as after it. Transactions gossiped over P2P are admitted and relayed. Each transaction runs on the head state and is always rolled back, so nothing speculative reaches block application. The pending pool follows applied blocks and fork switches and is handed over at the switch (#232).
+
+### Fixes
+
+- P2P: a handshaken inbound peer over the message rate limit is slowed instead of disconnected, which ends the reconnect loop a busy peer could fall into (#236).
+- `get_required_keys` checks only the declared authorizations, as Spring does. It no longer fails with `action_validate_exception` for transactions containing `updateauth`, `deleteauth`, `linkauth`, `unlinkauth` or `canceldelay`, so cleos can sign permission changes through the node. An empty actor or permission name answers `invalid_permission` (`3090007`) (#227).
+- Stopping a node now waits for keep-alive HTTP connections and in-flight requests to release the chain state. A restart on the same data directory could previously fail with `Database already open. Cannot acquire lock.` (#239).
+- Legacy DPoS: a block whose traces and receipts disagree in count is refused, and its reversible record removed, instead of settling the pool from a truncated list (#243).
+
+### Performance
+
+- Legacy DPoS: the pending pool is settled from the applied block's traces, so each block's transactions are no longer unpacked a second time (#240).
+
+### Tests & CI
+
+- Legacy speculative execution: rollback of state writes and of WASM runs, the Savanna switch, read-only and fork cases (#238).
+- `produce_block` tests that run uncached contracts have a higher per-transaction time limit (#229); the repack slow-commit budget test no longer depends on timers or machine load (#244).
+- CI: `Test Workspace` runs as six parallel shards with a pinned `rust-cache` action; required check names are unchanged (#230). The wasm-bindgen 0.2.130 download is pinned by SHA-256 in CI and Pages (#226).
+
+## [0.2.0-beta.4] - 2026-12-18
+
+Security upgrade to Wasmtime 51.0.2. This release also brings legacy DPoS SHiP sessions to the chain head as Spring does, Savanna genesis fixes that let Spring apply the generated chain, and Spring-compatible handling of negative `limit` values in the chain API. Repack gains crash-safe `--resume`, single-pass verification and faster `NativeV2` output, and Winch fallbacks are now visible to operators.
+
+### Security
+
+- Wasmtime and its Cranelift, Pulley and Winch crates are updated from 51.0.1 to 51.0.2, which fixes RUSTSEC-2026-0691, RUSTSEC-2026-0692 and RUSTSEC-2026-0693. RUSTSEC-2026-0692 is in the Winch compiler, which the node uses in tiered mode and whenever the Cranelift compiler is unavailable. All operators should upgrade, together with the matching `antelope-cranelift-compiler` (see Upgrade & Operator Notes) (#209).
+
+### Upgrade & Operator Notes
+
+- **Upgrade `antelope-node` and `antelope-cranelift-compiler` together.** The node now rejects artifacts from a compiler built for a different Wasmtime version and runs those contracts on the slower Winch compiler instead. That is safe but costs performance (#213). The node warns about this at startup and counts it in `antelope_wasm_winch_fallbacks_total` (#214).
+- **Repack markers:** interrupted repacks now leave a checksummed v2 marker (`.antelope.repack.incomplete`). `--resume` refuses a v1 marker left by an earlier build: delete that destination directory and start the repack again (#198, #210).
+- **Bundled libzstd:** `antelope-node` now bundles libzstd by default for `NativeV2` storage and repack. Building with `--no-default-features` still works, on the pure-Rust `ruzstd` backend. The on-disk format is unchanged (#201).
+
+### Known Limitations
+
+- **Chains still on legacy DPoS (before the Savanna switch):** the node follows the chain and serves `get_info`, blocks, P2P and SHiP. Chain-state reads (`get_abi`, `get_account`, `get_table_rows`, `get_currency_balance` and similar) and transaction pushes return `503` "this request requires Savanna", and `read_mode = "irreversible"` is refused at startup on such chains. Serve the chain API for these chains from Spring until this is lifted in a later release. Chains running Savanna are unaffected.
+
+### Fixes
+
+- Legacy DPoS SHiP sessions now receive blocks at the chain head instead of a full confirmation window behind it, as with Spring. A fork rewrites the archive from the fork point, and a restart drops the reversible records above the last final block before serving. Spring-format archives keep writing at LIB for now (#215).
+- The chain API accepts negative integers in `uint32` request fields the way Spring does (`"limit": -1` means no client limit; the server cap still applies). This covers `limit` on `get_table_rows`, `get_table_by_scope`, `get_producers` and `get_activated_protocol_features`, that endpoint's `lower_bound` and `upper_bound`, and `time_limit_ms`. These requests previously returned `400` (#222).
+- `linkauth` before `ONLY_LINK_TO_EXISTING_PERMISSION` is active now resolves the required permission the way Spring does, so replaying history from before that feature's activation no longer diverges from Spring. Behavior after activation is unchanged (#204).
+- Savanna genesis v8 snapshots now include the reserved permission row 0, so Spring accepts the genesis (#207).
+- Savanna genesis now seeds `eosio.prods@prod.major` and `prod.minor` and charges genesis accounts RAM for their accounts and authorities, so Spring can apply block 2 and `updateauth` does not underflow (#212).
+- `POST /v1/chain/get_finalizer_info` now returns `last_tracked_votes` as Spring v1.2.2 does (#208).
+- SHiP replay no longer drops inline `raw_block` when the source archive requires it, falls back to verified `blocks/` where applicable, and fails closed on missing streams instead of rewinding history (#200).
+- `ExecutionTier::Lockstep` reports a deadline timeout as `DeadlineExceeded` instead of a false `EngineError::LockstepDivergence` (#195).
+
+### Features
+
+- P2P: the inbound per-peer message rate limit (default 500 messages per second) is now configurable with `[p2p].max_messages_per_sec_per_peer` or `--p2p-max-messages-per-sec-per-peer`. Solicited sync blocks don't count toward it. `0` turns the limit off; keep it on for any P2P port reachable from the internet (#206).
+- `blocks repack` and `ship repack` support crash-safe `--resume` across `NativeV1`, `NativeV2` and `Spring` destinations (#198).
+- Repack `--verify` defaults to a single-pass window digest checked against `--dst`; `--verify=full` keeps the independent `--src` + `--dst` re-read (#197).
+- Repack `--jobs N` (default 1, `0` = auto) parallelizes conversion to `NativeV2` destinations (#188).
+- `NativeV2` repack is faster: hardware CRC-32, bundled libzstd with pooled contexts, SIMD zlib-rs and batched slab I/O (#201).
+- Operators get a rate-limited warning and the `antelope_wasm_winch_fallbacks_total` Prometheus counter when a contract falls back to Winch, plus a startup self-check that warns when the Cranelift compiler binary is missing or mismatched. Legacy DPoS nodes are covered too (#214).
+- Light client: `RpcHttpError` now parses the node's JSON error body into `errorCode`, `errorName` and `errorWhat` (`null` when the body is not a structured error), and exports the `RpcFcError` interface. Existing fields and signatures are unchanged (#220).
+
+### Docs
+
+- The light-client action-proof trust model is documented, and the receipt-digest formula in the docs, the TypeScript client and code comments now matches the Savanna action leaf the node actually computes (#217).
+- Contract-facing `sync_call` spec amendments recorded: in an action, `get_call_ram_allowance` returns `0`. Docs only; not implemented yet (#196).
+
+### Tests & CI
+
+- `antelope-wasm-wasmtime`: `WASMTIME_VERSION` pinned to `Cargo.lock` with a drift test (#213); out-of-process compiler startup probe and missing-compiler coverage (#214).
+- `antelope-chain` / `antelope-node`: Winch fallback rate-limit test (#214); repack mid-segment checkpoint abort-and-resume test (#210); repack handoff lock retry in test builds for forked compiler children (#216).
+- Legacy DPoS SHiP coverage for head publishing, fork rewrite, restart trim and a crash between the block log append and the SHiP rewrite (#215); legacy block telemetry reports the executor's real WASM cache statistics (#221).
+- Light-proof cache coverage for unaligned traces stopping at the first gap and for a zero detail budget, with exact proof lookups still verifying (#219).
+- `sync_call` nested-frame timeout recovery and cross-transaction RAM billing parity tests (#193).
+- `antelope-mpc` e2e HTTP client read timeouts aligned with `ceremony_io_timeout_secs` (#205).
+- Genesis snapshot tests for reserved permission 0 and Spring genesis parity (#207, #212).
+- CI: Windows now runs the `ship_store` and `repack` suites with required regression tests (#218, #223), and a new Light Client Package job builds the package WASM and runs its tests and type check on every PR (#223).
+
+## [0.2.0-beta.3] - 2026-12-17
+
+Recommended upgrade delivering WebAuthn `recover_key` packing parity, Spring host-function buffer-overlap and BLS count-check alignment, complete Step 3 Spring-profile modularity with persisted store identity stamps, offline `blocks`/`ship` repack throughput and progress reporting, zero-CPU self-powerup & subjective leeway fixes, P2P keepalive for `antelope-node replay`, and expanded host-function vector coverage independently verified against Spring.
+
+### Upgrade & Operator Notes
+
+- **Recommended Upgrade — WebAuthn `recover_key` Fix (#170):** `v0.2.0-beta.1` and `v0.2.0-beta.2` contain a WebAuthn `recover_key` packing bug fixed in `#170` (verified across 50 new WebAuthn vectors on Spring `eos-vm`, `eos-vm-jit`, and `eos-vm-oc`). Upgrading is recommended for all nodes.
+- **Unactivated Buffer-Overlap Precondition Check (#172):** Aligns 10 newer host functions (`fndsa_verify`, `lms_verify`, `bip340_verify`, `ed25519_verify_batch`, `schnorr_bip340_verify`, `p256_verify`, and the 4 `ed25519` / `secp256k1` `point_add` and `weighted_sum` functions) with Spring's buffer-aliasing trap. **This fix has no activation gate:** networks that have activated any of these 10 functions must upgrade all nodes together (`pq-devnet` requires a reset); Vaulta, Telos, WAX, and Jungle4 are unaffected.
+- **Offline Repack Sync & Crash-Safety (#185):** Removes redundant per-64-block-chunk `fsync` calls during offline `blocks repack` and `ship repack` while preserving segment-rotation, archive, and final durability barriers plus crash-safe `.antelope.repack.incomplete` markers (retrying into an interrupted destination directory is refused until the directory is deleted). On non-rotational SSD, measured 2.0x faster on 100k WAX `spring -> native-v2` (`95.44s -> 47.58s`, 100% SHA-256 identical to `v0.2.0-beta.2`) and completed a full 3,000,000-block WAX Spring repack (`--stride 1000000 --verify`, `23.74 GB -> 14.37 GB`, `1.652x`) in `23m 50s`.
+- **Seamless `v0.2.0-beta.2 -> v0.2.0-beta.3` Migration & Downgrade Note (#136, #138, #142):** Existing `v0.2.0-beta.2` Spring data directories migrate atomically in place to canonical `PersistedIdentity` (`ANTIDENT` v1) stamps and `ANTFRKDB` v2 `fork_db.dat`. Non-`spring` chain profiles fail closed at startup (only `spring` is compiled in). If downgrading a `v0.2.0-beta.3` data directory back to `v0.2.0-beta.2`, the older binary treats `ANTFRKDB` v2 `fork_db.dat` as corrupt and quarantines it (`fork_db.dat.corrupt`), discarding only reversible blocks above LIB which automatically re-sync from peers.
+- **Known Issue (#190):** Issue `#190` is under investigation and was seen on a `v0.1.0-beta.7` producer.
+
+### Highlights
+
+- **Consensus, Host-Function & Replay Parity (#127, #135, #137, #146, #170, #172, #173, #175):**
+  - Fixes WebAuthn `recover_key` packing (#170), adds Spring-matching buffer-overlap precondition checks across 10 host functions (#172), and adds per-chain `bls_count_size_check` (`checked_u64` / `wrapping_u32`) matching `SB-03` (#173).
+  - Allows zero-CPU accounts to renew CPU (`eosio::powerup`) within their own transaction, hardens zero-CPU leeway accounting, and fixes subjective failure-throttle leeway handling (#127, #137, #175).
+  - Adds out-of-band P2P `time_message` keepalives during `antelope-node replay --p2p-peer` so heavy blocks no longer trigger peer heartbeat timeouts (#135), and preserves accurate block-production deadline causes (#146).
+- **Step 3 Spring-Profile Modularity & Persisted Store Identity (#134, #136, #138, #142, #143, #145, #147–#154, #157–#163, #165, #166, #169, #171, #176, #177, #184, #187):**
+  - Completes the Step 3 internal registry architecture (`ProfileRegistry`, `HostFunctionRegistry`, `.aclr` / `cwasm` profile binding, slot map, snapshot/feature/rule-flag/SHiP/native-action/action-admission/HTTP-route registries) with zero shipped non-Spring modules and canonical `PersistedIdentity` preflight across state, block log (`block_identity.bin`), SHiP, and `fork_db.dat` (`ANTFRKDB` v2).
+  - Verified against pinned Spring refactor golden gates and Linux cumulative Step 3 hot-path benchmarks (`3/3` pass on the Section 2.6 JCC-padded gating build).
+- **Storage, Repack & Disk Guard Hardening (#129, #131, #132, #183, #185):**
+  - Removes per-chunk `fsync` overhead in offline `blocks`/`ship` repack with crash-safe incomplete-destination markers (#185) and adds live progress reporting and `--json` summary output (#183).
+  - Hardens disk free-space guard probe health (#131), extends disk-guard protection to bulk commands (`repack`, `replay`, `snapshot`) (#132), and adds sharded L1 hot-row cache counters and documentation (#129).
+- **Shared Host-Function Vectors & Multi-Network Verification (#133, #139, #140, #141, #144, #156, #167, #168, #174):**
+  - Expands shared host-function vector suites (hashes, key/curve recovery, WebAuthn including empty `rpId`, BLS, `mod_exp` in signed blocks, and overlap traps), with **827/827** applicable vectors and **373/373** overlap/range trap cases independently confirmed across Spring `eos-vm`, `eos-vm-jit`, and `eos-vm-oc`.
+  - Adds WAX Mainnet state parity verification and evidence (#133, #139), plus CI and test-harness stability fixes (#130, #178, #179, #181).
+
+### Release Candidate Verification
+
+- **In-Place `v0.2.0-beta.2 -> v0.2.0-beta.3` Upgrades + 2x Clean Restarts (15/15 boots, 0 errors):** Verified across Jungle4, WAX Testnet (`spring/spring`), Telos, Vaulta, and 63 GB WAX Mainnet (`native-v2`, warm restarts in `6.0s`), with SHiP WebSocket block-ID parity and `.aclr` cache reuse.
+- **Mainnet Replays (`winch`, `mdbx`, 0 diffs):** Verified Telos, Vaulta, and WAX Mainnet replays agreeing identically between live P2P and offline block-log sources.
+- **Repack Identity vs `v0.2.0-beta.2`:** 100% SHA-256 byte-for-byte identical across `native-v1 -> native-v2`, `native-v2 -> native-v2`, `--max-retained-files` / `--archive-dir` eviction, `SIGKILL` recovery, 100k WAX `spring -> native-v2`, and full 3,000,000-block WAX `--stride 1000000 --verify`.
+- **macOS `arm64` Verification:** Verified clean release build, live Vaulta Savanna mainnet snapshot sync (`110s` import, `+11,574` blocks in `37s`), and `1s` warm restart at `119 MiB` live RSS with `62` `.aclr` cached contracts.
+
 ## [0.2.0-beta.2] - 2026-12-15
 
 Proactive disk free-space shutdown guard enabled by default on `antelope-node run`, opt-in Phase 1 scan-resistant 64-shard S3-FIFO L1 hot-row cache for finalized read tiers, Spring WebAuthn and legacy signature decoding parity, Operator Fleet Mesh & Tiered Storage RFC, and deterministic MPC E2E test harness hardening.

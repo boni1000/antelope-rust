@@ -44,6 +44,7 @@ use crate::block_log_spring::{
     SpringBlockLog, SpringBlockLogConfig,
 };
 use crate::durability::ZstdChunkSyncMode;
+use crate::page_cache::SealedPageCachePolicy;
 use crate::segment_catalog::{
     DirLock, SegmentCatalogError, parse_segment_filename, read_exact_at, resolve_catalog_dir,
     sync_dir,
@@ -238,6 +239,8 @@ pub struct BlockLogConfig {
     /// to [`BLOCK_IDENTITY_FILENAME`] in writable `blocks_dir` on newly created or eligible
     /// unstamped Spring block logs (`read_only == false`).
     pub expected_identity: Option<PersistedIdentity>,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed segments.
+    pub page_cache: SealedPageCachePolicy,
 }
 
 impl Default for BlockLogConfig {
@@ -260,6 +263,7 @@ impl Default for BlockLogConfig {
             tail_recovery: TailRecoveryMode::Bounded,
             chunk_sync: ZstdChunkSyncMode::Strict,
             expected_identity: None,
+            page_cache: SealedPageCachePolicy::default(),
         }
     }
 }
@@ -402,6 +406,13 @@ impl BlockLogConfig {
         self.expected_identity = Some(identity);
         self
     }
+
+    /// Sets [`Self::page_cache`] controlling Linux `POSIX_FADV_DONTNEED` advice on sealed segments.
+    #[must_use]
+    pub const fn with_page_cache(mut self, page_cache: SealedPageCachePolicy) -> Self {
+        self.page_cache = page_cache;
+        self
+    }
 }
 
 /// Persisted `hybrid_cutoff.toml` watermark pinning the boundary between a strictly read-only
@@ -459,6 +470,11 @@ pub trait BlockLogBackend: std::fmt::Debug + Send + Sync {
 
     /// Durably flushes active log and index files to disk.
     fn sync_all(&self) -> Result<(), BlockLogError>;
+
+    /// Returns `true` if startup had to rebuild or heal an index file.
+    fn rebuilt_index(&self) -> bool {
+        false
+    }
 
     /// Flushes any batched ready chunks from `tip.wal` into committed columnar segments
     /// (`NativeV2`/`Hybrid` in [`ZstdChunkSyncMode::Batched`]; no-op on other formats).
@@ -1224,9 +1240,13 @@ impl BlockLogBackend for NativeV1BlockLog {
         if self.read_only {
             return Ok(());
         }
-        self.log_file.sync_data()?;
-        self.index_file.sync_data()?;
+        self.log_file.sync_all()?;
+        self.index_file.sync_all()?;
         Ok(())
+    }
+
+    fn rebuilt_index(&self) -> bool {
+        self.rebuilt_index
     }
 
     fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>, BlockLogError> {
@@ -1519,6 +1539,7 @@ impl NativeV2BlockLog {
         zcfg.read_only = config.read_only;
         zcfg.tail_recovery = config.tail_recovery;
         zcfg.chunk_sync = config.chunk_sync;
+        zcfg.page_cache = config.page_cache;
         zcfg
     }
 
@@ -1796,6 +1817,7 @@ impl SpringBlockLogBackend {
         scfg.chain_id = config.chain_id;
         scfg.genesis_bytes = config.genesis_bytes.clone();
         scfg.tail_recovery = config.tail_recovery;
+        scfg.page_cache = config.page_cache;
 
         let inner = if config.read_only {
             SpringBlockLog::open_ro(scfg)?
@@ -2868,6 +2890,12 @@ impl BlockLog {
         self.backend.sync_all()
     }
 
+    /// Returns `true` if startup rebuilt or healed an index file.
+    #[must_use]
+    pub(crate) fn rebuilt_index(&self) -> bool {
+        self.backend.rebuilt_index()
+    }
+
     /// Flushes any batched pending chunks from `tip.wal` into committed columnar chunks
     /// (`NativeV2`/`Hybrid` in [`ZstdChunkSyncMode::Batched`]; returns `Ok(0)` otherwise).
     pub fn flush_pending_chunks(&mut self) -> Result<usize, BlockLogError> {
@@ -2978,7 +3006,8 @@ fn map_zstd_error(err: ZstdSegmentError) -> BlockLogError {
         ZstdSegmentError::ReadOnly => {
             BlockLogError::Corrupt("NativeV2BlockLog is opened read-only".into())
         }
-        err @ ZstdSegmentError::RecordTooLarge { .. } => BlockLogError::Corrupt(err.to_string()),
+        err @ ZstdSegmentError::BulkChunkRejected { .. }
+        | err @ ZstdSegmentError::RecordTooLarge { .. } => BlockLogError::Corrupt(err.to_string()),
     }
 }
 

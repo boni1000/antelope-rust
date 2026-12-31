@@ -1,0 +1,1062 @@
+{
+ "$schema": "host-vectors.schema.json",
+ "schema_version": 2,
+ "function": "ed25519_point_add",
+ "module": "env",
+ "signature": {
+  "params": [
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32",
+   "i32"
+  ],
+  "result": "i32"
+ },
+ "activation": {
+  "kind": "protocol_feature",
+  "feature_name": "MODERN_CRYPTO_V2",
+  "feature_digest": "612e2fcaefed30d702e8404a052ae2c11c373fecc9ac65384fdfa23f0d67ad8a",
+  "before": "setcode_rejected"
+ },
+ "args": [
+  {
+   "name": "a",
+   "kind": "span",
+   "note": "32-byte canonical compressed Edwards point (RFC 8032 section 5.1.2)"
+  },
+  {
+   "name": "b",
+   "kind": "span",
+   "note": "32-byte canonical compressed Edwards point (RFC 8032 section 5.1.2)"
+  },
+  {
+   "name": "result",
+   "kind": "out_span",
+   "note": "32-byte canonical compressed Edwards point (RFC 8032 section 5.1.2)"
+  }
+ ],
+ "memory": {
+  "pages": 1
+ },
+ "sources": {
+  "oracle": {
+   "kind": "oracle",
+   "ref": "tools/host-vectors/gen_curve_ops.mjs: affine BigInt group laws for Ed25519 (RFC 8032 section 5.1) and secp256k1 (SEC 2), checked against the generating runtime's built-in Ed25519 public-key derivation and the secp256k1 key pairs of BIP-340 test vectors 0 to 3"
+  },
+  "host-rule": {
+   "kind": "rule",
+   "ref": "env.ed25519_point_add (ModernCryptoV2, docs/modern-crypto-v2.md \"Contract ABI\"): a, b and result are 32 bytes each; a wrong length, a point that is not on the curve or an encoding that is not canonical returns -1 and leaves result unchanged. The identity and points of small order are valid operands and valid results."
+  },
+  "observed": {
+   "kind": "observed",
+   "ref": "antelope-rust ModernCryptoV2 host boundary (OOB and no-memory trap access_violation); to be confirmed against a second node implementation"
+  },
+  "spring-precondition": {
+   "kind": "rule",
+   "ref": "Spring libraries/chain/include/eosio/chain/webassembly/preconditions.hpp core_precondition/is_aliasing (lines 131-143), attached to every function registered through REGISTER_HOST_FUNCTION or REGISTER_CF_HOST_FUNCTION in webassembly/runtimes/eos-vm.cpp: no two non-empty span arguments may overlap, inputs and outputs alike, and an empty span overlaps nothing. The check runs before the function body, so it precedes every length rule. This function is not in Spring; a Spring-family node that registers it through those macros applies the rule. Derived from the macro, not from a run of this function on such a node."
+  }
+ },
+ "cases": [
+  {
+   "id": "group/base-plus-two-base",
+   "description": "B + 2B = 3B",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "2b4b0a87b7973cfdfbfcdb98e813e9600861d99f715ed95e549611882e4e98ed"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/two-base-plus-base",
+   "description": "2B + B = 3B",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "2b4b0a87b7973cfdfbfcdb98e813e9600861d99f715ed95e549611882e4e98ed"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/double-from-two-copies",
+   "description": "B + B = 2B, from two separate copies of B",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "365c079551b9a0f1a9aec79baef0c668a9e05d3617a15de23dd6dcf60c329fdd"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/base-plus-identity",
+   "description": "B + identity = B",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a799999999999999999999999999999999999999999999999999999999999999"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "5866666666666666666666666666666666666666666666666666666666666666"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/identity-plus-base",
+   "description": "identity + B = B",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a799999999999999999999999999999999999999999999999999999999999999"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "5866666666666666666666666666666666666666666666666666666666666666"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/identity-plus-identity",
+   "description": "identity + identity = identity",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/inverses",
+   "description": "B + (-B) = identity; the identity is a valid result",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "58666666666666666666666666666666666666666666666666666666666666e6"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/order-2-twice",
+   "description": "(0, -1) + (0, -1) = identity",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0100000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/order-8-plus-base",
+   "description": "a point of order 8 plus B",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "67ae61520ca466adcc4ae4a32dc1633a5d749c64a5b50f136fc3469f27e487e6"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "98519eadf35b995233b51b5cd23e9cc5a28b639b5a4af0ec903cb960d81b7819"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "group/order-8-twice",
+   "description": "a point of order 8 doubled has order 4",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "0000000000000000000000000000000000000000000000000000000000000080"
+    }
+   },
+   "source": "oracle"
+  },
+  {
+   "id": "point/a-not-on-curve",
+   "description": "a has a y coordinate with no matching x",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/b-not-on-curve",
+   "description": "b has a y coordinate with no matching x",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "0200000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/a-y-equals-p",
+   "description": "a encodes y = p, a non-canonical name for y = 0",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/b-y-equals-p-plus-1",
+   "description": "b encodes y = p + 1, a non-canonical name for the identity",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/identity-with-sign-bit",
+   "description": "the identity with the sign bit set: x is 0, so the sign bit must be clear",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "0100000000000000000000000000000000000000000000000000000000000080"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/order-2-with-sign-bit",
+   "description": "(0, -1) with the sign bit set",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "point/all-ff",
+   "description": "32 bytes of ff: y is above p",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/a-31-bytes",
+   "description": "a is one byte short",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "58666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/a-33-bytes",
+   "description": "a is one byte long",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "586666666666666666666666666666666666666666666666666666666666666600"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/a-empty",
+   "description": "a is empty",
+   "inputs": {
+    "a": {
+     "ptr": 0,
+     "len": 0
+    },
+    "b": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/b-31-bytes",
+   "description": "b is one byte short",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "58666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/b-33-bytes",
+   "description": "b is one byte long",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "586666666666666666666666666666666666666666666666666666666666666600"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-31-bytes",
+   "description": "result is one byte short; nothing is written",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-33-bytes",
+   "description": "result is one byte long; nothing is written, not even the first 32 bytes",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "size/result-empty",
+   "description": "result is empty",
+   "inputs": {
+    "a": {
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": ""
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": ""
+    }
+   },
+   "source": "host-rule"
+  },
+  {
+   "id": "memory/adjacent-at-end",
+   "description": "the three spans are back to back with no gap and end at the last byte of memory; spans that only touch do not overlap",
+   "inputs": {
+    "a": {
+     "ptr": 65440,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 65472,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "ptr": 65504,
+     "data": {
+      "hex": "2b4b0a87b7973cfdfbfcdb98e813e9600861d99f715ed95e549611882e4e98ed"
+     }
+    }
+   },
+   "expect": {
+    "return": 0,
+    "outputs": {
+     "result": "d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712"
+    }
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/inputs-alias",
+   "description": "a and b start at the same address",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 128,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/inputs-overlap-by-one-byte",
+   "description": "the last byte of a is the first byte of b",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 159,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/in-place",
+   "description": "result starts at the address of a",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 4096,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "ptr": 128,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/result-tail-overlaps-input",
+   "description": "the last byte of result is the first byte of b",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 4096,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "ptr": 4065,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/overlap-precedes-size-rule",
+   "description": "a a one byte short would return -1 on its own; it overlaps b, so the call traps first",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "len": 31
+    },
+    "b": {
+     "ptr": 128,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "aliasing"
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/empty-input-inside-other",
+   "description": "an empty a whose address lies inside b overlaps nothing, so the call reaches the length rule and returns -1",
+   "inputs": {
+    "a": {
+     "ptr": 4100,
+     "len": 0
+    },
+    "b": {
+     "ptr": 4096,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     }
+    }
+   },
+   "expect": {
+    "return": -1,
+    "outputs": {
+     "result": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    }
+   },
+   "source": "spring-precondition"
+  },
+  {
+   "id": "memory/a-oob",
+   "description": "a reaches one byte past the end of memory",
+   "inputs": {
+    "a": {
+     "ptr": 65505,
+     "len": 32
+    },
+    "b": {
+     "ptr": 4096,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/b-oob",
+   "description": "b reaches one byte past the end of memory",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 65505,
+     "len": 32
+    },
+    "result": {
+     "data": {
+      "repeat": {
+       "byte": "a5",
+       "count": 32
+      }
+     }
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/result-oob",
+   "description": "result reaches one byte past the end of memory",
+   "inputs": {
+    "a": {
+     "ptr": 128,
+     "data": {
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+     }
+    },
+    "b": {
+     "ptr": 4096,
+     "data": {
+      "hex": "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022"
+     }
+    },
+    "result": {
+     "ptr": 65505,
+     "len": 32
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  },
+  {
+   "id": "memory/no-memory",
+   "description": "module without memory, every span (0, 0)",
+   "memory": "none",
+   "inputs": {
+    "a": {
+     "ptr": 0,
+     "len": 0
+    },
+    "b": {
+     "ptr": 0,
+     "len": 0
+    },
+    "result": {
+     "ptr": 0,
+     "len": 0
+    }
+   },
+   "expect": {
+    "trap": "access_violation"
+   },
+   "source": "observed"
+  }
+ ]
+}

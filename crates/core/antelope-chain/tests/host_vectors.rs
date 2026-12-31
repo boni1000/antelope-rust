@@ -16,6 +16,9 @@
 //!    holds nothing but that case's memory and its one call to the host function.
 //! 4. An unknown field, or an unresolved `blob` or `source` name, fails the load.
 //! 5. The files are vendored, and their SHA-256 is pinned below.
+//! 6. A case tagged with `chain_settings` (schema v3) runs only on a chain whose spec has that
+//!    setting. A file with such a case is run once per value of the setting, and its untagged
+//!    cases run under every value.
 //!
 //! Draft 2 also supports single-pointer fixed spans and void imports. The generated
 //! contract checks output bytes and neighboring guards before leaving linear memory.
@@ -44,13 +47,13 @@ use antelope_finality::{
 };
 use antelope_primitives::codec::{FcEncode, FcWriter};
 use antelope_primitives::{
-    Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
-    Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, HeaderExtension,
-    IncrementalMerkleTree, KeyWeight, Name, PackedTransaction, PermissionLevel, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SignedBlock, SignedBlockHeader,
-    Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptHeader,
-    TransactionReceiptTrx, TransactionStatus, VarUint32, WireBlsPublicKey, WirePublicKey,
-    WireSignature,
+    Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot,
+    BlsCountSizeCheck, ChainSpec, Checksum256, CompressionType, FinalityExtension,
+    FinalityLeafNode, HeaderExtension, IncrementalMerkleTree, KeyWeight, Name, PackedTransaction,
+    PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, QcClaim,
+    SignedBlock, SignedBlockHeader, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus, VarUint32,
+    WireBlsPublicKey, WirePublicKey, WireSignature,
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
@@ -100,29 +103,66 @@ const ED25519_VERIFY: Vendored = Vendored {
 const FNDSA_VERIFY: Vendored = Vendored {
     name: "fndsa_verify.json",
     text: include_str!("fixtures/host-vectors/fndsa_verify.json"),
-    sha256_lf: "d750ab185b181ab6df5facdeeeb3ed893bf85090e1b362f760c0b0c913ac5dcc",
+    sha256_lf: "4f3f9167c18c28bdf26be46dc453fc028488cd4701298dcaaabf66212bac381b",
 };
 
 /// Written by `tools/host-vectors/gen_lms.mjs`; regenerating it must give the same bytes.
 const LMS_VERIFY: Vendored = Vendored {
     name: "lms_verify.json",
     text: include_str!("fixtures/host-vectors/lms_verify.json"),
-    sha256_lf: "3fb02cf1f5c460ca4f4432a39c34560969c1bf55b585d65e415f98e130c7bf3e",
+    sha256_lf: "0964060a59c3b76609311e1bbfee55bd571c4918ff073c027f022c3c733a3fbe",
 };
 
 /// Written by `tools/host-vectors/gen_bip340.mjs`; regenerating it must give the same bytes.
 const BIP340_VERIFY: Vendored = Vendored {
     name: "bip340_verify.json",
     text: include_str!("fixtures/host-vectors/bip340_verify.json"),
-    sha256_lf: "e7caf2c098e2a2e7960d32ddbf28c126d5fe0ef61781fdcecf8165cc3792e05c",
+    sha256_lf: "fc85156e7f4d5d5460bac852d2886ab1001d758d35335217cc0ce693a6da2385",
 };
 
 /// Written by `tools/host-vectors/gen_ed25519_batch.mjs`; regenerating it must give the same bytes.
 const ED25519_VERIFY_BATCH: Vendored = Vendored {
     name: "ed25519_verify_batch.json",
     text: include_str!("fixtures/host-vectors/ed25519_verify_batch.json"),
-    sha256_lf: "52d7e456fbb9b260b63fad4262548aacfb86ce4f885bbc9012a13ebd6480d7b9",
+    sha256_lf: "b8138fa72f3cbef86a2eb8e1d1c1624fe8dcc6c5c8ad601705f9d5c3f0b63f8e",
 };
+
+/// The ModernCryptoV2 point functions, each with its case count. Written by
+/// `tools/host-vectors/gen_curve_ops.mjs`; regenerating them must give the same bytes.
+const CURVE_OPS: [(Vendored, usize); 4] = [
+    (
+        Vendored {
+            name: "ed25519_point_add.json",
+            text: include_str!("fixtures/host-vectors/ed25519_point_add.json"),
+            sha256_lf: "5d4980f8759e86fc11f9c1e64a9cbe4dd8dc4abd795e90669a9abc9872152c23",
+        },
+        36,
+    ),
+    (
+        Vendored {
+            name: "ed25519_weighted_sum.json",
+            text: include_str!("fixtures/host-vectors/ed25519_weighted_sum.json"),
+            sha256_lf: "f4242224483cfc93f578fb04debcc6e4a1a1d5c5ad9b8e0fa744b73fe0d64267",
+        },
+        42,
+    ),
+    (
+        Vendored {
+            name: "secp256k1_point_add.json",
+            text: include_str!("fixtures/host-vectors/secp256k1_point_add.json"),
+            sha256_lf: "7aae1a1dc9adef84d4da1aaeea3987d5f53ed8837cac2cb991a7e51649088bc3",
+        },
+        35,
+    ),
+    (
+        Vendored {
+            name: "secp256k1_weighted_sum.json",
+            text: include_str!("fixtures/host-vectors/secp256k1_weighted_sum.json"),
+            sha256_lf: "6e739e29b4b30a06b98c967db4a916206efd65d28a95ef926177a6c2bf7722e1",
+        },
+        37,
+    ),
+];
 
 // Same genesis imports as the legacy files, but the key variant requires WEBAUTHN_KEY.
 const RECOVER_KEY_WEBAUTHN: (Vendored, usize) = (
@@ -194,9 +234,9 @@ core_vectors! {
     alt_bn128_pair, 31, "866e683ee1f3e57abd0904fc2d859739a9416db046316e0350d723f9ce2a4206";
     bls_g1_add, 24, "ea2d72e9d6065dcbbd6d37aa1b4a480839bfd48eff14ab55bbc8ae383985d8ff";
     bls_g2_add, 23, "63de2d563c90c96139885fb8294bdfd32d5e12a09202135708b233e3fc6bdabf";
-    bls_g1_weighted_sum, 28, "5a4faf07d7c86712b86f5756993ddc56526effe987ae5ee99117fd7f82ce7c45";
-    bls_g2_weighted_sum, 27, "b703c7b0b354d857c75776eff3f4b4fb77be4729c08e3748347a451185218462";
-    bls_pairing, 24, "abbd82b9068943eae918082bd94aac05cc830ec05a5e5b283fb4de16a6fe6f2b";
+    bls_g1_weighted_sum, 39, "f71b1ebda05680ca62f2d7ad7975157c45bf7518a309e7d0105071cc6d8106d3";
+    bls_g2_weighted_sum, 38, "7709e7549142675e291bd548bfbb8de75953689bd38ad2f6aff0139a4d039e33";
+    bls_pairing, 35, "cc8bd819c8bacd800dc91c3cd57607a77e1f2ba1108f259f185cd57c02f27284";
     bls_g1_map, 17, "226d84742484e6210ce29e8b790b330ea94c5d68309af27b9585ec5adb940a79";
     bls_g2_map, 18, "9238987934c78e5cfa5480b25714887c86771889e7117ee1ff02e373a1c46698";
     bls_fp_mod, 19, "3717213e3afdfc9b97857a25bf43fa44fb6a2fcf015c5cd2958c51c1eba3d24f";
@@ -1030,6 +1070,23 @@ enum ExecutionMode {
     Unsupported,
 }
 
+/// Chain spec settings (`[extensions]` keys) a case holds under. Schema v3.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChainSettings {
+    bls_count_size_check: Option<String>,
+}
+
+/// The functions `[extensions].bls_count_size_check` applies to.
+const BLS_COUNT_FUNCTIONS: [&str; 3] =
+    ["bls_g1_weighted_sum", "bls_g2_weighted_sum", "bls_pairing"];
+
+/// Every value of `[extensions].bls_count_size_check`.
+const BLS_COUNT_SIZE_CHECKS: [BlsCountSizeCheck; 2] = [
+    BlsCountSizeCheck::CheckedU64,
+    BlsCountSizeCheck::WrappingU32,
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
@@ -1037,6 +1094,7 @@ struct RawCase {
     id: String,
     #[serde(default)]
     applies_to: ExecutionMode,
+    chain_settings: Option<RawChainSettings>,
     description: Option<String>,
     tags: Option<Vec<String>>,
     memory: Option<RawMemory>,
@@ -1106,6 +1164,9 @@ enum WasmArg {
 struct Case {
     id: String,
     applies_to: ExecutionMode,
+    /// The value of `[extensions].bls_count_size_check` the case holds under; `None` when it
+    /// holds under both.
+    bls_count_size_check: Option<BlsCountSizeCheck>,
     memory: Memory,
     /// The call's arguments, in WebAssembly parameter order.
     args: Vec<WasmArg>,
@@ -1320,6 +1381,7 @@ fn plan_call(
     let mut call = Case {
         id: case.id.clone(),
         applies_to: case.applies_to,
+        bls_count_size_check: None,
         memory,
         args: Vec::with_capacity(args.len()),
         image_base: 0,
@@ -1610,6 +1672,32 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
                 ));
             }
         }
+        let bls_count_size_check = match &case.chain_settings {
+            None => None,
+            Some(_) if raw.schema_version < 3 => {
+                return Err(format!("case `{id}`: chain_settings requires schema v3"));
+            }
+            Some(settings) => {
+                let Some(value) = &settings.bls_count_size_check else {
+                    return Err(format!("case `{id}`: chain_settings names no setting"));
+                };
+                if !BLS_COUNT_FUNCTIONS.contains(&raw.function.as_str()) {
+                    return Err(format!(
+                        "case `{id}`: bls_count_size_check does not apply to `{}`",
+                        raw.function
+                    ));
+                }
+                Some(match value.as_str() {
+                    "checked_u64" => BlsCountSizeCheck::CheckedU64,
+                    "wrapping_u32" => BlsCountSizeCheck::WrappingU32,
+                    other => {
+                        return Err(format!(
+                            "case `{id}`: unknown bls_count_size_check `{other}`"
+                        ));
+                    }
+                })
+            }
+        };
         let well_formed = id.bytes().enumerate().all(|(at, b)| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (at > 0 && b"_./-".contains(&b))
         });
@@ -1661,10 +1749,10 @@ fn load_vector_file(text: &str) -> Result<VectorFile, String> {
                 ));
             }
         };
-        cases.push(
-            plan_call(&args, case, expect, memory, &blobs)
-                .map_err(|e| format!("case `{id}`: {e}"))?,
-        );
+        let mut planned = plan_call(&args, case, expect, memory, &blobs)
+            .map_err(|e| format!("case `{id}`: {e}"))?;
+        planned.bls_count_size_check = bls_count_size_check;
+        cases.push(planned);
     }
     if cases.is_empty() {
         return Err("the file has no cases".to_owned());
@@ -1937,7 +2025,14 @@ fn known_function(module: &str, function: &str) -> Option<KnownFunction> {
                 spec: VectorChainSpec::PqDevnet,
                 features: ActiveFeatures::None,
             }),
-        ("env", "bip340_verify") => Some(KnownFunction {
+        (
+            "env",
+            "bip340_verify"
+            | "ed25519_point_add"
+            | "ed25519_weighted_sum"
+            | "secp256k1_point_add"
+            | "secp256k1_weighted_sum",
+        ) => Some(KnownFunction {
             params: vec![TY_I32; 6],
             result: Some(TY_I32),
             activation: Activation::ProtocolFeature {
@@ -1971,7 +2066,10 @@ struct TierChain {
 
 impl TierChain {
     fn new(tier: ExecutionTier, chain_spec: VectorChainSpec, features: ActiveFeatures) -> Self {
-        let spec = chain_spec.load();
+        Self::with_spec(tier, chain_spec.load(), features)
+    }
+
+    fn with_spec(tier: ExecutionTier, spec: ChainSpec, features: ActiveFeatures) -> Self {
         let (k1_sk, k1_pk) = deterministic_k1(11);
         let mut keys = LocalKeyStore::new();
         keys.insert_block_key(PrivateKey::K1(k1_sk));
@@ -2201,9 +2299,48 @@ fn mismatches_on_this_thread(
         Some(ProtocolFeature::WebauthnKey) => ActiveFeatures::WebauthnOnly,
         Some(other) => panic!("unsupported runtime prerequisite: {other:?}"),
     };
-    let mut chain = TierChain::new(tier, known.spec, features);
+    // A file with a case tagged for one value of a chain setting is run once per value: the
+    // tagged cases under their own value, the untagged ones under every value.
+    let tagged = file
+        .cases
+        .iter()
+        .chain(cases)
+        .any(|case| case.bls_count_size_check.is_some());
+    let settings: Vec<Option<BlsCountSizeCheck>> = if tagged {
+        BLS_COUNT_SIZE_CHECKS.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
     let mut wrong = Vec::new();
-    for case in cases {
+    for setting in settings {
+        let selected: Vec<&Case> = cases
+            .iter()
+            .filter(|case| {
+                case.bls_count_size_check.is_none() || case.bls_count_size_check == setting
+            })
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let mut spec = known.spec.load();
+        // Untagged files run on the spec as shipped.
+        if let Some(value) = setting {
+            spec.extensions.bls_count_size_check = value;
+        }
+        let under = setting.map_or_else(String::new, |value| format!(" under {value:?}"));
+        wrong.extend(
+            mismatches_on_chain(TierChain::with_spec(tier, spec, features), file, &selected)
+                .into_iter()
+                .map(|line| format!("{line}{under}")),
+        );
+    }
+    wrong
+}
+
+/// Runs `cases` on `chain` and returns one line per case whose outcome differs.
+fn mismatches_on_chain(mut chain: TierChain, file: &VectorFile, cases: &[&Case]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for &case in cases {
         match chain.run(file, case) {
             Ok(observed) if observed == case.expect => {}
             Ok(observed) => wrong.push(format!(
@@ -2306,7 +2443,8 @@ fn vendored_vector_files_match_their_pinned_hashes() {
         &RECOVER_KEY_WEBAUTHN.0,
         &ASSERT_RECOVER_KEY_WEBAUTHN.0,
     ];
-    for vendored in files.iter().chain(CORE_CRYPTO) {
+    let curve_ops: Vec<&Vendored> = CURVE_OPS.iter().map(|(vendored, _)| vendored).collect();
+    for vendored in files.iter().chain(CORE_CRYPTO).chain(&curve_ops) {
         let lf_text = vendored.text.replace("\r\n", "\n");
         assert_eq!(
             hex::encode(sha256(lf_text.as_bytes()).0),
@@ -2383,19 +2521,19 @@ fn ed25519_verify_vectors_hold_on_every_execution_tier() {
 
 #[test]
 fn fndsa_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&FNDSA_VERIFY, 46);
+    let file = assert_vectors_hold_on_every_tier(&FNDSA_VERIFY, 51);
     assert_eq!(file.activation, Activation::Genesis);
 }
 
 #[test]
 fn lms_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 55);
+    let file = assert_vectors_hold_on_every_tier(&LMS_VERIFY, 60);
     assert_eq!(file.activation, Activation::Genesis);
 }
 
 #[test]
 fn bip340_verify_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&BIP340_VERIFY, 54);
+    let file = assert_vectors_hold_on_every_tier(&BIP340_VERIFY, 58);
     assert_eq!(
         file.activation,
         Activation::ProtocolFeature {
@@ -2406,13 +2544,29 @@ fn bip340_verify_vectors_hold_on_every_execution_tier() {
 
 #[test]
 fn ed25519_verify_batch_vectors_hold_on_every_execution_tier() {
-    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 48);
+    let file = assert_vectors_hold_on_every_tier(&ED25519_VERIFY_BATCH, 54);
     assert_eq!(
         file.activation,
         Activation::ProtocolFeature {
             digest: ProtocolFeature::ModernCryptoV2.default_digest(),
         }
     );
+}
+
+/// The four point functions: every case on every tier, behind `MODERN_CRYPTO_V2`.
+#[test]
+fn curve_ops_vectors_hold_on_every_execution_tier() {
+    for (vendored, cases) in &CURVE_OPS {
+        let file = assert_vectors_hold_on_every_tier(vendored, *cases);
+        assert_eq!(
+            file.activation,
+            Activation::ProtocolFeature {
+                digest: ProtocolFeature::ModernCryptoV2.default_digest(),
+            },
+            "{}",
+            vendored.name
+        );
+    }
 }
 
 /// Consensus invariant: for every well-framed, within-limits non-trap batch case,
@@ -2522,6 +2676,7 @@ fn ed25519_verify_batch_matches_and_of_single_ed25519_verify() {
                             let single_case = Case {
                                 id: format!("single/{}#{i}", case.id),
                                 applies_to: ExecutionMode::All,
+                                bls_count_size_check: None,
                                 memory: Memory::Pages(3),
                                 args: vec![
                                     WasmArg::I32(msg_base as u32),
@@ -2603,12 +2758,16 @@ fn mldsa_verify_contract_cannot_be_deployed_before_activation() {
     }
 }
 
-/// `MODERN_CRYPTO_V2` intrinsics (`bip340_verify`, `ed25519_verify_batch`) must reject `setcode`
+/// `MODERN_CRYPTO_V2` intrinsics (the two verifiers and the four point functions) must reject `setcode`
 /// before activation (even when the chain spec registers `"modern_crypto_v2"`) and deploy cleanly
 /// once the protocol feature is active.
 #[test]
 fn modern_crypto_v2_contracts_cannot_be_deployed_before_activation() {
-    for vendored in [&BIP340_VERIFY, &ED25519_VERIFY_BATCH] {
+    let curve_ops = CURVE_OPS.iter().map(|(vendored, _)| vendored);
+    for vendored in [&BIP340_VERIFY, &ED25519_VERIFY_BATCH]
+        .into_iter()
+        .chain(curve_ops)
+    {
         let file = load_vendored(vendored);
         assert_eq!(
             file.activation,
@@ -2677,6 +2836,153 @@ fn pq_genesis_intrinsics_cannot_be_deployed_on_non_pq_chain() {
                 )
             });
         }
+    }
+}
+
+/// The three files whose function takes a count.
+fn bls_count_files() -> [VectorFile; 3] {
+    [
+        load_vendored(&bls_g1_weighted_sum::FILE),
+        load_vendored(&bls_g2_weighted_sum::FILE),
+        load_vendored(&bls_pairing::FILE),
+    ]
+}
+
+/// A count case that differs between the two forms is written twice with the same call, one
+/// expectation per form, so that a reader of either kind of chain finds its own.
+#[test]
+fn bls_count_cases_come_in_pairs_with_identical_calls() {
+    // The declared inputs of a pair are the same JSON. (The planned memory images are not
+    // compared: a case that returns also carries the guard bytes around its output.)
+    for vendored in [
+        &bls_g1_weighted_sum::FILE,
+        &bls_g2_weighted_sum::FILE,
+        &bls_pairing::FILE,
+    ] {
+        let json: serde_json::Value = serde_json::from_str(vendored.text).expect("vendored JSON");
+        let cases = json["cases"].as_array().expect("cases");
+        let inputs_of = |id: &str| {
+            &cases
+                .iter()
+                .find(|case| case["id"] == id)
+                .unwrap_or_else(|| panic!("{}: no case {id}", vendored.name))["inputs"]
+        };
+        let mut pairs = 0;
+        for case in cases {
+            let id = case["id"].as_str().expect("id");
+            if let Some(name) = id.strip_prefix("count/wrapping_u32/") {
+                assert_eq!(
+                    &case["inputs"],
+                    inputs_of(&format!("count/checked_u64/{name}")),
+                    "{}: {id}",
+                    vendored.name
+                );
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 4, "{}", vendored.name);
+    }
+    for file in bls_count_files() {
+        let tagged = |value| -> Vec<&Case> {
+            file.cases
+                .iter()
+                .filter(|case| case.bls_count_size_check == Some(value))
+                .collect()
+        };
+        let wrapping = tagged(BlsCountSizeCheck::WrappingU32);
+        let checked = tagged(BlsCountSizeCheck::CheckedU64);
+        assert_eq!(wrapping.len(), 4, "{}", file.function);
+        assert_eq!(checked.len(), wrapping.len(), "{}", file.function);
+        for case in &wrapping {
+            let name = case
+                .id
+                .strip_prefix("count/wrapping_u32/")
+                .unwrap_or_else(|| panic!("unexpected id {}", case.id));
+            let twin = checked
+                .iter()
+                .find(|other| other.id == format!("count/checked_u64/{name}"))
+                .unwrap_or_else(|| panic!("{}: no checked twin of {}", file.function, case.id));
+            assert_eq!(case.args, twin.args, "{}", case.id);
+            assert_eq!(case.memory, twin.memory, "{}", case.id);
+            // The 32-bit form walks linear memory until a read leaves it; the 64-bit form
+            // refuses the count and writes nothing.
+            assert_eq!(
+                case.expect,
+                Outcome::Trap(TrapKind::AccessViolation),
+                "{}",
+                case.id
+            );
+            assert_eq!(twin.expect, Outcome::Return(-1), "{}", twin.id);
+        }
+    }
+}
+
+/// Each tagged case, moved to the other form, must be reported on every tier: the setting in
+/// the chain spec is what decides the outcome, on every engine.
+#[test]
+fn bls_count_cases_fail_under_the_other_chain_setting_on_every_tier() {
+    for file in bls_count_files() {
+        let mut moved = Vec::new();
+        for case in &file.cases {
+            let other = match case.bls_count_size_check {
+                Some(BlsCountSizeCheck::WrappingU32) => BlsCountSizeCheck::CheckedU64,
+                Some(BlsCountSizeCheck::CheckedU64) => BlsCountSizeCheck::WrappingU32,
+                None => continue,
+            };
+            let mut case = case.clone();
+            case.bls_count_size_check = Some(other);
+            moved.push(case);
+        }
+        assert_eq!(moved.len(), 8, "{}", file.function);
+        for tier in TIERS {
+            let errors = mismatches_on_tier(tier, &file, &moved);
+            assert_eq!(errors.len(), moved.len(), "{tier:?}: {errors:?}");
+            for case in &moved {
+                let (expected, observed) = match case.expect {
+                    Outcome::Trap(_) => ("Trap(AccessViolation)", "observed Return(-1)"),
+                    _ => ("Return(-1)", "observed Trap(AccessViolation)"),
+                };
+                assert!(
+                    errors
+                        .iter()
+                        .any(|line| line.contains(&format!(" {}:", case.id))
+                            && line.contains(expected)
+                            && line.contains(observed)),
+                    "{tier:?} {}: {errors:?}",
+                    case.id
+                );
+            }
+        }
+    }
+}
+
+/// No chain spec shipped in `specs/` selects the 32-bit form: changing one is a consensus
+/// decision for that chain, and has to change this test with it.
+#[test]
+fn shipped_chain_specs_use_the_checked_bls_count_size_check() {
+    let specs = [
+        ("alcor-testnet", ALCOR_TOML),
+        ("pq-devnet", PQ_DEVNET_TOML),
+        ("jungle4", include_str!("../../../../specs/jungle4.toml")),
+        ("telos", include_str!("../../../../specs/telos.toml")),
+        (
+            "telos-testnet",
+            include_str!("../../../../specs/telos-testnet.toml"),
+        ),
+        ("vaulta", include_str!("../../../../specs/vaulta.toml")),
+        ("wax", include_str!("../../../../specs/wax.toml")),
+        (
+            "wax-testnet",
+            include_str!("../../../../specs/wax-testnet.toml"),
+        ),
+    ];
+    for (name, text) in specs {
+        let spec = ChainSpec::from_toml_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            spec.extensions.bls_count_size_check,
+            BlsCountSizeCheck::CheckedU64,
+            "{name}"
+        );
     }
 }
 
@@ -2938,6 +3244,63 @@ fn loader_rejects_an_unknown_schema_version() {
         v.as_object_mut().unwrap().remove("schema_version");
     });
     assert!(e.contains("schema_version"), "{e}");
+}
+
+#[test]
+fn loader_reads_chain_settings_only_where_they_apply() {
+    // The minimal file is not one of the functions that take a count.
+    let e = load_error(|v| {
+        v["cases"][0]["chain_settings"] =
+            serde_json::json!({ "bls_count_size_check": "wrapping_u32" });
+    });
+    assert!(e.contains("chain_settings requires schema v3"), "{e}");
+    let e = load_error(|v| {
+        v["schema_version"] = 2.into();
+        v["cases"][0]["chain_settings"] =
+            serde_json::json!({ "bls_count_size_check": "wrapping_u32" });
+    });
+    assert!(e.contains("chain_settings requires schema v3"), "{e}");
+    let e = load_error(|v| {
+        v["schema_version"] = 3.into();
+        v["cases"][0]["chain_settings"] =
+            serde_json::json!({ "bls_count_size_check": "wrapping_u32" });
+    });
+    assert!(e.contains("bls_count_size_check does not apply to"), "{e}");
+    let e = load_error(|v| {
+        v["schema_version"] = 3.into();
+        v["cases"][0]["chain_settings"] = serde_json::json!({});
+    });
+    assert!(e.contains("chain_settings names no setting"), "{e}");
+    let e = load_error(|v| {
+        v["schema_version"] = 3.into();
+        v["cases"][0]["chain_settings"] = serde_json::json!({ "other_setting": "x" });
+    });
+    assert!(e.contains("bad file"), "{e}");
+
+    // On a function that takes a count, only the two known values load.
+    let vendored: serde_json::Value =
+        serde_json::from_str(bls_pairing::FILE.text).expect("vendored JSON");
+    let tagged = vendored["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|case| case.get("chain_settings").is_some())
+        .expect("a tagged case");
+    load_value(&vendored).expect("the vendored file loads");
+    for bad in ["wrapping", "WRAPPING_U32", "", "u32"] {
+        let mut value = vendored.clone();
+        value["cases"][tagged]["chain_settings"]["bls_count_size_check"] = bad.into();
+        let Err(e) = load_value(&value) else {
+            panic!("an unknown value loaded: {bad:?}");
+        };
+        assert!(e.contains("unknown bls_count_size_check"), "{e}");
+    }
+    let mut value = vendored.clone();
+    value["schema_version"] = 2.into();
+    let Err(e) = load_value(&value) else {
+        panic!("a v2 file with chain_settings loaded");
+    };
+    assert!(e.contains("chain_settings requires schema v3"), "{e}");
 }
 
 #[test]

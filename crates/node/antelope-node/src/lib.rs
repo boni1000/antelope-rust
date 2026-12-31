@@ -39,12 +39,15 @@ pub mod node_runtime;
 pub mod p2p;
 pub mod p2p_admission;
 pub mod p2p_server;
+pub mod page_cache;
 pub mod pq_tls;
+pub mod priority_lane;
 pub mod producer;
 pub mod profile_registry;
 pub mod progress;
 pub mod read_view;
 pub mod repack;
+mod repack_resume;
 pub mod replay;
 pub mod reversible_wal;
 pub mod rpc;
@@ -62,18 +65,24 @@ mod snapshot_staging;
 pub mod store_identity;
 pub mod tail_recovery;
 pub mod topology;
+pub mod trx_finality_status;
+pub mod trx_retry;
 pub mod trx_time_limits;
 mod vote_processor;
 pub mod wormwire;
 pub mod zstd_segment;
 
 pub use antelope_chain::{
+    ActionAdmissionContext, ActionAdmissionError, ActionAdmissionHook, ActionAdmissionRefusal,
+    ActionAdmissionRegistry, ActionAdmissionRegistryError, ActionEntryKind,
+    ActionReceiptExtensionContext, ActionReceiptExtensionError, ActionReceiptExtensionHook,
     CORE_NATIVE_ACTIONS, CoreNativeAction, CoreNativeActionSpec, CoreNativeAuthRule,
     DeclaredNativeActionOverride, MAX_SHIP_ROW_BYTES, ModuleShipEncodeError, ModuleShipRowEncoder,
-    ModuleShipTable, NativeActionContext, NativeActionHandler, NativeActionOutput,
-    NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
-    NativeActionRegistryError, NativeActionState, ProfileNativeActionOverrides, ProfileShipTables,
-    ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff, ShipTableRegistry,
+    ModuleShipTable, ModuleTableReadView, NativeActionContext, NativeActionHandler,
+    NativeActionOutput, NativeActionOverride, NativeActionRegistry, NativeActionRegistryBuilder,
+    NativeActionRegistryError, NativeActionState, ProfileActionHooks, ProfileNativeActionOverrides,
+    ProfileShipTables, ShipAbiField, ShipAbiStruct, ShipRegistryError, ShipSlotDiff,
+    ShipTableRegistry,
 };
 pub use antelope_state::{
     CORE_IDENTITY_META_KEYS, CORE_SNAPSHOT_META_KEY_PREFIXES, CORE_SNAPSHOT_META_KEYS,

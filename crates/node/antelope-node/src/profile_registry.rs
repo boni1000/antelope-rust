@@ -20,9 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antelope_chain::{
-    CodeCacheBinding, CodeCacheBindingError, CustomFeaturePolicy, FeatureRegistryError,
-    NativeActionRegistry, NativeActionRegistryError, ProfileNativeActionOverrides,
-    ProfileShipTables, ProtocolFeatureRegistry, ProtocolFeatureRegistryBuilder, ShipRegistryError,
+    ActionAdmissionRegistry, ActionAdmissionRegistryError, CodeCacheBinding, CodeCacheBindingError,
+    CustomFeaturePolicy, FeatureRegistryError, NativeActionRegistry, NativeActionRegistryError,
+    ProfileActionHooks, ProfileNativeActionOverrides, ProfileShipTables, ProtocolFeatureRegistry,
+    ProtocolFeatureRegistryBuilder, ShipRegistryError,
 };
 use antelope_primitives::{
     ChainSpec, Checksum256, MAX_PERSISTED_IDENTITY_STRING_LEN, PROFILE_INTERFACE_VERSION,
@@ -312,6 +313,14 @@ pub trait ProfileModule: Send + Sync {
     /// listener opens.
     fn native_action_overrides(&self) -> ProfileNativeActionOverrides;
 
+    /// Declares this profile's optional pre-dispatch action admission hook and post-execution
+    /// length-bounded, domain-separated receipt extension hook.
+    ///
+    /// Consensus-affecting hook: MUST be implemented explicitly by every profile module
+    /// ([`ProfileActionHooks::NONE`] for none; no silent default fallback to Spring). Validated
+    /// fail closed during [`ProfileRegistry::new`] before any store, directory, or listener opens.
+    fn action_hooks(&self) -> ProfileActionHooks;
+
     /// Chain HTTP routes (new routes and explicitly declared core `/v1/chain/*` overrides) and
     /// chain validation error rules served only while this profile is selected. Validated fail
     /// closed at startup by [`crate::http_routes::ChainRouteRegistry::build`]. Default: none.
@@ -375,6 +384,11 @@ impl ProfileModule for BuiltinSpringProfileModule {
         // Spring's 8 core native actions are owned by core's static `CORE_NATIVE_ACTIONS` table.
         ProfileNativeActionOverrides::NONE
     }
+
+    fn action_hooks(&self) -> ProfileActionHooks {
+        // Built-in Spring registers zero admission or receipt extension hooks.
+        ProfileActionHooks::NONE
+    }
 }
 
 /// Compact, copyable handle to a profile resolved once at startup from [`ProfileRegistry`].
@@ -388,6 +402,7 @@ pub struct ResolvedProfile {
     storage_schema: ProfileStorageSchema,
     ship_tables: ProfileShipTables,
     native_action_overrides: ProfileNativeActionOverrides,
+    action_hooks: ProfileActionHooks,
 }
 
 impl ResolvedProfile {
@@ -452,11 +467,19 @@ impl ResolvedProfile {
     /// without module SHiP tables serve the exact Spring ABI and table set.
     #[must_use]
     pub fn ship_registry(&self) -> ShipRegistry {
-        if self.ship_tables.is_empty() && self.storage_schema.tables.is_empty() {
+        if self.is_spring
+            || (self.ship_tables.is_empty()
+                && self.storage_schema.tables.is_empty()
+                && !self.action_hooks.has_receipt_extension())
+        {
             ShipRegistry::spring()
         } else {
-            ShipRegistry::build(&self.slot_map(), self.ship_tables)
-                .expect("profile SHiP tables validated at ProfileRegistry::new")
+            ShipRegistry::build_with_receipt_extension(
+                &self.slot_map(),
+                self.ship_tables,
+                self.action_hooks.has_receipt_extension(),
+            )
+            .expect("profile SHiP tables validated at ProfileRegistry::new")
         }
     }
 
@@ -481,6 +504,32 @@ impl ResolvedProfile {
                     self.native_action_overrides,
                 )
                 .expect("profile native action overrides validated at ProfileRegistry::new"),
+            )
+        }
+    }
+
+    /// Returns the static pre-dispatch action admission and receipt extension hooks validated when
+    /// this profile was registered ([`ProfileActionHooks::NONE`] on `"spring"`).
+    #[must_use]
+    pub const fn action_hooks(&self) -> ProfileActionHooks {
+        self.action_hooks
+    }
+
+    /// Builds this profile's immutable startup [`ActionAdmissionRegistry`]. Built-in `"spring"`
+    /// always returns the shared zero-hook core singleton.
+    #[must_use]
+    pub fn action_admission_registry(&self) -> Arc<ActionAdmissionRegistry> {
+        if self.is_spring {
+            ActionAdmissionRegistry::spring_shared()
+        } else {
+            Arc::new(
+                ActionAdmissionRegistry::from_profile_hooks(
+                    self.descriptor.profile_id,
+                    self.descriptor.module_version,
+                    self.slot_map(),
+                    self.action_hooks,
+                )
+                .expect("profile action hooks validated at ProfileRegistry::new"),
             )
         }
     }
@@ -794,6 +843,21 @@ pub enum ProfileRegistryError {
         #[source]
         source: Box<NativeActionRegistryError>,
     },
+    /// A profile module declared invalid action admission or receipt extension hooks.
+    #[error(
+        "profile '{profile_id}' ({module_name} v{module_version}) declared invalid action hooks: {source}"
+    )]
+    InvalidActionHooks {
+        /// Profile ID of the offending module.
+        profile_id: &'static str,
+        /// Module name.
+        module_name: &'static str,
+        /// Module version.
+        module_version: &'static str,
+        /// Underlying action admission registry error.
+        #[source]
+        source: Box<ActionAdmissionRegistryError>,
+    },
 }
 
 struct RegisteredProfile<'a> {
@@ -804,6 +868,7 @@ struct RegisteredProfile<'a> {
     base_feature_registry: Arc<ProtocolFeatureRegistry>,
     custom_feature_policy: CustomFeaturePolicy,
     native_action_registry: Arc<NativeActionRegistry>,
+    action_admission_registry: Arc<ActionAdmissionRegistry>,
 }
 
 /// Immutable startup registry mapping validated profile IDs to compiled-in [`ProfileModule`]s.
@@ -846,6 +911,7 @@ impl<'a> ProfileRegistry<'a> {
             storage_schema: ProfileStorageSchema::SPRING,
             ship_tables: ProfileShipTables::NONE,
             native_action_overrides: ProfileNativeActionOverrides::NONE,
+            action_hooks: ProfileActionHooks::NONE,
         };
         let mut entries = Vec::with_capacity(modules.len() + 1);
         let mut by_id = BTreeMap::new();
@@ -860,6 +926,7 @@ impl<'a> ProfileRegistry<'a> {
             base_feature_registry: ProtocolFeatureRegistry::spring_shared(),
             custom_feature_policy: BUILTIN_SPRING_MODULE.custom_feature_policy(),
             native_action_registry: NativeActionRegistry::spring_shared(),
+            action_admission_registry: ActionAdmissionRegistry::spring_shared(),
         });
         by_id.insert(SPRING_PROFILE_ID, 0);
         snapshot_schemas.push((SPRING_PROFILE_ID, ProfileSnapshotSchema::SPRING));
@@ -1003,6 +1070,22 @@ impl<'a> ProfileRegistry<'a> {
                 })?,
             );
 
+            let action_hooks = module.action_hooks();
+            let action_admission_registry = Arc::new(
+                ActionAdmissionRegistry::from_profile_hooks(
+                    desc.profile_id,
+                    desc.module_version,
+                    slot_map.clone(),
+                    action_hooks,
+                )
+                .map_err(|source| ProfileRegistryError::InvalidActionHooks {
+                    profile_id: desc.profile_id,
+                    module_name: desc.module_name,
+                    module_version: desc.module_version,
+                    source: Box::new(source),
+                })?,
+            );
+
             let idx = entries.len();
             let profile_index = u16::try_from(idx)
                 .map_err(|_| ProfileRegistryError::TooManyModules { max: max_modules })?;
@@ -1014,6 +1097,7 @@ impl<'a> ProfileRegistry<'a> {
                     storage_schema,
                     ship_tables,
                     native_action_overrides,
+                    action_hooks,
                 },
                 slot_map,
                 snapshot_registry: SnapshotSectionRegistry::spring(),
@@ -1021,6 +1105,7 @@ impl<'a> ProfileRegistry<'a> {
                 base_feature_registry,
                 custom_feature_policy,
                 native_action_registry,
+                action_admission_registry,
             });
             by_id.insert(desc.profile_id, idx);
             snapshot_schemas.push((desc.profile_id, snapshot_schema));
@@ -1122,6 +1207,27 @@ impl<'a> ProfileRegistry<'a> {
             });
         }
         Ok(Arc::clone(&entry.native_action_registry))
+    }
+
+    /// Returns the immutable startup-validated [`ActionAdmissionRegistry`] for a validated
+    /// [`ResolvedProfile`] handle (`"spring"` always returns the core zero-hook singleton).
+    pub fn action_admission_registry(
+        &self,
+        resolved: ResolvedProfile,
+    ) -> Result<Arc<ActionAdmissionRegistry>, ProfileRegistryError> {
+        let Some(entry) = self.entries.get(usize::from(resolved.profile_index)) else {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: resolved.descriptor.profile_id.to_owned(),
+            });
+        };
+        if entry.resolved != resolved {
+            return Err(ProfileRegistryError::ProfileHandleMismatch {
+                handle_profile_id: resolved.descriptor.profile_id,
+                spec_profile_id: entry.resolved.descriptor.profile_id.to_owned(),
+            });
+        }
+        Ok(Arc::clone(&entry.action_admission_registry))
     }
 
     /// Returns all compiled-in profile descriptors in deterministic registration order (always
@@ -1383,6 +1489,10 @@ mod tests {
 
         fn native_action_overrides(&self) -> ProfileNativeActionOverrides {
             ProfileNativeActionOverrides::NONE
+        }
+
+        fn action_hooks(&self) -> ProfileActionHooks {
+            ProfileActionHooks::NONE
         }
     }
 

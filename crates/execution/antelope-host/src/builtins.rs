@@ -36,8 +36,8 @@ use sha2::{Digest as Sha2Digest, Sha256, Sha512};
 
 use crate::backend::{HostBackend, HostError};
 use crate::bls12_381_ops::{
-    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum, bls_g2_add,
-    bls_g2_map, bls_g2_weighted_sum, bls_pairing,
+    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum_in_memory,
+    bls_g2_add, bls_g2_map, bls_g2_weighted_sum_in_memory, bls_pairing_in_memory,
 };
 use crate::bn254_ops::{alt_bn128_add, alt_bn128_mul, alt_bn128_pair};
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
@@ -86,6 +86,11 @@ pub(crate) fn check_no_aliasing(ranges: &[&Range<usize>]) -> Result<(), HostErro
         }
     }
     Ok(())
+}
+
+/// The part of `mem` a contract can address: `view.byte_len` bytes, never more than `mem` holds.
+fn accessible(mem: &[u8], view: LinearMemoryView) -> &[u8] {
+    &mem[..mem.len().min(view.byte_len as usize)]
 }
 
 /// Chunk size used by Spring's `hash_with_checktime` (`config::hashing_checktime_block_size`).
@@ -534,36 +539,6 @@ fn ripemd160_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20
     Ok(hasher.finalize().into())
 }
 
-fn wire_key_type_index(sig: &WireSignature) -> u32 {
-    match sig {
-        WireSignature::K1(_) => 0,
-        WireSignature::R1(_) => 1,
-        WireSignature::WebAuthn(_) => 2,
-        WireSignature::Em(_) => 3,
-        WireSignature::Ed(_) => 4,
-        WireSignature::MlDsa { .. } => 5,
-        WireSignature::Lms { .. } => 6,
-        WireSignature::MlDsa65 { .. } => 7,
-        WireSignature::FnDsa512 { .. } => 8,
-        WireSignature::FnDsa1024 { .. } => 9,
-    }
-}
-
-fn wire_pubkey_type_index(pk: &WirePublicKey) -> u32 {
-    match pk {
-        WirePublicKey::K1(_) => 0,
-        WirePublicKey::R1(_) => 1,
-        WirePublicKey::WebAuthn(_) => 2,
-        WirePublicKey::Em(_) => 3,
-        WirePublicKey::Ed(_) => 4,
-        WirePublicKey::MlDsa(_) => 5,
-        WirePublicKey::Lms(_) => 6,
-        WirePublicKey::MlDsa65(_) => 7,
-        WirePublicKey::FnDsa512(_) => 8,
-        WirePublicKey::FnDsa1024(_) => 9,
-    }
-}
-
 fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
     match pk {
         PublicKey::K1(bytes) => {
@@ -599,6 +574,12 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
                 reason: "invalid ED key length".to_owned(),
             })?;
             Ok(WirePublicKey::Ed(arr))
+        }
+        PublicKey::Tr(bytes) => {
+            let arr: [u8; 33] = bytes.as_slice().try_into().map_err(|_| HostError::Crypto {
+                reason: "invalid TR key length".to_owned(),
+            })?;
+            Ok(WirePublicKey::Tr(arr))
         }
         _ => Err(HostError::Crypto {
             reason: "unsupported recovered key type".to_owned(),
@@ -704,10 +685,10 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             None
         }
         IntrinsicId::RecoverKey => {
-            dispatch_recover_key(args, mem, view, &|| backend.num_supported_key_types())?
+            dispatch_recover_key(args, mem, view, &|tag| backend.is_key_type_enabled(tag))?
         }
         IntrinsicId::AssertRecoverKey => {
-            dispatch_assert_recover_key(args, mem, view, &|| backend.num_supported_key_types())?
+            dispatch_assert_recover_key(args, mem, view, &|tag| backend.is_key_type_enabled(tag))?
         }
         IntrinsicId::K1Recover => dispatch_k1_recover(args, mem, view)?,
         IntrinsicId::Sha3 => {
@@ -835,11 +816,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 96 {
                 -1
             } else {
-                bls_g1_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_g1_weighted_sum_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    pts_r,
+                    scs_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -856,11 +845,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 192 {
                 -1
             } else {
-                bls_g2_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_g2_weighted_sum_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    pts_r,
+                    scs_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -877,11 +874,19 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             let rc = if out_r.len() != 576 {
                 -1
             } else {
-                bls_pairing(&mem[g1_r], &mem[g2_r], n, &mut tmp, || {
-                    backend
-                        .check_deadline()
-                        .map_err(|_| HostError::DeadlineExceeded)
-                })?
+                bls_pairing_in_memory(
+                    backend.bls_count_size_check(),
+                    accessible(mem, view),
+                    g1_r,
+                    g2_r,
+                    n,
+                    &mut tmp,
+                    || {
+                        backend
+                            .check_deadline()
+                            .map_err(|_| HostError::DeadlineExceeded)
+                    },
+                )?
             };
             if rc == 0 {
                 mem[out_r].copy_from_slice(&tmp);
@@ -991,7 +996,7 @@ fn dispatch_recover_key(
     args: &[u64],
     mem: &mut [u8],
     view: LinearMemoryView,
-    num_supported_key_types: &dyn Fn() -> u32,
+    key_type_enabled: &dyn Fn(u32) -> bool,
 ) -> Result<Option<u64>, HostError> {
     let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -1005,8 +1010,8 @@ fn dispatch_recover_key(
     let wire_sig = WireSignature::fc_decode(&mut sig_reader).map_err(|e| HostError::Crypto {
         reason: format!("invalid packed signature: {e}"),
     })?;
-    let sig_which = wire_key_type_index(&wire_sig);
-    if sig_which >= num_supported_key_types() {
+    let sig_which = wire_sig.key_type_tag();
+    if !key_type_enabled(sig_which) {
         return Err(HostError::Crypto {
             reason: "Unactivated signature type used during recover_key".to_owned(),
         });
@@ -1105,7 +1110,7 @@ fn dispatch_assert_recover_key(
     args: &[u64],
     mem: &[u8],
     view: LinearMemoryView,
-    num_supported_key_types: &dyn Fn() -> u32,
+    key_type_enabled: &dyn Fn(u32) -> bool,
 ) -> Result<Option<u64>, HostError> {
     let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -1123,12 +1128,12 @@ fn dispatch_assert_recover_key(
     let wire_pub = WirePublicKey::fc_decode(&mut pub_reader).map_err(|e| HostError::Crypto {
         reason: format!("invalid packed public key: {e}"),
     })?;
-    if wire_key_type_index(&wire_sig) >= num_supported_key_types() {
+    if !key_type_enabled(wire_sig.key_type_tag()) {
         return Err(HostError::Crypto {
             reason: "Unactivated signature type used during assert_recover_key".to_owned(),
         });
     }
-    if wire_pubkey_type_index(&wire_pub) >= num_supported_key_types() {
+    if !key_type_enabled(wire_pub.key_type_tag()) {
         return Err(HostError::Crypto {
             reason: "Unactivated key type used when creating assert_recover_key".to_owned(),
         });
@@ -1305,6 +1310,8 @@ fn dispatch_fndsa_verify(
     let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&msg_r, &sig_r, &pk_r])?;
     if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
         return Err(err_msg_cap(
             "fndsa_verify",
@@ -1345,6 +1352,8 @@ fn dispatch_lms_verify(
     let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&msg_r, &sig_r, &pk_r])?;
     if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
         return Err(err_msg_cap(
             "lms_verify",
@@ -1418,6 +1427,8 @@ pub(crate) fn dispatch_schnorr_bip340_verify<B: HostBackend>(
     let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
     if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
         return Err(err_msg_cap(
             "schnorr_bip340_verify",
@@ -1437,6 +1448,9 @@ pub(crate) fn dispatch_schnorr_bip340_verify<B: HostBackend>(
 }
 
 /// Direct numeric-ID dispatch helper for `env.p256_verify` (zero per-call string matching).
+///
+/// Returns `0` on a valid signature and `-1` otherwise, like `ed25519_verify` and
+/// ModernCryptoV2.
 #[inline]
 pub(crate) fn dispatch_p256_verify<B: HostBackend>(
     args: &[u64],
@@ -1450,6 +1464,8 @@ pub(crate) fn dispatch_p256_verify<B: HostBackend>(
     let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
     let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
     let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+    // Spring `core_precondition`: no two non-empty spans may overlap, read-only or not.
+    check_no_aliasing(&[&first_r, &sig_r, &pub_r])?;
     backend
         .check_deadline()
         .map_err(|_| HostError::DeadlineExceeded)?;
@@ -1462,7 +1478,7 @@ pub(crate) fn dispatch_p256_verify<B: HostBackend>(
     } else {
         verify_p256_ecdsa(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
     };
-    Ok(Some(u64::from(ok)))
+    Ok(Some(if ok { 0 } else { u64::from((-1i32) as u32) }))
 }
 
 /// Dispatches cross-chain cryptographic verification intrinsics
@@ -1478,9 +1494,12 @@ pub(crate) fn dispatch_p256_verify<B: HostBackend>(
 ///   strict Ed25519 signature and **`-1`** (`u64::from((-1i32) as u32)`) on invalid signature,
 ///   wrong sizes, small-order/non-canonical encodings, or `msg_len > 64 KiB` (never traps on
 ///   oversized messages).
-/// - `schnorr_bip340_verify` / `p256_verify`:
-///   return `1` on valid, `0` on invalid/wrong-length/high-S/off-curve, and trap on OOB pointers
-///   or oversized `schnorr_bip340_verify` message buffer (`> 64 KiB`).
+/// - `p256_verify(digest_ptr, 32, sig_ptr, 64, pub_ptr, 33 | 65) -> i32`: returns **`0`** on a
+///   valid signature (high `s` included, as in RIP-7212) and **`-1`** on an invalid signature,
+///   wrong sizes or an off-curve key; traps on OOB pointers and overlapping spans.
+/// - `schnorr_bip340_verify`:
+///   returns `1` on valid, `0` on invalid/wrong-length/off-curve, and traps on OOB pointers
+///   or an oversized message buffer (`> 64 KiB`).
 #[inline(never)]
 pub fn try_dispatch_modern_crypto<B: HostBackend>(
     symbol: &str,
@@ -2433,9 +2452,9 @@ mod tests {
                 &[
                     0,
                     (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64,
-                    0,
+                    70_000,
                     FNDSA512_SIGNATURE_LEN as u64,
-                    0,
+                    71_000,
                     FNDSA512_PUBLIC_KEY_LEN as u64,
                 ],
                 &mut big_mem,
@@ -2444,6 +2463,46 @@ mod tests {
             ),
             Err(HostError::Crypto { .. })
         ));
+        // Overlapping spans trap before any length rule, for each pair of arguments.
+        for name in ["mldsa_verify", "fndsa_verify", "lms_verify"] {
+            let extra: &[u64] = if name == "mldsa_verify" {
+                &[90_000, 0]
+            } else {
+                &[]
+            };
+            for (msg, sig, pk) in [
+                (
+                    (0, (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64),
+                    (0, 64),
+                    (0, 32),
+                ),
+                ((0, 32), (16, 64), (1000, 32)),
+                ((0, 32), (1000, 64), (1063, 32)),
+                ((1031, 32), (2000, 64), (1000, 32)),
+            ] {
+                let mut args = vec![msg.0, msg.1];
+                args.extend_from_slice(extra);
+                args.extend_from_slice(&[sig.0, sig.1, pk.0, pk.1]);
+                assert!(
+                    matches!(
+                        try_dispatch_crypto(name, &args, &mut big_mem, big_view, &backend),
+                        Err(HostError::Execution { .. })
+                    ),
+                    "{name} {args:?}"
+                );
+            }
+            // Adjacent spans do not overlap.
+            let mut args = vec![0, 32];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&[32, 64, 96, 32]);
+            assert!(
+                !matches!(
+                    try_dispatch_crypto(name, &args, &mut big_mem, big_view, &backend),
+                    Err(HostError::Execution { .. })
+                ),
+                "{name} {args:?}"
+            );
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub(super) struct ReplayController<'a, B: FinalizedBackend> {
     need_tx_access_log: bool,
     ship_table_registry: Arc<ShipTableRegistry>,
     native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+    action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
 }
 
 impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
@@ -49,6 +50,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
         feature_registry: Arc<ProtocolFeatureRegistry>,
         ship_table_registry: Arc<ShipTableRegistry>,
         native_action_registry: Arc<antelope_chain::NativeActionRegistry>,
+        action_admission_registry: Arc<antelope_chain::ActionAdmissionRegistry>,
         code_binding: CodeCacheBinding,
         cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
@@ -76,6 +78,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 .set_code_cache_binding(code_binding.clone())
                 .context("failed binding legacy replay executor compiled-code cache")?;
             executor.set_native_action_registry(Arc::clone(&native_action_registry));
+            executor.set_action_admission_registry(Arc::clone(&action_admission_registry));
             executor.set_contracts_console(cfg.contracts_console);
             executor.set_capture_tx_access_log(need_tx_access_log);
             state.set_capture_last_write_set(need_deltas);
@@ -97,6 +100,8 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                 .context("failed binding Savanna replay controller compiled-code cache")?;
             ctrl.set_native_action_registry(Arc::clone(&native_action_registry))
                 .context("failed binding Savanna replay controller native action registry")?;
+            ctrl.set_action_admission_registry(Arc::clone(&action_admission_registry))
+                .context("failed binding Savanna replay controller action admission registry")?;
             Self::savanna(
                 ctrl,
                 cfg,
@@ -114,6 +119,7 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
             need_tx_access_log,
             ship_table_registry,
             native_action_registry,
+            action_admission_registry,
         })
     }
 
@@ -271,6 +277,10 @@ impl<'a, B: FinalizedBackend + Send> ReplayController<'a, B> {
                     .context("failed binding post-handoff Savanna replay compiled-code cache")?;
                 ctrl.set_native_action_registry(Arc::clone(&self.native_action_registry))
                     .context("failed binding post-handoff Savanna replay native action registry")?;
+                ctrl.set_action_admission_registry(Arc::clone(&self.action_admission_registry))
+                    .context(
+                        "failed binding post-handoff Savanna replay action admission registry",
+                    )?;
                 self.phase = Some(Self::savanna(
                     ctrl,
                     self.cfg,
@@ -617,6 +627,9 @@ custom_features = []
             fn native_action_overrides(&self) -> antelope_chain::ProfileNativeActionOverrides {
                 antelope_chain::ProfileNativeActionOverrides::NONE
             }
+            fn action_hooks(&self) -> antelope_chain::ProfileActionHooks {
+                antelope_chain::ProfileActionHooks::NONE
+            }
         }
         let profile_registry = crate::profile_registry::ProfileRegistry::new(&[&TestV0Module])?;
         let resolved_profile = profile_registry.resolve_spec(&spec)?;
@@ -634,6 +647,8 @@ custom_features = []
         )?;
         producer.set_code_cache_binding(tv0_binding.clone())?;
         producer.set_ship_table_registry(Arc::clone(resolved_profile.ship_registry().tables()))?;
+        producer.set_native_action_registry(resolved_profile.native_action_registry())?;
+        producer.set_action_admission_registry(resolved_profile.action_admission_registry())?;
         let mut signer = LocalKeyStore::new();
         signer.insert_block_key(key.clone());
         let produced = producer.produce_block(
@@ -693,6 +708,7 @@ custom_features = []
             Arc::clone(&feature_registry),
             ShipTableRegistry::spring_shared(),
             resolved_profile.native_action_registry(),
+            resolved_profile.action_admission_registry(),
             CodeCacheBinding::spring_builtin(),
             None,
         )
@@ -714,6 +730,7 @@ custom_features = []
             feature_registry,
             ShipTableRegistry::spring_shared(),
             resolved_profile.native_action_registry(),
+            resolved_profile.action_admission_registry(),
             tv0_binding.clone(),
             Some(cache_dir.path().to_path_buf()),
         )?;

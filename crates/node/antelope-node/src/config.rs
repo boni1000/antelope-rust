@@ -22,8 +22,9 @@ use antelope_chain::{
     DEFAULT_DISABLE_SUBJECTIVE_P2P_BILLING, DEFAULT_GREYLIST_LIMIT,
     DEFAULT_SUBJECTIVE_ACCOUNT_DECAY_TIME_MINUTES, DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES,
     DEFAULT_SUBJECTIVE_ACCOUNT_MAX_FAILURES_WINDOW_SIZE, DEFAULT_SUBJECTIVE_CPU_LEEWAY_US,
-    ExecutionTier, ResourceGreylist, SubjectiveBillingConfig, TransactionFilterLists,
-    parse_action_blacklist_entry, parse_filter_name, parse_filter_public_key,
+    ExecutionTier, PriorityLaneLimits, ResourceGreylist, SubjectiveBillingConfig,
+    TransactionFilterLists, parse_action_blacklist_entry, parse_filter_name,
+    parse_filter_public_key,
 };
 #[cfg(test)]
 use antelope_primitives::ChainSpec;
@@ -54,6 +55,15 @@ use crate::logging::{
 use crate::node_runtime::{DEFAULT_LIGHT_PROOF_CACHE_BLOCKS, MAX_LIGHT_PROOF_CACHE_BLOCKS};
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
+pub use crate::page_cache::{
+    DEFAULT_EVICT_SEALED_PAGE_CACHE, DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES,
+    DEFAULT_KEEP_RECENT_SEALED_SEGMENTS, MIN_KEEP_RECENT_PAGE_CACHE_BYTES, SealedPageCachePolicy,
+};
+use crate::priority_lane::{
+    DEFAULT_PRIORITY_CPU_SHARE_PCT, DEFAULT_PRIORITY_MAX_RULES, DEFAULT_PRIORITY_MAX_TRX_CPU_US,
+    DEFAULT_PRIORITY_MAX_TRXS_PER_ACCOUNT, DEFAULT_PRIORITY_NET_SHARE_PCT, MAX_PRIORITY_MAX_RULES,
+    PriorityLaneConfig,
+};
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{
@@ -83,6 +93,10 @@ pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 30;
 
 /// Default P2P keepalive ping interval in milliseconds (Spring `p2p-keepalive-interval-ms`).
 pub const DEFAULT_P2P_KEEPALIVE_INTERVAL_MS: u64 = 10_000;
+
+/// Default inbound per-peer P2P message rate limit (`msg/s`; `0` disables the limit).
+pub const DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER: u32 =
+    crate::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER;
 
 /// Default number of Savanna vote verification threads for producer and finalizer nodes
 /// (Spring `vote-threads`, `config::default_vote_thread_pool_size`). Pure followers default to
@@ -255,6 +269,11 @@ pub struct NodeConfigSection {
     pub contracts_console: Option<bool>,
     /// Enable rolling SHA-256 finalized state commitment hook (`RollingSha256CommitmentHook`).
     pub state_commitment_hook: Option<bool>,
+    /// Opt-in periodic/idle Linux/glibc `malloc_trim(0)` executed strictly off the chain writer
+    /// thread after a `60s` quiet dwell following burst drain and rate-limited to `>= 60s`
+    /// intervals (default `false`; off by default on producers because `malloc_trim(0)` acquires
+    /// glibc arena locks).
+    pub allocator_trim_enabled: Option<bool>,
     /// Directory for the unfinalized reversible-block WAL spillover (default:
     /// `<data_dir>/reversible-wal`). Must be private to this node.
     pub reversible_wal_dir: Option<PathBuf>,
@@ -362,6 +381,12 @@ pub struct P2pConfigSection {
     /// (Spring `p2p-keepalive-interval-ms`, default 10000). A peer that sends nothing for twice
     /// this long is disconnected, as Spring's heartbeat timeout does.
     pub keepalive_interval_ms: Option<u64>,
+    /// Inbound per-peer token-bucket rate limit in messages per second (default 500). Solicited
+    /// sync blocks are exempt; relayed transactions, unsolicited blocks, and Savanna votes consume
+    /// tokens. Raise the limit on busy chains with bursts above 500 messages/second per peer.
+    /// `0` disables the limit for every inbound peer on the listener (only for private or trusted
+    /// peering such as a sentry-to-producer link).
+    pub max_messages_per_sec_per_peer: Option<u32>,
     /// Simultaneous inbound connections allowed from one host (an IPv4 address or an IPv6
     /// `/64`; default 8, `0` = no cap). Loopback is exempt. Raise it, or set `0`, when inbound
     /// peers reach this node through a proxy or NAT on another host.
@@ -437,17 +462,53 @@ pub struct HttpConfigSection {
     /// Rows `get_currency_balance` and `get_currency_stats` may scan in one request (default
     /// `100000`, must be `>= 1`; PRR-045). `get_accounts_by_authorizers` uses an index (PRR-044).
     pub max_scanned_rows: Option<u64>,
-    /// Where HTTP chain reads come from: `"head"` (default, on the chain writer) or
-    /// `"irreversible"` (Spring `read-mode = irreversible` for API reads: finalized state,
-    /// off the chain writer; needs the mdbx or redb backend; PRR-045).
+    /// Where HTTP chain reads come from and whether accepted pending transaction writes stay
+    /// applied: `"head"` (default, head state on the chain writer; rolls back speculative runs),
+    /// `"speculative"` (strictly opt-in Spring `read-mode = speculative`: keeps accepted pending
+    /// writes applied for dependent transactions and serves HTTP reads from the pending block), or
+    /// `"irreversible"` (Spring `read-mode = irreversible` for API reads: finalized
+    /// state, off the chain writer; needs the mdbx or redb backend; PRR-045).
     pub read_mode: Option<crate::read_view::HttpReadMode>,
     /// Reads that may hold a pinned finalized snapshot at once in `irreversible` read mode
     /// (default `8`, `1..=31`; PRR-045).
     pub read_view_concurrency: Option<u32>,
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
     /// action-proof cache (`GET/POST /v1/chain/get_light_bootstrap`,
-    /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `1..=100000`).
+    /// `POST /v1/chain/get_action_proof`; default `18000`, valid range `0..=100000`,
+    /// `0` disables caching).
     pub light_proof_cache_blocks: Option<usize>,
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/send_transaction2`
+    /// (`retry_trx = true`; Spring `transaction-retry-max-storage-size-gb`; default `0` = off).
+    /// Refused at startup on producer nodes or when `read_mode = "irreversible"`.
+    pub transaction_retry_max_storage_size_gb: Option<u64>,
+    /// Minimum interval in seconds between P2P re-broadcasts of unseen retry transactions
+    /// (Spring `transaction-retry-interval-sec`; default `20`, must be `>= 20`).
+    pub transaction_retry_interval_sec: Option<u32>,
+    /// Maximum transaction expiration horizon in seconds accepted by `retry_trx = true`
+    /// (Spring `transaction-retry-max-expiration-sec`; default `120`, must be `> interval` when
+    /// retry is enabled).
+    pub transaction_retry_max_expiration_sec: Option<u32>,
+    /// Finality-stall timeout in seconds for already-included retry transactions awaiting LIB or
+    /// `retry_trx_num_blocks` confirmation (default `300`, must be `>= 30` when retry is enabled;
+    /// emits HTTP `408` `deadline_exception`, never `3040005 expired_tx_exception`).
+    pub transaction_retry_included_stall_timeout_sec: Option<u32>,
+    /// Maximum concurrently held HTTP retry waiters / tracked retry transactions (default `1024`,
+    /// must be `>= 1` when retry is enabled).
+    pub transaction_retry_max_waiters: Option<usize>,
+    /// Maximum concurrently held HTTP retry waiters per canonical socket client IP address
+    /// (default `0` = disabled / bounded by `transaction_retry_max_waiters`; leave `0` behind a
+    /// reverse proxy and set a positive cap only for direct client connections).
+    pub transaction_retry_max_waiters_per_ip: Option<usize>,
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/get_transaction_status`
+    /// (Spring `transaction-finality-status-max-storage-size-gb`; default `0` = disabled;
+    /// `> 0` enables on any node role and read mode, including producers and `irreversible`).
+    pub transaction_finality_status_max_storage_size_gb: Option<u64>,
+    /// Retention duration in seconds for tracked in-block transactions
+    /// (Spring `transaction-finality-status-success-duration-sec`; default `180`).
+    pub transaction_finality_status_success_duration_sec: Option<u64>,
+    /// Retention duration in seconds for tracked non-in-block transactions
+    /// (Spring `transaction-finality-status-failure-duration-sec`; default `180`).
+    pub transaction_finality_status_failure_duration_sec: Option<u64>,
 }
 
 impl fmt::Debug for HttpConfigSection {
@@ -480,6 +541,42 @@ impl fmt::Debug for HttpConfigSection {
             .field("read_mode", &self.read_mode)
             .field("read_view_concurrency", &self.read_view_concurrency)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field(
+                "transaction_retry_max_storage_size_gb",
+                &self.transaction_retry_max_storage_size_gb,
+            )
+            .field(
+                "transaction_retry_interval_sec",
+                &self.transaction_retry_interval_sec,
+            )
+            .field(
+                "transaction_retry_max_expiration_sec",
+                &self.transaction_retry_max_expiration_sec,
+            )
+            .field(
+                "transaction_retry_included_stall_timeout_sec",
+                &self.transaction_retry_included_stall_timeout_sec,
+            )
+            .field(
+                "transaction_retry_max_waiters",
+                &self.transaction_retry_max_waiters,
+            )
+            .field(
+                "transaction_retry_max_waiters_per_ip",
+                &self.transaction_retry_max_waiters_per_ip,
+            )
+            .field(
+                "transaction_finality_status_max_storage_size_gb",
+                &self.transaction_finality_status_max_storage_size_gb,
+            )
+            .field(
+                "transaction_finality_status_success_duration_sec",
+                &self.transaction_finality_status_success_duration_sec,
+            )
+            .field(
+                "transaction_finality_status_failure_duration_sec",
+                &self.transaction_finality_status_failure_duration_sec,
+            )
             .finish()
     }
 }
@@ -925,6 +1022,19 @@ pub struct StorageConfigSection {
     /// Background polling interval in seconds for the disk free-space guard (`1..=3600`,
     /// default `10`).
     pub disk_check_interval_secs: Option<u64>,
+    /// Advise Linux `POSIX_FADV_DONTNEED` on durably synced block-log and SHiP data files
+    /// (active synced prefix behind `keep_recent_page_cache_bytes`, sealed segments older than
+    /// `keep_recent_sealed_segments`, and cold cross-filesystem archive copies; default `false`
+    /// opt-in; compiled zero-syscall no-op on non-Linux targets).
+    pub evict_sealed_page_cache: Option<bool>,
+    /// Number of most recently sealed archive segments per store kept warm in Linux page cache
+    /// before advising their remaining suffix (default `2`; `0` advises immediately upon seal
+    /// after `sync_all()`).
+    pub keep_recent_sealed_segments: Option<usize>,
+    /// Trailing byte window at the tip of each active block-log or SHiP data file kept warm in
+    /// Linux page cache before incrementally advising older durably synced pages (default
+    /// `67108864` = `64 MiB`; minimum `1048576` = `1 MiB`).
+    pub keep_recent_page_cache_bytes: Option<u64>,
 }
 
 /// Multi-format `[blocks]`, `[ship]`, and `[storage]` runtime storage configuration consumed by
@@ -1003,8 +1113,10 @@ pub struct NodeStorageConfig {
     /// cap and no `4x` live-overlay hard error; non-zero re-enables that guard).
     pub reversible_max_resident_bytes: u64,
     /// Recent canonical blocks retained in the in-memory Savanna light-client bootstrap &
-    /// action-proof cache (default `18_000`, valid range `1..=100_000`).
+    /// action-proof cache (default `18_000`, valid range `0..=100_000`; `0` disables caching).
     pub light_proof_cache_blocks: usize,
+    /// Opt-in off-writer Linux/glibc `malloc_trim(0)` maintenance task (default `false`).
+    pub allocator_trim_enabled: bool,
     /// Maximum MDBX virtual memory-map ceiling in GiB (default `1024` on 64-bit; `>= 1`).
     pub mdbx_max_size_gb: u64,
     /// MDBX incremental runtime growth step in MiB (default `64`; `>= 1`).
@@ -1027,6 +1139,9 @@ pub struct NodeStorageConfig {
     /// in [`Self::default`] (programmatic callers/unit tests); `antelope-node run` populates
     /// [`DiskGuardConfig::default`] (`98.0%`, `4.0` GiB, `10` s) via `resolve_run_options`.
     pub disk_guard: DiskGuardConfig,
+    /// Best-effort Linux `POSIX_FADV_DONTNEED` page-cache eviction policy for sealed block-log
+    /// and SHiP archive segments.
+    pub sealed_page_cache: SealedPageCachePolicy,
 }
 
 impl Default for NodeStorageConfig {
@@ -1064,6 +1179,7 @@ impl Default for NodeStorageConfig {
             reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
             reversible_max_resident_bytes: DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
             light_proof_cache_blocks: DEFAULT_LIGHT_PROOF_CACHE_BLOCKS,
+            allocator_trim_enabled: false,
             mdbx_max_size_gb: DEFAULT_MDBX_MAX_SIZE_GB,
             mdbx_growth_step_mb: DEFAULT_MDBX_GROWTH_STEP_MB,
             snapshot_sort_memory_mb: DEFAULT_SNAPSHOT_SORT_MEMORY_MB,
@@ -1073,6 +1189,7 @@ impl Default for NodeStorageConfig {
             hot_row_cache_max_entry_bytes: DEFAULT_L1_MAX_ENTRY_BYTES,
             hot_row_cache_negative_pct: DEFAULT_L1_NEGATIVE_PCT,
             disk_guard: DiskGuardConfig::disabled(),
+            sealed_page_cache: SealedPageCachePolicy::default(),
         }
     }
 }
@@ -1483,6 +1600,63 @@ pub struct SnapshotsConfigSection {
     pub interval_blocks: Option<u64>,
 }
 
+/// `[producer.priority_lane]`: opt-in producer priority lane, Phase 1 (`docs/priority-lane.md`).
+/// The section's presence turns the lane on; `contract` is then required.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PriorityLaneConfigSection {
+    /// Account whose `priorules` table (scope = the account) holds the rules.
+    pub contract: Option<String>,
+    /// Most rows the table may hold (`1..=1000`, default `256`); a larger table is ignored.
+    pub max_rules: Option<u32>,
+    /// Share of each block's CPU budget the lane may take, in percent (`1..=50`, default `25`).
+    pub cpu_share_pct: Option<u8>,
+    /// Share of each block's NET limit the lane may take, in percent (`1..=50`, default `25`).
+    pub net_share_pct: Option<u8>,
+    /// CPU cap of one lane transaction in microseconds (`>= 500`, default `5000`). An attempt
+    /// that runs into it is undone, charged to its accounts and goes back to FIFO.
+    pub max_trx_cpu_us: Option<u64>,
+    /// Lane transactions one account may have in one block (`>= 1`, default `16`).
+    pub max_trxs_per_account: Option<u32>,
+}
+
+impl PriorityLaneConfigSection {
+    /// Validates the section into the runtime configuration.
+    pub fn resolve(&self) -> Result<PriorityLaneConfig> {
+        let raw_contract = self
+            .contract
+            .as_deref()
+            .context("[producer.priority_lane].contract is required")?;
+        let contract = parse_filter_name("priority_lane.contract", raw_contract)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let max_rules = self.max_rules.unwrap_or(DEFAULT_PRIORITY_MAX_RULES);
+        anyhow::ensure!(
+            (1..=MAX_PRIORITY_MAX_RULES).contains(&max_rules),
+            "[producer.priority_lane].max_rules ({max_rules}) must be in 1..={MAX_PRIORITY_MAX_RULES}"
+        );
+        let max_trxs_per_account = self
+            .max_trxs_per_account
+            .unwrap_or(DEFAULT_PRIORITY_MAX_TRXS_PER_ACCOUNT);
+        anyhow::ensure!(
+            max_trxs_per_account >= 1,
+            "[producer.priority_lane].max_trxs_per_account must be >= 1"
+        );
+        let limits = PriorityLaneLimits::new(
+            self.cpu_share_pct.unwrap_or(DEFAULT_PRIORITY_CPU_SHARE_PCT),
+            self.net_share_pct.unwrap_or(DEFAULT_PRIORITY_NET_SHARE_PCT),
+            self.max_trx_cpu_us
+                .unwrap_or(DEFAULT_PRIORITY_MAX_TRX_CPU_US),
+        )
+        .map_err(|e| anyhow::anyhow!("[producer.priority_lane]: {e}"))?;
+        Ok(PriorityLaneConfig {
+            contract,
+            max_rules,
+            max_trxs_per_account,
+            limits,
+        })
+    }
+}
+
 /// `[producer]` section of an `antelope-node` TOML configuration file.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1504,6 +1678,10 @@ pub struct ProducerConfigSection {
     /// Allow block production even when head is stale or trailing peers (Spring
     /// `enable-stale-production`; default `false`).
     pub enable_stale_production: Option<bool>,
+    /// Keep accepted signed pending transaction writes strictly inside an active local production
+    /// window so dependent pending transactions enter the pool even in default
+    /// `[http].read_mode = "head"` (default `false`).
+    pub speculative_pending_writes: Option<bool>,
     /// Maximum pending transactions retained in the mempool.
     pub max_mempool_trxs: Option<usize>,
     /// Spring `produce-block-offset-ms` (default `450`): the last block of a round is released
@@ -1523,6 +1701,14 @@ pub struct ProducerConfigSection {
     /// Pause local block production (never validation) while `head - LIB` exceeds this many
     /// blocks (Spring `max-reversible-blocks`; default `3600`, `0` disables the check).
     pub max_reversible_blocks: Option<u32>,
+    /// Spring `max-block-cpu-usage-threshold-us` (default `5000`, `0` disables): once a
+    /// transaction could not fit in the block being produced and less than this much block CPU
+    /// is left, no further transaction is started in that block. Must be below one block
+    /// interval, checked against the chain spec at startup.
+    pub max_block_cpu_usage_threshold_us: Option<u32>,
+    /// Spring `max-block-net-usage-threshold-bytes` (default `1024`, `0` disables): the same
+    /// for the block NET left.
+    pub max_block_net_usage_threshold_bytes: Option<u32>,
     /// Spring `max-transaction-time` in milliseconds for speculative transactions (default `30`;
     /// a negative value means unlimited; `0` is rejected).
     pub max_transaction_time_ms: Option<i32>,
@@ -1558,6 +1744,8 @@ pub struct ProducerConfigSection {
     pub subjective_account_max_failures_window_size: Option<u32>,
     /// Spring `subjective-account-decay-time-minutes` (`>= 1`, default `1440`).
     pub subjective_account_decay_time_minutes: Option<u32>,
+    /// Opt-in producer priority lane (`[producer.priority_lane]`).
+    pub priority_lane: Option<PriorityLaneConfigSection>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -1576,6 +1764,10 @@ impl fmt::Debug for ProducerConfigSection {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "speculative_pending_writes",
+                &self.speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -1586,6 +1778,14 @@ impl fmt::Debug for ProducerConfigSection {
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field(
+                "max_block_cpu_usage_threshold_us",
+                &self.max_block_cpu_usage_threshold_us,
+            )
+            .field(
+                "max_block_net_usage_threshold_bytes",
+                &self.max_block_net_usage_threshold_bytes,
+            )
             .field("max_transaction_time_ms", &self.max_transaction_time_ms)
             .field("actor_whitelist", &self.actor_whitelist)
             .field("actor_blacklist", &self.actor_blacklist)
@@ -1624,6 +1824,7 @@ impl fmt::Debug for ProducerConfigSection {
                 "subjective_account_decay_time_minutes",
                 &self.subjective_account_decay_time_minutes,
             )
+            .field("priority_lane", &self.priority_lane)
             .finish()
     }
 }
@@ -1735,6 +1936,7 @@ pub struct RunCliOverrides {
     pub p2p_suppress_tx_gossip: Option<bool>,
     pub p2p_tx_isolated_peers: Vec<String>,
     pub p2p_keepalive_interval_ms: Option<u64>,
+    pub p2p_max_messages_per_sec_per_peer: Option<u32>,
     pub vote_threads: Option<u16>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
@@ -1778,6 +1980,7 @@ pub struct RunCliOverrides {
     pub producer_api_token: Option<String>,
     pub start_paused: Option<bool>,
     pub enable_stale_production: Option<bool>,
+    pub producer_speculative_pending_writes: Option<bool>,
     pub max_mempool_trxs: Option<usize>,
     pub produce_block_offset_ms: Option<u32>,
     pub production_pause_vote_timeout_ms: Option<u32>,
@@ -1810,6 +2013,16 @@ pub struct RunCliOverrides {
     pub http_max_scanned_rows: Option<u64>,
     pub http_read_mode: Option<crate::read_view::HttpReadMode>,
     pub light_proof_cache_blocks: Option<usize>,
+    pub transaction_retry_max_storage_size_gb: Option<u64>,
+    pub transaction_retry_interval_sec: Option<u32>,
+    pub transaction_retry_max_expiration_sec: Option<u32>,
+    pub transaction_retry_included_stall_timeout_sec: Option<u32>,
+    pub transaction_retry_max_waiters: Option<usize>,
+    pub transaction_retry_max_waiters_per_ip: Option<usize>,
+    pub transaction_finality_status_max_storage_size_gb: Option<u64>,
+    pub transaction_finality_status_success_duration_sec: Option<u64>,
+    pub transaction_finality_status_failure_duration_sec: Option<u64>,
+    pub allocator_trim_enabled: Option<bool>,
     pub log_format: Option<LogFormat>,
     pub log_filter: Option<String>,
     pub log_file: Option<PathBuf>,
@@ -1866,6 +2079,10 @@ impl fmt::Debug for RunCliOverrides {
             .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
             .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("p2p_keepalive_interval_ms", &self.p2p_keepalive_interval_ms)
+            .field(
+                "p2p_max_messages_per_sec_per_peer",
+                &self.p2p_max_messages_per_sec_per_peer,
+            )
             .field("vote_threads", &self.vote_threads)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
@@ -1904,6 +2121,10 @@ impl fmt::Debug for RunCliOverrides {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "producer_speculative_pending_writes",
+                &self.producer_speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -1969,6 +2190,43 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("http_read_mode", &self.http_read_mode)
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field(
+                "transaction_retry_max_storage_size_gb",
+                &self.transaction_retry_max_storage_size_gb,
+            )
+            .field(
+                "transaction_retry_interval_sec",
+                &self.transaction_retry_interval_sec,
+            )
+            .field(
+                "transaction_retry_max_expiration_sec",
+                &self.transaction_retry_max_expiration_sec,
+            )
+            .field(
+                "transaction_retry_included_stall_timeout_sec",
+                &self.transaction_retry_included_stall_timeout_sec,
+            )
+            .field(
+                "transaction_retry_max_waiters",
+                &self.transaction_retry_max_waiters,
+            )
+            .field(
+                "transaction_retry_max_waiters_per_ip",
+                &self.transaction_retry_max_waiters_per_ip,
+            )
+            .field(
+                "transaction_finality_status_max_storage_size_gb",
+                &self.transaction_finality_status_max_storage_size_gb,
+            )
+            .field(
+                "transaction_finality_status_success_duration_sec",
+                &self.transaction_finality_status_success_duration_sec,
+            )
+            .field(
+                "transaction_finality_status_failure_duration_sec",
+                &self.transaction_finality_status_failure_duration_sec,
+            )
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
             .field("log_file", &self.log_file)
@@ -2039,6 +2297,8 @@ pub struct ResolvedRunOptions {
     pub p2p_tx_isolated_peers: Vec<String>,
     /// Spring `p2p-keepalive-interval-ms` (always > 0).
     pub p2p_keepalive_interval_ms: u64,
+    /// Inbound per-peer token-bucket rate limit in messages per second (`0` = disabled).
+    pub p2p_max_messages_per_sec_per_peer: u32,
     /// Per-host limits on inbound P2P connections (`[p2p].max_peers_per_host`,
     /// `misbehavior_cooldown_secs`, `misbehavior_cooldown_max_secs`).
     pub p2p_inbound_admission: crate::p2p_admission::InboundAdmissionConfig,
@@ -2088,6 +2348,7 @@ pub struct ResolvedRunOptions {
     pub producer_api_token: Option<String>,
     pub start_paused: bool,
     pub enable_stale_production: bool,
+    pub producer_speculative_pending_writes: bool,
     pub max_mempool_trxs: usize,
     pub produce_block_offset_ms: u32,
     pub production_pause_vote_timeout_ms: u32,
@@ -2095,6 +2356,11 @@ pub struct ResolvedRunOptions {
     pub produce_time_offset_us: i32,
     pub last_block_time_offset_us: i32,
     pub max_reversible_blocks: u32,
+    /// When block production treats the block being built as full (Spring
+    /// `max-block-cpu-usage-threshold-us` / `max-block-net-usage-threshold-bytes`).
+    pub block_exhausted_thresholds: antelope_chain::BlockExhaustedThresholds,
+    /// Opt-in producer priority lane (`[producer.priority_lane]`).
+    pub priority_lane: Option<PriorityLaneConfig>,
     pub reversible_wal_dir: Option<PathBuf>,
     pub reversible_max_in_memory_blocks: u32,
     pub reversible_max_resident_bytes: u64,
@@ -2119,8 +2385,14 @@ pub struct ResolvedRunOptions {
     pub light_webtransport: Option<crate::light_webtransport::LightWebTransportConfig>,
     /// Additional browser origin allowed for light stream connections and discovery.
     pub light_stream_allowed_origin: Option<String>,
-    /// `[http] light_proof_cache_blocks` (`1..=100000`, default `18000`).
+    /// `[http] light_proof_cache_blocks` (`0..=100000`, default `18000`; `0` disables caching).
     pub light_proof_cache_blocks: usize,
+    /// Resolved `[http]` transaction retry settings (`send_transaction2` `retry_trx = true`).
+    pub trx_retry: crate::trx_retry::TrxRetryConfig,
+    /// Resolved `[http]` transaction finality status settings (`get_transaction_status`).
+    pub trx_finality_status: crate::trx_finality_status::TrxFinalityStatusConfig,
+    /// `[node] allocator_trim_enabled` (default `false`; opt-in off-writer Linux/glibc arena trim).
+    pub allocator_trim_enabled: bool,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
     pub log_format: LogFormat,
     /// Explicit CLI `--log-filter` directive (highest precedence over `RUST_LOG` and TOML).
@@ -2149,6 +2421,8 @@ pub struct ResolvedRunOptions {
     pub hot_row_cache_negative_pct: u8,
     /// Resolved `[storage]` proactive disk free-space shutdown guard configuration.
     pub disk_guard: DiskGuardConfig,
+    /// Resolved `[storage]` sealed-segment Linux page-cache eviction policy.
+    pub sealed_page_cache: SealedPageCachePolicy,
 }
 
 impl ResolvedRunOptions {
@@ -2189,6 +2463,7 @@ impl ResolvedRunOptions {
             reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
             reversible_max_resident_bytes: self.reversible_max_resident_bytes,
             light_proof_cache_blocks: self.light_proof_cache_blocks,
+            allocator_trim_enabled: self.allocator_trim_enabled,
             mdbx_max_size_gb: self.mdbx_max_size_gb,
             mdbx_growth_step_mb: self.mdbx_growth_step_mb,
             snapshot_sort_memory_mb: self.snapshot_sort_memory_mb,
@@ -2198,6 +2473,7 @@ impl ResolvedRunOptions {
             hot_row_cache_max_entry_bytes: self.hot_row_cache_max_entry_bytes,
             hot_row_cache_negative_pct: self.hot_row_cache_negative_pct,
             disk_guard: self.disk_guard,
+            sealed_page_cache: self.sealed_page_cache,
         }
     }
 
@@ -2254,6 +2530,10 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
             .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("p2p_keepalive_interval_ms", &self.p2p_keepalive_interval_ms)
+            .field(
+                "p2p_max_messages_per_sec_per_peer",
+                &self.p2p_max_messages_per_sec_per_peer,
+            )
             .field("vote_threads", &self.vote_threads)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
@@ -2317,6 +2597,10 @@ impl fmt::Debug for ResolvedRunOptions {
             )
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
+            .field(
+                "producer_speculative_pending_writes",
+                &self.producer_speculative_pending_writes,
+            )
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("produce_block_offset_ms", &self.produce_block_offset_ms)
             .field(
@@ -2327,6 +2611,11 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field(
+                "block_exhausted_thresholds",
+                &self.block_exhausted_thresholds,
+            )
+            .field("priority_lane", &self.priority_lane)
             .field("reversible_wal_dir", &self.reversible_wal_dir)
             .field(
                 "reversible_max_in_memory_blocks",
@@ -2354,6 +2643,9 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.http_read_view_concurrency,
             )
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
+            .field("trx_retry", &self.trx_retry)
+            .field("trx_finality_status", &self.trx_finality_status)
+            .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("cli_log_filter", &self.cli_log_filter)
             .field("toml_log_filter", &self.toml_log_filter)
@@ -2374,6 +2666,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.hot_row_cache_negative_pct,
             )
             .field("disk_guard", &self.disk_guard)
+            .field("sealed_page_cache", &self.sealed_page_cache)
             .finish()
     }
 }
@@ -2542,6 +2835,10 @@ pub fn resolve_run_options_with_registry(
         .p2p_keepalive_interval_ms
         .or(cfg.p2p.keepalive_interval_ms)
         .unwrap_or(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS);
+    let p2p_max_messages_per_sec_per_peer = cli
+        .p2p_max_messages_per_sec_per_peer
+        .or(cfg.p2p.max_messages_per_sec_per_peer)
+        .unwrap_or(DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER);
     let ha_mesh_enabled = cfg.ha_mesh.as_ref().is_some_and(|hm| hm.enabled);
     let is_producer_or_finalizer = !producer_names.is_empty()
         || !signature_providers.is_empty()
@@ -2781,6 +3078,25 @@ pub fn resolve_run_options_with_registry(
         .producer
         .max_reversible_blocks
         .unwrap_or(crate::producer::DEFAULT_MAX_REVERSIBLE_BLOCKS);
+    // Spring's defaults. Its range check of the CPU threshold needs the chain's block interval,
+    // so it runs at startup, against the chain spec.
+    let spring_thresholds = antelope_chain::BlockExhaustedThresholds::SPRING_DEFAULT;
+    let block_exhausted_thresholds = antelope_chain::BlockExhaustedThresholds {
+        max_block_cpu_usage_threshold_us: cfg
+            .producer
+            .max_block_cpu_usage_threshold_us
+            .unwrap_or(spring_thresholds.max_block_cpu_usage_threshold_us),
+        max_block_net_usage_threshold_bytes: cfg
+            .producer
+            .max_block_net_usage_threshold_bytes
+            .unwrap_or(spring_thresholds.max_block_net_usage_threshold_bytes),
+    };
+    let priority_lane = cfg
+        .producer
+        .priority_lane
+        .as_ref()
+        .map(PriorityLaneConfigSection::resolve)
+        .transpose()?;
     let ship_max_concurrent_reads = cli
         .ship_max_concurrent_reads
         .or(cfg.ship.max_concurrent_reads)
@@ -3026,9 +3342,56 @@ pub fn resolve_run_options_with_registry(
         .or(cfg.http.light_proof_cache_blocks)
         .unwrap_or(DEFAULT_LIGHT_PROOF_CACHE_BLOCKS);
     anyhow::ensure!(
-        (1..=MAX_LIGHT_PROOF_CACHE_BLOCKS).contains(&light_proof_cache_blocks),
-        "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 1..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
+        light_proof_cache_blocks <= MAX_LIGHT_PROOF_CACHE_BLOCKS,
+        "[http] light_proof_cache_blocks ({light_proof_cache_blocks}) must be in 0..={MAX_LIGHT_PROOF_CACHE_BLOCKS}"
     );
+    anyhow::ensure!(
+        !(light_proof_cache_blocks == 0 && cfg.light_webtransport.is_some()),
+        "[light_webtransport] cannot be enabled when [http] light_proof_cache_blocks = 0"
+    );
+    let trx_retry = crate::trx_retry::TrxRetryConfig::resolve(
+        cli.transaction_retry_max_storage_size_gb
+            .or(cfg.http.transaction_retry_max_storage_size_gb)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_STORAGE_SIZE_GB),
+        cli.transaction_retry_interval_sec
+            .or(cfg.http.transaction_retry_interval_sec)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_INTERVAL_SEC),
+        cli.transaction_retry_max_expiration_sec
+            .or(cfg.http.transaction_retry_max_expiration_sec)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_EXPIRATION_SEC),
+        cli.transaction_retry_included_stall_timeout_sec
+            .or(cfg.http.transaction_retry_included_stall_timeout_sec)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_INCLUDED_STALL_TIMEOUT_SEC),
+        cli.transaction_retry_max_waiters
+            .or(cfg.http.transaction_retry_max_waiters)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS),
+        cli.transaction_retry_max_waiters_per_ip
+            .or(cfg.http.transaction_retry_max_waiters_per_ip)
+            .unwrap_or(crate::trx_retry::DEFAULT_TRX_RETRY_MAX_WAITERS_PER_IP),
+        !producer_names.is_empty(),
+        http_read_mode,
+    )
+    .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
+    let trx_finality_status = crate::trx_finality_status::TrxFinalityStatusConfig::resolve(
+        cli.transaction_finality_status_max_storage_size_gb
+            .or(cfg.http.transaction_finality_status_max_storage_size_gb)
+            .unwrap_or(crate::trx_finality_status::DEFAULT_TRX_FINALITY_STATUS_MAX_STORAGE_SIZE_GB),
+        cli.transaction_finality_status_success_duration_sec
+            .or(cfg.http.transaction_finality_status_success_duration_sec)
+            .unwrap_or(
+                crate::trx_finality_status::DEFAULT_TRX_FINALITY_STATUS_SUCCESS_DURATION_SEC,
+            ),
+        cli.transaction_finality_status_failure_duration_sec
+            .or(cfg.http.transaction_finality_status_failure_duration_sec)
+            .unwrap_or(
+                crate::trx_finality_status::DEFAULT_TRX_FINALITY_STATUS_FAILURE_DURATION_SEC,
+            ),
+    )
+    .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
+    let allocator_trim_enabled = cli
+        .allocator_trim_enabled
+        .or(cfg.node.allocator_trim_enabled)
+        .unwrap_or(false);
 
     let chain_id = cli.chain_id.or(cfg.chain.chain_id);
     let plain_genesis = match &genesis_json {
@@ -3131,6 +3494,28 @@ pub fn resolve_run_options_with_registry(
     };
     disk_guard.validate()?;
 
+    let keep_recent_page_cache_bytes = cfg
+        .storage
+        .keep_recent_page_cache_bytes
+        .unwrap_or(DEFAULT_KEEP_RECENT_PAGE_CACHE_BYTES);
+    if keep_recent_page_cache_bytes < MIN_KEEP_RECENT_PAGE_CACHE_BYTES {
+        anyhow::bail!(
+            "[storage].keep_recent_page_cache_bytes must be >= {MIN_KEEP_RECENT_PAGE_CACHE_BYTES} \
+             (1 MiB); got {keep_recent_page_cache_bytes}"
+        );
+    }
+    let sealed_page_cache = SealedPageCachePolicy {
+        evict_sealed_page_cache: cfg
+            .storage
+            .evict_sealed_page_cache
+            .unwrap_or(DEFAULT_EVICT_SEALED_PAGE_CACHE),
+        keep_recent_sealed_segments: cfg
+            .storage
+            .keep_recent_sealed_segments
+            .unwrap_or(DEFAULT_KEEP_RECENT_SEALED_SEGMENTS),
+        keep_recent_page_cache_bytes,
+    };
+
     cfg.topology.validate()?;
     let bp = crate::bp_peering::BpOptions {
         mode: cfg.p2p.bp_auth_mode,
@@ -3208,6 +3593,7 @@ pub fn resolve_run_options_with_registry(
         p2p_suppress_tx_gossip,
         p2p_tx_isolated_peers,
         p2p_keepalive_interval_ms,
+        p2p_max_messages_per_sec_per_peer,
         p2p_inbound_admission,
         vote_threads,
         http_listen,
@@ -3273,6 +3659,10 @@ pub fn resolve_run_options_with_registry(
             .enable_stale_production
             .or(cfg.producer.enable_stale_production)
             .unwrap_or(false),
+        producer_speculative_pending_writes: cli
+            .producer_speculative_pending_writes
+            .or(cfg.producer.speculative_pending_writes)
+            .unwrap_or(false),
         max_mempool_trxs: cli
             .max_mempool_trxs
             .or(cfg.producer.max_mempool_trxs)
@@ -3289,6 +3679,8 @@ pub fn resolve_run_options_with_registry(
         produce_time_offset_us,
         last_block_time_offset_us,
         max_reversible_blocks,
+        block_exhausted_thresholds,
+        priority_lane,
         reversible_wal_dir,
         reversible_max_in_memory_blocks,
         reversible_max_resident_bytes,
@@ -3310,6 +3702,9 @@ pub fn resolve_run_options_with_registry(
         light_webtransport: cfg.light_webtransport,
         light_stream_allowed_origin: cfg.http.light_stream_allowed_origin,
         light_proof_cache_blocks,
+        trx_retry,
+        trx_finality_status,
+        allocator_trim_enabled,
         log_format: {
             cli.log_format
                 .or(cfg.node.log_format)
@@ -3355,6 +3750,7 @@ pub fn resolve_run_options_with_registry(
         hot_row_cache_max_entry_bytes,
         hot_row_cache_negative_pct,
         disk_guard,
+        sealed_page_cache,
     })
 }
 
@@ -3780,6 +4176,14 @@ spec = \"specs/x.toml\"
         .unwrap();
         assert_eq!(resolved.produce_block_offset_ms, 450);
         assert_eq!(resolved.production_pause_vote_timeout_ms, 6_000);
+        // Spring's `max-block-cpu-usage-threshold-us` / `max-block-net-usage-threshold-bytes`.
+        assert_eq!(
+            resolved.block_exhausted_thresholds,
+            antelope_chain::BlockExhaustedThresholds {
+                max_block_cpu_usage_threshold_us: 5_000,
+                max_block_net_usage_threshold_bytes: 1_024,
+            }
+        );
 
         // TOML keys, with the legacy timing keys still parsing.
         let custom = "[chain]
@@ -3787,6 +4191,8 @@ spec = \"specs/x.toml\"
 [producer]
 produce_block_offset_ms = 300
 production_pause_vote_timeout_ms = 0
+max_block_cpu_usage_threshold_us = 0
+max_block_net_usage_threshold_bytes = 2048
 cpu_effort_percent = 65
 produce_time_offset_us = -120000
 ";
@@ -3797,6 +4203,13 @@ produce_time_offset_us = -120000
         .unwrap();
         assert_eq!(resolved.produce_block_offset_ms, 300);
         assert_eq!(resolved.production_pause_vote_timeout_ms, 0);
+        assert_eq!(
+            resolved.block_exhausted_thresholds,
+            antelope_chain::BlockExhaustedThresholds {
+                max_block_cpu_usage_threshold_us: 0,
+                max_block_net_usage_threshold_bytes: 2_048,
+            }
+        );
         assert_eq!(resolved.cpu_effort_percent, 65);
         assert_eq!(resolved.produce_time_offset_us, -120_000);
 
@@ -3877,6 +4290,79 @@ initial_state = \"partial\"
 "
         );
         assert!(NodeConfigFile::from_toml_str(&bad).is_err());
+    }
+
+    #[test]
+    fn priority_lane_is_off_by_default_and_validated_when_on() {
+        let resolve = |extra: &str| {
+            let toml = format!("[chain]\nspec = \"specs/x.toml\"\n{extra}");
+            resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(&toml)?),
+                RunCliOverrides::default(),
+            )
+        };
+        assert_eq!(resolve("").unwrap().priority_lane, None);
+
+        let lane = resolve("[producer.priority_lane]\ncontract = \"prio.rules\"\n")
+            .unwrap()
+            .priority_lane
+            .expect("section turns the lane on");
+        assert_eq!(lane.contract, Name::from_str("prio.rules").unwrap());
+        assert_eq!(lane.max_rules, DEFAULT_PRIORITY_MAX_RULES);
+        assert_eq!(
+            lane.max_trxs_per_account,
+            DEFAULT_PRIORITY_MAX_TRXS_PER_ACCOUNT
+        );
+        assert_eq!(lane.limits.cpu_share_pct(), DEFAULT_PRIORITY_CPU_SHARE_PCT);
+        assert_eq!(lane.limits.net_share_pct(), DEFAULT_PRIORITY_NET_SHARE_PCT);
+        assert_eq!(
+            lane.limits.max_trx_cpu_us(),
+            DEFAULT_PRIORITY_MAX_TRX_CPU_US
+        );
+
+        let custom = resolve(
+            "[producer.priority_lane]\ncontract = \"prio.rules\"\nmax_rules = 1000\n\
+             cpu_share_pct = 50\nnet_share_pct = 10\nmax_trx_cpu_us = 800\n\
+             max_trxs_per_account = 1\n",
+        )
+        .unwrap()
+        .priority_lane
+        .unwrap();
+        assert_eq!(custom.max_rules, 1_000);
+        assert_eq!(custom.max_trxs_per_account, 1);
+        assert_eq!(custom.limits, PriorityLaneLimits::new(50, 10, 800).unwrap());
+
+        for (extra, needle) in [
+            ("", "contract is required"),
+            ("contract = \"Not.A.Name\"\n", "priority_lane.contract"),
+            ("contract = \"prio.rules\"\nmax_rules = 0\n", "max_rules"),
+            ("contract = \"prio.rules\"\nmax_rules = 1001\n", "max_rules"),
+            (
+                "contract = \"prio.rules\"\ncpu_share_pct = 51\n",
+                "cpu share",
+            ),
+            (
+                "contract = \"prio.rules\"\nnet_share_pct = 0\n",
+                "net share",
+            ),
+            (
+                "contract = \"prio.rules\"\nmax_trx_cpu_us = 499\n",
+                "max_trx_cpu_us 499 must be >= 500",
+            ),
+            (
+                "contract = \"prio.rules\"\nmax_trxs_per_account = 0\n",
+                "max_trxs_per_account",
+            ),
+            (
+                "contract = \"prio.rules\"\nmatch = \"any\"\n",
+                "unknown field",
+            ),
+        ] {
+            let err = resolve(&format!("[producer.priority_lane]\n{extra}"))
+                .expect_err(extra)
+                .to_string();
+            assert!(err.contains(needle), "{extra:?}: {err}");
+        }
     }
 
     #[test]
@@ -4210,6 +4696,47 @@ finality_data_history = false
         )
         .expect_err("0 is rejected, as in Spring");
         assert!(format!("{zero:#}").contains("keepalive"), "{zero:#}");
+    }
+
+    /// `[p2p].max_messages_per_sec_per_peer` defaults to `500`, can be set via TOML or CLI
+    /// (CLI wins), and accepts `0` to disable the inbound per-peer rate limit.
+    #[test]
+    fn p2p_max_messages_per_sec_resolves_from_config_and_cli() {
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            ..RunCliOverrides::default()
+        };
+        let default = resolve_run_options(None, base()).expect("defaults");
+        assert_eq!(
+            default.p2p_max_messages_per_sec_per_peer,
+            DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER
+        );
+        assert_eq!(DEFAULT_P2P_MAX_MESSAGES_PER_SEC_PER_PEER, 500);
+
+        let file = NodeConfigFile::from_toml_str("[p2p]\nmax_messages_per_sec_per_peer = 5000\n")
+            .expect("valid config");
+        let from_file = resolve_run_options(Some(file.clone()), base()).expect("file value");
+        assert_eq!(from_file.p2p_max_messages_per_sec_per_peer, 5_000);
+
+        let from_cli = resolve_run_options(
+            Some(file.clone()),
+            RunCliOverrides {
+                p2p_max_messages_per_sec_per_peer: Some(20_000),
+                ..base()
+            },
+        )
+        .expect("cli wins");
+        assert_eq!(from_cli.p2p_max_messages_per_sec_per_peer, 20_000);
+
+        let disabled = resolve_run_options(
+            Some(file),
+            RunCliOverrides {
+                p2p_max_messages_per_sec_per_peer: Some(0),
+                ..base()
+            },
+        )
+        .expect("0 disables limit");
+        assert_eq!(disabled.p2p_max_messages_per_sec_per_peer, 0);
     }
 
     /// The per-host inbound limits default to the listener's own defaults, are read from
@@ -4595,6 +5122,36 @@ finality_data_history = false
     /// PRR-045 phase 2: `[http] read_mode` defaults to `head`, takes Spring's `irreversible`
     /// from TOML or `--http-read-mode`, and `read_view_concurrency` is bounded.
     #[test]
+    fn producer_speculative_pending_writes_defaults_false_and_cli_overrides_toml() {
+        let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!resolved.producer_speculative_pending_writes);
+
+        let toml = "[producer]\nspeculative_pending_writes = true\n";
+        let resolved = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert!(resolved.producer_speculative_pending_writes);
+
+        let cli_off = RunCliOverrides {
+            producer_speculative_pending_writes: Some(false),
+            ..RunCliOverrides::default()
+        };
+        assert!(
+            !resolve_toml(toml, cli_off)
+                .unwrap()
+                .producer_speculative_pending_writes
+        );
+
+        let cli_on = RunCliOverrides {
+            producer_speculative_pending_writes: Some(true),
+            ..RunCliOverrides::default()
+        };
+        assert!(
+            resolve_toml("", cli_on)
+                .unwrap()
+                .producer_speculative_pending_writes
+        );
+    }
+
+    #[test]
     fn prr045_read_mode_and_read_view_concurrency_resolution() {
         use crate::read_view::HttpReadMode;
         let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
@@ -4614,9 +5171,18 @@ finality_data_history = false
             HttpReadMode::Head
         );
 
-        assert!(
+        assert_eq!(
             resolve_toml(
                 "[http]\nread_mode = \"speculative\"\n",
+                RunCliOverrides::default()
+            )
+            .unwrap()
+            .http_read_mode,
+            HttpReadMode::Speculative
+        );
+        assert!(
+            resolve_toml(
+                "[http]\nread_mode = \"unknown\"\n",
                 RunCliOverrides::default()
             )
             .is_err()
@@ -4686,6 +5252,25 @@ finality_data_history = false
         assert_eq!(from_cli.light_proof_cache_blocks, 4_096);
         assert_eq!(from_cli.storage_config().light_proof_cache_blocks, 4_096);
 
+        let disabled = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 0\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(disabled.light_proof_cache_blocks, 0);
+        assert_eq!(disabled.storage_config().light_proof_cache_blocks, 0);
+
+        let cli_disabled = resolve_toml(
+            toml,
+            RunCliOverrides {
+                light_proof_cache_blocks: Some(0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_disabled.light_proof_cache_blocks, 0);
+        assert_eq!(cli_disabled.storage_config().light_proof_cache_blocks, 0);
+
         let at_cap = resolve_toml(
             "[http]\nlight_proof_cache_blocks = 100000\n",
             RunCliOverrides::default(),
@@ -4693,17 +5278,320 @@ finality_data_history = false
         .unwrap();
         assert_eq!(at_cap.light_proof_cache_blocks, 100_000);
 
-        for bad in [0usize, 100_001] {
-            let err = resolve_toml(
-                &format!("[http]\nlight_proof_cache_blocks = {bad}\n"),
-                RunCliOverrides::default(),
-            )
-            .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("light_proof_cache_blocks"),
-                "{err:#}"
-            );
-        }
+        let err = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 100001\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("light_proof_cache_blocks"),
+            "{err:#}"
+        );
+
+        let wt_err = resolve_toml(
+            "[http]\nlight_proof_cache_blocks = 0\n\
+             [light_webtransport]\nlisten = \"127.0.0.1:4433\"\npublic_url = \"https://127.0.0.1:4433/v1/chain/light_stream\"\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{wt_err:#}").contains("light_webtransport"),
+            "{wt_err:#}"
+        );
+        assert!(
+            format!("{wt_err:#}").contains("light_proof_cache_blocks"),
+            "{wt_err:#}"
+        );
+    }
+
+    #[test]
+    fn transaction_retry_config_resolution_and_validation() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!defaults.trx_retry.is_enabled());
+        assert_eq!(defaults.trx_retry.max_storage_bytes, 0);
+        assert_eq!(defaults.trx_retry.retry_interval, Duration::from_secs(20));
+        assert_eq!(defaults.trx_retry.max_expiration, Duration::from_secs(120));
+        assert_eq!(
+            defaults.trx_retry.included_stall_timeout,
+            Duration::from_secs(300)
+        );
+        assert_eq!(defaults.trx_retry.max_tracked_transactions, 1_024);
+        assert_eq!(defaults.trx_retry.max_waiters_per_ip, 0);
+
+        // Disabled (storage = 0) ignores companion bounds (matching Spring) and allows producer/irreversible.
+        let disabled_loose = resolve_toml(
+            "[http]\nread_mode = \"irreversible\"\n\
+             transaction_retry_max_storage_size_gb = 0\n\
+             transaction_retry_interval_sec = 10\n\
+             transaction_retry_included_stall_timeout_sec = 5\n\
+             transaction_retry_max_waiters = 0\n\
+             [producer]\nnames = [\"proda\"]\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(!disabled_loose.trx_retry.is_enabled());
+
+        // TOML enables retry on non-producer head/speculative node.
+        let toml = "[http]\ntransaction_retry_max_storage_size_gb = 2\n\
+                    transaction_retry_interval_sec = 25\n\
+                    transaction_retry_max_expiration_sec = 180\n\
+                    transaction_retry_included_stall_timeout_sec = 420\n\
+                    transaction_retry_max_waiters = 2048\n\
+                    transaction_retry_max_waiters_per_ip = 32\n";
+        let from_toml = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert!(from_toml.trx_retry.is_enabled());
+        assert_eq!(
+            from_toml.trx_retry.max_storage_bytes,
+            2 * 1024 * 1024 * 1024
+        );
+        assert_eq!(from_toml.trx_retry.retry_interval, Duration::from_secs(25));
+        assert_eq!(from_toml.trx_retry.max_expiration, Duration::from_secs(180));
+        assert_eq!(
+            from_toml.trx_retry.included_stall_timeout,
+            Duration::from_secs(420)
+        );
+        assert_eq!(from_toml.trx_retry.max_tracked_transactions, 2_048);
+        assert_eq!(from_toml.trx_retry.max_waiters_per_ip, 32);
+
+        // CLI overrides TOML (including max_waiters_per_ip = 0 for unlimited).
+        let from_cli = resolve_toml(
+            toml,
+            RunCliOverrides {
+                transaction_retry_max_storage_size_gb: Some(1),
+                transaction_retry_interval_sec: Some(30),
+                transaction_retry_max_expiration_sec: Some(90),
+                transaction_retry_included_stall_timeout_sec: Some(60),
+                transaction_retry_max_waiters: Some(512),
+                transaction_retry_max_waiters_per_ip: Some(0),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.trx_retry.max_storage_bytes, 1024 * 1024 * 1024);
+        assert_eq!(from_cli.trx_retry.retry_interval, Duration::from_secs(30));
+        assert_eq!(from_cli.trx_retry.max_expiration, Duration::from_secs(90));
+        assert_eq!(
+            from_cli.trx_retry.included_stall_timeout,
+            Duration::from_secs(60)
+        );
+        assert_eq!(from_cli.trx_retry.max_tracked_transactions, 512);
+        assert_eq!(from_cli.trx_retry.max_waiters_per_ip, 0);
+
+        // Producer + storage > 0 rejected.
+        let prod_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             [producer]\nnames = [\"proda\"]\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{prod_err:#}").contains("producer"), "{prod_err:#}");
+
+        // Irreversible read_mode + storage > 0 rejected.
+        let irr_err = resolve_toml(
+            "[http]\nread_mode = \"irreversible\"\ntransaction_retry_max_storage_size_gb = 1\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{irr_err:#}").contains("read_mode"), "{irr_err:#}");
+
+        // Interval < 20 rejected when storage > 0.
+        let int_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\ntransaction_retry_interval_sec = 10\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{int_err:#}").contains("transaction_retry_interval_sec"),
+            "{int_err:#}"
+        );
+
+        // Max expiration <= interval rejected when storage > 0.
+        let exp_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             transaction_retry_interval_sec = 30\ntransaction_retry_max_expiration_sec = 30\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{exp_err:#}").contains("transaction_retry_max_expiration_sec"),
+            "{exp_err:#}"
+        );
+
+        // Included stall timeout < 30 rejected when storage > 0.
+        let stall_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             transaction_retry_included_stall_timeout_sec = 29\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{stall_err:#}").contains("transaction_retry_included_stall_timeout_sec"),
+            "{stall_err:#}"
+        );
+
+        // max_waiters == 0 rejected when storage > 0.
+        let waiters_err = resolve_toml(
+            "[http]\ntransaction_retry_max_storage_size_gb = 1\n\
+             transaction_retry_max_waiters = 0\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{waiters_err:#}").contains("transaction_retry_max_waiters"),
+            "{waiters_err:#}"
+        );
+    }
+
+    #[test]
+    fn transaction_finality_status_config_resolution_and_validation() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!defaults.trx_finality_status.is_enabled());
+        assert_eq!(defaults.trx_finality_status.max_storage_bytes, 0);
+        assert_eq!(
+            defaults.trx_finality_status.success_duration,
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            defaults.trx_finality_status.failure_duration,
+            Duration::from_secs(180)
+        );
+
+        // Unlike trx_retry, Spring allows transaction finality status tracking on producer nodes
+        // AND with read_mode = "irreversible".
+        let toml = "[http]\nread_mode = \"irreversible\"\n\
+                    transaction_finality_status_max_storage_size_gb = 3\n\
+                    transaction_finality_status_success_duration_sec = 240\n\
+                    transaction_finality_status_failure_duration_sec = 90\n\
+                    [producer]\nnames = [\"proda\"]\n";
+        let from_toml = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert!(from_toml.trx_finality_status.is_enabled());
+        assert_eq!(
+            from_toml.trx_finality_status.max_storage_bytes,
+            3 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            from_toml.trx_finality_status.success_duration,
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            from_toml.trx_finality_status.failure_duration,
+            Duration::from_secs(90)
+        );
+
+        // CLI flags override TOML values.
+        let from_cli = resolve_toml(
+            toml,
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(1),
+                transaction_finality_status_success_duration_sec: Some(60),
+                transaction_finality_status_failure_duration_sec: Some(30),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            from_cli.trx_finality_status.max_storage_bytes,
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            from_cli.trx_finality_status.success_duration,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            from_cli.trx_finality_status.failure_duration,
+            Duration::from_secs(30)
+        );
+
+        // Byte multiplication overflow fails cleanly at startup.
+        let gb_err = resolve_toml(
+            "",
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(u64::MAX),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{gb_err:#}").contains("transaction_finality_status_max_storage_size_gb"),
+            "{gb_err:#}"
+        );
+
+        // Duration microsecond conversion overflows fail cleanly at startup.
+        let suc_err = resolve_toml(
+            "",
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(1),
+                transaction_finality_status_success_duration_sec: Some(u64::MAX),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{suc_err:#}").contains("transaction_finality_status_success_duration_sec"),
+            "{suc_err:#}"
+        );
+
+        let fail_err = resolve_toml(
+            "",
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(1),
+                transaction_finality_status_failure_duration_sec: Some(u64::MAX),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{fail_err:#}").contains("transaction_finality_status_failure_duration_sec"),
+            "{fail_err:#}"
+        );
+    }
+
+    #[test]
+    fn allocator_trim_enabled_defaults_false_and_respects_toml_and_cli() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!defaults.allocator_trim_enabled);
+        assert!(!defaults.storage_config().allocator_trim_enabled);
+
+        let from_toml = resolve_toml(
+            "[node]\nallocator_trim_enabled = true\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(from_toml.allocator_trim_enabled);
+        assert!(from_toml.storage_config().allocator_trim_enabled);
+
+        let cli_off = resolve_toml(
+            "[node]\nallocator_trim_enabled = true\n",
+            RunCliOverrides {
+                allocator_trim_enabled: Some(false),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!cli_off.allocator_trim_enabled);
+        assert!(!cli_off.storage_config().allocator_trim_enabled);
+
+        let cli_on = resolve_toml(
+            "",
+            RunCliOverrides {
+                allocator_trim_enabled: Some(true),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(cli_on.allocator_trim_enabled);
+        assert!(cli_on.storage_config().allocator_trim_enabled);
+
+        // `allocator_trim_enabled` belongs under `[node]`, not `[http]`.
+        let wrong_section = resolve_toml(
+            "[http]\nallocator_trim_enabled = true\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{wrong_section:#}").contains("allocator_trim_enabled"),
+            "{wrong_section:#}"
+        );
     }
 
     /// PRR-074: `--delete-state-history` is the only SHiP wipe and is command line only;
@@ -7195,5 +8083,140 @@ signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
         assert_eq!(bp_ok.disk_guard.max_disk_usage_pct, 96.5);
         assert_eq!(bp_ok.disk_guard.min_free_disk_gb, 25.0);
         assert_eq!(bp_ok.disk_guard.check_interval_secs, 5);
+    }
+
+    #[test]
+    fn storage_sealed_page_cache_defaults_parsing_and_wiring() {
+        // 1. Default when `[storage]` is omitted: disabled (`false`) with recency windows
+        //    `2` sealed segments and `64 MiB` active tail.
+        let minimal = r#"
+[chain]
+spec = "specs/example.toml"
+"#;
+        let default_resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(minimal).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            default_resolved.sealed_page_cache,
+            SealedPageCachePolicy {
+                evict_sealed_page_cache: false,
+                keep_recent_sealed_segments: 2,
+                keep_recent_page_cache_bytes: 64 * 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            default_resolved.storage_config().sealed_page_cache,
+            default_resolved.sealed_page_cache
+        );
+        assert!(
+            !NodeStorageConfig::default()
+                .sealed_page_cache
+                .evict_sealed_page_cache
+        );
+
+        // 2. Explicit opt-in with custom recency windows (including 0 = immediate).
+        let custom_enabled = r#"
+[chain]
+spec = "specs/example.toml"
+
+[storage]
+evict_sealed_page_cache = true
+keep_recent_sealed_segments = 0
+keep_recent_page_cache_bytes = 16777216
+"#;
+        let resolved_enabled = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom_enabled).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(resolved_enabled.sealed_page_cache.evict_sealed_page_cache);
+        assert_eq!(
+            resolved_enabled
+                .sealed_page_cache
+                .keep_recent_sealed_segments,
+            0
+        );
+        assert_eq!(
+            resolved_enabled
+                .sealed_page_cache
+                .keep_recent_page_cache_bytes,
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            resolved_enabled.storage_config().sealed_page_cache,
+            resolved_enabled.sealed_page_cache
+        );
+
+        // 3. Custom recency windows allowed on producer/finalizer nodes as well.
+        let producer_custom = r#"
+[chain]
+spec = "specs/example.toml"
+
+[storage]
+evict_sealed_page_cache = true
+keep_recent_sealed_segments = 5
+keep_recent_page_cache_bytes = 134217728
+
+[producer]
+names = ["alice"]
+signature_providers = ["PUB_BLS_dummy=KEY:PVT_BLS_dummy"]
+"#;
+        let resolved_prod = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(producer_custom).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert!(resolved_prod.sealed_page_cache.evict_sealed_page_cache);
+        assert_eq!(
+            resolved_prod.sealed_page_cache.keep_recent_sealed_segments,
+            5
+        );
+        assert_eq!(
+            resolved_prod.sealed_page_cache.keep_recent_page_cache_bytes,
+            128 * 1024 * 1024
+        );
+
+        // 4. Reject `keep_recent_page_cache_bytes` below the 1 MiB floor (`0` and `1 MiB - 1`),
+        //    and accept exact `1 MiB` (`1_048_576`).
+        for bad_bytes in [0u64, MIN_KEEP_RECENT_PAGE_CACHE_BYTES - 1] {
+            let bad_toml = format!(
+                "[chain]\nspec = \"specs/example.toml\"\n\n[storage]\nkeep_recent_page_cache_bytes = {bad_bytes}\n"
+            );
+            let err = resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(&bad_toml).unwrap()),
+                RunCliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("keep_recent_page_cache_bytes"),
+                "expected floor validation error for {bad_bytes}, got: {err}"
+            );
+        }
+        let exact_floor = format!(
+            "[chain]\nspec = \"specs/example.toml\"\n\n[storage]\nevict_sealed_page_cache = true\nkeep_recent_page_cache_bytes = {MIN_KEEP_RECENT_PAGE_CACHE_BYTES}\n"
+        );
+        let resolved_floor = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(&exact_floor).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_floor
+                .sealed_page_cache
+                .keep_recent_page_cache_bytes,
+            MIN_KEEP_RECENT_PAGE_CACHE_BYTES
+        );
+
+        // 5. Unknown keys in `[storage]` fail fast under `deny_unknown_fields`.
+        let unknown_key = r#"
+[chain]
+spec = "specs/example.toml"
+
+[storage]
+evict_sealed_page_cache_typo = true
+"#;
+        assert!(NodeConfigFile::from_toml_str(unknown_key).is_err());
     }
 }

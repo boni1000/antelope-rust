@@ -31,7 +31,7 @@ use antelope_node::disk_guard::DiskGuardConfig;
 use antelope_node::genesis::{parse_and_resolve_genesis_str, write_genesis_v8_snapshot_atomic};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
-use antelope_node::repack::{RepackFormat, RepackShipOptions, repack_ship};
+use antelope_node::repack::{RepackFormat, RepackShipOptions, RepackVerifyMode, repack_ship};
 use antelope_node::replay::ReplayBackendKind;
 use antelope_node::ship_server::ShipBlockRecord;
 use antelope_node::ship_store::{
@@ -301,6 +301,8 @@ fn make_runtime_cfg(
         sync_batch_size: 32,
         contracts_console: false,
         p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        p2p_max_messages_per_sec_per_peer:
+            antelope_node::p2p_server::DEFAULT_MAX_MESSAGES_PER_SEC_PER_PEER,
         p2p_inbound_admission: antelope_node::p2p_admission::InboundAdmissionConfig::default(),
         vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     }
@@ -473,7 +475,10 @@ fn ship_store_corrupt_identity_fails_closed_for_all_openers_and_tools() {
                 archive_dir: None,
                 zlib_level: 1,
                 include_raw_block: true,
-                verify_after: false,
+                zstd_level: 3,
+                frame_blocks: 64,
+                verify: RepackVerifyMode::Off,
+                resume: false,
                 disk_guard: DiskGuardConfig::disabled(),
             })
             .is_err(),
@@ -666,7 +671,10 @@ fn ship_store_read_only_tools_verify_but_never_stamp() {
         archive_dir: None,
         zlib_level: 1,
         include_raw_block: true,
-        verify_after: true,
+        zstd_level: 3,
+        frame_blocks: 64,
+        verify: RepackVerifyMode::Full,
+        resume: false,
         disk_guard: DiskGuardConfig::disabled(),
     })
     .unwrap();
@@ -692,7 +700,10 @@ fn ship_store_read_only_tools_verify_but_never_stamp() {
         archive_dir: None,
         zlib_level: 1,
         include_raw_block: true,
-        verify_after: true,
+        zstd_level: 3,
+        frame_blocks: 64,
+        verify: RepackVerifyMode::Full,
+        resume: false,
         disk_guard: DiskGuardConfig::disabled(),
     })
     .unwrap();
@@ -878,7 +889,7 @@ async fn independent_store_migration_after_crash_between_state_and_ship_stamps()
         let ship_dir = data_dir.join("ship");
         fs::create_dir_all(&data_dir).unwrap();
 
-        {
+        let head_block_id = {
             let mut st = ChainState::open_redb(
                 data_dir.join("state.redb"),
                 DurabilityMode::Durable,
@@ -891,7 +902,15 @@ async fn independent_store_migration_after_crash_between_state_and_ship_stamps()
                 st.verify_or_stamp_identity(&expected_a).unwrap(),
                 IdentityVerificationOutcome::MigratedUnstampedSpring
             );
-        }
+            Checksum256::from_bytes(
+                st.get_block_state()
+                    .unwrap()
+                    .expect("block_state")
+                    .savanna
+                    .expect("savanna block_state")
+                    .block_id,
+            )
+        };
         {
             let opts = ShipDiskStoreOptions {
                 format: ShipStorageFormat::NativeV2,
@@ -899,7 +918,9 @@ async fn independent_store_migration_after_crash_between_state_and_ship_stamps()
                 ..ShipDiskStoreOptions::default()
             };
             let mut store = ShipDiskStore::open_with_options(&ship_dir, opts).unwrap();
-            store.append(&sample_ship_record(1, 0x09)).unwrap();
+            let mut rec = sample_ship_record(1, 0x09);
+            rec.block_id = head_block_id;
+            store.append(&rec).unwrap();
             store.sync_all().unwrap();
         }
         assert!(!ship_dir.join(SHIP_IDENTITY_FILENAME).exists());
